@@ -533,11 +533,19 @@ pub(crate) async fn key_lookup(
     }
     for (_, rows) in &tail {
         for b in rows.iter() {
-            out.extend(
-                crate::decode_facts(b, "source_episodes")
-                    .into_iter()
-                    .filter(|(_, f)| key.matches(f)),
+            // Match on the raw columns first; decode only the matching rows.
+            let col = |n: &str| b.column_by_name(n).unwrap().as_string::<i32>();
+            let (a, c, want_a, want_c) = match key {
+                Key::Entity(e, p) => (col("entity"), col("predicate"), e, p),
+                Key::Value(p, v) => (col("predicate"), col("value"), p, v),
+            };
+            let mask = arrow_array::BooleanArray::from_iter(
+                (0..b.num_rows()).map(|i| Some(a.value(i) == want_a && c.value(i) == want_c)),
             );
+            if mask.true_count() > 0 {
+                let hits = arrow_select::filter::filter_record_batch(b, &mask)?;
+                out.extend(crate::decode_facts(&hits, "source_episodes"));
+            }
         }
     }
     Ok(out)
