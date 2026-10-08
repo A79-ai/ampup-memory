@@ -617,3 +617,63 @@ pub async fn index_equivalence(
         written.len()
     ))
 }
+
+/// Write throughput: `writers` stores commit `commits` times each, `facts` facts (and one
+/// episode per fact) per commit, all at once. Reports commits/s, facts/s and commit latency.
+/// One line of JSON, so a sweep can be tabulated.
+pub async fn throughput(
+    catalog: Arc<dyn Catalog>,
+    scope: &Scope,
+    writers: usize,
+    commits: usize,
+    facts: usize,
+) -> Result<String> {
+    Store::new(catalog.clone()).ensure_scope(scope).await?;
+    let t = tag();
+    let started = Instant::now();
+    let mut tasks = vec![];
+    for w in 0..writers {
+        let (catalog, scope, t) = (catalog.clone(), scope.clone(), t.clone());
+        tasks.push(tokio::spawn(async move {
+            let store = Store::new(catalog);
+            let mut ms = vec![];
+            for c in 0..commits {
+                let (eps, fs): (Vec<_>, Vec<_>) = (0..facts)
+                    .map(|i| {
+                        claim(
+                            &t,
+                            (w * commits + c) * facts + i,
+                            &format!("tp{w}_{t}"),
+                            "n",
+                            &i.to_string(),
+                        )
+                    })
+                    .unzip();
+                let t0 = Instant::now();
+                store
+                    .commit(&scope, &format!("writer{w}"), &eps, &fs)
+                    .await?;
+                ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            Ok::<_, anyhow::Error>(ms)
+        }));
+    }
+    let mut ms = vec![];
+    for task in tasks {
+        ms.extend(task.await??);
+    }
+    let secs = started.elapsed().as_secs_f64();
+    ms.sort_by(f64::total_cmp);
+    let n = (writers * commits) as f64;
+    Ok(serde_json::json!({
+        "writers": writers,
+        "commits": writers * commits,
+        "facts_per_commit": facts,
+        "seconds": (secs * 10.0).round() / 10.0,
+        "commits_per_s": (n / secs * 100.0).round() / 100.0,
+        "facts_per_s": (n * facts as f64 / secs).round(),
+        "commit_p50_ms": ms[ms.len() / 2].round(),
+        "commit_p95_ms": ms[(ms.len() * 95).div_ceil(100) - 1].round(),
+    })
+    .to_string())
+}

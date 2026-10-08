@@ -11,7 +11,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore eval <dir> [only-scope|questions|all] [warm]
        memstore index <scope>   (bring the scope's Lance search index up to date)
        memstore search <scope> <user> <query...>
-       memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl)
+       memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl, throughput)
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
 
@@ -201,6 +201,9 @@ async fn main() -> Result<()> {
                     format!(
                         "ok: write visible to another warm reader p50 {p50:.0} ms, p95 {p95:.0} ms (NFR-3: 5 min)"
                     )
+                }
+                ["throughput", scope, ..] => {
+                    checks::throughput(catalog, &Scope::parse(scope)?, n(2)?, n(3)?, n(4)?).await?
                 }
                 ["index-equivalence", scope, ..] => {
                     checks::index_equivalence(
