@@ -319,10 +319,10 @@ pub struct Store {
     max_staleness: Duration,
     /// Per scope: facts table metadata and its planned data files, for at most the staleness
     /// window, so key lookups don't reload the catalog each time.
-    plans: Mutex<HashMap<String, Plan>>,
+    plans: Arc<Mutex<HashMap<String, Plan>>>,
     /// Per scope: bumped by each own write to facts, so a plan loaded before the write can't
     /// be cached after it (read-your-writes for lookups).
-    plan_generation: Mutex<HashMap<String, u64>>,
+    plan_generation: Arc<Mutex<HashMap<String, u64>>>,
     /// Per scope: decoded facts data files not covered by the search index, by file key.
     tail: Mutex<HashMap<String, DecodedFiles>>,
     vis: Mutex<HashMap<(String, String), CachedVis>>,
@@ -340,8 +340,8 @@ impl Store {
             catalog,
             cache: Arc::default(),
             max_staleness: Duration::from_millis(ms),
-            plans: Mutex::default(),
-            plan_generation: Mutex::default(),
+            plans: Arc::default(),
+            plan_generation: Arc::default(),
             tail: Mutex::default(),
             vis: Mutex::default(),
         }
@@ -824,34 +824,57 @@ impl Store {
         skip: &HashSet<String>,
     ) -> Result<(HashSet<String>, Vec<(String, Arc<Vec<RecordBatch>>)>)> {
         let ns = scope.namespace();
-        let planned = self
-            .plans
-            .lock()
-            .unwrap()
-            .get(&ns)
-            .filter(|(at, _, _)| at.elapsed() < self.max_staleness)
-            .map(|(_, t, tasks)| (t.clone(), tasks.clone()));
+        // Same policy as `rows`: serve the cached plan and refresh it in the background once
+        // older than the staleness window; block only when cold, after an own write (the entry
+        // is removed), or past HARD_STALENESS.
+        let planned = self.plans.lock().unwrap().get(&ns).cloned();
         let (table, tasks) = match planned {
-            Some(p) => p,
-            None => {
-                let generation = |s: &Self| s.plan_generation.lock().unwrap().get(&ns).copied();
-                let started = generation(self);
-                let table = self.table(&ns, FACTS).await?;
-                let tasks: Vec<FileScanTask> = match table.metadata().current_snapshot() {
-                    None => vec![],
-                    Some(_) => {
-                        table
-                            .scan()
-                            .select_all()
-                            .build()?
-                            .plan_files()
-                            .await?
-                            .try_collect()
-                            .await?
-                    }
-                };
+            Some((at, table, tasks)) if at.elapsed() < HARD_STALENESS => {
+                if at.elapsed() >= self.max_staleness
+                    && self
+                        .cache
+                        .refreshing
+                        .lock()
+                        .unwrap()
+                        .insert(format!("plan:{ns}"))
+                {
+                    let (catalog, plans, generations, cache) = (
+                        self.catalog.clone(),
+                        self.plans.clone(),
+                        self.plan_generation.clone(),
+                        self.cache.clone(),
+                    );
+                    let ns = ns.clone();
+                    tokio::spawn(async move {
+                        let started = generations.lock().unwrap().get(&ns).copied();
+                        match load_plan(&*catalog, &ns).await {
+                            Ok((t, tasks))
+                                if generations.lock().unwrap().get(&ns).copied() == started =>
+                            {
+                                plans
+                                    .lock()
+                                    .unwrap()
+                                    .insert(ns.clone(), (Instant::now(), t, tasks));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("memstore: background plan refresh of {ns} failed: {e:#}")
+                            }
+                        }
+                        cache
+                            .refreshing
+                            .lock()
+                            .unwrap()
+                            .remove(&format!("plan:{ns}"));
+                    });
+                }
+                (table, tasks)
+            }
+            _ => {
+                let started = self.plan_generation.lock().unwrap().get(&ns).copied();
+                let (table, tasks) = load_plan(&*self.catalog, &ns).await?;
                 // Our own write landed meanwhile: use this plan once, but don't cache it.
-                if generation(self) == started {
+                if self.plan_generation.lock().unwrap().get(&ns).copied() == started {
                     self.plans
                         .lock()
                         .unwrap()
@@ -1291,6 +1314,29 @@ async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> 
         },
     );
     Ok(snap)
+}
+
+/// A facts table's metadata and its planned data files.
+async fn load_plan(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<FileScanTask>)> {
+    let ident = TableIdent::new(NamespaceIdent::new(ns.into()), FACTS.into());
+    let table = catalog
+        .load_table(&ident)
+        .await
+        .with_context(|| format!("load table {ns}.{FACTS}"))?;
+    let tasks = match table.metadata().current_snapshot() {
+        None => vec![],
+        Some(_) => {
+            table
+                .scan()
+                .select_all()
+                .build()?
+                .plan_files()
+                .await?
+                .try_collect()
+                .await?
+        }
+    };
+    Ok((table, tasks))
 }
 
 /// Cache key of a data file: its path plus its delete files, so new row deletes force a re-read.
