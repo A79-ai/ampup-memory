@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# M7.0 verification: runs every harness check and writes reports/m7.0.json.
+# Exit code is 0 only when every check passes. Run from the repo root.
+set -uo pipefail
+B=./target/release/memstore
+C=claude_corpora
+mkdir -p reports "$C"
+cargo build --release -q || exit 1
+results=()
+check() { # name, command...
+  local name=$1; shift
+  local t0=$SECONDS out
+  if out=$("$@" 2>&1); then status=pass; else status=fail; fi
+  printf '%-22s %s (%ss)\n' "$name" "$status" $((SECONDS - t0))
+  results+=("$(python3 -c 'import json,sys; print(json.dumps({"check":sys.argv[1],"status":sys.argv[2],"output":sys.argv[3][-2000:]}))' "$name" "$status" "$out")")
+}
+
+# Up and initialised: the one-shot polaris-init container (which needs a healthy Polaris and
+# bucket) has exited 0. `up --wait` would count that clean exit as a failure.
+stack_up() {
+  (cd harness && docker compose up -d >/dev/null 2>&1) || return 1
+  for _ in $(seq 120); do
+    case $(cd harness && docker compose ps -a polaris-init --format '{{.State}} {{.ExitCode}}') in
+      "exited 0") return 0 ;;
+      exited*) return 1 ;;
+    esac
+    sleep 1
+  done
+  return 1
+}
+stack_health() { stack_up && echo "stack initialised"; }
+determinism() {
+  local a b; a=$($B gen 42 10000 - | grep content_hash); b=$($B gen 42 10000 - | grep content_hash)
+  echo "$a"; [ "$a" = "$b" ]
+}
+corpus_sizes() {
+  $B gen 42 10000 "$C/c10000" >/dev/null && $B gen 42 100000 "$C/c100000" >/dev/null || return 1
+  $B gen 42 1000000 - | python3 -c '
+import json,sys; m=json.load(sys.stdin); print(m)
+assert m["episodes"]==1000000 and 5_000_000 <= m["facts"] <= 10_000_000'
+}
+gold_traceability() { $B verify-corpus "$C/c10000" && $B verify-corpus "$C/c100000"; }
+hub_coverage() {
+  $B gen 42 1000000 - | python3 -c '
+import json,sys; m=json.load(sys.stdin); print("hubs above p99.9:", m["hubs_above_p999"])
+assert m["hubs_above_p999"] >= 100'
+}
+gold_eval_on_stack() {
+  source harness/env.sh
+  # A fresh warehouse per run: wipe and recreate the stack's catalog contents.
+  (cd harness && docker compose down -v >/dev/null 2>&1) && stack_up || return 1
+  $B load "$C/c10000" 5000 && $B eval "$C/c10000"
+}
+
+check stack-health stack_health
+check generator-determinism determinism
+check corpus-sizes corpus_sizes
+check gold-traceability gold_traceability
+check hub-coverage hub_coverage
+check gold-eval-on-stack gold_eval_on_stack
+# judge-calibration needs a 200-question human-labelled set; it is not automatable yet.
+
+python3 - "${results[@]}" <<'PY'
+import json, sys, datetime
+checks = [json.loads(a) for a in sys.argv[1:]]
+report = {"milestone": "M7.0", "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          "passed": all(c["status"] == "pass" for c in checks), "checks": checks,
+          "not_run": ["judge-calibration (needs the human-labelled set)"]}
+open("reports/m7.0.json", "w").write(json.dumps(report, indent=2))
+print("all passed" if report["passed"] else "FAILED")
+sys.exit(0 if report["passed"] else 1)
+PY

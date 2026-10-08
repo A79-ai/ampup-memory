@@ -24,10 +24,22 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
             &env("SNOWFLAKE_ROLE")?,
             &env("SNOWFLAKE_PAT")?,
         ),
-        "rest" => HashMap::from([
-            ("uri".into(), env("MEMSTORE_REST_URI")?),
-            ("warehouse".into(), env("MEMSTORE_WAREHOUSE")?),
-        ]),
+        "rest" => {
+            let mut props = HashMap::from([
+                ("uri".into(), env("MEMSTORE_REST_URI")?),
+                ("warehouse".into(), env("MEMSTORE_WAREHOUSE")?),
+            ]);
+            // Extra catalog/storage props as `key=value;key=value` (e.g. credential, s3.endpoint).
+            for kv in std::env::var("MEMSTORE_REST_PROPS")
+                .unwrap_or_default()
+                .split(';')
+            {
+                if let Some((k, v)) = kv.split_once('=') {
+                    props.insert(k.trim().into(), v.trim().into());
+                }
+            }
+            props
+        }
         other => bail!("unknown MEMSTORE_PLATFORM {other}"),
     };
     let catalog = RestCatalogBuilder::default()

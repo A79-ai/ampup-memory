@@ -3,6 +3,7 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+pub mod corpus;
 pub mod platform;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -257,10 +258,122 @@ impl CacheEntry {
     }
 }
 
+/// Decoded fact rows of one snapshot plus the derived visibility state for one branch.
+struct View {
+    committed: HashSet<String>,
+    acls: HashMap<String, Vec<String>>,
+    facts: Vec<FactRow>,
+    by_key: HashMap<(String, String), Vec<usize>>,
+    by_value: HashMap<(String, String), Vec<usize>>,
+}
+
+struct FactRow {
+    commit_id: String,
+    fact_id: String,
+    entity: String,
+    predicate: String,
+    value: String,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    sources: Vec<String>,
+}
+
+impl View {
+    fn build(
+        committed: HashSet<String>,
+        acls: HashMap<String, Vec<String>>,
+        batches: &[RecordBatch],
+    ) -> View {
+        let mut facts = vec![];
+        for b in batches {
+            let (commit, fid, ent, pred, val, src) = (
+                strings(b, "commit_id"),
+                strings(b, "fact_id"),
+                strings(b, "entity"),
+                strings(b, "predicate"),
+                strings(b, "value"),
+                strings(b, "source_episodes"),
+            );
+            let (from, to) = (timestamps(b, "valid_from"), timestamps(b, "valid_to"));
+            for i in 0..b.num_rows() {
+                // Rows of uncommitted commits never become visible on this branch's view.
+                if committed.contains(&commit[i]) {
+                    facts.push(FactRow {
+                        commit_id: commit[i].clone(),
+                        fact_id: fid[i].clone(),
+                        entity: ent[i].clone(),
+                        predicate: pred[i].clone(),
+                        value: val[i].clone(),
+                        valid_from: from[i],
+                        valid_to: to[i],
+                        sources: split_list(&src[i]),
+                    });
+                }
+            }
+        }
+        let (mut by_key, mut by_value): (HashMap<_, Vec<usize>>, HashMap<_, Vec<usize>>) =
+            Default::default();
+        for (i, f) in facts.iter().enumerate() {
+            by_key
+                .entry((f.entity.clone(), f.predicate.clone()))
+                .or_default()
+                .push(i);
+            by_value
+                .entry((f.predicate.clone(), f.value.clone()))
+                .or_default()
+                .push(i);
+        }
+        View {
+            committed,
+            acls,
+            facts,
+            by_key,
+            by_value,
+        }
+    }
+
+    /// Committed on this branch, valid at `valid_at`, cites at least one episode, and the
+    /// principal can see every episode it cites (D-6, fail closed).
+    fn visible(&self, i: usize, who: &Principal, valid_at: Option<i64>) -> bool {
+        let f = &self.facts[i];
+        if !self.committed.contains(&f.commit_id) {
+            return false;
+        }
+        if let Some(t) = valid_at
+            && (f.valid_from.unwrap_or(i64::MIN) > t || f.valid_to.is_some_and(|end| end <= t))
+        {
+            return false;
+        }
+        !f.sources.is_empty()
+            && f.sources
+                .iter()
+                .all(|id| self.acls.get(id).is_some_and(|acl| who.can_see(acl)))
+    }
+
+    fn fact(&self, i: usize) -> Fact {
+        let f = &self.facts[i];
+        Fact {
+            fact_id: f.fact_id.clone(),
+            entity: f.entity.clone(),
+            predicate: f.predicate.clone(),
+            value: f.value.clone(),
+            valid_from: f.valid_from.unwrap_or_default(),
+            valid_to: f.valid_to,
+            source_episodes: f.sources.clone(),
+        }
+    }
+}
+
+/// The rows a view was built from. Holding the Arcs keeps them alive, so `ptr_eq` cannot be
+/// fooled by a freed allocation being reused.
+type ViewStamp = [Arc<Vec<RecordBatch>>; 3];
+type CachedView = (ViewStamp, Arc<View>);
+
 pub struct Store {
     catalog: Arc<dyn Catalog>,
     cache: Arc<Cache>,
     max_staleness: Duration,
+    views: Mutex<HashMap<(String, String), CachedView>>,
 }
 
 impl Store {
@@ -275,6 +388,7 @@ impl Store {
             catalog,
             cache: Arc::default(),
             max_staleness: Duration::from_millis(ms),
+            views: Mutex::default(),
         }
     }
 
@@ -645,54 +759,92 @@ impl Store {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
+        let view = self.view(scope, branch).await?;
+        Ok((0..view.facts.len())
+            .filter(|&i| view.visible(i, who, valid_at))
+            .map(|i| view.fact(i))
+            .collect())
+    }
+
+    /// Fact-key lookup: the facts for one (entity, predicate) the principal may see, optionally
+    /// as of a valid time. Served from a per-snapshot key index, not a scan.
+    pub async fn lookup(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        who: &Principal,
+        entity: &str,
+        predicate: &str,
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Fact>> {
+        let view = self.view(scope, branch).await?;
+        let key = (entity.to_string(), predicate.to_string());
+        Ok(view
+            .by_key
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|&&i| view.visible(i, who, valid_at))
+            .map(|&i| view.fact(i))
+            .collect())
+    }
+
+    /// Facts with a given (predicate, value) the principal may see: the reverse key, used for
+    /// aggregation ("who is in team X") without a scan.
+    pub async fn lookup_value(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        who: &Principal,
+        predicate: &str,
+        value: &str,
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Fact>> {
+        let view = self.view(scope, branch).await?;
+        let key = (predicate.to_string(), value.to_string());
+        Ok(view
+            .by_value
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|&&i| view.visible(i, who, valid_at))
+            .map(|&i| view.fact(i))
+            .collect())
+    }
+
+    /// The committed set, episode ACLs and fact key indexes for one branch, rebuilt only when
+    /// one of the three tables' cached rows change.
+    async fn view(&self, scope: &Scope, branch: &str) -> Result<Arc<View>> {
         let ns = scope.namespace();
         let (ledger, episodes, facts) = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
             self.rows(&ns, EPISODES),
             self.rows(&ns, FACTS)
         )?;
-        let committed = Ledger::from_batches(&ledger.rows, &ns).visible(branch);
-        let acls = Self::episode_acls(&episodes.rows, &committed);
-        let visible = |id: &String| acls.get(id).is_some_and(|acl| who.can_see(acl));
-
-        let mut out = vec![];
-        for b in facts.rows.iter() {
-            let commit = strings(b, "commit_id");
-            let (fid, ent, pred, val, src) = (
-                strings(b, "fact_id"),
-                strings(b, "entity"),
-                strings(b, "predicate"),
-                strings(b, "value"),
-                strings(b, "source_episodes"),
-            );
-            let from = timestamps(b, "valid_from");
-            let to = timestamps(b, "valid_to");
-            for i in 0..b.num_rows() {
-                if !committed.contains(&commit[i]) {
-                    continue;
-                }
-                if let Some(t) = valid_at
-                    && (from[i].unwrap_or(i64::MIN) > t || to[i].is_some_and(|end| end <= t))
-                {
-                    continue;
-                }
-                let sources = split_list(&src[i]);
-                // Fail closed: a fact with no source episode has no access set to inherit.
-                if sources.is_empty() || !sources.iter().all(visible) {
-                    continue;
-                }
-                out.push(Fact {
-                    fact_id: fid[i].clone(),
-                    entity: ent[i].clone(),
-                    predicate: pred[i].clone(),
-                    value: val[i].clone(),
-                    valid_from: from[i].unwrap_or_default(),
-                    valid_to: to[i],
-                    source_episodes: sources,
-                });
-            }
+        let stamp: ViewStamp = [
+            ledger.rows.clone(),
+            episodes.rows.clone(),
+            facts.rows.clone(),
+        ];
+        let key = (ns.clone(), branch.to_string());
+        if let Some((s, v)) = self.views.lock().unwrap().get(&key)
+            && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Ok(v.clone());
         }
-        Ok(out)
+        let branch = branch.to_string();
+        let view = tokio::task::spawn_blocking(move || {
+            let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
+            let acls = Self::episode_acls(&episodes.rows, &committed);
+            View::build(committed, acls, &facts.rows)
+        })
+        .await?;
+        let view = Arc::new(view);
+        self.views
+            .lock()
+            .unwrap()
+            .insert(key, (stamp, view.clone()));
+        Ok(view)
     }
 
     /// An episode's body, if it is committed and the principal may see it.

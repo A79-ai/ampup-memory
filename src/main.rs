@@ -1,17 +1,32 @@
 use anyhow::{Result, bail};
-use memstore::{Episode, Fact, Principal, Scope, Store, platform, smoke};
+use memstore::{Episode, Fact, Principal, Scope, Store, corpus, platform, smoke};
 
 const USAGE: &str = "usage: memstore smoke <scope>
        memstore put <scope> <acl,...> <entity> <predicate> <value>
        memstore ingest <scope> <source> <acl,...> <body>   (acl entries: *, user:<id>, group:<id>)
        memstore get <scope> <user> [group,...]
        memstore bench <scope> [reads] [gap_ms]   (read latency, then write-to-visible freshness)
+       memstore gen <seed> <episodes> <dir|->   (corpus + gold questions; `-` only counts and hashes)
+       memstore load <dir> [episodes-per-commit]
+       memstore eval <dir>
+       memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Generating a corpus needs no catalog.
+    if let ["verify-corpus", dir] = args.as_slice() {
+        println!("{}", corpus::verify(std::path::Path::new(dir))?);
+        return Ok(());
+    }
+    if let ["gen", seed, n, dir] = args.as_slice() {
+        let dir = (*dir != "-").then(|| std::path::Path::new(dir));
+        let m = corpus::write(seed.parse()?, n.parse()?, dir)?;
+        println!("{}", serde_json::to_string_pretty(&m)?);
+        return Ok(());
+    }
     let store = Store::new(platform::catalog_from_env().await?);
     match args.as_slice() {
         ["smoke", scope] => println!("{}", smoke(&store, &Scope::parse(scope)?).await?),
@@ -93,6 +108,19 @@ async fn main() -> Result<()> {
                 "3 commits took {wrote:?} ms (first is cold); last visible to another warm reader {} ms after commit",
                 t.elapsed().as_millis()
             );
+        }
+        ["load", dir, rest @ ..] => {
+            let batch = rest.first().map_or(Ok(5000), |b| b.parse())?;
+            println!(
+                "{}",
+                corpus::load(&store, std::path::Path::new(dir), batch).await?
+            );
+        }
+        ["eval", dir] => {
+            let r = corpus::eval(&store, std::path::Path::new(dir)).await?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            let wrong: usize = r.by_category.values().map(|(ok, n)| n - ok).sum();
+            anyhow::ensure!(wrong == 0, "{wrong} gold questions answered wrong");
         }
         _ => bail!("{USAGE}"),
     }
