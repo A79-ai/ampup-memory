@@ -99,6 +99,40 @@ async fn open(scope: &Scope) -> Result<Option<Dataset>> {
     }
 }
 
+/// An open index and the file keys it holds, reused across searches until it is older than
+/// the store's staleness window. Re-reading the key column costs O(rows) per search otherwise.
+struct OpenIndex {
+    opened: std::time::Instant,
+    ds: Dataset,
+    held: Arc<HashSet<String>>,
+}
+
+static OPEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<OpenIndex>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+async fn open_cached(
+    scope: &Scope,
+    max_age: std::time::Duration,
+) -> Result<Option<Arc<OpenIndex>>> {
+    let uri = index_uri(scope);
+    if let Some(o) = OPEN.lock().unwrap().get(&uri)
+        && o.opened.elapsed() < max_age
+    {
+        return Ok(Some(o.clone()));
+    }
+    let Some(ds) = open(scope).await? else {
+        return Ok(None);
+    };
+    let held = Arc::new(covered(&ds).await?);
+    let o = Arc::new(OpenIndex {
+        opened: std::time::Instant::now(),
+        ds,
+        held,
+    });
+    OPEN.lock().unwrap().insert(uri, o.clone());
+    Ok(Some(o))
+}
+
 /// File keys the index holds rows for.
 async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
     let batches: Vec<RecordBatch> = ds
@@ -172,6 +206,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         true,
     )
     .await?;
+    OPEN.lock().unwrap().remove(&index_uri(scope));
     Ok((n_rows, files.len()))
 }
 
@@ -224,15 +259,13 @@ pub async fn search(
         });
     };
 
-    let ds = open(scope).await?;
-    let held = match &ds {
-        Some(d) => covered(d).await?,
-        None => HashSet::new(),
-    };
+    let index = open_cached(scope, store.max_staleness()).await?;
+    let held = index.as_ref().map(|o| o.held.clone()).unwrap_or_default();
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
     let (current, tail) = store.fact_files(scope, &held).await?;
-    if let Some(ds) = &ds {
+    if let Some(o) = &index {
+        let ds = &o.ds;
         {
             // Over-fetch: visibility filtering happens after ranking.
             let mut scan = ds.scan();

@@ -765,9 +765,15 @@ pub struct EvalReport {
 
 /// Answer every gold question through the fact-key API, as the question's principal, and
 /// compare with ground truth. No language model is involved: questions carry their key path.
-pub async fn eval(store: &crate::Store, dir: &std::path::Path) -> Result<EvalReport> {
+pub async fn eval(
+    store: &crate::Store,
+    dir: &std::path::Path,
+    only_scope: Option<&str>,
+) -> Result<EvalReport> {
     use crate::{MAIN, Principal, Scope};
-    let questions: Vec<GenQuestion> = read_jsonl(&dir.join("questions.jsonl"))?;
+    let mut questions: Vec<GenQuestion> = read_jsonl(&dir.join("questions.jsonl"))?;
+    // With a partial load, ask only what that scope can answer.
+    questions.retain(|q| only_scope.is_none_or(|s| q.scope == s));
     let mut report = EvalReport::default();
     let mut ms = vec![];
     let org = Scope::Org;

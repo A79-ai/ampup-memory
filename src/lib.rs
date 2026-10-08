@@ -17,7 +17,7 @@ use arrow_array::{
     types::TimestampMicrosecondType,
 };
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::scan::FileScanTask;
 use iceberg::spec::{DataFileFormat, FormatVersion, NestedField, PrimitiveType, Schema, Type};
@@ -466,6 +466,10 @@ impl Store {
         refresh(&*self.catalog, &self.cache, ns, name).await
     }
 
+    pub(crate) fn max_staleness(&self) -> Duration {
+        self.max_staleness
+    }
+
     fn invalidate(&self, ns: &str, name: &str) {
         if let Some(e) = self
             .cache
@@ -689,15 +693,21 @@ impl Store {
     async fn write_episodes(&self, ns: &str, commit_id: &str, episodes: &[Episode]) -> Result<()> {
         if !episodes.is_empty() {
             let table = self.write_target(ns, EPISODES).await?;
-            // Same body, same path: rewriting it is idempotent.
-            futures::future::try_join_all(episodes.iter().map(|e| async {
-                table
-                    .file_io()
-                    .new_output(body_path(&table, &e.episode_id))?
-                    .write(Bytes::from(e.body.clone()))
-                    .await
-                    .with_context(|| format!("write body of episode {}", e.episode_id))
+            // Same body, same path: rewriting it is idempotent. Bounded concurrency: a large
+            // batch must not open thousands of connections to the object store at once.
+            futures::stream::iter(episodes.iter().map(|e| {
+                let table = &table;
+                async move {
+                    table
+                        .file_io()
+                        .new_output(body_path(table, &e.episode_id))?
+                        .write(Bytes::from(e.body.clone()))
+                        .await
+                        .with_context(|| format!("write body of episode {}", e.episode_id))
+                }
             }))
+            .buffer_unordered(64)
+            .try_collect::<Vec<_>>()
             .await?;
             let n = episodes.len();
             let col = |f: fn(&Episode) -> String| -> ArrayRef {

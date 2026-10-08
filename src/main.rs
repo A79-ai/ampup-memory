@@ -8,7 +8,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore bench <scope> [reads] [gap_ms]   (read latency, then write-to-visible freshness)
        memstore gen <seed> <episodes> <dir|->   (corpus + gold questions; `-` only counts and hashes)
        memstore load <dir> [episodes-per-commit] [only-scope]
-       memstore eval <dir>
+       memstore eval <dir> [only-scope]
        memstore index <scope>   (bring the scope's Lance search index up to date)
        memstore search <scope> <user> <query...>
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
@@ -158,8 +158,8 @@ async fn main() -> Result<()> {
                 .await?
             );
         }
-        ["eval", dir] => {
-            let r = corpus::eval(&store, std::path::Path::new(dir)).await?;
+        ["eval", dir, rest @ ..] => {
+            let r = corpus::eval(&store, std::path::Path::new(dir), rest.first().copied()).await?;
             println!("{}", serde_json::to_string_pretty(&r)?);
             let wrong: usize = r.by_category.values().map(|(ok, n)| n - ok).sum();
             anyhow::ensure!(wrong == 0, "{wrong} gold questions answered wrong");
