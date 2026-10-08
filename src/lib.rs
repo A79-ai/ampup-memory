@@ -210,6 +210,19 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
+        for e in episodes {
+            for a in &e.acl {
+                validate_acl_entry(a)?;
+            }
+        }
+        for f in facts {
+            for id in &f.source_episodes {
+                anyhow::ensure!(
+                    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "source episode id must be a sha256 hex digest, got {id:?}"
+                );
+            }
+        }
         let commit_id = uuid::Uuid::new_v4().to_string();
         let ns = scope.namespace();
         if !episodes.is_empty() {
@@ -276,8 +289,8 @@ impl Store {
     }
 
     /// Facts the principal may see in a scope, optionally as of a valid time.
-    /// A fact is visible only if the principal can see every one of its source episodes (D-6);
-    /// a fact citing an episode that is not committed is hidden (FR-23).
+    /// A fact is visible only if it cites at least one source episode and the principal can
+    /// see every one of them (D-6); a fact citing an uncommitted episode is hidden (FR-23).
     pub async fn read(
         &self,
         scope: &Scope,
@@ -311,7 +324,8 @@ impl Store {
                     continue;
                 }
                 let sources = split_list(&src[i]);
-                if !sources.iter().all(visible) {
+                // Fail closed: a fact with no source episode has no access set to inherit.
+                if sources.is_empty() || !sources.iter().all(visible) {
                     continue;
                 }
                 out.push(Fact {
@@ -620,6 +634,26 @@ fn body_path(episodes: &Table, episode_id: &str) -> String {
         episodes.metadata().location().trim_end_matches('/'),
         episode_id
     )
+}
+
+/// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
+fn validate_acl_entry(a: &str) -> Result<()> {
+    let ok_id = |id: &str| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.@".contains(&b))
+    };
+    let ok = a == "*"
+        || match a.split_once(':') {
+            Some(("user" | "group", id)) => ok_id(id),
+            _ => false,
+        };
+    anyhow::ensure!(
+        ok,
+        "invalid ACL entry {a:?}: expected *, user:<id> or group:<id>"
+    );
+    Ok(())
 }
 
 fn split_list(s: &str) -> Vec<String> {

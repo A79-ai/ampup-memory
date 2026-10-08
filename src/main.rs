@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use memstore::{Episode, Fact, Principal, Scope, Store, platform, smoke};
 
 const USAGE: &str = "usage: memstore smoke <scope>
-       memstore put <scope> <entity> <predicate> <value>
+       memstore put <scope> <acl,...> <entity> <predicate> <value>
        memstore ingest <scope> <source> <acl,...> <body>   (acl entries: *, user:<id>, group:<id>)
        memstore get <scope> <user> [group,...]
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
@@ -14,12 +14,15 @@ async fn main() -> Result<()> {
     let store = Store::new(platform::catalog_from_env().await?);
     match args.as_slice() {
         ["smoke", scope] => println!("{}", smoke(&store, &Scope::parse(scope)?).await?),
-        ["put", scope, entity, predicate, value] => {
+        ["put", scope, acl, entity, predicate, value] => {
+            // A claim is recorded as its own episode, so the fact has an access set (D-6, D-8).
             let scope = Scope::parse(scope)?;
             store.ensure_scope(&scope).await?;
-            let id = store
-                .commit(&scope, "cli", &[], &[Fact::new(entity, predicate, value)])
-                .await?;
+            let acl: Vec<&str> = acl.split(',').collect();
+            let claim = format!("cli claim: {entity} {predicate} {value}");
+            let ep = Episode::new("cli", claim.as_bytes(), &acl);
+            let fact = Fact::new(entity, predicate, value).from_episodes(&[&ep]);
+            let id = store.commit(&scope, "cli", &[ep], &[fact]).await?;
             println!("committed {id}");
         }
         ["ingest", scope, source, acl, body] => {
