@@ -1,0 +1,110 @@
+//! Platform adapters (spec seams A-1..A-3). Every platform speaks the Iceberg REST catalog
+//! protocol, so an adapter is only the catalog address, auth and storage props.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+use iceberg::{Catalog, CatalogBuilder};
+use iceberg_catalog_rest::RestCatalogBuilder;
+use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFactory};
+
+/// Build the catalog named by `MEMSTORE_PLATFORM` (gcp | snowflake | rest | local).
+pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
+    let platform = env("MEMSTORE_PLATFORM")?;
+    if platform == "local" {
+        return local(&env("MEMSTORE_WAREHOUSE")?).await;
+    }
+    let props = match platform.as_str() {
+        "gcp" => gcp_props(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?)?,
+        "snowflake" => snowflake_props(
+            &env("SNOWFLAKE_ACCOUNT")?,
+            &env("SNOWFLAKE_DATABASE")?,
+            &env("SNOWFLAKE_ROLE")?,
+            &env("SNOWFLAKE_PAT")?,
+        ),
+        "rest" => HashMap::from([
+            ("uri".into(), env("MEMSTORE_REST_URI")?),
+            ("warehouse".into(), env("MEMSTORE_WAREHOUSE")?),
+        ]),
+        other => bail!("unknown MEMSTORE_PLATFORM {other}"),
+    };
+    let catalog = RestCatalogBuilder::default()
+        .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()))
+        .load(platform, props)
+        .await?;
+    Ok(Arc::new(catalog))
+}
+
+/// GCP: BigLake metastore Iceberg REST catalog over a Cloud Storage bucket (end-user credentials).
+pub fn gcp_props(project: &str, bucket: &str) -> Result<HashMap<String, String>> {
+    let token = gcp_token()?;
+    Ok(HashMap::from([
+        (
+            "uri".into(),
+            "https://biglake.googleapis.com/iceberg/v1/restcatalog".into(),
+        ),
+        ("warehouse".into(), format!("gs://{bucket}")),
+        ("token".into(), token.clone()),
+        ("header.x-goog-user-project".into(), project.into()),
+        (iceberg::io::GCS_TOKEN.into(), token),
+    ]))
+}
+
+/// Snowflake: Horizon Catalog Iceberg REST endpoint. The PAT is exchanged for a session token
+/// scoped to one role, and storage credentials are vended per table.
+pub fn snowflake_props(
+    account: &str,
+    database: &str,
+    role: &str,
+    pat: &str,
+) -> HashMap<String, String> {
+    HashMap::from([
+        (
+            "uri".into(),
+            format!("https://{account}.snowflakecomputing.com/polaris/api/catalog"),
+        ),
+        ("warehouse".into(), database.into()),
+        ("credential".into(), pat.into()),
+        ("scope".into(), format!("session:role:{role}")),
+        (
+            "header.X-Iceberg-Access-Delegation".into(),
+            "vended-credentials".into(),
+        ),
+    ])
+}
+
+/// Local filesystem catalog for tests and development.
+pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(OpenDalStorageFactory::Fs))
+        .load(
+            "local",
+            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.into(), warehouse.into())]),
+        )
+        .await?;
+    Ok(Arc::new(catalog))
+}
+
+// ponytail: shells out to gcloud and never refreshes (1h token). Swap for workload identity
+// via the metadata server when the engine runs on GKE/Cloud Run.
+fn gcp_token() -> Result<String> {
+    if let Ok(t) = std::env::var("GCP_ACCESS_TOKEN") {
+        return Ok(t);
+    }
+    let out = std::process::Command::new("gcloud")
+        .args(["auth", "application-default", "print-access-token"])
+        .output()
+        .context("run gcloud for an access token")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "gcloud: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?.trim().to_string())
+}
+
+fn env(k: &str) -> Result<String> {
+    std::env::var(k).with_context(|| format!("{k} is not set"))
+}

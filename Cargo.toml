@@ -1,0 +1,20 @@
+[package]
+name = "memstore"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+arrow-array = "58"
+arrow-schema = "58"
+chrono = "0.4.45"
+futures = "0.3.34"
+iceberg = "0.10.1"
+iceberg-catalog-rest = "0.10.1"
+iceberg-storage-opendal = { version = "0.10.1", features = ["opendal-gcs", "opendal-azdls", "opendal-fs", "opendal-s3"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1.53.2", features = ["full"] }
+uuid = { version = "1.27.0", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
