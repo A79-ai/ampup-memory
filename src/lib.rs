@@ -309,6 +309,8 @@ impl Vis {
     }
 }
 
+type Plan = (Instant, Table, Vec<FileScanTask>);
+type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
 type CachedVis = ([Arc<Vec<RecordBatch>>; 2], Arc<Vis>);
 
 pub struct Store {
@@ -317,9 +319,12 @@ pub struct Store {
     max_staleness: Duration,
     /// Per scope: facts table metadata and its planned data files, for at most the staleness
     /// window, so key lookups don't reload the catalog each time.
-    plans: Mutex<HashMap<String, (Instant, Table, Vec<FileScanTask>)>>,
+    plans: Mutex<HashMap<String, Plan>>,
+    /// Per scope: bumped by each own write to facts, so a plan loaded before the write can't
+    /// be cached after it (read-your-writes for lookups).
+    plan_generation: Mutex<HashMap<String, u64>>,
     /// Per scope: decoded facts data files not covered by the search index, by file key.
-    tail: Mutex<HashMap<String, HashMap<String, Arc<Vec<RecordBatch>>>>>,
+    tail: Mutex<HashMap<String, DecodedFiles>>,
     vis: Mutex<HashMap<(String, String), CachedVis>>,
 }
 
@@ -336,6 +341,7 @@ impl Store {
             cache: Arc::default(),
             max_staleness: Duration::from_millis(ms),
             plans: Mutex::default(),
+            plan_generation: Mutex::default(),
             tail: Mutex::default(),
             vis: Mutex::default(),
         }
@@ -379,6 +385,12 @@ impl Store {
 
     fn invalidate(&self, ns: &str, name: &str) {
         if name == FACTS {
+            *self
+                .plan_generation
+                .lock()
+                .unwrap()
+                .entry(ns.into())
+                .or_default() += 1;
             self.plans.lock().unwrap().remove(ns);
         }
         if let Some(e) = self
@@ -722,8 +734,7 @@ impl Store {
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
         let ns = scope.namespace();
-        let (vis, facts) =
-            tokio::try_join!(self.visibility(scope, branch), self.rows(&ns, FACTS))?;
+        let (vis, facts) = tokio::try_join!(self.visibility(scope, branch), self.rows(&ns, FACTS))?;
         Ok(facts
             .rows
             .iter()
@@ -823,6 +834,8 @@ impl Store {
         let (table, tasks) = match planned {
             Some(p) => p,
             None => {
+                let generation = |s: &Self| s.plan_generation.lock().unwrap().get(&ns).copied();
+                let started = generation(self);
                 let table = self.table(&ns, FACTS).await?;
                 let tasks: Vec<FileScanTask> = match table.metadata().current_snapshot() {
                     None => vec![],
@@ -837,10 +850,13 @@ impl Store {
                             .await?
                     }
                 };
-                self.plans
-                    .lock()
-                    .unwrap()
-                    .insert(ns.clone(), (Instant::now(), table.clone(), tasks.clone()));
+                // Our own write landed meanwhile: use this plan once, but don't cache it.
+                if generation(self) == started {
+                    self.plans
+                        .lock()
+                        .unwrap()
+                        .insert(ns.clone(), (Instant::now(), table.clone(), tasks.clone()));
+                }
                 (table, tasks)
             }
         };

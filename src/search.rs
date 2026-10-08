@@ -405,7 +405,9 @@ pub(crate) async fn key_lookup(
         for b in &batches {
             let file = crate::strings(b, "data_file");
             for (i, row) in crate::decode_facts(b, "sources").into_iter().enumerate() {
-                if current.contains(&file[i]) {
+                // Re-check the real fields: a value containing the separator could otherwise
+                // make one key column value collide with another key's.
+                if current.contains(&file[i]) && key.matches(&row.1) {
                     out.push(row);
                 }
             }
