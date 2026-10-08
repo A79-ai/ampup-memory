@@ -757,10 +757,13 @@ impl Store {
                     let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
                     let (id, body) = (e.episode_id.clone(), Bytes::from(e.body.clone()));
                     async move {
-                        io.new_output(path)?
-                            .write(body)
-                            .await
-                            .with_context(|| format!("write body of episode {id}"))
+                        with_retries(|| async {
+                            io.new_output(path.clone())?
+                                .write(body.clone())
+                                .await
+                                .with_context(|| format!("write body of episode {id}"))
+                        })
+                        .await
                     }
                 })
                 .collect();
