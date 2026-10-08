@@ -454,10 +454,10 @@ impl Store {
         let (mut main_changes, mut branch_changes) = (Changes::new(), Changes::new());
         for b in facts.rows.iter() {
             let (commit, ent, pred, val) = (
-                strings(&b, "commit_id"),
-                strings(&b, "entity"),
-                strings(&b, "predicate"),
-                strings(&b, "value"),
+                strings(b, "commit_id"),
+                strings(b, "entity"),
+                strings(b, "predicate"),
+                strings(b, "value"),
             );
             for i in 0..b.num_rows() {
                 let key = (ent[i].clone(), pred[i].clone());
@@ -657,16 +657,16 @@ impl Store {
 
         let mut out = vec![];
         for b in facts.rows.iter() {
-            let commit = strings(&b, "commit_id");
+            let commit = strings(b, "commit_id");
             let (fid, ent, pred, val, src) = (
-                strings(&b, "fact_id"),
-                strings(&b, "entity"),
-                strings(&b, "predicate"),
-                strings(&b, "value"),
-                strings(&b, "source_episodes"),
+                strings(b, "fact_id"),
+                strings(b, "entity"),
+                strings(b, "predicate"),
+                strings(b, "value"),
+                strings(b, "source_episodes"),
             );
-            let from = timestamps(&b, "valid_from");
-            let to = timestamps(&b, "valid_to");
+            let from = timestamps(b, "valid_from");
+            let to = timestamps(b, "valid_to");
             for i in 0..b.num_rows() {
                 if !committed.contains(&commit[i]) {
                     continue;
@@ -731,12 +731,12 @@ impl Ledger {
         let mut rows = vec![];
         for b in batches {
             let (id, branch, sc) = (
-                strings(&b, "commit_id"),
-                strings(&b, "branch"),
-                strings(&b, "scope"),
+                strings(b, "commit_id"),
+                strings(b, "branch"),
+                strings(b, "scope"),
             );
             // Rows written before branches existed have no parents column value.
-            let parents = optional_strings(&b, "parents");
+            let parents = optional_strings(b, "parents");
             for i in 0..b.num_rows() {
                 if sc[i] == ns {
                     rows.push(LedgerRow {
@@ -763,9 +763,9 @@ impl Store {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         for b in batches {
             let (commit, id, acl) = (
-                strings(&b, "commit_id"),
-                strings(&b, "episode_id"),
-                strings(&b, "acl"),
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "acl"),
             );
             for i in 0..b.num_rows() {
                 if committed.contains(&commit[i]) {
