@@ -1,4 +1,4 @@
-use memstore::{Scope, Store, platform, smoke};
+use memstore::{Principal, Scope, Store, platform, smoke};
 
 #[tokio::test]
 async fn ledger_gates_visibility_on_local_catalog() {
@@ -11,5 +11,11 @@ async fn ledger_gates_visibility_on_local_catalog() {
 
     // Scopes are separate namespaces: nothing written to user:u1 shows up in org.
     store.ensure_scope(&Scope::Org).await.unwrap();
-    assert!(store.read(&Scope::Org, None).await.unwrap().is_empty());
+    assert!(
+        store
+            .read(&Scope::Org, &Principal::new("u1", &[]), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

@@ -1,6 +1,7 @@
 //! Adaptive memory store engine: facts live in Iceberg tables in the customer's catalog,
 //! and one ledger table is the commit point (spec v1.1, "Storage and commit model").
-//! A fact row is visible only once the ledger row for its commit has landed.
+//! A row is visible only once the ledger row for its commit has landed, and a fact is
+//! visible to a principal only if they can see every episode it was derived from.
 
 pub mod platform;
 
@@ -12,6 +13,7 @@ use arrow_array::{
     Array, ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, cast::AsArray,
     types::TimestampMicrosecondType,
 };
+use bytes::Bytes;
 use futures::TryStreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{DataFileFormat, FormatVersion, NestedField, PrimitiveType, Schema, Type};
@@ -25,10 +27,12 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
+use sha2::{Digest, Sha256};
 
 pub const SYSTEM_NS: &str = "memory_system";
 const LEDGER: &str = "ledger";
 const FACTS: &str = "facts";
+const EPISODES: &str = "episodes";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +61,61 @@ impl Scope {
     }
 }
 
+/// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none.
+#[derive(Clone, Debug)]
+pub struct Principal {
+    pub user: String,
+    pub groups: Vec<String>,
+}
+
+impl Principal {
+    pub fn new(user: &str, groups: &[&str]) -> Self {
+        Principal {
+            user: user.into(),
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        }
+    }
+
+    /// ACL entries are `*`, `user:<id>` or `group:<id>`.
+    pub fn can_see(&self, acl: &[String]) -> bool {
+        acl.iter().any(|a| match a.split_once(':') {
+            _ if a == "*" => true,
+            Some(("user", u)) => u == self.user,
+            Some(("group", g)) => self.groups.iter().any(|mine| mine == g),
+            _ => false,
+        })
+    }
+}
+
+/// A raw source record (chat, call, CRM row...). Its body is stored once, content-addressed,
+/// in the customer's bucket (D-2); its metadata row lives in the scope's `episodes` table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Episode {
+    /// sha256 of the body, hex.
+    pub episode_id: String,
+    pub source: String,
+    pub occurred_at: i64,
+    /// Who may see this episode at its source; facts inherit it (D-6).
+    pub acl: Vec<String>,
+    pub body: Vec<u8>,
+}
+
+impl Episode {
+    pub fn new(source: &str, body: &[u8], acl: &[&str]) -> Self {
+        let episode_id = Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Episode {
+            episode_id,
+            source: source.into(),
+            occurred_at: now_micros(),
+            acl: acl.iter().map(|a| a.to_string()).collect(),
+            body: body.to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fact {
     pub fact_id: String,
@@ -81,6 +140,11 @@ impl Fact {
             source_episodes: vec![],
         }
     }
+
+    pub fn from_episodes(mut self, episodes: &[&Episode]) -> Self {
+        self.source_episodes = episodes.iter().map(|e| e.episode_id.clone()).collect();
+        self
+    }
 }
 
 pub struct Store {
@@ -92,12 +156,13 @@ impl Store {
         Store { catalog }
     }
 
-    /// Create the system namespace + ledger, and the scope's namespace + facts table, if missing.
+    /// Create the system ledger and the scope's tables if missing.
     pub async fn ensure_scope(&self, scope: &Scope) -> Result<()> {
+        let ns = scope.namespace();
         self.ensure_table(SYSTEM_NS, LEDGER, ledger_schema()?)
             .await?;
-        self.ensure_table(&scope.namespace(), FACTS, facts_schema()?)
-            .await
+        self.ensure_table(&ns, EPISODES, episodes_schema()?).await?;
+        self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
 
     async fn ensure_table(&self, ns: &str, name: &str, schema: Schema) -> Result<()> {
@@ -124,33 +189,73 @@ impl Store {
         Ok(())
     }
 
-    /// Write facts, then append the ledger row. Returns the commit id.
-    pub async fn commit(&self, scope: &Scope, actor: &str, facts: &[Fact]) -> Result<String> {
-        let commit_id = self.write_facts(scope, facts).await?;
+    /// Write episodes and facts, then append the ledger row. Returns the commit id.
+    pub async fn commit(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episodes: &[Episode],
+        facts: &[Fact],
+    ) -> Result<String> {
+        let commit_id = self.write_pending(scope, episodes, facts).await?;
         self.append_ledger(&commit_id, scope, actor).await?;
         Ok(commit_id)
     }
 
-    /// Step 1 of a commit: data rows tagged with a pending commit id. Invisible until step 2.
-    pub async fn write_facts(&self, scope: &Scope, facts: &[Fact]) -> Result<String> {
+    /// Step 1 of a commit: bodies, then rows tagged with a pending commit id.
+    /// Nothing here is visible until step 2 lands.
+    pub async fn write_pending(
+        &self,
+        scope: &Scope,
+        episodes: &[Episode],
+        facts: &[Fact],
+    ) -> Result<String> {
         let commit_id = uuid::Uuid::new_v4().to_string();
-        let table = self.table(&scope.namespace(), FACTS).await?;
-        let n = facts.len();
-        let col = |f: fn(&Fact) -> String| -> ArrayRef {
-            Arc::new(StringArray::from_iter_values(facts.iter().map(f)))
-        };
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from(vec![commit_id.as_str(); n])),
-            col(|f| f.fact_id.clone()),
-            col(|f| f.entity.clone()),
-            col(|f| f.predicate.clone()),
-            col(|f| f.value.clone()),
-            ts(facts.iter().map(|f| Some(f.valid_from))),
-            ts(facts.iter().map(|f| f.valid_to)),
-            ts(std::iter::repeat_n(Some(now_micros()), n)),
-            col(|f| f.source_episodes.join(",")),
-        ];
-        append(&*self.catalog, &table, columns).await?;
+        let ns = scope.namespace();
+        if !episodes.is_empty() {
+            let table = self.table(&ns, EPISODES).await?;
+            for e in episodes {
+                // Same body, same path: rewriting it is idempotent.
+                table
+                    .file_io()
+                    .new_output(body_path(&table, &e.episode_id))?
+                    .write(Bytes::from(e.body.clone()))
+                    .await
+                    .with_context(|| format!("write body of episode {}", e.episode_id))?;
+            }
+            let n = episodes.len();
+            let col = |f: fn(&Episode) -> String| -> ArrayRef {
+                Arc::new(StringArray::from_iter_values(episodes.iter().map(f)))
+            };
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(StringArray::from(vec![commit_id.as_str(); n])),
+                col(|e| e.episode_id.clone()),
+                col(|e| e.source.clone()),
+                ts(episodes.iter().map(|e| Some(e.occurred_at))),
+                ts(std::iter::repeat_n(Some(now_micros()), n)),
+                col(|e| e.acl.join(",")),
+            ];
+            append(&*self.catalog, &table, columns).await?;
+        }
+        if !facts.is_empty() {
+            let table = self.table(&ns, FACTS).await?;
+            let n = facts.len();
+            let col = |f: fn(&Fact) -> String| -> ArrayRef {
+                Arc::new(StringArray::from_iter_values(facts.iter().map(f)))
+            };
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(StringArray::from(vec![commit_id.as_str(); n])),
+                col(|f| f.fact_id.clone()),
+                col(|f| f.entity.clone()),
+                col(|f| f.predicate.clone()),
+                col(|f| f.value.clone()),
+                ts(facts.iter().map(|f| Some(f.valid_from))),
+                ts(facts.iter().map(|f| f.valid_to)),
+                ts(std::iter::repeat_n(Some(now_micros()), n)),
+                col(|f| f.source_episodes.join(",")),
+            ];
+            append(&*self.catalog, &table, columns).await?;
+        }
         Ok(commit_id)
     }
 
@@ -170,22 +275,19 @@ impl Store {
         append(&*self.catalog, &table, columns).await
     }
 
-    /// Facts in a scope visible through the ledger, optionally as of a valid time.
-    pub async fn read(&self, scope: &Scope, valid_at: Option<i64>) -> Result<Vec<Fact>> {
+    /// Facts the principal may see in a scope, optionally as of a valid time.
+    /// A fact is visible only if the principal can see every one of its source episodes (D-6);
+    /// a fact citing an episode that is not committed is hidden (FR-23).
+    pub async fn read(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Fact>> {
         let ns = scope.namespace();
-        let committed: HashSet<String> = scan(&self.table(SYSTEM_NS, LEDGER).await?)
-            .await?
-            .iter()
-            .flat_map(|b| {
-                let ids = strings(b, "commit_id");
-                let scopes = strings(b, "scope");
-                ids.into_iter()
-                    .zip(scopes)
-                    .filter(|(_, s)| *s == ns)
-                    .map(|(id, _)| id)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let committed = self.committed(&ns).await?;
+        let acls = self.episode_acls(&ns, &committed).await?;
+        let visible = |id: &String| acls.get(id).is_some_and(|acl| who.can_see(acl));
 
         let mut out = vec![];
         for b in scan(&self.table(&ns, FACTS).await?).await? {
@@ -208,6 +310,10 @@ impl Store {
                 {
                     continue;
                 }
+                let sources = split_list(&src[i]);
+                if !sources.iter().all(visible) {
+                    continue;
+                }
                 out.push(Fact {
                     fact_id: fid[i].clone(),
                     entity: ent[i].clone(),
@@ -215,12 +321,73 @@ impl Store {
                     value: val[i].clone(),
                     valid_from: from[i].unwrap_or_default(),
                     valid_to: to[i],
-                    source_episodes: src[i]
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect(),
+                    source_episodes: sources,
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    /// An episode's body, if it is committed and the principal may see it.
+    pub async fn episode_body(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        episode_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let ns = scope.namespace();
+        let committed = self.committed(&ns).await?;
+        let acls = self.episode_acls(&ns, &committed).await?;
+        if !acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
+            return Ok(None);
+        }
+        let table = self.table(&ns, EPISODES).await?;
+        let body = table
+            .file_io()
+            .new_input(body_path(&table, episode_id))?
+            .read()
+            .await?;
+        Ok(Some(body.to_vec()))
+    }
+
+    /// Commit ids in the ledger for one scope's namespace.
+    async fn committed(&self, ns: &str) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        for b in scan(&self.table(SYSTEM_NS, LEDGER).await?).await? {
+            for (id, s) in strings(&b, "commit_id")
+                .into_iter()
+                .zip(strings(&b, "scope"))
+            {
+                if s == ns {
+                    out.insert(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// ACL per committed episode. An episode ingested again with a new ACL (its source
+    /// permissions changed) is visible to the union of its committed ACLs.
+    // ponytail: union, not latest-wins. A revoked source permission needs latest-wins by
+    // recorded_at; do that with the permission-fidelity check (M7 check=source-acl).
+    async fn episode_acls(
+        &self,
+        ns: &str,
+        committed: &HashSet<String>,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for b in scan(&self.table(ns, EPISODES).await?).await? {
+            let (commit, id, acl) = (
+                strings(&b, "commit_id"),
+                strings(&b, "episode_id"),
+                strings(&b, "acl"),
+            );
+            for i in 0..b.num_rows() {
+                if committed.contains(&commit[i]) {
+                    out.entry(id[i].clone())
+                        .or_default()
+                        .extend(split_list(&acl[i]));
+                }
             }
         }
         Ok(out)
@@ -235,40 +402,106 @@ impl Store {
     }
 }
 
-/// End-to-end check of the commit model, run unchanged against any catalog.
-/// Returns a human-readable report; errors on the first broken invariant.
+/// End-to-end check of the commit model and episode-derived visibility, run unchanged
+/// against any catalog. Returns a report; errors on the first broken invariant.
 pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
+    use anyhow::ensure;
     store.ensure_scope(scope).await?;
-    let fact = Fact::new("acme", "renewal_date", "2026-12-01");
+    let tag = uuid::Uuid::new_v4().to_string();
+    let chat = Episode::new(
+        "chat",
+        format!("[{tag}] Acme moved renewal to Dec 1").as_bytes(),
+        &["user:riley"],
+    );
+    let crm = Episode::new(
+        "crm",
+        format!("[{tag}] Acme ARR 1.2M").as_bytes(),
+        &["group:sales"],
+    );
+    ensure!(
+        Episode::new("chat", &chat.body, &[]).episode_id == chat.episode_id,
+        "episode ids are not content-addressed"
+    );
+    let renewal = Fact::new("acme", "renewal_date", "2026-12-01").from_episodes(&[&chat]);
+    let arr = Fact::new("acme", "arr_at_renewal", "1.2M").from_episodes(&[&chat, &crm]);
     let commit_id = store
-        .commit(scope, "smoke", std::slice::from_ref(&fact))
+        .commit(
+            scope,
+            "smoke",
+            &[chat.clone(), crm.clone()],
+            &[renewal.clone(), arr.clone()],
+        )
         .await?;
 
     // A crash between the data write and the ledger append must leave nothing visible.
     let orphan = Fact::new("acme", "renewal_date", "ORPHAN-never-committed");
+    let orphan_ep = Episode::new("chat", format!("[{tag}] orphan").as_bytes(), &["*"]);
     store
-        .write_facts(scope, std::slice::from_ref(&orphan))
+        .write_pending(
+            scope,
+            std::slice::from_ref(&orphan_ep),
+            std::slice::from_ref(&orphan),
+        )
         .await?;
 
-    let facts = store.read(scope, None).await?;
-    anyhow::ensure!(
-        facts.iter().any(|f| f.fact_id == fact.fact_id),
-        "committed fact {} not visible",
-        fact.fact_id
+    let ids =
+        |facts: Vec<Fact>| -> HashSet<String> { facts.into_iter().map(|f| f.fact_id).collect() };
+    let riley = Principal::new("riley", &[]);
+    let riley_sales = Principal::new("riley", &["sales"]);
+    let bob = Principal::new("bob", &["eng"]);
+
+    let seen = ids(store.read(scope, &riley, None).await?);
+    ensure!(
+        seen.contains(&renewal.fact_id),
+        "committed fact not visible to its reader"
     );
-    anyhow::ensure!(
-        !facts.iter().any(|f| f.fact_id == orphan.fact_id),
-        "uncommitted fact {} is visible",
-        orphan.fact_id
+    ensure!(
+        !seen.contains(&orphan.fact_id),
+        "uncommitted fact is visible"
     );
-    let before = store.read(scope, Some(fact.valid_from - 1)).await?;
-    anyhow::ensure!(
-        !before.iter().any(|f| f.fact_id == fact.fact_id),
+    ensure!(
+        !seen.contains(&arr.fact_id),
+        "fact visible without access to all its source episodes"
+    );
+    let seen = ids(store.read(scope, &riley_sales, None).await?);
+    ensure!(
+        seen.contains(&renewal.fact_id) && seen.contains(&arr.fact_id),
+        "fact hidden from a principal who can see all its sources"
+    );
+    let seen = ids(store.read(scope, &bob, None).await?);
+    ensure!(
+        !seen.contains(&renewal.fact_id) && !seen.contains(&arr.fact_id),
+        "facts leaked to a principal without access to their sources"
+    );
+    let before = ids(store
+        .read(scope, &riley, Some(renewal.valid_from - 1))
+        .await?);
+    ensure!(
+        !before.contains(&renewal.fact_id),
         "fact visible before its valid_from"
     );
+
+    ensure!(
+        store.episode_body(scope, &riley, &chat.episode_id).await? == Some(chat.body.clone()),
+        "episode body did not round-trip"
+    );
+    ensure!(
+        store
+            .episode_body(scope, &bob, &chat.episode_id)
+            .await?
+            .is_none(),
+        "episode body leaked to a principal outside its ACL"
+    );
+    ensure!(
+        store
+            .episode_body(scope, &riley, &orphan_ep.episode_id)
+            .await?
+            .is_none(),
+        "uncommitted episode body is readable"
+    );
     Ok(format!(
-        "ok: commit {commit_id} visible, orphan hidden, as-of respected ({} facts in {})",
-        facts.len(),
+        "ok: commit {commit_id} in {}: orphan hidden, as-of respected, source-episode visibility \
+         enforced for 3 principals, bodies content-addressed and ACL-gated",
         scope.namespace()
     ))
 }
@@ -280,6 +513,17 @@ fn ledger_schema() -> Result<Schema> {
         ("actor", true, PrimitiveType::String),
         ("scope", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn episodes_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("episode_id", true, PrimitiveType::String),
+        ("source", true, PrimitiveType::String),
+        ("occurred_at", true, PrimitiveType::Timestamptz),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+        ("acl", true, PrimitiveType::String),
     ])
 }
 
@@ -365,6 +609,23 @@ fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
         .as_primitive::<TimestampMicrosecondType>();
     (0..a.len())
         .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+        .collect()
+}
+
+/// Episode bodies sit under the episodes table's own location, so storage credentials
+/// vended per table (Snowflake Horizon) cover them.
+fn body_path(episodes: &Table, episode_id: &str) -> String {
+    format!(
+        "{}/bodies/{}",
+        episodes.metadata().location().trim_end_matches('/'),
+        episode_id
+    )
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .filter(|x| !x.is_empty())
+        .map(String::from)
         .collect()
 }
 
