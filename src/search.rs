@@ -1,5 +1,7 @@
-//! Lexical search over facts (spec A-4): a Lance dataset with a BM25 inverted index, kept next
-//! to the data and rebuildable from the facts table at any time (design rule 3).
+//! The derived index over facts (spec A-4): one Lance dataset per scope, kept next to the data
+//! and rebuildable from the facts table at any time (design rule 3). It carries a BM25
+//! inverted index for lexical search and BTree scalar indexes for fact-key lookups, so
+//! neither needs the scope's facts in memory.
 //!
 //! The index covers whole Iceberg data files, keyed by path plus delete files. Index rows are
 //! trusted only for keys still in the table's current snapshot; every other current file
@@ -13,7 +15,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use arrow_array::{
     Array, ArrayRef, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
-    cast::AsArray, types::Int64Type,
+    cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
@@ -21,11 +23,41 @@ use lance::Dataset;
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
-use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 
 use crate::{Fact, Principal, Scope, Store};
 
 const FTS_INDEX: &str = "facts_text";
+/// Separates the parts of a key column; not expected inside entity, predicate or value.
+const SEP: char = '\u{1f}';
+
+/// A fact key, as stored in the `ekey` / `vkey` columns.
+pub enum Key<'a> {
+    /// (entity, predicate): "what is X's role".
+    Entity(&'a str, &'a str),
+    /// (predicate, value): "who has team = T".
+    Value(&'a str, &'a str),
+}
+
+impl Key<'_> {
+    fn column(&self) -> &'static str {
+        match self {
+            Key::Entity(..) => "ekey",
+            Key::Value(..) => "vkey",
+        }
+    }
+    fn text(&self) -> String {
+        match self {
+            Key::Entity(a, b) | Key::Value(a, b) => format!("{a}{SEP}{b}"),
+        }
+    }
+    fn matches(&self, f: &Fact) -> bool {
+        match self {
+            Key::Entity(e, p) => f.entity == *e && f.predicate == *p,
+            Key::Value(p, v) => f.predicate == *p && f.value == *v,
+        }
+    }
+}
 
 /// Where indexes live: `MEMSTORE_INDEX_URI` (a local path, `gs://…` or `s3://…`), else
 /// `~/.cache/memstore/index`. One Lance dataset per scope.
@@ -37,7 +69,8 @@ pub fn index_uri(scope: &Scope) -> String {
         )
     });
     format!(
-        "{}/{}/facts.lance",
+        // v2 added the key columns; an older index is simply ignored and rebuilt.
+        "{}/{}/facts-v2.lance",
         base.trim_end_matches('/'),
         scope.namespace()
     )
@@ -57,6 +90,8 @@ fn lance_schema() -> Arc<Schema> {
         Field::new("valid_to", DataType::Int64, true),
         s("sources"),
         s("text"),
+        s("ekey"),
+        s("vkey"),
     ]))
 }
 
@@ -69,8 +104,15 @@ fn fact_text(entity: &str, predicate: &str, value: &str) -> String {
 fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
     let col = |n: &str| crate::strings(b, n);
     let (ent, pred, val) = (col("entity"), col("predicate"), col("value"));
-    let text: Vec<String> = (0..b.num_rows())
+    let n = b.num_rows();
+    let text: Vec<String> = (0..n)
         .map(|i| fact_text(&ent[i], &pred[i], &val[i]))
+        .collect();
+    let ekey: Vec<String> = (0..n)
+        .map(|i| Key::Entity(&ent[i], &pred[i]).text())
+        .collect();
+    let vkey: Vec<String> = (0..n)
+        .map(|i| Key::Value(&pred[i], &val[i]).text())
         .collect();
     let ts = |n: &str| -> ArrayRef { Arc::new(Int64Array::from(crate::timestamps(b, n))) };
     let st = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
@@ -87,6 +129,8 @@ fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
             ts("valid_to"),
             st(col("source_episodes")),
             st(text),
+            st(ekey),
+            st(vkey),
         ],
     )?)
 }
@@ -153,8 +197,8 @@ async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// Bring a scope's index up to date: append the facts table's uncovered data files, then
-/// rebuild the inverted index. Returns (rows added, files added).
+/// Bring a scope's index up to date: drop rows of files no longer current, append the facts
+/// table's uncovered data files, then rebuild the inverted and key indexes. Returns (rows added, files added).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let mut ds = open(scope).await?;
     let held = match &ds {
@@ -206,6 +250,16 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         true,
     )
     .await?;
+    for col in ["ekey", "vkey"] {
+        ds.create_index(
+            &[col],
+            IndexType::BTree,
+            Some(col.into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await?;
+    }
     OPEN.lock().unwrap().remove(&index_uri(scope));
     Ok((n_rows, files.len()))
 }
@@ -288,44 +342,20 @@ pub async fn search(
                 .try_collect()
                 .await?;
             for b in &batches {
-                let s = |n: &str| crate::strings(b, n);
-                let (commit, fid, ent, pred, val, src) = (
-                    s("commit_id"),
-                    s("fact_id"),
-                    s("entity"),
-                    s("predicate"),
-                    s("value"),
-                    s("sources"),
-                );
-                let i64s = |n: &str| {
-                    let a = b.column_by_name(n).unwrap().as_primitive::<Int64Type>();
-                    (0..a.len())
-                        .map(|i| (!a.is_null(i)).then(|| a.value(i)))
-                        .collect::<Vec<_>>()
-                };
-                let (from, to) = (i64s("valid_from"), i64s("valid_to"));
-                let file = s("data_file");
+                let file = crate::strings(b, "data_file");
                 let score = b
                     .column_by_name("_score")
                     .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
-                for i in 0..b.num_rows() {
-                    if !current.contains(&file[i]) {
-                        continue;
+                for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate()
+                {
+                    if current.contains(&file[i]) {
+                        consider(
+                            fact,
+                            &commit,
+                            score.as_ref().map_or(0.0, |s| s.value(i)),
+                            false,
+                        );
                     }
-                    consider(
-                        Fact {
-                            fact_id: fid[i].clone(),
-                            entity: ent[i].clone(),
-                            predicate: pred[i].clone(),
-                            value: val[i].clone(),
-                            valid_from: from[i].unwrap_or_default(),
-                            valid_to: to[i],
-                            source_episodes: crate::split_list(&src[i]),
-                        },
-                        &commit[i],
-                        score.as_ref().map_or(0.0, |s| s.value(i)),
-                        false,
-                    );
                 }
             }
         }
@@ -334,34 +364,8 @@ pub async fn search(
     // The unindexed tail: newer, rewritten or newly-deleted-from data files, scanned directly.
     for (_, rows) in &tail {
         for b in rows.iter() {
-            let s = |n: &str| crate::strings(b, n);
-            let (commit, fid, ent, pred, val, src) = (
-                s("commit_id"),
-                s("fact_id"),
-                s("entity"),
-                s("predicate"),
-                s("value"),
-                s("source_episodes"),
-            );
-            let (from, to) = (
-                crate::timestamps(b, "valid_from"),
-                crate::timestamps(b, "valid_to"),
-            );
-            for i in 0..b.num_rows() {
-                consider(
-                    Fact {
-                        fact_id: fid[i].clone(),
-                        entity: ent[i].clone(),
-                        predicate: pred[i].clone(),
-                        value: val[i].clone(),
-                        valid_from: from[i].unwrap_or_default(),
-                        valid_to: to[i],
-                        source_episodes: crate::split_list(&src[i]),
-                    },
-                    &commit[i],
-                    0.0,
-                    true,
-                );
+            for (commit, fact) in crate::decode_facts(b, "source_episodes") {
+                consider(fact, &commit, 0.0, true);
             }
         }
     }
@@ -374,5 +378,47 @@ pub async fn search(
             .then(a.fact.fact_id.cmp(&b.fact.fact_id))
     });
     out.truncate(k);
+    Ok(out)
+}
+
+/// Every fact row with this key, as (commit id, fact), before visibility filtering: from the
+/// index's BTree key index for files it holds that are still current, and by scanning the
+/// unindexed tail for the rest.
+pub(crate) async fn key_lookup(
+    store: &Store,
+    scope: &Scope,
+    key: Key<'_>,
+) -> Result<Vec<(String, Fact)>> {
+    let index = open_cached(scope, store.max_staleness()).await?;
+    let held = index.as_ref().map(|o| o.held.clone()).unwrap_or_default();
+    let (current, tail) = store.fact_files(scope, &held).await?;
+    let mut out = vec![];
+    if let Some(o) = &index {
+        let literal = key.text().replace('\'', "''");
+        let batches: Vec<RecordBatch> =
+            o.ds.scan()
+                .filter(&format!("{} = '{literal}'", key.column()))?
+                .try_into_stream()
+                .await?
+                .try_collect()
+                .await?;
+        for b in &batches {
+            let file = crate::strings(b, "data_file");
+            for (i, row) in crate::decode_facts(b, "sources").into_iter().enumerate() {
+                if current.contains(&file[i]) {
+                    out.push(row);
+                }
+            }
+        }
+    }
+    for (_, rows) in &tail {
+        for b in rows.iter() {
+            out.extend(
+                crate::decode_facts(b, "source_episodes")
+                    .into_iter()
+                    .filter(|(_, f)| key.matches(f)),
+            );
+        }
+    }
     Ok(out)
 }

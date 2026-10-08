@@ -309,111 +309,17 @@ impl Vis {
     }
 }
 
-/// Decoded fact rows of one snapshot plus the derived visibility state for one branch.
-struct View {
-    vis: Arc<Vis>,
-    facts: Vec<FactRow>,
-    by_key: HashMap<(String, String), Vec<usize>>,
-    by_value: HashMap<(String, String), Vec<usize>>,
-}
-
-struct FactRow {
-    commit_id: String,
-    fact_id: String,
-    entity: String,
-    predicate: String,
-    value: String,
-    valid_from: Option<i64>,
-    valid_to: Option<i64>,
-    sources: Vec<String>,
-}
-
-impl View {
-    fn build(vis: Arc<Vis>, batches: &[RecordBatch]) -> View {
-        let mut facts = vec![];
-        for b in batches {
-            let (commit, fid, ent, pred, val, src) = (
-                strings(b, "commit_id"),
-                strings(b, "fact_id"),
-                strings(b, "entity"),
-                strings(b, "predicate"),
-                strings(b, "value"),
-                strings(b, "source_episodes"),
-            );
-            let (from, to) = (timestamps(b, "valid_from"), timestamps(b, "valid_to"));
-            for i in 0..b.num_rows() {
-                // Rows of uncommitted commits never become visible on this branch's view.
-                if vis.committed.contains(&commit[i]) {
-                    facts.push(FactRow {
-                        commit_id: commit[i].clone(),
-                        fact_id: fid[i].clone(),
-                        entity: ent[i].clone(),
-                        predicate: pred[i].clone(),
-                        value: val[i].clone(),
-                        valid_from: from[i],
-                        valid_to: to[i],
-                        sources: split_list(&src[i]),
-                    });
-                }
-            }
-        }
-        let (mut by_key, mut by_value): (HashMap<_, Vec<usize>>, HashMap<_, Vec<usize>>) =
-            Default::default();
-        for (i, f) in facts.iter().enumerate() {
-            by_key
-                .entry((f.entity.clone(), f.predicate.clone()))
-                .or_default()
-                .push(i);
-            by_value
-                .entry((f.predicate.clone(), f.value.clone()))
-                .or_default()
-                .push(i);
-        }
-        View {
-            vis,
-            facts,
-            by_key,
-            by_value,
-        }
-    }
-
-    fn visible(&self, i: usize, who: &Principal, valid_at: Option<i64>) -> bool {
-        let f = &self.facts[i];
-        self.vis.allows_parts(
-            &f.commit_id,
-            f.valid_from,
-            f.valid_to,
-            &f.sources,
-            who,
-            valid_at,
-        )
-    }
-
-    fn fact(&self, i: usize) -> Fact {
-        let f = &self.facts[i];
-        Fact {
-            fact_id: f.fact_id.clone(),
-            entity: f.entity.clone(),
-            predicate: f.predicate.clone(),
-            value: f.value.clone(),
-            valid_from: f.valid_from.unwrap_or_default(),
-            valid_to: f.valid_to,
-            source_episodes: f.sources.clone(),
-        }
-    }
-}
-
-/// The rows a view was built from. Holding the Arcs keeps them alive, so `ptr_eq` cannot be
-/// fooled by a freed allocation being reused.
-type ViewStamp = [Arc<Vec<RecordBatch>>; 3];
-type CachedView = (ViewStamp, Arc<View>);
 type CachedVis = ([Arc<Vec<RecordBatch>>; 2], Arc<Vis>);
 
 pub struct Store {
     catalog: Arc<dyn Catalog>,
     cache: Arc<Cache>,
     max_staleness: Duration,
-    views: Mutex<HashMap<(String, String), CachedView>>,
+    /// Per scope: facts table metadata and its planned data files, for at most the staleness
+    /// window, so key lookups don't reload the catalog each time.
+    plans: Mutex<HashMap<String, (Instant, Table, Vec<FileScanTask>)>>,
+    /// Per scope: decoded facts data files not covered by the search index, by file key.
+    tail: Mutex<HashMap<String, HashMap<String, Arc<Vec<RecordBatch>>>>>,
     vis: Mutex<HashMap<(String, String), CachedVis>>,
 }
 
@@ -429,7 +335,8 @@ impl Store {
             catalog,
             cache: Arc::default(),
             max_staleness: Duration::from_millis(ms),
-            views: Mutex::default(),
+            plans: Mutex::default(),
+            tail: Mutex::default(),
             vis: Mutex::default(),
         }
     }
@@ -471,6 +378,9 @@ impl Store {
     }
 
     fn invalidate(&self, ns: &str, name: &str) {
+        if name == FACTS {
+            self.plans.lock().unwrap().remove(ns);
+        }
         if let Some(e) = self
             .cache
             .entries
@@ -811,15 +721,21 @@ impl Store {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
-        let view = self.view(scope, branch).await?;
-        Ok((0..view.facts.len())
-            .filter(|&i| view.visible(i, who, valid_at))
-            .map(|i| view.fact(i))
+        let ns = scope.namespace();
+        let (vis, facts) =
+            tokio::try_join!(self.visibility(scope, branch), self.rows(&ns, FACTS))?;
+        Ok(facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .filter(|(commit, f)| vis.allows(commit, f, who, valid_at))
+            .map(|(_, f)| f)
             .collect())
     }
 
     /// Fact-key lookup: the facts for one (entity, predicate) the principal may see, optionally
-    /// as of a valid time. Served from a per-snapshot key index, not a scan.
+    /// as of a valid time. Served by the search index's scalar key index (plus the unindexed
+    /// tail), so it never holds the scope's facts in memory.
     pub async fn lookup(
         &self,
         scope: &Scope,
@@ -829,15 +745,14 @@ impl Store {
         predicate: &str,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
-        let view = self.view(scope, branch).await?;
-        let key = (entity.to_string(), predicate.to_string());
-        Ok(view
-            .by_key
-            .get(&key)
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, branch),
+            search::key_lookup(self, scope, search::Key::Entity(entity, predicate))
+        )?;
+        Ok(rows
             .into_iter()
-            .flatten()
-            .filter(|&&i| view.visible(i, who, valid_at))
-            .map(|&i| view.fact(i))
+            .filter(|(commit, f)| vis.allows(commit, f, who, valid_at))
+            .map(|(_, f)| f)
             .collect())
     }
 
@@ -852,15 +767,14 @@ impl Store {
         value: &str,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
-        let view = self.view(scope, branch).await?;
-        let key = (predicate.to_string(), value.to_string());
-        Ok(view
-            .by_value
-            .get(&key)
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, branch),
+            search::key_lookup(self, scope, search::Key::Value(predicate, value))
+        )?;
+        Ok(rows
             .into_iter()
-            .flatten()
-            .filter(|&&i| view.visible(i, who, valid_at))
-            .map(|&i| view.fact(i))
+            .filter(|(commit, f)| vis.allows(commit, f, who, valid_at))
+            .map(|(_, f)| f)
             .collect())
     }
 
@@ -890,40 +804,66 @@ impl Store {
 
     /// The facts table's current data files, by file key (path plus delete files): the set of
     /// all current keys, and the decoded rows of those not in `skip`. A file that gained row
-    /// deletes gets a new key, so anything derived from its old rows reads as stale.
+    /// deletes gets a new key, so anything derived from its old rows reads as stale. Metadata
+    /// is reused within the staleness window and decoded files are cached until they leave the
+    /// current snapshot or get indexed.
     pub(crate) async fn fact_files(
         &self,
         scope: &Scope,
         skip: &HashSet<String>,
     ) -> Result<(HashSet<String>, Vec<(String, Arc<Vec<RecordBatch>>)>)> {
         let ns = scope.namespace();
-        let key = format!("{ns}.{FACTS}");
-        let cached = self.cache.entries.lock().unwrap().get(&key).cloned();
-        let table = match &cached {
-            Some(e) if e.fetched.is_some_and(|t| t.elapsed() < self.max_staleness) => {
-                e.snap.table.clone()
+        let planned = self
+            .plans
+            .lock()
+            .unwrap()
+            .get(&ns)
+            .filter(|(at, _, _)| at.elapsed() < self.max_staleness)
+            .map(|(_, t, tasks)| (t.clone(), tasks.clone()));
+        let (table, tasks) = match planned {
+            Some(p) => p,
+            None => {
+                let table = self.table(&ns, FACTS).await?;
+                let tasks: Vec<FileScanTask> = match table.metadata().current_snapshot() {
+                    None => vec![],
+                    Some(_) => {
+                        table
+                            .scan()
+                            .select_all()
+                            .build()?
+                            .plan_files()
+                            .await?
+                            .try_collect()
+                            .await?
+                    }
+                };
+                self.plans
+                    .lock()
+                    .unwrap()
+                    .insert(ns.clone(), (Instant::now(), table.clone(), tasks.clone()));
+                (table, tasks)
             }
-            _ => self.table(&ns, FACTS).await?,
         };
-        if table.metadata().current_snapshot().is_none() {
-            return Ok(Default::default());
-        }
-        let tasks: Vec<FileScanTask> = table
-            .scan()
-            .select_all()
-            .build()?
-            .plan_files()
-            .await?
-            .try_collect()
-            .await?;
         let current: HashSet<String> = tasks.iter().map(file_key).collect();
-        let files = cached.map(|e| e.files).unwrap_or_default();
+        let mut cached = self.tail.lock().unwrap().remove(&ns).unwrap_or_default();
+        // The read cache may already hold some of these files decoded.
+        if let Some(e) = self
+            .cache
+            .entries
+            .lock()
+            .unwrap()
+            .get(&format!("{ns}.{FACTS}"))
+        {
+            for (k, b) in &e.files {
+                cached.entry(k.clone()).or_insert_with(|| b.clone());
+            }
+        }
         let reads = tasks
             .into_iter()
             .map(|t| (file_key(&t), t))
             .filter(|(k, _)| !skip.contains(k))
             .map(|(k, task)| {
-                let hit = files.get(&k).cloned();
+                let hit = cached.get(&k).cloned();
                 let table = &table;
                 async move {
                     if let Some(b) = hit {
@@ -932,37 +872,12 @@ impl Store {
                     Ok((k, Arc::new(read_task(table, task).await?)))
                 }
             });
-        Ok((current, futures::future::try_join_all(reads).await?))
-    }
-
-    /// The committed set, episode ACLs and fact key indexes for one branch, rebuilt only when
-    /// one of the three tables' cached rows change.
-    async fn view(&self, scope: &Scope, branch: &str) -> Result<Arc<View>> {
-        let ns = scope.namespace();
-        let (ledger, episodes, facts) = tokio::try_join!(
-            self.rows(SYSTEM_NS, LEDGER),
-            self.rows(&ns, EPISODES),
-            self.rows(&ns, FACTS)
-        )?;
-        let stamp: ViewStamp = [
-            ledger.rows.clone(),
-            episodes.rows.clone(),
-            facts.rows.clone(),
-        ];
-        let key = (ns.clone(), branch.to_string());
-        if let Some((s, v)) = self.views.lock().unwrap().get(&key)
-            && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
-        {
-            return Ok(v.clone());
-        }
-        let vis = self.visibility(scope, branch).await?;
-        let view = tokio::task::spawn_blocking(move || View::build(vis, &facts.rows)).await?;
-        let view = Arc::new(view);
-        self.views
+        let tail = futures::future::try_join_all(reads).await?;
+        self.tail
             .lock()
             .unwrap()
-            .insert(key, (stamp, view.clone()));
-        Ok(view)
+            .insert(ns, tail.iter().cloned().collect());
+        Ok((current, tail))
     }
 
     /// An episode's body, if it is committed and the principal may see it.
@@ -1453,6 +1368,49 @@ fn body_path(episodes: &Table, episode_id: &str) -> String {
         episodes.metadata().location().trim_end_matches('/'),
         episode_id
     )
+}
+
+/// Facts rows of a batch as (commit id, fact). `sources` names the source-episodes column,
+/// which differs between the Iceberg table and the search index.
+pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
+    let s = |n: &str| strings(b, n);
+    let (commit, fid, ent, pred, val, src) = (
+        s("commit_id"),
+        s("fact_id"),
+        s("entity"),
+        s("predicate"),
+        s("value"),
+        s(sources),
+    );
+    let ts = |n: &str| -> Vec<Option<i64>> {
+        let a = b.column_by_name(n).expect(n);
+        match a.data_type() {
+            arrow_schema::DataType::Int64 => {
+                let a = a.as_primitive::<arrow_array::types::Int64Type>();
+                (0..a.len())
+                    .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                    .collect()
+            }
+            _ => timestamps(b, n),
+        }
+    };
+    let (from, to) = (ts("valid_from"), ts("valid_to"));
+    (0..b.num_rows())
+        .map(|i| {
+            (
+                commit[i].clone(),
+                Fact {
+                    fact_id: fid[i].clone(),
+                    entity: ent[i].clone(),
+                    predicate: pred[i].clone(),
+                    value: val[i].clone(),
+                    valid_from: from[i].unwrap_or_default(),
+                    valid_to: to[i],
+                    source_episodes: split_list(&src[i]),
+                },
+            )
+        })
+        .collect()
 }
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
