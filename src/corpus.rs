@@ -685,6 +685,26 @@ pub fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Resul
         .collect()
 }
 
+/// Which scopes a partial load or eval covers: `None` = all; `questions` = org plus every scope
+/// a gold question is asked in (every category answerable without loading thousands of
+/// per-user scopes); anything else = that one scope.
+fn scope_filter(
+    dir: &std::path::Path,
+    only: Option<&str>,
+) -> Result<Option<std::collections::HashSet<String>>> {
+    Ok(match only {
+        None => None,
+        Some("questions") => {
+            let qs: Vec<GenQuestion> = read_jsonl(&dir.join("questions.jsonl"))?;
+            let mut s: std::collections::HashSet<String> =
+                qs.into_iter().map(|q| q.scope).collect();
+            s.insert("org".into());
+            Some(s)
+        }
+        Some(one) => Some([one.to_string()].into()),
+    })
+}
+
 /// Load a corpus into the engine: per scope, `batch` episodes per commit together with the
 /// facts they source. Ground-truth facts stand in for extraction, which is not built yet.
 pub async fn load(
@@ -696,9 +716,10 @@ pub async fn load(
     use crate::{Episode, Fact, Scope};
     let episodes: Vec<GenEpisode> = read_jsonl(&dir.join("episodes.jsonl"))?;
     let facts: Vec<GenFact> = read_jsonl(&dir.join("facts.jsonl"))?;
+    let wanted = scope_filter(dir, only_scope)?;
     let mut by_scope: BTreeMap<String, Vec<GenEpisode>> = BTreeMap::new();
     for e in episodes {
-        if only_scope.is_none_or(|s| s == e.scope) {
+        if wanted.as_ref().is_none_or(|w| w.contains(&e.scope)) {
             by_scope.entry(e.scope.clone()).or_default().push(e);
         }
     }
@@ -773,8 +794,9 @@ pub async fn eval(
 ) -> Result<EvalReport> {
     use crate::{MAIN, Principal, Scope};
     let mut questions: Vec<GenQuestion> = read_jsonl(&dir.join("questions.jsonl"))?;
-    // With a partial load, ask only what that scope can answer.
-    questions.retain(|q| only_scope.is_none_or(|s| q.scope == s));
+    // With a partial load, ask only what the loaded scopes can answer.
+    let wanted = scope_filter(dir, only_scope)?;
+    questions.retain(|q| wanted.as_ref().is_none_or(|w| w.contains(&q.scope)));
     let mut report = EvalReport::default();
     let mut ms = vec![];
     let org = Scope::Org;
