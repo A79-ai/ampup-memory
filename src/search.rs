@@ -1,0 +1,320 @@
+//! Lexical search over facts (spec A-4): a Lance dataset with a BM25 inverted index, kept next
+//! to the data and rebuildable from the facts table at any time (design rule 3).
+//!
+//! The index covers whole Iceberg data files. Rows in files it doesn't cover yet (newer than
+//! the last `update`) are scanned directly, so freshness never waits on indexing (NFR-3).
+//! Every hit is post-filtered by the same visibility rules as reads.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use arrow_array::{
+    Array, ArrayRef, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
+    cast::AsArray, types::Int64Type,
+};
+use arrow_schema::{DataType, Field, Schema};
+use futures::TryStreamExt;
+use lance::Dataset;
+use lance::dataset::{WriteMode, WriteParams};
+use lance::index::DatasetIndexExt;
+use lance_index::IndexType;
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
+
+use crate::{Fact, Principal, Scope, Store};
+
+const FTS_INDEX: &str = "facts_text";
+
+/// Where indexes live: `MEMSTORE_INDEX_URI` (a local path, `gs://…` or `s3://…`), else
+/// `~/.cache/memstore/index`. One Lance dataset per scope.
+pub fn index_uri(scope: &Scope) -> String {
+    let base = std::env::var("MEMSTORE_INDEX_URI").unwrap_or_else(|_| {
+        format!(
+            "{}/.cache/memstore/index",
+            std::env::var("HOME").unwrap_or_else(|_| ".".into())
+        )
+    });
+    format!(
+        "{}/{}/facts.lance",
+        base.trim_end_matches('/'),
+        scope.namespace()
+    )
+}
+
+fn lance_schema() -> Arc<Schema> {
+    let s = |n: &str| Field::new(n, DataType::Utf8, false);
+    Arc::new(Schema::new(vec![
+        s("data_file"),
+        s("commit_id"),
+        s("fact_id"),
+        s("entity"),
+        s("predicate"),
+        s("value"),
+        Field::new("valid_from", DataType::Int64, true),
+        Field::new("valid_to", DataType::Int64, true),
+        s("sources"),
+        s("text"),
+    ]))
+}
+
+/// The text a fact is searched by.
+fn fact_text(entity: &str, predicate: &str, value: &str) -> String {
+    format!("{entity} {} {value}", predicate.replace('_', " "))
+}
+
+/// Facts table rows of one Iceberg data file, as Lance rows.
+fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
+    let col = |n: &str| crate::strings(b, n);
+    let (ent, pred, val) = (col("entity"), col("predicate"), col("value"));
+    let text: Vec<String> = (0..b.num_rows())
+        .map(|i| fact_text(&ent[i], &pred[i], &val[i]))
+        .collect();
+    let ts = |n: &str| -> ArrayRef { Arc::new(Int64Array::from(crate::timestamps(b, n))) };
+    let st = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
+    Ok(RecordBatch::try_new(
+        lance_schema(),
+        vec![
+            st(vec![data_file.to_string(); b.num_rows()]),
+            st(col("commit_id")),
+            st(col("fact_id")),
+            st(ent),
+            st(pred),
+            st(val),
+            ts("valid_from"),
+            ts("valid_to"),
+            st(col("source_episodes")),
+            st(text),
+        ],
+    )?)
+}
+
+async fn open(scope: &Scope) -> Result<Option<Dataset>> {
+    match Dataset::open(&index_uri(scope)).await {
+        Ok(d) => Ok(Some(d)),
+        Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
+        Err(e) => Err(e).context("open search index"),
+    }
+}
+
+/// Data files the index already covers.
+async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
+    let batches: Vec<RecordBatch> = ds
+        .scan()
+        .project(&["data_file"])?
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    Ok(batches
+        .iter()
+        .flat_map(|b| {
+            let a = b.column(0).as_string::<i32>();
+            (0..a.len())
+                .map(|i| a.value(i).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
+/// Bring a scope's index up to date: append the facts table's uncovered data files, then
+/// rebuild the inverted index. Returns (rows added, files added).
+pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
+    let mut ds = open(scope).await?;
+    let skip = match &ds {
+        Some(d) => covered(d).await?,
+        None => HashSet::new(),
+    };
+    let files = store.fact_files_except(scope, &skip).await?;
+    let mut batches = vec![];
+    for (file, rows) in &files {
+        for b in rows.iter() {
+            batches.push(to_lance(file, b)?);
+        }
+    }
+    let n_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    if n_rows == 0 && ds.is_some() {
+        return Ok((0, 0));
+    }
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), lance_schema());
+    match &mut ds {
+        Some(d) => d.append(reader, None).await?,
+        None => {
+            let params = WriteParams {
+                mode: WriteMode::Create,
+                ..Default::default()
+            };
+            ds = Some(Dataset::write(reader, index_uri(scope).as_str(), Some(params)).await?);
+        }
+    }
+    let ds = ds.as_mut().unwrap();
+    // ponytail: full inverted-index rebuild per update; switch to optimize_indices (merge new
+    // fragments into the existing index) when rebuild time at 10M facts matters.
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some(FTS_INDEX.into()),
+        &InvertedIndexParams::default(),
+        true,
+    )
+    .await?;
+    Ok((n_rows, files.len()))
+}
+
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub fact: Fact,
+    /// Distinct query terms the fact's text contains; the primary sort key.
+    pub terms_matched: usize,
+    /// BM25 from the index, 0 for rows found in the unindexed tail.
+    pub bm25: f32,
+    pub from_tail: bool,
+}
+
+fn terms(s: &str) -> HashSet<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Top-`k` facts matching `query` that the principal may see on `branch`, valid at `valid_at`
+/// (None = any time).
+pub async fn search(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+) -> Result<Vec<Hit>> {
+    let vis = store.visibility(scope, branch).await?;
+    let q_terms = terms(query);
+    let mut hits: HashMap<String, Hit> = HashMap::new();
+    let mut consider = |fact: Fact, commit: &str, bm25: f32, from_tail: bool| {
+        if !vis.allows(commit, &fact, who, valid_at) {
+            return;
+        }
+        let matched = terms(&fact_text(&fact.entity, &fact.predicate, &fact.value))
+            .intersection(&q_terms)
+            .count();
+        if matched == 0 {
+            return;
+        }
+        hits.entry(fact.fact_id.clone()).or_insert(Hit {
+            fact,
+            terms_matched: matched,
+            bm25,
+            from_tail,
+        });
+    };
+
+    let skip = match open(scope).await? {
+        Some(ds) => {
+            // Over-fetch: visibility filtering happens after ranking.
+            let mut scan = ds.scan();
+            // Valid time is pushed into the index query: a hub entity has hundreds of superseded
+            // versions with identical text, which would otherwise crowd out the current one.
+            if let Some(t) = valid_at {
+                scan.filter(&format!(
+                    "(valid_from IS NULL OR valid_from <= {t}) AND (valid_to IS NULL OR valid_to > {t})"
+                ))?
+                .prefilter(true);
+            }
+            let batches: Vec<RecordBatch> = scan
+                // The limit must be on the query: it makes the index return the BM25 top-k.
+                // A scanner limit would truncate an unranked match stream instead.
+                .full_text_search(
+                    FullTextSearchQuery::new(query.to_owned()).limit(Some((k * 20) as i64)),
+                )?
+                .try_into_stream()
+                .await?
+                .try_collect()
+                .await?;
+            for b in &batches {
+                let s = |n: &str| crate::strings(b, n);
+                let (commit, fid, ent, pred, val, src) = (
+                    s("commit_id"),
+                    s("fact_id"),
+                    s("entity"),
+                    s("predicate"),
+                    s("value"),
+                    s("sources"),
+                );
+                let i64s = |n: &str| {
+                    let a = b.column_by_name(n).unwrap().as_primitive::<Int64Type>();
+                    (0..a.len())
+                        .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                        .collect::<Vec<_>>()
+                };
+                let (from, to) = (i64s("valid_from"), i64s("valid_to"));
+                let score = b
+                    .column_by_name("_score")
+                    .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
+                for i in 0..b.num_rows() {
+                    consider(
+                        Fact {
+                            fact_id: fid[i].clone(),
+                            entity: ent[i].clone(),
+                            predicate: pred[i].clone(),
+                            value: val[i].clone(),
+                            valid_from: from[i].unwrap_or_default(),
+                            valid_to: to[i],
+                            source_episodes: crate::split_list(&src[i]),
+                        },
+                        &commit[i],
+                        score.as_ref().map_or(0.0, |s| s.value(i)),
+                        false,
+                    );
+                }
+            }
+            covered(&ds).await?
+        }
+        None => HashSet::new(),
+    };
+
+    // The unindexed tail: newer data files, scanned directly.
+    for (_, rows) in store.fact_files_except(scope, &skip).await? {
+        for b in rows.iter() {
+            let s = |n: &str| crate::strings(b, n);
+            let (commit, fid, ent, pred, val, src) = (
+                s("commit_id"),
+                s("fact_id"),
+                s("entity"),
+                s("predicate"),
+                s("value"),
+                s("source_episodes"),
+            );
+            let (from, to) = (
+                crate::timestamps(b, "valid_from"),
+                crate::timestamps(b, "valid_to"),
+            );
+            for i in 0..b.num_rows() {
+                consider(
+                    Fact {
+                        fact_id: fid[i].clone(),
+                        entity: ent[i].clone(),
+                        predicate: pred[i].clone(),
+                        value: val[i].clone(),
+                        valid_from: from[i].unwrap_or_default(),
+                        valid_to: to[i],
+                        source_episodes: crate::split_list(&src[i]),
+                    },
+                    &commit[i],
+                    0.0,
+                    true,
+                );
+            }
+        }
+    }
+
+    let mut out: Vec<Hit> = hits.into_values().collect();
+    out.sort_by(|a, b| {
+        b.terms_matched
+            .cmp(&a.terms_matched)
+            .then(b.bm25.total_cmp(&a.bm25))
+            .then(a.fact.fact_id.cmp(&b.fact.fact_id))
+    });
+    out.truncate(k);
+    Ok(out)
+}

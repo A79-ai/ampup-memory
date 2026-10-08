@@ -5,6 +5,7 @@
 
 pub mod corpus;
 pub mod platform;
+pub mod search;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -258,10 +259,59 @@ impl CacheEntry {
     }
 }
 
-/// Decoded fact rows of one snapshot plus the derived visibility state for one branch.
-struct View {
+/// What one branch may see: its committed set and the ACL of each committed episode.
+pub(crate) struct Vis {
     committed: HashSet<String>,
     acls: HashMap<String, Vec<String>>,
+}
+
+impl Vis {
+    /// Committed on this branch, valid at `valid_at`, cites at least one episode, and the
+    /// principal can see every episode it cites (D-6, fail closed).
+    pub(crate) fn allows(
+        &self,
+        commit: &str,
+        f: &Fact,
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> bool {
+        self.allows_parts(
+            commit,
+            Some(f.valid_from),
+            f.valid_to,
+            &f.source_episodes,
+            who,
+            valid_at,
+        )
+    }
+
+    fn allows_parts(
+        &self,
+        commit: &str,
+        valid_from: Option<i64>,
+        valid_to: Option<i64>,
+        sources: &[String],
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> bool {
+        if !self.committed.contains(commit) {
+            return false;
+        }
+        if let Some(t) = valid_at
+            && (valid_from.unwrap_or(i64::MIN) > t || valid_to.is_some_and(|end| end <= t))
+        {
+            return false;
+        }
+        !sources.is_empty()
+            && sources
+                .iter()
+                .all(|id| self.acls.get(id).is_some_and(|acl| who.can_see(acl)))
+    }
+}
+
+/// Decoded fact rows of one snapshot plus the derived visibility state for one branch.
+struct View {
+    vis: Arc<Vis>,
     facts: Vec<FactRow>,
     by_key: HashMap<(String, String), Vec<usize>>,
     by_value: HashMap<(String, String), Vec<usize>>,
@@ -279,11 +329,7 @@ struct FactRow {
 }
 
 impl View {
-    fn build(
-        committed: HashSet<String>,
-        acls: HashMap<String, Vec<String>>,
-        batches: &[RecordBatch],
-    ) -> View {
+    fn build(vis: Arc<Vis>, batches: &[RecordBatch]) -> View {
         let mut facts = vec![];
         for b in batches {
             let (commit, fid, ent, pred, val, src) = (
@@ -297,7 +343,7 @@ impl View {
             let (from, to) = (timestamps(b, "valid_from"), timestamps(b, "valid_to"));
             for i in 0..b.num_rows() {
                 // Rows of uncommitted commits never become visible on this branch's view.
-                if committed.contains(&commit[i]) {
+                if vis.committed.contains(&commit[i]) {
                     facts.push(FactRow {
                         commit_id: commit[i].clone(),
                         fact_id: fid[i].clone(),
@@ -324,30 +370,23 @@ impl View {
                 .push(i);
         }
         View {
-            committed,
-            acls,
+            vis,
             facts,
             by_key,
             by_value,
         }
     }
 
-    /// Committed on this branch, valid at `valid_at`, cites at least one episode, and the
-    /// principal can see every episode it cites (D-6, fail closed).
     fn visible(&self, i: usize, who: &Principal, valid_at: Option<i64>) -> bool {
         let f = &self.facts[i];
-        if !self.committed.contains(&f.commit_id) {
-            return false;
-        }
-        if let Some(t) = valid_at
-            && (f.valid_from.unwrap_or(i64::MIN) > t || f.valid_to.is_some_and(|end| end <= t))
-        {
-            return false;
-        }
-        !f.sources.is_empty()
-            && f.sources
-                .iter()
-                .all(|id| self.acls.get(id).is_some_and(|acl| who.can_see(acl)))
+        self.vis.allows_parts(
+            &f.commit_id,
+            f.valid_from,
+            f.valid_to,
+            &f.sources,
+            who,
+            valid_at,
+        )
     }
 
     fn fact(&self, i: usize) -> Fact {
@@ -368,12 +407,14 @@ impl View {
 /// fooled by a freed allocation being reused.
 type ViewStamp = [Arc<Vec<RecordBatch>>; 3];
 type CachedView = (ViewStamp, Arc<View>);
+type CachedVis = ([Arc<Vec<RecordBatch>>; 2], Arc<Vis>);
 
 pub struct Store {
     catalog: Arc<dyn Catalog>,
     cache: Arc<Cache>,
     max_staleness: Duration,
     views: Mutex<HashMap<(String, String), CachedView>>,
+    vis: Mutex<HashMap<(String, String), CachedVis>>,
 }
 
 impl Store {
@@ -389,6 +430,7 @@ impl Store {
             cache: Arc::default(),
             max_staleness: Duration::from_millis(ms),
             views: Mutex::default(),
+            vis: Mutex::default(),
         }
     }
 
@@ -812,6 +854,76 @@ impl Store {
             .collect())
     }
 
+    /// The committed set and episode ACLs for one branch, rebuilt only when the ledger's or the
+    /// episodes table's cached rows change.
+    pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
+        let ns = scope.namespace();
+        let (ledger, episodes) =
+            tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, EPISODES))?;
+        let stamp = [ledger.rows.clone(), episodes.rows.clone()];
+        let key = (ns.clone(), branch.to_string());
+        if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
+            && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Ok(v.clone());
+        }
+        let branch = branch.to_string();
+        let vis = tokio::task::spawn_blocking(move || {
+            let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
+            let acls = Self::episode_acls(&episodes.rows, &committed);
+            Arc::new(Vis { committed, acls })
+        })
+        .await?;
+        self.vis.lock().unwrap().insert(key, (stamp, vis.clone()));
+        Ok(vis)
+    }
+
+    /// The facts table's current data files except `skip` (by data file path), decoded.
+    /// Reuses already-decoded files from the read cache. Used by the search index to read only
+    /// what it doesn't cover.
+    pub(crate) async fn fact_files_except(
+        &self,
+        scope: &Scope,
+        skip: &HashSet<String>,
+    ) -> Result<Vec<(String, Arc<Vec<RecordBatch>>)>> {
+        let ns = scope.namespace();
+        let key = format!("{ns}.{FACTS}");
+        let cached = self.cache.entries.lock().unwrap().get(&key).cloned();
+        let table = match &cached {
+            Some(e) if e.fetched.is_some_and(|t| t.elapsed() < self.max_staleness) => {
+                e.snap.table.clone()
+            }
+            _ => self.table(&ns, FACTS).await?,
+        };
+        if table.metadata().current_snapshot().is_none() {
+            return Ok(vec![]);
+        }
+        let tasks: Vec<FileScanTask> = table
+            .scan()
+            .select_all()
+            .build()?
+            .plan_files()
+            .await?
+            .try_collect()
+            .await?;
+        let files = cached.map(|e| e.files).unwrap_or_default();
+        let reads = tasks
+            .into_iter()
+            .filter(|t| !skip.contains(&t.data_file_path))
+            .map(|task| {
+                let hit = files.get(&file_key(&task)).cloned();
+                let table = &table;
+                async move {
+                    let path = task.data_file_path.clone();
+                    if let Some(b) = hit {
+                        return Ok::<_, anyhow::Error>((path, b));
+                    }
+                    Ok((path, Arc::new(read_task(table, task).await?)))
+                }
+            });
+        futures::future::try_join_all(reads).await
+    }
+
     /// The committed set, episode ACLs and fact key indexes for one branch, rebuilt only when
     /// one of the three tables' cached rows change.
     async fn view(&self, scope: &Scope, branch: &str) -> Result<Arc<View>> {
@@ -832,13 +944,8 @@ impl Store {
         {
             return Ok(v.clone());
         }
-        let branch = branch.to_string();
-        let view = tokio::task::spawn_blocking(move || {
-            let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
-            let acls = Self::episode_acls(&episodes.rows, &committed);
-            View::build(committed, acls, &facts.rows)
-        })
-        .await?;
+        let vis = self.visibility(scope, branch).await?;
+        let view = tokio::task::spawn_blocking(move || View::build(vis, &facts.rows)).await?;
         let view = Arc::new(view);
         self.views
             .lock()
@@ -1244,6 +1351,25 @@ async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> 
     Ok(snap)
 }
 
+/// Cache key of a data file: its path plus its delete files, so new row deletes force a re-read.
+fn file_key(task: &FileScanTask) -> String {
+    let mut key = task.data_file_path.clone();
+    for d in &task.deletes {
+        key.push('|');
+        key.push_str(&d.file_path);
+    }
+    key
+}
+
+async fn read_task(table: &Table, task: FileScanTask) -> Result<Vec<RecordBatch>> {
+    let stream = table
+        .reader_builder()
+        .build()
+        .read(Box::pin(futures::stream::once(async { Ok(task) })))?
+        .stream();
+    Ok(stream.try_collect().await?)
+}
+
 /// Decoded batches per data file of the table's current snapshot, reusing `cached` for files
 /// already read. A file's key includes its delete files, so new row deletes force a re-read.
 async fn read_files(
@@ -1262,23 +1388,13 @@ async fn read_files(
         .try_collect()
         .await?;
     let reads = tasks.into_iter().map(|task| {
-        let mut key = task.data_file_path.clone();
-        for d in &task.deletes {
-            key.push('|');
-            key.push_str(&d.file_path);
-        }
+        let key = file_key(&task);
         let hit = cached.remove(&key);
         async move {
             if let Some(batches) = hit {
                 return Ok::<_, anyhow::Error>((key, batches));
             }
-            let stream = table
-                .reader_builder()
-                .build()
-                .read(Box::pin(futures::stream::once(async { Ok(task) })))?
-                .stream();
-            let batches: Vec<RecordBatch> = stream.try_collect().await?;
-            Ok((key, Arc::new(batches)))
+            Ok((key, Arc::new(read_task(table, task).await?)))
         }
     });
     Ok(futures::future::try_join_all(reads)
@@ -1291,7 +1407,7 @@ fn ts(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
     Arc::new(TimestampMicrosecondArray::from_iter(values).with_timezone("+00:00"))
 }
 
-fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
+pub(crate) fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     let a = b.column_by_name(col).expect(col).as_string::<i32>();
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
 }
@@ -1308,7 +1424,7 @@ fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
     }
 }
 
-fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
+pub(crate) fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
     let a = b
         .column_by_name(col)
         .expect(col)
@@ -1348,7 +1464,7 @@ fn validate_acl_entry(a: &str) -> Result<()> {
     Ok(())
 }
 
-fn split_list(s: &str) -> Vec<String> {
+pub(crate) fn split_list(s: &str) -> Vec<String> {
     s.split(',')
         .filter(|x| !x.is_empty())
         .map(String::from)

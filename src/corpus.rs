@@ -750,6 +750,10 @@ pub struct EvalReport {
     pub failures: Vec<String>,
     pub p50_ms: f64,
     pub p95_ms: f64,
+    /// Lexical search with the question's own text: is the gold fact in the top 10?
+    pub search_recall_at_10: (usize, usize),
+    pub search_p50_ms: f64,
+    pub search_p95_ms: f64,
 }
 
 /// Answer every gold question through the fact-key API, as the question's principal, and
@@ -820,11 +824,51 @@ pub async fn eval(store: &crate::Store, dir: &std::path::Path) -> Result<EvalRep
             ));
         }
     }
-    ms.sort_by(f64::total_cmp);
-    if !ms.is_empty() {
-        report.p50_ms = ms[ms.len() / 2];
-        report.p95_ms = ms[(ms.len() * 95).div_ceil(100) - 1];
+    let pct = |v: &mut Vec<f64>| -> (f64, f64) {
+        v.sort_by(f64::total_cmp);
+        if v.is_empty() {
+            return (0.0, 0.0);
+        }
+        (v[v.len() / 2], v[(v.len() * 95).div_ceil(100) - 1])
+    };
+    (report.p50_ms, report.p95_ms) = pct(&mut ms);
+
+    let mut sms = vec![];
+    for q in questions
+        .iter()
+        .filter(|q| matches!(q.category.as_str(), "single_hop" | "as_of" | "freshness"))
+    {
+        let groups: Vec<&str> = q.principal_groups.iter().map(String::as_str).collect();
+        let who = Principal::new(&q.principal_user, &groups);
+        let at = Some(q.as_of.unwrap_or(i64::MAX));
+        let t = std::time::Instant::now();
+        let hits = crate::search::search(
+            store,
+            &Scope::parse(&q.scope)?,
+            MAIN,
+            &who,
+            &q.question,
+            10,
+            at,
+        )
+        .await?;
+        sms.push(t.elapsed().as_secs_f64() * 1000.0);
+        report.search_recall_at_10.1 += 1;
+        if hits.iter().any(|h| {
+            h.fact.entity == q.entity && h.fact.predicate == q.path[0] && h.fact.value == q.answer
+        }) {
+            report.search_recall_at_10.0 += 1;
+        } else if report.failures.len() < 40 {
+            report.failures.push(format!(
+                "search miss {} {:?}: top was {:?}",
+                q.id,
+                q.question,
+                hits.first()
+                    .map(|h| format!("{} {} {}", h.fact.entity, h.fact.predicate, h.fact.value))
+            ));
+        }
     }
+    (report.search_p50_ms, report.search_p95_ms) = pct(&mut sms);
     Ok(report)
 }
 

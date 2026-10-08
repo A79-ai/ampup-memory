@@ -9,6 +9,8 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore gen <seed> <episodes> <dir|->   (corpus + gold questions; `-` only counts and hashes)
        memstore load <dir> [episodes-per-commit]
        memstore eval <dir>
+       memstore index <scope>   (bring the scope's Lance search index up to date)
+       memstore search <scope> <user> <query...>
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
 
@@ -108,6 +110,40 @@ async fn main() -> Result<()> {
                 "3 commits took {wrote:?} ms (first is cold); last visible to another warm reader {} ms after commit",
                 t.elapsed().as_millis()
             );
+        }
+        ["index", scope] => {
+            let t = std::time::Instant::now();
+            let (rows, files) = memstore::search::update(&store, &Scope::parse(scope)?).await?;
+            println!(
+                "indexed {rows} rows from {files} new data files in {:.1}s",
+                t.elapsed().as_secs_f64()
+            );
+        }
+        ["search", scope, user, query @ ..] => {
+            let who = Principal::new(user, &[]);
+            let t = std::time::Instant::now();
+            let hits = memstore::search::search(
+                &store,
+                &Scope::parse(scope)?,
+                memstore::MAIN,
+                &who,
+                &query.join(" "),
+                10,
+                Some(i64::MAX),
+            )
+            .await?;
+            for h in &hits {
+                println!(
+                    "{:>2} {:>7.3} {}{} {} {}",
+                    h.terms_matched,
+                    h.bm25,
+                    if h.from_tail { "(tail) " } else { "" },
+                    h.fact.entity,
+                    h.fact.predicate,
+                    h.fact.value
+                );
+            }
+            println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
         }
         ["load", dir, rest @ ..] => {
             let batch = rest.first().map_or(Ok(5000), |b| b.parse())?;

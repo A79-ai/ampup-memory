@@ -51,6 +51,17 @@ gold_eval_on_stack() {
   (cd harness && docker compose down -v >/dev/null 2>&1) && stack_up || return 1
   $B load "$C/c10000" 5000 && $B eval "$C/c10000"
 }
+# Lexical search through the Lance index (plus unindexed tail): recall@10 >= 0.95 on the
+# single-hop, as-of and freshness gold questions, p95 under NFR-1's 200 ms.
+search_on_stack() {
+  source harness/env.sh
+  export MEMSTORE_INDEX_URI="$PWD/$C/index-verify"
+  rm -rf "$MEMSTORE_INDEX_URI"
+  $B index org && $B eval "$C/c10000" | python3 -c '
+import json,sys; t=sys.stdin.read(); j=json.loads(t[t.index("{"):t.rindex("}")+1])
+hit, n = j["search_recall_at_10"]; print("recall@10", hit, "/", n, "p95 ms", j["search_p95_ms"])
+assert hit >= 0.95 * n and j["search_p95_ms"] < 200'
+}
 
 check stack-health stack_health
 check generator-determinism determinism
@@ -58,6 +69,7 @@ check corpus-sizes corpus_sizes
 check gold-traceability gold_traceability
 check hub-coverage hub_coverage
 check gold-eval-on-stack gold_eval_on_stack
+check search-on-stack search_on_stack
 # judge-calibration needs a 200-question human-labelled set; it is not automatable yet.
 
 python3 - "${results[@]}" <<'PY'
