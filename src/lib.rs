@@ -1462,22 +1462,27 @@ async fn append(
 ) -> Result<()> {
     let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
     let batch = RecordBatch::try_new(arrow_schema, columns)?;
-    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-        ParquetWriterBuilder::new(
-            Default::default(),
-            table.metadata().current_schema().clone(),
-        ),
-        table.file_io().clone(),
-        DefaultLocationGenerator::new(table.metadata())?,
-        DefaultFileNameGenerator::new(
-            uuid::Uuid::new_v4().to_string(),
-            None,
-            DataFileFormat::Parquet,
-        ),
-    );
-    let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-    writer.write(batch).await?;
-    let files = writer.close().await?;
+    // A failed write leaves at most an unreferenced file; write a fresh one.
+    let files = with_retries(|| async {
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(
+                Default::default(),
+                table.metadata().current_schema().clone(),
+            ),
+            table.file_io().clone(),
+            DefaultLocationGenerator::new(table.metadata())?,
+            DefaultFileNameGenerator::new(
+                uuid::Uuid::new_v4().to_string(),
+                None,
+                DataFileFormat::Parquet,
+            ),
+        );
+        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
+        writer.write(batch.clone()).await?;
+        Ok(writer.close().await?)
+    })
+    .await?;
+    let ours: HashSet<String> = files.iter().map(|f| f.file_path().to_string()).collect();
     let mut table = table.clone();
     for attempt in 0u32.. {
         let tx = Transaction::new(&table);
@@ -1492,27 +1497,68 @@ async fn append(
                 tx.commit(&pinned).await
             }
         };
-        match result {
+        let e = match result {
             Ok(_) => return Ok(()),
-            Err(e)
-                if on_conflict == OnConflict::Recommit
-                    && attempt < 100
-                    && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                        || e.retryable()) =>
-            {
-                let ms =
-                    10 + (uuid::Uuid::new_v4().as_u128() % 40) as u64 * (attempt.min(8) as u64 + 1);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                table = catalog.load_table(table.identifier()).await?;
-            }
-            Err(e) => return Err(e.into()),
+            Err(e) => anyhow::Error::from(e),
+        };
+        let conflict = is_commit_conflict(&e);
+        if attempt >= 100 || !(conflict || is_transient(&e) || commit_state_unknown(&e)) {
+            return Err(e);
+        }
+        // The catalog may have applied a commit whose response was lost (a 5xx, or "commit
+        // state unknown"). Resolve that before retrying, or a retry could commit twice.
+        let ms = 10 + (uuid::Uuid::new_v4().as_u128() % 40) as u64 * (attempt.min(8) as u64 + 1);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        let fresh =
+            with_retries(|| async { Ok(catalog.load_table(table.identifier()).await?) }).await?;
+        if !conflict && contains_files(&fresh, &ours).await? {
+            return Ok(());
+        }
+        match (conflict, on_conflict) {
+            // The ledger's compare-and-set lost a race: the caller recomputes parents.
+            (true, OnConflict::Fail) => return Err(e),
+            // Data appends commute: re-commit the same files onto the newer snapshot.
+            (_, OnConflict::Recommit) => table = fresh,
+            // Not committed, and no one else moved the ledger: retry against our snapshot.
+            (false, OnConflict::Fail) => {}
         }
     }
     unreachable!()
 }
 
+/// The catalog could not tell whether a commit was applied.
+fn commit_state_unknown(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("commit state is unknown") || text.contains("CommitStateUnknown")
+}
+
+/// Whether the table's current snapshot already references any of these data files.
+async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> {
+    if table.metadata().current_snapshot().is_none() {
+        return Ok(false);
+    }
+    let tasks: Vec<FileScanTask> = table
+        .scan()
+        .select_all()
+        .build()?
+        .plan_files()
+        .await?
+        .try_collect()
+        .await?;
+    Ok(tasks.iter().any(|t| paths.contains(&t.data_file_path)))
+}
+
 /// Reload a table's metadata and read only the data files not already cached.
 async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> Result<Snapshot> {
+    with_retries(|| refresh_once(catalog, cache, ns, name)).await
+}
+
+async fn refresh_once(
+    catalog: &dyn Catalog,
+    cache: &Cache,
+    ns: &str,
+    name: &str,
+) -> Result<Snapshot> {
     let key = format!("{ns}.{name}");
     let prev = cache.entries.lock().unwrap().get(&key).cloned();
     let started_generation = prev.as_ref().map_or(0, |p| p.generation);
@@ -1553,6 +1599,10 @@ async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> 
 
 /// A facts table's metadata and its planned data files.
 async fn load_plan(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<FileScanTask>)> {
+    with_retries(|| load_plan_once(catalog, ns)).await
+}
+
+async fn load_plan_once(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<FileScanTask>)> {
     let ident = TableIdent::new(NamespaceIdent::new(ns.into()), FACTS.into());
     let table = catalog
         .load_table(&ident)
@@ -1683,12 +1733,53 @@ fn file_key(task: &FileScanTask) -> String {
 }
 
 async fn read_task(table: &Table, task: FileScanTask) -> Result<Vec<RecordBatch>> {
-    let stream = table
-        .reader_builder()
-        .build()
-        .read(Box::pin(futures::stream::once(async { Ok(task) })))?
-        .stream();
-    Ok(stream.try_collect().await?)
+    with_retries(|| async {
+        let task = task.clone();
+        let stream = table
+            .reader_builder()
+            .build()
+            .read(Box::pin(futures::stream::once(async { Ok(task) })))?
+            .stream();
+        Ok(stream.try_collect().await?)
+    })
+    .await
+}
+
+/// Object stores and catalogs answer some requests with transient 5xx / throttling errors and
+/// expect a retry. Anything else (not found, denied, a commit conflict) is returned at once.
+fn is_transient(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    [
+        "status: 500",
+        "status: 502",
+        "status: 503",
+        "status: 504",
+        "InternalError",
+        "SlowDown",
+        "ServiceUnavailable",
+        "Connection reset",
+        "connection error",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+}
+
+async fn with_retries<T, F, Fut>(op: F) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut delay = Duration::from_millis(50);
+    for attempt in 0.. {
+        match op().await {
+            Err(e) if attempt < 6 && is_transient(&e) => {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            r => return r,
+        }
+    }
+    unreachable!()
 }
 
 /// Decoded batches per data file of the table's current snapshot, reusing `cached` for files
