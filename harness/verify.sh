@@ -2,6 +2,9 @@
 # M7.0 verification: runs every harness check and writes reports/m7.0.json.
 # Exit code is 0 only when every check passes. Run from the repo root.
 set -uo pipefail
+# Many concurrent writers each hold HTTP connection pools; the default 1024 open files is
+# not enough (the concurrent-commits check hits EMFILE on stock Ubuntu).
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 B=./target/release/memstore
 C=claude_corpora
 mkdir -p reports "$C"

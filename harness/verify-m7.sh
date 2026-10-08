@@ -3,6 +3,9 @@
 # reports/m7.json. Exit code is 0 only when every check passes. Meant for the GCP VM
 # (harness/vm.sh run 'harness/verify-m7.sh'); sizes are env-tunable for a laptop.
 set -uo pipefail
+# Many concurrent writers each hold HTTP connection pools; the default 1024 open files is
+# not enough (the concurrent-commits check hits EMFILE on stock Ubuntu).
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 B=./target/release/memstore
 C=claude_corpora
 N=${M7_EPISODES:-1000000}
