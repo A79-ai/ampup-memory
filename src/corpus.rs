@@ -686,13 +686,20 @@ pub fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Resul
 
 /// Load a corpus into the engine: per scope, `batch` episodes per commit together with the
 /// facts they source. Ground-truth facts stand in for extraction, which is not built yet.
-pub async fn load(store: &crate::Store, dir: &std::path::Path, batch: usize) -> Result<String> {
+pub async fn load(
+    store: &crate::Store,
+    dir: &std::path::Path,
+    batch: usize,
+    only_scope: Option<&str>,
+) -> Result<String> {
     use crate::{Episode, Fact, Scope};
     let episodes: Vec<GenEpisode> = read_jsonl(&dir.join("episodes.jsonl"))?;
     let facts: Vec<GenFact> = read_jsonl(&dir.join("facts.jsonl"))?;
     let mut by_scope: BTreeMap<String, Vec<GenEpisode>> = BTreeMap::new();
     for e in episodes {
-        by_scope.entry(e.scope.clone()).or_default().push(e);
+        if only_scope.is_none_or(|s| s == e.scope) {
+            by_scope.entry(e.scope.clone()).or_default().push(e);
+        }
     }
     let mut facts_by_ep: HashMap<String, Vec<GenFact>> = HashMap::new();
     for f in facts {

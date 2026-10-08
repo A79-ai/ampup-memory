@@ -1,9 +1,11 @@
 //! Lexical search over facts (spec A-4): a Lance dataset with a BM25 inverted index, kept next
 //! to the data and rebuildable from the facts table at any time (design rule 3).
 //!
-//! The index covers whole Iceberg data files. Rows in files it doesn't cover yet (newer than
-//! the last `update`) are scanned directly, so freshness never waits on indexing (NFR-3).
-//! Every hit is post-filtered by the same visibility rules as reads.
+//! The index covers whole Iceberg data files, keyed by path plus delete files. Index rows are
+//! trusted only for keys still in the table's current snapshot; every other current file
+//! (newer than the last `update`, rewritten by compaction, or with new row deletes such as an
+//! erasure) is scanned directly. So the index can be stale but never serves a deleted row, and
+//! freshness never waits on indexing (NFR-3). Every hit is post-filtered like a read.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,6 +46,7 @@ pub fn index_uri(scope: &Scope) -> String {
 fn lance_schema() -> Arc<Schema> {
     let s = |n: &str| Field::new(n, DataType::Utf8, false);
     Arc::new(Schema::new(vec![
+        // The Iceberg data file's key (path plus delete files) these rows came from.
         s("data_file"),
         s("commit_id"),
         s("fact_id"),
@@ -96,7 +99,7 @@ async fn open(scope: &Scope) -> Result<Option<Dataset>> {
     }
 }
 
-/// Data files the index already covers.
+/// File keys the index holds rows for.
 async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
     let batches: Vec<RecordBatch> = ds
         .scan()
@@ -120,11 +123,23 @@ async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
 /// rebuild the inverted index. Returns (rows added, files added).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let mut ds = open(scope).await?;
-    let skip = match &ds {
+    let held = match &ds {
         Some(d) => covered(d).await?,
         None => HashSet::new(),
     };
-    let files = store.fact_files_except(scope, &skip).await?;
+    let (current, files) = store.fact_files(scope, &held).await?;
+    // Rows of files that are gone or gained deletes must leave the index.
+    let stale: Vec<String> = held.difference(&current).cloned().collect();
+    if let Some(d) = &mut ds
+        && !stale.is_empty()
+    {
+        let list = stale
+            .iter()
+            .map(|k| format!("'{}'", k.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        d.delete(&format!("data_file IN ({list})")).await?;
+    }
     let mut batches = vec![];
     for (file, rows) in &files {
         for b in rows.iter() {
@@ -132,7 +147,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         }
     }
     let n_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-    if n_rows == 0 && ds.is_some() {
+    if n_rows == 0 && ds.is_some() && stale.is_empty() {
         return Ok((0, 0));
     }
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), lance_schema());
@@ -209,8 +224,16 @@ pub async fn search(
         });
     };
 
-    let skip = match open(scope).await? {
-        Some(ds) => {
+    let ds = open(scope).await?;
+    let held = match &ds {
+        Some(d) => covered(d).await?,
+        None => HashSet::new(),
+    };
+    // `tail` is every current file the index doesn't hold, read directly below. Index rows are
+    // trusted only for files that are still current with the same deletes.
+    let (current, tail) = store.fact_files(scope, &held).await?;
+    if let Some(ds) = &ds {
+        {
             // Over-fetch: visibility filtering happens after ranking.
             let mut scan = ds.scan();
             // Valid time is pushed into the index query: a hub entity has hundreds of superseded
@@ -248,10 +271,14 @@ pub async fn search(
                         .collect::<Vec<_>>()
                 };
                 let (from, to) = (i64s("valid_from"), i64s("valid_to"));
+                let file = s("data_file");
                 let score = b
                     .column_by_name("_score")
                     .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
                 for i in 0..b.num_rows() {
+                    if !current.contains(&file[i]) {
+                        continue;
+                    }
                     consider(
                         Fact {
                             fact_id: fid[i].clone(),
@@ -268,13 +295,11 @@ pub async fn search(
                     );
                 }
             }
-            covered(&ds).await?
         }
-        None => HashSet::new(),
-    };
+    }
 
-    // The unindexed tail: newer data files, scanned directly.
-    for (_, rows) in store.fact_files_except(scope, &skip).await? {
+    // The unindexed tail: newer, rewritten or newly-deleted-from data files, scanned directly.
+    for (_, rows) in &tail {
         for b in rows.iter() {
             let s = |n: &str| crate::strings(b, n);
             let (commit, fid, ent, pred, val, src) = (

@@ -7,7 +7,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore get <scope> <user> [group,...]
        memstore bench <scope> [reads] [gap_ms]   (read latency, then write-to-visible freshness)
        memstore gen <seed> <episodes> <dir|->   (corpus + gold questions; `-` only counts and hashes)
-       memstore load <dir> [episodes-per-commit]
+       memstore load <dir> [episodes-per-commit] [only-scope]
        memstore eval <dir>
        memstore index <scope>   (bring the scope's Lance search index up to date)
        memstore search <scope> <user> <query...>
@@ -149,7 +149,13 @@ async fn main() -> Result<()> {
             let batch = rest.first().map_or(Ok(5000), |b| b.parse())?;
             println!(
                 "{}",
-                corpus::load(&store, std::path::Path::new(dir), batch).await?
+                corpus::load(
+                    &store,
+                    std::path::Path::new(dir),
+                    batch,
+                    rest.get(1).copied()
+                )
+                .await?
             );
         }
         ["eval", dir] => {

@@ -878,14 +878,14 @@ impl Store {
         Ok(vis)
     }
 
-    /// The facts table's current data files except `skip` (by data file path), decoded.
-    /// Reuses already-decoded files from the read cache. Used by the search index to read only
-    /// what it doesn't cover.
-    pub(crate) async fn fact_files_except(
+    /// The facts table's current data files, by file key (path plus delete files): the set of
+    /// all current keys, and the decoded rows of those not in `skip`. A file that gained row
+    /// deletes gets a new key, so anything derived from its old rows reads as stale.
+    pub(crate) async fn fact_files(
         &self,
         scope: &Scope,
         skip: &HashSet<String>,
-    ) -> Result<Vec<(String, Arc<Vec<RecordBatch>>)>> {
+    ) -> Result<(HashSet<String>, Vec<(String, Arc<Vec<RecordBatch>>)>)> {
         let ns = scope.namespace();
         let key = format!("{ns}.{FACTS}");
         let cached = self.cache.entries.lock().unwrap().get(&key).cloned();
@@ -896,7 +896,7 @@ impl Store {
             _ => self.table(&ns, FACTS).await?,
         };
         if table.metadata().current_snapshot().is_none() {
-            return Ok(vec![]);
+            return Ok(Default::default());
         }
         let tasks: Vec<FileScanTask> = table
             .scan()
@@ -906,22 +906,23 @@ impl Store {
             .await?
             .try_collect()
             .await?;
+        let current: HashSet<String> = tasks.iter().map(file_key).collect();
         let files = cached.map(|e| e.files).unwrap_or_default();
         let reads = tasks
             .into_iter()
-            .filter(|t| !skip.contains(&t.data_file_path))
-            .map(|task| {
-                let hit = files.get(&file_key(&task)).cloned();
+            .map(|t| (file_key(&t), t))
+            .filter(|(k, _)| !skip.contains(k))
+            .map(|(k, task)| {
+                let hit = files.get(&k).cloned();
                 let table = &table;
                 async move {
-                    let path = task.data_file_path.clone();
                     if let Some(b) = hit {
-                        return Ok::<_, anyhow::Error>((path, b));
+                        return Ok::<_, anyhow::Error>((k, b));
                     }
-                    Ok((path, Arc::new(read_task(table, task).await?)))
+                    Ok((k, Arc::new(read_task(table, task).await?)))
                 }
             });
-        futures::future::try_join_all(reads).await
+        Ok((current, futures::future::try_join_all(reads).await?))
     }
 
     /// The committed set, episode ACLs and fact key indexes for one branch, rebuilt only when

@@ -51,6 +51,19 @@ gold_eval_on_stack() {
   (cd harness && docker compose down -v >/dev/null 2>&1) && stack_up || return 1
   $B load "$C/c10000" 5000 && $B eval "$C/c10000"
 }
+# A row deleted by another engine (an erasure) must vanish from search at once, before the
+# index catches up, and the index update must drop its stale rows.
+search_after_delete() {
+  source harness/env.sh
+  export MEMSTORE_INDEX_URI="$PWD/$C/index-verify"
+  local fact before
+  fact=$(grep '"entity":"p000042","predicate":"role"' "$C/c10000/facts.jsonl" | grep '"valid_to":null' | sed -E 's/.*"fact_id":"([^"]+)".*/\1/')
+  before=$($B search org anyone p000042 role | head -1)
+  echo "before: $before"; [[ "$before" == *"p000042 role"* ]] || return 1
+  uv run -q --with 'pyiceberg[pyarrow,s3fs]' python harness/delete_fact.py memory_org "$fact" || return 1
+  ! $B search org anyone p000042 role | grep -q "p000042 role" || { echo "deleted row served from stale index"; return 1; }
+  $B index org && ! $B search org anyone p000042 role | grep -q "p000042 role"
+}
 # Lexical search through the Lance index (plus unindexed tail): recall@10 >= 0.95 on the
 # single-hop, as-of and freshness gold questions, p95 under NFR-1's 200 ms.
 search_on_stack() {
@@ -70,6 +83,7 @@ check gold-traceability gold_traceability
 check hub-coverage hub_coverage
 check gold-eval-on-stack gold_eval_on_stack
 check search-on-stack search_on_stack
+check search-after-delete search_after_delete
 # judge-calibration needs a 200-question human-labelled set; it is not automatable yet.
 
 python3 - "${results[@]}" <<'PY'
