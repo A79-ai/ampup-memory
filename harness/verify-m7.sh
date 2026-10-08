@@ -93,9 +93,14 @@ skew() { $B check skew team:m7skew "${M7_SKEW_WRITERS:-10}" "${M7_SKEW_COMMITS:-
 freshness() { $B check freshness team:m7fresh "${M7_FRESH_SAMPLES:-20}"; }
 equivalence() { $B check index-equivalence team:m7equiv "${M7_EQ_BATCHES:-10}" "${M7_EQ_PER_BATCH:-500}" 42; }
 
-check eval-at-scale eval_at_scale
-check source-acl source_acl
-check rebuild-time rebuild_time
+# M7_SKIP_EVALS=1 runs only the engine checks, on a fresh stack (for diagnosing those).
+if [ "${M7_SKIP_EVALS:-}" ]; then
+  stack_reset || { echo "stack failed"; exit 1; }
+else
+  check eval-at-scale eval_at_scale
+  check source-acl source_acl
+  check rebuild-time rebuild_time
+fi
 check concurrent-commits concurrent
 check snapshot-pinning pinning
 check ledger-atomicity crash
@@ -103,7 +108,7 @@ check branch-merge-model model
 check clock-skew skew
 check freshness freshness
 check index-equivalence equivalence
-[ "${M7_SKIP_10M:-}" ] || check eval-at-10m eval_at_10m
+[ "${M7_SKIP_10M:-}${M7_SKIP_EVALS:-}" ] || check eval-at-10m eval_at_10m
 
 python3 - "${results[@]}" <<'PY'
 import json, sys, datetime
