@@ -186,10 +186,13 @@ impl Ledger {
         let mut seen = HashSet::new();
         let mut stack: Vec<String> = from.to_vec();
         while let Some(c) = stack.pop() {
-            if let Some(ps) = parents.get(c.as_str()) {
-                stack.extend(ps.iter().cloned());
+            // Merges make diamonds; visiting a commit twice would make this exponential.
+            if !seen.insert(c.clone()) {
+                continue;
             }
-            seen.insert(c);
+            if let Some(ps) = parents.get(c.as_str()) {
+                stack.extend(ps.iter().filter(|p| !seen.contains(*p)).cloned());
+            }
         }
         seen
     }
@@ -374,8 +377,8 @@ impl Store {
             .iter()
             .filter_map(|(k, theirs)| {
                 let ours = main_changes.get(k)?;
-                (ours != theirs)
-                    .then(|| format!("{}.{}: main={ours:?} {branch}={theirs:?}", k.0, k.1))
+                // Keys only: the values may come from episodes the merging actor cannot see.
+                (ours != theirs).then(|| format!("{}.{}", k.0, k.1))
             })
             .collect();
         conflicts.sort();
@@ -983,4 +986,29 @@ fn split_list(s: &str) -> Vec<String> {
 
 fn now_micros() -> i64 {
     chrono::Utc::now().timestamp_micros()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 60 stacked diamonds (2^60 paths): finishes instantly only if each commit is visited once.
+    #[test]
+    fn reachable_visits_each_commit_once() {
+        let row = |id: String, parents: Vec<String>| LedgerRow {
+            commit_id: id,
+            branch: MAIN.into(),
+            parents,
+        };
+        let mut rows = vec![row("c0".into(), vec![])];
+        for i in 1..=60 {
+            let prev = format!("c{}", i - 1);
+            rows.push(row(format!("l{i}"), vec![prev.clone()]));
+            rows.push(row(format!("r{i}"), vec![prev]));
+            rows.push(row(format!("c{i}"), vec![format!("l{i}"), format!("r{i}")]));
+        }
+        let ledger = Ledger { rows };
+        assert_eq!(ledger.reachable(&["c60".into()]).len(), 181);
+        assert_eq!(ledger.heads(MAIN), vec!["c60".to_string()]);
+    }
 }
