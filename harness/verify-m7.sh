@@ -35,18 +35,16 @@ with_rss() {
 # principals, after loading org plus every scope a question is asked in. Pass: every key
 # answer right (incl. the owner control on permission questions), search recall@10 >= 0.95,
 # warm p95 under NFR-1 (200 ms) for search and lookups.
-eval_at_scale() {
-  local dir="$C/c$N"
-  [ -f "$dir/manifest.json" ] || $B gen 42 "$N" "$dir" >/dev/null || return 1
-  export MEMSTORE_INDEX_URI="$PWD/$C/index-m7-$N"; rm -rf "$MEMSTORE_INDEX_URI"
+eval_corpus() { # episodes, label
+  local n=$1 dir="$C/c$1"
+  [ -f "$dir/manifest.json" ] || $B gen 42 "$n" "$dir" >/dev/null || return 1
+  export MEMSTORE_INDEX_URI="$PWD/$C/index-m7-$n"; rm -rf "$MEMSTORE_INDEX_URI"
   stack_reset || { echo "stack failed"; return 1; }
   local t=$SECONDS
   $B load "$dir" 50000 questions || return 1
   echo "load_s=$((SECONDS - t))"
   t=$SECONDS
-  for s in $(python3 -c "import json;print(' '.join(sorted({json.loads(l)['scope'] for l in open('$dir/questions.jsonl')}|{'org'})))"); do
-    $B index "$s" >/dev/null || return 1
-  done
+  for s in $(scopes_of "$dir"); do $B index "$s" >/dev/null || return 1; done
   echo "index_s=$((SECONDS - t))"
   with_rss $B eval "$dir" questions warm > /tmp/m7eval.json 2>/tmp/m7eval.time
   grep max_rss /tmp/m7eval.time
@@ -61,8 +59,48 @@ assert hit >= 0.95 * n, f"search recall {hit}/{n}"
 assert j["search_p95_ms"] < 200 and j["p95_ms"] < 200, "p95 over NFR-1"
 PY
 }
+scopes_of() { python3 -c "import json;print(' '.join(sorted({json.loads(l)['scope'] for l in open('$1/questions.jsonl')}|{'org'})))"; }
+
+eval_at_scale() { eval_corpus "$N"; }
+
+# Source permission fidelity (D-6), on the corpus eval-at-scale just loaded: for sampled
+# facts (half with restricted sources) and their principals, visible exactly when ground
+# truth says every source episode is visible to them.
+source_acl() { $B check source-acl "$C/c$N" "${M7_ACL_SAMPLE:-2000}" 42; }
+
+# Rebuild time (NFR-10): rebuild every derived index of the loaded corpus from the facts
+# tables into an empty location. Pass: projects to under 24 hours.
+rebuild_time() {
+  export MEMSTORE_INDEX_URI="$PWD/$C/index-m7-rebuild"; rm -rf "$MEMSTORE_INDEX_URI"
+  local t=$SECONDS
+  for s in $(scopes_of "$C/c$N"); do $B index "$s" >/dev/null || return 1; done
+  local secs=$((SECONDS - t))
+  echo "full index rebuild of the $N-episode corpus: ${secs}s"
+  [ "$secs" -lt 86400 ]
+}
+
+# NFR-1/NFR-2 at the spec's 10M current facts: the same eval on a larger corpus.
+eval_at_10m() { eval_corpus "${M7_10M_EPISODES:-1400000}"; }
+
+concurrent() { $B check concurrent team:m7conc "${M7_WRITERS:-50}" "${M7_COMMITS:-4}"; }
+pinning() { $B check pinning team:m7pin "${M7_PIN_WRITES:-50}"; }
+crash() { $B check crash team:m7crash "${M7_CRASHES:-1000}" 42; }
+model() { $B check model "${M7_MODEL_SEQS:-100}" "${M7_MODEL_OPS:-15}" 42; }
+skew() { $B check skew team:m7skew "${M7_SKEW_WRITERS:-10}" "${M7_SKEW_COMMITS:-5}" 300; }
+freshness() { $B check freshness team:m7fresh "${M7_FRESH_SAMPLES:-20}"; }
+equivalence() { $B check index-equivalence team:m7equiv "${M7_EQ_BATCHES:-10}" "${M7_EQ_PER_BATCH:-500}" 42; }
 
 check eval-at-scale eval_at_scale
+check source-acl source_acl
+check rebuild-time rebuild_time
+check concurrent-commits concurrent
+check snapshot-pinning pinning
+check ledger-atomicity crash
+check branch-merge-model model
+check clock-skew skew
+check freshness freshness
+check index-equivalence equivalence
+[ "${M7_SKIP_10M:-}" ] || check eval-at-10m eval_at_10m
 
 python3 - "${results[@]}" <<'PY'
 import json, sys, datetime

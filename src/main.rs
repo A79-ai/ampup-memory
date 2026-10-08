@@ -11,6 +11,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore eval <dir> [only-scope|questions|all] [warm]
        memstore index <scope>   (bring the scope's Lance search index up to date)
        memstore search <scope> <user> <query...>
+       memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl)
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
 
@@ -29,7 +30,8 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&m)?);
         return Ok(());
     }
-    let store = Store::new(platform::catalog_from_env().await?);
+    let catalog = platform::catalog_from_env().await?;
+    let store = Store::new(catalog.clone());
     match args.as_slice() {
         ["smoke", scope] => println!("{}", smoke(&store, &Scope::parse(scope)?).await?),
         ["put", scope, acl, entity, predicate, value] => {
@@ -168,6 +170,56 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&r)?);
             let wrong: usize = r.by_category.values().map(|(ok, n)| n - ok).sum();
             anyhow::ensure!(wrong == 0, "{wrong} gold questions answered wrong");
+        }
+        ["check", rest @ ..] => {
+            use memstore::checks;
+            let n =
+                |i: usize| -> Result<usize> { Ok(rest.get(i).copied().unwrap_or("0").parse()?) };
+            let report = match rest {
+                ["concurrent", scope, ..] => {
+                    checks::concurrent_commits(catalog, &Scope::parse(scope)?, n(2)?, n(3)?).await?
+                }
+                ["pinning", scope, ..] => {
+                    checks::snapshot_pinning(&store, &Scope::parse(scope)?, n(2)?).await?
+                }
+                ["crash", scope, ..] => {
+                    checks::crash_atomicity(&store, &Scope::parse(scope)?, n(2)?, n(3)? as u64)
+                        .await?
+                }
+                ["model", ..] => checks::branch_model(&store, n(1)?, n(2)?, n(3)? as u64).await?,
+                ["skew", scope, ..] => {
+                    let skew = std::time::Duration::from_secs(n(4)? as u64);
+                    checks::clock_skew(catalog, &Scope::parse(scope)?, n(2)?, n(3)?, skew).await?
+                }
+                ["freshness", scope, ..] => {
+                    let (p50, p95) =
+                        checks::freshness(catalog, &Scope::parse(scope)?, n(2)?).await?;
+                    anyhow::ensure!(
+                        p95 < 300_000.0,
+                        "freshness p95 {p95:.0} ms over NFR-3 (5 min)"
+                    );
+                    format!(
+                        "ok: write visible to another warm reader p50 {p50:.0} ms, p95 {p95:.0} ms (NFR-3: 5 min)"
+                    )
+                }
+                ["index-equivalence", scope, ..] => {
+                    checks::index_equivalence(
+                        catalog,
+                        &Scope::parse(scope)?,
+                        n(2)?,
+                        n(3)?,
+                        n(4)? as u64,
+                    )
+                    .await?
+                }
+                ["source-acl", dir, ..] => {
+                    let dir = std::path::Path::new(dir);
+                    let only = corpus::scope_filter(dir, Some("questions"))?.unwrap_or_default();
+                    checks::source_acl(&store, dir, &only, n(2)?, n(3)? as u64).await?
+                }
+                _ => bail!("{USAGE}"),
+            };
+            println!("{report}");
         }
         _ => bail!("{USAGE}"),
     }

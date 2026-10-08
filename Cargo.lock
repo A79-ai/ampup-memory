@@ -4779,6 +4779,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "arrow-select",
+ "async-trait",
  "bytes",
  "chrono",
  "futures",

@@ -688,7 +688,7 @@ pub fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Resul
 /// Which scopes a partial load or eval covers: `None` = all; `questions` = org plus every scope
 /// a gold question is asked in (every category answerable without loading thousands of
 /// per-user scopes); anything else = that one scope.
-fn scope_filter(
+pub fn scope_filter(
     dir: &std::path::Path,
     only: Option<&str>,
 ) -> Result<Option<std::collections::HashSet<String>>> {

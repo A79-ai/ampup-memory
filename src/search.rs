@@ -59,15 +59,18 @@ impl Key<'_> {
     }
 }
 
-/// Where indexes live: `MEMSTORE_INDEX_URI` (a local path, `gs://…` or `s3://…`), else
-/// `~/.cache/memstore/index`.
-fn base_uri(scope: &Scope) -> String {
-    let base = std::env::var("MEMSTORE_INDEX_URI").unwrap_or_else(|_| {
+/// Default index location: `MEMSTORE_INDEX_URI` (a local path, `gs://…` or `s3://…`), else
+/// `~/.cache/memstore/index`. A store can override it (see `Store::with_index_base`).
+pub fn default_index_base() -> String {
+    std::env::var("MEMSTORE_INDEX_URI").unwrap_or_else(|_| {
         format!(
             "{}/.cache/memstore/index",
             std::env::var("HOME").unwrap_or_else(|_| ".".into())
         )
-    });
+    })
+}
+
+fn base_uri(base: &str, scope: &Scope) -> String {
     // v3: split into open/closed parts plus a files marker; older layouts are ignored.
     format!("{}/{}/v3", base.trim_end_matches('/'), scope.namespace())
 }
@@ -86,19 +89,19 @@ enum Part {
 const PARTS: [Part; 3] = [Part::Open, Part::Closed, Part::Files];
 
 impl Part {
-    fn uri(self, scope: &Scope) -> String {
+    fn uri(self, base: &str, scope: &Scope) -> String {
         let name = match self {
             Part::Open => "open",
             Part::Closed => "closed",
             Part::Files => "files",
         };
-        format!("{}/{name}.lance", base_uri(scope))
+        format!("{}/{name}.lance", base_uri(base, scope))
     }
 }
 
-/// The URI prefix holding a scope's index (for display and cleanup).
-pub fn index_uri(scope: &Scope) -> String {
-    base_uri(scope)
+/// The URI prefix holding a scope's index in a store's index location.
+pub fn index_uri(store: &Store, scope: &Scope) -> String {
+    base_uri(store.index_base(), scope)
 }
 
 fn lance_schema() -> Arc<Schema> {
@@ -168,8 +171,8 @@ fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
-async fn open_part(scope: &Scope, part: Part) -> Result<Option<Dataset>> {
-    match Dataset::open(&part.uri(scope)).await {
+async fn open_part(base: &str, scope: &Scope, part: Part) -> Result<Option<Dataset>> {
+    match Dataset::open(&part.uri(base, scope)).await {
         Ok(d) => Ok(Some(d)),
         Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
         Err(e) => Err(e).context("open search index"),
@@ -190,11 +193,11 @@ struct OpenIndex {
 static OPEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<OpenIndex>>>> =
     std::sync::LazyLock::new(Default::default);
 
-async fn load_index(scope: &Scope) -> Result<OpenIndex> {
+async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
     let (open, closed, files) = tokio::try_join!(
-        open_part(scope, Part::Open),
-        open_part(scope, Part::Closed),
-        open_part(scope, Part::Files)
+        open_part(base, scope, Part::Open),
+        open_part(base, scope, Part::Closed),
+        open_part(base, scope, Part::Files)
     )?;
     let held = match &files {
         Some(f) => covered(f).await?,
@@ -209,8 +212,12 @@ async fn load_index(scope: &Scope) -> Result<OpenIndex> {
     })
 }
 
-async fn open_cached(scope: &Scope, max_age: std::time::Duration) -> Result<Arc<OpenIndex>> {
-    let uri = base_uri(scope);
+async fn open_cached(
+    base: &str,
+    scope: &Scope,
+    max_age: std::time::Duration,
+) -> Result<Arc<OpenIndex>> {
+    let uri = base_uri(base, scope);
     let cached = OPEN.lock().unwrap().get(&uri).cloned();
     if let Some(o) = &cached
         && o.checked.elapsed() < max_age
@@ -218,7 +225,7 @@ async fn open_cached(scope: &Scope, max_age: std::time::Duration) -> Result<Arc<
         return Ok(o.clone());
     }
     let unchanged = match &cached {
-        Some(o) => match open_part(scope, Part::Files).await? {
+        Some(o) => match open_part(base, scope, Part::Files).await? {
             Some(f) => Some(f.version().version) == o.files_version,
             None => o.files_version.is_none(),
         },
@@ -232,7 +239,7 @@ async fn open_cached(scope: &Scope, max_age: std::time::Duration) -> Result<Arc<
             closed: o.closed.clone(),
             held: o.held.clone(),
         },
-        _ => load_index(scope).await?,
+        _ => load_index(base, scope).await?,
     });
     OPEN.lock().unwrap().insert(uri, fresh.clone());
     Ok(fresh)
@@ -268,12 +275,13 @@ fn in_list(keys: &[String]) -> String {
 }
 
 async fn append_part(
+    base: &str,
     scope: &Scope,
     part: Part,
     batches: Vec<RecordBatch>,
     schema: Arc<Schema>,
 ) -> Result<Option<Dataset>> {
-    let mut ds = open_part(scope, part).await?;
+    let mut ds = open_part(base, scope, part).await?;
     if batches.iter().all(|b| b.num_rows() == 0) {
         return Ok(ds);
     }
@@ -285,7 +293,7 @@ async fn append_part(
                 mode: WriteMode::Create,
                 ..Default::default()
             };
-            ds = Some(Dataset::write(reader, part.uri(scope).as_str(), Some(params)).await?);
+            ds = Some(Dataset::write(reader, part.uri(base, scope).as_str(), Some(params)).await?);
         }
     }
     Ok(ds)
@@ -295,7 +303,8 @@ async fn append_part(
 /// table's unindexed data files into `open`/`closed`, then mark them in `files` (the commit
 /// point of an index update), and rebuild the text and key indexes. Returns (rows, files).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
-    let held = match open_part(scope, Part::Files).await? {
+    let base = store.index_base();
+    let held = match open_part(base, scope, Part::Files).await? {
         Some(f) => covered(&f).await?,
         None => HashSet::new(),
     };
@@ -308,7 +317,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     clear.extend(files.iter().map(|(k, _)| k.clone()));
     if !clear.is_empty() {
         for part in PARTS {
-            if let Some(mut d) = open_part(scope, part).await? {
+            if let Some(mut d) = open_part(base, scope, part).await? {
                 d.delete(&in_list(&clear)).await?;
             }
         }
@@ -333,8 +342,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         .chain(&closed_rows)
         .map(|b| b.num_rows())
         .sum();
-    let open = append_part(scope, Part::Open, open_rows, lance_schema()).await?;
-    let closed = append_part(scope, Part::Closed, closed_rows, lance_schema()).await?;
+    let open = append_part(base, scope, Part::Open, open_rows, lance_schema()).await?;
+    let closed = append_part(base, scope, Part::Closed, closed_rows, lance_schema()).await?;
     for (ds, time_cols) in [(open, false), (closed, true)] {
         let Some(mut ds) = ds else { continue };
         // ponytail: full index rebuild per update; switch to optimize_indices (merge new
@@ -369,8 +378,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             files.iter().map(|(k, _)| k.as_str()),
         ))],
     )?;
-    append_part(scope, Part::Files, vec![marks], files_schema()).await?;
-    OPEN.lock().unwrap().remove(&base_uri(scope));
+    append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
+    OPEN.lock().unwrap().remove(&base_uri(base, scope));
     Ok((n_rows, files.len()))
 }
 
@@ -402,7 +411,20 @@ pub async fn search(
     k: usize,
     valid_at: Option<i64>,
 ) -> Result<Vec<Hit>> {
-    let vis = store.visibility(scope, branch).await?;
+    let session = store.pin(scope, branch).await?;
+    session.search(store, who, query, k, valid_at).await
+}
+
+/// [`search`] against an already-pinned visibility state.
+pub(crate) async fn search_with(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+) -> Result<Vec<Hit>> {
     let q_terms = terms(query);
     let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut consider = |fact: Fact, commit: &str, bm25: f32, from_tail: bool| {
@@ -423,7 +445,7 @@ pub async fn search(
         });
     };
 
-    let index = open_cached(scope, store.max_staleness()).await?;
+    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
     let (current, tail) = store.fact_files(scope, &index.held).await?;
@@ -508,7 +530,7 @@ pub(crate) async fn key_lookup(
     scope: &Scope,
     key: Key<'_>,
 ) -> Result<Vec<(String, Fact)>> {
-    let index = open_cached(scope, store.max_staleness()).await?;
+    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let mut out = vec![];
     let literal = key.text().replace('\'', "''");
