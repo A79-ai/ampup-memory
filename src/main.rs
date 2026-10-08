@@ -5,6 +5,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore put <scope> <acl,...> <entity> <predicate> <value>
        memstore ingest <scope> <source> <acl,...> <body>   (acl entries: *, user:<id>, group:<id>)
        memstore get <scope> <user> [group,...]
+       memstore bench <scope> [reads] [gap_ms]   (read latency, then write-to-visible freshness)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
 
 #[tokio::main]
@@ -42,7 +43,62 @@ async fn main() -> Result<()> {
                 println!("{}\t{}\t{}\t{}", f.entity, f.predicate, f.value, f.fact_id);
             }
         }
+        ["bench", scope, rest @ ..] => {
+            let scope = Scope::parse(scope)?;
+            let n: usize = rest.first().map_or(Ok(10), |r| r.parse())?;
+            let gap: u64 = rest.get(1).map_or(Ok(0), |r| r.parse())?;
+            let who = Principal::new("bench", &[]);
+            let mut ms = vec![];
+            let mut facts = 0;
+            for _ in 0..n {
+                let t = std::time::Instant::now();
+                facts = store.read(&scope, &who, None).await?.len();
+                ms.push(t.elapsed().as_millis());
+                tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+            }
+            let first = ms[0];
+            ms.sort();
+            println!(
+                "{n} reads of {} ({facts} visible facts): first {first} ms, p50 {} ms, p95 {} ms",
+                scope.namespace(),
+                ms[ms.len() / 2],
+                ms[(ms.len() * 95).div_ceil(100) - 1]
+            );
+
+            // Freshness: a second store writes; this (warm) store polls until it sees it.
+            let writer = Store::new(platform::catalog_from_env().await?);
+            let mut wrote = vec![];
+            let mut fact = None;
+            for _ in 0..3 {
+                let ep = Episode::new("bench", uuid_body().as_bytes(), &["*"]);
+                let f = Fact::new("bench", "probe", "x").from_episodes(&[&ep]);
+                let t = std::time::Instant::now();
+                writer
+                    .commit(&scope, "bench", &[ep], std::slice::from_ref(&f))
+                    .await?;
+                wrote.push(t.elapsed().as_millis());
+                fact = Some(f);
+            }
+            let fact = fact.unwrap();
+            let t = std::time::Instant::now();
+            while !store
+                .read(&scope, &who, None)
+                .await?
+                .iter()
+                .any(|f| f.fact_id == fact.fact_id)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            println!(
+                "3 commits took {wrote:?} ms (first is cold); last visible to another warm reader {} ms after commit",
+                t.elapsed().as_millis()
+            );
+        }
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+fn uuid_body() -> String {
+    format!("bench probe {:?}", std::time::SystemTime::now())
 }

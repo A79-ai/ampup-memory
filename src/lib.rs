@@ -6,7 +6,8 @@
 pub mod platform;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arrow_array::{
@@ -16,6 +17,7 @@ use arrow_array::{
 use bytes::Bytes;
 use futures::TryStreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::scan::FileScanTask;
 use iceberg::spec::{DataFileFormat, FormatVersion, NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
@@ -216,13 +218,109 @@ impl Ledger {
     }
 }
 
+/// A table as last read: its metadata and decoded rows, kept per data file so a new
+/// snapshot only costs reading the files it added.
+#[derive(Clone)]
+struct Snapshot {
+    table: Table,
+    rows: Arc<Vec<RecordBatch>>,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    snap: Snapshot,
+    /// None once our own write made the entry stale.
+    fetched: Option<Instant>,
+    snapshot_id: Option<i64>,
+    schema_id: i32,
+    /// Bumped by each own-write invalidation, so a refresh that started before the write
+    /// cannot mark its older rows fresh.
+    generation: u64,
+    loaded: Instant,
+    files: HashMap<String, Arc<Vec<RecordBatch>>>,
+}
+
+/// Never serve rows older than this without blocking on a refresh, even if background
+/// refreshes keep failing.
+const HARD_STALENESS: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Cache {
+    entries: Mutex<HashMap<String, CacheEntry>>,
+    refreshing: Mutex<HashSet<String>>,
+}
+
+impl CacheEntry {
+    /// Age of the metadata, ignoring own-write invalidation (the table is still a valid base).
+    fn snap_age(&self) -> Duration {
+        self.loaded.elapsed()
+    }
+}
+
 pub struct Store {
     catalog: Arc<dyn Catalog>,
+    cache: Arc<Cache>,
+    max_staleness: Duration,
 }
 
 impl Store {
+    /// Reads may be up to `MEMSTORE_MAX_STALENESS_MS` (default 1000) behind other writers;
+    /// this store's own writes are always visible to its next read.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
-        Store { catalog }
+        let ms = std::env::var("MEMSTORE_MAX_STALENESS_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000);
+        Store {
+            catalog,
+            cache: Arc::default(),
+            max_staleness: Duration::from_millis(ms),
+        }
+    }
+
+    /// Current rows of a table. Served from memory; once older than the staleness window a
+    /// background refresh is started and the cached rows are still returned. A read blocks on
+    /// the catalog only on a cold cache, after this store's own write (read-your-writes), or
+    /// when the cache is older than `HARD_STALENESS`.
+    async fn rows(&self, ns: &str, name: &str) -> Result<Snapshot> {
+        let key = format!("{ns}.{name}");
+        let prev = self.cache.entries.lock().unwrap().get(&key).cloned();
+        if let Some(p) = prev
+            && let Some(at) = p.fetched
+            && at.elapsed() < HARD_STALENESS
+        {
+            if at.elapsed() >= self.max_staleness
+                && self.cache.refreshing.lock().unwrap().insert(key.clone())
+            {
+                let (catalog, cache) = (self.catalog.clone(), self.cache.clone());
+                let (ns, name) = (ns.to_string(), name.to_string());
+                tokio::spawn(async move {
+                    if let Err(e) = refresh(&*catalog, &cache, &ns, &name).await {
+                        eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
+                    }
+                    cache
+                        .refreshing
+                        .lock()
+                        .unwrap()
+                        .remove(&format!("{ns}.{name}"));
+                });
+            }
+            return Ok(p.snap);
+        }
+        refresh(&*self.catalog, &self.cache, ns, name).await
+    }
+
+    fn invalidate(&self, ns: &str, name: &str) {
+        if let Some(e) = self
+            .cache
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&format!("{ns}.{name}"))
+        {
+            e.fetched = None;
+            e.generation += 1;
+        }
     }
 
     /// Create the system ledger and the scope's tables if missing.
@@ -281,6 +379,7 @@ impl Store {
                 .commit(&*self.catalog)
                 .await
                 .with_context(|| format!("evolve schema of {ns}.{name}"))?;
+            self.invalidate(ns, name);
         }
         Ok(())
     }
@@ -334,7 +433,10 @@ impl Store {
     /// branch's base. If both sides changed the same key to different values the merge fails
     /// and lists the conflicts; nothing is resolved by last write. Returns the merge commit id.
     pub async fn merge(&self, scope: &Scope, branch: &str, actor: &str) -> Result<String> {
-        let ledger = self.ledger(scope).await?;
+        let ns = scope.namespace();
+        let (ledger, facts) =
+            tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, FACTS))?;
+        let ledger = Ledger::from_batches(&ledger.rows, &ns);
         let base = ledger
             .base(branch)
             .with_context(|| format!("no branch {branch:?} in {}", scope.namespace()))?;
@@ -350,7 +452,7 @@ impl Store {
 
         type Changes = HashMap<(String, String), BTreeSet<String>>;
         let (mut main_changes, mut branch_changes) = (Changes::new(), Changes::new());
-        for b in scan(&self.table(&scope.namespace(), FACTS).await?).await? {
+        for b in facts.rows.iter() {
             let (commit, ent, pred, val) = (
                 strings(&b, "commit_id"),
                 strings(&b, "entity"),
@@ -420,23 +522,33 @@ impl Store {
         }
         let commit_id = uuid::Uuid::new_v4().to_string();
         let ns = scope.namespace();
+        // Episodes and facts are independent until the ledger row, so write them concurrently.
+        tokio::try_join!(
+            self.write_episodes(&ns, &commit_id, episodes),
+            self.write_facts(&ns, &commit_id, facts)
+        )?;
+        Ok(commit_id)
+    }
+
+    async fn write_episodes(&self, ns: &str, commit_id: &str, episodes: &[Episode]) -> Result<()> {
         if !episodes.is_empty() {
-            let table = self.table(&ns, EPISODES).await?;
-            for e in episodes {
-                // Same body, same path: rewriting it is idempotent.
+            let table = self.write_target(ns, EPISODES).await?;
+            // Same body, same path: rewriting it is idempotent.
+            futures::future::try_join_all(episodes.iter().map(|e| async {
                 table
                     .file_io()
                     .new_output(body_path(&table, &e.episode_id))?
                     .write(Bytes::from(e.body.clone()))
                     .await
-                    .with_context(|| format!("write body of episode {}", e.episode_id))?;
-            }
+                    .with_context(|| format!("write body of episode {}", e.episode_id))
+            }))
+            .await?;
             let n = episodes.len();
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(f)))
             };
             let columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![commit_id.as_str(); n])),
+                Arc::new(StringArray::from(vec![commit_id; n])),
                 col(|e| e.episode_id.clone()),
                 col(|e| e.source.clone()),
                 ts(episodes.iter().map(|e| Some(e.occurred_at))),
@@ -444,15 +556,20 @@ impl Store {
                 col(|e| e.acl.join(",")),
             ];
             append(&*self.catalog, &table, columns).await?;
+            self.invalidate(ns, EPISODES);
         }
+        Ok(())
+    }
+
+    async fn write_facts(&self, ns: &str, commit_id: &str, facts: &[Fact]) -> Result<()> {
         if !facts.is_empty() {
-            let table = self.table(&ns, FACTS).await?;
+            let table = self.write_target(ns, FACTS).await?;
             let n = facts.len();
             let col = |f: fn(&Fact) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(facts.iter().map(f)))
             };
             let columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![commit_id.as_str(); n])),
+                Arc::new(StringArray::from(vec![commit_id; n])),
                 col(|f| f.fact_id.clone()),
                 col(|f| f.entity.clone()),
                 col(|f| f.predicate.clone()),
@@ -463,8 +580,25 @@ impl Store {
                 col(|f| f.source_episodes.join(",")),
             ];
             append(&*self.catalog, &table, columns).await?;
+            self.invalidate(ns, FACTS);
         }
-        Ok(commit_id)
+        Ok(())
+    }
+
+    /// Table metadata to append to: the cached copy when recent, else a fresh load. A stale
+    /// base is fine, since the commit re-applies onto the catalog's current metadata.
+    async fn write_target(&self, ns: &str, name: &str) -> Result<Table> {
+        let cached = self
+            .cache
+            .entries
+            .lock()
+            .unwrap()
+            .get(&format!("{ns}.{name}"))
+            .cloned();
+        match cached {
+            Some(e) if e.snap_age() < HARD_STALENESS => Ok(e.snap.table),
+            _ => self.table(ns, name).await,
+        }
     }
 
     /// Step 2 of a commit: the atomic step that makes the commit visible (NFR-5).
@@ -476,7 +610,7 @@ impl Store {
         parents: &[String],
         actor: &str,
     ) -> Result<()> {
-        let table = self.table(SYSTEM_NS, LEDGER).await?;
+        let table = self.write_target(SYSTEM_NS, LEDGER).await?;
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         let columns = vec![
             s(commit_id),
@@ -486,7 +620,9 @@ impl Store {
             ts([Some(now_micros())]),
             s(&parents.join(",")),
         ];
-        append(&*self.catalog, &table, columns).await
+        append(&*self.catalog, &table, columns).await?;
+        self.invalidate(SYSTEM_NS, LEDGER);
+        Ok(())
     }
 
     /// Facts the principal may see in a scope, optionally as of a valid time.
@@ -510,12 +646,17 @@ impl Store {
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
         let ns = scope.namespace();
-        let committed = self.ledger(scope).await?.visible(branch);
-        let acls = self.episode_acls(&ns, &committed).await?;
+        let (ledger, episodes, facts) = tokio::try_join!(
+            self.rows(SYSTEM_NS, LEDGER),
+            self.rows(&ns, EPISODES),
+            self.rows(&ns, FACTS)
+        )?;
+        let committed = Ledger::from_batches(&ledger.rows, &ns).visible(branch);
+        let acls = Self::episode_acls(&episodes.rows, &committed);
         let visible = |id: &String| acls.get(id).is_some_and(|acl| who.can_see(acl));
 
         let mut out = vec![];
-        for b in scan(&self.table(&ns, FACTS).await?).await? {
+        for b in facts.rows.iter() {
             let commit = strings(&b, "commit_id");
             let (fid, ent, pred, val, src) = (
                 strings(&b, "fact_id"),
@@ -562,15 +703,17 @@ impl Store {
         episode_id: &str,
     ) -> Result<Option<Vec<u8>>> {
         let ns = scope.namespace();
-        let committed = self.ledger(scope).await?.visible(MAIN);
-        let acls = self.episode_acls(&ns, &committed).await?;
+        let (ledger, episodes) =
+            tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, EPISODES))?;
+        let committed = Ledger::from_batches(&ledger.rows, &ns).visible(MAIN);
+        let acls = Self::episode_acls(&episodes.rows, &committed);
         if !acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
             return Ok(None);
         }
-        let table = self.table(&ns, EPISODES).await?;
+        let table = &episodes.table;
         let body = table
             .file_io()
-            .new_input(body_path(&table, episode_id))?
+            .new_input(body_path(table, episode_id))?
             .read()
             .await?;
         Ok(Some(body.to_vec()))
@@ -578,9 +721,15 @@ impl Store {
 
     /// The ledger rows for one scope's namespace.
     async fn ledger(&self, scope: &Scope) -> Result<Ledger> {
-        let ns = scope.namespace();
+        let snap = self.rows(SYSTEM_NS, LEDGER).await?;
+        Ok(Ledger::from_batches(&snap.rows, &scope.namespace()))
+    }
+}
+
+impl Ledger {
+    fn from_batches(batches: &[RecordBatch], ns: &str) -> Ledger {
         let mut rows = vec![];
-        for b in scan(&self.table(SYSTEM_NS, LEDGER).await?).await? {
+        for b in batches {
             let (id, branch, sc) = (
                 strings(&b, "commit_id"),
                 strings(&b, "branch"),
@@ -598,20 +747,21 @@ impl Store {
                 }
             }
         }
-        Ok(Ledger { rows })
+        Ledger { rows }
     }
+}
 
+impl Store {
     /// ACL per committed episode. An episode ingested again with a new ACL (its source
     /// permissions changed) is visible to the union of its committed ACLs.
     // ponytail: union, not latest-wins. A revoked source permission needs latest-wins by
     // recorded_at; do that with the permission-fidelity check (M7 check=source-acl).
-    async fn episode_acls(
-        &self,
-        ns: &str,
+    fn episode_acls(
+        batches: &[RecordBatch],
         committed: &HashSet<String>,
-    ) -> Result<HashMap<String, Vec<String>>> {
+    ) -> HashMap<String, Vec<String>> {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
-        for b in scan(&self.table(ns, EPISODES).await?).await? {
+        for b in batches {
             let (commit, id, acl) = (
                 strings(&b, "commit_id"),
                 strings(&b, "episode_id"),
@@ -625,7 +775,7 @@ impl Store {
                 }
             }
         }
-        Ok(out)
+        out
     }
 
     async fn table(&self, ns: &str, name: &str) -> Result<Table> {
@@ -902,18 +1052,87 @@ async fn append(catalog: &dyn Catalog, table: &Table, columns: Vec<ArrayRef>) ->
     Ok(())
 }
 
-async fn scan(table: &Table) -> Result<Vec<RecordBatch>> {
+/// Reload a table's metadata and read only the data files not already cached.
+async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> Result<Snapshot> {
+    let key = format!("{ns}.{name}");
+    let prev = cache.entries.lock().unwrap().get(&key).cloned();
+    let started_generation = prev.as_ref().map_or(0, |p| p.generation);
+    let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+    let table = catalog
+        .load_table(&ident)
+        .await
+        .with_context(|| format!("load table {key}"))?;
+    let snapshot_id = table.metadata().current_snapshot().map(|s| s.snapshot_id());
+    let schema_id = table.metadata().current_schema_id();
+    // Cached batches are only reusable under the schema they were decoded with.
+    let reusable = prev.filter(|p| p.schema_id == schema_id);
+    let (rows, files) = match &reusable {
+        Some(p) if p.snapshot_id == snapshot_id => (p.snap.rows.clone(), p.files.clone()),
+        _ => {
+            let files = read_files(&table, reusable.map(|p| p.files).unwrap_or_default()).await?;
+            let rows = files.values().flat_map(|b| b.iter().cloned()).collect();
+            (Arc::new(rows), files)
+        }
+    };
+    let snap = Snapshot { table, rows };
+    let mut entries = cache.entries.lock().unwrap();
+    let generation = entries.get(&key).map_or(0, |e| e.generation);
+    entries.insert(
+        key,
+        CacheEntry {
+            snap: snap.clone(),
+            fetched: (generation == started_generation).then(Instant::now),
+            snapshot_id,
+            schema_id,
+            generation,
+            loaded: Instant::now(),
+            files,
+        },
+    );
+    Ok(snap)
+}
+
+/// Decoded batches per data file of the table's current snapshot, reusing `cached` for files
+/// already read. A file's key includes its delete files, so new row deletes force a re-read.
+async fn read_files(
+    table: &Table,
+    mut cached: HashMap<String, Arc<Vec<RecordBatch>>>,
+) -> Result<HashMap<String, Arc<Vec<RecordBatch>>>> {
     if table.metadata().current_snapshot().is_none() {
-        return Ok(vec![]);
+        return Ok(HashMap::new());
     }
-    Ok(table
+    let tasks: Vec<FileScanTask> = table
         .scan()
         .select_all()
         .build()?
-        .to_arrow()
+        .plan_files()
         .await?
         .try_collect()
-        .await?)
+        .await?;
+    let reads = tasks.into_iter().map(|task| {
+        let mut key = task.data_file_path.clone();
+        for d in &task.deletes {
+            key.push('|');
+            key.push_str(&d.file_path);
+        }
+        let hit = cached.remove(&key);
+        async move {
+            if let Some(batches) = hit {
+                return Ok::<_, anyhow::Error>((key, batches));
+            }
+            let stream = table
+                .reader_builder()
+                .build()
+                .read(Box::pin(futures::stream::once(async { Ok(task) })))?
+                .stream();
+            let batches: Vec<RecordBatch> = stream.try_collect().await?;
+            Ok((key, Arc::new(batches)))
+        }
+    });
+    Ok(futures::future::try_join_all(reads)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 fn ts(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
