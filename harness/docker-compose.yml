@@ -3,11 +3,11 @@
 # Redpanda (events), and OpenTelemetry/Prometheus join when those seams are built.
 services:
   s3:
-    # RustFS: an S3-compatible object store (MinIO no longer publishes public images).
-    image: rustfs/rustfs:latest
-    environment:
-      RUSTFS_ACCESS_KEY: admin
-      RUSTFS_SECRET_KEY: password
+    # SeaweedFS's S3 gateway. RustFS (the first choice, since MinIO no longer publishes public
+    # images) returned persistent 500s under 50 concurrent writers in the M7 checks.
+    image: chrislusf/seaweedfs:latest
+    command: server -dir=/data -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json -volume.max=0
+    volumes: ["./s3.json:/etc/seaweedfs/s3.json:ro"]
     ports: ["9000:9000"]
 
   s3-init:
