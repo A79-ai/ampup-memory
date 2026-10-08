@@ -325,7 +325,8 @@ pub fn generate(
     let fixed = s.episodes;
     let body_n = n_episodes.saturating_sub(fixed);
     for i in 0..body_n {
-        s.t = START + span * i as i64 / body_n.max(1) as i64 + 1;
+        // i128: span * i overflows i64 beyond ~290k episodes.
+        s.t = START + (span as i128 * i as i128 / body_n.max(1) as i128) as i64 + 1;
         let roll = s.rng.below(1000);
         let p = person(s.rng.below(people));
         let tag = format!("#{i}");
@@ -909,4 +910,23 @@ pub fn verify(dir: &std::path::Path) -> Result<String> {
         facts.len(),
         questions.len()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Event times must stay inside the corpus year at any size (they once overflowed at 1M).
+    #[test]
+    fn timestamps_stay_in_range_at_1m() {
+        let mut bad = 0usize;
+        let mut sink = |line: super::Line| -> anyhow::Result<()> {
+            if let super::Line::Episode(e) = line
+                && !(super::START..=super::START + 366 * super::DAY).contains(&e.occurred_at)
+            {
+                bad += 1;
+            }
+            Ok(())
+        };
+        super::generate(42, 1_000_000, &mut sink).unwrap();
+        assert_eq!(bad, 0, "{bad} episodes outside the corpus year");
+    }
 }

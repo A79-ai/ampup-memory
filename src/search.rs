@@ -250,7 +250,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         true,
     )
     .await?;
-    for col in ["ekey", "vkey"] {
+    // valid_from / valid_to let the valid-time prefilter use an index instead of evaluating
+    // every row (p50 338 ms at 6.8M facts without them).
+    for col in ["ekey", "vkey", "valid_from", "valid_to"] {
         ds.create_index(
             &[col],
             IndexType::BTree,
