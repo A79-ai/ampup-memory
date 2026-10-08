@@ -5,8 +5,10 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+arrow-arith = "58"
 arrow-array = "58"
 arrow-schema = "58"
+arrow-select = "58"
 bytes = "1.12.1"
 chrono = "0.4.45"
 futures = "0.3.34"

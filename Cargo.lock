@@ -4775,8 +4775,10 @@ name = "memstore"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow-arith",
  "arrow-array",
  "arrow-schema",
+ "arrow-select",
  "bytes",
  "chrono",
  "futures",

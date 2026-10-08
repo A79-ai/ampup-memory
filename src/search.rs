@@ -60,20 +60,45 @@ impl Key<'_> {
 }
 
 /// Where indexes live: `MEMSTORE_INDEX_URI` (a local path, `gs://…` or `s3://…`), else
-/// `~/.cache/memstore/index`. One Lance dataset per scope.
-pub fn index_uri(scope: &Scope) -> String {
+/// `~/.cache/memstore/index`.
+fn base_uri(scope: &Scope) -> String {
     let base = std::env::var("MEMSTORE_INDEX_URI").unwrap_or_else(|_| {
         format!(
             "{}/.cache/memstore/index",
             std::env::var("HOME").unwrap_or_else(|_| ".".into())
         )
     });
-    format!(
-        // v2 added the key columns; an older index is simply ignored and rebuilt.
-        "{}/{}/facts-v2.lance",
-        base.trim_end_matches('/'),
-        scope.namespace()
-    )
+    // v3: split into open/closed parts plus a files marker; older layouts are ignored.
+    format!("{}/{}/v3", base.trim_end_matches('/'), scope.namespace())
+}
+
+/// A scope's index is two Lance datasets of fact rows, split by whether the row's validity
+/// window is still open, plus `files`, the list of data-file keys fully indexed. "Current"
+/// queries search only `open`, so a hub entity's hundreds of superseded versions (in `closed`)
+/// can neither crowd out its current fact nor force a full-table prefilter.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Open,
+    Closed,
+    Files,
+}
+
+const PARTS: [Part; 3] = [Part::Open, Part::Closed, Part::Files];
+
+impl Part {
+    fn uri(self, scope: &Scope) -> String {
+        let name = match self {
+            Part::Open => "open",
+            Part::Closed => "closed",
+            Part::Files => "files",
+        };
+        format!("{}/{name}.lance", base_uri(scope))
+    }
+}
+
+/// The URI prefix holding a scope's index (for display and cleanup).
+pub fn index_uri(scope: &Scope) -> String {
+    base_uri(scope)
 }
 
 fn lance_schema() -> Arc<Schema> {
@@ -93,6 +118,14 @@ fn lance_schema() -> Arc<Schema> {
         s("ekey"),
         s("vkey"),
     ]))
+}
+
+fn files_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new(
+        "data_file",
+        DataType::Utf8,
+        false,
+    )]))
 }
 
 /// The text a fact is searched by.
@@ -135,49 +168,77 @@ fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
-async fn open(scope: &Scope) -> Result<Option<Dataset>> {
-    match Dataset::open(&index_uri(scope)).await {
+async fn open_part(scope: &Scope, part: Part) -> Result<Option<Dataset>> {
+    match Dataset::open(&part.uri(scope)).await {
         Ok(d) => Ok(Some(d)),
         Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
         Err(e) => Err(e).context("open search index"),
     }
 }
 
-/// An open index and the file keys it holds, reused across searches until it is older than
-/// the store's staleness window. Re-reading the key column costs O(rows) per search otherwise.
+/// The index's datasets and the file keys it fully holds. The handles live for the whole
+/// process so their sessions keep index caches; after the staleness window only the latest
+/// version of `files` is checked, and everything is re-opened only when an `update` wrote.
 struct OpenIndex {
-    opened: std::time::Instant,
-    ds: Dataset,
+    checked: std::time::Instant,
+    files_version: Option<u64>,
+    open: Option<Dataset>,
+    closed: Option<Dataset>,
     held: Arc<HashSet<String>>,
 }
 
 static OPEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<OpenIndex>>>> =
     std::sync::LazyLock::new(Default::default);
 
-async fn open_cached(
-    scope: &Scope,
-    max_age: std::time::Duration,
-) -> Result<Option<Arc<OpenIndex>>> {
-    let uri = index_uri(scope);
-    if let Some(o) = OPEN.lock().unwrap().get(&uri)
-        && o.opened.elapsed() < max_age
-    {
-        return Ok(Some(o.clone()));
-    }
-    let Some(ds) = open(scope).await? else {
-        return Ok(None);
+async fn load_index(scope: &Scope) -> Result<OpenIndex> {
+    let (open, closed, files) = tokio::try_join!(
+        open_part(scope, Part::Open),
+        open_part(scope, Part::Closed),
+        open_part(scope, Part::Files)
+    )?;
+    let held = match &files {
+        Some(f) => covered(f).await?,
+        None => HashSet::new(),
     };
-    let held = Arc::new(covered(&ds).await?);
-    let o = Arc::new(OpenIndex {
-        opened: std::time::Instant::now(),
-        ds,
-        held,
-    });
-    OPEN.lock().unwrap().insert(uri, o.clone());
-    Ok(Some(o))
+    Ok(OpenIndex {
+        checked: std::time::Instant::now(),
+        files_version: files.as_ref().map(|f| f.version().version),
+        open,
+        closed,
+        held: Arc::new(held),
+    })
 }
 
-/// File keys the index holds rows for.
+async fn open_cached(scope: &Scope, max_age: std::time::Duration) -> Result<Arc<OpenIndex>> {
+    let uri = base_uri(scope);
+    let cached = OPEN.lock().unwrap().get(&uri).cloned();
+    if let Some(o) = &cached
+        && o.checked.elapsed() < max_age
+    {
+        return Ok(o.clone());
+    }
+    let unchanged = match &cached {
+        Some(o) => match open_part(scope, Part::Files).await? {
+            Some(f) => Some(f.version().version) == o.files_version,
+            None => o.files_version.is_none(),
+        },
+        None => false,
+    };
+    let fresh = Arc::new(match (cached, unchanged) {
+        (Some(o), true) => OpenIndex {
+            checked: std::time::Instant::now(),
+            files_version: o.files_version,
+            open: o.open.clone(),
+            closed: o.closed.clone(),
+            held: o.held.clone(),
+        },
+        _ => load_index(scope).await?,
+    });
+    OPEN.lock().unwrap().insert(uri, fresh.clone());
+    Ok(fresh)
+}
+
+/// File keys a dataset holds rows for.
 async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
     let batches: Vec<RecordBatch> = ds
         .scan()
@@ -197,38 +258,26 @@ async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// Bring a scope's index up to date: drop rows of files no longer current, append the facts
-/// table's uncovered data files, then rebuild the inverted and key indexes. Returns (rows added, files added).
-pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
-    let mut ds = open(scope).await?;
-    let held = match &ds {
-        Some(d) => covered(d).await?,
-        None => HashSet::new(),
-    };
-    let (current, files) = store.fact_files(scope, &held).await?;
-    // Rows of files that are gone or gained deletes must leave the index.
-    let stale: Vec<String> = held.difference(&current).cloned().collect();
-    if let Some(d) = &mut ds
-        && !stale.is_empty()
-    {
-        let list = stale
-            .iter()
-            .map(|k| format!("'{}'", k.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(",");
-        d.delete(&format!("data_file IN ({list})")).await?;
+fn in_list(keys: &[String]) -> String {
+    let list = keys
+        .iter()
+        .map(|k| format!("'{}'", k.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("data_file IN ({list})")
+}
+
+async fn append_part(
+    scope: &Scope,
+    part: Part,
+    batches: Vec<RecordBatch>,
+    schema: Arc<Schema>,
+) -> Result<Option<Dataset>> {
+    let mut ds = open_part(scope, part).await?;
+    if batches.iter().all(|b| b.num_rows() == 0) {
+        return Ok(ds);
     }
-    let mut batches = vec![];
-    for (file, rows) in &files {
-        for b in rows.iter() {
-            batches.push(to_lance(file, b)?);
-        }
-    }
-    let n_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-    if n_rows == 0 && ds.is_some() && stale.is_empty() {
-        return Ok((0, 0));
-    }
-    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), lance_schema());
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     match &mut ds {
         Some(d) => d.append(reader, None).await?,
         None => {
@@ -236,33 +285,92 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 mode: WriteMode::Create,
                 ..Default::default()
             };
-            ds = Some(Dataset::write(reader, index_uri(scope).as_str(), Some(params)).await?);
+            ds = Some(Dataset::write(reader, part.uri(scope).as_str(), Some(params)).await?);
         }
     }
-    let ds = ds.as_mut().unwrap();
-    // ponytail: full inverted-index rebuild per update; switch to optimize_indices (merge new
-    // fragments into the existing index) when rebuild time at 10M facts matters.
-    ds.create_index(
-        &["text"],
-        IndexType::Inverted,
-        Some(FTS_INDEX.into()),
-        &InvertedIndexParams::default(),
-        true,
-    )
-    .await?;
-    // valid_from / valid_to let the valid-time prefilter use an index instead of evaluating
-    // every row (p50 338 ms at 6.8M facts without them).
-    for col in ["ekey", "vkey", "valid_from", "valid_to"] {
+    Ok(ds)
+}
+
+/// Bring a scope's index up to date: drop rows of files no longer current, write the facts
+/// table's unindexed data files into `open`/`closed`, then mark them in `files` (the commit
+/// point of an index update), and rebuild the text and key indexes. Returns (rows, files).
+pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
+    let held = match open_part(scope, Part::Files).await? {
+        Some(f) => covered(&f).await?,
+        None => HashSet::new(),
+    };
+    let (current, files) = store.fact_files(scope, &held).await?;
+    // Rows of files that are gone or gained deletes must leave the index. Rows of files about
+    // to be added are cleared too, so an update that crashed before marking them is redone
+    // without duplicates.
+    let mut clear: Vec<String> = held.difference(&current).cloned().collect();
+    let stale = clear.len();
+    clear.extend(files.iter().map(|(k, _)| k.clone()));
+    if !clear.is_empty() {
+        for part in PARTS {
+            if let Some(mut d) = open_part(scope, part).await? {
+                d.delete(&in_list(&clear)).await?;
+            }
+        }
+    }
+    if files.is_empty() && stale == 0 {
+        return Ok((0, 0));
+    }
+    let (mut open_rows, mut closed_rows) = (vec![], vec![]);
+    for (file, rows) in &files {
+        for b in rows.iter() {
+            let l = to_lance(file, b)?;
+            let is_open = arrow_array::BooleanArray::from_iter(
+                (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
+            );
+            let not_open = arrow_arith::boolean::not(&is_open)?;
+            open_rows.push(arrow_select::filter::filter_record_batch(&l, &is_open)?);
+            closed_rows.push(arrow_select::filter::filter_record_batch(&l, &not_open)?);
+        }
+    }
+    let n_rows: usize = open_rows
+        .iter()
+        .chain(&closed_rows)
+        .map(|b| b.num_rows())
+        .sum();
+    let open = append_part(scope, Part::Open, open_rows, lance_schema()).await?;
+    let closed = append_part(scope, Part::Closed, closed_rows, lance_schema()).await?;
+    for (ds, time_cols) in [(open, false), (closed, true)] {
+        let Some(mut ds) = ds else { continue };
+        // ponytail: full index rebuild per update; switch to optimize_indices (merge new
+        // fragments into the existing indexes) when rebuild time at 10M facts matters.
         ds.create_index(
-            &[col],
-            IndexType::BTree,
-            Some(col.into()),
-            &ScalarIndexParams::default(),
+            &["text"],
+            IndexType::Inverted,
+            Some(FTS_INDEX.into()),
+            &InvertedIndexParams::default(),
             true,
         )
         .await?;
+        let cols: &[&str] = if time_cols {
+            &["ekey", "vkey", "valid_from", "valid_to"]
+        } else {
+            &["ekey", "vkey"]
+        };
+        for col in cols {
+            ds.create_index(
+                &[col],
+                IndexType::BTree,
+                Some((*col).into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await?;
+        }
     }
-    OPEN.lock().unwrap().remove(&index_uri(scope));
+    let marks = RecordBatch::try_new(
+        files_schema(),
+        vec![Arc::new(StringArray::from_iter_values(
+            files.iter().map(|(k, _)| k.as_str()),
+        ))],
+    )?;
+    append_part(scope, Part::Files, vec![marks], files_schema()).await?;
+    OPEN.lock().unwrap().remove(&base_uri(scope));
     Ok((n_rows, files.len()))
 }
 
@@ -316,48 +424,57 @@ pub async fn search(
     };
 
     let index = open_cached(scope, store.max_staleness()).await?;
-    let held = index.as_ref().map(|o| o.held.clone()).unwrap_or_default();
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
-    let (current, tail) = store.fact_files(scope, &held).await?;
-    if let Some(o) = &index {
-        let ds = &o.ds;
-        {
-            // Over-fetch: visibility filtering happens after ranking.
-            let mut scan = ds.scan();
-            // Valid time is pushed into the index query: a hub entity has hundreds of superseded
-            // versions with identical text, which would otherwise crowd out the current one.
-            if let Some(t) = valid_at {
-                scan.filter(&format!(
-                    "(valid_from IS NULL OR valid_from <= {t}) AND (valid_to IS NULL OR valid_to > {t})"
-                ))?
-                .prefilter(true);
-            }
-            let batches: Vec<RecordBatch> = scan
-                // The limit must be on the query: it makes the index return the BM25 top-k.
-                // A scanner limit would truncate an unranked match stream instead.
-                .full_text_search(
-                    FullTextSearchQuery::new(query.to_owned()).limit(Some((k * 20) as i64)),
-                )?
-                .try_into_stream()
-                .await?
-                .try_collect()
-                .await?;
-            for b in &batches {
-                let file = crate::strings(b, "data_file");
-                let score = b
-                    .column_by_name("_score")
-                    .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
-                for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate()
-                {
-                    if current.contains(&file[i]) {
-                        consider(
-                            fact,
-                            &commit,
-                            score.as_ref().map_or(0.0, |s| s.value(i)),
-                            false,
-                        );
-                    }
+    let (current, tail) = store.fact_files(scope, &index.held).await?;
+    // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
+    // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
+    // be, so that part is skipped.
+    let parts: Vec<(&Dataset, Option<String>)> = [
+        index.open.as_ref().map(|d| (d, None)),
+        index
+            .closed
+            .as_ref()
+            .filter(|_| valid_at != Some(i64::MAX))
+            .map(|d| {
+                let filter = valid_at.map(|t| {
+                    format!("(valid_from IS NULL OR valid_from <= {t}) AND valid_to > {t}")
+                });
+                (d, filter)
+            }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (ds, filter) in parts {
+        let mut scan = ds.scan();
+        if let Some(f) = filter {
+            scan.filter(&f)?.prefilter(true);
+        }
+        // Over-fetch: visibility filtering happens after ranking. The limit must be on the
+        // query, which makes the index return the BM25 top-k; a scanner limit would truncate
+        // an unranked match stream instead.
+        let batches: Vec<RecordBatch> = scan
+            .full_text_search(
+                FullTextSearchQuery::new(query.to_owned()).limit(Some((k * 20) as i64)),
+            )?
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
+        for b in &batches {
+            let file = crate::strings(b, "data_file");
+            let score = b
+                .column_by_name("_score")
+                .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
+            for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate() {
+                if current.contains(&file[i]) {
+                    consider(
+                        fact,
+                        &commit,
+                        score.as_ref().map_or(0.0, |s| s.value(i)),
+                        false,
+                    );
                 }
             }
         }
@@ -392,18 +509,17 @@ pub(crate) async fn key_lookup(
     key: Key<'_>,
 ) -> Result<Vec<(String, Fact)>> {
     let index = open_cached(scope, store.max_staleness()).await?;
-    let held = index.as_ref().map(|o| o.held.clone()).unwrap_or_default();
-    let (current, tail) = store.fact_files(scope, &held).await?;
+    let (current, tail) = store.fact_files(scope, &index.held).await?;
     let mut out = vec![];
-    if let Some(o) = &index {
-        let literal = key.text().replace('\'', "''");
-        let batches: Vec<RecordBatch> =
-            o.ds.scan()
-                .filter(&format!("{} = '{literal}'", key.column()))?
-                .try_into_stream()
-                .await?
-                .try_collect()
-                .await?;
+    let literal = key.text().replace('\'', "''");
+    for ds in [&index.open, &index.closed].into_iter().flatten() {
+        let batches: Vec<RecordBatch> = ds
+            .scan()
+            .filter(&format!("{} = '{literal}'", key.column()))?
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
         for b in &batches {
             let file = crate::strings(b, "data_file");
             for (i, row) in crate::decode_facts(b, "sources").into_iter().enumerate() {
