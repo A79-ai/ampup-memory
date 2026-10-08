@@ -5,7 +5,7 @@
 
 pub mod platform;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -18,7 +18,7 @@ use futures::TryStreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{DataFileFormat, FormatVersion, NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
-use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
 use iceberg::writer::file_writer::location_generator::{
@@ -147,6 +147,72 @@ impl Fact {
     }
 }
 
+pub const MAIN: &str = "main";
+
+struct LedgerRow {
+    commit_id: String,
+    branch: String,
+    parents: Vec<String>,
+}
+
+/// Commit graph of one scope. Every commit names its parents, so what a branch sees is
+/// everything reachable from its heads, as in git.
+struct Ledger {
+    rows: Vec<LedgerRow>,
+}
+
+impl Ledger {
+    /// Commits on `branch` that no other commit on `branch` names as a parent.
+    /// Concurrent writers can leave several heads; readers see all of them (no lost commits).
+    // ponytail: forks stay forked until the next commit names every head as a parent; a
+    // strictly linear ledger needs a conditional append (M7 check=concurrent-commits).
+    fn heads(&self, branch: &str) -> Vec<String> {
+        let on_branch = || self.rows.iter().filter(|r| r.branch == branch);
+        let named: HashSet<&str> = on_branch()
+            .flat_map(|r| r.parents.iter().map(String::as_str))
+            .collect();
+        on_branch()
+            .filter(|r| !named.contains(r.commit_id.as_str()))
+            .map(|r| r.commit_id.clone())
+            .collect()
+    }
+
+    fn reachable(&self, from: &[String]) -> HashSet<String> {
+        let parents: HashMap<&str, &[String]> = self
+            .rows
+            .iter()
+            .map(|r| (r.commit_id.as_str(), r.parents.as_slice()))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<String> = from.to_vec();
+        while let Some(c) = stack.pop() {
+            if let Some(ps) = parents.get(c.as_str()) {
+                stack.extend(ps.iter().cloned());
+            }
+            seen.insert(c);
+        }
+        seen
+    }
+
+    fn visible(&self, branch: &str) -> HashSet<String> {
+        self.reachable(&self.heads(branch))
+    }
+
+    /// The parents of a branch's creation row: main's heads when it was created.
+    fn base(&self, branch: &str) -> Option<Vec<String>> {
+        let ids: HashSet<&str> = self
+            .rows
+            .iter()
+            .filter(|r| r.branch == branch)
+            .map(|r| r.commit_id.as_str())
+            .collect();
+        self.rows
+            .iter()
+            .find(|r| r.branch == branch && !r.parents.iter().any(|p| ids.contains(p.as_str())))
+            .map(|r| r.parents.clone())
+    }
+}
+
 pub struct Store {
     catalog: Arc<dyn Catalog>,
 }
@@ -185,11 +251,38 @@ impl Store {
                 .create_table(&ns_ident, creation)
                 .await
                 .with_context(|| format!("create table {ns}.{name}"))?;
+            return Ok(());
+        }
+        // Additive evolution: add any optional column the engine knows and the table lacks.
+        let table = self.catalog.load_table(&ident).await?;
+        let current = table.metadata().current_schema().clone();
+        let missing: Vec<_> = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .filter(|f| current.field_by_name(&f.name).is_none())
+            .collect();
+        if !missing.is_empty() {
+            let tx = Transaction::new(&table);
+            let mut action = tx.update_schema();
+            for f in missing {
+                anyhow::ensure!(
+                    !f.required,
+                    "cannot add required column {ns}.{name}.{}",
+                    f.name
+                );
+                action = action.add_column(AddColumn::optional(&f.name, (*f.field_type).clone()));
+            }
+            action
+                .apply(tx)?
+                .commit(&*self.catalog)
+                .await
+                .with_context(|| format!("evolve schema of {ns}.{name}"))?;
         }
         Ok(())
     }
 
-    /// Write episodes and facts, then append the ledger row. Returns the commit id.
+    /// Write episodes and facts on `main`, then append the ledger row. Returns the commit id.
     pub async fn commit(
         &self,
         scope: &Scope,
@@ -197,9 +290,108 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
+        self.commit_on(scope, MAIN, actor, episodes, facts).await
+    }
+
+    /// Same as [`Store::commit`], on a named branch.
+    pub async fn commit_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        episodes: &[Episode],
+        facts: &[Fact],
+    ) -> Result<String> {
+        let ledger = self.ledger(scope).await?;
+        anyhow::ensure!(
+            branch == MAIN || ledger.base(branch).is_some(),
+            "no branch {branch:?} in {}",
+            scope.namespace()
+        );
         let commit_id = self.write_pending(scope, episodes, facts).await?;
-        self.append_ledger(&commit_id, scope, actor).await?;
+        self.append_ledger(&commit_id, scope, branch, &ledger.heads(branch), actor)
+            .await?;
         Ok(commit_id)
+    }
+
+    /// A branch is a ledger row whose parents are main's heads; it sees main as of then.
+    pub async fn create_branch(&self, scope: &Scope, branch: &str, actor: &str) -> Result<()> {
+        let ledger = self.ledger(scope).await?;
+        anyhow::ensure!(
+            branch != MAIN && ledger.base(branch).is_none(),
+            "branch {branch:?} already exists in {}",
+            scope.namespace()
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        self.append_ledger(&id, scope, branch, &ledger.heads(MAIN), actor)
+            .await
+    }
+
+    /// Merge a branch into main: a three-way comparison per (entity, predicate) against the
+    /// branch's base. If both sides changed the same key to different values the merge fails
+    /// and lists the conflicts; nothing is resolved by last write. Returns the merge commit id.
+    pub async fn merge(&self, scope: &Scope, branch: &str, actor: &str) -> Result<String> {
+        let ledger = self.ledger(scope).await?;
+        let base = ledger
+            .base(branch)
+            .with_context(|| format!("no branch {branch:?} in {}", scope.namespace()))?;
+        let base_set = ledger.reachable(&base);
+        let since = |b: &str| -> HashSet<String> {
+            ledger
+                .reachable(&ledger.heads(b))
+                .difference(&base_set)
+                .cloned()
+                .collect()
+        };
+        let (main_new, branch_new) = (since(MAIN), since(branch));
+
+        type Changes = HashMap<(String, String), BTreeSet<String>>;
+        let (mut main_changes, mut branch_changes) = (Changes::new(), Changes::new());
+        for b in scan(&self.table(&scope.namespace(), FACTS).await?).await? {
+            let (commit, ent, pred, val) = (
+                strings(&b, "commit_id"),
+                strings(&b, "entity"),
+                strings(&b, "predicate"),
+                strings(&b, "value"),
+            );
+            for i in 0..b.num_rows() {
+                let key = (ent[i].clone(), pred[i].clone());
+                if main_new.contains(&commit[i]) {
+                    main_changes
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(val[i].clone());
+                }
+                if branch_new.contains(&commit[i]) {
+                    branch_changes
+                        .entry(key)
+                        .or_default()
+                        .insert(val[i].clone());
+                }
+            }
+        }
+        let mut conflicts: Vec<String> = branch_changes
+            .iter()
+            .filter_map(|(k, theirs)| {
+                let ours = main_changes.get(k)?;
+                (ours != theirs)
+                    .then(|| format!("{}.{}: main={ours:?} {branch}={theirs:?}", k.0, k.1))
+            })
+            .collect();
+        conflicts.sort();
+        anyhow::ensure!(
+            conflicts.is_empty(),
+            "merge of {branch:?} has {} conflict(s): {}",
+            conflicts.len(),
+            conflicts.join("; ")
+        );
+
+        let mut parents = ledger.heads(MAIN);
+        parents.extend(ledger.heads(branch));
+        let id = uuid::Uuid::new_v4().to_string();
+        self.append_ledger(&id, scope, MAIN, &parents, actor)
+            .await?;
+        Ok(id)
     }
 
     /// Step 1 of a commit: bodies, then rows tagged with a pending commit id.
@@ -273,17 +465,23 @@ impl Store {
     }
 
     /// Step 2 of a commit: the atomic step that makes the commit visible (NFR-5).
-    pub async fn append_ledger(&self, commit_id: &str, scope: &Scope, actor: &str) -> Result<()> {
+    pub async fn append_ledger(
+        &self,
+        commit_id: &str,
+        scope: &Scope,
+        branch: &str,
+        parents: &[String],
+        actor: &str,
+    ) -> Result<()> {
         let table = self.table(SYSTEM_NS, LEDGER).await?;
-        // ponytail: no parent pointer yet; ledger order is the Iceberg snapshot sequence.
-        // Add parents with branches/merges (M7 branch-and-merge check).
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         let columns = vec![
             s(commit_id),
-            s("main"),
+            s(branch),
             s(actor),
             s(&scope.namespace()),
             ts([Some(now_micros())]),
+            s(&parents.join(",")),
         ];
         append(&*self.catalog, &table, columns).await
     }
@@ -297,8 +495,19 @@ impl Store {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
+        self.read_on(scope, MAIN, who, valid_at).await
+    }
+
+    /// Same as [`Store::read`], on a named branch.
+    pub async fn read_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Fact>> {
         let ns = scope.namespace();
-        let committed = self.committed(&ns).await?;
+        let committed = self.ledger(scope).await?.visible(branch);
         let acls = self.episode_acls(&ns, &committed).await?;
         let visible = |id: &String| acls.get(id).is_some_and(|acl| who.can_see(acl));
 
@@ -350,7 +559,7 @@ impl Store {
         episode_id: &str,
     ) -> Result<Option<Vec<u8>>> {
         let ns = scope.namespace();
-        let committed = self.committed(&ns).await?;
+        let committed = self.ledger(scope).await?.visible(MAIN);
         let acls = self.episode_acls(&ns, &committed).await?;
         if !acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
             return Ok(None);
@@ -364,20 +573,29 @@ impl Store {
         Ok(Some(body.to_vec()))
     }
 
-    /// Commit ids in the ledger for one scope's namespace.
-    async fn committed(&self, ns: &str) -> Result<HashSet<String>> {
-        let mut out = HashSet::new();
+    /// The ledger rows for one scope's namespace.
+    async fn ledger(&self, scope: &Scope) -> Result<Ledger> {
+        let ns = scope.namespace();
+        let mut rows = vec![];
         for b in scan(&self.table(SYSTEM_NS, LEDGER).await?).await? {
-            for (id, s) in strings(&b, "commit_id")
-                .into_iter()
-                .zip(strings(&b, "scope"))
-            {
-                if s == ns {
-                    out.insert(id);
+            let (id, branch, sc) = (
+                strings(&b, "commit_id"),
+                strings(&b, "branch"),
+                strings(&b, "scope"),
+            );
+            // Rows written before branches existed have no parents column value.
+            let parents = optional_strings(&b, "parents");
+            for i in 0..b.num_rows() {
+                if sc[i] == ns {
+                    rows.push(LedgerRow {
+                        commit_id: id[i].clone(),
+                        branch: branch[i].clone(),
+                        parents: split_list(parents[i].as_deref().unwrap_or("")),
+                    });
                 }
             }
         }
-        Ok(out)
+        Ok(Ledger { rows })
     }
 
     /// ACL per committed episode. An episode ingested again with a new ACL (its source
@@ -513,11 +731,98 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
             .is_none(),
         "uncommitted episode body is readable"
     );
+    smoke_branches(store, scope).await?;
     Ok(format!(
         "ok: commit {commit_id} in {}: orphan hidden, as-of respected, source-episode visibility \
-         enforced for 3 principals, bodies content-addressed and ACL-gated",
+         enforced for 3 principals, bodies content-addressed and ACL-gated; branches isolate, \
+         merge lands, conflicting merge refused",
         scope.namespace()
     ))
+}
+
+async fn smoke_branches(store: &Store, scope: &Scope) -> Result<()> {
+    use anyhow::ensure;
+    let tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let ent = |s: &str| format!("acme_{tag}_{s}");
+    let who = Principal::new("anyone", &[]);
+    let ep = Episode::new("chat", format!("[{tag}] branch test").as_bytes(), &["*"]);
+    let fact = |e: &str, p: &str, v: &str| Fact::new(&ent(e), p, v).from_episodes(&[&ep]);
+    let keys = |facts: Vec<Fact>| -> HashSet<String> {
+        facts
+            .into_iter()
+            .map(|f| format!("{}.{}={}", f.entity, f.predicate, f.value))
+            .collect()
+    };
+    let key = |e: &str, p: &str, v: &str| format!("{}.{p}={v}", ent(e));
+
+    store
+        .commit(
+            scope,
+            "smoke",
+            std::slice::from_ref(&ep),
+            &[fact("a", "stage", "discovery")],
+        )
+        .await?;
+    let draft = format!("draft_{tag}");
+    store.create_branch(scope, &draft, "smoke").await?;
+    ensure!(
+        store.create_branch(scope, &draft, "smoke").await.is_err(),
+        "duplicate branch name accepted"
+    );
+    store
+        .commit_on(scope, &draft, "smoke", &[], &[fact("a", "owner", "alice")])
+        .await?;
+    store
+        .commit(scope, "smoke", &[], &[fact("b", "stage", "won")])
+        .await?;
+
+    let main = keys(store.read(scope, &who, None).await?);
+    let on_draft = keys(store.read_on(scope, &draft, &who, None).await?);
+    ensure!(
+        main.contains(&key("a", "stage", "discovery")) && main.contains(&key("b", "stage", "won")),
+        "main is missing its own commits"
+    );
+    ensure!(
+        !main.contains(&key("a", "owner", "alice")),
+        "branch write leaked onto main"
+    );
+    ensure!(
+        on_draft.contains(&key("a", "stage", "discovery"))
+            && on_draft.contains(&key("a", "owner", "alice")),
+        "branch does not see its base plus its own commits"
+    );
+    ensure!(
+        !on_draft.contains(&key("b", "stage", "won")),
+        "branch sees a main commit made after it branched"
+    );
+
+    store.merge(scope, &draft, "smoke").await?;
+    let main = keys(store.read(scope, &who, None).await?);
+    ensure!(
+        main.contains(&key("a", "owner", "alice")),
+        "merged write not visible on main"
+    );
+
+    let fork = format!("fork_{tag}");
+    store.create_branch(scope, &fork, "smoke").await?;
+    store
+        .commit_on(scope, &fork, "smoke", &[], &[fact("c", "owner", "carol")])
+        .await?;
+    store
+        .commit(scope, "smoke", &[], &[fact("c", "owner", "dave")])
+        .await?;
+    let err = store.merge(scope, &fork, "smoke").await;
+    ensure!(
+        err.as_ref()
+            .is_err_and(|e| e.to_string().contains("conflict")),
+        "conflicting merge was not refused: {err:?}"
+    );
+    let main = keys(store.read(scope, &who, None).await?);
+    ensure!(
+        main.contains(&key("c", "owner", "dave")) && !main.contains(&key("c", "owner", "carol")),
+        "refused merge changed main"
+    );
+    Ok(())
 }
 
 fn ledger_schema() -> Result<Schema> {
@@ -527,6 +832,7 @@ fn ledger_schema() -> Result<Schema> {
         ("actor", true, PrimitiveType::String),
         ("scope", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        ("parents", false, PrimitiveType::String),
     ])
 }
 
@@ -614,6 +920,18 @@ fn ts(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
 fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     let a = b.column_by_name(col).expect(col).as_string::<i32>();
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
+}
+
+fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(a) => {
+            let a = a.as_string::<i32>();
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).to_string()))
+                .collect()
+        }
+    }
 }
 
 fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
