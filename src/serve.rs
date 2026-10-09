@@ -105,8 +105,14 @@ async fn handle(
     let Ok(body) = body.map(|b| b.to_bytes()) else {
         return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
     };
+    let t0 = std::time::Instant::now();
     Ok(match search_rows(&state, &user, &body).await {
-        Ok(v) => reply(StatusCode::OK, v),
+        Ok(v) => {
+            let mut r = reply(StatusCode::OK, v);
+            // server-side search time, for benchmarks that call through a tunnel
+            r.headers_mut().insert("x-search-ms", t0.elapsed().as_millis().to_string().parse().unwrap());
+            r
+        }
         Err(e) => {
             // Details stay in the service log; callers get a generic message.
             eprintln!("search failed for {user}: {e:#}");
