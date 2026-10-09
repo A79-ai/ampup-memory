@@ -85,16 +85,13 @@ async fn handle(
     if req.uri().path() != "/search" {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
-    // Snowflake's ingress sets the calling user; no header, no answer (no anonymous principal).
-    let Some(user) = req
+    // Logged only: service functions don't send it and nothing signs it (see `search_rows`).
+    let user = req
         .headers()
         .get("sf-context-current-user")
         .and_then(|v| v.to_str().ok())
-        .filter(|u| !u.is_empty())
-        .map(str::to_string)
-    else {
-        return Ok(reply(StatusCode::UNAUTHORIZED, json!({"error": "no caller identity"})));
-    };
+        .unwrap_or("-")
+        .to_string();
     if req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
