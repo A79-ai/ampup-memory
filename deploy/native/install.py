@@ -12,6 +12,7 @@ Then run consumer_setup.sql (with MEMORY_APP replaced by your app name) in a Sno
 """
 
 import argparse
+import os
 import subprocess
 from pathlib import Path
 
@@ -48,8 +49,13 @@ def main():
         subprocess.run(["docker", "pull", "--platform", "linux/amd64", a.image], check=True)
         source = a.image
     subprocess.run(["docker", "tag", source, target], check=True)
-    print(f"docker login to {repo_url.split('/')[0]} (your Snowflake user; a PAT if you sign in with SSO):")
-    subprocess.run(["docker", "login", repo_url.split("/")[0]], check=True)
+    registry = repo_url.split("/")[0]
+    if os.environ.get("SNOWFLAKE_PAT"):  # non-interactive: log in with a PAT from the environment
+        subprocess.run(["docker", "login", registry, "-u", db.user, "--password-stdin"],
+                       input=os.environ["SNOWFLAKE_PAT"], text=True, check=True)
+    else:
+        print(f"docker login to {registry} (your Snowflake user; a PAT if you sign in with SSO):")
+        subprocess.run(["docker", "login", registry], check=True)
     subprocess.run(["docker", "push", target], check=True)
 
     # 2. The package files, then the package, a version and the application.
