@@ -117,9 +117,14 @@ async fn handle(
 
 async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     let req: Value = serde_json::from_slice(body)?;
-    let rows = req["data"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("expected {{\"data\": [[row, query, k?], ...]}}"))?;
+    // Snowflake service functions send {"data": [[row, query, k?], ...]} and want rows back;
+    // BigQuery remote functions send {"calls": [[query, k?], ...]} and want {"replies": [...]}.
+    let (bigquery, rows) = match (req["data"].as_array(), req["calls"].as_array()) {
+        (Some(rows), _) => (false, rows),
+        (None, Some(calls)) => (true, calls),
+        _ => anyhow::bail!("expected {{\"data\": [[row, query, k?]]}} or {{\"calls\": [[query, k?]]}}"),
+    };
+    let arg = usize::from(!bigquery); // query's position in each row
     anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows ({})", rows.len());
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
     // The caller header is not signed (any service in the account can reach this endpoint and set
@@ -130,8 +135,8 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     let store = state.store.read().unwrap().clone();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let query = r[1].as_str().unwrap_or_default();
-        let k = r[2].as_u64().unwrap_or(10).min(50) as usize;
+        let query = r[arg].as_str().unwrap_or_default();
+        let k = r[arg + 1].as_u64().unwrap_or(10).min(50) as usize;
         let hits = search::search(&store, &state.scope, MAIN, &who, query, k, Some(i64::MAX)).await?;
         let hits: Vec<Value> = hits
             .iter()
@@ -143,7 +148,7 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
                 })
             })
             .collect();
-        out.push(json!([r[0], hits]));
+        out.push(if bigquery { json!(hits) } else { json!([r[0], hits]) });
     }
-    Ok(json!({ "data": out }))
+    Ok(if bigquery { json!({ "replies": out }) } else { json!({ "data": out }) })
 }
