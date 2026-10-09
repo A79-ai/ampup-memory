@@ -556,25 +556,29 @@ impl Store {
 
     async fn ensure_table(&self, ns: &str, name: &str, schema: Schema) -> Result<()> {
         let ns_ident = NamespaceIdent::new(ns.into());
+        // Two processes starting at once both see "missing" and both create: losing that race is
+        // fine as long as the object exists afterwards.
         if !self.catalog.namespace_exists(&ns_ident).await? {
-            self.catalog
-                .create_namespace(&ns_ident, HashMap::new())
-                .await
-                .with_context(|| format!("create namespace {ns}"))?;
+            if let Err(e) = self.catalog.create_namespace(&ns_ident, HashMap::new()).await {
+                if !self.catalog.namespace_exists(&ns_ident).await? {
+                    return Err(e).with_context(|| format!("create namespace {ns}"));
+                }
+            }
         }
         let ident = TableIdent::new(ns_ident.clone(), name.into());
         if !self.catalog.table_exists(&ident).await? {
             let creation = TableCreation::builder()
                 .name(name.into())
-                .schema(schema)
+                .schema(schema.clone())
                 // Snowflake Horizon accepts external writes on v2 tables only.
                 .format_version(FormatVersion::V2)
                 .build();
-            self.catalog
-                .create_table(&ns_ident, creation)
-                .await
-                .with_context(|| format!("create table {ns}.{name}"))?;
-            return Ok(());
+            match self.catalog.create_table(&ns_ident, creation).await {
+                Ok(_) => return Ok(()),
+                // created concurrently: fall through to the schema check on what is there
+                Err(_) if self.catalog.table_exists(&ident).await? => {}
+                Err(e) => return Err(e).with_context(|| format!("create table {ns}.{name}")),
+            }
         }
         // Additive evolution: add any optional column the engine knows and the table lacks.
         let table = self.catalog.load_table(&ident).await?;
