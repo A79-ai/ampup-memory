@@ -386,18 +386,30 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub fact: Fact,
-    /// Distinct query terms the fact's text contains; the primary sort key.
+    /// Distinct informative query terms the fact's text contains.
     pub terms_matched: usize,
-    /// BM25 from the index, 0 for rows found in the unindexed tail.
+    /// BM25 from the index; for rows from the unindexed tail, an estimate (see `search_with`).
     pub bm25: f32,
     pub from_tail: bool,
 }
 
-fn terms(s: &str) -> HashSet<String> {
+pub(crate) fn terms(s: &str) -> HashSet<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+/// Words that carry no topic: question words, articles, auxiliaries, and pure digits (date parts
+/// like 2026 / 04 / 02 match half the corpus; time is answered by valid-time, not by text).
+pub(crate) fn informative(t: &str) -> bool {
+    const STOP: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do", "does", "for", "from",
+        "has", "have", "how", "i", "in", "is", "it", "its", "of", "on", "or", "our", "that", "the",
+        "this", "to", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why",
+        "will", "with", "you",
+    ];
+    !STOP.contains(&t) && !t.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Top-`k` facts matching `query` that the principal may see on `branch`, valid at `valid_at`
@@ -425,7 +437,13 @@ pub(crate) async fn search_with(
     k: usize,
     valid_at: Option<i64>,
 ) -> Result<Vec<Hit>> {
-    let q_terms = terms(query);
+    let q_terms: HashSet<String> = terms(query).into_iter().filter(|t| informative(t)).collect();
+    if q_terms.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut fts_query: Vec<&str> = q_terms.iter().map(String::as_str).collect();
+    fts_query.sort_unstable();
+    let fts_query = fts_query.join(" ");
     let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut consider = |fact: Fact, commit: &str, bm25: f32, from_tail: bool| {
         if !vis.allows(commit, &fact, who, valid_at) {
@@ -478,7 +496,7 @@ pub(crate) async fn search_with(
         // an unranked match stream instead.
         let batches: Vec<RecordBatch> = scan
             .full_text_search(
-                FullTextSearchQuery::new(query.to_owned()).limit(Some((k * 20) as i64)),
+                FullTextSearchQuery::new(fts_query.clone()).limit(Some((k * 20) as i64)),
             )?
             .try_into_stream()
             .await?
@@ -511,11 +529,20 @@ pub(crate) async fn search_with(
         }
     }
 
+    // Rank by BM25 (IDF-weighted: a rare word counts for more than a common one). Rows from the
+    // unindexed tail have no BM25 yet; they get the share of the query's informative terms they
+    // contain, times the best indexed score, so a fresh exact match ranks with the best hits.
+    // ponytail: the tail estimate ignores IDF; keep index-wide term stats if fresh rows misrank.
     let mut out: Vec<Hit> = hits.into_values().collect();
+    let top = out.iter().filter(|h| !h.from_tail).map(|h| h.bm25).fold(1.0_f32, f32::max);
+    let n_terms = q_terms.len().max(1) as f32;
+    for h in out.iter_mut().filter(|h| h.from_tail) {
+        h.bm25 = top * h.terms_matched as f32 / n_terms;
+    }
     out.sort_by(|a, b| {
-        b.terms_matched
-            .cmp(&a.terms_matched)
-            .then(b.bm25.total_cmp(&a.bm25))
+        b.bm25
+            .total_cmp(&a.bm25)
+            .then(b.terms_matched.cmp(&a.terms_matched))
             .then(a.fact.fact_id.cmp(&b.fact.fact_id))
     });
     out.truncate(k);

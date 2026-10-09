@@ -3,6 +3,7 @@
 //! (`{"data": [[row, query, k?], ...]}` in, `{"data": [[row, hits], ...]}` out), which plain
 //! HTTP clients can use too.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use crate::{MAIN, Principal, Scope, Store, platform, search};
 const REFRESH: Duration = Duration::from_secs(300);
 const MAX_BODY: usize = 1 << 20;
 const MAX_ROWS: usize = 100;
+const SNIPPET_EPISODES: usize = 8;
 /// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
 const SERVICE_PRINCIPAL: &str = "service caller";
 
@@ -149,18 +151,55 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
             Some(t) => Some(t),
             None => Some(i64::MAX),
         };
-        let hits = search::search(&store, &state.scope, MAIN, &who, query, k, valid_at).await?;
-        let hits: Vec<Value> = hits
-            .iter()
-            .map(|h| {
-                json!({
-                    "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
-                    "valid_from": h.fact.valid_from, "valid_to": h.fact.valid_to, "fact_id": h.fact.fact_id,
-                    "source_episodes": h.fact.source_episodes, "score": h.bm25,
-                })
-            })
-            .collect();
+        // optional fifth field: also return the passage (this many chars) of each fact's source
+        // episode that best matches the query, for up to SNIPPET_EPISODES distinct episodes
+        let snippet_chars = r[arg + 3].as_u64().unwrap_or(0).min(4000) as usize;
+        let found = search::search(&store, &state.scope, MAIN, &who, query, k, valid_at).await?;
+        let mut snippets: HashMap<String, Option<String>> = HashMap::new();
+        let mut hits = Vec::with_capacity(found.len());
+        for h in &found {
+            let mut v = json!({
+                "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
+                "valid_from": h.fact.valid_from, "valid_to": h.fact.valid_to, "fact_id": h.fact.fact_id,
+                "source_episodes": h.fact.source_episodes, "score": h.bm25,
+            });
+            if snippet_chars > 0 {
+                if let Some(src) = h.fact.source_episodes.first() {
+                    if !snippets.contains_key(src) && snippets.len() < SNIPPET_EPISODES {
+                        // the reader's own access applies: an episode they can't see gives no text
+                        let body = store.episode_body(&state.scope, &who, src).await?;
+                        let text = body.map(|b| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
+                        snippets.insert(src.clone(), text);
+                    }
+                    if let Some(Some(t)) = snippets.get(src) {
+                        v["source_snippet"] = json!(t);
+                    }
+                }
+            }
+            hits.push(v);
+        }
         out.push(if bigquery { json!(hits) } else { json!([r[0], hits]) });
     }
     Ok(if bigquery { json!({ "replies": out }) } else { json!({ "data": out }) })
+}
+
+/// The `n`-char window of `body` holding the most of the query's informative terms (half-window steps).
+fn best_window(body: &str, query: &str, n: usize) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    if chars.len() <= n {
+        return body.to_string();
+    }
+    let terms: Vec<String> = search::terms(query).into_iter().filter(|t| search::informative(t)).collect();
+    let hits = |w: &str| {
+        let w = w.to_lowercase();
+        terms.iter().map(|t| w.matches(t.as_str()).count()).sum::<usize>()
+    };
+    let (mut best, mut at) = (0, 0);
+    for start in (0..chars.len() - n + 1).step_by((n / 2).max(1)) {
+        let h = hits(&chars[start..start + n].iter().collect::<String>());
+        if h > best {
+            (best, at) = (h, start);
+        }
+    }
+    chars[at..at + n].iter().collect()
 }
