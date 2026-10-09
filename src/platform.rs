@@ -11,6 +11,8 @@ use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFactory};
 
 /// Build the catalog named by `MEMSTORE_PLATFORM` (gcp | snowflake | rest | local).
+const SPCS_TOKEN: &str = "/snowflake/session/token";
+
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     let platform = env("MEMSTORE_PLATFORM")?;
     if platform == "local" {
@@ -18,6 +20,23 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     }
     let props = match platform.as_str() {
         "gcp" => gcp_props(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?)?,
+        // Inside Snowpark Container Services: the service's own session token, as a bearer.
+        // ponytail: read once; the file rotates, so long-lived services must rebuild the catalog.
+        "snowflake" if std::path::Path::new(SPCS_TOKEN).exists() => HashMap::from([
+            (
+                "uri".into(),
+                format!("https://{}/polaris/api/catalog", env("SNOWFLAKE_HOST")?),
+            ),
+            ("warehouse".into(), env("SNOWFLAKE_DATABASE")?),
+            (
+                "token".into(),
+                std::fs::read_to_string(SPCS_TOKEN)?.trim().into(),
+            ),
+            (
+                "header.X-Iceberg-Access-Delegation".into(),
+                "vended-credentials".into(),
+            ),
+        ]),
         "snowflake" => snowflake_props(
             &env("SNOWFLAKE_ACCOUNT")?,
             &env("SNOWFLAKE_DATABASE")?,
