@@ -715,7 +715,11 @@ pub async fn load(
 ) -> Result<String> {
     use crate::{Episode, Fact, Scope};
     let episodes: Vec<GenEpisode> = read_jsonl(&dir.join("episodes.jsonl"))?;
-    let facts: Vec<GenFact> = read_jsonl(&dir.join("facts.jsonl"))?;
+    // A batch with nothing extracted has no facts file (Snowflake's COPY writes none for 0 rows).
+    let facts: Vec<GenFact> = match dir.join("facts.jsonl") {
+        p if p.exists() => read_jsonl(&p)?,
+        _ => vec![],
+    };
     let wanted = scope_filter(dir, only_scope)?;
     let mut by_scope: BTreeMap<String, Vec<GenEpisode>> = BTreeMap::new();
     for e in episodes {

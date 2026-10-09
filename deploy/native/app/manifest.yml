@@ -1,0 +1,17 @@
+manifest_version: 2
+version:
+  name: V0_1
+  label: "Memory 0.1"
+artifacts:
+  setup_script: setup.sql
+  readme: README.md
+  container_services:
+    images:
+      - /memstore_pkg_src/public/images/memstore:v0_1
+privileges:
+  - CREATE DATABASE:
+      description: "Creates the database that holds the memory's Iceberg tables (owned by the app; APP_USER can read them)."
+  - CREATE COMPUTE POOL:
+      description: "Runs the memory engine and its load jobs."
+  - CREATE EXTERNAL ACCESS INTEGRATION:
+      description: "Lets the engine read and write the memory's Iceberg files in this account's Snowflake-managed storage."

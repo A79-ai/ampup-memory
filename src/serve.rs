@@ -32,6 +32,7 @@ struct State {
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
     let store = Store::new(platform::catalog_from_env().await?);
+    store.ensure_scope(&scope).await?; // a fresh install has no tables yet
     search::update(&store, &scope).await?;
     let state = Arc::new(State {
         store: RwLock::new(Arc::new(store)),
