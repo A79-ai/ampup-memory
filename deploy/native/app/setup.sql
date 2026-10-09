@@ -109,6 +109,7 @@ BEGIN
   CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT)
     RETURNS VARIANT SERVICE = services.engine ENDPOINT = api AS '/search';
   GRANT USAGE ON FUNCTION api.search(VARCHAR, INT) TO APPLICATION ROLE app_user;
+  GRANT SERVICE ROLE services.engine!memory TO APPLICATION ROLE app_user;
   RETURN 'provisioned: memory in ' || UPPER(database) || ', engine in ' || pool ||
     '. Approve the "storage_access" app specification if you have not, then CALL core.engine_status().';
 END
@@ -284,3 +285,43 @@ BEGIN
 END
 $$;
 GRANT USAGE ON PROCEDURE core.resume() TO APPLICATION ROLE app_admin;
+
+-- Scheduled ingestion: a serverless task that runs core.ingest(model) every `minutes`.
+CREATE OR REPLACE PROCEDURE core.schedule_ingest(model STRING, minutes INT)
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  IF (NOT REGEXP_LIKE(model, '[a-z0-9][a-z0-9.-]*') OR minutes < 5 OR minutes > 1440) THEN
+    RETURN 'model must be a Cortex model name, minutes between 5 and 1440';
+  END IF;
+  EXECUTE IMMEDIATE 'CREATE OR REPLACE TASK state.ingest_task SCHEDULE = ''' || minutes || ' MINUTE''' ||
+    ' USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE = ''XSMALL'' AS CALL core.ingest(''' || model || ''')';
+  ALTER TASK state.ingest_task RESUME;
+  RETURN 'ingesting with ' || model || ' every ' || minutes || ' minutes';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.schedule_ingest(STRING, INT) TO APPLICATION ROLE app_admin;
+
+CREATE OR REPLACE PROCEDURE core.unschedule_ingest()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  DROP TASK IF EXISTS state.ingest_task;
+  RETURN 'scheduled ingestion stopped';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.unschedule_ingest() TO APPLICATION ROLE app_admin;
+
+-- Where MCP clients connect (Snowflake login required; APP_USER only).
+CREATE OR REPLACE PROCEDURE core.mcp_url()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+DECLARE
+  url STRING;
+BEGIN
+  SHOW ENDPOINTS IN SERVICE services.engine;
+  SELECT "ingress_url" INTO :url FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())) WHERE "name" = 'api';
+  RETURN 'https://' || url || '/mcp';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.mcp_url() TO APPLICATION ROLE app_user;

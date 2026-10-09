@@ -84,6 +84,14 @@ async fn handle(
             .unwrap()
     };
     let path = req.uri().path().to_string();
+    // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
+    // don't. Refuse any Origin that isn't explicitly allowed.
+    if let Some(origin) = req.headers().get(hyper::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let allowed = std::env::var("MEMSTORE_ALLOWED_ORIGINS").unwrap_or_default();
+        if !allowed.split(',').any(|a| !a.is_empty() && a.trim() == origin) {
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": "origin not allowed"})));
+        }
+    }
     if path == "/mcp" && req.method() != hyper::Method::POST {
         // Stateless server: no server-initiated stream to open.
         return Ok(reply(StatusCode::METHOD_NOT_ALLOWED, json!({"error": "POST JSON-RPC to /mcp"})));

@@ -21,4 +21,10 @@ spec:
   endpoints:
   - name: api
     port: 8080
-    public: false
+    # Public = reachable by MCP clients (CoCo, Claude, Cursor) through Snowflake's ingress, which
+    # authenticates every request with Snowflake login first; only the MEMORY service role may enter.
+    public: true
+  serviceRoles:
+  - name: memory
+    endpoints:
+    - api
