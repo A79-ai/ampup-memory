@@ -4992,6 +4992,7 @@ dependencies = [
  "iceberg-storage-opendal",
  "lance",
  "lance-index",
+ "lance-linalg",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

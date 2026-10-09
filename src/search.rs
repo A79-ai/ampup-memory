@@ -35,6 +35,12 @@ const EMBED_MODEL: fastembed::EmbeddingModel = fastembed::EmbeddingModel::BGESma
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
 const RRF_K: f32 = 60.0;
+/// Parts with at least this many rows get a vector index; smaller ones are scanned.
+const VEC_INDEX_ROWS: usize = 20_000;
+/// IVF partitions probed per vector search (of ~sqrt(rows)).
+const NPROBES: usize = 32;
+/// Most unindexed facts one search embeds (see `search_with`).
+const TAIL_EMBED_MAX: usize = 2_000;
 
 /// The local embedding model, loaded once per process. Its files are fetched on first use into
 /// `MEMSTORE_MODEL_DIR` (default `~/.cache/memstore/models`); bake them into images that have
@@ -187,7 +193,12 @@ fn fact_text(entity: &str, predicate: &str, value: &str) -> String {
 }
 
 /// Facts table rows of one Iceberg data file, as Lance rows.
-async fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
+/// `known` holds vectors already computed for a fact text; only other texts are embedded.
+async fn to_lance(
+    data_file: &str,
+    b: &RecordBatch,
+    known: &HashMap<String, Vec<f32>>,
+) -> Result<RecordBatch> {
     let col = |n: &str| crate::strings(b, n);
     let (ent, pred, val) = (col("entity"), col("predicate"), col("value"));
     let n = b.num_rows();
@@ -200,7 +211,22 @@ async fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
     let vkey: Vec<String> = (0..n)
         .map(|i| Key::Value(&pred[i], &val[i]).text())
         .collect();
-    let vecs = embed(text.clone()).await?;
+    let missing: Vec<String> = text
+        .iter()
+        .filter(|t| !known.contains_key(*t))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let fresh: HashMap<String, Vec<f32>> = missing
+        .iter()
+        .cloned()
+        .zip(embed(missing.clone()).await?)
+        .collect();
+    let vecs: Vec<Vec<f32>> = text
+        .iter()
+        .map(|t| known.get(t).or_else(|| fresh.get(t)).unwrap().clone())
+        .collect();
     let vec: ArrayRef = Arc::new(FixedSizeListArray::try_new(
         Arc::new(Field::new("item", DataType::Float32, true)),
         DIMS,
@@ -373,6 +399,35 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let mut clear: Vec<String> = held.difference(&current).cloned().collect();
     let stale = clear.len();
     clear.extend(files.iter().map(|(k, _)| k.clone()));
+    // Vectors of the rows about to be cleared, by text: a rewritten or re-added file mostly
+    // carries the same facts, and embedding is the slow part of an update.
+    let mut known: HashMap<String, Vec<f32>> = HashMap::new();
+    if !clear.is_empty() {
+        for part in [Part::Open, Part::Closed] {
+            let Some(d) = open_part(base, scope, part).await? else {
+                continue;
+            };
+            let batches: Vec<RecordBatch> = d
+                .scan()
+                .filter(&in_list(&clear))?
+                .project(&["text", "vec"])?
+                .try_into_stream()
+                .await?
+                .try_collect()
+                .await?;
+            for b in &batches {
+                let (t, v) = (
+                    b.column(0).as_string::<i32>(),
+                    b.column(1).as_fixed_size_list(),
+                );
+                for i in 0..b.num_rows() {
+                    let row = v.value(i);
+                    let f = row.as_primitive::<arrow_array::types::Float32Type>();
+                    known.insert(t.value(i).to_string(), f.values().to_vec());
+                }
+            }
+        }
+    }
     if !clear.is_empty() {
         for part in PARTS {
             if let Some(mut d) = open_part(base, scope, part).await? {
@@ -386,7 +441,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let (mut open_rows, mut closed_rows) = (vec![], vec![]);
     for (file, rows) in &files {
         for b in rows.iter() {
-            let l = to_lance(file, b).await?;
+            let l = to_lance(file, b, &known).await?;
             let is_open = arrow_array::BooleanArray::from_iter(
                 (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
             );
@@ -406,8 +461,6 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         let Some(mut ds) = ds else { continue };
         // ponytail: full index rebuild per update; switch to optimize_indices (merge new
         // fragments into the existing indexes) when rebuild time at 10M facts matters.
-        // ponytail: no vector index, so vector search is a flat scan of the part's embeddings
-        // (fine at per-scope sizes of ~100k facts); add IVF_PQ on `vec` beyond that.
         ds.create_index(
             &["text"],
             IndexType::Inverted,
@@ -416,6 +469,23 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             true,
         )
         .await?;
+        // Small parts are searched by a flat scan of their embeddings; past VEC_INDEX_ROWS that
+        // scan dominates search time, so the part gets an IVF index (exact distances within the
+        // probed partitions; about sqrt(rows) partitions, of which search probes NPROBES).
+        let rows = ds.count_rows(None).await?;
+        if rows >= VEC_INDEX_ROWS {
+            ds.create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec".into()),
+                &lance::index::vector::VectorIndexParams::ivf_flat(
+                    (rows as f64).sqrt() as usize,
+                    lance_linalg::distance::MetricType::L2,
+                ),
+                true,
+            )
+            .await?;
+        }
         let cols: &[&str] = if time_cols {
             &["ekey", "vkey", "valid_from", "valid_to"]
         } else {
@@ -580,7 +650,7 @@ pub(crate) async fn search_with(
                 scan.filter(f)?.prefilter(true);
             }
             if by_vector {
-                scan.nearest("vec", &q_vec, k * 20)?;
+                scan.nearest("vec", &q_vec, k * 20)?.nprobes(NPROBES);
             } else {
                 scan.full_text_search(
                     FullTextSearchQuery::new(fts_query.clone()).limit(Some((k * 20) as i64)),
@@ -609,14 +679,31 @@ pub(crate) async fn search_with(
     }
 
     // The unindexed tail: newer, rewritten or newly-deleted-from data files, scanned directly.
-    // ponytail: tail rows are found by keyword only, until the next `update` embeds them;
-    // embed the tail at query time if fresh facts must be found by meaning right away.
-    for (_, rows) in &tail {
-        for b in rows.iter() {
-            for (commit, fact) in crate::decode_facts(b, "source_episodes") {
-                consider(fact, &commit, Some(0.0), None, true);
-            }
-        }
+    // Its facts are embedded here too, unless there are more than TAIL_EMBED_MAX of them (after a
+    // compaction, say), when they are found by keyword only until the next index update.
+    let tail_facts: Vec<(String, Fact)> = tail
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .flat_map(|b| crate::decode_facts(b, "source_episodes"))
+        .collect();
+    let tail_vecs = if tail_facts.len() <= TAIL_EMBED_MAX && !tail_facts.is_empty() {
+        let texts = tail_facts
+            .iter()
+            .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
+            .collect();
+        Some(embed(texts).await?)
+    } else {
+        None
+    };
+    for (i, (commit, fact)) in tail_facts.into_iter().enumerate() {
+        // Squared L2, as Lance reports `_distance`, so tail and index rows rank on one scale.
+        let d = tail_vecs.as_ref().map(|v| {
+            v[i].iter()
+                .zip(q_vec.values().iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+        });
+        consider(fact, &commit, Some(0.0), d, true);
     }
 
     // Keyword ranking is by BM25 (IDF-weighted: a rare word counts for more than a common one).

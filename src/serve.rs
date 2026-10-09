@@ -35,19 +35,21 @@ struct State {
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
     let store = Store::new(platform::catalog_from_env().await?);
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
-    search::update(&store, &scope).await?;
     let state = Arc::new(State {
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
     });
     let bg = state.clone();
+    // Index updates run in the background, the first one right away: after an index layout
+    // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
+    // the facts table directly, keyword only, rather than the port staying closed.
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(REFRESH).await;
             if let Err(e) = refresh(&bg).await {
                 eprintln!("refresh failed (serving the previous store): {e:#}");
             }
+            tokio::time::sleep(REFRESH).await;
         }
     });
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
