@@ -2,3 +2,5 @@
 /claude_corpora
 /reports
 docs/figure/*.png
+claude_corpora_*/
+reports/evals/*.jsonl
