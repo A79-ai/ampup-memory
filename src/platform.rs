@@ -150,8 +150,8 @@ fn gcp_token() -> Result<String> {
     if let Ok(t) = std::env::var("GCP_ACCESS_TOKEN") {
         return Ok(t);
     }
-    // Cloud Run (no gcloud): the service account's token from the metadata server.
-    if std::env::var("K_SERVICE").is_ok() {
+    // Cloud Run services and jobs (no gcloud): the service account's token from the metadata server.
+    if ["K_SERVICE", "CLOUD_RUN_JOB"].iter().any(|k| std::env::var(k).is_ok()) {
         return metadata_token();
     }
     let out = std::process::Command::new("gcloud")
