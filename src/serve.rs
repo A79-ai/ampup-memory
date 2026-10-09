@@ -101,24 +101,38 @@ async fn handle(
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
         .is_some_and(|n| n > MAX_BODY)
     {
-        return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
+        return Ok(reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "request too large"}),
+        ));
     }
-    let body = http_body_util::Limited::new(req.into_body(), MAX_BODY).collect().await;
+    let body = http_body_util::Limited::new(req.into_body(), MAX_BODY)
+        .collect()
+        .await;
     let Ok(body) = body.map(|b| b.to_bytes()) else {
-        return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
+        return Ok(reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "request too large"}),
+        ));
     };
     let t0 = std::time::Instant::now();
     Ok(match search_rows(&state, &user, &body).await {
         Ok(v) => {
             let mut r = reply(StatusCode::OK, v);
             // server-side search time, for benchmarks that call through a tunnel
-            r.headers_mut().insert("x-search-ms", t0.elapsed().as_millis().to_string().parse().unwrap());
+            r.headers_mut().insert(
+                "x-search-ms",
+                t0.elapsed().as_millis().to_string().parse().unwrap(),
+            );
             r
         }
         Err(e) => {
             // Details stay in the service log; callers get a generic message.
             eprintln!("search failed for {user}: {e:#}");
-            reply(StatusCode::BAD_REQUEST, json!({"error": "bad request or search failed"}))
+            reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "bad request or search failed"}),
+            )
         }
     })
 }
@@ -130,7 +144,9 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     let (bigquery, rows) = match (req["data"].as_array(), req["calls"].as_array()) {
         (Some(rows), _) => (false, rows),
         (None, Some(calls)) => (true, calls),
-        _ => anyhow::bail!("expected {{\"data\": [[row, query, k?]]}} or {{\"calls\": [[query, k?]]}}"),
+        _ => anyhow::bail!(
+            "expected {{\"data\": [[row, query, k?]]}} or {{\"calls\": [[query, k?]]}}"
+        ),
     };
     let arg = usize::from(!bigquery); // query's position in each row
     anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows ({})", rows.len());
@@ -161,14 +177,16 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
             let mut v = json!({
                 "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
                 "valid_from": h.fact.valid_from, "valid_to": h.fact.valid_to, "fact_id": h.fact.fact_id,
-                "source_episodes": h.fact.source_episodes, "score": h.bm25,
+                "source_episodes": h.fact.source_episodes, "score": h.score,
             });
             if snippet_chars > 0 {
                 if let Some(src) = h.fact.source_episodes.first() {
                     if !snippets.contains_key(src) && snippets.len() < SNIPPET_EPISODES {
                         // the reader's own access applies: an episode they can't see gives no text
                         let body = store.episode_body(&state.scope, &who, src).await?;
-                        let text = body.map(|b| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
+                        let text = body.map(|b| {
+                            best_window(&String::from_utf8_lossy(&b), query, snippet_chars)
+                        });
                         snippets.insert(src.clone(), text);
                     }
                     if let Some(Some(t)) = snippets.get(src) {
@@ -178,9 +196,17 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
             }
             hits.push(v);
         }
-        out.push(if bigquery { json!(hits) } else { json!([r[0], hits]) });
+        out.push(if bigquery {
+            json!(hits)
+        } else {
+            json!([r[0], hits])
+        });
     }
-    Ok(if bigquery { json!({ "replies": out }) } else { json!({ "data": out }) })
+    Ok(if bigquery {
+        json!({ "replies": out })
+    } else {
+        json!({ "data": out })
+    })
 }
 
 /// The `n`-char window of `body` holding the most of the query's informative terms (half-window steps).
@@ -189,10 +215,16 @@ pub fn best_window(body: &str, query: &str, n: usize) -> String {
     if chars.len() <= n {
         return body.to_string();
     }
-    let terms: Vec<String> = search::terms(query).into_iter().filter(|t| search::informative(t)).collect();
+    let terms: Vec<String> = search::terms(query)
+        .into_iter()
+        .filter(|t| search::informative(t))
+        .collect();
     let hits = |w: &str| {
         let w = w.to_lowercase();
-        terms.iter().map(|t| w.matches(t.as_str()).count()).sum::<usize>()
+        terms
+            .iter()
+            .map(|t| w.matches(t.as_str()).count())
+            .sum::<usize>()
     };
     let (mut best, mut at) = (0, 0);
     for start in (0..chars.len() - n + 1).step_by((n / 2).max(1)) {

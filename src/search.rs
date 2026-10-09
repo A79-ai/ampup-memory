@@ -1,7 +1,8 @@
 //! The derived index over facts (spec A-4): one Lance dataset per scope, kept next to the data
 //! and rebuildable from the facts table at any time (design rule 3). It carries a BM25
-//! inverted index for lexical search and BTree scalar indexes for fact-key lookups, so
-//! neither needs the scope's facts in memory.
+//! inverted index for lexical search, an embedding per fact for semantic search (the two are
+//! fused by reciprocal rank), and BTree scalar indexes for fact-key lookups, so none needs the
+//! scope's facts in memory.
 //!
 //! The index covers whole Iceberg data files, keyed by path plus delete files. Index rows are
 //! trusted only for keys still in the table's current snapshot; every other current file
@@ -14,8 +15,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arrow_array::{
-    Array, ArrayRef, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
-    cast::AsArray,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Int64Array, RecordBatch,
+    RecordBatchIterator, StringArray, cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
@@ -28,6 +29,53 @@ use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexP
 use crate::{Fact, Principal, Scope, Store};
 
 const FTS_INDEX: &str = "facts_text";
+/// Embedding width of [`EMBED_MODEL`].
+const DIMS: i32 = 384;
+const EMBED_MODEL: fastembed::EmbeddingModel = fastembed::EmbeddingModel::BGESmallENV15;
+/// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
+/// keyword and vector rankings.
+const RRF_K: f32 = 60.0;
+
+/// The local embedding model, loaded once per process. Its files are fetched on first use into
+/// `MEMSTORE_MODEL_DIR` (default `~/.cache/memstore/models`); bake them into images that have
+/// no egress.
+static EMBEDDER: std::sync::LazyLock<std::sync::Mutex<Option<fastembed::TextEmbedding>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Unit-length embeddings of `texts`, computed off the async runtime.
+async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
+        let mut m = EMBEDDER.lock().unwrap();
+        if m.is_none() {
+            let dir = std::env::var("MEMSTORE_MODEL_DIR").unwrap_or_else(|_| {
+                format!(
+                    "{}/.cache/memstore/models",
+                    std::env::var("HOME").unwrap_or_else(|_| ".".into())
+                )
+            });
+            *m = Some(fastembed::TextEmbedding::try_new(
+                fastembed::TextInitOptions::new(EMBED_MODEL)
+                    .with_cache_dir(dir.into())
+                    .with_show_download_progress(false),
+            )?);
+        }
+        let mut v = m.as_mut().unwrap().embed(&texts, Some(64))?;
+        for e in &mut v {
+            let n = e.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+            e.iter_mut().for_each(|x| *x /= n);
+        }
+        Ok(v)
+    })
+    .await?
+}
+
+fn vec_field() -> Field {
+    Field::new(
+        "vec",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIMS),
+        false,
+    )
+}
 /// Separates the parts of a key column; not expected inside entity, predicate or value.
 const SEP: char = '\u{1f}';
 
@@ -71,8 +119,9 @@ pub fn default_index_base() -> String {
 }
 
 fn base_uri(base: &str, scope: &Scope) -> String {
-    // v3: split into open/closed parts plus a files marker; older layouts are ignored.
-    format!("{}/{}/v3", base.trim_end_matches('/'), scope.namespace())
+    // v4: open/closed parts with an embedding column, plus a files marker; older layouts are
+    // ignored (the next `update` rebuilds the index from the facts table).
+    format!("{}/{}/v4", base.trim_end_matches('/'), scope.namespace())
 }
 
 /// A scope's index is two Lance datasets of fact rows, split by whether the row's validity
@@ -120,6 +169,7 @@ fn lance_schema() -> Arc<Schema> {
         s("text"),
         s("ekey"),
         s("vkey"),
+        vec_field(),
     ]))
 }
 
@@ -137,7 +187,7 @@ fn fact_text(entity: &str, predicate: &str, value: &str) -> String {
 }
 
 /// Facts table rows of one Iceberg data file, as Lance rows.
-fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
+async fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
     let col = |n: &str| crate::strings(b, n);
     let (ent, pred, val) = (col("entity"), col("predicate"), col("value"));
     let n = b.num_rows();
@@ -150,6 +200,13 @@ fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
     let vkey: Vec<String> = (0..n)
         .map(|i| Key::Value(&pred[i], &val[i]).text())
         .collect();
+    let vecs = embed(text.clone()).await?;
+    let vec: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        DIMS,
+        Arc::new(Float32Array::from(vecs.concat())),
+        None,
+    )?);
     let ts = |n: &str| -> ArrayRef { Arc::new(Int64Array::from(crate::timestamps(b, n))) };
     let st = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
     Ok(RecordBatch::try_new(
@@ -167,6 +224,7 @@ fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
             st(text),
             st(ekey),
             st(vkey),
+            vec,
         ],
     )?)
 }
@@ -328,7 +386,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let (mut open_rows, mut closed_rows) = (vec![], vec![]);
     for (file, rows) in &files {
         for b in rows.iter() {
-            let l = to_lance(file, b)?;
+            let l = to_lance(file, b).await?;
             let is_open = arrow_array::BooleanArray::from_iter(
                 (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
             );
@@ -348,6 +406,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         let Some(mut ds) = ds else { continue };
         // ponytail: full index rebuild per update; switch to optimize_indices (merge new
         // fragments into the existing indexes) when rebuild time at 10M facts matters.
+        // ponytail: no vector index, so vector search is a flat scan of the part's embeddings
+        // (fine at per-scope sizes of ~100k facts); add IVF_PQ on `vec` beyond that.
         ds.create_index(
             &["text"],
             IndexType::Inverted,
@@ -388,8 +448,13 @@ pub struct Hit {
     pub fact: Fact,
     /// Distinct informative query terms the fact's text contains.
     pub terms_matched: usize,
-    /// BM25 from the index; for rows from the unindexed tail, an estimate (see `search_with`).
+    /// BM25 from the index (0 if the fact didn't match by keyword); for rows from the unindexed
+    /// tail, an estimate (see `search_with`).
     pub bm25: f32,
+    /// Distance of the fact's embedding from the query's, if it was among the nearest.
+    pub distance: Option<f32>,
+    /// Reciprocal-rank fusion of the keyword and vector rankings; hits are ordered by it.
+    pub score: f32,
     pub from_tail: bool,
 }
 
@@ -437,31 +502,47 @@ pub(crate) async fn search_with(
     k: usize,
     valid_at: Option<i64>,
 ) -> Result<Vec<Hit>> {
-    let q_terms: HashSet<String> = terms(query).into_iter().filter(|t| informative(t)).collect();
-    if q_terms.is_empty() {
+    let q_terms: HashSet<String> = terms(query)
+        .into_iter()
+        .filter(|t| informative(t))
+        .collect();
+    if query.trim().is_empty() {
         return Ok(vec![]);
     }
     let mut fts_query: Vec<&str> = q_terms.iter().map(String::as_str).collect();
     fts_query.sort_unstable();
     let fts_query = fts_query.join(" ");
+    let q_vec = Float32Array::from(embed(vec![query.to_string()]).await?.remove(0));
     let mut hits: HashMap<String, Hit> = HashMap::new();
-    let mut consider = |fact: Fact, commit: &str, bm25: f32, from_tail: bool| {
-        if !vis.allows(commit, &fact, who, valid_at) {
-            return;
-        }
-        let matched = terms(&fact_text(&fact.entity, &fact.predicate, &fact.value))
-            .intersection(&q_terms)
-            .count();
-        if matched == 0 {
-            return;
-        }
-        hits.entry(fact.fact_id.clone()).or_insert(Hit {
-            fact,
-            terms_matched: matched,
-            bm25,
-            from_tail,
-        });
-    };
+    // A fact the principal may see, found by keyword (with its BM25) or by vector (with its
+    // distance), or both.
+    let mut consider =
+        |fact: Fact, commit: &str, bm25: Option<f32>, distance: Option<f32>, from_tail: bool| {
+            if !vis.allows(commit, &fact, who, valid_at) {
+                return;
+            }
+            let matched = terms(&fact_text(&fact.entity, &fact.predicate, &fact.value))
+                .intersection(&q_terms)
+                .count();
+            let bm25 = bm25.filter(|_| matched > 0);
+            if bm25.is_none() && distance.is_none() {
+                return;
+            }
+            let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
+                fact,
+                terms_matched: matched,
+                bm25: 0.0,
+                distance: None,
+                score: 0.0,
+                from_tail,
+            });
+            if let Some(b) = bm25 {
+                h.bm25 = h.bm25.max(b);
+            }
+            if let Some(d) = distance {
+                h.distance = Some(h.distance.map_or(d, |x| x.min(d)));
+            }
+        };
 
     let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
@@ -487,63 +568,94 @@ pub(crate) async fn search_with(
     .flatten()
     .collect();
     for (ds, filter) in parts {
-        let mut scan = ds.scan();
-        if let Some(f) = filter {
-            scan.filter(&f)?.prefilter(true);
-        }
-        // Over-fetch: visibility filtering happens after ranking. The limit must be on the
-        // query, which makes the index return the BM25 top-k; a scanner limit would truncate
-        // an unranked match stream instead.
-        let batches: Vec<RecordBatch> = scan
-            .full_text_search(
-                FullTextSearchQuery::new(fts_query.clone()).limit(Some((k * 20) as i64)),
-            )?
-            .try_into_stream()
-            .await?
-            .try_collect()
-            .await?;
-        for b in &batches {
-            let file = crate::strings(b, "data_file");
-            let score = b
-                .column_by_name("_score")
-                .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
-            for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate() {
-                if current.contains(&file[i]) {
-                    consider(
-                        fact,
-                        &commit,
-                        score.as_ref().map_or(0.0, |s| s.value(i)),
-                        false,
-                    );
+        // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
+        // the query, which makes the index return the BM25 top-k; a scanner limit would
+        // truncate an unranked match stream instead.
+        for by_vector in [false, true] {
+            if !by_vector && q_terms.is_empty() {
+                continue;
+            }
+            let mut scan = ds.scan();
+            if let Some(f) = &filter {
+                scan.filter(f)?.prefilter(true);
+            }
+            if by_vector {
+                scan.nearest("vec", &q_vec, k * 20)?;
+            } else {
+                scan.full_text_search(
+                    FullTextSearchQuery::new(fts_query.clone()).limit(Some((k * 20) as i64)),
+                )?;
+            }
+            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+            for b in &batches {
+                let file = crate::strings(b, "data_file");
+                let col = if by_vector { "_distance" } else { "_score" };
+                let v = b
+                    .column_by_name(col)
+                    .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
+                for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate()
+                {
+                    if current.contains(&file[i]) {
+                        let x = v.as_ref().map_or(0.0, |s| s.value(i));
+                        if by_vector {
+                            consider(fact, &commit, None, Some(x), false);
+                        } else {
+                            consider(fact, &commit, Some(x), None, false);
+                        }
+                    }
                 }
             }
         }
     }
 
     // The unindexed tail: newer, rewritten or newly-deleted-from data files, scanned directly.
+    // ponytail: tail rows are found by keyword only, until the next `update` embeds them;
+    // embed the tail at query time if fresh facts must be found by meaning right away.
     for (_, rows) in &tail {
         for b in rows.iter() {
             for (commit, fact) in crate::decode_facts(b, "source_episodes") {
-                consider(fact, &commit, 0.0, true);
+                consider(fact, &commit, Some(0.0), None, true);
             }
         }
     }
 
-    // Rank by BM25 (IDF-weighted: a rare word counts for more than a common one). Rows from the
-    // unindexed tail have no BM25 yet; they get the share of the query's informative terms they
-    // contain, times the best indexed score, so a fresh exact match ranks with the best hits.
+    // Keyword ranking is by BM25 (IDF-weighted: a rare word counts for more than a common one).
+    // Rows from the unindexed tail have no BM25 yet; they get the share of the query's
+    // informative terms they contain, times the best indexed score, so a fresh exact match
+    // ranks with the best hits.
     // ponytail: the tail estimate ignores IDF; keep index-wide term stats if fresh rows misrank.
     let mut out: Vec<Hit> = hits.into_values().collect();
-    let top = out.iter().filter(|h| !h.from_tail).map(|h| h.bm25).fold(1.0_f32, f32::max);
+    let top = out
+        .iter()
+        .filter(|h| !h.from_tail)
+        .map(|h| h.bm25)
+        .fold(1.0_f32, f32::max);
     let n_terms = q_terms.len().max(1) as f32;
     for h in out.iter_mut().filter(|h| h.from_tail) {
         h.bm25 = top * h.terms_matched as f32 / n_terms;
     }
-    out.sort_by(|a, b| {
-        b.bm25
-            .total_cmp(&a.bm25)
-            .then(b.terms_matched.cmp(&a.terms_matched))
+    // Fuse the keyword and vector rankings by reciprocal rank.
+    let tiebreak = |a: &Hit, b: &Hit| {
+        b.terms_matched
+            .cmp(&a.terms_matched)
             .then(a.fact.fact_id.cmp(&b.fact.fact_id))
+    };
+    out.sort_by(|a, b| b.bm25.total_cmp(&a.bm25).then(tiebreak(a, b)));
+    for (r, h) in out.iter_mut().filter(|h| h.bm25 > 0.0).enumerate() {
+        h.score += 1.0 / (RRF_K + r as f32);
+    }
+    out.sort_by(|a, b| {
+        let d = |h: &Hit| h.distance.unwrap_or(f32::INFINITY);
+        d(a).total_cmp(&d(b)).then(tiebreak(a, b))
+    });
+    for (r, h) in out.iter_mut().filter(|h| h.distance.is_some()).enumerate() {
+        h.score += 1.0 / (RRF_K + r as f32);
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(b.bm25.total_cmp(&a.bm25))
+            .then(tiebreak(a, b))
     });
     out.truncate(k);
     Ok(out)
