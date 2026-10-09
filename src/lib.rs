@@ -7,6 +7,7 @@ pub mod checks;
 pub mod corpus;
 pub mod platform;
 pub mod search;
+pub mod serve;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -2142,7 +2143,7 @@ fn validate_acl_entry(a: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn split_list(s: &str) -> Vec<String> {
+pub fn split_list(s: &str) -> Vec<String> {
     s.split(',')
         .filter(|x| !x.is_empty())
         .map(String::from)

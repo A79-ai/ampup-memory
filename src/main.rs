@@ -10,7 +10,8 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore load <dir> [episodes-per-commit] [only-scope|questions]
        memstore eval <dir> [only-scope|questions|all] [warm]
        memstore index <scope>   (bring the scope's Lance search index up to date)
-       memstore search <scope> <user> <query...>
+       memstore search <scope> <user[:group,...]> <query...>
+       memstore serve <scope> [port] [group,...]   (read service: POST /search, Snowflake service-function protocol)
        memstore maintain <scope> [keep]   (expire all but the last `keep` Iceberg snapshots)
        memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl, throughput)
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
@@ -127,6 +128,11 @@ async fn main() -> Result<()> {
                 "indexed {rows} rows from {files} new data files in {:.1}s",
                 t.elapsed().as_secs_f64()
             );
+        }
+        ["serve", scope, rest @ ..] => {
+            let port = rest.first().map_or(Ok(8080), |p| p.parse())?;
+            let groups = rest.get(1).map_or(vec![], |g| memstore::split_list(g));
+            memstore::serve::serve(port, Scope::parse(scope)?, groups).await?;
         }
         ["search", scope, user, query @ ..] => {
             // `user` or `user:group1,group2`
