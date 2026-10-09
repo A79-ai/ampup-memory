@@ -11,6 +11,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore eval <dir> [only-scope|questions|all] [warm]
        memstore index <scope>   (bring the scope's Lance search index up to date)
        memstore search <scope> <user> <query...>
+       memstore maintain <scope> [keep]   (expire all but the last `keep` Iceberg snapshots)
        memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl, throughput)
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
@@ -113,6 +114,12 @@ async fn main() -> Result<()> {
                 t.elapsed().as_millis()
             );
         }
+        ["maintain", scope, rest @ ..] => {
+            let keep = rest.first().map_or(Ok(10), |k| k.parse())?;
+            for (table, before, after) in store.maintain(&Scope::parse(scope)?, keep).await? {
+                println!("{table}: {before} -> {after} snapshots");
+            }
+        }
         ["index", scope] => {
             let t = std::time::Instant::now();
             let (rows, files) = memstore::search::update(&store, &Scope::parse(scope)?).await?;
@@ -177,7 +184,14 @@ async fn main() -> Result<()> {
                 |i: usize| -> Result<usize> { Ok(rest.get(i).copied().unwrap_or("0").parse()?) };
             let report = match rest {
                 ["concurrent", scope, ..] => {
-                    checks::concurrent_commits(catalog, &Scope::parse(scope)?, n(2)?, n(3)?).await?
+                    checks::concurrent_commits(
+                        catalog,
+                        &Scope::parse(scope)?,
+                        n(2)?,
+                        n(3)?,
+                        rest.contains(&"shared"),
+                    )
+                    .await?
                 }
                 ["pinning", scope, ..] => {
                     checks::snapshot_pinning(&store, &Scope::parse(scope)?, n(2)?).await?
@@ -203,7 +217,15 @@ async fn main() -> Result<()> {
                     )
                 }
                 ["throughput", scope, ..] => {
-                    checks::throughput(catalog, &Scope::parse(scope)?, n(2)?, n(3)?, n(4)?).await?
+                    checks::throughput(
+                        catalog,
+                        &Scope::parse(scope)?,
+                        n(2)?,
+                        n(3)?,
+                        n(4)?,
+                        rest.contains(&"shared"),
+                    )
+                    .await?
                 }
                 ["index-equivalence", scope, ..] => {
                     checks::index_equivalence(

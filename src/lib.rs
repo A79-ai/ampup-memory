@@ -8,7 +8,7 @@ pub mod corpus;
 pub mod platform;
 pub mod search;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -395,6 +395,36 @@ impl Session {
     }
 }
 
+/// A commit waiting for the group-commit leader.
+struct PendingCommit {
+    scope: Scope,
+    branch: String,
+    actor: String,
+    episodes: Vec<Episode>,
+    facts: Vec<Fact>,
+    done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+}
+
+#[derive(Default)]
+struct Group {
+    queue: Vec<PendingCommit>,
+    leading: bool,
+}
+
+/// If the leading caller is cancelled mid-batch, let the next caller lead. The cancelled
+/// batch's callers get an error; anything still queued is committed by the next leader.
+// ponytail: commits queued behind a cancelled leader wait for the next commit on this store;
+// a dedicated committer task would remove that edge if callers get cancelled in practice.
+struct LeaderGuard<'a>(&'a Mutex<Group>);
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.leading = false;
+        }
+    }
+}
+
 pub struct Store {
     catalog: Arc<dyn Catalog>,
     cache: Arc<Cache>,
@@ -410,6 +440,7 @@ pub struct Store {
     vis: Mutex<HashMap<(String, String), CachedVis>>,
     clock_offset_us: i64,
     index_base: String,
+    group: Mutex<Group>,
 }
 
 impl Store {
@@ -430,6 +461,7 @@ impl Store {
             vis: Mutex::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
+            group: Mutex::default(),
         }
     }
 
@@ -593,18 +625,149 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
-        let ledger = self.ledger(scope).await?;
-        anyhow::ensure!(
-            branch == MAIN || ledger.base(branch).is_some(),
-            "no branch {branch:?} in {}",
-            scope.namespace()
-        );
-        let commit_id = self.write_pending(scope, episodes, facts).await?;
-        self.append_ledger(&commit_id, scope, branch, actor, &|l: &Ledger| {
-            Ok(l.heads(branch))
-        })
+        validate_write(episodes, facts)?;
+        // Main always exists; only a named branch needs a ledger read to check.
+        if branch != MAIN {
+            let ledger = self.ledger(scope).await?;
+            anyhow::ensure!(
+                ledger.base(branch).is_some(),
+                "no branch {branch:?} in {}",
+                scope.namespace()
+            );
+        }
+        // Group commit: concurrent commits on this store share one data append per table and
+        // one ledger append. The first caller in leads, committing whatever is queued (its own
+        // request included) until the queue is empty; everyone gets their own commit id.
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let lead = {
+            let mut g = self.group.lock().unwrap();
+            g.queue.push(PendingCommit {
+                scope: scope.clone(),
+                branch: branch.to_string(),
+                actor: actor.to_string(),
+                episodes: episodes.to_vec(),
+                facts: facts.to_vec(),
+                done,
+            });
+            !std::mem::replace(&mut g.leading, true)
+        };
+        if lead {
+            let _guard = LeaderGuard(&self.group);
+            loop {
+                let batch = {
+                    let mut g = self.group.lock().unwrap();
+                    if g.queue.is_empty() {
+                        g.leading = false;
+                        break;
+                    }
+                    std::mem::take(&mut g.queue)
+                };
+                let ids: Vec<String> = batch
+                    .iter()
+                    .map(|_| uuid::Uuid::new_v4().to_string())
+                    .collect();
+                let result = self
+                    .commit_batch(&batch, &ids)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                for (p, id) in batch.into_iter().zip(ids) {
+                    let _ = p.done.send(result.clone().map(|_| id));
+                }
+            }
+        }
+        wait.await
+            .map_err(|_| anyhow::anyhow!("the group-commit leader was cancelled"))?
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// One batch of commits: rows grouped per scope into one append per table, then one ledger
+    /// append whose rows are chained per (scope, branch).
+    async fn commit_batch(&self, batch: &[PendingCommit], ids: &[String]) -> Result<()> {
+        let mut by_ns: BTreeMap<String, (Vec<(&str, &Episode)>, Vec<(&str, &Fact)>)> =
+            BTreeMap::new();
+        for (p, id) in batch.iter().zip(ids) {
+            let e = by_ns.entry(p.scope.namespace()).or_default();
+            e.0.extend(p.episodes.iter().map(|x| (id.as_str(), x)));
+            e.1.extend(p.facts.iter().map(|x| (id.as_str(), x)));
+        }
+        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs))| async move {
+            tokio::try_join!(self.write_episodes(ns, eps), self.write_facts(ns, fs))
+        }))
         .await?;
-        Ok(commit_id)
+        let entries: Vec<(&str, String, &str, &str)> = batch
+            .iter()
+            .zip(ids)
+            .map(|(p, id)| {
+                (
+                    id.as_str(),
+                    p.scope.namespace(),
+                    p.branch.as_str(),
+                    p.actor.as_str(),
+                )
+            })
+            .collect();
+        self.append_ledger_rows(&entries).await
+    }
+
+    /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
+    /// (scope, branch)'s rows form a chain: the first names the current heads, each next one
+    /// the previous row.
+    async fn append_ledger_rows(&self, entries: &[(&str, String, &str, &str)]) -> Result<()> {
+        for attempt in 0u32.. {
+            let snap = refresh(&*self.catalog, &self.cache, SYSTEM_NS, LEDGER).await?;
+            let mut ledgers: HashMap<&str, Ledger> = HashMap::new();
+            let mut chains: HashMap<(&str, &str), (String, i64)> = HashMap::new();
+            let (mut ids, mut branches, mut actors, mut scopes, mut times, mut parents) =
+                (vec![], vec![], vec![], vec![], vec![], vec![]);
+            for (id, ns, branch, actor) in entries {
+                let ledger = ledgers
+                    .entry(ns.as_str())
+                    .or_insert_with(|| Ledger::from_batches(&snap.rows, ns));
+                let (ps, latest) = match chains.get(&(ns.as_str(), *branch)) {
+                    Some((prev, t)) => (vec![prev.clone()], Some(*t)),
+                    None => {
+                        let heads = ledger.heads(branch);
+                        let latest = heads
+                            .iter()
+                            .filter_map(|h| ledger.rows.iter().find(|r| &r.commit_id == h))
+                            .map(|r| r.recorded_at)
+                            .max();
+                        (heads, latest)
+                    }
+                };
+                let recorded = latest.map_or(self.now(), |t| self.now().max(t + 1));
+                chains.insert((ns.as_str(), *branch), (id.to_string(), recorded));
+                ids.push(id.to_string());
+                branches.push(branch.to_string());
+                actors.push(actor.to_string());
+                scopes.push(ns.clone());
+                times.push(Some(recorded));
+                parents.push(ps.join(","));
+            }
+            let s = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
+            let columns = vec![
+                s(ids),
+                s(branches),
+                s(actors),
+                s(scopes),
+                ts(times),
+                s(parents),
+            ];
+            match append(&*self.catalog, &snap.table, columns, OnConflict::Fail).await {
+                Ok(()) => {
+                    self.invalidate(SYSTEM_NS, LEDGER);
+                    return Ok(());
+                }
+                Err(e) if is_commit_conflict(&e) && attempt < 200 => {
+                    let ms = 5
+                        + (uuid::Uuid::new_v4().as_u128() % 50) as u64
+                            * (attempt.min(8) as u64 + 1);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 
     /// A branch is a ledger row whose parents are main's heads; it sees main as of then.
@@ -721,30 +884,18 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
-        for e in episodes {
-            for a in &e.acl {
-                validate_acl_entry(a)?;
-            }
-        }
-        for f in facts {
-            for id in &f.source_episodes {
-                anyhow::ensure!(
-                    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "source episode id must be a sha256 hex digest, got {id:?}"
-                );
-            }
-        }
+        validate_write(episodes, facts)?;
         let commit_id = uuid::Uuid::new_v4().to_string();
         let ns = scope.namespace();
+        let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
+        let fs: Vec<(&str, &Fact)> = facts.iter().map(|f| (commit_id.as_str(), f)).collect();
         // Episodes and facts are independent until the ledger row, so write them concurrently.
-        tokio::try_join!(
-            self.write_episodes(&ns, &commit_id, episodes),
-            self.write_facts(&ns, &commit_id, facts)
-        )?;
+        tokio::try_join!(self.write_episodes(&ns, &eps), self.write_facts(&ns, &fs))?;
         Ok(commit_id)
     }
 
-    async fn write_episodes(&self, ns: &str, commit_id: &str, episodes: &[Episode]) -> Result<()> {
+    async fn write_episodes(&self, ns: &str, rows: &[(&str, &Episode)]) -> Result<()> {
+        let episodes: Vec<&Episode> = rows.iter().map(|(_, e)| *e).collect();
         if !episodes.is_empty() {
             let table = self.write_target(ns, EPISODES).await?;
             // Same body, same path: rewriting it is idempotent. Bounded concurrency: a large
@@ -773,10 +924,10 @@ impl Store {
                 .await?;
             let n = episodes.len();
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
-                Arc::new(StringArray::from_iter_values(episodes.iter().map(f)))
+                Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
             };
             let columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![commit_id; n])),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
                 col(|e| e.episode_id.clone()),
                 col(|e| e.source.clone()),
                 ts(episodes.iter().map(|e| Some(e.occurred_at))),
@@ -789,15 +940,16 @@ impl Store {
         Ok(())
     }
 
-    async fn write_facts(&self, ns: &str, commit_id: &str, facts: &[Fact]) -> Result<()> {
+    async fn write_facts(&self, ns: &str, rows: &[(&str, &Fact)]) -> Result<()> {
+        let facts: Vec<&Fact> = rows.iter().map(|(_, f)| *f).collect();
         if !facts.is_empty() {
             let table = self.write_target(ns, FACTS).await?;
             let n = facts.len();
-            let col = |f: fn(&Fact) -> String| -> ArrayRef {
-                Arc::new(StringArray::from_iter_values(facts.iter().map(f)))
+            let col = |g: fn(&Fact) -> String| -> ArrayRef {
+                Arc::new(StringArray::from_iter_values(facts.iter().map(|f| g(f))))
             };
             let columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![commit_id; n])),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
                 col(|f| f.fact_id.clone()),
                 col(|f| f.entity.clone()),
                 col(|f| f.predicate.clone()),
@@ -961,6 +1113,56 @@ impl Store {
         session
             .lookup_value(self, who, predicate, value, valid_at)
             .await
+    }
+
+    /// Table maintenance: expire all but the last `keep` Iceberg snapshots of the ledger and the
+    /// scope's tables. Every commit adds a snapshot to the table metadata, which each later
+    /// commit reads and rewrites, so commits slow down as snapshots pile up. Pinned sessions
+    /// pin ledger commits, not Iceberg snapshots, so they are unaffected. Data files are not
+    /// deleted here. Returns (table, snapshots before, after) per table.
+    pub async fn maintain(
+        &self,
+        scope: &Scope,
+        keep: usize,
+    ) -> Result<Vec<(String, usize, usize)>> {
+        let ns = scope.namespace();
+        let mut out = vec![];
+        for (tns, name) in [
+            (SYSTEM_NS, LEDGER),
+            (ns.as_str(), EPISODES),
+            (ns.as_str(), FACTS),
+        ] {
+            let mut before = None;
+            for attempt in 0u32.. {
+                let table = self.table(tns, name).await?;
+                let n = table.metadata().snapshots().count();
+                before.get_or_insert(n);
+                if n <= keep {
+                    break;
+                }
+                let tx = Transaction::new(&table);
+                let result = tx
+                    .expire_snapshots()
+                    .expire_older_than_ms(chrono::Utc::now().timestamp_millis())
+                    .retain_last(keep)
+                    .apply(tx)?
+                    .commit(&*self.catalog)
+                    .await;
+                match result {
+                    Ok(_) => break,
+                    // A writer committed meanwhile: expire against the newer metadata.
+                    Err(e)
+                        if attempt < 20
+                            && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                                || e.retryable()) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let after = self.table(tns, name).await?.metadata().snapshots().count();
+            self.invalidate(tns, name);
+            out.push((format!("{tns}.{name}"), before.unwrap_or(after), after));
+        }
+        Ok(out)
     }
 
     /// The scope's ledger rows, read fresh: (commit id, branch, parents, recorded_at).
@@ -1900,6 +2102,24 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
             )
         })
         .collect()
+}
+
+/// Reject malformed ACL entries and source ids before anything is written.
+fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
+    for e in episodes {
+        for a in &e.acl {
+            validate_acl_entry(a)?;
+        }
+    }
+    for f in facts {
+        for id in &f.source_episodes {
+            anyhow::ensure!(
+                id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "source episode id must be a sha256 hex digest, got {id:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.

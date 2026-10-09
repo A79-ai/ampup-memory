@@ -49,7 +49,9 @@ pub async fn concurrent_commits(
     scope: &Scope,
     writers: usize,
     commits: usize,
+    shared: bool,
 ) -> Result<String> {
+    let one = Arc::new(Store::new(catalog.clone()));
     let setup = Store::new(catalog.clone());
     setup.ensure_scope(scope).await?;
     let before: HashSet<String> = setup
@@ -62,9 +64,13 @@ pub async fn concurrent_commits(
     let started = Instant::now();
     let mut tasks = vec![];
     for w in 0..writers {
-        let (catalog, scope, t) = (catalog.clone(), scope.clone(), t.clone());
+        let (catalog, scope, t, one) = (catalog.clone(), scope.clone(), t.clone(), one.clone());
         tasks.push(tokio::spawn(async move {
-            let store = Store::new(catalog);
+            let store = if shared {
+                one
+            } else {
+                Arc::new(Store::new(catalog))
+            };
             let mut ids = vec![];
             for i in 0..commits {
                 let (ep, f) = claim(
@@ -119,10 +125,15 @@ pub async fn concurrent_commits(
         .count();
     ensure!(heads == 1, "main has {heads} heads");
     Ok(format!(
-        "ok: {} writers x {} commits = {} commits, ledger linear (1 head, 0 forks), {:.1}s ({:.2} commits/s)",
+        "ok: {} writers x {} commits = {} commits{}, ledger linear (1 head, 0 forks), {:.1}s ({:.2} commits/s)",
         writers,
         commits,
         ours.len(),
+        if shared {
+            " through one store (group commit)"
+        } else {
+            ""
+        },
         elapsed.as_secs_f64(),
         ours.len() as f64 / elapsed.as_secs_f64()
     ))
@@ -618,24 +629,32 @@ pub async fn index_equivalence(
     ))
 }
 
-/// Write throughput: `writers` stores commit `commits` times each, `facts` facts (and one
-/// episode per fact) per commit, all at once. Reports commits/s, facts/s and commit latency.
-/// One line of JSON, so a sweep can be tabulated.
+/// Write throughput: `writers` concurrent writers commit `commits` times each, `facts` facts
+/// (and one episode per fact) per commit. `shared`: all writers go through one store (one
+/// engine serving many agents, so group commit batches them); otherwise each writer has its
+/// own store (separate processes). Reports commits/s, facts/s and commit latency as one JSON
+/// line, so a sweep can be tabulated.
 pub async fn throughput(
     catalog: Arc<dyn Catalog>,
     scope: &Scope,
     writers: usize,
     commits: usize,
     facts: usize,
+    shared: bool,
 ) -> Result<String> {
     Store::new(catalog.clone()).ensure_scope(scope).await?;
+    let one = Arc::new(Store::new(catalog.clone()));
     let t = tag();
     let started = Instant::now();
     let mut tasks = vec![];
     for w in 0..writers {
-        let (catalog, scope, t) = (catalog.clone(), scope.clone(), t.clone());
+        let (catalog, scope, t, one) = (catalog.clone(), scope.clone(), t.clone(), one.clone());
         tasks.push(tokio::spawn(async move {
-            let store = Store::new(catalog);
+            let store = if shared {
+                one
+            } else {
+                Arc::new(Store::new(catalog))
+            };
             let mut ms = vec![];
             for c in 0..commits {
                 let (eps, fs): (Vec<_>, Vec<_>) = (0..facts)
@@ -667,11 +686,12 @@ pub async fn throughput(
     let n = (writers * commits) as f64;
     Ok(serde_json::json!({
         "writers": writers,
+        "shared_store": shared,
         "commits": writers * commits,
         "facts_per_commit": facts,
         "seconds": (secs * 10.0).round() / 10.0,
         "commits_per_s": (n / secs * 100.0).round() / 100.0,
-        "facts_per_s": (n * facts as f64 / secs).round(),
+        "facts_per_s": ((n * facts as f64 / secs) * 10.0).round() / 10.0,
         "commit_p50_ms": ms[ms.len() / 2].round(),
         "commit_p95_ms": ms[(ms.len() * 95).div_ceil(100) - 1].round(),
     })
