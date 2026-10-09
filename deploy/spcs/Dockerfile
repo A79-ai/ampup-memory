@@ -1,5 +1,6 @@
-# Context = a dir holding only the stripped linux/amd64 binary (see deploy/spcs/README.md).
-FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+# Context = a dir holding only the stripped linux/amd64 binary (see deploy/native/patch.sh).
+# Minimal base: glibc + CA certificates, no shell or package manager, runs as non-root (uid 65532).
+FROM cgr.dev/chainguard/glibc-dynamic:latest
 COPY memstore /usr/local/bin/memstore
-ENTRYPOINT ["memstore"]
+USER nonroot
+ENTRYPOINT ["/usr/local/bin/memstore"]
