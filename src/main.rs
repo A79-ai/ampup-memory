@@ -33,6 +33,13 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&m)?);
         return Ok(());
     }
+    // Loads the embedding model and embeds the text: checks an image's baked-in model works
+    // offline, and fetches the model into MEMSTORE_MODEL_DIR when building one.
+    if let ["embed", text @ ..] = args.as_slice() {
+        let v = memstore::search::embed_text(&text.join(" ")).await?;
+        println!("{} dims, first {:?}", v.len(), &v[..3.min(v.len())]);
+        return Ok(());
+    }
     let catalog = platform::catalog_from_env().await?;
     let store = Store::new(catalog.clone());
     match args.as_slice() {

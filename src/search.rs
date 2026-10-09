@@ -53,6 +53,11 @@ const TAIL_CACHE_MAX: usize = 50_000;
 static EMBEDDER: std::sync::LazyLock<std::sync::Mutex<Option<fastembed::TextEmbedding>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// The unit-length embedding of one text.
+pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
+    Ok(embed(vec![text.to_string()]).await?.remove(0))
+}
+
 /// Unit-length embeddings of `texts`, computed off the async runtime.
 async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
