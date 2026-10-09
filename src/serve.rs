@@ -17,11 +17,14 @@ use crate::{MAIN, Principal, Scope, Store, platform, search};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
+const MAX_BODY: usize = 1 << 20;
+const MAX_ROWS: usize = 100;
 
 struct State {
     store: RwLock<Arc<Store>>,
     scope: Scope,
-    /// ponytail: every caller gets these groups; map per-user groups when principals come from an IdP.
+    /// Every identified caller gets these groups, so granting a role use of the service function
+    /// grants it what these groups can see. ponytail: map per-user groups from an IdP.
     groups: Vec<String>,
 }
 
@@ -42,8 +45,11 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
             }
         }
     });
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    eprintln!("serving {} on :{port}", state.scope.namespace());
+    // Loopback unless told otherwise: the caller identity header is only trustworthy behind
+    // Snowflake's service-function ingress (a non-public SPCS endpoint sets MEMSTORE_SERVE_BIND).
+    let bind = std::env::var("MEMSTORE_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
+    eprintln!("serving {} on {bind}:{port}", state.scope.namespace());
     loop {
         let (conn, _) = listener.accept().await?;
         let state = state.clone();
@@ -77,17 +83,35 @@ async fn handle(
     if req.uri().path() != "/search" {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
-    // Snowflake names the calling user; plain HTTP callers may pass it themselves.
-    let user = req
+    // Snowflake's ingress sets the calling user; no header, no answer (no anonymous principal).
+    let Some(user) = req
         .headers()
         .get("sf-context-current-user")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("anonymous")
-        .to_string();
-    let body = req.into_body().collect().await?.to_bytes();
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(reply(StatusCode::UNAUTHORIZED, json!({"error": "no caller identity"})));
+    };
+    if req
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|n| n > MAX_BODY)
+    {
+        return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
+    }
+    let body = http_body_util::Limited::new(req.into_body(), MAX_BODY).collect().await;
+    let Ok(body) = body.map(|b| b.to_bytes()) else {
+        return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
+    };
     Ok(match search_rows(&state, &user, &body).await {
         Ok(v) => reply(StatusCode::OK, v),
-        Err(e) => reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")})),
+        Err(e) => {
+            // Details stay in the service log; callers get a generic message.
+            eprintln!("search failed for {user}: {e:#}");
+            reply(StatusCode::BAD_REQUEST, json!({"error": "bad request or search failed"}))
+        }
     })
 }
 
@@ -96,6 +120,7 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     let rows = req["data"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("expected {{\"data\": [[row, query, k?], ...]}}"))?;
+    anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows ({})", rows.len());
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
     let who = Principal::new(user, &groups);
     let store = state.store.read().unwrap().clone();
