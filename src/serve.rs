@@ -143,13 +143,19 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     for r in rows {
         let query = r[arg].as_str().unwrap_or_default();
         let k = r[arg + 1].as_u64().unwrap_or(10).min(50) as usize;
-        let hits = search::search(&store, &state.scope, MAIN, &who, query, k, Some(i64::MAX)).await?;
+        // optional fourth field: what was true at this time (µs since epoch); default now; negative = all history
+        let valid_at = match r[arg + 2].as_i64() {
+            Some(t) if t < 0 => None,
+            Some(t) => Some(t),
+            None => Some(i64::MAX),
+        };
+        let hits = search::search(&store, &state.scope, MAIN, &who, query, k, valid_at).await?;
         let hits: Vec<Value> = hits
             .iter()
             .map(|h| {
                 json!({
                     "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
-                    "valid_from": h.fact.valid_from, "fact_id": h.fact.fact_id,
+                    "valid_from": h.fact.valid_from, "valid_to": h.fact.valid_to, "fact_id": h.fact.fact_id,
                     "source_episodes": h.fact.source_episodes, "score": h.bm25,
                 })
             })
