@@ -178,7 +178,8 @@ async fn main() -> Result<()> {
                                 &String::from_utf8_lossy(&b),
                                 query,
                                 chars,
-                            );
+                            )
+                            .await?;
                             snippets.insert(src.clone(), serde_json::json!(text));
                         }
                     }

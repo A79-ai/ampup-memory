@@ -184,9 +184,13 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
                     if !snippets.contains_key(src) && snippets.len() < SNIPPET_EPISODES {
                         // the reader's own access applies: an episode they can't see gives no text
                         let body = store.episode_body(&state.scope, &who, src).await?;
-                        let text = body.map(|b| {
-                            best_window(&String::from_utf8_lossy(&b), query, snippet_chars)
-                        });
+                        let text = match body {
+                            Some(b) => Some(
+                                best_window(&String::from_utf8_lossy(&b), query, snippet_chars)
+                                    .await?,
+                            ),
+                            None => None,
+                        };
                         snippets.insert(src.clone(), text);
                     }
                     if let Some(Some(t)) = snippets.get(src) {
@@ -209,11 +213,12 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     })
 }
 
-/// The `n`-char window of `body` holding the most of the query's informative terms (half-window steps).
-pub fn best_window(body: &str, query: &str, n: usize) -> String {
+/// The `n`-char window of `body` (half-window steps) that best matches the query, by keyword hits
+/// and embedding similarity fused by reciprocal rank.
+pub async fn best_window(body: &str, query: &str, n: usize) -> Result<String> {
     let chars: Vec<char> = body.chars().collect();
     if chars.len() <= n {
-        return body.to_string();
+        return Ok(body.to_string());
     }
     let terms: Vec<String> = search::terms(query)
         .into_iter()
@@ -226,12 +231,36 @@ pub fn best_window(body: &str, query: &str, n: usize) -> String {
             .map(|t| w.matches(t.as_str()).count())
             .sum::<usize>()
     };
-    let (mut best, mut at) = (0, 0);
-    for start in (0..chars.len() - n + 1).step_by((n / 2).max(1)) {
-        let h = hits(&chars[start..start + n].iter().collect::<String>());
-        if h > best {
-            (best, at) = (h, start);
+    let windows: Vec<(usize, String)> = (0..chars.len() - n + 1)
+        .step_by((n / 2).max(1))
+        .map(|s| (s, chars[s..s + n].iter().collect()))
+        .collect();
+    // Rank windows by keyword hits and by embedding similarity to the query, fused by
+    // reciprocal rank as search does: a window can win on meaning with no word in common.
+    let mut texts = vec![query.to_string()];
+    texts.extend(windows.iter().map(|(_, w)| w.clone()));
+    let v = search::embed(texts).await?;
+    let sim: Vec<f32> = v[1..]
+        .iter()
+        .map(|w| w.iter().zip(&v[0]).map(|(a, b)| a * b).sum())
+        .collect();
+    let kw: Vec<usize> = windows.iter().map(|(_, w)| hits(w)).collect();
+    let mut score = vec![0.0_f32; windows.len()];
+    let mut by_kw: Vec<usize> = (0..windows.len()).filter(|&i| kw[i] > 0).collect();
+    by_kw.sort_by_key(|&i| std::cmp::Reverse(kw[i]));
+    let mut by_vec: Vec<usize> = (0..windows.len()).collect();
+    by_vec.sort_by(|&a, &b| sim[b].total_cmp(&sim[a]));
+    for ranked in [by_kw, by_vec] {
+        for (r, i) in ranked.into_iter().enumerate() {
+            score[i] += 1.0 / (search::RRF_K + r as f32);
         }
     }
-    chars[at..at + n].iter().collect()
+    let best = (0..windows.len())
+        .max_by(|&a, &b| score[a].total_cmp(&score[b]).then(b.cmp(&a)))
+        .unwrap_or(0);
+    Ok(windows
+        .into_iter()
+        .nth(best)
+        .map(|(_, w)| w)
+        .unwrap_or_default())
 }
