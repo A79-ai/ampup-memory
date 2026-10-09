@@ -184,7 +184,7 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
 }
 
 /// The `n`-char window of `body` holding the most of the query's informative terms (half-window steps).
-fn best_window(body: &str, query: &str, n: usize) -> String {
+pub fn best_window(body: &str, query: &str, n: usize) -> String {
     let chars: Vec<char> = body.chars().collect();
     if chars.len() <= n {
         return body.to_string();

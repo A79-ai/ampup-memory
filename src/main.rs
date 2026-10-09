@@ -11,6 +11,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore eval <dir> [only-scope|questions|all] [warm]
        memstore index <scope>   (bring the scope's Lance search index up to date)
        memstore search <scope> <user[:group,...]> <query...>
+       memstore search-batch <in.jsonl> <out.jsonl>   (many searches in one warm process, for benchmarks)
        memstore serve <scope> [port] [group,...]   (read service: POST /search, Snowflake service-function protocol)
        memstore maintain <scope> [keep]   (expire all but the last `keep` Iceberg snapshots)
        memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl, throughput)
@@ -133,6 +134,39 @@ async fn main() -> Result<()> {
             let port = rest.first().map_or(Ok(8080), |p| p.parse())?;
             let groups = rest.get(1).map_or(vec![], |g| memstore::split_list(g));
             memstore::serve::serve(port, Scope::parse(scope)?, groups).await?;
+        }
+        ["search-batch", input, output] => {
+            // One warm process for many searches (benchmarks): each input line is
+            // {"id", "scope", "query", "k", "snippet_chars"?, "snippet_episodes"?}; each output line has
+            // the hits, the best-matching passage of the top distinct source episodes, and the time.
+            use std::io::{BufRead, Write};
+            let who = Principal::new("eval", &["acme"]);
+            let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
+            for line in std::io::BufReader::new(std::fs::File::open(input)?).lines() {
+                let r: serde_json::Value = serde_json::from_str(&line?)?;
+                let (scope, query) = (Scope::parse(r["scope"].as_str().unwrap_or_default())?, r["query"].as_str().unwrap_or_default());
+                let t = std::time::Instant::now();
+                let hits = memstore::search::search(&store, &scope, memstore::MAIN, &who, query, r["k"].as_u64().unwrap_or(10) as usize, Some(i64::MAX)).await?;
+                let search_ms = t.elapsed().as_secs_f64() * 1e3;
+                let (chars, eps) = (r["snippet_chars"].as_u64().unwrap_or(0) as usize, r["snippet_episodes"].as_u64().unwrap_or(3) as usize);
+                let mut snippets = serde_json::Map::new();
+                if chars > 0 {
+                    for h in &hits {
+                        let Some(src) = h.fact.source_episodes.first() else { continue };
+                        if snippets.len() >= eps || snippets.contains_key(src) {
+                            continue;
+                        }
+                        if let Some(b) = store.episode_body(&scope, &who, src).await? {
+                            let text = memstore::serve::best_window(&String::from_utf8_lossy(&b), query, chars);
+                            snippets.insert(src.clone(), serde_json::json!(text));
+                        }
+                    }
+                }
+                let hits: Vec<_> = hits.iter().map(|h| serde_json::json!({"value": h.fact.value, "entity": h.fact.entity,
+                    "valid_from": h.fact.valid_from, "source": h.fact.source_episodes.first()})).collect();
+                writeln!(out, "{}", serde_json::json!({"id": r["id"], "hits": hits, "snippets": snippets,
+                    "search_ms": search_ms, "total_ms": t.elapsed().as_secs_f64() * 1e3}))?;
+            }
         }
         ["search", scope, user, query @ ..] => {
             // `user` or `user:group1,group2`
