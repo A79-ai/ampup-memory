@@ -23,3 +23,4 @@ references:
         - READ
       object_type: SECRET
       register_callback: core.register_reference
+      configuration_callback: core.reference_config

@@ -13,6 +13,15 @@ use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFact
 /// Build the catalog named by `MEMSTORE_PLATFORM` (gcp | snowflake | rest | local).
 const SPCS_TOKEN: &str = "/snowflake/session/token";
 
+/// `SNOWFLAKE_PAT`, or the file `SNOWFLAKE_PAT_FILE` names (SPCS mounts secret references as files).
+fn snowflake_pat() -> Option<String> {
+    let pat = match std::env::var("SNOWFLAKE_PAT_FILE") {
+        Ok(path) => std::fs::read_to_string(path).ok()?,
+        Err(_) => std::env::var("SNOWFLAKE_PAT").ok()?,
+    };
+    Some(pat.trim().to_string()).filter(|p| !p.is_empty())
+}
+
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     let platform = env("MEMSTORE_PLATFORM")?;
     if platform == "local" {
@@ -22,12 +31,12 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
         "gcp" => gcp_props(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?)?,
         // A service user's PAT wins (Native Apps: Horizon REST doesn't accept the app's own
         // identity). Inside SPCS, reach Snowflake through the internal host.
-        "snowflake" if std::env::var("SNOWFLAKE_PAT").is_ok_and(|p| !p.is_empty()) => {
+        "snowflake" if snowflake_pat().is_some() => {
             let mut props = snowflake_props(
                 &std::env::var("SNOWFLAKE_ACCOUNT").unwrap_or_default(),
                 &env("SNOWFLAKE_DATABASE")?,
                 &env("SNOWFLAKE_ROLE")?,
-                &env("SNOWFLAKE_PAT")?,
+                &snowflake_pat().unwrap_or_default(),
             );
             if let Ok(host) = std::env::var("SNOWFLAKE_HOST") {
                 props.insert("uri".into(), format!("https://{host}/polaris/api/catalog"));

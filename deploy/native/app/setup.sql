@@ -43,6 +43,19 @@ END
 $$;
 GRANT USAGE ON PROCEDURE core.register_reference(STRING, STRING, STRING) TO APPLICATION ROLE app_admin;
 
+-- Tells Snowsight what kind of secret ENGINE_CREDENTIAL is.
+CREATE OR REPLACE PROCEDURE core.reference_config(ref_name STRING)
+RETURNS STRING LANGUAGE SQL AS
+$$
+BEGIN
+  IF (UPPER(ref_name) = 'ENGINE_CREDENTIAL') THEN
+    RETURN '{"type": "CONFIGURATION", "payload": {"type": "GENERIC_STRING"}}';
+  END IF;
+  RETURN '{"type": "ERROR", "payload": {"message": "unknown reference"}}';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.reference_config(STRING) TO APPLICATION ROLE app_admin;
+
 CREATE TABLE IF NOT EXISTS state.config (database STRING, engine_role STRING);
 
 -- Provision (and re-provision after upgrades): storage egress, compute pool, engine.

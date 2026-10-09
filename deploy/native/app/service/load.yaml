@@ -6,12 +6,12 @@ spec:
     secrets:
     - snowflakeSecret:
         objectReference: engine_credential
-      secretKeyRef: secret_string
-      envVarName: SNOWFLAKE_PAT
+      directoryPath: /secrets/engine
     env:
       MEMSTORE_PLATFORM: snowflake
       SNOWFLAKE_DATABASE: {{ db }}
       SNOWFLAKE_ROLE: {{ role }}
+      SNOWFLAKE_PAT_FILE: /secrets/engine/secret_string
     volumeMounts:
     - name: batches
       mountPath: /batches

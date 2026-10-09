@@ -6,12 +6,12 @@ spec:
     secrets:
     - snowflakeSecret:
         objectReference: engine_credential
-      secretKeyRef: secret_string
-      envVarName: SNOWFLAKE_PAT
+      directoryPath: /secrets/engine
     env:
       MEMSTORE_PLATFORM: snowflake
       SNOWFLAKE_DATABASE: {{ db }}
       SNOWFLAKE_ROLE: {{ role }}
+      SNOWFLAKE_PAT_FILE: /secrets/engine/secret_string
       MEMSTORE_SERVE_BIND: 0.0.0.0
       MEMSTORE_INDEX_URI: /tmp/index
     readinessProbe:
