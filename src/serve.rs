@@ -83,7 +83,12 @@ async fn handle(
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap()
     };
-    if req.uri().path() != "/search" {
+    let path = req.uri().path().to_string();
+    if path == "/mcp" && req.method() != hyper::Method::POST {
+        // Stateless server: no server-initiated stream to open.
+        return Ok(reply(StatusCode::METHOD_NOT_ALLOWED, json!({"error": "POST JSON-RPC to /mcp"})));
+    }
+    if path != "/search" && path != "/mcp" {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: service functions don't send it and nothing signs it (see `search_rows`).
@@ -105,6 +110,12 @@ async fn handle(
     let Ok(body) = body.map(|b| b.to_bytes()) else {
         return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
     };
+    if path == "/mcp" {
+        return Ok(match mcp(&state, &body).await {
+            Some(v) => reply(StatusCode::OK, v),
+            None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
+        });
+    }
     let t0 = std::time::Instant::now();
     Ok(match search_rows(&state, &user, &body).await {
         Ok(v) => {
@@ -143,18 +154,99 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     for r in rows {
         let query = r[arg].as_str().unwrap_or_default();
         let k = r[arg + 1].as_u64().unwrap_or(10).min(50) as usize;
-        let hits = search::search(&store, &state.scope, MAIN, &who, query, k, Some(i64::MAX)).await?;
-        let hits: Vec<Value> = hits
-            .iter()
-            .map(|h| {
-                json!({
-                    "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
-                    "valid_from": h.fact.valid_from, "fact_id": h.fact.fact_id,
-                    "source_episodes": h.fact.source_episodes, "score": h.bm25,
-                })
-            })
-            .collect();
+        let hits = facts(&state.scope, &store, &who, query, k).await?;
         out.push(if bigquery { json!(hits) } else { json!([r[0], hits]) });
     }
     Ok(if bigquery { json!({ "replies": out }) } else { json!({ "data": out }) })
+}
+
+/// The best-matching facts as JSON, as the principal may see them.
+async fn facts(scope: &Scope, store: &Store, who: &Principal, query: &str, k: usize) -> Result<Vec<Value>> {
+    let hits = search::search(store, scope, MAIN, who, query, k, Some(i64::MAX)).await?;
+    Ok(hits
+        .iter()
+        .map(|h| {
+            json!({
+                "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
+                "valid_from": h.fact.valid_from, "fact_id": h.fact.fact_id,
+                "source_episodes": h.fact.source_episodes, "score": h.bm25,
+            })
+        })
+        .collect())
+}
+
+/// MCP over streamable HTTP, stateless: one JSON-RPC message in, one JSON response out (`None`
+/// for notifications). Same principal and limits as `/search`.
+async fn mcp(state: &State, body: &[u8]) -> Option<Value> {
+    let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let id = req.get("id").cloned()?; // no id: a notification
+    let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    let err = |code: i64, message: &str| {
+        Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
+    };
+    let text = |t: String, is_error: bool| {
+        json!({"content": [{"type": "text", "text": t}], "isError": is_error})
+    };
+    match req["method"].as_str().unwrap_or_default() {
+        "initialize" => ok(json!({
+            "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "memstore", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Team memory: facts (decisions, issues, owners, how things work, how to \
+                enable them) extracted from the team's conversations, PRs and calls, each citing \
+                its source episodes. Search first; read an episode when you need the source text.",
+        })),
+        "ping" => ok(json!({})),
+        "tools/list" => ok(json!({"tools": [
+            {
+                "name": "search_memory",
+                "description": "Full-text search over the team memory's facts. Returns the best \
+                    matches with entity, predicate, value, valid_from (microseconds since epoch) \
+                    and the ids of the episodes each fact cites.",
+                "inputSchema": {"type": "object", "properties": {
+                    "query": {"type": "string", "description": "Words to search for"},
+                    "k": {"type": "integer", "description": "How many facts (default 10, at most 50)"},
+                }, "required": ["query"]},
+            },
+            {
+                "name": "get_episode",
+                "description": "The source text of an episode (a Slack thread, PR, call, doc) by \
+                    the id a fact cites in source_episodes.",
+                "inputSchema": {"type": "object", "properties": {
+                    "episode_id": {"type": "string"},
+                }, "required": ["episode_id"]},
+            },
+        ]})),
+        "tools/call" => {
+            let args = &req["params"]["arguments"];
+            let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
+            let who = Principal::new(SERVICE_PRINCIPAL, &groups);
+            let store = state.store.read().unwrap().clone();
+            let result = match req["params"]["name"].as_str().unwrap_or_default() {
+                "search_memory" => {
+                    let k = args["k"].as_u64().unwrap_or(10).min(50) as usize;
+                    let query = args["query"].as_str().unwrap_or_default();
+                    facts(&state.scope, &store, &who, query, k)
+                        .await
+                        .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
+                }
+                "get_episode" => {
+                    let eid = args["episode_id"].as_str().unwrap_or_default();
+                    store.episode_body(&state.scope, &who, eid).await.map(|b| match b {
+                        Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                        None => "no such episode (or not visible)".into(),
+                    })
+                }
+                _ => return err(-32602, "unknown tool"),
+            };
+            match result {
+                Ok(t) => ok(text(t, false)),
+                Err(e) => {
+                    eprintln!("mcp tool failed: {e:#}");
+                    ok(text("tool failed".into(), true))
+                }
+            }
+        }
+        _ => err(-32601, "method not found"),
+    }
 }
