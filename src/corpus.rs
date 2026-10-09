@@ -754,7 +754,12 @@ pub async fn load(
                 .collect();
             let facts: Vec<Fact> = chunk
                 .iter()
-                .flat_map(|e| facts_by_ep.get(&(e.scope.clone(), e.episode_id.clone())).into_iter().flatten())
+                .flat_map(|e| {
+                    facts_by_ep
+                        .get(&(e.scope.clone(), e.episode_id.clone()))
+                        .into_iter()
+                        .flatten()
+                })
                 .map(|f| Fact {
                     fact_id: f.fact_id.clone(),
                     entity: f.entity.clone(),

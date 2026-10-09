@@ -559,7 +559,11 @@ impl Store {
         // Two processes starting at once both see "missing" and both create: losing that race is
         // fine as long as the object exists afterwards.
         if !self.catalog.namespace_exists(&ns_ident).await? {
-            if let Err(e) = self.catalog.create_namespace(&ns_ident, HashMap::new()).await {
+            if let Err(e) = self
+                .catalog
+                .create_namespace(&ns_ident, HashMap::new())
+                .await
+            {
                 if !self.catalog.namespace_exists(&ns_ident).await? {
                     return Err(e).with_context(|| format!("create namespace {ns}"));
                 }
