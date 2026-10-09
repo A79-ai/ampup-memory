@@ -39,10 +39,25 @@ const NOTES: &[&str] = &[
 ];
 const SOURCES: &[&str] = &["chat", "call", "crm", "code", "ticket"];
 
+/// Warehouse JSON exports write INT64 as a string (BigQuery does, to keep 64-bit precision).
+fn int_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum N {
+        I(i64),
+        S(String),
+    }
+    match N::deserialize(d)? {
+        N::I(i) => Ok(i),
+        N::S(s) => s.parse().map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GenEpisode {
     pub episode_id: String,
     pub source: String,
+    #[serde(deserialize_with = "int_or_string")]
     pub occurred_at: i64,
     /// `org`, `team:<id>` or `user:<id>`.
     pub scope: String,
@@ -57,6 +72,7 @@ pub struct GenFact {
     pub entity: String,
     pub predicate: String,
     pub value: String,
+    #[serde(deserialize_with = "int_or_string")]
     pub valid_from: i64,
     pub valid_to: Option<i64>,
     pub source_episodes: Vec<String>,
@@ -962,6 +978,11 @@ mod tests {
         std::fs::write(dir.join("episodes-000000000001.json"), "2\n").unwrap();
         std::fs::write(dir.join("episodes-000000000000.json"), "1\n").unwrap();
         std::fs::write(dir.join("facts.jsonl"), "9\n").unwrap();
+        let ep: super::GenEpisode = serde_json::from_str(
+            r#"{"episode_id":"e","source":"s","occurred_at":"1791568909732187","scope":"org","acl":[],"body":"b"}"#,
+        )
+        .unwrap();
+        assert_eq!(ep.occurred_at, 1791568909732187);
         let eps: Vec<i32> = super::read_parts(&dir, "episodes").unwrap();
         let none: Vec<i32> = super::read_parts(&dir, "questions").unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
