@@ -15,3 +15,11 @@ privileges:
       description: "Runs the memory engine and its load jobs."
   - CREATE EXTERNAL ACCESS INTEGRATION:
       description: "Lets the engine read and write the memory's Iceberg files in this account's Snowflake-managed storage."
+references:
+  - engine_credential:
+      label: "Engine credential"
+      description: "PAT (generic string secret) of the service user whose role owns the memory database."
+      privileges:
+        - READ
+      object_type: SECRET
+      register_callback: core.register_reference

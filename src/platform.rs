@@ -20,6 +20,20 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     }
     let props = match platform.as_str() {
         "gcp" => gcp_props(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?)?,
+        // A service user's PAT wins (Native Apps: Horizon REST doesn't accept the app's own
+        // identity). Inside SPCS, reach Snowflake through the internal host.
+        "snowflake" if std::env::var("SNOWFLAKE_PAT").is_ok_and(|p| !p.is_empty()) => {
+            let mut props = snowflake_props(
+                &std::env::var("SNOWFLAKE_ACCOUNT").unwrap_or_default(),
+                &env("SNOWFLAKE_DATABASE")?,
+                &env("SNOWFLAKE_ROLE")?,
+                &env("SNOWFLAKE_PAT")?,
+            );
+            if let Ok(host) = std::env::var("SNOWFLAKE_HOST") {
+                props.insert("uri".into(), format!("https://{host}/polaris/api/catalog"));
+            }
+            props
+        }
         // Inside Snowpark Container Services: the service's own session token, as a bearer.
         // ponytail: read once; the file rotates, so long-lived services must rebuild the catalog.
         "snowflake" if std::path::Path::new(SPCS_TOKEN).exists() => HashMap::from([

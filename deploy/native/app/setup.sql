@@ -2,10 +2,13 @@
 -- Episodes (raw text) and facts (extracted with Cortex) live in Iceberg tables the app owns;
 -- a memstore engine in Snowpark Container Services serves search; Cortex answers from it.
 
-CREATE APPLICATION ROLE IF NOT EXISTS app_user;
+CREATE APPLICATION ROLE IF NOT EXISTS app_user;   -- ask/search/remember
+CREATE APPLICATION ROLE IF NOT EXISTS app_admin;  -- provision, ingest, logs, credentials
+GRANT APPLICATION ROLE app_user TO APPLICATION ROLE app_admin;
 
 CREATE OR ALTER VERSIONED SCHEMA core;
 GRANT USAGE ON SCHEMA core TO APPLICATION ROLE app_user;
+GRANT USAGE ON SCHEMA core TO APPLICATION ROLE app_admin;
 
 -- Not versioned: survives upgrades.
 CREATE SCHEMA IF NOT EXISTS state;
@@ -23,24 +26,54 @@ CREATE STAGE IF NOT EXISTS state.batches ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE');
 -- ponytail: one org-wide audience; per-role ACLs when consumers need them.
 CREATE OR REPLACE FUNCTION core.audience() RETURNS STRING AS $$ 'members' $$;
 
--- Provision (and re-provision after upgrades): data database, storage egress, engine.
-CREATE OR REPLACE PROCEDURE core.provision()
+-- The engine's catalog credential: a PAT of a consumer service user whose role owns the memory
+-- database (Horizon's Iceberg REST catalog doesn't accept the app's own identity).
+CREATE OR REPLACE PROCEDURE core.register_reference(ref_name STRING, operation STRING, ref_or_alias STRING)
+RETURNS STRING LANGUAGE SQL AS
+$$
+BEGIN
+  CASE (operation)
+    WHEN 'ADD' THEN SELECT SYSTEM$SET_REFERENCE(:ref_name, :ref_or_alias);
+    WHEN 'REMOVE' THEN SELECT SYSTEM$REMOVE_REFERENCE(:ref_name, :ref_or_alias);
+    WHEN 'CLEAR' THEN SELECT SYSTEM$REMOVE_ALL_REFERENCES(:ref_name);
+    ELSE RETURN 'unknown operation: ' || operation;
+  END CASE;
+  RETURN NULL;
+END
+$$;
+GRANT USAGE ON PROCEDURE core.register_reference(STRING, STRING, STRING) TO APPLICATION ROLE app_admin;
+
+CREATE TABLE IF NOT EXISTS state.config (database STRING, engine_role STRING);
+
+-- Provision (and re-provision after upgrades): storage egress, compute pool, engine.
+--   database:    a database you created with CATALOG = 'SNOWFLAKE', EXTERNAL_VOLUME = 'SNOWFLAKE_MANAGED'
+--   engine_role: the role (owning that database) of the service user whose PAT is bound as ENGINE_CREDENTIAL
+CREATE OR REPLACE PROCEDURE core.provision(database STRING, engine_role STRING)
 RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
 $$
 DECLARE
-  db STRING DEFAULT CURRENT_DATABASE() || '_DATA';
+  probe STRING DEFAULT CURRENT_DATABASE() || '_PROBE';
   pool STRING DEFAULT CURRENT_DATABASE() || '_POOL';
   eai STRING DEFAULT CURRENT_DATABASE() || '_STORAGE';
+  using_clause STRING;
   info VARIANT;
   bucket STRING;
   region STRING;
   hosts STRING;
 BEGIN
-  EXECUTE IMMEDIATE 'CREATE DATABASE IF NOT EXISTS ' || db || ' CATALOG = ''SNOWFLAKE'' EXTERNAL_VOLUME = ''SNOWFLAKE_MANAGED''';
-  EXECUTE IMMEDIATE 'CREATE SCHEMA IF NOT EXISTS ' || db || '.probe';
-  EXECUTE IMMEDIATE 'CREATE ICEBERG TABLE IF NOT EXISTS ' || db || '.probe.t (a INT) CATALOG = ''SNOWFLAKE'' EXTERNAL_VOLUME = ''SNOWFLAKE_MANAGED''';
-  -- The engine reads and writes Iceberg files directly (vended credentials): allow its bucket.
-  info := PARSE_JSON(SYSTEM$GET_ICEBERG_TABLE_INFORMATION(:db || '.probe.t'));
+  IF (NOT REGEXP_LIKE(database, '[A-Za-z_][A-Za-z0-9_$]*') OR NOT REGEXP_LIKE(engine_role, '[A-Za-z_][A-Za-z0-9_$]*')) THEN
+    RETURN 'database and engine_role must be plain identifiers';
+  END IF;
+  DELETE FROM state.config;
+  INSERT INTO state.config VALUES (UPPER(:database), UPPER(:engine_role));
+  using_clause := ' USING (db => ''"' || UPPER(database) || '"'', role => ''"' || UPPER(engine_role) || '"'', groups => ''"' || core.audience() || '"'')';
+
+  -- Snowflake-managed storage is one bucket per account: find it from a probe table the app owns,
+  -- and allow the engine (which reads/writes Iceberg files with vended credentials) to reach it.
+  EXECUTE IMMEDIATE 'CREATE DATABASE IF NOT EXISTS ' || probe || ' CATALOG = ''SNOWFLAKE'' EXTERNAL_VOLUME = ''SNOWFLAKE_MANAGED''';
+  EXECUTE IMMEDIATE 'CREATE SCHEMA IF NOT EXISTS ' || probe || '.probe';
+  EXECUTE IMMEDIATE 'CREATE ICEBERG TABLE IF NOT EXISTS ' || probe || '.probe.t (a INT) CATALOG = ''SNOWFLAKE'' EXTERNAL_VOLUME = ''SNOWFLAKE_MANAGED''';
+  info := PARSE_JSON(SYSTEM$GET_ICEBERG_TABLE_INFORMATION(:probe || '.probe.t'));
   IF (NOT STARTSWITH(info:metadataLocation::STRING, 's3://')) THEN
     RETURN 'Unsupported: this version runs on Snowflake accounts hosted on AWS.';
   END IF;
@@ -54,19 +87,18 @@ BEGIN
   EXECUTE IMMEDIATE 'CREATE COMPUTE POOL IF NOT EXISTS ' || pool || ' MIN_NODES = 1 MAX_NODES = 2 INSTANCE_FAMILY = CPU_X64_S AUTO_RESUME = TRUE AUTO_SUSPEND_SECS = 3600';
   EXECUTE IMMEDIATE 'CREATE SERVICE IF NOT EXISTS services.engine IN COMPUTE POOL ' || pool ||
     ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ') MIN_INSTANCES = 1 MAX_INSTANCES = 1' ||
-    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml'' USING (db => ''"' || CURRENT_DATABASE() || '"'', groups => ''"' || core.audience() || '"'')';
-
+    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml''' || using_clause;
   -- Upgrades ship new specs/images: always apply the current one.
-  EXECUTE IMMEDIATE 'ALTER SERVICE services.engine FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml'' USING (db => ''"' || CURRENT_DATABASE() || '"'', groups => ''"' || core.audience() || '"'')';
+  EXECUTE IMMEDIATE 'ALTER SERVICE services.engine FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml''' || using_clause;
 
   CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT)
     RETURNS VARIANT SERVICE = services.engine ENDPOINT = api AS '/search';
   GRANT USAGE ON FUNCTION api.search(VARCHAR, INT) TO APPLICATION ROLE app_user;
-  RETURN 'started: data in ' || db || ', engine in ' || pool ||
-    '. Approve the "storage_access" app specification if you have not, then check CALL core.engine_status().';
+  RETURN 'provisioned: memory in ' || UPPER(database) || ', engine in ' || pool ||
+    '. Approve the "storage_access" app specification if you have not, then CALL core.engine_status().';
 END
 $$;
-GRANT USAGE ON PROCEDURE core.provision() TO APPLICATION ROLE app_user;
+GRANT USAGE ON PROCEDURE core.provision(STRING, STRING) TO APPLICATION ROLE app_admin;
 
 CREATE OR REPLACE PROCEDURE core.engine_status()
 RETURNS VARIANT LANGUAGE SQL EXECUTE AS OWNER AS
@@ -75,7 +107,7 @@ BEGIN
   RETURN PARSE_JSON(SYSTEM$GET_SERVICE_STATUS('services.engine'));
 END
 $$;
-GRANT USAGE ON PROCEDURE core.engine_status() TO APPLICATION ROLE app_user;
+GRANT USAGE ON PROCEDURE core.engine_status() TO APPLICATION ROLE app_admin;
 
 -- Queue text for the memory: a Slack thread, a PR, a call transcript, a doc.
 CREATE OR REPLACE PROCEDURE core.remember(source STRING, body STRING, occurred_at TIMESTAMP_TZ)
@@ -93,7 +125,8 @@ CREATE OR REPLACE PROCEDURE core.ingest(model STRING)
 RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
 $$
 DECLARE
-  db STRING DEFAULT CURRENT_DATABASE() || '_DATA';
+  db STRING;
+  role STRING;
   pool STRING DEFAULT CURRENT_DATABASE() || '_POOL';
   eai STRING DEFAULT CURRENT_DATABASE() || '_STORAGE';
   batch STRING;
@@ -103,6 +136,8 @@ DECLARE
   n_eps INT;
   n_facts INT;
 BEGIN
+  SELECT database, engine_role INTO :db, :role FROM state.config;
+  IF (db IS NULL) THEN RETURN 'not provisioned: CALL core.provision(<database>, <engine_role>) first'; END IF;
   batch := SPLIT_PART(bt, '.', 2);
   CREATE TRANSIENT TABLE IDENTIFIER(:bt) AS
     SELECT LOWER(SHA2(body, 256)) AS eid, ANY_VALUE(source) AS source, ANY_VALUE(body) AS body,
@@ -154,7 +189,7 @@ BEGIN
 
   EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || pool || ' NAME = services.load_' || batch ||
     ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ')' ||
-    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/load.yaml'' USING (db => ''"' || db || '"'', batch => ''"' || batch || '"'')';
+    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/load.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', batch => ''"' || batch || '"'')';
 
   -- Committed (a failed job raises above, keeping the inbox): drop only what this run covered.
   DELETE FROM state.inbox i USING IDENTIFIER(:bt) b
@@ -166,7 +201,7 @@ BEGIN
   RETURN 'remembered ' || n_eps || ' episodes, ' || n_facts || ' facts';
 END
 $$;
-GRANT USAGE ON PROCEDURE core.ingest(STRING) TO APPLICATION ROLE app_user;
+GRANT USAGE ON PROCEDURE core.ingest(STRING) TO APPLICATION ROLE app_admin;
 
 -- Ask the memory: retrieve the best-matching facts and answer from them with Cortex.
 CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING)
@@ -194,17 +229,5 @@ BEGIN
   RETURN SYSTEM$GET_SERVICE_LOGS('services.engine', 0, 'main', :lines);
 END
 $$;
-GRANT USAGE ON PROCEDURE core.engine_logs(INT) TO APPLICATION ROLE app_user;
+GRANT USAGE ON PROCEDURE core.engine_logs(INT) TO APPLICATION ROLE app_admin;
 
-CREATE OR REPLACE PROCEDURE core.probe()
-RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
-$$
-BEGIN
-  EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || CURRENT_DATABASE() || '_POOL NAME = services.probe' ||
-    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/probe.yaml'' USING (app => ''"' || CURRENT_DATABASE() || '"'')';
-  LET logs STRING := SYSTEM$GET_SERVICE_LOGS('services.probe', 0, 'main', 50);
-  DROP SERVICE services.probe;
-  RETURN logs;
-END
-$$;
-GRANT USAGE ON PROCEDURE core.probe() TO APPLICATION ROLE app_user;

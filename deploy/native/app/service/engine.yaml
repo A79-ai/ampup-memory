@@ -3,9 +3,15 @@ spec:
   - name: main
     image: /memstore_pkg_src/public/images/memstore:v0_1
     command: [memstore, serve, org, "8080", {{ groups }}]
+    secrets:
+    - snowflakeSecret:
+        objectReference: engine_credential
+      secretKeyRef: secret_string
+      envVarName: SNOWFLAKE_PAT
     env:
       MEMSTORE_PLATFORM: snowflake
       SNOWFLAKE_DATABASE: {{ db }}
+      SNOWFLAKE_ROLE: {{ role }}
       MEMSTORE_SERVE_BIND: 0.0.0.0
       MEMSTORE_INDEX_URI: /tmp/index
     readinessProbe:
