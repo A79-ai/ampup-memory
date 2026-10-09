@@ -129,7 +129,10 @@ async fn main() -> Result<()> {
             );
         }
         ["search", scope, user, query @ ..] => {
-            let who = Principal::new(user, &[]);
+            // `user` or `user:group1,group2`
+            let (user, groups) = user.split_once(':').unwrap_or((user, ""));
+            let groups: Vec<&str> = groups.split(',').filter(|g| !g.is_empty()).collect();
+            let who = Principal::new(user, &groups);
             let t = std::time::Instant::now();
             let hits = memstore::search::search(
                 &store,
