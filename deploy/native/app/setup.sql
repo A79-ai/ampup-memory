@@ -194,6 +194,8 @@ BEGIN
   FROM replies, LATERAL FLATTEN(input => j:rows) r
   WHERE r.value:kind::STRING IN ('decision','issue','owner','how_it_works','how_to_enable','supports','shipped_in','changed_in','requested_by')
     AND NULLIF(TRIM(r.value:feature::STRING), '') IS NOT NULL
+    -- Grounding: a real quote (an empty one is "contained" in anything) found in the text.
+    AND LENGTH(TRIM(REGEXP_REPLACE(LOWER(r.value:quote::STRING), '[^a-z0-9]+', ' '))) >= 12
     AND CONTAINS(REGEXP_REPLACE(LOWER(body), '[^a-z0-9]+', ' '),
                  TRIM(REGEXP_REPLACE(LOWER(r.value:quote::STRING), '[^a-z0-9]+', ' ')));
   SELECT COUNT(*) INTO :n_facts FROM IDENTIFIER(:ft);
