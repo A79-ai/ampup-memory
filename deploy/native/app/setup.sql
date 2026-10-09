@@ -13,6 +13,7 @@ GRANT USAGE ON SCHEMA core TO APPLICATION ROLE app_admin;
 -- Not versioned: survives upgrades.
 CREATE SCHEMA IF NOT EXISTS state;
 CREATE SCHEMA IF NOT EXISTS services;
+GRANT USAGE ON SCHEMA services TO APPLICATION ROLE app_user;  -- ingress to the MCP endpoint
 CREATE SCHEMA IF NOT EXISTS api;
 GRANT USAGE ON SCHEMA api TO APPLICATION ROLE app_user;
 
@@ -105,12 +106,20 @@ BEGIN
     ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml''' || using_clause;
   -- Upgrades ship new specs/images: always apply the current one.
   EXECUTE IMMEDIATE 'ALTER SERVICE services.engine FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml''' || using_clause;
+  -- Restart, so egress approved since the last start (STORAGE_ACCESS) takes effect.
+  ALTER SERVICE services.engine SUSPEND;
+  ALTER SERVICE services.engine RESUME;
 
   CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT)
     RETURNS VARIANT SERVICE = services.engine ENDPOINT = api AS '/search';
   GRANT USAGE ON FUNCTION api.search(VARCHAR, INT) TO APPLICATION ROLE app_user;
+  -- An episode's text (null if missing or not visible), at most max_chars, centred on `around`.
+  CREATE OR REPLACE FUNCTION api.episode(episode_id VARCHAR, around VARCHAR, max_chars INT)
+    RETURNS VARCHAR SERVICE = services.engine ENDPOINT = api AS '/episode';
+  GRANT USAGE ON FUNCTION api.episode(VARCHAR, VARCHAR, INT) TO APPLICATION ROLE app_user;
+  GRANT SERVICE ROLE services.engine!memory TO APPLICATION ROLE app_user;
   RETURN 'provisioned: memory in ' || UPPER(database) || ', engine in ' || pool ||
-    '. Approve the "storage_access" app specification if you have not, then CALL core.engine_status().';
+    '. First run: approve the STORAGE_ACCESS app specification, then CALL core.provision(...) once more. Then CALL core.engine_status() until READY.';
 END
 $$;
 GRANT USAGE ON PROCEDURE core.provision(STRING, STRING) TO APPLICATION ROLE app_admin;
@@ -185,10 +194,12 @@ BEGIN
   SELECT UUID_STRING() AS fact_id, LOWER(TRIM(r.value:feature::STRING)) AS entity,
          r.value:kind::STRING AS predicate,
          '(' || r.value:kind::STRING || ') ' || r.value:value::STRING AS value,
-         occurred_us, eid
+         TRIM(r.value:quote::STRING) AS quote, occurred_us, eid
   FROM replies, LATERAL FLATTEN(input => j:rows) r
   WHERE r.value:kind::STRING IN ('decision','issue','owner','how_it_works','how_to_enable','supports','shipped_in','changed_in','requested_by')
     AND NULLIF(TRIM(r.value:feature::STRING), '') IS NOT NULL
+    -- Grounding: a real quote (an empty one is "contained" in anything) found in the text.
+    AND LENGTH(TRIM(REGEXP_REPLACE(LOWER(r.value:quote::STRING), '[^a-z0-9]+', ' '))) >= 12
     AND CONTAINS(REGEXP_REPLACE(LOWER(body), '[^a-z0-9]+', ' '),
                  TRIM(REGEXP_REPLACE(LOWER(r.value:quote::STRING), '[^a-z0-9]+', ' ')));
   SELECT COUNT(*) INTO :n_facts FROM IDENTIFIER(:ft);
@@ -199,7 +210,7 @@ BEGIN
     'FILE_FORMAT = (TYPE = JSON COMPRESSION = NONE) SINGLE = TRUE OVERWRITE = TRUE MAX_FILE_SIZE = 5368709120';
   EXECUTE IMMEDIATE 'COPY INTO @state.batches/' || batch || '/facts.jsonl FROM (SELECT OBJECT_CONSTRUCT(' ||
     '''fact_id'', fact_id, ''scope'', ''org'', ''entity'', entity, ''predicate'', predicate, ''value'', value, ' ||
-    '''valid_from'', occurred_us, ''source_episodes'', ARRAY_CONSTRUCT(eid)) FROM ' || ft || ') ' ||
+    '''valid_from'', occurred_us, ''quote'', quote, ''source_episodes'', ARRAY_CONSTRUCT(eid)) FROM ' || ft || ') ' ||
     'FILE_FORMAT = (TYPE = JSON COMPRESSION = NONE) SINGLE = TRUE OVERWRITE = TRUE MAX_FILE_SIZE = 5368709120';
 
   BEGIN
@@ -233,19 +244,89 @@ END
 $$;
 GRANT USAGE ON PROCEDURE core.ingest(STRING) TO APPLICATION ROLE app_admin;
 
+-- Attach a supporting quote to facts written without one (the sentence of a cited episode that
+-- best matches the fact), so answers can centre episode excerpts on it. Safe to re-run.
+CREATE OR REPLACE PROCEDURE core.backfill_quotes()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+DECLARE
+  db STRING;
+  role STRING;
+  pool STRING DEFAULT CURRENT_DATABASE() || '_POOL';
+  eai STRING DEFAULT CURRENT_DATABASE() || '_STORAGE';
+  job STRING DEFAULT 'services.backfill_' || TO_VARCHAR(CURRENT_TIMESTAMP(), 'YYYYMMDDHH24MISSFF3');
+  logs STRING;
+BEGIN
+  SELECT database, engine_role INTO :db, :role FROM state.config;
+  IF (db IS NULL) THEN RETURN 'not provisioned: CALL core.provision(<database>, <engine_role>) first'; END IF;
+  BEGIN
+    EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || pool || ' NAME = ' || job ||
+      ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ')' ||
+      ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/backfill.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', account => ''"' || LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()) || '"'')';
+  EXCEPTION
+    WHEN OTHER THEN
+      logs := SQLERRM;
+  END;
+  BEGIN
+    logs := COALESCE(logs || '\n', '') || SYSTEM$GET_SERVICE_LOGS(job, 0, 'main', 5);
+  EXCEPTION
+    WHEN OTHER THEN NULL;
+  END;
+  EXECUTE IMMEDIATE 'DROP SERVICE IF EXISTS ' || job;
+  RETURN logs;
+END
+$$;
+GRANT USAGE ON PROCEDURE core.backfill_quotes() TO APPLICATION ROLE app_admin;
+
 -- Ask the memory: retrieve the best-matching facts and answer from them with Cortex.
-CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING)
+-- Answer a question from the memory. With use_sources (the default), the answer also reads
+-- excerpts of the episodes the top facts cite (up to 5, ~4k characters each, centred on each
+-- fact's quote), so it can explain why and fill in what a one-line fact leaves out.
+CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING, use_sources BOOLEAN)
 RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
 $$
 DECLARE
   facts STRING;
+  sources STRING DEFAULT '';
   answer STRING;
 BEGIN
   SELECT TO_VARCHAR(api.search(:q, 15)) INTO :facts;
+  IF (use_sources) THEN
+    -- Concatenated in a loop: an ordered LISTAGG/ARRAY_AGG over service-function results fails
+    -- with a Snowflake internal error, while a plain ORDER BY works.
+    LET rs RESULTSET := (
+      WITH cited AS (
+        SELECT e.value::STRING AS eid, MIN(h.index) AS rnk, MIN_BY(h.value:quote::STRING, h.index) AS quote
+          FROM TABLE(FLATTEN(input => PARSE_JSON(:facts))) h,
+               TABLE(FLATTEN(input => h.value:source_episodes)) e
+         GROUP BY 1 ORDER BY rnk LIMIT 5)
+      SELECT eid, api.episode(eid, quote, 4000) AS txt FROM cited ORDER BY rnk);
+    FOR r IN rs DO
+      IF (r.txt IS NOT NULL) THEN
+        sources := sources || '[episode ' || LEFT(r.eid, 12) || ']\n' || r.txt || '\n\n';
+      END IF;
+    END FOR;
+  END IF;
   SELECT TRIM(REGEXP_REPLACE(SNOWFLAKE.CORTEX.COMPLETE(:model,
-    'Answer the question using only these facts from the team memory (JSON, best match first). ' ||
-    'Be concise and name the people, features and dates involved. If the facts do not answer it, say "unknown".' ||
-    '\n\nFacts: ' || :facts || '\n\nQuestion: ' || :q), '<think>[\\s\\S]*?</think>', '')) INTO :answer;
+    'Answer the question from the team memory below: facts (JSON, best match first) and, when present, ' ||
+    'excerpts of the source episodes the facts cite. Use the excerpts for detail and reasons; cite them ' ||
+    'as [episode <id>]. Be concise and name the people, features and dates involved. ' ||
+    'If the memory does not answer it, say "unknown".' ||
+    '\n\nFacts: ' || :facts ||
+    IFF(:sources = '', '', '\n\nSource excerpts:\n' || :sources) ||
+    '\n\nQuestion: ' || :q), '<think>[\\s\\S]*?</think>', '')) INTO :answer;
+  RETURN answer;
+END
+$$;
+GRANT USAGE ON PROCEDURE core.ask(STRING, STRING, BOOLEAN) TO APPLICATION ROLE app_user;
+
+CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING)
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+DECLARE
+  answer STRING;
+BEGIN
+  CALL core.ask(:q, :model, TRUE) INTO :answer;
   RETURN answer;
 END
 $$;
@@ -284,3 +365,43 @@ BEGIN
 END
 $$;
 GRANT USAGE ON PROCEDURE core.resume() TO APPLICATION ROLE app_admin;
+
+-- Scheduled ingestion: a serverless task that runs core.ingest(model) every `minutes`.
+CREATE OR REPLACE PROCEDURE core.schedule_ingest(model STRING, minutes INT)
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  IF (NOT REGEXP_LIKE(model, '[a-z0-9][a-z0-9.-]*') OR minutes < 5 OR minutes > 1440) THEN
+    RETURN 'model must be a Cortex model name, minutes between 5 and 1440';
+  END IF;
+  EXECUTE IMMEDIATE 'CREATE OR REPLACE TASK state.ingest_task SCHEDULE = ''' || minutes || ' MINUTE''' ||
+    ' USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE = ''XSMALL'' AS CALL core.ingest(''' || model || ''')';
+  ALTER TASK state.ingest_task RESUME;
+  RETURN 'ingesting with ' || model || ' every ' || minutes || ' minutes';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.schedule_ingest(STRING, INT) TO APPLICATION ROLE app_admin;
+
+CREATE OR REPLACE PROCEDURE core.unschedule_ingest()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  DROP TASK IF EXISTS state.ingest_task;
+  RETURN 'scheduled ingestion stopped';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.unschedule_ingest() TO APPLICATION ROLE app_admin;
+
+-- Where MCP clients connect (Snowflake login required; APP_USER only).
+CREATE OR REPLACE PROCEDURE core.mcp_url()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+DECLARE
+  url STRING;
+BEGIN
+  SHOW ENDPOINTS IN SERVICE services.engine;
+  SELECT "ingress_url" INTO :url FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())) WHERE "name" = 'api';
+  RETURN 'https://' || url || '/mcp';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.mcp_url() TO APPLICATION ROLE app_user;

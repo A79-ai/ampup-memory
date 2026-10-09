@@ -41,6 +41,9 @@ pub const SYSTEM_NS: &str = "memory_system";
 const LEDGER: &str = "ledger";
 const FACTS: &str = "facts";
 const EPISODES: &str = "episodes";
+/// Quotes attached to facts after they were written (backfill); facts keep their own `quote`
+/// when extraction produced one. Append-only, committed through the ledger like any write.
+const QUOTES: &str = "fact_quotes";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +137,8 @@ pub struct Fact {
     pub valid_from: i64,
     pub valid_to: Option<i64>,
     pub source_episodes: Vec<String>,
+    /// The verbatim span of a source episode that supports the fact, when extraction kept one.
+    pub quote: Option<String>,
 }
 
 impl Fact {
@@ -146,6 +151,7 @@ impl Fact {
             valid_from: now_micros(),
             valid_to: None,
             source_episodes: vec![],
+            quote: None,
         }
     }
 
@@ -268,9 +274,19 @@ impl CacheEntry {
 pub(crate) struct Vis {
     committed: HashSet<String>,
     acls: HashMap<String, Vec<String>>,
+    /// Committed backfilled quotes by fact id.
+    quotes: HashMap<String, String>,
 }
 
 impl Vis {
+    /// The fact with its quote filled in from `fact_quotes` when it was written without one.
+    pub(crate) fn annotate(&self, mut f: Fact) -> Fact {
+        if f.quote.is_none() {
+            f.quote = self.quotes.get(&f.fact_id).cloned();
+        }
+        f
+    }
+
     /// Committed on this branch, valid at `valid_at`, cites at least one episode, and the
     /// principal can see every episode it cites (D-6, fail closed).
     pub(crate) fn allows(
@@ -316,7 +332,7 @@ impl Vis {
 
 type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
-type CachedVis = ([Arc<Vec<RecordBatch>>; 2], Arc<Vis>);
+type CachedVis = ([Arc<Vec<RecordBatch>>; 3], Arc<Vis>);
 
 /// A read session pinned to one ledger state (spec D-9): every read through it sees exactly
 /// the commits (and episode ACLs) that were visible on its branch when it was pinned, however
@@ -341,7 +357,7 @@ impl Session {
             .iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
             .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
-            .map(|(_, f)| f)
+            .map(|(_, f)| self.vis.annotate(f))
             .collect())
     }
 
@@ -391,7 +407,7 @@ impl Session {
         Ok(rows
             .into_iter()
             .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
-            .map(|(_, f)| f)
+            .map(|(_, f)| self.vis.annotate(f))
             .collect())
     }
 }
@@ -531,6 +547,7 @@ impl Store {
             .await?;
         self.ensure_ledger_cas().await?;
         self.ensure_table(&ns, EPISODES, episodes_schema()?).await?;
+        self.ensure_table(&ns, QUOTES, quotes_schema()?).await?;
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
 
@@ -967,6 +984,9 @@ impl Store {
                 ts(facts.iter().map(|f| f.valid_to)),
                 ts(std::iter::repeat_n(Some(now_micros()), n)),
                 col(|f| f.source_episodes.join(",")),
+                Arc::new(StringArray::from(
+                    facts.iter().map(|f| f.quote.clone()).collect::<Vec<_>>(),
+                )),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, FACTS);
@@ -1199,9 +1219,12 @@ impl Store {
     /// episodes table's cached rows change.
     pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
-        let (ledger, episodes) =
-            tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, EPISODES))?;
-        let stamp = [ledger.rows.clone(), episodes.rows.clone()];
+        let (ledger, episodes, quotes) = tokio::try_join!(
+            self.rows(SYSTEM_NS, LEDGER),
+            self.rows(&ns, EPISODES),
+            self.rows(&ns, QUOTES)
+        )?;
+        let stamp = [ledger.rows.clone(), episodes.rows.clone(), quotes.rows.clone()];
         let key = (ns.clone(), branch.to_string());
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
             && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -1212,7 +1235,16 @@ impl Store {
         let vis = tokio::task::spawn_blocking(move || {
             let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
             let acls = Self::episode_acls(&episodes.rows, &committed);
-            Arc::new(Vis { committed, acls })
+            let mut quote_of = HashMap::new();
+            for b in quotes.rows.iter() {
+                let (commit, fid, q) = (strings(b, "commit_id"), strings(b, "fact_id"), strings(b, "quote"));
+                for i in 0..b.num_rows() {
+                    if committed.contains(&commit[i]) {
+                        quote_of.insert(fid[i].clone(), q[i].clone());
+                    }
+                }
+            }
+            Arc::new(Vis { committed, acls, quotes: quote_of })
         })
         .await?;
         self.vis.lock().unwrap().insert(key, (stamp, vis.clone()));
@@ -1347,6 +1379,75 @@ impl Store {
             .read()
             .await?;
         Ok(Some(body.to_vec()))
+    }
+
+    /// Attach a supporting quote to every committed fact that has none: the sentence of a source
+    /// episode that shares the most words with the fact (see [`find_quote`]), committed to
+    /// `fact_quotes` in batches. Facts are not rewritten; reads fill `quote` from that table.
+    /// Re-running skips facts that already have one. Returns a summary.
+    pub async fn backfill_quotes(&self, scope: &Scope, actor: &str) -> Result<String> {
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        self.invalidate(&ns, FACTS);
+        self.invalidate(&ns, QUOTES);
+        let vis = self.visibility(scope, MAIN).await?;
+        let facts = self.rows(&ns, FACTS).await?;
+        let todo: Vec<Fact> = facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .filter(|(c, f)| {
+                vis.committed.contains(c) && f.quote.is_none() && !vis.quotes.contains_key(&f.fact_id)
+            })
+            .map(|(_, f)| f)
+            .collect();
+        let wanted: BTreeSet<String> =
+            todo.iter().flat_map(|f| f.source_episodes.iter().cloned()).collect();
+        let episodes = self.rows(&ns, EPISODES).await?.table;
+        let reads = wanted.into_iter().map(|id| {
+            let (io, path) = (episodes.file_io().clone(), body_path(&episodes, &id));
+            async move {
+                let body = with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) }).await;
+                // A body that can't be read just leaves its facts without a quote.
+                (id, body.ok().map(|b| String::from_utf8_lossy(&b).into_owned()))
+            }
+        });
+        let bodies: HashMap<String, Option<String>> =
+            futures::stream::iter(reads).buffer_unordered(64).collect().await;
+        let found: Vec<(String, String)> = todo
+            .iter()
+            .filter_map(|f| {
+                let text = format!("{} {}", f.entity, f.value);
+                f.source_episodes
+                    .iter()
+                    .filter_map(|id| bodies.get(id)?.as_deref())
+                    .find_map(|body| find_quote(body, &text))
+                    .map(|q| (f.fact_id.clone(), q))
+            })
+            .collect();
+        for chunk in found.chunks(20_000) {
+            let id = uuid::Uuid::new_v4().to_string();
+            let table = self.write_target(&ns, QUOTES).await?;
+            let col = |g: fn(&(String, String)) -> &str| -> ArrayRef {
+                Arc::new(StringArray::from_iter_values(chunk.iter().map(g)))
+            };
+            let columns = vec![
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(id.as_str(), chunk.len()))) as ArrayRef,
+                col(|r| &r.0),
+                col(|r| &r.1),
+                ts(std::iter::repeat_n(Some(now_micros()), chunk.len())),
+            ];
+            append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
+            self.invalidate(&ns, QUOTES);
+            self.append_ledger(&id, scope, MAIN, actor, &|l: &Ledger| Ok(l.heads(MAIN)))
+                .await?;
+        }
+        Ok(format!(
+            "backfilled quotes for {} of {} facts without one ({} episodes read)",
+            found.len(),
+            todo.len(),
+            bodies.values().filter(|b| b.is_some()).count()
+        ))
     }
 
     /// The ledger rows for one scope's namespace.
@@ -1632,6 +1733,51 @@ fn episodes_schema() -> Result<Schema> {
     ])
 }
 
+fn quotes_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("fact_id", true, PrimitiveType::String),
+        ("quote", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+/// A verbatim span of `body` supporting a fact: the sentence or line (cut to 300 bytes) sharing
+/// the most distinct words of three or more letters with `fact`. None unless it shares at least
+/// two such words, or one when the fact has only one, and is at least 12 characters long.
+// ponytail: word overlap, no stemming; an LLM pass would pick better spans for paraphrased facts.
+pub fn find_quote(body: &str, fact: &str) -> Option<String> {
+    let words = |s: &str| -> HashSet<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 3)
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let want = words(fact);
+    let need = want.len().min(2);
+    if need == 0 {
+        return None;
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for span in body.split_inclusive(['.', '!', '?', '\n']) {
+        let mut span = span.trim();
+        if span.len() > 300 {
+            let mut end = 300;
+            while !span.is_char_boundary(end) {
+                end -= 1;
+            }
+            span = &span[..end];
+        }
+        let n = words(span).intersection(&want).count();
+        if n >= need && span.chars().filter(|c| c.is_alphanumeric()).count() >= 12
+            && best.is_none_or(|(m, _)| n > m)
+        {
+            best = Some((n, span));
+        }
+    }
+    best.map(|(_, s)| s.to_string())
+}
+
 fn facts_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
@@ -1643,6 +1789,7 @@ fn facts_schema() -> Result<Schema> {
         ("valid_to", false, PrimitiveType::Timestamptz),
         ("recorded_at", true, PrimitiveType::Timestamptz),
         ("source_episodes", true, PrimitiveType::String),
+        ("quote", false, PrimitiveType::String),
     ])
 }
 
@@ -2038,7 +2185,7 @@ pub(crate) fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
 }
 
-fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
+pub(crate) fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
     match b.column_by_name(col) {
         None => vec![None; b.num_rows()],
         Some(a) => {
@@ -2095,6 +2242,8 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
         }
     };
     let (from, to) = (ts("valid_from"), ts("valid_to"));
+    // Rows written before the quote column existed have none.
+    let quote = optional_strings(b, "quote");
     (0..b.num_rows())
         .map(|i| {
             (
@@ -2107,6 +2256,7 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
                     valid_from: from[i].unwrap_or_default(),
                     valid_to: to[i],
                     source_episodes: split_list(&src[i]),
+                    quote: quote[i].clone(),
                 },
             )
         })
@@ -2185,5 +2335,28 @@ mod tests {
         let ledger = Ledger { rows };
         assert_eq!(ledger.reachable(&["c60".into()]).len(), 181);
         assert_eq!(ledger.heads(MAIN), vec!["c60".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::find_quote;
+
+    #[test]
+    fn find_quote_picks_the_best_supporting_sentence() {
+        let body = "Lunch is at noon. The export button ships behind the flag export_v2.\nPriya owns the export rollout. Weather is nice.";
+        assert_eq!(
+            find_quote(body, "export rollout (owner) Priya").as_deref(),
+            Some("Priya owns the export rollout.")
+        );
+        assert_eq!(
+            find_quote(body, "export button (decision) ships behind flag export_v2").as_deref(),
+            Some("The export button ships behind the flag export_v2.")
+        );
+        // Nothing shares two words with the fact: no quote rather than a wrong one.
+        assert_eq!(find_quote(body, "billing migration (issue) stalled"), None);
+        // Whatever is returned is verbatim text from the body.
+        let q = find_quote(body, "flag export_v2 button").unwrap();
+        assert!(body.contains(&q));
     }
 }

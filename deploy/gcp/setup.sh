@@ -42,11 +42,23 @@ bq mk --dataset --location "$R" "$P:memstore_api" || true
 U=$(gcloud run services describe memstore-engine --project "$P" --region "$R" --format='value(status.url)')
 bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`$P.memstore_api.search\`(q STRING, k INT64)
   RETURNS JSON REMOTE WITH CONNECTION \`$P.$R.memstore\` OPTIONS (endpoint = '$U/search', max_batching_rows = 50)"
+# An episode's text (NULL if missing or not visible), at most max_chars, centred on `around`.
+bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`$P.memstore_api.episode\`(episode_id STRING, around STRING, max_chars INT64)
+  RETURNS STRING REMOTE WITH CONNECTION \`$P.$R.memstore\` OPTIONS (endpoint = '$U/episode', max_batching_rows = 50)"
 
 cat <<EOF
-Ask (Gemini answers from the memory's facts):
-  SELECT AI.GENERATE(CONCAT('Answer using only these facts. If they do not answer it, say unknown.\n\nFacts: ',
-    TO_JSON_STRING(memstore_api.search(q, 15)), '\n\nQuestion: ', q),
-    connection_id => '$R.memstore', endpoint => 'gemini-2.5-flash').result
-  FROM (SELECT 'Who owns X?' AS q);
+Ask (Gemini answers from the memory's facts and excerpts of the episodes they cite):
+  WITH hits AS (SELECT q, memstore_api.search(q, 15) AS facts FROM (SELECT 'Who owns X?' AS q)),
+  cited AS (
+    SELECT JSON_VALUE(e) AS eid, MIN(o) AS rnk,
+           ARRAY_AGG(JSON_VALUE(h.quote) IGNORE NULLS ORDER BY o LIMIT 1)[SAFE_OFFSET(0)] AS quote
+    FROM hits, UNNEST(JSON_QUERY_ARRAY(facts)) AS h WITH OFFSET o, UNNEST(JSON_QUERY_ARRAY(h.source_episodes)) AS e
+    GROUP BY eid ORDER BY rnk LIMIT 5),
+  excerpts AS (SELECT eid, rnk, memstore_api.episode(eid, quote, 4000) AS txt FROM cited),
+  sources AS (SELECT STRING_AGG(CONCAT('[episode ', LEFT(eid, 12), ']\\n', txt), '\\n\\n' ORDER BY rnk) AS s FROM excerpts)
+  SELECT AI.GENERATE(CONCAT('Answer from the team memory: facts (best match first) and excerpts of the episodes ',
+    'they cite. Use the excerpts for detail and reasons; cite them as [episode <id>]. If the memory does not ',
+    'answer it, say unknown.\\n\\nFacts: ', TO_JSON_STRING(facts), '\\n\\nSource excerpts:\\n', IFNULL(s, ''),
+    '\\n\\nQuestion: ', q), connection_id => '$R.memstore', endpoint => 'gemini-2.5-flash').result
+  FROM hits, sources;
 EOF

@@ -41,8 +41,9 @@ CALL <app>.core.register_reference('ENGINE_CREDENTIAL', 'ADD',
 CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');
 ```
 
-3. Approve the app's **STORAGE_ACCESS** specification (Snowsight: the app's Security tab), then wait
-   for `CALL <app>.core.engine_status();` to show `READY`.
+3. Approve the app's **STORAGE_ACCESS** specification (Snowsight: the app's Security tab), run
+   `CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');` once more (it restarts the engine with
+   egress allowed), then wait for `CALL <app>.core.engine_status();` to show `READY`.
 
 4. Grant `APPLICATION ROLE <app>.APP_USER` to roles that may read the memory (everything remembered
    is visible to them) and `APP_ADMIN` to roles that run ingestion and operations.
@@ -52,10 +53,23 @@ CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');
 ```sql
 CALL <app>.core.remember('slack:#eng', 'We decided to ship the export button behind a flag ...', CURRENT_TIMESTAMP());
 CALL <app>.core.ingest('qwen3-32b');                     -- extract with Cortex and commit (any Cortex model)
-CALL <app>.core.ask('What did we decide about export?', 'qwen3-32b');
-SELECT <app>.api.search('export button', 10);            -- the raw facts
+CALL <app>.core.ask('What did we decide about export?', 'qwen3-32b');        -- facts + source excerpts
+CALL <app>.core.ask('What did we decide about export?', 'qwen3-32b', FALSE); -- facts only (cheaper)
+SELECT <app>.api.search('export button', 10);            -- the raw facts, each with its quote
+SELECT <app>.api.episode('<episode id>', NULL, 4000);    -- a cited episode's text
 CALL <app>.core.stop();   CALL <app>.core.resume();      -- pause / resume the engine's compute
+CALL <app>.core.schedule_ingest('qwen3-32b', 15);        -- ingest automatically (serverless task)
+CALL <app>.core.unschedule_ingest();
+CALL <app>.core.backfill_quotes();                       -- quotes for facts ingested before v0.5 patch 4
 ```
+
+## Use from AI agents (MCP)
+
+`CALL <app>.core.mcp_url();` returns the engine's MCP endpoint (streamable HTTP). It sits behind
+Snowflake login: only users whose role has `APP_USER` can reach it. Tools: `search_memory(query, k)`
+and `get_episode(episode_id)` (the source text a fact cites). Add it to CoCo with `cortex mcp`
+using your named Snowflake connection, or to any MCP client with a Snowflake token header
+(`Authorization: Snowflake Token="<PAT>"`).
 
 Analysts can read the memory directly: grant `USAGE` on `MEMORY_DATA`, plus `USAGE ON FUTURE SCHEMAS`
 and `SELECT ON FUTURE ICEBERG TABLES` in it.
@@ -66,9 +80,11 @@ and `SELECT ON FUTURE ICEBERG TABLES` in it.
 |---|---|
 | `core.remember(source, body, occurred_at)` | Queues text in the app's inbox table |
 | `core.ingest(model)` | Extracts facts from queued text with `SNOWFLAKE.CORTEX.COMPLETE(model, ...)` and commits episodes + facts to `MEMORY_DATA` (a job in the app's compute pool) |
-| `core.ask(question, model)` | Retrieves the best-matching facts and has Cortex answer from them |
+| `core.ask(question, model[, use_sources])` | Retrieves the best-matching facts and, unless `use_sources` is FALSE, excerpts of the episodes they cite (up to 5, ~4k characters each, centred on each fact's quote); Cortex answers from them and cites the episodes |
 | `api.search(query, k)` | Full-text search over facts (service function to the engine) |
-| `core.provision`, `core.engine_status`, `core.engine_logs`, `core.stop`, `core.resume` | Operations (`APP_ADMIN`) |
+| `api.episode(episode_id, around, max_chars)` | An episode's text, at most `max_chars`, centred on `around`; NULL if it doesn't exist or isn't visible |
+| `core.provision`, `core.engine_status`, `core.engine_logs`, `core.stop`, `core.resume`, `core.schedule_ingest`, `core.unschedule_ingest` | Operations (`APP_ADMIN`) |
+| MCP endpoint (`core.mcp_url()`) | `search_memory`, `get_episode` for AI agents, behind Snowflake login (`APP_USER`) |
 
 ## Data, endpoints and AI disclosures
 
@@ -81,8 +97,8 @@ and `SELECT ON FUTURE ICEBERG TABLES` in it.
   `core.ask` are not stored.
 - **Logs:** the engine's service logs (in your account) contain startup lines and error messages; they
   don't contain remembered text, questions or answers.
-- **Endpoints:** no public endpoints. The engine's one endpoint is private and reached only through
-  `api.search`. Outbound connections (HTTPS only), all to your own account and approved by you via the
+- **Endpoints:** one endpoint (MCP and `api.search`), reachable only after Snowflake authentication and
+  only for roles granted `APP_USER`; requests carrying a browser Origin are refused. Outbound connections (HTTPS only), all to your own account and approved by you via the
   STORAGE_ACCESS specification: your account's Snowflake-managed Iceberg storage bucket and your
   account URL (`<org>-<account>.snowflakecomputing.com`, for the Iceberg catalog).
 - **External functions:** none.

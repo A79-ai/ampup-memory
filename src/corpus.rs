@@ -39,10 +39,25 @@ const NOTES: &[&str] = &[
 ];
 const SOURCES: &[&str] = &["chat", "call", "crm", "code", "ticket"];
 
+/// Warehouse JSON exports write INT64 as a string (BigQuery does, to keep 64-bit precision).
+fn int_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum N {
+        I(i64),
+        S(String),
+    }
+    match N::deserialize(d)? {
+        N::I(i) => Ok(i),
+        N::S(s) => s.parse().map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GenEpisode {
     pub episode_id: String,
     pub source: String,
+    #[serde(deserialize_with = "int_or_string")]
     pub occurred_at: i64,
     /// `org`, `team:<id>` or `user:<id>`.
     pub scope: String,
@@ -57,10 +72,14 @@ pub struct GenFact {
     pub entity: String,
     pub predicate: String,
     pub value: String,
+    #[serde(deserialize_with = "int_or_string")]
     pub valid_from: i64,
     pub valid_to: Option<i64>,
     pub source_episodes: Vec<String>,
     pub supersedes: Option<String>,
+    /// Verbatim supporting span from extraction; absent in generated corpora and older exports.
+    #[serde(default)]
+    pub quote: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -196,6 +215,7 @@ impl State<'_> {
             valid_to: None,
             source_episodes: vec![ep.into()],
             supersedes: None,
+            quote: None,
         }))
     }
 
@@ -232,6 +252,7 @@ impl State<'_> {
                 valid_to: Some(self.t),
                 source_episodes: vec![pep],
                 supersedes: prev_supersedes,
+                quote: None,
             }))?;
         }
         Ok(())
@@ -432,6 +453,7 @@ pub fn generate(
             valid_to: None,
             source_episodes: vec![ep],
             supersedes: hist.len().checked_sub(2).map(|i| hist[i].3.clone()),
+            quote: None,
         }))?;
     }
 
@@ -685,6 +707,24 @@ pub fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Resul
         .collect()
 }
 
+/// Every `<name>*.json[l]` in `dir`, in name order: one `episodes.jsonl`, or the shards a warehouse
+/// export writes (BigQuery's `episodes-000000000000.json`, ...). No file at all reads as empty.
+pub fn read_parts<T: for<'de> Deserialize<'de>>(dir: &std::path::Path, name: &str) -> Result<Vec<T>> {
+    let mut parts: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            let f = p.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+            f.starts_with(name) && (f.ends_with(".jsonl") || f.ends_with(".json"))
+        })
+        .collect();
+    parts.sort();
+    let mut out = vec![];
+    for p in parts {
+        out.extend(read_jsonl(&p)?);
+    }
+    Ok(out)
+}
+
 /// Which scopes a partial load or eval covers: `None` = all; `questions` = org plus every scope
 /// a gold question is asked in (every category answerable without loading thousands of
 /// per-user scopes); anything else = that one scope.
@@ -714,12 +754,9 @@ pub async fn load(
     only_scope: Option<&str>,
 ) -> Result<String> {
     use crate::{Episode, Fact, Scope};
-    let episodes: Vec<GenEpisode> = read_jsonl(&dir.join("episodes.jsonl"))?;
-    // A batch with nothing extracted has no facts file (Snowflake's COPY writes none for 0 rows).
-    let facts: Vec<GenFact> = match dir.join("facts.jsonl") {
-        p if p.exists() => read_jsonl(&p)?,
-        _ => vec![],
-    };
+    let episodes: Vec<GenEpisode> = read_parts(dir, "episodes")?;
+    // A batch with nothing extracted may have no facts file (Snowflake's COPY writes none for 0 rows).
+    let facts: Vec<GenFact> = read_parts(dir, "facts")?;
     let wanted = scope_filter(dir, only_scope)?;
     let mut by_scope: BTreeMap<String, Vec<GenEpisode>> = BTreeMap::new();
     for e in episodes {
@@ -768,6 +805,7 @@ pub async fn load(
                     valid_from: f.valid_from,
                     valid_to: f.valid_to,
                     source_episodes: f.source_episodes.clone(),
+                    quote: f.quote.clone(),
                 })
                 .collect();
             n_eps += episodes.len();
@@ -947,6 +985,25 @@ pub fn verify(dir: &std::path::Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_parts_joins_export_shards_in_order() {
+        let dir = std::env::temp_dir().join(format!("memstore-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("episodes-000000000001.json"), "2\n").unwrap();
+        std::fs::write(dir.join("episodes-000000000000.json"), "1\n").unwrap();
+        std::fs::write(dir.join("facts.jsonl"), "9\n").unwrap();
+        let ep: super::GenEpisode = serde_json::from_str(
+            r#"{"episode_id":"e","source":"s","occurred_at":"1791568909732187","scope":"org","acl":[],"body":"b"}"#,
+        )
+        .unwrap();
+        assert_eq!(ep.occurred_at, 1791568909732187);
+        let eps: Vec<i32> = super::read_parts(&dir, "episodes").unwrap();
+        let none: Vec<i32> = super::read_parts(&dir, "questions").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(eps, vec![1, 2]);
+        assert!(none.is_empty());
+    }
+
     /// Event times must stay inside the corpus year at any size (they once overflowed at 1M).
     #[test]
     fn timestamps_stay_in_range_at_1m() {
