@@ -5,6 +5,12 @@ call transcripts, docs) is kept as episodes; Cortex extracts durable facts (deci
 owners, how things work) into Iceberg tables you own; a search engine in Snowpark Container
 Services serves them; Cortex answers questions from them. Nothing leaves your account.
 
+## Grant Cortex
+
+```sql
+GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO APPLICATION <app>;
+```
+
 ## Start
 
 ```sql

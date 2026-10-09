@@ -34,8 +34,8 @@ $$;
 --   GRANT USAGE ON DATABASE MEMORY_DATA TO ROLE <analyst role>;
 --   GRANT USAGE ON FUTURE SCHEMAS IN DATABASE MEMORY_DATA TO ROLE <analyst role>;
 --   GRANT SELECT ON FUTURE ICEBERG TABLES IN DATABASE MEMORY_DATA TO ROLE <analyst role>;
--- Cortex for extraction and answers:
-GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO APPLICATION MEMORY_APP;
+-- Cortex for extraction and answers (only the Cortex role, not the whole SNOWFLAKE database):
+GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO APPLICATION MEMORY_APP;
 
 -- Hand the credential to the app, provision it, then approve its "storage_access" specification
 -- (Snowsight: Data Products > Apps > MEMORY_APP > Security, or SHOW SPECIFICATIONS / APPROVE).
