@@ -55,7 +55,17 @@ CALL <app>.core.ingest('qwen3-32b');                     -- extract with Cortex 
 CALL <app>.core.ask('What did we decide about export?', 'qwen3-32b');
 SELECT <app>.api.search('export button', 10);            -- the raw facts
 CALL <app>.core.stop();   CALL <app>.core.resume();      -- pause / resume the engine's compute
+CALL <app>.core.schedule_ingest('qwen3-32b', 15);        -- ingest automatically (serverless task)
+CALL <app>.core.unschedule_ingest();
 ```
+
+## Use from AI agents (MCP)
+
+`CALL <app>.core.mcp_url();` returns the engine's MCP endpoint (streamable HTTP). It sits behind
+Snowflake login: only users whose role has `APP_USER` can reach it. Tools: `search_memory(query, k)`
+and `get_episode(episode_id)` (the source text a fact cites). Add it to CoCo with `cortex mcp`
+using your named Snowflake connection, or to any MCP client with a Snowflake token header
+(`Authorization: Snowflake Token="<PAT>"`).
 
 Analysts can read the memory directly: grant `USAGE` on `MEMORY_DATA`, plus `USAGE ON FUTURE SCHEMAS`
 and `SELECT ON FUTURE ICEBERG TABLES` in it.
@@ -68,7 +78,8 @@ and `SELECT ON FUTURE ICEBERG TABLES` in it.
 | `core.ingest(model)` | Extracts facts from queued text with `SNOWFLAKE.CORTEX.COMPLETE(model, ...)` and commits episodes + facts to `MEMORY_DATA` (a job in the app's compute pool) |
 | `core.ask(question, model)` | Retrieves the best-matching facts and has Cortex answer from them |
 | `api.search(query, k)` | Full-text search over facts (service function to the engine) |
-| `core.provision`, `core.engine_status`, `core.engine_logs`, `core.stop`, `core.resume` | Operations (`APP_ADMIN`) |
+| `core.provision`, `core.engine_status`, `core.engine_logs`, `core.stop`, `core.resume`, `core.schedule_ingest`, `core.unschedule_ingest` | Operations (`APP_ADMIN`) |
+| MCP endpoint (`core.mcp_url()`) | `search_memory`, `get_episode` for AI agents, behind Snowflake login (`APP_USER`) |
 
 ## Data, endpoints and AI disclosures
 
@@ -81,8 +92,8 @@ and `SELECT ON FUTURE ICEBERG TABLES` in it.
   `core.ask` are not stored.
 - **Logs:** the engine's service logs (in your account) contain startup lines and error messages; they
   don't contain remembered text, questions or answers.
-- **Endpoints:** no public endpoints. The engine's one endpoint is private and reached only through
-  `api.search`. Outbound connections (HTTPS only), all to your own account and approved by you via the
+- **Endpoints:** one endpoint (MCP and `api.search`), reachable only after Snowflake authentication and
+  only for roles granted `APP_USER`; requests carrying a browser Origin are refused. Outbound connections (HTTPS only), all to your own account and approved by you via the
   STORAGE_ACCESS specification: your account's Snowflake-managed Iceberg storage bucket and your
   account URL (`<org>-<account>.snowflakecomputing.com`, for the Iceberg catalog).
 - **External functions:** none.

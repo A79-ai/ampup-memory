@@ -13,6 +13,7 @@ GRANT USAGE ON SCHEMA core TO APPLICATION ROLE app_admin;
 -- Not versioned: survives upgrades.
 CREATE SCHEMA IF NOT EXISTS state;
 CREATE SCHEMA IF NOT EXISTS services;
+GRANT USAGE ON SCHEMA services TO APPLICATION ROLE app_user;  -- ingress to the MCP endpoint
 CREATE SCHEMA IF NOT EXISTS api;
 GRANT USAGE ON SCHEMA api TO APPLICATION ROLE app_user;
 

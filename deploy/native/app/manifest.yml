@@ -1,7 +1,7 @@
 manifest_version: 2
 version:
-  name: V0_4
-  label: "Memory 0.4"
+  name: V0_5
+  label: "Memory 0.5"
 artifacts:
   setup_script: setup.sql
   readme: README.md
@@ -17,6 +17,8 @@ privileges:
       description: "Lets the engine read and write the memory's Iceberg files in this account's Snowflake-managed storage."
   - BIND SERVICE ENDPOINT:
       description: "Exposes the engine's MCP endpoint (for CoCo, Claude, Cursor) behind Snowflake login; only APP_USER can reach it."
+  - EXECUTE TASK:
+      description: "Runs scheduled ingestion (core.schedule_ingest)."
   - EXECUTE MANAGED TASK:
       description: "Runs scheduled ingestion as a serverless task (core.schedule_ingest)."
 references:

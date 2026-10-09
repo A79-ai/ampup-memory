@@ -42,3 +42,7 @@ GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO APPLICATION MEMORY_APP;
 CALL MEMORY_APP.core.register_reference('ENGINE_CREDENTIAL', 'ADD',
   SYSTEM$REFERENCE('SECRET', 'MEMORY_DATA.PUBLIC.MEMORY_ENGINE_PAT', 'PERSISTENT', 'READ'));
 CALL MEMORY_APP.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');
+
+-- After approving STORAGE_ACCESS and CALL MEMORY_APP.core.engine_status() shows READY:
+CALL MEMORY_APP.core.schedule_ingest('qwen3-32b', 15);   -- ingest whatever is remembered, every 15 min
+CALL MEMORY_APP.core.mcp_url();                          -- the MCP endpoint for CoCo / Claude / Cursor
