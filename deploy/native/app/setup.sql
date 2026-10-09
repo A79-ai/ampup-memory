@@ -202,9 +202,24 @@ BEGIN
     '''valid_from'', occurred_us, ''source_episodes'', ARRAY_CONSTRUCT(eid)) FROM ' || ft || ') ' ||
     'FILE_FORMAT = (TYPE = JSON COMPRESSION = NONE) SINGLE = TRUE OVERWRITE = TRUE MAX_FILE_SIZE = 5368709120';
 
-  EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || pool || ' NAME = services.load_' || batch ||
-    ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ')' ||
-    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/load.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', account => ''"' || LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()) || '"'', batch => ''"' || batch || '"'')';
+  BEGIN
+    EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || pool || ' NAME = services.load_' || batch ||
+      ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ')' ||
+      ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/load.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', account => ''"' || LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()) || '"'', path => ''"/batches/' || batch || '"'')';
+  EXCEPTION
+    WHEN OTHER THEN
+      -- The inbox is untouched; report the error and, if the job ran, its own output.
+      LET logs STRING := SQLERRM;
+      BEGIN
+        logs := logs || '\n' || SYSTEM$GET_SERVICE_LOGS('services.load_' || batch, 0, 'main', 40);
+      EXCEPTION
+        WHEN OTHER THEN NULL;
+      END;
+      EXECUTE IMMEDIATE 'DROP SERVICE IF EXISTS services.load_' || batch;
+      EXECUTE IMMEDIATE 'DROP TABLE IF EXISTS ' || bt;
+      EXECUTE IMMEDIATE 'DROP TABLE IF EXISTS ' || ft;
+      RETURN 'load failed (inbox kept): ' || logs;
+  END;
 
   -- Committed (a failed job raises above, keeping the inbox): drop only what this run covered.
   DELETE FROM state.inbox i USING IDENTIFIER(:bt) b

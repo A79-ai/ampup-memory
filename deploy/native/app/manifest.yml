@@ -1,7 +1,7 @@
 manifest_version: 2
 version:
-  name: V0_1
-  label: "Memory 0.1"
+  name: V0_2
+  label: "Memory 0.2"
 artifacts:
   setup_script: setup.sql
   readme: README.md
@@ -15,6 +15,8 @@ privileges:
       description: "Runs the memory engine and its load jobs."
   - CREATE EXTERNAL ACCESS INTEGRATION:
       description: "Lets the engine read and write the memory's Iceberg files in this account's Snowflake-managed storage."
+  - IMPORTED PRIVILEGES ON SNOWFLAKE DB:
+      description: "Calls Cortex (SNOWFLAKE.CORTEX.COMPLETE) to extract facts and answer questions, billed to this account."
 references:
   - engine_credential:
       label: "Engine credential"
