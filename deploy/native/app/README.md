@@ -61,6 +61,7 @@ CALL <app>.core.stop();   CALL <app>.core.resume();      -- pause / resume the e
 CALL <app>.core.schedule_ingest('qwen3-32b', 15);        -- ingest automatically (serverless task)
 CALL <app>.core.unschedule_ingest();
 CALL <app>.core.backfill_quotes();                       -- quotes for facts ingested before v0.5 patch 4
+CALL <app>.core.backfill_quotes(TRUE);                   -- recompute every backfilled quote
 ```
 
 ## Use from AI agents (MCP)

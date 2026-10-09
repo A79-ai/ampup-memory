@@ -274,7 +274,7 @@ impl CacheEntry {
 pub(crate) struct Vis {
     committed: HashSet<String>,
     acls: HashMap<String, Vec<String>>,
-    /// Committed backfilled quotes by fact id.
+    /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
     quotes: HashMap<String, String>,
 }
 
@@ -1227,15 +1227,20 @@ impl Store {
         let vis = tokio::task::spawn_blocking(move || {
             let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
             let acls = Self::episode_acls(&episodes.rows, &committed);
-            let mut quote_of = HashMap::new();
+            let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
                 let (commit, fid, q) = (strings(b, "commit_id"), strings(b, "fact_id"), strings(b, "quote"));
+                let at = timestamps(b, "recorded_at");
                 for i in 0..b.num_rows() {
-                    if committed.contains(&commit[i]) {
-                        quote_of.insert(fid[i].clone(), q[i].clone());
+                    let t = at[i].unwrap_or_default();
+                    if committed.contains(&commit[i])
+                        && latest.get(&fid[i]).is_none_or(|(seen, _)| t >= *seen)
+                    {
+                        latest.insert(fid[i].clone(), (t, q[i].clone()));
                     }
                 }
             }
+            let quote_of = latest.into_iter().map(|(f, (_, q))| (f, q)).collect();
             Arc::new(Vis { committed, acls, quotes: quote_of })
         })
         .await?;
@@ -1376,8 +1381,9 @@ impl Store {
     /// Attach a supporting quote to every committed fact that has none: the sentence of a source
     /// episode that shares the most words with the fact (see [`find_quote`]), committed to
     /// `fact_quotes` in batches. Facts are not rewritten; reads fill `quote` from that table.
-    /// Re-running skips facts that already have one. Returns a summary.
-    pub async fn backfill_quotes(&self, scope: &Scope, actor: &str) -> Result<String> {
+    /// Re-running skips facts that already have one, unless `redo` (recompute every backfilled
+    /// quote; the newest wins). Quotes from extraction are never replaced. Returns a summary.
+    pub async fn backfill_quotes(&self, scope: &Scope, actor: &str, redo: bool) -> Result<String> {
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
         self.invalidate(&ns, FACTS);
@@ -1389,7 +1395,9 @@ impl Store {
             .iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
             .filter(|(c, f)| {
-                vis.committed.contains(c) && f.quote.is_none() && !vis.quotes.contains_key(&f.fact_id)
+                vis.committed.contains(c)
+                    && f.quote.is_none()
+                    && (redo || !vis.quotes.contains_key(&f.fact_id))
             })
             .map(|(_, f)| f)
             .collect();
@@ -1734,7 +1742,8 @@ fn quotes_schema() -> Result<Schema> {
     ])
 }
 
-/// A verbatim span of `body` supporting a fact: the sentence or line (cut to 300 bytes) sharing
+/// A verbatim span of `body` supporting a fact: the sentence (ending at `.`, `!` or `?` followed
+/// by whitespace, so `features.csv_export` and URLs stay whole) or line, cut to 300 bytes, sharing
 /// the most distinct words of three or more letters with `fact`. None unless it shares at least
 /// two such words, or one when the fact has only one, and is at least 12 characters long.
 // ponytail: word overlap, no stemming; an LLM pass would pick better spans for paraphrased facts.
@@ -1751,7 +1760,18 @@ pub fn find_quote(body: &str, fact: &str) -> Option<String> {
         return None;
     }
     let mut best: Option<(usize, &str)> = None;
-    for span in body.split_inclusive(['.', '!', '?', '\n']) {
+    let mut spans = vec![];
+    let mut start = 0;
+    let mut chars = body.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next_is_space = chars.peek().is_none_or(|(_, n)| n.is_whitespace());
+        if c == '\n' || (matches!(c, '.' | '!' | '?') && next_is_space) {
+            spans.push(&body[start..i + c.len_utf8()]);
+            start = i + c.len_utf8();
+        }
+    }
+    spans.push(&body[start..]);
+    for span in spans {
         let mut span = span.trim();
         if span.len() > 300 {
             let mut end = 300;
@@ -2344,6 +2364,12 @@ mod quote_tests {
         assert_eq!(
             find_quote(body, "export button (decision) ships behind flag export_v2").as_deref(),
             Some("The export button ships behind the flag export_v2.")
+        );
+        // Dots inside identifiers and URLs don't end a sentence.
+        let body2 = "See https://app.ampup.com/meetings/1. We ship behind features.csv_export with default off.";
+        assert_eq!(
+            find_quote(body2, "csv_export (decision) ship behind features.csv_export flag").as_deref(),
+            Some("We ship behind features.csv_export with default off.")
         );
         // Nothing shares two words with the fact: no quote rather than a wrong one.
         assert_eq!(find_quote(body, "billing migration (issue) stalled"), None);
