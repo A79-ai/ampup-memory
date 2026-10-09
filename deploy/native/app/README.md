@@ -41,8 +41,9 @@ CALL <app>.core.register_reference('ENGINE_CREDENTIAL', 'ADD',
 CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');
 ```
 
-3. Approve the app's **STORAGE_ACCESS** specification (Snowsight: the app's Security tab), then wait
-   for `CALL <app>.core.engine_status();` to show `READY`.
+3. Approve the app's **STORAGE_ACCESS** specification (Snowsight: the app's Security tab), run
+   `CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');` once more (it restarts the engine with
+   egress allowed), then wait for `CALL <app>.core.engine_status();` to show `READY`.
 
 4. Grant `APPLICATION ROLE <app>.APP_USER` to roles that may read the memory (everything remembered
    is visible to them) and `APP_ADMIN` to roles that run ingestion and operations.

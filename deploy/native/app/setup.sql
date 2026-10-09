@@ -106,13 +106,16 @@ BEGIN
     ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml''' || using_clause;
   -- Upgrades ship new specs/images: always apply the current one.
   EXECUTE IMMEDIATE 'ALTER SERVICE services.engine FROM SPECIFICATION_TEMPLATE_FILE = ''service/engine.yaml''' || using_clause;
+  -- Restart, so egress approved since the last start (STORAGE_ACCESS) takes effect.
+  ALTER SERVICE services.engine SUSPEND;
+  ALTER SERVICE services.engine RESUME;
 
   CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT)
     RETURNS VARIANT SERVICE = services.engine ENDPOINT = api AS '/search';
   GRANT USAGE ON FUNCTION api.search(VARCHAR, INT) TO APPLICATION ROLE app_user;
   GRANT SERVICE ROLE services.engine!memory TO APPLICATION ROLE app_user;
   RETURN 'provisioned: memory in ' || UPPER(database) || ', engine in ' || pool ||
-    '. Approve the "storage_access" app specification if you have not, then CALL core.engine_status().';
+    '. First run: approve the STORAGE_ACCESS app specification, then CALL core.provision(...) once more. Then CALL core.engine_status() until READY.';
 END
 $$;
 GRANT USAGE ON PROCEDURE core.provision(STRING, STRING) TO APPLICATION ROLE app_admin;
