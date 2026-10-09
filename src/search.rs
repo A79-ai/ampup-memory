@@ -40,7 +40,12 @@ const VEC_INDEX_ROWS: usize = 20_000;
 /// IVF partitions probed per vector search (of ~sqrt(rows)).
 const NPROBES: usize = 32;
 /// Most unindexed facts one search embeds (see `search_with`).
-const TAIL_EMBED_MAX: usize = 2_000;
+const TAIL_EMBED_MAX: usize = 500;
+/// Vectors of unindexed facts by text, so repeated searches don't re-embed the same tail.
+/// Cleared when it passes TAIL_CACHE_MAX entries (about 1.5 KB each).
+static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
+    std::sync::LazyLock::new(Default::default);
+const TAIL_CACHE_MAX: usize = 50_000;
 
 /// The local embedding model, loaded once per process. Its files are fetched on first use into
 /// `MEMSTORE_MODEL_DIR` (default `~/.cache/memstore/models`); bake them into images that have
@@ -687,11 +692,42 @@ pub(crate) async fn search_with(
         .flat_map(|b| crate::decode_facts(b, "source_episodes"))
         .collect();
     let tail_vecs = if tail_facts.len() <= TAIL_EMBED_MAX && !tail_facts.is_empty() {
-        let texts = tail_facts
+        let texts: Vec<String> = tail_facts
             .iter()
             .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
             .collect();
-        Some(embed(texts).await?)
+        // Copy what's cached now: another search may clear the cache while this one embeds.
+        let mut have: HashMap<String, Vec<f32>> = HashMap::new();
+        let missing: Vec<String> = {
+            let cache = TAIL_CACHE.lock().unwrap();
+            for t in &texts {
+                if let Some(v) = cache.get(t) {
+                    have.insert(t.clone(), v.clone());
+                }
+            }
+            texts
+                .iter()
+                .filter(|t| !have.contains_key(*t))
+                .cloned()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        let fresh: HashMap<String, Vec<f32>> = missing
+            .iter()
+            .cloned()
+            .zip(embed(missing.clone()).await?)
+            .collect();
+        let mut cache = TAIL_CACHE.lock().unwrap();
+        let out: Vec<Vec<f32>> = texts
+            .iter()
+            .map(|t| fresh.get(t).or_else(|| have.get(t)).unwrap().clone())
+            .collect();
+        if cache.len() + fresh.len() > TAIL_CACHE_MAX {
+            cache.clear();
+        }
+        cache.extend(fresh);
+        Some(out)
     } else {
         None
     };
