@@ -28,14 +28,16 @@ n=$(q --format=csv "SELECT COUNT(*) FROM memstore_api.inbox WHERE added_at <= '$
 
 q "
 CREATE TEMP TABLE batch AS
-SELECT * FROM (
-  SELECT TO_HEX(SHA256(body)) AS eid, ANY_VALUE(source) AS source, ANY_VALUE(body) AS body,
-         UNIX_MICROS(COALESCE(MIN(occurred_at), MIN(added_at))) AS occ,
-         ARRAY(SELECT DISTINCT a FROM UNNEST(ARRAY_CONCAT_AGG(
-           IF(ARRAY_LENGTH(acl) > 0, acl, IF('$DEFAULT_ACL' = '', [], ['$DEFAULT_ACL'])))) AS a
-           WHERE REGEXP_CONTAINS(a, r'^(\*|(user|group):[A-Za-z0-9_.@-]+)$')) AS acl
-  FROM memstore_api.inbox WHERE added_at <= '$CUTOFF' GROUP BY 1)
-WHERE ARRAY_LENGTH(acl) > 0;
+WITH queued AS (
+  SELECT TO_HEX(SHA256(body)) AS eid, source, body, occurred_at, added_at,
+         IF(ARRAY_LENGTH(acl) > 0, acl, IF('$DEFAULT_ACL' = '', [], ['$DEFAULT_ACL'])) AS eff
+  FROM memstore_api.inbox WHERE added_at <= '$CUTOFF'),
+acls AS (  -- union of valid entries per episode; episodes with none are left out (fail closed)
+  SELECT eid, ARRAY_AGG(DISTINCT a) AS acl FROM queued, UNNEST(eff) AS a
+  WHERE REGEXP_CONTAINS(a, r'^(\*|(user|group):[A-Za-z0-9_.@-]+)$') GROUP BY eid)
+SELECT eid, ANY_VALUE(source) AS source, ANY_VALUE(body) AS body,
+       UNIX_MICROS(COALESCE(MIN(occurred_at), MIN(added_at))) AS occ, ANY_VALUE(acls.acl) AS acl
+FROM queued JOIN acls USING (eid) GROUP BY eid;
 
 CREATE TEMP TABLE replies AS
 SELECT eid, body, occ, AI.GENERATE(CONCAT(
