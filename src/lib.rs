@@ -1364,15 +1364,13 @@ impl Store {
         who: &Principal,
         episode_id: &str,
     ) -> Result<Option<Vec<u8>>> {
-        let ns = scope.namespace();
-        let (ledger, episodes) =
-            tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, EPISODES))?;
-        let committed = Ledger::from_batches(&ledger.rows, &ns).visible(MAIN);
-        let acls = Self::episode_acls(&episodes.rows, &committed);
-        if !acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
+        // The cached visibility state holds main's committed episode ACLs; rebuilding them here
+        // per call cost ~20 ms on a 14k-episode scope, up to 8 times per search with snippets.
+        let vis = self.visibility(scope, MAIN).await?;
+        if !vis.acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
             return Ok(None);
         }
-        let table = &episodes.table;
+        let table = &self.rows(&scope.namespace(), EPISODES).await?.table;
         let body = table
             .file_io()
             .new_input(body_path(table, episode_id))?
