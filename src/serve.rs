@@ -19,6 +19,8 @@ use crate::{MAIN, Principal, Scope, Store, platform, search};
 const REFRESH: Duration = Duration::from_secs(300);
 const MAX_BODY: usize = 1 << 20;
 const MAX_ROWS: usize = 100;
+/// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
+const SERVICE_PRINCIPAL: &str = "service caller";
 
 struct State {
     store: RwLock<Arc<Store>>,
@@ -122,7 +124,11 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("expected {{\"data\": [[row, query, k?], ...]}}"))?;
     anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows ({})", rows.len());
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
-    let who = Principal::new(user, &groups);
+    // The caller header is not signed (any service in the account can reach this endpoint and set
+    // it), so it never widens access: every caller is the same principal with the configured
+    // groups, and `user:` ACL entries match nobody. The name is only logged.
+    let _ = user;
+    let who = Principal::new(SERVICE_PRINCIPAL, &groups);
     let store = state.store.read().unwrap().clone();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
