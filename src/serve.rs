@@ -213,7 +213,7 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     })
 }
 
-/// The `n`-char window of `body` (half-window steps) that best matches the query, by keyword hits
+/// The `n`-char window of `body` (half-window steps, at most 64 windows) that best matches the query, by keyword hits
 /// and embedding similarity fused by reciprocal rank.
 pub async fn best_window(body: &str, query: &str, n: usize) -> Result<String> {
     let chars: Vec<char> = body.chars().collect();
@@ -231,8 +231,12 @@ pub async fn best_window(body: &str, query: &str, n: usize) -> Result<String> {
             .map(|t| w.matches(t.as_str()).count())
             .sum::<usize>()
     };
-    let windows: Vec<(usize, String)> = (0..chars.len() - n + 1)
-        .step_by((n / 2).max(1))
+    // At most MAX_WINDOWS windows are embedded, whatever the body length and window size the
+    // caller asked for: a tiny `n` over a long body must not cost an embedding per character.
+    const MAX_WINDOWS: usize = 64;
+    let span = chars.len() - n + 1;
+    let windows: Vec<(usize, String)> = (0..span)
+        .step_by((n / 2).max(span.div_ceil(MAX_WINDOWS)).max(1))
         .map(|s| (s, chars[s..s + n].iter().collect()))
         .collect();
     // Rank windows by keyword hits and by embedding similarity to the query, fused by
@@ -263,4 +267,29 @@ pub async fn best_window(body: &str, query: &str, n: usize) -> Result<String> {
         .nth(best)
         .map(|(_, w)| w)
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::best_window;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn best_window_matches_meaning_and_stays_bounded() {
+        let filler =
+            "We talked about the quarterly budget spreadsheet and the printer. ".repeat(40);
+        let body =
+            format!("{filler}Last week I adopted a puppy named Max from the shelter. {filler}");
+        // No word in common with the passage: only the embedding can find it.
+        let w = best_window(&body, "what animal lives with me now", 200)
+            .await
+            .unwrap();
+        assert!(w.contains("puppy"), "{w}");
+        // A 1-char window over a long body embeds at most 64 windows, not one per char.
+        let t = std::time::Instant::now();
+        let w = best_window(&"x".repeat(200_000), "anything", 1)
+            .await
+            .unwrap();
+        assert_eq!(w.chars().count(), 1);
+        assert!(t.elapsed().as_secs() < 30);
+    }
 }
