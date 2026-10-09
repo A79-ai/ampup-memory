@@ -96,7 +96,7 @@ async fn handle(
         // Stateless server: no server-initiated stream to open.
         return Ok(reply(StatusCode::METHOD_NOT_ALLOWED, json!({"error": "POST JSON-RPC to /mcp"})));
     }
-    if path != "/search" && path != "/mcp" {
+    if path != "/search" && path != "/episode" && path != "/mcp" {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: service functions don't send it and nothing signs it (see `search_rows`).
@@ -125,7 +125,7 @@ async fn handle(
         });
     }
     let t0 = std::time::Instant::now();
-    Ok(match search_rows(&state, &user, &body).await {
+    Ok(match search_rows(&state, &user, &body, &path).await {
         Ok(v) => {
             let mut r = reply(StatusCode::OK, v);
             // server-side search time, for benchmarks that call through a tunnel
@@ -140,10 +140,13 @@ async fn handle(
     })
 }
 
-async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
+/// Row-at-a-time functions over HTTP. `/search` takes (query, k?) and returns facts; `/episode`
+/// takes (episode_id, around?, max_chars?) and returns an excerpt of the episode's text centred on
+/// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
+async fn search_rows(state: &State, user: &str, body: &[u8], path: &str) -> Result<Value> {
     let req: Value = serde_json::from_slice(body)?;
-    // Snowflake service functions send {"data": [[row, query, k?], ...]} and want rows back;
-    // BigQuery remote functions send {"calls": [[query, k?], ...]} and want {"replies": [...]}.
+    // Snowflake service functions send {"data": [[row, args...], ...]} and want rows back;
+    // BigQuery remote functions send {"calls": [[args...], ...]} and want {"replies": [...]}.
     let (bigquery, rows) = match (req["data"].as_array(), req["calls"].as_array()) {
         (Some(rows), _) => (false, rows),
         (None, Some(calls)) => (true, calls),
@@ -160,10 +163,18 @@ async fn search_rows(state: &State, user: &str, body: &[u8]) -> Result<Value> {
     let store = state.store.read().unwrap().clone();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let query = r[arg].as_str().unwrap_or_default();
-        let k = r[arg + 1].as_u64().unwrap_or(10).min(50) as usize;
-        let hits = facts(&state.scope, &store, &who, query, k).await?;
-        out.push(if bigquery { json!(hits) } else { json!([r[0], hits]) });
+        let result = if path == "/episode" {
+            let eid = r[arg].as_str().unwrap_or_default();
+            let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
+            store.episode_body(&state.scope, &who, eid).await?.map(|b| {
+                json!(excerpt(&String::from_utf8_lossy(&b), r[arg + 1].as_str(), max))
+            }).unwrap_or(Value::Null)
+        } else {
+            let query = r[arg].as_str().unwrap_or_default();
+            let k = r[arg + 1].as_u64().unwrap_or(10).min(50) as usize;
+            json!(facts(&state.scope, &store, &who, query, k).await?)
+        };
+        out.push(if bigquery { result } else { json!([r[0], result]) });
     }
     Ok(if bigquery { json!({ "replies": out }) } else { json!({ "data": out }) })
 }
@@ -177,7 +188,8 @@ async fn facts(scope: &Scope, store: &Store, who: &Principal, query: &str, k: us
             json!({
                 "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
                 "valid_from": h.fact.valid_from, "fact_id": h.fact.fact_id,
-                "source_episodes": h.fact.source_episodes, "score": h.bm25,
+                "source_episodes": h.fact.source_episodes, "quote": h.fact.quote,
+                "score": h.bm25,
             })
         })
         .collect())
@@ -256,5 +268,48 @@ async fn mcp(state: &State, body: &[u8]) -> Option<Value> {
             }
         }
         _ => err(-32601, "method not found"),
+    }
+}
+
+/// At most `max` bytes of `body`: all of it when it fits, else a window centred on the first
+/// occurrence of `around` (ASCII case-insensitive), else the start. Cuts are marked with "…".
+fn excerpt(body: &str, around: Option<&str>, max: usize) -> String {
+    if body.len() <= max {
+        return body.to_string();
+    }
+    let hay = body.to_ascii_lowercase();
+    let centre = around
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty())
+        .and_then(|q| hay.find(&q).map(|i| i + q.len() / 2))
+        .unwrap_or(max / 2);
+    let mut start = centre.saturating_sub(max / 2).min(body.len() - max);
+    let mut end = start + max;
+    while !body.is_char_boundary(start) {
+        start += 1;
+    }
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let (pre, post) = (if start > 0 { "…" } else { "" }, if end < body.len() { "…" } else { "" });
+    format!("{pre}{}{post}", &body[start..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::excerpt;
+
+    #[test]
+    fn excerpt_centres_on_the_quote_and_keeps_short_bodies_whole() {
+        assert_eq!(excerpt("short", Some("x"), 100), "short");
+        let body = format!("{}The Notetaker is owned by Priya.{}", "a".repeat(5000), "b".repeat(5000));
+        let e = excerpt(&body, Some("notetaker is OWNED by priya"), 200);
+        assert!(e.contains("The Notetaker is owned by Priya."), "{e}");
+        assert!(e.starts_with('…') && e.ends_with('…'));
+        // No quote, or one not in the text: the start of the body.
+        assert!(excerpt(&body, Some("not there"), 200).starts_with("aaa"));
+        // Multi-byte text never splits a character.
+        let wide = "é".repeat(3000);
+        assert!(excerpt(&wide, Some("é"), 101).trim_matches('…').chars().all(|c| c == 'é'));
     }
 }

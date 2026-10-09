@@ -59,6 +59,7 @@ CREATE TEMP TABLE facts AS
 SELECT GENERATE_UUID() AS fact_id, 'org' AS scope, LOWER(TRIM(JSON_VALUE(r, '\$.feature'))) AS entity,
        JSON_VALUE(r, '\$.kind') AS predicate,
        CONCAT('(', JSON_VALUE(r, '\$.kind'), ') ', JSON_VALUE(r, '\$.value')) AS value,
+       TRIM(JSON_VALUE(r, '\$.quote')) AS quote,
        occ AS valid_from, [eid] AS source_episodes
 FROM replies, UNNEST(JSON_QUERY_ARRAY(SAFE.PARSE_JSON(REGEXP_EXTRACT(reply, r'(?s)\{.*\}')), '\$.rows')) AS r
 WHERE JSON_VALUE(r, '\$.kind') IN ('decision','issue','owner','how_it_works','how_to_enable','supports','shipped_in','changed_in','requested_by')

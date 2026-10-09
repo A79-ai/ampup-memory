@@ -77,6 +77,9 @@ pub struct GenFact {
     pub valid_to: Option<i64>,
     pub source_episodes: Vec<String>,
     pub supersedes: Option<String>,
+    /// Verbatim supporting span from extraction; absent in generated corpora and older exports.
+    #[serde(default)]
+    pub quote: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -212,6 +215,7 @@ impl State<'_> {
             valid_to: None,
             source_episodes: vec![ep.into()],
             supersedes: None,
+            quote: None,
         }))
     }
 
@@ -248,6 +252,7 @@ impl State<'_> {
                 valid_to: Some(self.t),
                 source_episodes: vec![pep],
                 supersedes: prev_supersedes,
+                quote: None,
             }))?;
         }
         Ok(())
@@ -448,6 +453,7 @@ pub fn generate(
             valid_to: None,
             source_episodes: vec![ep],
             supersedes: hist.len().checked_sub(2).map(|i| hist[i].3.clone()),
+            quote: None,
         }))?;
     }
 
@@ -792,6 +798,7 @@ pub async fn load(
                     valid_from: f.valid_from,
                     valid_to: f.valid_to,
                     source_episodes: f.source_episodes.clone(),
+                    quote: f.quote.clone(),
                 })
                 .collect();
             n_eps += episodes.len();

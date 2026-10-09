@@ -113,6 +113,10 @@ BEGIN
   CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT)
     RETURNS VARIANT SERVICE = services.engine ENDPOINT = api AS '/search';
   GRANT USAGE ON FUNCTION api.search(VARCHAR, INT) TO APPLICATION ROLE app_user;
+  -- An episode's text (null if missing or not visible), at most max_chars, centred on `around`.
+  CREATE OR REPLACE FUNCTION api.episode(episode_id VARCHAR, around VARCHAR, max_chars INT)
+    RETURNS VARCHAR SERVICE = services.engine ENDPOINT = api AS '/episode';
+  GRANT USAGE ON FUNCTION api.episode(VARCHAR, VARCHAR, INT) TO APPLICATION ROLE app_user;
   GRANT SERVICE ROLE services.engine!memory TO APPLICATION ROLE app_user;
   RETURN 'provisioned: memory in ' || UPPER(database) || ', engine in ' || pool ||
     '. First run: approve the STORAGE_ACCESS app specification, then CALL core.provision(...) once more. Then CALL core.engine_status() until READY.';
@@ -190,7 +194,7 @@ BEGIN
   SELECT UUID_STRING() AS fact_id, LOWER(TRIM(r.value:feature::STRING)) AS entity,
          r.value:kind::STRING AS predicate,
          '(' || r.value:kind::STRING || ') ' || r.value:value::STRING AS value,
-         occurred_us, eid
+         TRIM(r.value:quote::STRING) AS quote, occurred_us, eid
   FROM replies, LATERAL FLATTEN(input => j:rows) r
   WHERE r.value:kind::STRING IN ('decision','issue','owner','how_it_works','how_to_enable','supports','shipped_in','changed_in','requested_by')
     AND NULLIF(TRIM(r.value:feature::STRING), '') IS NOT NULL
@@ -206,7 +210,7 @@ BEGIN
     'FILE_FORMAT = (TYPE = JSON COMPRESSION = NONE) SINGLE = TRUE OVERWRITE = TRUE MAX_FILE_SIZE = 5368709120';
   EXECUTE IMMEDIATE 'COPY INTO @state.batches/' || batch || '/facts.jsonl FROM (SELECT OBJECT_CONSTRUCT(' ||
     '''fact_id'', fact_id, ''scope'', ''org'', ''entity'', entity, ''predicate'', predicate, ''value'', value, ' ||
-    '''valid_from'', occurred_us, ''source_episodes'', ARRAY_CONSTRUCT(eid)) FROM ' || ft || ') ' ||
+    '''valid_from'', occurred_us, ''quote'', quote, ''source_episodes'', ARRAY_CONSTRUCT(eid)) FROM ' || ft || ') ' ||
     'FILE_FORMAT = (TYPE = JSON COMPRESSION = NONE) SINGLE = TRUE OVERWRITE = TRUE MAX_FILE_SIZE = 5368709120';
 
   BEGIN
@@ -241,18 +245,47 @@ $$;
 GRANT USAGE ON PROCEDURE core.ingest(STRING) TO APPLICATION ROLE app_admin;
 
 -- Ask the memory: retrieve the best-matching facts and answer from them with Cortex.
-CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING)
+-- Answer a question from the memory. With use_sources (the default), the answer also reads
+-- excerpts of the episodes the top facts cite (up to 5, ~4k characters each, centred on each
+-- fact's quote), so it can explain why and fill in what a one-line fact leaves out.
+CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING, use_sources BOOLEAN)
 RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
 $$
 DECLARE
   facts STRING;
+  sources STRING DEFAULT '';
   answer STRING;
 BEGIN
   SELECT TO_VARCHAR(api.search(:q, 15)) INTO :facts;
+  IF (use_sources) THEN
+    SELECT COALESCE(LISTAGG('[episode ' || LEFT(eid, 12) || ']\n' || api.episode(eid, quote, 4000), '\n\n')
+                    WITHIN GROUP (ORDER BY rnk), '')
+      INTO :sources
+      FROM (SELECT e.value::STRING AS eid, MIN(f.index) AS rnk, MIN_BY(f.value:quote::STRING, f.index) AS quote
+              FROM TABLE(FLATTEN(input => PARSE_JSON(:facts))) f,
+                   TABLE(FLATTEN(input => f.value:source_episodes)) e
+             GROUP BY 1 ORDER BY rnk LIMIT 5);
+  END IF;
   SELECT TRIM(REGEXP_REPLACE(SNOWFLAKE.CORTEX.COMPLETE(:model,
-    'Answer the question using only these facts from the team memory (JSON, best match first). ' ||
-    'Be concise and name the people, features and dates involved. If the facts do not answer it, say "unknown".' ||
-    '\n\nFacts: ' || :facts || '\n\nQuestion: ' || :q), '<think>[\\s\\S]*?</think>', '')) INTO :answer;
+    'Answer the question from the team memory below: facts (JSON, best match first) and, when present, ' ||
+    'excerpts of the source episodes the facts cite. Use the excerpts for detail and reasons; cite them ' ||
+    'as [episode <id>]. Be concise and name the people, features and dates involved. ' ||
+    'If the memory does not answer it, say "unknown".' ||
+    '\n\nFacts: ' || :facts ||
+    IFF(:sources = '', '', '\n\nSource excerpts:\n' || :sources) ||
+    '\n\nQuestion: ' || :q), '<think>[\\s\\S]*?</think>', '')) INTO :answer;
+  RETURN answer;
+END
+$$;
+GRANT USAGE ON PROCEDURE core.ask(STRING, STRING, BOOLEAN) TO APPLICATION ROLE app_user;
+
+CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING)
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+DECLARE
+  answer STRING;
+BEGIN
+  CALL core.ask(:q, :model, TRUE) INTO :answer;
   RETURN answer;
 END
 $$;

@@ -53,8 +53,10 @@ CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');
 ```sql
 CALL <app>.core.remember('slack:#eng', 'We decided to ship the export button behind a flag ...', CURRENT_TIMESTAMP());
 CALL <app>.core.ingest('qwen3-32b');                     -- extract with Cortex and commit (any Cortex model)
-CALL <app>.core.ask('What did we decide about export?', 'qwen3-32b');
-SELECT <app>.api.search('export button', 10);            -- the raw facts
+CALL <app>.core.ask('What did we decide about export?', 'qwen3-32b');        -- facts + source excerpts
+CALL <app>.core.ask('What did we decide about export?', 'qwen3-32b', FALSE); -- facts only (cheaper)
+SELECT <app>.api.search('export button', 10);            -- the raw facts, each with its quote
+SELECT <app>.api.episode('<episode id>', NULL, 4000);    -- a cited episode's text
 CALL <app>.core.stop();   CALL <app>.core.resume();      -- pause / resume the engine's compute
 CALL <app>.core.schedule_ingest('qwen3-32b', 15);        -- ingest automatically (serverless task)
 CALL <app>.core.unschedule_ingest();
@@ -77,8 +79,9 @@ and `SELECT ON FUTURE ICEBERG TABLES` in it.
 |---|---|
 | `core.remember(source, body, occurred_at)` | Queues text in the app's inbox table |
 | `core.ingest(model)` | Extracts facts from queued text with `SNOWFLAKE.CORTEX.COMPLETE(model, ...)` and commits episodes + facts to `MEMORY_DATA` (a job in the app's compute pool) |
-| `core.ask(question, model)` | Retrieves the best-matching facts and has Cortex answer from them |
+| `core.ask(question, model[, use_sources])` | Retrieves the best-matching facts and, unless `use_sources` is FALSE, excerpts of the episodes they cite (up to 5, ~4k characters each, centred on each fact's quote); Cortex answers from them and cites the episodes |
 | `api.search(query, k)` | Full-text search over facts (service function to the engine) |
+| `api.episode(episode_id, around, max_chars)` | An episode's text, at most `max_chars`, centred on `around`; NULL if it doesn't exist or isn't visible |
 | `core.provision`, `core.engine_status`, `core.engine_logs`, `core.stop`, `core.resume`, `core.schedule_ingest`, `core.unschedule_ingest` | Operations (`APP_ADMIN`) |
 | MCP endpoint (`core.mcp_url()`) | `search_memory`, `get_episode` for AI agents, behind Snowflake login (`APP_USER`) |
 

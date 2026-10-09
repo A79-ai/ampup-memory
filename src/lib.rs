@@ -134,6 +134,8 @@ pub struct Fact {
     pub valid_from: i64,
     pub valid_to: Option<i64>,
     pub source_episodes: Vec<String>,
+    /// The verbatim span of a source episode that supports the fact, when extraction kept one.
+    pub quote: Option<String>,
 }
 
 impl Fact {
@@ -146,6 +148,7 @@ impl Fact {
             valid_from: now_micros(),
             valid_to: None,
             source_episodes: vec![],
+            quote: None,
         }
     }
 
@@ -959,6 +962,9 @@ impl Store {
                 ts(facts.iter().map(|f| f.valid_to)),
                 ts(std::iter::repeat_n(Some(now_micros()), n)),
                 col(|f| f.source_episodes.join(",")),
+                Arc::new(StringArray::from(
+                    facts.iter().map(|f| f.quote.clone()).collect::<Vec<_>>(),
+                )),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, FACTS);
@@ -1635,6 +1641,7 @@ fn facts_schema() -> Result<Schema> {
         ("valid_to", false, PrimitiveType::Timestamptz),
         ("recorded_at", true, PrimitiveType::Timestamptz),
         ("source_episodes", true, PrimitiveType::String),
+        ("quote", false, PrimitiveType::String),
     ])
 }
 
@@ -2030,7 +2037,7 @@ pub(crate) fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
 }
 
-fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
+pub(crate) fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
     match b.column_by_name(col) {
         None => vec![None; b.num_rows()],
         Some(a) => {
@@ -2087,6 +2094,8 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
         }
     };
     let (from, to) = (ts("valid_from"), ts("valid_to"));
+    // Rows written before the quote column existed have none.
+    let quote = optional_strings(b, "quote");
     (0..b.num_rows())
         .map(|i| {
             (
@@ -2099,6 +2108,7 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
                     valid_from: from[i].unwrap_or_default(),
                     valid_to: to[i],
                     source_episodes: split_list(&src[i]),
+                    quote: quote[i].clone(),
                 },
             )
         })

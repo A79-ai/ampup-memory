@@ -71,8 +71,9 @@ pub fn default_index_base() -> String {
 }
 
 fn base_uri(base: &str, scope: &Scope) -> String {
-    // v3: split into open/closed parts plus a files marker; older layouts are ignored.
-    format!("{}/{}/v3", base.trim_end_matches('/'), scope.namespace())
+    // v4: v3 (open/closed parts plus a files marker) with the fact's quote; older layouts are
+    // ignored and rebuilt.
+    format!("{}/{}/v4", base.trim_end_matches('/'), scope.namespace())
 }
 
 /// A scope's index is two Lance datasets of fact rows, split by whether the row's validity
@@ -120,6 +121,7 @@ fn lance_schema() -> Arc<Schema> {
         s("text"),
         s("ekey"),
         s("vkey"),
+        Field::new("quote", DataType::Utf8, true),
     ]))
 }
 
@@ -167,6 +169,7 @@ fn to_lance(data_file: &str, b: &RecordBatch) -> Result<RecordBatch> {
             st(text),
             st(ekey),
             st(vkey),
+            Arc::new(StringArray::from(crate::optional_strings(b, "quote"))),
         ],
     )?)
 }
