@@ -8,9 +8,9 @@ Services serves them; Cortex answers questions from them. Nothing leaves your ac
 ## Start
 
 ```sql
-CALL <app>.core.start();          -- creates the data database, compute pool and engine
+CALL <app>.core.provision();          -- creates the data database, compute pool and engine
 -- Approve the "storage_access" specification (Snowsight: app > Security), then:
-CALL <app>.core.status();
+CALL <app>.core.engine_status();
 ```
 
 ## Use

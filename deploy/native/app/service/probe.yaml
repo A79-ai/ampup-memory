@@ -1,0 +1,15 @@
+spec:
+  containers:
+  - name: main
+    image: /memstore_pkg_src/public/images/memstore:v0_1
+    command:
+    - bash
+    - -c
+    - |
+      T=$(cat /snowflake/session/token)
+      H=$SNOWFLAKE_HOST
+      for w in {{ app }} {{ app }}_DATA; do
+        echo "$w bearer: $(curl -s -m 20 -H "Authorization: Bearer $T" "https://$H/polaris/api/catalog/v1/config?warehouse=$w" | head -c 160)"
+        echo "$w oauth-hdr: $(curl -s -m 20 -H "Authorization: Bearer $T" -H "X-Snowflake-Authorization-Token-Type: OAUTH" "https://$H/polaris/api/catalog/v1/config?warehouse=$w" | head -c 160)"
+      done
+      echo "sql whoami: $(curl -s -m 20 -X POST -H "Authorization: Bearer $T" -H "X-Snowflake-Authorization-Token-Type: OAUTH" -H 'Content-Type: application/json' "https://$H/api/v2/statements" -d '{"statement":"select current_role(), current_user(), current_available_roles()"}' | head -c 400)"

@@ -2,10 +2,10 @@ spec:
   containers:
   - name: main
     image: /memstore_pkg_src/public/images/memstore:v0_1
-    command: [memstore, load, "/batches/{{ batch }}", "1000"]
+    command: [memstore, load, /batches/{{ batch }}, "1000"]
     env:
       MEMSTORE_PLATFORM: snowflake
-      SNOWFLAKE_DATABASE: "{{ db }}"
+      SNOWFLAKE_DATABASE: {{ db }}
     volumeMounts:
     - name: batches
       mountPath: /batches

@@ -2,10 +2,10 @@ spec:
   containers:
   - name: main
     image: /memstore_pkg_src/public/images/memstore:v0_1
-    command: [memstore, serve, org, "8080", "{{ groups }}"]
+    command: [memstore, serve, org, "8080", {{ groups }}]
     env:
       MEMSTORE_PLATFORM: snowflake
-      SNOWFLAKE_DATABASE: "{{ db }}"
+      SNOWFLAKE_DATABASE: {{ db }}
       MEMSTORE_SERVE_BIND: 0.0.0.0
       MEMSTORE_INDEX_URI: /tmp/index
     readinessProbe:
