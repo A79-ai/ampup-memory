@@ -69,6 +69,7 @@ DECLARE
   pool STRING DEFAULT CURRENT_DATABASE() || '_POOL';
   eai STRING DEFAULT CURRENT_DATABASE() || '_STORAGE';
   using_clause STRING;
+  account STRING;
   info VARIANT;
   bucket STRING;
   region STRING;
@@ -79,7 +80,8 @@ BEGIN
   END IF;
   DELETE FROM state.config;
   INSERT INTO state.config VALUES (UPPER(:database), UPPER(:engine_role));
-  using_clause := ' USING (db => ''"' || UPPER(database) || '"'', role => ''"' || UPPER(engine_role) || '"'', groups => ''"' || core.audience() || '"'')';
+  account := LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME());
+  using_clause := ' USING (db => ''"' || UPPER(database) || '"'', role => ''"' || UPPER(engine_role) || '"'', account => ''"' || account || '"'', groups => ''"' || core.audience() || '"'')';
 
   -- Snowflake-managed storage is one bucket per account: find it from a probe table the app owns,
   -- and allow the engine (which reads/writes Iceberg files with vended credentials) to reach it.
@@ -92,10 +94,10 @@ BEGIN
   END IF;
   bucket := SPLIT_PART(SPLIT_PART(info:metadataLocation::STRING, '://', 2), '/', 1);
   region := LOWER(REPLACE(REPLACE(CURRENT_REGION(), 'AWS_', ''), '_', '-'));
-  hosts := '''' || bucket || '.s3.' || region || '.amazonaws.com:443'', ''' || bucket || '.s3.amazonaws.com:443'', ''s3.' || region || '.amazonaws.com:443''';
+  hosts := '''' || bucket || '.s3.' || region || '.amazonaws.com:443'', ''' || bucket || '.s3.amazonaws.com:443'', ''s3.' || region || '.amazonaws.com:443'', ''' || account || '.snowflakecomputing.com:443''';
   EXECUTE IMMEDIATE 'CREATE OR REPLACE NETWORK RULE state.storage_rule MODE = EGRESS TYPE = HOST_PORT VALUE_LIST = (' || hosts || ')';
   EXECUTE IMMEDIATE 'CREATE EXTERNAL ACCESS INTEGRATION IF NOT EXISTS ' || eai || ' ALLOWED_NETWORK_RULES = (state.storage_rule) ENABLED = TRUE';
-  EXECUTE IMMEDIATE 'ALTER APPLICATION SET SPECIFICATION storage_access TYPE = EXTERNAL_ACCESS LABEL = ''Iceberg storage'' DESCRIPTION = ''Read and write the memory''''s Iceberg files in this account''''s Snowflake-managed storage'' HOST_PORTS = (' || hosts || ')';
+  EXECUTE IMMEDIATE 'ALTER APPLICATION SET SPECIFICATION storage_access TYPE = EXTERNAL_ACCESS LABEL = ''Iceberg storage'' DESCRIPTION = ''Read and write the memory''''s Iceberg files in this account''''s Snowflake-managed storage, through this account''''s Iceberg catalog'' HOST_PORTS = (' || hosts || ')';
 
   EXECUTE IMMEDIATE 'CREATE COMPUTE POOL IF NOT EXISTS ' || pool || ' MIN_NODES = 1 MAX_NODES = 2 INSTANCE_FAMILY = CPU_X64_S AUTO_RESUME = TRUE AUTO_SUSPEND_SECS = 3600';
   EXECUTE IMMEDIATE 'CREATE SERVICE IF NOT EXISTS services.engine IN COMPUTE POOL ' || pool ||
@@ -202,7 +204,7 @@ BEGIN
 
   EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || pool || ' NAME = services.load_' || batch ||
     ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ')' ||
-    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/load.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', batch => ''"' || batch || '"'')';
+    ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/load.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', account => ''"' || LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()) || '"'', batch => ''"' || batch || '"'')';
 
   -- Committed (a failed job raises above, keeping the inbox): drop only what this run covered.
   DELETE FROM state.inbox i USING IDENTIFIER(:bt) b
