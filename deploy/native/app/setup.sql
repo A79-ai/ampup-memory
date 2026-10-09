@@ -261,3 +261,26 @@ END
 $$;
 GRANT USAGE ON PROCEDURE core.engine_logs(INT) TO APPLICATION ROLE app_admin;
 
+
+-- Pause the engine (and its compute pool) when the memory isn't needed; resume brings it back.
+CREATE OR REPLACE PROCEDURE core.stop()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  ALTER SERVICE IF EXISTS services.engine SUSPEND;
+  EXECUTE IMMEDIATE 'ALTER COMPUTE POOL IF EXISTS ' || CURRENT_DATABASE() || '_POOL SUSPEND';
+  RETURN 'stopped: no compute is billed until CALL core.resume()';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.stop() TO APPLICATION ROLE app_admin;
+
+CREATE OR REPLACE PROCEDURE core.resume()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  EXECUTE IMMEDIATE 'ALTER COMPUTE POOL IF EXISTS ' || CURRENT_DATABASE() || '_POOL RESUME';
+  ALTER SERVICE IF EXISTS services.engine RESUME;
+  RETURN 'resuming: CALL core.engine_status() until READY';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.resume() TO APPLICATION ROLE app_admin;
