@@ -19,3 +19,5 @@ spec:
   volumes:
   - name: batches
     source: "@state.batches"
+    uid: 65532
+    gid: 65532
