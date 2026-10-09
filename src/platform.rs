@@ -150,6 +150,10 @@ fn gcp_token() -> Result<String> {
     if let Ok(t) = std::env::var("GCP_ACCESS_TOKEN") {
         return Ok(t);
     }
+    // Cloud Run (no gcloud): the service account's token from the metadata server.
+    if std::env::var("K_SERVICE").is_ok() {
+        return metadata_token();
+    }
     let out = std::process::Command::new("gcloud")
         .args(["auth", "application-default", "print-access-token"])
         .output()
@@ -160,6 +164,23 @@ fn gcp_token() -> Result<String> {
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
+}
+
+fn metadata_token() -> Result<String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect("metadata.google.internal:80")?;
+    s.write_all(
+        b"GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.0\r\n\
+          Host: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n",
+    )?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp)?;
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(body).context("metadata token response")?;
+    v["access_token"]
+        .as_str()
+        .map(String::from)
+        .context("no access_token from the metadata server")
 }
 
 fn env(k: &str) -> Result<String> {
