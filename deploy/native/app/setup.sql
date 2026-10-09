@@ -258,13 +258,20 @@ DECLARE
 BEGIN
   SELECT TO_VARCHAR(api.search(:q, 15)) INTO :facts;
   IF (use_sources) THEN
-    SELECT COALESCE(LISTAGG('[episode ' || LEFT(eid, 12) || ']\n' || api.episode(eid, quote, 4000), '\n\n')
-                    WITHIN GROUP (ORDER BY rnk), '')
-      INTO :sources
-      FROM (SELECT e.value::STRING AS eid, MIN(f.index) AS rnk, MIN_BY(f.value:quote::STRING, f.index) AS quote
-              FROM TABLE(FLATTEN(input => PARSE_JSON(:facts))) f,
-                   TABLE(FLATTEN(input => f.value:source_episodes)) e
-             GROUP BY 1 ORDER BY rnk LIMIT 5);
+    -- Concatenated in a loop: an ordered LISTAGG/ARRAY_AGG over service-function results fails
+    -- with a Snowflake internal error, while a plain ORDER BY works.
+    LET rs RESULTSET := (
+      WITH cited AS (
+        SELECT e.value::STRING AS eid, MIN(h.index) AS rnk, MIN_BY(h.value:quote::STRING, h.index) AS quote
+          FROM TABLE(FLATTEN(input => PARSE_JSON(:facts))) h,
+               TABLE(FLATTEN(input => h.value:source_episodes)) e
+         GROUP BY 1 ORDER BY rnk LIMIT 5)
+      SELECT eid, api.episode(eid, quote, 4000) AS txt FROM cited ORDER BY rnk);
+    FOR r IN rs DO
+      IF (r.txt IS NOT NULL) THEN
+        sources := sources || '[episode ' || LEFT(r.eid, 12) || ']\n' || r.txt || '\n\n';
+      END IF;
+    END FOR;
   END IF;
   SELECT TRIM(REGEXP_REPLACE(SNOWFLAKE.CORTEX.COMPLETE(:model,
     'Answer the question from the team memory below: facts (JSON, best match first) and, when present, ' ||
