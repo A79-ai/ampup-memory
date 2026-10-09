@@ -163,6 +163,10 @@ async fn main() -> Result<()> {
             }
             println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
         }
+        ["backfill-quotes", scope] => {
+            let scope = Scope::parse(scope)?;
+            println!("{}", store.backfill_quotes(&scope, "backfill").await?);
+        }
         ["load", dir, rest @ ..] => {
             let batch = rest.first().map_or(Ok(5000), |b| b.parse())?;
             println!(

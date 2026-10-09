@@ -441,7 +441,7 @@ pub(crate) async fn search_with(
             return;
         }
         hits.entry(fact.fact_id.clone()).or_insert(Hit {
-            fact,
+            fact: vis.annotate(fact),
             terms_matched: matched,
             bm25,
             from_tail,

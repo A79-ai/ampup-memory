@@ -244,6 +244,40 @@ END
 $$;
 GRANT USAGE ON PROCEDURE core.ingest(STRING) TO APPLICATION ROLE app_admin;
 
+-- Attach a supporting quote to facts written without one (the sentence of a cited episode that
+-- best matches the fact), so answers can centre episode excerpts on it. Safe to re-run.
+CREATE OR REPLACE PROCEDURE core.backfill_quotes()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+DECLARE
+  db STRING;
+  role STRING;
+  pool STRING DEFAULT CURRENT_DATABASE() || '_POOL';
+  eai STRING DEFAULT CURRENT_DATABASE() || '_STORAGE';
+  job STRING DEFAULT 'services.backfill_' || TO_VARCHAR(CURRENT_TIMESTAMP(), 'YYYYMMDDHH24MISSFF3');
+  logs STRING;
+BEGIN
+  SELECT database, engine_role INTO :db, :role FROM state.config;
+  IF (db IS NULL) THEN RETURN 'not provisioned: CALL core.provision(<database>, <engine_role>) first'; END IF;
+  BEGIN
+    EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || pool || ' NAME = ' || job ||
+      ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ')' ||
+      ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/backfill.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', account => ''"' || LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()) || '"'')';
+  EXCEPTION
+    WHEN OTHER THEN
+      logs := SQLERRM;
+  END;
+  BEGIN
+    logs := COALESCE(logs || '\n', '') || SYSTEM$GET_SERVICE_LOGS(job, 0, 'main', 5);
+  EXCEPTION
+    WHEN OTHER THEN NULL;
+  END;
+  EXECUTE IMMEDIATE 'DROP SERVICE IF EXISTS ' || job;
+  RETURN logs;
+END
+$$;
+GRANT USAGE ON PROCEDURE core.backfill_quotes() TO APPLICATION ROLE app_admin;
+
 -- Ask the memory: retrieve the best-matching facts and answer from them with Cortex.
 -- Answer a question from the memory. With use_sources (the default), the answer also reads
 -- excerpts of the episodes the top facts cite (up to 5, ~4k characters each, centred on each

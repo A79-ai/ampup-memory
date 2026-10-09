@@ -60,6 +60,7 @@ SELECT <app>.api.episode('<episode id>', NULL, 4000);    -- a cited episode's te
 CALL <app>.core.stop();   CALL <app>.core.resume();      -- pause / resume the engine's compute
 CALL <app>.core.schedule_ingest('qwen3-32b', 15);        -- ingest automatically (serverless task)
 CALL <app>.core.unschedule_ingest();
+CALL <app>.core.backfill_quotes();                       -- quotes for facts ingested before v0.5 patch 4
 ```
 
 ## Use from AI agents (MCP)
