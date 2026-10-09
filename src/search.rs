@@ -34,7 +34,7 @@ const DIMS: i32 = 384;
 const EMBED_MODEL: fastembed::EmbeddingModel = fastembed::EmbeddingModel::BGESmallENV15;
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
-pub(crate) const RRF_K: f32 = 60.0;
+const RRF_K: f32 = 60.0;
 
 /// The local embedding model, loaded once per process. Its files are fetched on first use into
 /// `MEMSTORE_MODEL_DIR` (default `~/.cache/memstore/models`); bake them into images that have
@@ -43,7 +43,7 @@ static EMBEDDER: std::sync::LazyLock<std::sync::Mutex<Option<fastembed::TextEmbe
     std::sync::LazyLock::new(Default::default);
 
 /// Unit-length embeddings of `texts`, computed off the async runtime.
-pub(crate) async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
         let mut m = EMBEDDER.lock().unwrap();
         if m.is_none() {
