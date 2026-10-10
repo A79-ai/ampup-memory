@@ -10,16 +10,21 @@ use iceberg::{Catalog, CatalogBuilder};
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFactory};
 
-/// Build the catalog named by `MEMSTORE_PLATFORM` (gcp | snowflake | rest | local).
+/// Build the catalog named by `MEMSTORE_PLATFORM` (gcp | snowflake | databricks | rest | local).
 const SPCS_TOKEN: &str = "/snowflake/session/token";
 
 /// `SNOWFLAKE_PAT`, or the file `SNOWFLAKE_PAT_FILE` names (SPCS mounts secret references as files).
 fn snowflake_pat() -> Option<String> {
-    let pat = match std::env::var("SNOWFLAKE_PAT_FILE") {
+    secret("SNOWFLAKE_PAT")
+}
+
+/// `<VAR>`, or the contents of the file `<VAR>_FILE` names (mounted secrets), trimmed; None if unset or empty.
+fn secret(var: &str) -> Option<String> {
+    let v = match std::env::var(format!("{var}_FILE")) {
         Ok(path) => std::fs::read_to_string(path).ok()?,
-        Err(_) => std::env::var("SNOWFLAKE_PAT").ok()?,
+        Err(_) => std::env::var(var).ok()?,
     };
-    Some(pat.trim().to_string()).filter(|p| !p.is_empty())
+    Some(v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
@@ -71,6 +76,12 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
             &env("SNOWFLAKE_ROLE")?,
             &env("SNOWFLAKE_PAT")?,
         ),
+        "databricks" => databricks_props(
+            &env("DATABRICKS_HOST")?,
+            &env("DATABRICKS_CATALOG")?,
+            secret("DATABRICKS_TOKEN"),
+            secret("DATABRICKS_CLIENT_ID").zip(secret("DATABRICKS_CLIENT_SECRET")),
+        )?,
         "rest" => {
             let mut props = HashMap::from([
                 ("uri".into(), env("MEMSTORE_REST_URI")?),
@@ -134,6 +145,50 @@ pub fn snowflake_props(
     ])
 }
 
+/// Databricks: Unity Catalog's Iceberg REST endpoint; `warehouse` is the catalog. A service principal's OAuth
+/// client credentials (exchanged at the workspace's token endpoint, scope all-apis) or a PAT. Storage credentials
+/// are vended per table, which needs a catalog on customer storage (not default storage), External data access
+/// on the metastore and EXTERNAL USE SCHEMA for the principal.
+pub fn databricks_props(
+    host: &str,
+    catalog: &str,
+    token: Option<String>,
+    client: Option<(String, String)>,
+) -> Result<HashMap<String, String>> {
+    let host = host.trim_end_matches('/');
+    let host = if host.starts_with("https://") {
+        host.to_string()
+    } else {
+        format!("https://{host}")
+    };
+    let mut props = HashMap::from([
+        (
+            "uri".into(),
+            format!("{host}/api/2.1/unity-catalog/iceberg-rest"),
+        ),
+        ("warehouse".into(), catalog.into()),
+        (
+            "header.X-Iceberg-Access-Delegation".into(),
+            "vended-credentials".into(),
+        ),
+    ]);
+    match (client, token) {
+        // ponytail: the OAuth token is fetched when the catalog is built (1 h); `serve` rebuilds it every 5 min.
+        (Some((id, secret)), _) => {
+            props.insert("credential".into(), format!("{id}:{secret}"));
+            props.insert("oauth2-server-uri".into(), format!("{host}/oidc/v1/token"));
+            props.insert("scope".into(), "all-apis".into());
+        }
+        (None, Some(t)) => {
+            props.insert("token".into(), t);
+        }
+        (None, None) => bail!(
+            "set DATABRICKS_CLIENT_ID + DATABRICKS_CLIENT_SECRET, or DATABRICKS_TOKEN (or their _FILE)"
+        ),
+    }
+    Ok(props)
+}
+
 /// Local filesystem catalog for tests and development.
 pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
     let catalog = MemoryCatalogBuilder::default()
@@ -152,8 +207,9 @@ fn gcp_token() -> Result<String> {
     if let Ok(t) = std::env::var("GCP_ACCESS_TOKEN") {
         return Ok(t);
     }
-    // Cloud Run services and jobs (no gcloud): the service account's token from the metadata server.
-    if ["K_SERVICE", "CLOUD_RUN_JOB"]
+    // Cloud Run services and jobs, and GKE pods (workload identity), have no gcloud: the service account's token
+    // from the metadata server.
+    if ["K_SERVICE", "CLOUD_RUN_JOB", "KUBERNETES_SERVICE_HOST"]
         .iter()
         .any(|k| std::env::var(k).is_ok())
     {
@@ -190,4 +246,41 @@ fn metadata_token() -> Result<String> {
 
 fn env(k: &str) -> Result<String> {
     std::env::var(k).with_context(|| format!("{k} is not set"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::databricks_props;
+
+    #[test]
+    fn databricks_props_prefer_a_service_principal_and_point_at_unity_catalog() {
+        let sp = Some(("id".to_string(), "sec".to_string()));
+        let p = databricks_props(
+            "dbc-1.cloud.databricks.com/",
+            "memory",
+            Some("pat".into()),
+            sp,
+        )
+        .unwrap();
+        assert_eq!(
+            p["uri"],
+            "https://dbc-1.cloud.databricks.com/api/2.1/unity-catalog/iceberg-rest"
+        );
+        assert_eq!(p["warehouse"], "memory");
+        assert_eq!(p["credential"], "id:sec");
+        assert_eq!(
+            p["oauth2-server-uri"],
+            "https://dbc-1.cloud.databricks.com/oidc/v1/token"
+        );
+        assert!(!p.contains_key("token"));
+        let p = databricks_props(
+            "https://dbc-1.cloud.databricks.com",
+            "memory",
+            Some("pat".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p["token"], "pat");
+        assert!(databricks_props("h", "c", None, None).is_err());
+    }
 }
