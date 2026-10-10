@@ -764,10 +764,12 @@ pub async fn load(
             by_scope.entry(e.scope.clone()).or_default().push(e);
         }
     }
-    let mut facts_by_ep: HashMap<String, Vec<GenFact>> = HashMap::new();
+    // Keyed by scope too: the same content-addressed episode can appear in several scopes, each
+    // with its own facts.
+    let mut facts_by_ep: HashMap<(String, String), Vec<GenFact>> = HashMap::new();
     for f in facts {
         facts_by_ep
-            .entry(f.source_episodes[0].clone())
+            .entry((f.scope.clone(), f.source_episodes[0].clone()))
             .or_default()
             .push(f);
     }
@@ -789,7 +791,12 @@ pub async fn load(
                 .collect();
             let facts: Vec<Fact> = chunk
                 .iter()
-                .flat_map(|e| facts_by_ep.get(&e.episode_id).into_iter().flatten())
+                .flat_map(|e| {
+                    facts_by_ep
+                        .get(&(e.scope.clone(), e.episode_id.clone()))
+                        .into_iter()
+                        .flatten()
+                })
                 .map(|f| Fact {
                     fact_id: f.fact_id.clone(),
                     entity: f.entity.clone(),

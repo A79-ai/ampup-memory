@@ -601,7 +601,13 @@ pub async fn index_equivalence(
         // Equal up to ties: the same score at every rank, and the same facts strictly above
         // the lowest score shown. Which of several equally-scored facts make the top 10 depends
         // on the index's data layout, as with any top-k under ties.
-        let score = |h: &crate::search::Hit| (h.terms_matched, (h.bm25 * 1e4).round() as i64);
+        let score = |h: &crate::search::Hit| {
+            (
+                h.terms_matched,
+                (h.bm25 * 1e4).round() as i64,
+                (h.score * 1e6).round() as i64,
+            )
+        };
         let (sa, sb): (Vec<_>, Vec<_>) =
             (a.iter().map(score).collect(), b.iter().map(score).collect());
         ensure!(

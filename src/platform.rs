@@ -39,7 +39,9 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
             );
             // SPCS's internal host only accepts the container's session token: a PAT has to come in
             // through the account's public URL (egress allowed by the app's network rule).
-            if std::env::var("SNOWFLAKE_ACCOUNT").unwrap_or_default().is_empty()
+            if std::env::var("SNOWFLAKE_ACCOUNT")
+                .unwrap_or_default()
+                .is_empty()
                 && let Ok(host) = std::env::var("SNOWFLAKE_HOST")
             {
                 props.insert("uri".into(), format!("https://{host}/polaris/api/catalog"));
@@ -151,7 +153,10 @@ fn gcp_token() -> Result<String> {
         return Ok(t);
     }
     // Cloud Run services and jobs (no gcloud): the service account's token from the metadata server.
-    if ["K_SERVICE", "CLOUD_RUN_JOB"].iter().any(|k| std::env::var(k).is_ok()) {
+    if ["K_SERVICE", "CLOUD_RUN_JOB"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok())
+    {
         return metadata_token();
     }
     let out = std::process::Command::new("gcloud")

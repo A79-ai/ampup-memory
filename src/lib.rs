@@ -573,25 +573,33 @@ impl Store {
 
     async fn ensure_table(&self, ns: &str, name: &str, schema: Schema) -> Result<()> {
         let ns_ident = NamespaceIdent::new(ns.into());
+        // Two processes starting at once both see "missing" and both create: losing that race is
+        // fine as long as the object exists afterwards.
         if !self.catalog.namespace_exists(&ns_ident).await? {
-            self.catalog
+            if let Err(e) = self
+                .catalog
                 .create_namespace(&ns_ident, HashMap::new())
                 .await
-                .with_context(|| format!("create namespace {ns}"))?;
+            {
+                if !self.catalog.namespace_exists(&ns_ident).await? {
+                    return Err(e).with_context(|| format!("create namespace {ns}"));
+                }
+            }
         }
         let ident = TableIdent::new(ns_ident.clone(), name.into());
         if !self.catalog.table_exists(&ident).await? {
             let creation = TableCreation::builder()
                 .name(name.into())
-                .schema(schema)
+                .schema(schema.clone())
                 // Snowflake Horizon accepts external writes on v2 tables only.
                 .format_version(FormatVersion::V2)
                 .build();
-            self.catalog
-                .create_table(&ns_ident, creation)
-                .await
-                .with_context(|| format!("create table {ns}.{name}"))?;
-            return Ok(());
+            match self.catalog.create_table(&ns_ident, creation).await {
+                Ok(_) => return Ok(()),
+                // created concurrently: fall through to the schema check on what is there
+                Err(_) if self.catalog.table_exists(&ident).await? => {}
+                Err(e) => return Err(e).with_context(|| format!("create table {ns}.{name}")),
+            }
         }
         // Additive evolution: add any optional column the engine knows and the table lacks.
         let table = self.catalog.load_table(&ident).await?;
@@ -1361,15 +1369,13 @@ impl Store {
         who: &Principal,
         episode_id: &str,
     ) -> Result<Option<Vec<u8>>> {
-        let ns = scope.namespace();
-        let (ledger, episodes) =
-            tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, EPISODES))?;
-        let committed = Ledger::from_batches(&ledger.rows, &ns).visible(MAIN);
-        let acls = Self::episode_acls(&episodes.rows, &committed);
-        if !acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
+        // The cached visibility state holds main's committed episode ACLs; rebuilding them here
+        // per call cost ~20 ms on a 14k-episode scope, up to 8 times per search with snippets.
+        let vis = self.visibility(scope, MAIN).await?;
+        if !vis.acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
             return Ok(None);
         }
-        let table = &episodes.table;
+        let table = &self.rows(&scope.namespace(), EPISODES).await?.table;
         let body = table
             .file_io()
             .new_input(body_path(table, episode_id))?

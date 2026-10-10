@@ -3,6 +3,7 @@
 //! (`{"data": [[row, query, k?], ...]}` in, `{"data": [[row, hits], ...]}` out), which plain
 //! HTTP clients can use too.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use crate::{MAIN, Principal, Scope, Store, platform, search};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
+const SNIPPET_EPISODES: usize = 8;
 const MAX_BODY: usize = 1 << 20;
 const MAX_ROWS: usize = 100;
 /// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
@@ -33,19 +35,21 @@ struct State {
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
     let store = Store::new(platform::catalog_from_env().await?);
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
-    search::update(&store, &scope).await?;
     let state = Arc::new(State {
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
     });
     let bg = state.clone();
+    // Index updates run in the background, the first one right away: after an index layout
+    // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
+    // the facts table directly, keyword only, rather than the port staying closed.
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(REFRESH).await;
             if let Err(e) = refresh(&bg).await {
                 eprintln!("refresh failed (serving the previous store): {e:#}");
             }
+            tokio::time::sleep(REFRESH).await;
         }
     });
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
@@ -86,15 +90,28 @@ async fn handle(
     let path = req.uri().path().to_string();
     // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
     // don't. Refuse any Origin that isn't explicitly allowed.
-    if let Some(origin) = req.headers().get(hyper::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(origin) = req
+        .headers()
+        .get(hyper::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
         let allowed = std::env::var("MEMSTORE_ALLOWED_ORIGINS").unwrap_or_default();
-        if !allowed.split(',').any(|a| !a.is_empty() && a.trim() == origin) {
-            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": "origin not allowed"})));
+        if !allowed
+            .split(',')
+            .any(|a| !a.is_empty() && a.trim() == origin)
+        {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": "origin not allowed"}),
+            ));
         }
     }
     if path == "/mcp" && req.method() != hyper::Method::POST {
         // Stateless server: no server-initiated stream to open.
-        return Ok(reply(StatusCode::METHOD_NOT_ALLOWED, json!({"error": "POST JSON-RPC to /mcp"})));
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST JSON-RPC to /mcp"}),
+        ));
     }
     if path != "/search" && path != "/episode" && path != "/mcp" {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
@@ -112,11 +129,19 @@ async fn handle(
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
         .is_some_and(|n| n > MAX_BODY)
     {
-        return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
+        return Ok(reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "request too large"}),
+        ));
     }
-    let body = http_body_util::Limited::new(req.into_body(), MAX_BODY).collect().await;
+    let body = http_body_util::Limited::new(req.into_body(), MAX_BODY)
+        .collect()
+        .await;
     let Ok(body) = body.map(|b| b.to_bytes()) else {
-        return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request too large"})));
+        return Ok(reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "request too large"}),
+        ));
     };
     if path == "/mcp" {
         return Ok(match mcp(&state, &body).await {
@@ -129,13 +154,19 @@ async fn handle(
         Ok(v) => {
             let mut r = reply(StatusCode::OK, v);
             // server-side search time, for benchmarks that call through a tunnel
-            r.headers_mut().insert("x-search-ms", t0.elapsed().as_millis().to_string().parse().unwrap());
+            r.headers_mut().insert(
+                "x-search-ms",
+                t0.elapsed().as_millis().to_string().parse().unwrap(),
+            );
             r
         }
         Err(e) => {
             // Details stay in the service log; callers get a generic message.
             eprintln!("search failed for {user}: {e:#}");
-            reply(StatusCode::BAD_REQUEST, json!({"error": "bad request or search failed"}))
+            reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "bad request or search failed"}),
+            )
         }
     })
 }
@@ -150,7 +181,9 @@ async fn search_rows(state: &State, user: &str, body: &[u8], path: &str) -> Resu
     let (bigquery, rows) = match (req["data"].as_array(), req["calls"].as_array()) {
         (Some(rows), _) => (false, rows),
         (None, Some(calls)) => (true, calls),
-        _ => anyhow::bail!("expected {{\"data\": [[row, query, k?]]}} or {{\"calls\": [[query, k?]]}}"),
+        _ => anyhow::bail!(
+            "expected {{\"data\": [[row, query, k?]]}} or {{\"calls\": [[query, k?]]}}"
+        ),
     };
     let arg = usize::from(!bigquery); // query's position in each row
     anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows ({})", rows.len());
@@ -166,33 +199,119 @@ async fn search_rows(state: &State, user: &str, body: &[u8], path: &str) -> Resu
         let result = if path == "/episode" {
             let eid = r[arg].as_str().unwrap_or_default();
             let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
-            store.episode_body(&state.scope, &who, eid).await?.map(|b| {
-                json!(excerpt(&String::from_utf8_lossy(&b), r[arg + 1].as_str(), max))
-            }).unwrap_or(Value::Null)
+            store
+                .episode_body(&state.scope, &who, eid)
+                .await?
+                .map(|b| {
+                    json!(excerpt(
+                        &String::from_utf8_lossy(&b),
+                        r[arg + 1].as_str(),
+                        max
+                    ))
+                })
+                .unwrap_or(Value::Null)
         } else {
             let query = r[arg].as_str().unwrap_or_default();
             let k = r[arg + 1].as_u64().unwrap_or(10).min(50) as usize;
-            json!(facts(&state.scope, &store, &who, query, k).await?)
+            // optional: what was true at this time (µs since epoch); default now; negative = all history
+            let valid_at = match r[arg + 2].as_i64() {
+                Some(t) if t < 0 => None,
+                Some(t) => Some(t),
+                None => Some(i64::MAX),
+            };
+            // optional: also return each fact's best-matching source passage, this many chars
+            let snippet_chars = r[arg + 3].as_u64().unwrap_or(0).min(4000) as usize;
+            json!(
+                facts(
+                    &state.scope,
+                    &store,
+                    &who,
+                    query,
+                    k,
+                    valid_at,
+                    snippet_chars
+                )
+                .await?
+            )
         };
-        out.push(if bigquery { result } else { json!([r[0], result]) });
+        out.push(if bigquery {
+            result
+        } else {
+            json!([r[0], result])
+        });
     }
-    Ok(if bigquery { json!({ "replies": out }) } else { json!({ "data": out }) })
+    Ok(if bigquery {
+        json!({ "replies": out })
+    } else {
+        json!({ "data": out })
+    })
 }
 
 /// The best-matching facts as JSON, as the principal may see them.
-async fn facts(scope: &Scope, store: &Store, who: &Principal, query: &str, k: usize) -> Result<Vec<Value>> {
-    let hits = search::search(store, scope, MAIN, who, query, k, Some(i64::MAX)).await?;
-    Ok(hits
-        .iter()
-        .map(|h| {
-            json!({
-                "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
-                "valid_from": h.fact.valid_from, "fact_id": h.fact.fact_id,
-                "source_episodes": h.fact.source_episodes, "quote": h.fact.quote,
-                "score": h.bm25,
-            })
-        })
-        .collect())
+/// Top-`k` facts for `query` valid at `valid_at` (None = any time), each with its source
+/// episode's best-matching `snippet_chars` passage for up to SNIPPET_EPISODES distinct episodes.
+async fn facts(
+    scope: &Scope,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    snippet_chars: usize,
+) -> Result<Vec<Value>> {
+    let found = search::search(store, scope, MAIN, who, query, k, valid_at).await?;
+    let mut snippets: HashMap<String, Option<String>> = HashMap::new();
+    let mut hits = Vec::with_capacity(found.len());
+    for h in &found {
+        let mut v = json!({
+            "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
+            "valid_from": h.fact.valid_from, "valid_to": h.fact.valid_to, "fact_id": h.fact.fact_id,
+            "source_episodes": h.fact.source_episodes, "quote": h.fact.quote, "score": h.score,
+        });
+        if snippet_chars > 0
+            && let Some(src) = h.fact.source_episodes.first()
+        {
+            if !snippets.contains_key(src) && snippets.len() < SNIPPET_EPISODES {
+                // the reader's own access applies: an episode they can't see gives no text
+                let body = store.episode_body(scope, who, src).await?;
+                let text =
+                    body.map(|b| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
+                snippets.insert(src.clone(), text);
+            }
+            if let Some(Some(t)) = snippets.get(src) {
+                v["source_snippet"] = json!(t);
+            }
+        }
+        hits.push(v);
+    }
+    Ok(hits)
+}
+
+/// The `n`-char window of `body` holding the most of the query's informative terms (half-window steps).
+pub fn best_window(body: &str, query: &str, n: usize) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    if chars.len() <= n {
+        return body.to_string();
+    }
+    let terms: Vec<String> = search::terms(query)
+        .into_iter()
+        .filter(|t| search::informative(t))
+        .collect();
+    let hits = |w: &str| {
+        let w = w.to_lowercase();
+        terms
+            .iter()
+            .map(|t| w.matches(t.as_str()).count())
+            .sum::<usize>()
+    };
+    let (mut best, mut at) = (0, 0);
+    for start in (0..chars.len() - n + 1).step_by((n / 2).max(1)) {
+        let h = hits(&chars[start..start + n].iter().collect::<String>());
+        if h > best {
+            (best, at) = (h, start);
+        }
+    }
+    chars[at..at + n].iter().collect()
 }
 
 /// MCP over streamable HTTP, stateless: one JSON-RPC message in, one JSON response out (`None`
@@ -204,9 +323,7 @@ async fn mcp(state: &State, body: &[u8]) -> Option<Value> {
     let err = |code: i64, message: &str| {
         Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
     };
-    let text = |t: String, is_error: bool| {
-        json!({"content": [{"type": "text", "text": t}], "isError": is_error})
-    };
+    let text = |t: String, is_error: bool| json!({"content": [{"type": "text", "text": t}], "isError": is_error});
     match req["method"].as_str().unwrap_or_default() {
         "initialize" => ok(json!({
             "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
@@ -246,16 +363,19 @@ async fn mcp(state: &State, body: &[u8]) -> Option<Value> {
                 "search_memory" => {
                     let k = args["k"].as_u64().unwrap_or(10).min(50) as usize;
                     let query = args["query"].as_str().unwrap_or_default();
-                    facts(&state.scope, &store, &who, query, k)
+                    facts(&state.scope, &store, &who, query, k, Some(i64::MAX), 0)
                         .await
                         .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
                 }
                 "get_episode" => {
                     let eid = args["episode_id"].as_str().unwrap_or_default();
-                    store.episode_body(&state.scope, &who, eid).await.map(|b| match b {
-                        Some(b) => String::from_utf8_lossy(&b).into_owned(),
-                        None => "no such episode (or not visible)".into(),
-                    })
+                    store
+                        .episode_body(&state.scope, &who, eid)
+                        .await
+                        .map(|b| match b {
+                            Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                            None => "no such episode (or not visible)".into(),
+                        })
                 }
                 _ => return err(-32602, "unknown tool"),
             };
@@ -291,7 +411,10 @@ fn excerpt(body: &str, around: Option<&str>, max: usize) -> String {
     while !body.is_char_boundary(end) {
         end -= 1;
     }
-    let (pre, post) = (if start > 0 { "…" } else { "" }, if end < body.len() { "…" } else { "" });
+    let (pre, post) = (
+        if start > 0 { "…" } else { "" },
+        if end < body.len() { "…" } else { "" },
+    );
     format!("{pre}{}{post}", &body[start..end])
 }
 
@@ -302,7 +425,11 @@ mod tests {
     #[test]
     fn excerpt_centres_on_the_quote_and_keeps_short_bodies_whole() {
         assert_eq!(excerpt("short", Some("x"), 100), "short");
-        let body = format!("{}The Notetaker is owned by Priya.{}", "a".repeat(5000), "b".repeat(5000));
+        let body = format!(
+            "{}The Notetaker is owned by Priya.{}",
+            "a".repeat(5000),
+            "b".repeat(5000)
+        );
         let e = excerpt(&body, Some("notetaker is OWNED by priya"), 200);
         assert!(e.contains("The Notetaker is owned by Priya."), "{e}");
         assert!(e.starts_with('…') && e.ends_with('…'));
@@ -310,6 +437,11 @@ mod tests {
         assert!(excerpt(&body, Some("not there"), 200).starts_with("aaa"));
         // Multi-byte text never splits a character.
         let wide = "é".repeat(3000);
-        assert!(excerpt(&wide, Some("é"), 101).trim_matches('…').chars().all(|c| c == 'é'));
+        assert!(
+            excerpt(&wide, Some("é"), 101)
+                .trim_matches('…')
+                .chars()
+                .all(|c| c == 'é')
+        );
     }
 }
