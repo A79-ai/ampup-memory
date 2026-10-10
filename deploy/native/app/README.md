@@ -54,8 +54,9 @@ CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');
    `CALL <app>.core.provision('MEMORY_DATA', 'MEMORY_ENGINE');` once more (it restarts the engine with
    egress allowed), then wait for `CALL <app>.core.engine_status();` to show `READY`.
 
-4. Grant `APPLICATION ROLE <app>.APP_USER` to roles that may read the memory (everything remembered
-   is visible to them) and `APP_ADMIN` to roles that run ingestion and operations.
+4. Grant `APPLICATION ROLE <app>.APP_USER` to roles that may read the memory and `APP_ADMIN` to roles
+   that run ingestion and operations. Each reader sees only the memories whose access list names them
+   (see **Who sees what**).
 
 ## Use
 
@@ -72,6 +73,24 @@ CALL <app>.core.unschedule_ingest();
 CALL <app>.core.backfill_quotes();                       -- quotes for facts ingested before v0.5 patch 4
 CALL <app>.core.backfill_quotes(TRUE);                   -- recompute every backfilled quote
 ```
+
+## Who sees what
+
+Every memory carries an access list. `core.remember(source, body, occurred_at, acl)` takes an array of
+entries: `'role:<ROLE>'` (anyone holding that Snowflake role), `'user:<USER>'` (one Snowflake user),
+`'group:<audience>'` or `'*'` (everyone). Unquoted names are stored upper-case, matching Snowflake; a
+quoted, mixed-case name must be given exactly. Without an `acl`, the memory goes to the app's default
+audience.
+
+The app checks the caller itself; it holds no shared identity:
+
+- **SQL** (`api.search`, `api.episode`, `core.ask`) sees `CURRENT_USER()` and the roles active in the
+  session, so `USE ROLE` and `USE SECONDARY ROLES` change what a worksheet can read.
+- **MCP** (the managed server and the app's own endpoint) runs as the Snowflake-verified caller: their
+  user, their default role and every role granted to them. A user's first call after about two minutes
+  idle takes 2 to 7 seconds longer while Snowflake confirms who they are.
+
+Answers from `core.ask` use only the facts and sources the caller may see.
 
 ## Use from AI agents (Claude, Claude Cowork, Cortex Code, Cursor)
 
@@ -135,7 +154,7 @@ and `SELECT ON FUTURE ICEBERG TABLES` in it.
 
 | Object | What it does |
 |---|---|
-| `core.remember(source, body, occurred_at)` | Queues text in the app's inbox table |
+| `core.remember(source, body, occurred_at[, acl])` | Queues text in the app's inbox table, readable by the entries in `acl` |
 | `core.ingest(model)` | Extracts facts from queued text with `SNOWFLAKE.CORTEX.COMPLETE(model, ...)` and commits episodes + facts to `MEMORY_DATA` (a job in the app's compute pool) |
 | `core.ask(question, model[, use_sources])` | Retrieves the best-matching facts and, unless `use_sources` is FALSE, excerpts of the episodes they cite (up to 5, ~4k characters each, centred on each fact's quote); Cortex answers from them and cites the episodes |
 | `api.search(query, k)` | Full-text search over facts (service function to the engine) |

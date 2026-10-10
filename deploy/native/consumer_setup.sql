@@ -36,8 +36,6 @@ $$;
 --   GRANT SELECT ON FUTURE ICEBERG TABLES IN DATABASE MEMORY_DATA TO ROLE <analyst role>;
 -- Cortex for extraction and answers (only the Cortex role, not the whole SNOWFLAKE database):
 GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO APPLICATION MEMORY_APP;
--- core.ask runs as the caller (so search sees the caller's roles); its Cortex call then needs this caller grant.
-GRANT CALLER USAGE ON DATABASE SNOWFLAKE TO APPLICATION MEMORY_APP;
 
 -- Hand the credential to the app, provision it, then approve its "storage_access" specification
 -- (Snowsight: Data Products > Apps > MEMORY_APP > Security, or SHOW SPECIFICATIONS / APPROVE).

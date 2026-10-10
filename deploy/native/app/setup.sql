@@ -347,8 +347,25 @@ GRANT USAGE ON PROCEDURE core.backfill_quotes() TO APPLICATION ROLE app_admin;
 -- Answer a question from the memory. With use_sources (the default), the answer also reads
 -- excerpts of the episodes the top facts cite (up to 5, ~4k characters each, centred on each
 -- fact's quote), so it can explain why and fill in what a one-line fact leaves out.
--- Runs as the caller (restricted caller's rights), so api.search and api.episode see the caller's roles; Cortex
--- then needs: GRANT CALLER USAGE ON DATABASE SNOWFLAKE TO APPLICATION <app> (see consumer_setup.sql).
+-- The answer step of core.ask: Cortex over facts and excerpts the caller was already allowed to read. It reads
+-- no memory itself, so it runs with the app's rights (Cortex isn't visible to restricted-caller code).
+CREATE OR REPLACE PROCEDURE core.answer(q STRING, model STRING, facts STRING, sources STRING)
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  RETURN (SELECT TRIM(REGEXP_REPLACE(SNOWFLAKE.CORTEX.COMPLETE(:model,
+    'Answer the question from the team memory below: facts (JSON, best match first) and, when present, ' ||
+    'excerpts of the source episodes the facts cite. Use the excerpts for detail and reasons; cite them ' ||
+    'as [episode <id>]. Be concise and name the people, features and dates involved. ' ||
+    'If the memory does not answer it, say "unknown".' ||
+    '\n\nFacts: ' || :facts ||
+    IFF(COALESCE(:sources, '') = '', '', '\n\nSource excerpts:\n' || :sources) ||
+    '\n\nQuestion: ' || :q), '<think>[\\s\\S]*?</think>', '')));
+END
+$$;
+GRANT USAGE ON PROCEDURE core.answer(STRING, STRING, STRING, STRING) TO APPLICATION ROLE app_user;
+
+-- Runs as the caller (restricted caller's rights), so api.search and api.episode see the caller's roles.
 CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING, use_sources BOOLEAN)
 RETURNS STRING LANGUAGE SQL EXECUTE AS RESTRICTED CALLER AS
 $$
@@ -374,14 +391,8 @@ BEGIN
       END IF;
     END FOR;
   END IF;
-  SELECT TRIM(REGEXP_REPLACE(SNOWFLAKE.CORTEX.COMPLETE(:model,
-    'Answer the question from the team memory below: facts (JSON, best match first) and, when present, ' ||
-    'excerpts of the source episodes the facts cite. Use the excerpts for detail and reasons; cite them ' ||
-    'as [episode <id>]. Be concise and name the people, features and dates involved. ' ||
-    'If the memory does not answer it, say "unknown".' ||
-    '\n\nFacts: ' || :facts ||
-    IFF(:sources = '', '', '\n\nSource excerpts:\n' || :sources) ||
-    '\n\nQuestion: ' || :q), '<think>[\\s\\S]*?</think>', '')) INTO :answer;
+  -- Cortex runs in core.answer (the app's own rights): only the text gathered above, as the caller, goes in.
+  CALL core.answer(:q, :model, :facts, :sources) INTO :answer;
   RETURN answer;
 END
 $$;
