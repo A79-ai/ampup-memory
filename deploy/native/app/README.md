@@ -6,6 +6,15 @@ how things work, how to turn them on) into Apache Iceberg tables in a database *
 engine in Snowpark Container Services serves them; Cortex answers questions from them, citing the
 facts. Facts are time-versioned and cite the text they came from.
 
+## How it compares
+
+On [LongMemEval](https://github.com/xiaowu0162/LongMemEval) (long-term conversational memory, 399-question
+test split), Memory scores **79.7** against **82.2** for Mem0 open source (v2.2.1, set up as in Mem0's own
+benchmark repo), a difference within the benchmark's noise, with the same answering model and judge for both.
+Retrieval takes about 116 ms at the median and 145 ms at p95 (Mem0: 109 ms and 326 ms). Mem0 is ahead on
+time-based questions (81 vs 70). Unlike a hosted memory service, everything runs natively in your account:
+your Iceberg tables, your Cortex, your compute, your access controls.
+
 ## Install and set up (once, as ACCOUNTADMIN, in a Snowsight worksheet)
 
 1. Create the memory's database and the engine's service user (the PAT is minted straight into a
