@@ -28,3 +28,8 @@ serviceRoles:
 - name: memory
   endpoints:
   - api
+# Snowflake adds Sf-Context-Current-User-Token to every request through ingress, so the engine can learn the
+# caller's identity from Snowflake (connect with <service token>.<user token>) instead of trusting a header.
+capabilities:
+  securityContext:
+    executeAsCaller: true

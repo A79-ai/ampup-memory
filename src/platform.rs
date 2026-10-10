@@ -244,6 +244,34 @@ fn metadata_token() -> Result<String> {
         .context("no access_token from the metadata server")
 }
 
+/// Inside Snowpark Container Services with `executeAsCaller`: who the caller is, as Snowflake says when the
+/// service connects with `<service token>.<Sf-Context-Current-User-Token>` (SQL API, internal host). Snowflake
+/// validates that token, so unlike the plain `Sf-Context-Current-User` header it can't be forged.
+pub async fn snowflake_caller(user_token: &str) -> Result<(String, String)> {
+    let service_token = std::fs::read_to_string(SPCS_TOKEN).context("SPCS session token")?;
+    let host = env("SNOWFLAKE_HOST")?;
+    let resp = reqwest::Client::new()
+        .post(format!("https://{host}/api/v2/statements"))
+        .bearer_auth(format!("{}.{}", service_token.trim(), user_token.trim()))
+        .header("X-Snowflake-Authorization-Token-Type", "OAUTH")
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({"statement": "SELECT CURRENT_USER(), CURRENT_ROLE()", "timeout": 30}))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    anyhow::ensure!(
+        status.is_success(),
+        "caller lookup: HTTP {status}: {}",
+        body["message"]
+    );
+    let row = &body["data"][0];
+    Ok((
+        row[0].as_str().unwrap_or_default().to_string(),
+        row[1].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
 fn env(k: &str) -> Result<String> {
     std::env::var(k).with_context(|| format!("{k} is not set"))
 }

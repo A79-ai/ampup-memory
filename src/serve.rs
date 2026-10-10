@@ -123,6 +123,12 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
+    let req_user = user.clone();
+    let caller_token = req
+        .headers()
+        .get("sf-context-current-user-token")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
     if req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
@@ -144,6 +150,20 @@ async fn handle(
         ));
     };
     if path == "/mcp" {
+        // executeAsCaller test: log who Snowflake says the caller is (token validated by Snowflake) beside the
+        // plain header. Not used for access yet.
+        let header_user = req_user.clone();
+        match caller_token {
+            Some(t) => match platform::snowflake_caller(&t).await {
+                Ok((u, r)) => {
+                    eprintln!("mcp caller: verified user={u} role={r} (header user={header_user})")
+                }
+                Err(e) => eprintln!(
+                    "mcp caller: token present, lookup failed: {e:#} (header user={header_user})"
+                ),
+            },
+            None => eprintln!("mcp caller: no caller token (header user={header_user})"),
+        }
         return Ok(match mcp(&state, &body).await {
             Some(v) => reply(StatusCode::OK, v),
             None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
