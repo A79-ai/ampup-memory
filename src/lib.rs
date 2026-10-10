@@ -2354,16 +2354,16 @@ fn validate_acl_entry(a: &str) -> Result<()> {
         !id.is_empty()
             && id
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.@".contains(&b))
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
     };
     let ok = a == "*"
         || match a.split_once(':') {
-            Some(("user" | "group", id)) => ok_id(id),
+            Some(("user" | "group" | "role", id)) => ok_id(id),
             _ => false,
         };
     anyhow::ensure!(
         ok,
-        "invalid ACL entry {a:?}: expected *, user:<id> or group:<id>"
+        "invalid ACL entry {a:?}: expected *, user:<id>, group:<id> or role:<name>"
     );
     Ok(())
 }

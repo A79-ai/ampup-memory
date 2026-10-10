@@ -133,19 +133,23 @@ BEGIN
   -- Every role named in a committed episode's ACL, from the engine (the one source of truth).
   CREATE OR REPLACE FUNCTION engine_fn.acl_roles(secret VARCHAR)
     RETURNS VARIANT SERVICE = services.engine ENDPOINT = fn AS '/acl_roles';
-  CREATE OR REPLACE FUNCTION engine_fn.secret() RETURNS VARCHAR AS $$ (SELECT MAX(fn_secret) FROM state.config) $$;
+  -- (function bodies in single quotes: they sit inside this procedure's body)
+  CREATE OR REPLACE FUNCTION engine_fn.secret() RETURNS VARCHAR AS '(SELECT MAX(fn_secret) FROM state.config)';
   CREATE OR REPLACE FUNCTION engine_fn.caller_roles() RETURNS ARRAY AS
-  $$ (SELECT COALESCE(ARRAY_AGG(f.value::STRING), ARRAY_CONSTRUCT())
+  '(SELECT COALESCE(ARRAY_AGG(f.value::STRING), ARRAY_CONSTRUCT())
       FROM TABLE(FLATTEN(input => engine_fn.acl_roles(engine_fn.secret()))) f
-      WHERE IS_ROLE_IN_SESSION(f.value::STRING)) $$;
+      WHERE IS_ROLE_IN_SESSION(f.value::STRING))';
 
   -- Search as the caller. Same signature as before, so SQL users and MCP tools built on it keep working.
+  -- (Earlier versions made these service functions, which CREATE OR REPLACE can't turn into SQL functions.)
+  DROP FUNCTION IF EXISTS api.search(VARCHAR, INT);
+  DROP FUNCTION IF EXISTS api.episode(VARCHAR, VARCHAR, INT);
   CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT) RETURNS VARIANT AS
-  $$ engine_fn.search(q, k, NULL, NULL, engine_fn.secret(), CURRENT_USER(), engine_fn.caller_roles()) $$;
+  'engine_fn.search(q, k, NULL, NULL, engine_fn.secret(), CURRENT_USER(), engine_fn.caller_roles())';
   GRANT USAGE ON FUNCTION api.search(VARCHAR, INT) TO APPLICATION ROLE app_user;
   -- An episode's text (null if missing or not visible to the caller), at most max_chars, centred on `around`.
   CREATE OR REPLACE FUNCTION api.episode(episode_id VARCHAR, around VARCHAR, max_chars INT) RETURNS VARCHAR AS
-  $$ engine_fn.episode(episode_id, around, max_chars, engine_fn.secret(), CURRENT_USER(), engine_fn.caller_roles()) $$;
+  'engine_fn.episode(episode_id, around, max_chars, engine_fn.secret(), CURRENT_USER(), engine_fn.caller_roles())';
   GRANT USAGE ON FUNCTION api.episode(VARCHAR, VARCHAR, INT) TO APPLICATION ROLE app_user;
   GRANT SERVICE ROLE services.engine!memory TO APPLICATION ROLE app_user;
   RETURN 'provisioned: memory in ' || UPPER(database) || ', engine in ' || pool ||
@@ -212,7 +216,9 @@ BEGIN
            -- readers: the union of the valid entries it was queued with (invalid ones dropped)
            -- user:/role: names are Snowflake identifiers: stored upper-case, as Snowflake stores unquoted ones
            TRANSFORM(FILTER(ARRAY_UNION_AGG(acl), a -> REGEXP_LIKE(a::STRING, '[*]|(user|role|group):[A-Za-z0-9_.@$-]+')),
-                     a -> IFF(REGEXP_LIKE(a::STRING, '(user|role):.*'), UPPER(a::STRING), a::STRING)) AS acl
+                     a -> IFF(REGEXP_LIKE(a::STRING, '(user|role):.*'),
+                              SPLIT_PART(a::STRING, ':', 1) || ':' || UPPER(SUBSTR(a::STRING, POSITION(':', a::STRING) + 1)),
+                              a::STRING)) AS acl
     FROM state.inbox GROUP BY 1;
   SELECT COUNT(*) INTO :n_eps FROM IDENTIFIER(:bt);
   IF (n_eps = 0) THEN
