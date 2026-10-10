@@ -88,21 +88,22 @@ impl Principal {
     }
 
     /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
-    /// principal's groups include `role:<name>`). User and role names compare case-insensitively, as
-    /// Snowflake identifiers do.
+    /// principal's groups include `role:<name>`). Names compare exactly: Snowflake's quoted identifiers are
+    /// case-sensitive, so case folding would let `ALICE` read what was meant for `"alice"`. Writers store
+    /// unquoted names upper-case, as Snowflake does.
     pub fn can_see(&self, acl: &[String]) -> bool {
         acl.iter().any(|a| match a.split_once(':') {
             _ if a == "*" => true,
-            Some(("user", u)) => u.eq_ignore_ascii_case(&self.user),
+            Some(("user", u)) => u == self.user,
             // held roles share `groups` as `role:<NAME>`; a group entry never matches one
             Some(("group", g)) => self
                 .groups
                 .iter()
                 .any(|mine| mine == g && !mine.starts_with("role:")),
-            Some(("role", r)) => self.groups.iter().any(|mine| {
-                mine.strip_prefix("role:")
-                    .is_some_and(|m| m.eq_ignore_ascii_case(r))
-            }),
+            Some(("role", r)) => self
+                .groups
+                .iter()
+                .any(|mine| mine.strip_prefix("role:") == Some(r)),
             _ => false,
         })
     }
@@ -1227,7 +1228,7 @@ impl Store {
 
     /// The committed set and episode ACLs for one branch, rebuilt only when the ledger's or the
     /// episodes table's cached rows change.
-    /// Every Snowflake role named in a committed episode's ACL (`role:<name>`), upper-cased: the
+    /// Every Snowflake role named in a committed episode's ACL (`role:<name>`), as written: the
     /// candidates to check a caller against.
     pub async fn acl_roles(&self, scope: &Scope) -> Result<Vec<String>> {
         let vis = self.visibility(scope, MAIN).await?;
@@ -1236,7 +1237,7 @@ impl Store {
             .values()
             .flatten()
             .filter_map(|a| a.strip_prefix("role:"))
-            .map(str::to_ascii_uppercase)
+            .map(String::from)
             .collect();
         Ok(roles.into_iter().collect())
     }
@@ -2442,11 +2443,14 @@ mod principal_tests {
     use super::Principal;
 
     #[test]
-    fn snowflake_users_and_roles_match_case_insensitively_and_fail_closed() {
+    fn snowflake_users_and_roles_match_exactly_and_fail_closed() {
         let acl = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let alice = Principal::new("ALICE", &["role:SALES", "acme"]);
-        assert!(alice.can_see(&acl(&["user:alice"])));
-        assert!(alice.can_see(&acl(&["role:sales"])));
+        assert!(alice.can_see(&acl(&["user:ALICE"])));
+        assert!(alice.can_see(&acl(&["role:SALES"])));
+        // quoted Snowflake names are case-sensitive: "alice" is not ALICE
+        assert!(!alice.can_see(&acl(&["user:alice"])));
+        assert!(!alice.can_see(&acl(&["role:sales"])));
         assert!(alice.can_see(&acl(&["group:acme"])));
         assert!(alice.can_see(&acl(&["*"])));
         assert!(!alice.can_see(&acl(&["role:ENG", "user:bob"])));

@@ -183,7 +183,7 @@ fn row_principal(state: &State, row: &[Value]) -> Result<Principal> {
         .map(|a| {
             a.iter()
                 .filter_map(|r| r.as_str())
-                .map(str::to_ascii_uppercase)
+                .map(String::from)
                 .collect()
         })
         .unwrap_or_default();

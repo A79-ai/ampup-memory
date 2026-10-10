@@ -210,7 +210,9 @@ BEGIN
            DATE_PART(EPOCH_MICROSECOND, COALESCE(MIN(occurred_at), MIN(added_at))) AS occurred_us,
            MAX(added_at) AS added_at,
            -- readers: the union of the valid entries it was queued with (invalid ones dropped)
-           FILTER(ARRAY_UNION_AGG(acl), a -> REGEXP_LIKE(a::STRING, '[*]|(user|role|group):[A-Za-z0-9_.@$-]+')) AS acl
+           -- user:/role: names are Snowflake identifiers: stored upper-case, as Snowflake stores unquoted ones
+           TRANSFORM(FILTER(ARRAY_UNION_AGG(acl), a -> REGEXP_LIKE(a::STRING, '[*]|(user|role|group):[A-Za-z0-9_.@$-]+')),
+                     a -> IFF(REGEXP_LIKE(a::STRING, '(user|role):.*'), UPPER(a::STRING), a::STRING)) AS acl
     FROM state.inbox GROUP BY 1;
   SELECT COUNT(*) INTO :n_eps FROM IDENTIFIER(:bt);
   IF (n_eps = 0) THEN
