@@ -37,8 +37,11 @@ const EMBED_MODEL: fastembed::EmbeddingModel = fastembed::EmbeddingModel::BGESma
 const RRF_K: f32 = 60.0;
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
 const VEC_INDEX_ROWS: usize = 20_000;
-/// IVF partitions probed per vector search (of ~sqrt(rows)).
-const NPROBES: usize = 32;
+/// IVF partitions probed per vector search: all of them (a part has ~sqrt(rows) partitions,
+/// so up to ~260k rows). Measured on 87k facts: probing 32 of 295 changed 22% of the top 15
+/// and cost 8 points on R1; probing all gives the exact top 15 at 58 ms vs 132 ms for a scan
+/// without the index, whose layout is what makes it faster.
+const NPROBES: usize = 512;
 /// Most unindexed facts one search embeds (see `search_with`).
 const TAIL_EMBED_MAX: usize = 500;
 /// Vectors of unindexed facts by text, so repeated searches don't re-embed the same tail.
@@ -483,7 +486,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         .await?;
         // Small parts are searched by a flat scan of their embeddings; past VEC_INDEX_ROWS that
         // scan dominates search time, so the part gets an IVF index (exact distances within the
-        // probed partitions; about sqrt(rows) partitions, of which search probes NPROBES).
+        // probed partitions; about sqrt(rows) partitions, all probed: see NPROBES).
         let rows = ds.count_rows(None).await?;
         if rows >= VEC_INDEX_ROWS {
             ds.create_index(
