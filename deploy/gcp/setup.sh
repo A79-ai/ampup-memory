@@ -46,19 +46,48 @@ bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`
 bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`$P.memstore_api.episode\`(episode_id STRING, around STRING, max_chars INT64)
   RETURNS STRING REMOTE WITH CONNECTION \`$P.$R.memstore\` OPTIONS (endpoint = '$U/episode', max_batching_rows = 50)"
 
+
+# SQL surface: the inbox, remember() and ask() (deploy/gcp/sql; Terraform uses the same files).
+MODEL=${MEMSTORE_ANSWER_MODEL:-gemini-2.5-flash}
+for f in inbox remember ask; do
+  sed -e "s/\${PROJECT}/$P/g" -e "s/\${REGION}/$R/g" -e "s/\${MODEL}/$MODEL/g" "$(dirname "$0")/sql/$f.sql" |
+    bq query --project_id "$P" --location "$R" --use_legacy_sql=false --quiet  # stdin: the files open with comments
+done
+
+# Scheduled ingest: deploy/gcp/ingest.sh, unchanged, as a Cloud Run job on the Cloud SDK image (the script is read
+# from the bucket), run by Cloud Scheduler as its own service account.
+ISA=memstore-ingest@$P.iam.gserviceaccount.com
+EVERY=${MEMSTORE_INGEST_MINUTES:-15}
+gcloud services enable cloudscheduler.googleapis.com --project "$P"
+gcloud iam service-accounts create memstore-ingest --project "$P" --display-name "memstore scheduled ingest" || true
+gcloud storage cp "$(dirname "$0")/ingest.sh" "gs://$B/_bin/ingest.sh"
+# A new service account takes a few seconds to be usable in IAM policies.
+for i in $(seq 12); do
+  gcloud storage buckets add-iam-policy-binding "gs://$B" --member "serviceAccount:$ISA" --role roles/storage.objectAdmin >/dev/null 2>&1 && break
+  sleep 5
+done
+# ponytail: project-level BigQuery roles; the Terraform module scopes data access to the memstore_api dataset.
+for role in roles/bigquery.jobUser roles/bigquery.dataEditor roles/bigquery.connectionUser; do
+  gcloud projects add-iam-policy-binding "$P" --member "serviceAccount:$ISA" --role $role --condition=None >/dev/null
+done
+# Runs memstore-load with per-batch args (runWithOverrides), and is itself run by the scheduler.
+gcloud run jobs add-iam-policy-binding memstore-load --project "$P" --region "$R" --member "serviceAccount:$ISA" --role roles/run.developer >/dev/null
+gcloud run jobs deploy memstore-ingest --project "$P" --region "$R" --image gcr.io/google.com/cloudsdktool/google-cloud-cli:slim \
+  --service-account "$ISA" --memory 1Gi --task-timeout 3600 --max-retries 0 \
+  --set-env-vars "GCP_PROJECT=$P,GCP_REGION=$R,GCS_BUCKET=$B${MEMSTORE_DEFAULT_ACL:+,MEMSTORE_DEFAULT_ACL=$MEMSTORE_DEFAULT_ACL}" \
+  --add-volume name=bin,type=cloud-storage,bucket="$B",readonly=true --add-volume-mount volume=bin,mount-path=/mnt \
+  --command bash --args=/mnt/_bin/ingest.sh,"${MEMSTORE_INGEST_MODEL:-gemini-2.5-flash}" --quiet
+gcloud run jobs add-iam-policy-binding memstore-ingest --project "$P" --region "$R" --member "serviceAccount:$ISA" --role roles/run.invoker >/dev/null
+gcloud scheduler jobs create http memstore-ingest --project "$P" --location "$R" --schedule "*/$EVERY * * * *" \
+  --uri "https://run.googleapis.com/v2/projects/$P/locations/$R/jobs/memstore-ingest:run" --http-method POST \
+  --oauth-service-account-email "$ISA" 2>/dev/null ||
+gcloud scheduler jobs update http memstore-ingest --project "$P" --location "$R" --schedule "*/$EVERY * * * *"
+
 cat <<EOF
-Ask (Gemini answers from the memory's facts and excerpts of the episodes they cite):
-  WITH hits AS (SELECT q, memstore_api.search(q, 15) AS facts FROM (SELECT 'Who owns X?' AS q)),
-  cited AS (
-    SELECT JSON_VALUE(e) AS eid, MIN(o) AS rnk,
-           ARRAY_AGG(JSON_VALUE(h.quote) IGNORE NULLS ORDER BY o LIMIT 1)[SAFE_OFFSET(0)] AS quote
-    FROM hits, UNNEST(JSON_QUERY_ARRAY(facts)) AS h WITH OFFSET o, UNNEST(JSON_QUERY_ARRAY(h.source_episodes)) AS e
-    GROUP BY eid ORDER BY rnk LIMIT 5),
-  excerpts AS (SELECT eid, rnk, memstore_api.episode(eid, quote, 4000) AS txt FROM cited),
-  sources AS (SELECT STRING_AGG(CONCAT('[episode ', LEFT(eid, 12), ']\\n', txt), '\\n\\n' ORDER BY rnk) AS s FROM excerpts)
-  SELECT AI.GENERATE(CONCAT('Answer from the team memory: facts (best match first) and excerpts of the episodes ',
-    'they cite. Use the excerpts for detail and reasons; cite them as [episode <id>]. If the memory does not ',
-    'answer it, say unknown.\\n\\nFacts: ', TO_JSON_STRING(facts), '\\n\\nSource excerpts:\\n', IFNULL(s, ''),
-    '\\n\\nQuestion: ', q), connection_id => '$R.memstore', endpoint => 'gemini-2.5-flash').result
-  FROM hits, sources;
+Remember:   CALL memstore_api.remember('slack:#eng', 'We decided ...', NULL, ['group:acme']);
+            (ingested every $EVERY min; now: gcloud run jobs execute memstore-ingest --region $R --wait)
+Ask:        CALL memstore_api.ask('Who owns X?', TRUE);   -- FALSE = facts only
+Search:     SELECT memstore_api.search('who owns X', 10);
+Backfill:   gcloud run jobs execute memstore-load --region $R --args=backfill-quotes,org --wait
+MCP:        $U/mcp, with an identity token of a principal holding roles/run.invoker on memstore-engine
 EOF
