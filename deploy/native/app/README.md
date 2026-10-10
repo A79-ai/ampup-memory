@@ -73,13 +73,60 @@ CALL <app>.core.backfill_quotes();                       -- quotes for facts ing
 CALL <app>.core.backfill_quotes(TRUE);                   -- recompute every backfilled quote
 ```
 
-## Use from AI agents (MCP)
+## Use from AI agents (Claude, Claude Cowork, Cortex Code, Cursor)
 
-`CALL <app>.core.mcp_url();` returns the engine's MCP endpoint (streamable HTTP). It sits behind
-Snowflake login: only users whose role has `APP_USER` can reach it. Tools: `search_memory(query, k)`
-and `get_episode(episode_id)` (the source text a fact cites). Add it to CoCo with `cortex mcp`
-using your named Snowflake connection, or to any MCP client with a Snowflake token header
-(`Authorization: Snowflake Token="<PAT>"`).
+Agents reach the memory through a Snowflake-managed MCP server in your account, signed in as your Snowflake
+users and limited to what their role may see. As ACCOUNTADMIN (replace `<app>` and `<warehouse>`):
+
+```sql
+CREATE ROLE IF NOT EXISTS MEMORY_USER;
+GRANT APPLICATION ROLE <app>.APP_USER TO ROLE MEMORY_USER;
+GRANT USAGE ON WAREHOUSE <warehouse> TO ROLE MEMORY_USER;
+GRANT USAGE ON DATABASE MEMORY_DATA TO ROLE MEMORY_USER;
+GRANT USAGE ON SCHEMA MEMORY_DATA.PUBLIC TO ROLE MEMORY_USER;
+
+CREATE OR REPLACE MCP SERVER MEMORY_DATA.PUBLIC.MEMORY_MCP FROM SPECIFICATION $$
+tools:
+  - name: "search_memory"
+    identifier: "<app>.API.SEARCH"
+    type: "GENERIC"
+    description: "Full-text search over the team memory's facts; JSON with entity, value, quote and source episode ids."
+    config: {type: "function", warehouse: "<warehouse>", query_timeout: 60,
+             input_schema: {type: "object", properties: {q: {type: "string"}, k: {type: "integer"}}}}
+  - name: "get_episode"
+    identifier: "<app>.API.EPISODE"
+    type: "GENERIC"
+    description: "The source text a fact cites, at most max_chars characters, centred on `around` (the fact's quote)."
+    config: {type: "function", warehouse: "<warehouse>", query_timeout: 60,
+             input_schema: {type: "object", properties: {episode_id: {type: "string"}, around: {type: "string"}, max_chars: {type: "integer"}}}}
+  - name: "ask_memory"
+    identifier: "<app>.CORE.ASK"
+    type: "GENERIC"
+    description: "Answer a question from the memory with Cortex, citing the source episodes."
+    config: {type: "procedure", warehouse: "<warehouse>", query_timeout: 120,
+             input_schema: {type: "object", properties: {q: {type: "string"}, model: {type: "string"}}}}
+$$;
+GRANT USAGE ON MCP SERVER MEMORY_DATA.PUBLIC.MEMORY_MCP TO ROLE MEMORY_USER;
+```
+
+Give each user `MEMORY_USER` as default role and a default warehouse. The endpoint is
+`https://<org>-<account>.snowflakecomputing.com/api/v2/databases/MEMORY_DATA/schemas/PUBLIC/mcp-servers/MEMORY_MCP`.
+
+- **Claude, Claude Cowork:** create an OAuth integration, then in Claude add a custom connector
+  (Settings > Connectors) with the endpoint and the client id and secret:
+
+  ```sql
+  CREATE SECURITY INTEGRATION MEMORY_CLAUDE TYPE = OAUTH OAUTH_CLIENT = CUSTOM OAUTH_CLIENT_TYPE = 'PUBLIC'
+    ENABLED = TRUE OAUTH_REDIRECT_URI = 'https://claude.ai/api/mcp/auth_callback'
+    OAUTH_USE_SECONDARY_ROLES = NONE ALLOWED_ROLES_LIST = ('MEMORY_USER');
+  SELECT SYSTEM$SHOW_OAUTH_CLIENT_SECRETS('MEMORY_CLAUDE');
+  ```
+
+- **Cortex Code:** with a personal access token for a `MEMORY_USER` user in `SNOWFLAKE_PAT`:
+  `cortex mcp add memory <endpoint> --type http -H "Authorization: Bearer ${SNOWFLAKE_PAT}"`
+
+The app also serves the same tools on its own endpoint (`CALL <app>.core.mcp_url();`) for clients that send a
+Snowflake token header directly.
 
 Analysts can read the memory directly: grant `USAGE` on `MEMORY_DATA`, plus `USAGE ON FUTURE SCHEMAS`
 and `SELECT ON FUTURE ICEBERG TABLES` in it.
