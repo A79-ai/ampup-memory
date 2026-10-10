@@ -247,7 +247,22 @@ fn metadata_token() -> Result<String> {
 /// Inside Snowpark Container Services with `executeAsCaller`: who the caller is, as Snowflake says when the
 /// service connects with `<service token>.<Sf-Context-Current-User-Token>` (SQL API, internal host). Snowflake
 /// validates that token, so unlike the plain `Sf-Context-Current-User` header it can't be forged.
-pub async fn snowflake_caller(user_token: &str) -> Result<(String, String)> {
+/// Returns the caller's user name and which of `roles` (upper-case names) their session holds, directly or
+/// through inherited roles.
+pub async fn snowflake_caller(user_token: &str, roles: &[String]) -> Result<(String, Vec<String>)> {
+    // Role names go into the statement as literals: only plain identifiers are checked.
+    let roles: Vec<&String> = roles
+        .iter()
+        .filter(|r| {
+            !r.is_empty()
+                && r.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        })
+        .collect();
+    let checks: String = roles
+        .iter()
+        .map(|r| format!(", IS_ROLE_IN_SESSION('{r}')"))
+        .collect();
     let service_token = std::fs::read_to_string(SPCS_TOKEN).context("SPCS session token")?;
     let host = env("SNOWFLAKE_HOST")?;
     let resp = reqwest::Client::new()
@@ -256,7 +271,7 @@ pub async fn snowflake_caller(user_token: &str) -> Result<(String, String)> {
         .header("X-Snowflake-Authorization-Token-Type", "OAUTH")
         .header("User-Agent", concat!("memstore/", env!("CARGO_PKG_VERSION"))) // the SQL API requires one
         .header("Accept", "application/json")
-        .json(&serde_json::json!({"statement": "SELECT CURRENT_USER(), CURRENT_ROLE()", "timeout": 30}))
+        .json(&serde_json::json!({"statement": format!("SELECT CURRENT_USER(){checks}"), "timeout": 30}))
         .send()
         .await?;
     let status = resp.status();
@@ -267,10 +282,20 @@ pub async fn snowflake_caller(user_token: &str) -> Result<(String, String)> {
         body["message"]
     );
     let row = &body["data"][0];
-    Ok((
-        row[0].as_str().unwrap_or_default().to_string(),
-        row[1].as_str().unwrap_or_default().to_string(),
-    ))
+    let user = row[0].as_str().unwrap_or_default().to_string();
+    anyhow::ensure!(!user.is_empty(), "caller lookup returned no user");
+    // The SQL API returns every value as a string.
+    let held = roles
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            row[i + 1]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        })
+        .map(|(_, r)| (*r).clone())
+        .collect();
+    Ok((user, held))
 }
 
 fn env(k: &str) -> Result<String> {

@@ -15,6 +15,11 @@ spec:
       SNOWFLAKE_PAT_FILE: /secrets/engine/secret_string
       MEMSTORE_SERVE_BIND: 0.0.0.0
       MEMSTORE_INDEX_URI: /tmp/index
+      # Each request runs as the Snowflake user who made it: on `api`, the user Snowflake's caller token proves;
+      # on `fn` (the app's own service functions), the user the app's wrappers pass with the secret.
+      MEMSTORE_CALLER_IDENTITY: snowflake
+      MEMSTORE_FN_PORT: "8081"
+      MEMSTORE_FN_SECRET: {{ fn_secret }}
     readinessProbe:
       port: 8080
       path: /healthz
@@ -24,6 +29,9 @@ spec:
     # Public = reachable by MCP clients (CoCo, Claude, Cursor) through Snowflake's ingress, which
     # authenticates every request with Snowflake login first; only the MEMORY service role may enter.
     public: true
+  # The app's service functions only: in no service role, so no consumer service can reach it.
+  - name: fn
+    port: 8081
 serviceRoles:
 - name: memory
   endpoints:

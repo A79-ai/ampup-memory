@@ -58,6 +58,10 @@ $$;
 GRANT USAGE ON PROCEDURE core.reference_config(STRING) TO APPLICATION ROLE app_admin;
 
 CREATE TABLE IF NOT EXISTS state.config (database STRING, engine_role STRING);
+-- A random value only the app's own wrappers and the engine know, proving an internal call came from them.
+ALTER TABLE state.config ADD COLUMN IF NOT EXISTS fn_secret STRING;
+-- Left over from a diagnostic in an earlier dev patch.
+DROP TABLE IF EXISTS state.diag_roles;
 
 -- Provision (and re-provision after upgrades): storage egress, compute pool, engine.
 --   database:    a database you created with CATALOG = 'SNOWFLAKE', EXTERNAL_VOLUME = 'SNOWFLAKE_MANAGED'
@@ -75,14 +79,19 @@ DECLARE
   bucket STRING;
   region STRING;
   hosts STRING;
+  secret STRING;
 BEGIN
   IF (NOT REGEXP_LIKE(database, '[A-Za-z_][A-Za-z0-9_$]*') OR NOT REGEXP_LIKE(engine_role, '[A-Za-z_][A-Za-z0-9_$]*')) THEN
     RETURN 'database and engine_role must be plain identifiers';
   END IF;
+  secret := (SELECT MAX(fn_secret) FROM state.config);
+  IF (secret IS NULL) THEN
+    secret := REPLACE(UUID_STRING() || UUID_STRING(), '-', '');
+  END IF;
   DELETE FROM state.config;
-  INSERT INTO state.config VALUES (UPPER(:database), UPPER(:engine_role));
+  INSERT INTO state.config (database, engine_role, fn_secret) VALUES (UPPER(:database), UPPER(:engine_role), :secret);
   account := LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME());
-  using_clause := ' USING (db => ''"' || UPPER(database) || '"'', role => ''"' || UPPER(engine_role) || '"'', account => ''"' || account || '"'', groups => ''"' || core.audience() || '"'')';
+  using_clause := ' USING (db => ''"' || UPPER(database) || '"'', role => ''"' || UPPER(engine_role) || '"'', account => ''"' || account || '"'', groups => ''"' || core.audience() || '"'', fn_secret => ''"' || secret || '"'')';
 
   -- Snowflake-managed storage is one bucket per account: find it from a probe table the app owns,
   -- and allow the engine (which reads/writes Iceberg files with vended credentials) to reach it.
@@ -110,12 +119,33 @@ BEGIN
   ALTER SERVICE services.engine SUSPEND;
   ALTER SERVICE services.engine RESUME;
 
-  CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT)
-    RETURNS VARIANT SERVICE = services.engine ENDPOINT = api AS '/search';
+  -- Per-user access. Service functions carry no caller identity, so the engine's service functions sit in a
+  -- schema granted to no one, on the internal endpoint `fn` that no service role includes; only the app's own
+  -- wrappers below call them, adding the caller: CURRENT_USER() and the ACL roles IS_ROLE_IN_SESSION confirms
+  -- (inherited roles count), plus the app's secret. Users can't edit app code, so they can't change either.
+  CREATE SCHEMA IF NOT EXISTS engine_fn;
+  CREATE OR REPLACE FUNCTION engine_fn.search(q VARCHAR, k INT, valid_at INT, snippet_chars INT,
+                                              secret VARCHAR, caller VARCHAR, roles ARRAY)
+    RETURNS VARIANT SERVICE = services.engine ENDPOINT = fn AS '/search';
+  CREATE OR REPLACE FUNCTION engine_fn.episode(episode_id VARCHAR, around VARCHAR, max_chars INT,
+                                               secret VARCHAR, caller VARCHAR, roles ARRAY)
+    RETURNS VARCHAR SERVICE = services.engine ENDPOINT = fn AS '/episode';
+  -- Every role named in a committed episode's ACL, from the engine (the one source of truth).
+  CREATE OR REPLACE FUNCTION engine_fn.acl_roles(secret VARCHAR)
+    RETURNS VARIANT SERVICE = services.engine ENDPOINT = fn AS '/acl_roles';
+  CREATE OR REPLACE FUNCTION engine_fn.secret() RETURNS VARCHAR AS $$ (SELECT MAX(fn_secret) FROM state.config) $$;
+  CREATE OR REPLACE FUNCTION engine_fn.caller_roles() RETURNS ARRAY AS
+  $$ (SELECT COALESCE(ARRAY_AGG(f.value::STRING), ARRAY_CONSTRUCT())
+      FROM TABLE(FLATTEN(input => engine_fn.acl_roles(engine_fn.secret()))) f
+      WHERE IS_ROLE_IN_SESSION(f.value::STRING)) $$;
+
+  -- Search as the caller. Same signature as before, so SQL users and MCP tools built on it keep working.
+  CREATE OR REPLACE FUNCTION api.search(q VARCHAR, k INT) RETURNS VARIANT AS
+  $$ engine_fn.search(q, k, NULL, NULL, engine_fn.secret(), CURRENT_USER(), engine_fn.caller_roles()) $$;
   GRANT USAGE ON FUNCTION api.search(VARCHAR, INT) TO APPLICATION ROLE app_user;
-  -- An episode's text (null if missing or not visible), at most max_chars, centred on `around`.
-  CREATE OR REPLACE FUNCTION api.episode(episode_id VARCHAR, around VARCHAR, max_chars INT)
-    RETURNS VARCHAR SERVICE = services.engine ENDPOINT = api AS '/episode';
+  -- An episode's text (null if missing or not visible to the caller), at most max_chars, centred on `around`.
+  CREATE OR REPLACE FUNCTION api.episode(episode_id VARCHAR, around VARCHAR, max_chars INT) RETURNS VARCHAR AS
+  $$ engine_fn.episode(episode_id, around, max_chars, engine_fn.secret(), CURRENT_USER(), engine_fn.caller_roles()) $$;
   GRANT USAGE ON FUNCTION api.episode(VARCHAR, VARCHAR, INT) TO APPLICATION ROLE app_user;
   GRANT SERVICE ROLE services.engine!memory TO APPLICATION ROLE app_user;
   RETURN 'provisioned: memory in ' || UPPER(database) || ', engine in ' || pool ||
@@ -143,6 +173,18 @@ BEGIN
 END
 $$;
 GRANT USAGE ON PROCEDURE core.remember(STRING, STRING, TIMESTAMP_TZ) TO APPLICATION ROLE app_user;
+-- The same, visible only to the readers acl names: entries `user:<NAME>`, `role:<ROLE>` (a Snowflake role; anyone
+-- holding it, directly or by inheritance) or `*`. Without an acl, everyone the app is shared with may read it.
+ALTER TABLE state.inbox ADD COLUMN IF NOT EXISTS acl ARRAY;
+CREATE OR REPLACE PROCEDURE core.remember(source STRING, body STRING, occurred_at TIMESTAMP_TZ, acl ARRAY)
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+BEGIN
+  INSERT INTO state.inbox (source, body, occurred_at, acl) SELECT :source, :body, :occurred_at, :acl;
+  RETURN 'queued';
+END
+$$;
+GRANT USAGE ON PROCEDURE core.remember(STRING, STRING, TIMESTAMP_TZ, ARRAY) TO APPLICATION ROLE app_user;
 
 -- Extract facts from everything queued (Cortex, in this account) and commit episodes + facts.
 CREATE OR REPLACE PROCEDURE core.ingest(model STRING)
@@ -166,7 +208,9 @@ BEGIN
   CREATE TRANSIENT TABLE IDENTIFIER(:bt) AS
     SELECT LOWER(SHA2(body, 256)) AS eid, ANY_VALUE(source) AS source, ANY_VALUE(body) AS body,
            DATE_PART(EPOCH_MICROSECOND, COALESCE(MIN(occurred_at), MIN(added_at))) AS occurred_us,
-           MAX(added_at) AS added_at
+           MAX(added_at) AS added_at,
+           -- readers: the union of the valid entries it was queued with (invalid ones dropped)
+           FILTER(ARRAY_UNION_AGG(acl), a -> REGEXP_LIKE(a::STRING, '[*]|(user|role|group):[A-Za-z0-9_.@$-]+')) AS acl
     FROM state.inbox GROUP BY 1;
   SELECT COUNT(*) INTO :n_eps FROM IDENTIFIER(:bt);
   IF (n_eps = 0) THEN
@@ -206,7 +250,7 @@ BEGIN
 
   EXECUTE IMMEDIATE 'COPY INTO @state.batches/' || batch || '/episodes.jsonl FROM (SELECT OBJECT_CONSTRUCT(' ||
     '''episode_id'', eid, ''source'', source, ''occurred_at'', occurred_us, ''scope'', ''org'', ' ||
-    '''acl'', ARRAY_CONSTRUCT(''group:' || core.audience() || '''), ''body'', body) FROM ' || bt || ') ' ||
+    '''acl'', IFF(ARRAY_SIZE(acl) > 0, acl, ARRAY_CONSTRUCT(''group:' || core.audience() || ''')), ''body'', body) FROM ' || bt || ') ' ||
     'FILE_FORMAT = (TYPE = JSON COMPRESSION = NONE) SINGLE = TRUE OVERWRITE = TRUE MAX_FILE_SIZE = 5368709120';
   EXECUTE IMMEDIATE 'COPY INTO @state.batches/' || batch || '/facts.jsonl FROM (SELECT OBJECT_CONSTRUCT(' ||
     '''fact_id'', fact_id, ''scope'', ''org'', ''entity'', entity, ''predicate'', predicate, ''value'', value, ' ||
@@ -295,8 +339,10 @@ GRANT USAGE ON PROCEDURE core.backfill_quotes() TO APPLICATION ROLE app_admin;
 -- Answer a question from the memory. With use_sources (the default), the answer also reads
 -- excerpts of the episodes the top facts cite (up to 5, ~4k characters each, centred on each
 -- fact's quote), so it can explain why and fill in what a one-line fact leaves out.
+-- Runs as the caller (restricted caller's rights), so api.search and api.episode see the caller's roles; Cortex
+-- then needs: GRANT CALLER USAGE ON DATABASE SNOWFLAKE TO APPLICATION <app> (see consumer_setup.sql).
 CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING, use_sources BOOLEAN)
-RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+RETURNS STRING LANGUAGE SQL EXECUTE AS RESTRICTED CALLER AS
 $$
 DECLARE
   facts STRING;
@@ -334,7 +380,7 @@ $$;
 GRANT USAGE ON PROCEDURE core.ask(STRING, STRING, BOOLEAN) TO APPLICATION ROLE app_user;
 
 CREATE OR REPLACE PROCEDURE core.ask(q STRING, model STRING)
-RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+RETURNS STRING LANGUAGE SQL EXECUTE AS RESTRICTED CALLER AS
 $$
 DECLARE
   answer STRING;

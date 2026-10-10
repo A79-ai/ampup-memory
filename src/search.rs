@@ -682,7 +682,9 @@ pub(crate) async fn search_with(
                 // candidate gets both ranks. Otherwise a fact that only keywords find (outside
                 // the nearest k*20, say behind hundreds of near-duplicates of one entity) is
                 // outvoted by any fact both lists happen to hold.
-                let vecs = b.column_by_name("vec").map(|c| c.as_fixed_size_list().clone());
+                let vecs = b
+                    .column_by_name("vec")
+                    .map(|c| c.as_fixed_size_list().clone());
                 let q = q_vec.values();
                 for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate()
                 {
@@ -694,7 +696,11 @@ pub(crate) async fn search_with(
                             let d = vecs.as_ref().map(|vs| {
                                 let row = vs.value(i);
                                 let e = row.as_primitive::<arrow_array::types::Float32Type>();
-                                e.values().iter().zip(q.iter()).map(|(a, b)| (a - b) * (a - b)).sum()
+                                e.values()
+                                    .iter()
+                                    .zip(q.iter())
+                                    .map(|(a, b)| (a - b) * (a - b))
+                                    .sum()
                             });
                             consider(fact, &commit, Some(x), d, false);
                         }

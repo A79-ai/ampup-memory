@@ -87,12 +87,22 @@ impl Principal {
         }
     }
 
-    /// ACL entries are `*`, `user:<id>` or `group:<id>`.
+    /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
+    /// principal's groups include `role:<name>`). User and role names compare case-insensitively, as
+    /// Snowflake identifiers do.
     pub fn can_see(&self, acl: &[String]) -> bool {
         acl.iter().any(|a| match a.split_once(':') {
             _ if a == "*" => true,
-            Some(("user", u)) => u == self.user,
-            Some(("group", g)) => self.groups.iter().any(|mine| mine == g),
+            Some(("user", u)) => u.eq_ignore_ascii_case(&self.user),
+            // held roles share `groups` as `role:<NAME>`; a group entry never matches one
+            Some(("group", g)) => self
+                .groups
+                .iter()
+                .any(|mine| mine == g && !mine.starts_with("role:")),
+            Some(("role", r)) => self.groups.iter().any(|mine| {
+                mine.strip_prefix("role:")
+                    .is_some_and(|m| m.eq_ignore_ascii_case(r))
+            }),
             _ => false,
         })
     }
@@ -1217,6 +1227,20 @@ impl Store {
 
     /// The committed set and episode ACLs for one branch, rebuilt only when the ledger's or the
     /// episodes table's cached rows change.
+    /// Every Snowflake role named in a committed episode's ACL (`role:<name>`), upper-cased: the
+    /// candidates to check a caller against.
+    pub async fn acl_roles(&self, scope: &Scope) -> Result<Vec<String>> {
+        let vis = self.visibility(scope, MAIN).await?;
+        let roles: BTreeSet<String> = vis
+            .acls
+            .values()
+            .flatten()
+            .filter_map(|a| a.strip_prefix("role:"))
+            .map(str::to_ascii_uppercase)
+            .collect();
+        Ok(roles.into_iter().collect())
+    }
+
     pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
         let (ledger, episodes, quotes) = tokio::try_join!(
@@ -1224,7 +1248,11 @@ impl Store {
             self.rows(&ns, EPISODES),
             self.rows(&ns, QUOTES)
         )?;
-        let stamp = [ledger.rows.clone(), episodes.rows.clone(), quotes.rows.clone()];
+        let stamp = [
+            ledger.rows.clone(),
+            episodes.rows.clone(),
+            quotes.rows.clone(),
+        ];
         let key = (ns.clone(), branch.to_string());
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
             && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -1237,7 +1265,11 @@ impl Store {
             let acls = Self::episode_acls(&episodes.rows, &committed);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
-                let (commit, fid, q) = (strings(b, "commit_id"), strings(b, "fact_id"), strings(b, "quote"));
+                let (commit, fid, q) = (
+                    strings(b, "commit_id"),
+                    strings(b, "fact_id"),
+                    strings(b, "quote"),
+                );
                 let at = timestamps(b, "recorded_at");
                 for i in 0..b.num_rows() {
                     let t = at[i].unwrap_or_default();
@@ -1249,7 +1281,11 @@ impl Store {
                 }
             }
             let quote_of = latest.into_iter().map(|(f, (_, q))| (f, q)).collect();
-            Arc::new(Vis { committed, acls, quotes: quote_of })
+            Arc::new(Vis {
+                committed,
+                acls,
+                quotes: quote_of,
+            })
         })
         .await?;
         self.vis.lock().unwrap().insert(key, (stamp, vis.clone()));
@@ -1407,19 +1443,27 @@ impl Store {
             })
             .map(|(_, f)| f)
             .collect();
-        let wanted: BTreeSet<String> =
-            todo.iter().flat_map(|f| f.source_episodes.iter().cloned()).collect();
+        let wanted: BTreeSet<String> = todo
+            .iter()
+            .flat_map(|f| f.source_episodes.iter().cloned())
+            .collect();
         let episodes = self.rows(&ns, EPISODES).await?.table;
         let reads = wanted.into_iter().map(|id| {
             let (io, path) = (episodes.file_io().clone(), body_path(&episodes, &id));
             async move {
-                let body = with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) }).await;
+                let body =
+                    with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) }).await;
                 // A body that can't be read just leaves its facts without a quote.
-                (id, body.ok().map(|b| String::from_utf8_lossy(&b).into_owned()))
+                (
+                    id,
+                    body.ok().map(|b| String::from_utf8_lossy(&b).into_owned()),
+                )
             }
         });
-        let bodies: HashMap<String, Option<String>> =
-            futures::stream::iter(reads).buffer_unordered(64).collect().await;
+        let bodies: HashMap<String, Option<String>> = futures::stream::iter(reads)
+            .buffer_unordered(64)
+            .collect()
+            .await;
         let found: Vec<(String, String)> = todo
             .iter()
             .filter_map(|f| {
@@ -1438,7 +1482,10 @@ impl Store {
                 Arc::new(StringArray::from_iter_values(chunk.iter().map(g)))
             };
             let columns = vec![
-                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(id.as_str(), chunk.len()))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                    id.as_str(),
+                    chunk.len(),
+                ))) as ArrayRef,
                 col(|r| &r.0),
                 col(|r| &r.1),
                 ts(std::iter::repeat_n(Some(now_micros()), chunk.len())),
@@ -1787,7 +1834,8 @@ pub fn find_quote(body: &str, fact: &str) -> Option<String> {
             span = &span[..end];
         }
         let n = words(span).intersection(&want).count();
-        if n >= need && span.chars().filter(|c| c.is_alphanumeric()).count() >= 12
+        if n >= need
+            && span.chars().filter(|c| c.is_alphanumeric()).count() >= 12
             && best.is_none_or(|(m, _)| n > m)
         {
             best = Some((n, span));
@@ -2374,7 +2422,11 @@ mod quote_tests {
         // Dots inside identifiers and URLs don't end a sentence.
         let body2 = "See https://app.ampup.com/meetings/1. We ship behind features.csv_export with default off.";
         assert_eq!(
-            find_quote(body2, "csv_export (decision) ship behind features.csv_export flag").as_deref(),
+            find_quote(
+                body2,
+                "csv_export (decision) ship behind features.csv_export flag"
+            )
+            .as_deref(),
             Some("We ship behind features.csv_export with default off.")
         );
         // Nothing shares two words with the fact: no quote rather than a wrong one.
@@ -2382,5 +2434,26 @@ mod quote_tests {
         // Whatever is returned is verbatim text from the body.
         let q = find_quote(body, "flag export_v2 button").unwrap();
         assert!(body.contains(&q));
+    }
+}
+
+#[cfg(test)]
+mod principal_tests {
+    use super::Principal;
+
+    #[test]
+    fn snowflake_users_and_roles_match_case_insensitively_and_fail_closed() {
+        let acl = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let alice = Principal::new("ALICE", &["role:SALES", "acme"]);
+        assert!(alice.can_see(&acl(&["user:alice"])));
+        assert!(alice.can_see(&acl(&["role:sales"])));
+        assert!(alice.can_see(&acl(&["group:acme"])));
+        assert!(alice.can_see(&acl(&["*"])));
+        assert!(!alice.can_see(&acl(&["role:ENG", "user:bob"])));
+        // a group named like a role is not the role, and a role is not a group
+        assert!(!alice.can_see(&acl(&["group:role:SALES"])));
+        assert!(!Principal::new("BOB", &["SALES"]).can_see(&acl(&["role:SALES"])));
+        assert!(!alice.can_see(&acl(&[])));
+        assert!(!alice.can_see(&acl(&["role:", "user:", "bogus"])));
     }
 }

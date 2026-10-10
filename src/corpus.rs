@@ -709,7 +709,10 @@ pub fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Resul
 
 /// Every `<name>*.json[l]` in `dir`, in name order: one `episodes.jsonl`, or the shards a warehouse
 /// export writes (BigQuery's `episodes-000000000000.json`, ...). No file at all reads as empty.
-pub fn read_parts<T: for<'de> Deserialize<'de>>(dir: &std::path::Path, name: &str) -> Result<Vec<T>> {
+pub fn read_parts<T: for<'de> Deserialize<'de>>(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<Vec<T>> {
     let mut parts: Vec<_> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {

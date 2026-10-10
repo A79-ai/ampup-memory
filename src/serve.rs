@@ -14,6 +14,8 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 
+use sha2::Digest;
+
 use crate::{MAIN, Principal, Scope, Store, platform, search};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
@@ -27,18 +29,42 @@ const SERVICE_PRINCIPAL: &str = "service caller";
 struct State {
     store: RwLock<Arc<Store>>,
     scope: Scope,
-    /// Every identified caller gets these groups, so granting a role use of the service function
-    /// grants it what these groups can see. ponytail: map per-user groups from an IdP.
+    /// Every caller gets these groups (e.g. the app's audience); with Snowflake caller identity, also the
+    /// `role:<NAME>` entries of the ACL roles they hold.
     groups: Vec<String>,
+    /// `MEMSTORE_CALLER_IDENTITY=snowflake`: each request runs as the Snowflake user who made it. On the
+    /// public port that's whoever Snowflake's caller token proves (executeAsCaller); requests without one
+    /// are refused. On the internal port (`MEMSTORE_FN_PORT`, reached only by the app's own service
+    /// functions) the app's wrappers pass the identity, with `fn_secret` to prove the call is theirs.
+    /// Unset: one fixed principal with `groups`, as before (GCP, where Cloud Run IAM gates the service).
+    snowflake_callers: bool,
+    fn_secret: Option<String>,
+    /// Verified callers by token hash, for the token's life.
+    callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
 }
+
+/// Caller tokens are valid for about two minutes; a cached identity never outlives that.
+const CALLER_TTL: Duration = Duration::from_secs(110);
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
     let store = Store::new(platform::catalog_from_env().await?);
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
+    let snowflake_callers =
+        std::env::var("MEMSTORE_CALLER_IDENTITY").is_ok_and(|v| v == "snowflake");
+    let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
+        .ok()
+        .filter(|s| s.len() >= 16);
+    anyhow::ensure!(
+        !snowflake_callers || std::env::var("MEMSTORE_FN_PORT").is_err() || fn_secret.is_some(),
+        "MEMSTORE_FN_PORT needs MEMSTORE_FN_SECRET (16+ chars)"
+    );
     let state = Arc::new(State {
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
+        snowflake_callers,
+        fn_secret,
+        callers: Default::default(),
     });
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
@@ -55,17 +81,121 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
     // Snowflake's service-function ingress (a non-public SPCS endpoint sets MEMSTORE_SERVE_BIND).
     let bind = std::env::var("MEMSTORE_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
-    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
-    eprintln!("serving {} on {bind}:{port}", state.scope.namespace());
+    if let Some(fn_port) = std::env::var("MEMSTORE_FN_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+    {
+        let (state, bind) = (state.clone(), bind.clone());
+        tokio::spawn(async move {
+            if let Err(e) = listen(state, &bind, fn_port, true).await {
+                eprintln!("internal port {fn_port} stopped: {e:#}");
+            }
+        });
+    }
+    listen(state, &bind, port, false).await
+}
+
+async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    eprintln!(
+        "serving {} on {bind}:{port}{}",
+        state.scope.namespace(),
+        if internal {
+            " (internal: app service functions)"
+        } else {
+            ""
+        }
+    );
     loop {
         let (conn, _) = listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
-            let svc = hyper::service::service_fn(move |req| handle(state.clone(), req));
+            let svc = hyper::service::service_fn(move |req| handle(state.clone(), req, internal));
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(conn), svc)
                 .await;
         });
+    }
+}
+
+/// The principal for a request on the public port.
+async fn request_principal(state: &State, caller_token: Option<&str>) -> Result<Principal> {
+    let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
+    if !state.snowflake_callers {
+        return Ok(Principal::new(SERVICE_PRINCIPAL, &groups));
+    }
+    // Fail closed: no token, or a lookup that fails, is no access.
+    let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
+    let key: String = sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let Some((at, p)) = state.callers.lock().unwrap().get(&key)
+        && at.elapsed() < CALLER_TTL
+    {
+        return Ok(p.clone());
+    }
+    let store = state.store.read().unwrap().clone();
+    let candidates = store.acl_roles(&state.scope).await?;
+    let (user, held) = platform::snowflake_caller(token, &candidates).await?;
+    let p = principal_of(state, &user, &held);
+    let mut cache = state.callers.lock().unwrap();
+    cache.retain(|_, (at, _)| at.elapsed() < CALLER_TTL);
+    cache.insert(key, (std::time::Instant::now(), p.clone()));
+    Ok(p)
+}
+
+/// `/acl_roles` (internal port; rows `[row, secret]`): the roles named in committed ACLs, for the app's wrapper
+/// to check against the caller's session.
+async fn acl_role_rows(state: &State, body: &[u8]) -> Result<Value> {
+    let req: Value = serde_json::from_slice(body)?;
+    let rows = req["data"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected data rows"))?;
+    anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows");
+    let store = state.store.read().unwrap().clone();
+    let roles = store.acl_roles(&state.scope).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let given = r[1].as_str().unwrap_or_default();
+        let ok = state.fn_secret.as_deref().is_some_and(|s| {
+            s.len() == given.len() && s.bytes().zip(given.bytes()).all(|(a, b)| a == b)
+        });
+        anyhow::ensure!(ok, "internal call without the app's secret");
+        out.push(json!([r[0], roles]));
+    }
+    Ok(json!({ "data": out }))
+}
+
+/// The principal an internal-port row names: its last three values are (secret, user, roles).
+fn row_principal(state: &State, row: &[Value]) -> Result<Principal> {
+    let n = row.len();
+    anyhow::ensure!(n >= 4, "row carries no caller identity");
+    let secret = row[n - 3].as_str().unwrap_or_default();
+    let ok = state.fn_secret.as_deref().is_some_and(|s| {
+        s.len() == secret.len() && s.bytes().zip(secret.bytes()).all(|(a, b)| a == b)
+    });
+    anyhow::ensure!(ok, "internal call without the app's secret");
+    let user = row[n - 2].as_str().unwrap_or_default();
+    anyhow::ensure!(!user.is_empty(), "row carries no caller");
+    let roles: Vec<String> = row[n - 1]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r.as_str())
+                .map(str::to_ascii_uppercase)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(principal_of(state, user, &roles))
+}
+
+fn principal_of(state: &State, user: &str, roles: &[String]) -> Principal {
+    let mut groups = state.groups.clone();
+    groups.extend(roles.iter().map(|r| format!("role:{r}")));
+    Principal {
+        user: user.to_string(),
+        groups,
     }
 }
 
@@ -79,6 +209,7 @@ async fn refresh(state: &State) -> Result<()> {
 async fn handle(
     state: Arc<State>,
     req: Request<Incoming>,
+    internal: bool,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let reply = |code, body: Value| {
         Response::builder()
@@ -113,17 +244,17 @@ async fn handle(
             json!({"error": "POST JSON-RPC to /mcp"}),
         ));
     }
-    if path != "/search" && path != "/episode" && path != "/mcp" {
+    let acl_roles = internal && path == "/acl_roles";
+    if path != "/search" && path != "/episode" && path != "/mcp" && !acl_roles {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
-    // Logged only: service functions don't send it and nothing signs it (see `search_rows`).
+    // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.
     let user = req
         .headers()
         .get("sf-context-current-user")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
-    let req_user = user.clone();
     let caller_token = req
         .headers()
         .get("sf-context-current-user-token")
@@ -149,52 +280,72 @@ async fn handle(
             json!({"error": "request too large"}),
         ));
     };
-    if path == "/mcp" {
-        // executeAsCaller test: log who Snowflake says the caller is (token validated by Snowflake) beside the
-        // plain header. Not used for access yet.
-        let header_user = req_user.clone();
-        match caller_token {
-            Some(t) => match platform::snowflake_caller(&t).await {
-                Ok((u, r)) => {
-                    eprintln!("mcp caller: verified user={u} role={r} (header user={header_user})")
-                }
-                Err(e) => eprintln!(
-                    "mcp caller: token present, lookup failed: {e:#} (header user={header_user})"
-                ),
-            },
-            None => eprintln!("mcp caller: no caller token (header user={header_user})"),
+    if acl_roles {
+        return Ok(match acl_role_rows(&state, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                eprintln!("acl_roles refused: {e:#}");
+                reply(StatusCode::BAD_REQUEST, json!({"error": "bad request"}))
+            }
+        });
+    }
+    // The public port's caller; the internal port names one per row.
+    let who = if internal {
+        None
+    } else {
+        match request_principal(&state, caller_token.as_deref()).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("refused {path} (header user {user}): {e:#}");
+                return Ok(reply(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}),
+                ));
+            }
         }
-        return Ok(match mcp(&state, &body).await {
+    };
+    if path == "/mcp" {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        return Ok(match mcp(&state, &who, &body).await {
             Some(v) => reply(StatusCode::OK, v),
             None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
         });
     }
     let t0 = std::time::Instant::now();
-    Ok(match search_rows(&state, &user, &body, &path).await {
-        Ok(v) => {
-            let mut r = reply(StatusCode::OK, v);
-            // server-side search time, for benchmarks that call through a tunnel
-            r.headers_mut().insert(
-                "x-search-ms",
-                t0.elapsed().as_millis().to_string().parse().unwrap(),
-            );
-            r
-        }
-        Err(e) => {
-            // Details stay in the service log; callers get a generic message.
-            eprintln!("search failed for {user}: {e:#}");
-            reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": "bad request or search failed"}),
-            )
-        }
-    })
+    Ok(
+        match search_rows(&state, who.as_ref(), &body, &path).await {
+            Ok(v) => {
+                let mut r = reply(StatusCode::OK, v);
+                // server-side search time, for benchmarks that call through a tunnel
+                r.headers_mut().insert(
+                    "x-search-ms",
+                    t0.elapsed().as_millis().to_string().parse().unwrap(),
+                );
+                r
+            }
+            Err(e) => {
+                // Details stay in the service log; callers get a generic message.
+                eprintln!("search failed for {user}: {e:#}");
+                reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "bad request or search failed"}),
+                )
+            }
+        },
+    )
 }
 
 /// Row-at-a-time functions over HTTP. `/search` takes (query, k?) and returns facts; `/episode`
 /// takes (episode_id, around?, max_chars?) and returns an excerpt of the episode's text centred on
 /// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
-async fn search_rows(state: &State, user: &str, body: &[u8], path: &str) -> Result<Value> {
+async fn search_rows(
+    state: &State,
+    who: Option<&Principal>,
+    body: &[u8],
+    path: &str,
+) -> Result<Value> {
     let req: Value = serde_json::from_slice(body)?;
     // Snowflake service functions send {"data": [[row, args...], ...]} and want rows back;
     // BigQuery remote functions send {"calls": [[args...], ...]} and want {"replies": [...]}.
@@ -207,20 +358,23 @@ async fn search_rows(state: &State, user: &str, body: &[u8], path: &str) -> Resu
     };
     let arg = usize::from(!bigquery); // query's position in each row
     anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows ({})", rows.len());
-    let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
-    // The caller header is not signed (any service in the account can reach this endpoint and set
-    // it), so it never widens access: every caller is the same principal with the configured
-    // groups, and `user:` ACL entries match nobody. The name is only logged.
-    let _ = user;
-    let who = Principal::new(SERVICE_PRINCIPAL, &groups);
     let store = state.store.read().unwrap().clone();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
+        // Internal port (app service functions): the identity the app's wrapper put in the row.
+        let row_who = match who {
+            Some(_) => None,
+            None => Some(row_principal(
+                state,
+                r.as_array().map_or(&[][..], Vec::as_slice),
+            )?),
+        };
+        let who = who.or(row_who.as_ref()).expect("a principal");
         let result = if path == "/episode" {
             let eid = r[arg].as_str().unwrap_or_default();
             let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
             store
-                .episode_body(&state.scope, &who, eid)
+                .episode_body(&state.scope, who, eid)
                 .await?
                 .map(|b| {
                     json!(excerpt(
@@ -241,18 +395,7 @@ async fn search_rows(state: &State, user: &str, body: &[u8], path: &str) -> Resu
             };
             // optional: also return each fact's best-matching source passage, this many chars
             let snippet_chars = r[arg + 3].as_u64().unwrap_or(0).min(4000) as usize;
-            json!(
-                facts(
-                    &state.scope,
-                    &store,
-                    &who,
-                    query,
-                    k,
-                    valid_at,
-                    snippet_chars
-                )
-                .await?
-            )
+            json!(facts(&state.scope, &store, who, query, k, valid_at, snippet_chars).await?)
         };
         out.push(if bigquery {
             result
@@ -336,7 +479,7 @@ pub fn best_window(body: &str, query: &str, n: usize) -> String {
 
 /// MCP over streamable HTTP, stateless: one JSON-RPC message in, one JSON response out (`None`
 /// for notifications). Same principal and limits as `/search`.
-async fn mcp(state: &State, body: &[u8]) -> Option<Value> {
+async fn mcp(state: &State, who: &Principal, body: &[u8]) -> Option<Value> {
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -376,21 +519,19 @@ async fn mcp(state: &State, body: &[u8]) -> Option<Value> {
         ]})),
         "tools/call" => {
             let args = &req["params"]["arguments"];
-            let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
-            let who = Principal::new(SERVICE_PRINCIPAL, &groups);
             let store = state.store.read().unwrap().clone();
             let result = match req["params"]["name"].as_str().unwrap_or_default() {
                 "search_memory" => {
                     let k = args["k"].as_u64().unwrap_or(10).min(50) as usize;
                     let query = args["query"].as_str().unwrap_or_default();
-                    facts(&state.scope, &store, &who, query, k, Some(i64::MAX), 0)
+                    facts(&state.scope, &store, who, query, k, Some(i64::MAX), 0)
                         .await
                         .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
                 }
                 "get_episode" => {
                     let eid = args["episode_id"].as_str().unwrap_or_default();
                     store
-                        .episode_body(&state.scope, &who, eid)
+                        .episode_body(&state.scope, who, eid)
                         .await
                         .map(|b| match b {
                             Some(b) => String::from_utf8_lossy(&b).into_owned(),
