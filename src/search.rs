@@ -678,6 +678,12 @@ pub(crate) async fn search_with(
                 let v = b
                     .column_by_name(col)
                     .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
+                // Keyword hits are scored by vector too, from their stored embedding: every
+                // candidate gets both ranks. Otherwise a fact that only keywords find (outside
+                // the nearest k*20, say behind hundreds of near-duplicates of one entity) is
+                // outvoted by any fact both lists happen to hold.
+                let vecs = b.column_by_name("vec").map(|c| c.as_fixed_size_list().clone());
+                let q = q_vec.values();
                 for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate()
                 {
                     if current.contains(&file[i]) {
@@ -685,7 +691,12 @@ pub(crate) async fn search_with(
                         if by_vector {
                             consider(fact, &commit, None, Some(x), false);
                         } else {
-                            consider(fact, &commit, Some(x), None, false);
+                            let d = vecs.as_ref().map(|vs| {
+                                let row = vs.value(i);
+                                let e = row.as_primitive::<arrow_array::types::Float32Type>();
+                                e.values().iter().zip(q.iter()).map(|(a, b)| (a - b) * (a - b)).sum()
+                            });
+                            consider(fact, &commit, Some(x), d, false);
                         }
                     }
                 }
