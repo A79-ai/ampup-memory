@@ -254,6 +254,7 @@ pub async fn snowflake_caller(user_token: &str) -> Result<(String, String)> {
         .post(format!("https://{host}/api/v2/statements"))
         .bearer_auth(format!("{}.{}", service_token.trim(), user_token.trim()))
         .header("X-Snowflake-Authorization-Token-Type", "OAUTH")
+        .header("User-Agent", concat!("memstore/", env!("CARGO_PKG_VERSION"))) // the SQL API requires one
         .header("Accept", "application/json")
         .json(&serde_json::json!({"statement": "SELECT CURRENT_USER(), CURRENT_ROLE()", "timeout": 30}))
         .send()
