@@ -235,9 +235,11 @@ async fn main() -> Result<()> {
             }
             println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
         }
-        ["backfill-quotes", scope] => {
+        ["backfill-quotes", scope, rest @ ..] => {
             let scope = Scope::parse(scope)?;
-            println!("{}", store.backfill_quotes(&scope, "backfill").await?);
+            let redo = rest.first() == Some(&"redo")
+                || std::env::var("MEMSTORE_BACKFILL_REDO").is_ok_and(|v| v == "true");
+            println!("{}", store.backfill_quotes(&scope, "backfill", redo).await?);
         }
         ["load", dir, rest @ ..] => {
             let batch = rest.first().map_or(Ok(5000), |b| b.parse())?;

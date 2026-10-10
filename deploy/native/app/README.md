@@ -61,6 +61,7 @@ CALL <app>.core.stop();   CALL <app>.core.resume();      -- pause / resume the e
 CALL <app>.core.schedule_ingest('qwen3-32b', 15);        -- ingest automatically (serverless task)
 CALL <app>.core.unschedule_ingest();
 CALL <app>.core.backfill_quotes();                       -- quotes for facts ingested before v0.5 patch 4
+CALL <app>.core.backfill_quotes(TRUE);                   -- recompute every backfilled quote
 ```
 
 ## Use from AI agents (MCP)
@@ -83,7 +84,7 @@ and `SELECT ON FUTURE ICEBERG TABLES` in it.
 | `core.ask(question, model[, use_sources])` | Retrieves the best-matching facts and, unless `use_sources` is FALSE, excerpts of the episodes they cite (up to 5, ~4k characters each, centred on each fact's quote); Cortex answers from them and cites the episodes |
 | `api.search(query, k)` | Full-text search over facts (service function to the engine) |
 | `api.episode(episode_id, around, max_chars)` | An episode's text, at most `max_chars`, centred on `around`; NULL if it doesn't exist or isn't visible |
-| `core.provision`, `core.engine_status`, `core.engine_logs`, `core.stop`, `core.resume`, `core.schedule_ingest`, `core.unschedule_ingest` | Operations (`APP_ADMIN`) |
+| `core.provision`, `core.engine_status`, `core.engine_logs`, `core.stop`, `core.resume`, `core.schedule_ingest`, `core.unschedule_ingest`, `core.backfill_quotes` | Operations (`APP_ADMIN`) |
 | MCP endpoint (`core.mcp_url()`) | `search_memory`, `get_episode` for AI agents, behind Snowflake login (`APP_USER`) |
 
 ## Data, endpoints and AI disclosures

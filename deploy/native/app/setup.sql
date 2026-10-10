@@ -245,8 +245,9 @@ $$;
 GRANT USAGE ON PROCEDURE core.ingest(STRING) TO APPLICATION ROLE app_admin;
 
 -- Attach a supporting quote to facts written without one (the sentence of a cited episode that
--- best matches the fact), so answers can centre episode excerpts on it. Safe to re-run.
-CREATE OR REPLACE PROCEDURE core.backfill_quotes()
+-- best matches the fact), so answers can centre episode excerpts on it. Safe to re-run; with
+-- redo, every backfilled quote is recomputed (extraction's own quotes are never replaced).
+CREATE OR REPLACE PROCEDURE core.backfill_quotes(redo BOOLEAN)
 RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
 $$
 DECLARE
@@ -262,7 +263,7 @@ BEGIN
   BEGIN
     EXECUTE IMMEDIATE 'EXECUTE JOB SERVICE IN COMPUTE POOL ' || pool || ' NAME = ' || job ||
       ' EXTERNAL_ACCESS_INTEGRATIONS = (' || eai || ')' ||
-      ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/backfill.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', account => ''"' || LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()) || '"'')';
+      ' FROM SPECIFICATION_TEMPLATE_FILE = ''service/backfill.yaml'' USING (db => ''"' || db || '"'', role => ''"' || role || '"'', account => ''"' || LOWER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()) || '"'', redo => ''"' || IFF(redo, 'true', 'false') || '"'')';
   EXCEPTION
     WHEN OTHER THEN
       logs := SQLERRM;
@@ -274,6 +275,18 @@ BEGIN
   END;
   EXECUTE IMMEDIATE 'DROP SERVICE IF EXISTS ' || job;
   RETURN logs;
+END
+$$;
+GRANT USAGE ON PROCEDURE core.backfill_quotes(BOOLEAN) TO APPLICATION ROLE app_admin;
+
+CREATE OR REPLACE PROCEDURE core.backfill_quotes()
+RETURNS STRING LANGUAGE SQL EXECUTE AS OWNER AS
+$$
+DECLARE
+  out STRING;
+BEGIN
+  CALL core.backfill_quotes(FALSE) INTO :out;
+  RETURN out;
 END
 $$;
 GRANT USAGE ON PROCEDURE core.backfill_quotes() TO APPLICATION ROLE app_admin;
