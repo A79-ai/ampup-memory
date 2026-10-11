@@ -43,6 +43,9 @@ struct State {
     /// Unset: one fixed principal with `groups`, as before.
     identity: Identity,
     fn_secret: Option<String>,
+    /// Google identity: whether Cloud Run IAM was last confirmed to verify callers (checked at start and on each
+    /// refresh); until it is, signature-stripped tokens are refused.
+    cloud_run_verifies: std::sync::atomic::AtomicBool,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
 }
@@ -82,6 +85,7 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         groups,
         identity,
         fn_secret,
+        cloud_run_verifies: Default::default(),
         callers: Default::default(),
     });
     let bg = state.clone();
@@ -159,15 +163,22 @@ async fn request_principal(
     }
     let p = match &state.identity {
         Identity::Google { bigquery } => {
-            let email = platform::google_caller(token).await?;
-            // Only BigQuery's own service account may say which user it calls for.
-            let user = if bigquery.as_deref() == Some(email.as_str()) {
+            let (email, sub) = platform::google_caller(
+                token,
+                state
+                    .cloud_run_verifies
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .await?;
+            // Only BigQuery's own service agent (known by its subject id: its tokens carry no email) may say
+            // which user it calls for; anyone else is their verified email.
+            let user = if bigquery.as_deref() == Some(sub.as_str()) {
                 session_user
                     .filter(|u| !u.is_empty())
                     .ok_or_else(|| anyhow::anyhow!("BigQuery call without sessionUser"))?
                     .to_string()
             } else {
-                email
+                email.ok_or_else(|| anyhow::anyhow!("token has no verified email"))?
             };
             let mut p = principal_of(state, &user, &[]);
             match platform::google_groups(&user).await {
@@ -244,6 +255,19 @@ fn principal_of(state: &State, user: &str, roles: &[String]) -> Principal {
 }
 
 async fn refresh(state: &State) -> Result<()> {
+    if matches!(state.identity, Identity::Google { .. }) {
+        let ok = platform::cloud_run_verifies_callers()
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "can't confirm Cloud Run IAM verifies callers (refusing stripped tokens): {e:#}"
+                );
+                false
+            });
+        state
+            .cloud_run_verifies
+            .store(ok, std::sync::atomic::Ordering::Relaxed);
+    }
     let store = Store::new(platform::catalog_from_env().await?);
     search::update(&store, &state.scope).await?;
     *state.store.write().unwrap() = Arc::new(store);
@@ -287,6 +311,34 @@ async fn handle(
             StatusCode::METHOD_NOT_ALLOWED,
             json!({"error": "POST JSON-RPC to /mcp"}),
         ));
+    }
+    // Setup asks this once, through a BigQuery remote function, to learn the subject id of BigQuery's service
+    // agent (MEMSTORE_BIGQUERY_CALLER). It only tells a caller who it is.
+    if path == "/whoami" && matches!(state.identity, Identity::Google { .. }) {
+        let token = req
+            .headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| {
+                v.to_str()
+                    .ok()?
+                    .split_once(' ')
+                    .map(|(_, t)| t.trim().to_string())
+            });
+        let trust = state
+            .cloud_run_verifies
+            .load(std::sync::atomic::Ordering::Relaxed);
+        return Ok(
+            match token.map(|t| async move { platform::google_caller(&t, trust).await }) {
+                Some(f) => match f.await {
+                    Ok((_, sub)) => reply(StatusCode::OK, json!({"replies": [sub]})),
+                    Err(e) => {
+                        eprintln!("whoami refused: {e:#}");
+                        reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+                    }
+                },
+                None => reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})),
+            },
+        );
     }
     let acl_roles = internal && path == "/acl_roles";
     if path != "/search" && path != "/episode" && path != "/mcp" && !acl_roles {

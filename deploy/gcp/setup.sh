@@ -37,10 +37,6 @@ gcloud run deploy memstore-engine --project "$P" --region "$R" --image "$I" --se
 bq mk --connection --project_id "$P" --location "$R" --connection_type CLOUD_RESOURCE memstore || true
 CSA=$(bq show --connection --format=json "$P.$R.memstore" | python3 -c "import json,sys;print(json.load(sys.stdin)['cloudResource']['serviceAccountId'])")
 gcloud run services add-iam-policy-binding memstore-engine --project "$P" --region "$R" --member "serviceAccount:$CSA" --role roles/run.invoker
-# Each request runs as its caller: the Google identity in its ID token, or for BigQuery's calls (made as the
-# connection's service account) the user whose query made them.
-gcloud run services update memstore-engine --project "$P" --region "$R" --quiet \
-  --update-env-vars "MEMSTORE_CALLER_IDENTITY=google,MEMSTORE_BIGQUERY_CALLER=$CSA"
 gcloud projects add-iam-policy-binding "$P" --member "serviceAccount:$CSA" --role roles/aiplatform.user --condition=None
 bq mk --dataset --location "$R" "$P:memstore_api" || true
 U=$(gcloud run services describe memstore-engine --project "$P" --region "$R" --format='value(status.url)')
@@ -49,6 +45,17 @@ bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`
 # An episode's text (NULL if missing or not visible), at most max_chars, centred on `around`.
 bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`$P.memstore_api.episode\`(episode_id STRING, around STRING, max_chars INT64)
   RETURNS STRING REMOTE WITH CONNECTION \`$P.$R.memstore\` OPTIONS (endpoint = '$U/episode', max_batching_rows = 50)"
+# Each request runs as its caller: the Google identity in its ID token, or for BigQuery's calls the user whose
+# query made them. BigQuery's tokens carry no email, so learn its subject id through /whoami first.
+# The engine believes Cloud Run-verified tokens only after reading its own service and IAM policy (no allUsers).
+gcloud run services add-iam-policy-binding memstore-engine --project "$P" --region "$R" --member "serviceAccount:$SA" --role roles/run.viewer >/dev/null
+gcloud run services update memstore-engine --project "$P" --region "$R" --quiet --update-env-vars MEMSTORE_CALLER_IDENTITY=google
+bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`$P.memstore_api._whoami\`()
+  RETURNS STRING REMOTE WITH CONNECTION \`$P.$R.memstore\` OPTIONS (endpoint = '$U/whoami')"
+BQ_ID=$(bq query --project_id "$P" --use_legacy_sql=false --format=csv "SELECT memstore_api._whoami()" | tail -1)
+[[ $BQ_ID =~ ^[0-9]+$ ]] || { echo "unexpected BigQuery caller id: $BQ_ID"; exit 1; }
+bq rm -f --routine "$P:memstore_api._whoami"
+gcloud run services update memstore-engine --project "$P" --region "$R" --quiet --update-env-vars "MEMSTORE_BIGQUERY_CALLER=$BQ_ID"
 
 
 # SQL surface: the inbox, remember() and ask() (deploy/gcp/sql; Terraform uses the same files).
