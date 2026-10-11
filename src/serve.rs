@@ -46,8 +46,22 @@ struct State {
     /// Google identity: whether Cloud Run IAM was last confirmed to verify callers (checked at start and on each
     /// refresh); until it is, signature-stripped tokens are refused.
     cloud_run_verifies: std::sync::atomic::AtomicBool,
+    /// Google identity: this service's own URLs, read with that check; tokens minted for them are ours.
+    service_urls: RwLock<Vec<String>>,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
+}
+
+impl State {
+    /// Audiences a signature-intact Google token may be minted for: `MEMSTORE_ID_AUDIENCE` plus this service's URLs.
+    fn audiences(&self) -> Vec<String> {
+        let mut a = match &self.identity {
+            Identity::Google { audiences, .. } => audiences.clone(),
+            _ => vec![],
+        };
+        a.extend(self.service_urls.read().unwrap().iter().cloned());
+        a
+    }
 }
 
 #[derive(PartialEq)]
@@ -96,6 +110,7 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         identity,
         fn_secret,
         cloud_run_verifies: Default::default(),
+        service_urls: Default::default(),
         callers: Default::default(),
     });
     let bg = state.clone();
@@ -172,16 +187,13 @@ async fn request_principal(
         return Ok(p.clone());
     }
     let p = match &state.identity {
-        Identity::Google {
-            bigquery,
-            audiences,
-        } => {
+        Identity::Google { bigquery, .. } => {
             let (email, sub) = platform::google_caller(
                 token,
                 state
                     .cloud_run_verifies
                     .load(std::sync::atomic::Ordering::Relaxed),
-                audiences,
+                &state.audiences(),
             )
             .await?;
             // Only BigQuery's own service agent (known by its subject id: its tokens carry no email) may say
@@ -270,14 +282,17 @@ fn principal_of(state: &State, user: &str, roles: &[String]) -> Principal {
 
 async fn refresh(state: &State) -> Result<()> {
     if matches!(state.identity, Identity::Google { .. }) {
-        let ok = platform::cloud_run_verifies_callers()
+        let (ok, urls) = platform::cloud_run_verifies_callers()
             .await
             .unwrap_or_else(|e| {
                 eprintln!(
                     "can't confirm Cloud Run IAM verifies callers (refusing stripped tokens): {e:#}"
                 );
-                false
+                (false, vec![])
             });
+        if !urls.is_empty() {
+            *state.service_urls.write().unwrap() = urls;
+        }
         state
             .cloud_run_verifies
             .store(ok, std::sync::atomic::Ordering::Relaxed);
@@ -341,11 +356,9 @@ async fn handle(
         let trust = state
             .cloud_run_verifies
             .load(std::sync::atomic::Ordering::Relaxed);
-        let Identity::Google { audiences, .. } = &state.identity else {
-            unreachable!()
-        };
+        let audiences = state.audiences();
         return Ok(
-            match token.map(|t| async move { platform::google_caller(&t, trust, audiences).await })
+            match token.map(|t| async move { platform::google_caller(&t, trust, &audiences).await })
             {
                 Some(f) => match f.await {
                     Ok((_, sub)) => reply(StatusCode::OK, json!({"replies": [sub]})),
@@ -759,7 +772,8 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
     platform::bigquery_dml(
         &format!("INSERT `{table}` (source, body, occurred_at, acl) VALUES (@source, @body, CURRENT_TIMESTAMP(), @acl)"),
         &[
-            ("source", "STRING", json!(source)),
+            // Who wrote it is part of the source, so nobody can file a memory as `slack:#exec`.
+            ("source", "STRING", json!(format!("mcp:{}:{source}", who.user))),
             ("body", "STRING", json!(body)),
             ("acl", "ARRAY<STRING>", json!(acl)),
         ],

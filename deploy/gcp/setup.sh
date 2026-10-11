@@ -49,11 +49,9 @@ bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`
 # query made them. BigQuery's tokens carry no email, so learn its subject id through /whoami first.
 # The engine believes Cloud Run-verified tokens only after reading its own service and IAM policy (no allUsers).
 gcloud run services add-iam-policy-binding memstore-engine --project "$P" --region "$R" --member "serviceAccount:$SA" --role roles/run.viewer >/dev/null
-# Tokens with their signature intact (service accounts, BigQuery) must be minted for one of the service's URLs.
-AUD=$(gcloud run services describe memstore-engine --project "$P" --region "$R" --format=json |
-  python3 -c "import json,sys;print(','.join(json.loads(json.load(sys.stdin)['metadata']['annotations']['run.googleapis.com/urls'])))")
-gcloud run services update memstore-engine --project "$P" --region "$R" --quiet \
-  --update-env-vars "^@^MEMSTORE_CALLER_IDENTITY=google@MEMSTORE_ID_AUDIENCE=$AUD"
+# Tokens with their signature intact (service accounts, BigQuery) must be minted for one of the service's URLs,
+# which the engine reads from its own service.
+gcloud run services update memstore-engine --project "$P" --region "$R" --quiet --update-env-vars MEMSTORE_CALLER_IDENTITY=google
 bq query --project_id "$P" --use_legacy_sql=false "CREATE OR REPLACE FUNCTION \`$P.memstore_api._whoami\`()
   RETURNS STRING REMOTE WITH CONNECTION \`$P.$R.memstore\` OPTIONS (endpoint = '$U/whoami')"
 BQ_ID=$(bq query --project_id "$P" --use_legacy_sql=false --format=csv "SELECT memstore_api._whoami()" | tail -1)

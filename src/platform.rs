@@ -253,10 +253,11 @@ fn metadata_token() -> Result<String> {
         .context("no access_token from the metadata server")
 }
 
-/// Whether this Cloud Run service still makes Cloud Run IAM verify every caller's token: no `allUsers` invoker
-/// and the invoker check not disabled. Only then may a signature-stripped token be believed.
+/// Whether this Cloud Run service still makes Cloud Run IAM verify every caller's token (no `allUsers` invoker,
+/// the invoker check not disabled; only then may a signature-stripped token be believed), and the service's
+/// URLs, the audiences its callers' tokens are minted for.
 /// Needs `run.services.get` and `run.services.getIamPolicy` on the service (roles/run.viewer).
-pub async fn cloud_run_verifies_callers() -> Result<bool> {
+pub async fn cloud_run_verifies_callers() -> Result<(bool, Vec<String>)> {
     let service = env("K_SERVICE")?;
     // "projects/<number>/regions/<region>"
     let region = metadata("instance/region")?
@@ -289,7 +290,14 @@ pub async fn cloud_run_verifies_callers() -> Result<bool> {
                     .flatten()
                     .any(|m| m == "allUsers")
         });
-    Ok(svc["invokerIamDisabled"] != true && !public)
+    let urls = svc["urls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u.as_str())
+        .map(|u| u.trim_end_matches('/').to_string())
+        .collect();
+    Ok((svc["invokerIamDisabled"] != true && !public, urls))
 }
 
 /// Google: who an ID token belongs to: its verified email if it has one (BigQuery's service agent sends tokens
