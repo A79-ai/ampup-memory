@@ -303,8 +303,10 @@ async fn handle(
         Identity::Google { .. } => req
             .headers()
             .get(hyper::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
-            .map(String::from),
+            .and_then(|v| v.to_str().ok()?.split_once(' '))
+            // Cloud Run lower-cases the scheme ("bearer").
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, t)| t.trim().to_string()),
         _ => req
             .headers()
             .get("sf-context-current-user-token")

@@ -37,6 +37,10 @@ gcloud run deploy memstore-engine --project "$P" --region "$R" --image "$I" --se
 bq mk --connection --project_id "$P" --location "$R" --connection_type CLOUD_RESOURCE memstore || true
 CSA=$(bq show --connection --format=json "$P.$R.memstore" | python3 -c "import json,sys;print(json.load(sys.stdin)['cloudResource']['serviceAccountId'])")
 gcloud run services add-iam-policy-binding memstore-engine --project "$P" --region "$R" --member "serviceAccount:$CSA" --role roles/run.invoker
+# Each request runs as its caller: the Google identity in its ID token, or for BigQuery's calls (made as the
+# connection's service account) the user whose query made them.
+gcloud run services update memstore-engine --project "$P" --region "$R" --quiet \
+  --update-env-vars "MEMSTORE_CALLER_IDENTITY=google,MEMSTORE_BIGQUERY_CALLER=$CSA"
 gcloud projects add-iam-policy-binding "$P" --member "serviceAccount:$CSA" --role roles/aiplatform.user --condition=None
 bq mk --dataset --location "$R" "$P:memstore_api" || true
 U=$(gcloud run services describe memstore-engine --project "$P" --region "$R" --format='value(status.url)')
@@ -90,4 +94,5 @@ Ask:        CALL memstore_api.ask('Who owns X?', TRUE);   -- FALSE = facts only
 Search:     SELECT memstore_api.search('who owns X', 10);
 Backfill:   gcloud run jobs execute memstore-load --region $R --args=backfill-quotes,org --wait
 MCP:        $U/mcp, with an identity token of a principal holding roles/run.invoker on memstore-engine
+Access:     each caller sees memories whose ACL names them (user:<email>), the default group, or *
 EOF

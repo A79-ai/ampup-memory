@@ -244,23 +244,38 @@ fn metadata_token() -> Result<String> {
         .context("no access_token from the metadata server")
 }
 
-/// Google: the verified email of an ID token. Cloud Run IAM has already checked it; tokeninfo has Google
-/// confirm the signature too, and with `MEMSTORE_ID_AUDIENCE` set the token must be minted for this service,
-/// so a token for some other app can't be replayed here even if the service is opened up.
-/// ponytail: one Google round trip per new token (cached by the caller); verify against Google's JWKS
-/// locally if that ever shows up in latency.
+/// Google: the verified email of an ID token. Cloud Run IAM verifies the token before the request arrives and
+/// then replaces its signature with `SIGNATURE_REMOVED_BY_GOOGLE`; such a token's claims are read as they are.
+/// That trusts Cloud Run IAM, so a google-identity engine must never allow unauthenticated invocations.
+/// Any other token (signature intact) is checked by Google's tokeninfo.
 pub async fn google_caller(id_token: &str) -> Result<String> {
-    let resp = reqwest::Client::new()
-        .post("https://oauth2.googleapis.com/tokeninfo")
-        .form(&[("id_token", id_token)])
-        .send()
-        .await?;
-    let status = resp.status();
-    let claims: serde_json::Value = resp.json().await.unwrap_or_default();
-    anyhow::ensure!(status.is_success(), "tokeninfo: HTTP {status}");
-    if let Ok(aud) = std::env::var("MEMSTORE_ID_AUDIENCE") {
-        anyhow::ensure!(claims["aud"] == aud.as_str(), "token minted for another audience");
-    }
+    let claims: serde_json::Value = match id_token.split('.').collect::<Vec<_>>()[..] {
+        [_, payload, "SIGNATURE_REMOVED_BY_GOOGLE"] => {
+            use base64::Engine;
+            let claims: serde_json::Value = serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('='))?,
+            )?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            anyhow::ensure!(claims["exp"].as_u64().is_some_and(|e| e > now), "expired token");
+            anyhow::ensure!(
+                matches!(claims["iss"].as_str(), Some("https://accounts.google.com" | "accounts.google.com")),
+                "token not issued by Google"
+            );
+            claims
+        }
+        _ => {
+            let resp = reqwest::Client::new()
+                .post("https://oauth2.googleapis.com/tokeninfo")
+                .form(&[("id_token", id_token)])
+                .send()
+                .await?;
+            let status = resp.status();
+            anyhow::ensure!(status.is_success(), "tokeninfo: HTTP {status}");
+            resp.json().await?
+        }
+    };
     anyhow::ensure!(
         claims["email_verified"] == "true" || claims["email_verified"] == true,
         "token has no verified email"
@@ -367,7 +382,27 @@ fn env(k: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::databricks_props;
+    use super::{databricks_props, google_caller};
+
+    fn stripped(claims: serde_json::Value) -> String {
+        use base64::Engine;
+        let b = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+        format!("{}.{}.SIGNATURE_REMOVED_BY_GOOGLE", b(b"{}"), b(claims.to_string().as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn cloud_run_verified_tokens_name_their_email_and_fail_closed() {
+        let ok = |exp| serde_json::json!({"iss": "https://accounts.google.com", "exp": exp,
+                                          "email": "ana@x.com", "email_verified": true});
+        assert_eq!(google_caller(&stripped(ok(u64::MAX / 2))).await.unwrap(), "ana@x.com");
+        assert!(google_caller(&stripped(ok(1))).await.is_err(), "expired");
+        let mut other = ok(u64::MAX / 2);
+        other["iss"] = "https://evil.example".into();
+        assert!(google_caller(&stripped(other)).await.is_err(), "foreign issuer");
+        let mut unverified = ok(u64::MAX / 2);
+        unverified["email_verified"] = false.into();
+        assert!(google_caller(&stripped(unverified)).await.is_err(), "unverified email");
+    }
 
     #[test]
     fn databricks_props_prefer_a_service_principal_and_point_at_unity_catalog() {
