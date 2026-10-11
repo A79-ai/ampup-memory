@@ -244,6 +244,69 @@ fn metadata_token() -> Result<String> {
         .context("no access_token from the metadata server")
 }
 
+/// Google: the verified email of an ID token. Cloud Run IAM has already checked it; tokeninfo has Google
+/// confirm the signature too, and with `MEMSTORE_ID_AUDIENCE` set the token must be minted for this service,
+/// so a token for some other app can't be replayed here even if the service is opened up.
+/// ponytail: one Google round trip per new token (cached by the caller); verify against Google's JWKS
+/// locally if that ever shows up in latency.
+pub async fn google_caller(id_token: &str) -> Result<String> {
+    let resp = reqwest::Client::new()
+        .post("https://oauth2.googleapis.com/tokeninfo")
+        .form(&[("id_token", id_token)])
+        .send()
+        .await?;
+    let status = resp.status();
+    let claims: serde_json::Value = resp.json().await.unwrap_or_default();
+    anyhow::ensure!(status.is_success(), "tokeninfo: HTTP {status}");
+    if let Ok(aud) = std::env::var("MEMSTORE_ID_AUDIENCE") {
+        anyhow::ensure!(claims["aud"] == aud.as_str(), "token minted for another audience");
+    }
+    anyhow::ensure!(
+        claims["email_verified"] == "true" || claims["email_verified"] == true,
+        "token has no verified email"
+    );
+    claims["email"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .map(String::from)
+        .ok_or_else(|| anyhow::anyhow!("token has no email"))
+}
+
+/// Google: the groups (direct and nested) a user belongs to, as `group:<group email>` entries. Needs the
+/// Cloud Identity API and, in the Workspace admin console, the Groups Reader role for the engine's service
+/// account; without it the lookup fails and the caller gets no groups (fewer rights, never more).
+/// ponytail: first page only (500 groups); follow nextPageToken if a user ever has more.
+pub async fn google_groups(email: &str) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !email.contains('\'') && !email.contains('\\'),
+        "unexpected character in email"
+    );
+    let resp = reqwest::Client::new()
+        .get("https://cloudidentity.googleapis.com/v1/groups/-/memberships:searchTransitiveGroups")
+        .query(&[
+            (
+                "query",
+                format!(
+                    "member_key_id == '{email}' && 'cloudidentity.googleapis.com/groups.discussion_forum' in labels"
+                ),
+            ),
+            ("pageSize", "500".into()),
+        ])
+        .bearer_auth(metadata_token()?)
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    anyhow::ensure!(status.is_success(), "Cloud Identity: HTTP {status} {}", body["error"]["message"]);
+    Ok(body["memberships"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["groupKey"]["id"].as_str())
+        .map(|g| format!("group:{}", g.to_lowercase()))
+        .collect())
+}
+
 /// Inside Snowpark Container Services with `executeAsCaller`: who the caller is, as Snowflake says when the
 /// service connects with `<service token>.<Sf-Context-Current-User-Token>` (SQL API, internal host). Snowflake
 /// validates that token, so unlike the plain `Sf-Context-Current-User` header it can't be forged.

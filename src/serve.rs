@@ -36,11 +36,22 @@ struct State {
     /// public port that's whoever Snowflake's caller token proves (executeAsCaller); requests without one
     /// are refused. On the internal port (`MEMSTORE_FN_PORT`, reached only by the app's own service
     /// functions) the app's wrappers pass the identity, with `fn_secret` to prove the call is theirs.
-    /// Unset: one fixed principal with `groups`, as before (GCP, where Cloud Run IAM gates the service).
-    snowflake_callers: bool,
+    /// `MEMSTORE_CALLER_IDENTITY=google` (Cloud Run): each request runs as the Google identity in its ID token,
+    /// which Cloud Run IAM has already checked and Google's tokeninfo confirms. A token of the BigQuery
+    /// connection's service account (`MEMSTORE_BIGQUERY_CALLER`) instead runs as the request's `sessionUser`, the
+    /// user whose query called the remote function.
+    /// Unset: one fixed principal with `groups`, as before.
+    identity: Identity,
     fn_secret: Option<String>,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
+}
+
+#[derive(PartialEq)]
+enum Identity {
+    Fixed,
+    Snowflake,
+    Google { bigquery: Option<String> },
 }
 
 /// Caller tokens are valid for about two minutes; a cached identity never outlives that.
@@ -49,8 +60,15 @@ const CALLER_TTL: Duration = Duration::from_secs(110);
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
     let store = Store::new(platform::catalog_from_env().await?);
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
-    let snowflake_callers =
-        std::env::var("MEMSTORE_CALLER_IDENTITY").is_ok_and(|v| v == "snowflake");
+    let identity = match std::env::var("MEMSTORE_CALLER_IDENTITY").as_deref() {
+        Ok("snowflake") => Identity::Snowflake,
+        Ok("google") => Identity::Google {
+            bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
+        },
+        Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
+        Err(_) => Identity::Fixed,
+    };
+    let snowflake_callers = identity == Identity::Snowflake;
     let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
         .ok()
         .filter(|s| s.len() >= 16);
@@ -62,7 +80,7 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
-        snowflake_callers,
+        identity,
         fn_secret,
         callers: Default::default(),
     });
@@ -119,14 +137,18 @@ async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Res
 }
 
 /// The principal for a request on the public port.
-async fn request_principal(state: &State, caller_token: Option<&str>) -> Result<Principal> {
+async fn request_principal(
+    state: &State,
+    caller_token: Option<&str>,
+    session_user: Option<&str>,
+) -> Result<Principal> {
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
-    if !state.snowflake_callers {
+    if state.identity == Identity::Fixed {
         return Ok(Principal::new(SERVICE_PRINCIPAL, &groups));
     }
     // Fail closed: no token, or a lookup that fails, is no access.
     let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
-    let key: String = sha2::Sha256::digest(token.as_bytes())
+    let key: String = sha2::Sha256::digest(format!("{token}\0{}", session_user.unwrap_or("")))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -135,10 +157,32 @@ async fn request_principal(state: &State, caller_token: Option<&str>) -> Result<
     {
         return Ok(p.clone());
     }
-    let store = state.store.read().unwrap().clone();
-    let candidates = store.acl_roles(&state.scope).await?;
-    let (user, held) = platform::snowflake_caller(token, &candidates).await?;
-    let p = principal_of(state, &user, &held);
+    let p = match &state.identity {
+        Identity::Google { bigquery } => {
+            let email = platform::google_caller(token).await?;
+            // Only BigQuery's own service account may say which user it calls for.
+            let user = if bigquery.as_deref() == Some(email.as_str()) {
+                session_user
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("BigQuery call without sessionUser"))?
+                    .to_string()
+            } else {
+                email
+            };
+            let mut p = principal_of(state, &user, &[]);
+            match platform::google_groups(&user).await {
+                Ok(groups) => p.groups.extend(groups),
+                Err(e) => eprintln!("groups of {user} unavailable (no group access): {e:#}"),
+            }
+            p
+        }
+        _ => {
+            let store = state.store.read().unwrap().clone();
+            let candidates = store.acl_roles(&state.scope).await?;
+            let (user, held) = platform::snowflake_caller(token, &candidates).await?;
+            principal_of(state, &user, &held)
+        }
+    };
     let mut cache = state.callers.lock().unwrap();
     cache.retain(|_, (at, _)| at.elapsed() < CALLER_TTL);
     cache.insert(key, (std::time::Instant::now(), p.clone()));
@@ -255,11 +299,18 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
-    let caller_token = req
-        .headers()
-        .get("sf-context-current-user-token")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
+    let caller_token = match state.identity {
+        Identity::Google { .. } => req
+            .headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
+            .map(String::from),
+        _ => req
+            .headers()
+            .get("sf-context-current-user-token")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
+    };
     if req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
@@ -293,7 +344,10 @@ async fn handle(
     let who = if internal {
         None
     } else {
-        match request_principal(&state, caller_token.as_deref()).await {
+        let session_user = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v["sessionUser"].as_str().map(String::from));
+        match request_principal(&state, caller_token.as_deref(), session_user.as_deref()).await {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
