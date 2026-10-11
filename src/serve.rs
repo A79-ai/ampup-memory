@@ -48,6 +48,11 @@ struct State {
     cloud_run_verifies: std::sync::atomic::AtomicBool,
     /// Google identity: this service's own URLs, read with that check; tokens minted for them are ours.
     service_urls: RwLock<Vec<String>>,
+    /// Google identity without `MEMSTORE_BIGQUERY_CALLER`: BigQuery's service agent's subject id, learned at start
+    /// by calling `MEMSTORE_WHOAMI_FUNCTION` (a remote function on `/whoami`) with `whoami_nonce`, a secret only
+    /// this process knows; only the request carrying it teaches the id.
+    learned_bigquery: RwLock<Option<String>>,
+    whoami_nonce: String,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
 }
@@ -111,6 +116,8 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         fn_secret,
         cloud_run_verifies: Default::default(),
         service_urls: Default::default(),
+        learned_bigquery: Default::default(),
+        whoami_nonce: uuid::Uuid::new_v4().to_string(),
         callers: Default::default(),
     });
     let bg = state.clone();
@@ -198,6 +205,9 @@ async fn request_principal(
             .await?;
             // Only BigQuery's own service agent (known by its subject id: its tokens carry no email) may say
             // which user it calls for; anyone else is their verified email.
+            let bigquery = bigquery
+                .clone()
+                .or_else(|| state.learned_bigquery.read().unwrap().clone());
             let user = if bigquery.as_deref() == Some(sub.as_str()) {
                 session_user
                     .filter(|u| !u.is_empty())
@@ -296,6 +306,16 @@ async fn refresh(state: &State) -> Result<()> {
         state
             .cloud_run_verifies
             .store(ok, std::sync::atomic::Ordering::Relaxed);
+        let unknown = matches!(&state.identity, Identity::Google { bigquery: None, .. })
+            && state.learned_bigquery.read().unwrap().is_none();
+        if let (true, true, Some(f)) = (ok, unknown, whoami_function()) {
+            // BigQuery calls /whoami as its service agent, with the nonce; the handler records who that is.
+            let sql = format!("SELECT `{f}`(@nonce)");
+            let nonce = json!(state.whoami_nonce);
+            if let Err(e) = platform::bigquery_dml(&sql, &[("nonce", "STRING", nonce)]).await {
+                eprintln!("can't learn BigQuery's caller id yet (SQL callers refused): {e:#}");
+            }
+        }
     }
     let store = Store::new(platform::catalog_from_env().await?);
     search::update(&store, &state.scope).await?;
@@ -357,19 +377,36 @@ async fn handle(
             .cloud_run_verifies
             .load(std::sync::atomic::Ordering::Relaxed);
         let audiences = state.audiences();
-        return Ok(
-            match token.map(|t| async move { platform::google_caller(&t, trust, &audiences).await })
-            {
-                Some(f) => match f.await {
-                    Ok((_, sub)) => reply(StatusCode::OK, json!({"replies": [sub]})),
-                    Err(e) => {
-                        eprintln!("whoami refused: {e:#}");
-                        reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
-                    }
-                },
-                None => reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})),
-            },
-        );
+        let body = http_body_util::Limited::new(req.into_body(), 64 << 10)
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .unwrap_or_default();
+        let calls = serde_json::from_slice::<Value>(&body).unwrap_or_default()["calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let who = match token {
+            Some(t) => platform::google_caller(&t, trust, &audiences).await,
+            None => Err(anyhow::anyhow!("no token")),
+        };
+        return Ok(match who {
+            Ok((_, sub)) => {
+                if calls
+                    .iter()
+                    .any(|c| c[0].as_str() == Some(state.whoami_nonce.as_str()))
+                {
+                    eprintln!("learned BigQuery's caller id {sub}");
+                    *state.learned_bigquery.write().unwrap() = Some(sub.clone());
+                }
+                let n = calls.len().max(1);
+                reply(StatusCode::OK, json!({"replies": vec![sub; n]}))
+            }
+            Err(e) => {
+                eprintln!("whoami refused: {e:#}");
+                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+            }
+        });
     }
     let acl_roles = internal && path == "/acl_roles";
     if path != "/search" && path != "/episode" && path != "/mcp" && !acl_roles {
@@ -687,6 +724,16 @@ impl std::fmt::Display for ToolError {
     }
 }
 impl std::error::Error for ToolError {}
+
+/// `MEMSTORE_WHOAMI_FUNCTION`: `project.dataset.function`, a BigQuery remote function (one STRING argument) on
+/// this service's `/whoami`.
+fn whoami_function() -> Option<String> {
+    std::env::var("MEMSTORE_WHOAMI_FUNCTION").ok().filter(|t| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    })
+}
 
 /// `MEMSTORE_INBOX_TABLE` (GCP: `project.dataset.table` of the BigQuery inbox) turns on `remember_memory`.
 fn inbox_table() -> Option<String> {
