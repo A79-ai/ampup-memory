@@ -48,11 +48,12 @@ struct State {
     cloud_run_verifies: std::sync::atomic::AtomicBool,
     /// Google identity: this service's own URLs, read with that check; tokens minted for them are ours.
     service_urls: RwLock<Vec<String>>,
-    /// Google identity without `MEMSTORE_BIGQUERY_CALLER`: BigQuery's service agent's subject id, learned at start
-    /// by calling `MEMSTORE_WHOAMI_FUNCTION` (a remote function on `/whoami`) with `whoami_nonce`, a secret only
-    /// this process knows; only the request carrying it teaches the id.
+    /// Google identity without `MEMSTORE_BIGQUERY_CALLER`: BigQuery's service agent's subject id, learned once by
+    /// calling `MEMSTORE_WHOAMI_FUNCTION` (a remote function on `/whoami`) with a fresh nonce. The nonce shows in
+    /// BigQuery's job history, so it only counts while that one query runs (`learning`), only from a token without
+    /// an email (as BigQuery's are), and only if exactly one subject presented it; otherwise nothing is learned.
     learned_bigquery: RwLock<Option<String>>,
-    whoami_nonce: String,
+    learning: std::sync::Mutex<Option<(String, Vec<String>)>>,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
 }
@@ -117,7 +118,7 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         cloud_run_verifies: Default::default(),
         service_urls: Default::default(),
         learned_bigquery: Default::default(),
-        whoami_nonce: uuid::Uuid::new_v4().to_string(),
+        learning: Default::default(),
         callers: Default::default(),
     });
     let bg = state.clone();
@@ -309,11 +310,24 @@ async fn refresh(state: &State) -> Result<()> {
         let unknown = matches!(&state.identity, Identity::Google { bigquery: None, .. })
             && state.learned_bigquery.read().unwrap().is_none();
         if let (true, true, Some(f)) = (ok, unknown, whoami_function()) {
-            // BigQuery calls /whoami as its service agent, with the nonce; the handler records who that is.
+            // BigQuery calls /whoami as its service agent, with the nonce; the handler collects who presented it.
+            let nonce = uuid::Uuid::new_v4().to_string();
+            *state.learning.lock().unwrap() = Some((nonce.clone(), vec![]));
             let sql = format!("SELECT `{f}`(@nonce)");
-            let nonce = json!(state.whoami_nonce);
-            if let Err(e) = platform::bigquery_dml(&sql, &[("nonce", "STRING", nonce)]).await {
-                eprintln!("can't learn BigQuery's caller id yet (SQL callers refused): {e:#}");
+            let ran = platform::bigquery_dml(&sql, &[("nonce", "STRING", json!(nonce))]).await;
+            let (_, subs) = state.learning.lock().unwrap().take().unwrap_or_default();
+            match (ran, subs.as_slice()) {
+                (Ok(()), [sub]) => {
+                    eprintln!("learned BigQuery's caller id {sub}");
+                    *state.learned_bigquery.write().unwrap() = Some(sub.clone());
+                }
+                (Ok(()), _) => eprintln!(
+                    "whoami: {} callers presented the nonce; not learning (SQL callers refused)",
+                    subs.len()
+                ),
+                (Err(e), _) => {
+                    eprintln!("can't learn BigQuery's caller id yet (SQL callers refused): {e:#}")
+                }
             }
         }
     }
@@ -391,13 +405,13 @@ async fn handle(
             None => Err(anyhow::anyhow!("no token")),
         };
         return Ok(match who {
-            Ok((_, sub)) => {
-                if calls
-                    .iter()
-                    .any(|c| c[0].as_str() == Some(state.whoami_nonce.as_str()))
+            Ok((email, sub)) => {
+                if let Some((nonce, subs)) = state.learning.lock().unwrap().as_mut()
+                    && email.is_none()
+                    && calls.iter().any(|c| c[0].as_str() == Some(nonce.as_str()))
+                    && !subs.contains(&sub)
                 {
-                    eprintln!("learned BigQuery's caller id {sub}");
-                    *state.learned_bigquery.write().unwrap() = Some(sub.clone());
+                    subs.push(sub.clone());
                 }
                 let n = calls.len().max(1);
                 reply(StatusCode::OK, json!({"replies": vec![sub; n]}))
