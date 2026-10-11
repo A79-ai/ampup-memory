@@ -293,56 +293,40 @@ pub async fn cloud_run_verifies_callers() -> Result<bool> {
 }
 
 /// Google: who an ID token belongs to: its verified email if it has one (BigQuery's service agent sends tokens
-/// without), and its numeric subject id. Cloud Run IAM verifies the token before the request arrives and
-/// then replaces its signature with `SIGNATURE_REMOVED_BY_GOOGLE`; such a token's claims are read as they are.
-/// That trusts Cloud Run IAM, so the caller passes `trust_stripped` only while `cloud_run_verifies_callers`
-/// holds; otherwise anyone could hand-make such a token. Any other token (signature intact) is checked by
-/// Google's tokeninfo.
-/// No audience check: Cloud Run IAM decides who may call, and it admits user tokens minted for their own
-/// client (gcloud's, Claude's), so an audience allowlist would lock out user MCP clients.
-pub async fn google_caller(
-    id_token: &str,
-    trust_stripped: bool,
-) -> Result<(Option<String>, String)> {
-    let claims: serde_json::Value = match id_token.split('.').collect::<Vec<_>>()[..] {
-        [_, _, "SIGNATURE_REMOVED_BY_GOOGLE"] if !trust_stripped => {
-            anyhow::bail!(
-                "signature-stripped token, but Cloud Run IAM isn't confirmed to verify callers"
-            )
-        }
-        [_, payload, "SIGNATURE_REMOVED_BY_GOOGLE"] => {
-            use base64::Engine;
-            let claims: serde_json::Value = serde_json::from_slice(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(payload.trim_end_matches('='))?,
-            )?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            anyhow::ensure!(
-                claims["exp"].as_u64().is_some_and(|e| e > now),
-                "expired token"
-            );
-            anyhow::ensure!(
-                matches!(
-                    claims["iss"].as_str(),
-                    Some("https://accounts.google.com" | "accounts.google.com")
-                ),
-                "token not issued by Google"
-            );
-            claims
-        }
-        _ => {
-            let resp = reqwest::Client::new()
-                .post("https://oauth2.googleapis.com/tokeninfo")
-                .form(&[("id_token", id_token)])
-                .send()
-                .await?;
-            let status = resp.status();
-            anyhow::ensure!(status.is_success(), "tokeninfo: HTTP {status}");
-            resp.json().await?
-        }
+/// without), and its numeric subject id. Cloud Run IAM verifies the token before the request arrives and then
+/// replaces its signature with `SIGNATURE_REMOVED_BY_GOOGLE`, so the claims are read as they are. That trusts
+/// Cloud Run IAM: the caller passes `iam_verified` only while `cloud_run_verifies_callers` holds, and nothing
+/// else is accepted. A token with its signature intact never passed Cloud Run IAM, and checking it ourselves
+/// would let a user's token minted for some other app be replayed here.
+/// No audience check: Cloud Run IAM decides who may call, and it admits user tokens minted for their own client
+/// (gcloud's, Claude's), so an allowlist would lock out user MCP clients.
+pub async fn google_caller(id_token: &str, iam_verified: bool) -> Result<(Option<String>, String)> {
+    anyhow::ensure!(
+        iam_verified,
+        "Cloud Run IAM isn't confirmed to verify callers"
+    );
+    let [_, payload, "SIGNATURE_REMOVED_BY_GOOGLE"] = id_token.split('.').collect::<Vec<_>>()[..]
+    else {
+        anyhow::bail!("token didn't come through Cloud Run IAM");
     };
+    use base64::Engine;
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('='))?,
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    anyhow::ensure!(
+        claims["exp"].as_u64().is_some_and(|e| e > now),
+        "expired token"
+    );
+    anyhow::ensure!(
+        matches!(
+            claims["iss"].as_str(),
+            Some("https://accounts.google.com" | "accounts.google.com")
+        ),
+        "token not issued by Google"
+    );
     let verified = claims["email_verified"] == "true" || claims["email_verified"] == true;
     let email = claims["email"]
         .as_str()
