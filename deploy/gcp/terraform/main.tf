@@ -137,12 +137,14 @@ resource "google_project_iam_member" "conn_vertex" {
   member  = "serviceAccount:${google_bigquery_connection.conn.cloud_resource[0].service_account_id}"
 }
 
-resource "google_bigquery_connection_iam_member" "ingest" {
+# ingest calls Gemini through it; the engine calls its own _whoami through it.
+resource "google_bigquery_connection_iam_member" "users" {
+  for_each      = { engine = google_service_account.engine.email, ingest = google_service_account.ingest.email }
   project       = local.p
   location      = local.r
   connection_id = google_bigquery_connection.conn.connection_id
   role          = "roles/bigquery.connectionUser"
-  member        = "serviceAccount:${google_service_account.ingest.email}"
+  member        = "serviceAccount:${each.value}"
 }
 
 resource "google_bigquery_dataset" "api" {
@@ -286,7 +288,7 @@ resource "google_cloud_run_v2_service" "engine" {
       }
     }
   }
-  depends_on = [google_biglake_iceberg_catalog.catalog, google_storage_bucket_iam_member.data]
+  depends_on = [google_biglake_iceberg_catalog.catalog, google_storage_bucket_iam_member.data, google_project_iam_member.engine]
 }
 
 # Callers: BigQuery's connection (for SQL); people and agents are granted run.invoker by the customer.
