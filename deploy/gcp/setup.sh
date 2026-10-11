@@ -63,7 +63,8 @@ gcloud run services update memstore-engine --project "$P" --region "$R" --quiet 
 # SQL surface: the inbox, remember() and ask() (deploy/gcp/sql; Terraform uses the same files).
 MODEL=${MEMSTORE_ANSWER_MODEL:-gemini-2.5-flash}
 for f in inbox remember ask; do
-  sed -e "s/\${PROJECT}/$P/g" -e "s/\${REGION}/$R/g" -e "s/\${MODEL}/$MODEL/g" "$(dirname "$0")/sql/$f.sql" |
+  sed -e "s/\${PROJECT}/$P/g" -e "s/\${DATASET}/memstore_api/g" -e "s/\${CONNECTION}/$R.memstore/g" -e "s/\${MODEL}/$MODEL/g" \
+    "$(dirname "$0")/sql/$f.sql" |
     bq query --project_id "$P" --location "$R" --use_legacy_sql=false --quiet  # stdin: the files open with comments
 done
 # MCP remember_memory and ask_memory: the engine writes the inbox and calls Gemini as its own service account.

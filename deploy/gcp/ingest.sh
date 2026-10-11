@@ -14,16 +14,20 @@ R=${GCP_REGION:-us-central1}
 B=${GCS_BUCKET:-memstore-corpus-example}
 MODEL=${1:-gemini-2.5-flash}
 DEFAULT_ACL=${MEMSTORE_DEFAULT_ACL:-}
+DS=${MEMSTORE_DATASET:-memstore_api}            # several installs can share a project
+CONN=${MEMSTORE_CONNECTION:-$R.memstore}
+LOAD_JOB=${MEMSTORE_LOAD_JOB:-memstore-load}
+[[ $DS =~ ^[A-Za-z0-9_]+$ && $CONN =~ ^[a-z0-9-]+\.[A-Za-z0-9_-]+$ && $LOAD_JOB =~ ^[a-z0-9-]+$ ]] || { echo "bad dataset, connection or job name"; exit 1; }
 [[ -z $DEFAULT_ACL || $DEFAULT_ACL =~ ^(\*|(user|group):[A-Za-z0-9_.@-]+)$ ]] || { echo "bad MEMSTORE_DEFAULT_ACL"; exit 1; }
 [[ $MODEL =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "bad model name"; exit 1; }
 CUTOFF=$(date -u +%Y-%m-%dT%H:%M:%S)
 BATCH=batch_$(date -u +%Y%m%d%H%M%S)_$RANDOM
 q() { bq query --project_id "$P" --location "$R" --use_legacy_sql=false --quiet "$@"; }
 
-q 'CREATE TABLE IF NOT EXISTS memstore_api.inbox (source STRING, body STRING, occurred_at TIMESTAMP,
-     added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP(), acl ARRAY<STRING>)'
-q 'ALTER TABLE memstore_api.inbox ADD COLUMN IF NOT EXISTS acl ARRAY<STRING>'
-n=$(q --format=csv "SELECT COUNT(*) FROM memstore_api.inbox WHERE added_at <= '$CUTOFF'" | tail -1)
+q "CREATE TABLE IF NOT EXISTS $DS.inbox (source STRING, body STRING, occurred_at TIMESTAMP,
+     added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP(), acl ARRAY<STRING>)"
+q "ALTER TABLE $DS.inbox ADD COLUMN IF NOT EXISTS acl ARRAY<STRING>"
+n=$(q --format=csv "SELECT COUNT(*) FROM $DS.inbox WHERE added_at <= '$CUTOFF'" | tail -1)
 [ "$n" = 0 ] && { echo "nothing queued"; exit 0; }
 
 q "
@@ -31,7 +35,7 @@ CREATE TEMP TABLE batch AS
 WITH queued AS (
   SELECT TO_HEX(SHA256(body)) AS eid, source, body, occurred_at, added_at,
          IF(ARRAY_LENGTH(acl) > 0, acl, IF('$DEFAULT_ACL' = '', [], ['$DEFAULT_ACL'])) AS eff
-  FROM memstore_api.inbox WHERE added_at <= '$CUTOFF'),
+  FROM $DS.inbox WHERE added_at <= '$CUTOFF'),
 acls AS (  -- union of valid entries per episode; episodes with none are left out (fail closed)
   SELECT eid, ARRAY_AGG(DISTINCT a) AS acl FROM queued, UNNEST(eff) AS a
   WHERE REGEXP_CONTAINS(a, r'^(\*|(user|group):[A-Za-z0-9_.@-]+)$') GROUP BY eid)
@@ -52,7 +56,7 @@ SELECT eid, body, occ, AI.GENERATE(CONCAT(
   '- feature = the short name of the thing the fact is about.\n\n',
   'Reply with JSON only: {\"rows\": [{\"kind\": str, \"feature\": str, \"value\": str, \"quote\": str}]}. ',
   'Return {\"rows\": []} when there is nothing.\n\nText:\n', body),
-  connection_id => '$R.memstore', endpoint => '$MODEL').result AS reply
+  connection_id => '$CONN', endpoint => '$MODEL').result AS reply
 FROM batch;
 
 CREATE TEMP TABLE facts AS
@@ -75,9 +79,9 @@ EXPORT DATA OPTIONS (uri = 'gs://$B/_corpora/$BATCH/facts-*.json', format = 'JSO
 SELECT * FROM facts;
 SELECT (SELECT COUNT(*) FROM batch) AS episodes, (SELECT COUNT(*) FROM facts) AS facts;
 "
-gcloud run jobs execute memstore-load --project "$P" --region "$R" --args="load,/data/_corpora/$BATCH,1000" --wait --quiet
+gcloud run jobs execute "$LOAD_JOB" --project "$P" --region "$R" --args="load,/data/_corpora/$BATCH,1000" --wait --quiet
 # Rows skipped for having no ACL stay queued (and visible here) until someone gives them one.
-q "DELETE FROM memstore_api.inbox WHERE added_at <= '$CUTOFF' AND ARRAY_LENGTH(ARRAY(
+q "DELETE FROM $DS.inbox WHERE added_at <= '$CUTOFF' AND ARRAY_LENGTH(ARRAY(
      SELECT a FROM UNNEST(IF(ARRAY_LENGTH(acl) > 0, acl, IF('$DEFAULT_ACL' = '', [], ['$DEFAULT_ACL']))) AS a
      WHERE REGEXP_CONTAINS(a, r'^(\\*|(user|group):[A-Za-z0-9_.@-]+)$'))) > 0"
 gcloud storage rm -r "gs://$B/_corpora/$BATCH" --quiet
