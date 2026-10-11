@@ -293,40 +293,68 @@ pub async fn cloud_run_verifies_callers() -> Result<bool> {
 }
 
 /// Google: who an ID token belongs to: its verified email if it has one (BigQuery's service agent sends tokens
-/// without), and its numeric subject id. Cloud Run IAM verifies the token before the request arrives and then
-/// replaces its signature with `SIGNATURE_REMOVED_BY_GOOGLE`, so the claims are read as they are. That trusts
-/// Cloud Run IAM: the caller passes `iam_verified` only while `cloud_run_verifies_callers` holds, and nothing
-/// else is accepted. A token with its signature intact never passed Cloud Run IAM, and checking it ourselves
-/// would let a user's token minted for some other app be replayed here.
-/// No audience check: Cloud Run IAM decides who may call, and it admits user tokens minted for their own client
-/// (gcloud's, Claude's), so an allowlist would lock out user MCP clients.
-pub async fn google_caller(id_token: &str, iam_verified: bool) -> Result<(Option<String>, String)> {
-    anyhow::ensure!(
-        iam_verified,
-        "Cloud Run IAM isn't confirmed to verify callers"
-    );
-    let [_, payload, "SIGNATURE_REMOVED_BY_GOOGLE"] = id_token.split('.').collect::<Vec<_>>()[..]
-    else {
-        anyhow::bail!("token didn't come through Cloud Run IAM");
+/// without), and its numeric subject id. Two shapes arrive through Cloud Run IAM:
+/// - Signature replaced with `SIGNATURE_REMOVED_BY_GOOGLE` (user tokens): Cloud Run verified it, so the claims are
+///   read as they are. That trusts Cloud Run IAM, so it's allowed only while `iam_verified` (the caller passes
+///   what `cloud_run_verifies_callers` last said); otherwise anyone could hand-make one.
+/// - Signature intact (service accounts, BigQuery): Google's tokeninfo checks it, and it must be minted for this
+///   service (`audiences`, from `MEMSTORE_ID_AUDIENCE`), so a token issued for some other app can't be replayed.
+/// User tokens carry their own client's audience (gcloud's, Claude's), which is why the stripped shape has no
+/// audience check: Cloud Run IAM has already decided they may call.
+pub async fn google_caller(
+    id_token: &str,
+    iam_verified: bool,
+    audiences: &[String],
+) -> Result<(Option<String>, String)> {
+    let claims: serde_json::Value = match id_token.split('.').collect::<Vec<_>>()[..] {
+        [_, payload, "SIGNATURE_REMOVED_BY_GOOGLE"] => {
+            anyhow::ensure!(
+                iam_verified,
+                "Cloud Run IAM isn't confirmed to verify callers"
+            );
+            use base64::Engine;
+            let claims: serde_json::Value = serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload.trim_end_matches('='))?,
+            )?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            anyhow::ensure!(
+                claims["exp"].as_u64().is_some_and(|e| e > now),
+                "expired token"
+            );
+            anyhow::ensure!(
+                matches!(
+                    claims["iss"].as_str(),
+                    Some("https://accounts.google.com" | "accounts.google.com")
+                ),
+                "token not issued by Google"
+            );
+            claims
+        }
+        _ => {
+            let resp = reqwest::Client::new()
+                .post("https://oauth2.googleapis.com/tokeninfo")
+                .form(&[("id_token", id_token)])
+                .send()
+                .await?;
+            let status = resp.status();
+            anyhow::ensure!(status.is_success(), "tokeninfo: HTTP {status}");
+            let claims: serde_json::Value = resp.json().await?;
+            let aud = claims["aud"].as_str().unwrap_or_default();
+            // BigQuery mints for the endpoint URL, path included.
+            anyhow::ensure!(
+                audiences.iter().any(|a| !a.is_empty()
+                    && (aud == a
+                        || aud
+                            .strip_prefix(a.as_str())
+                            .is_some_and(|rest| rest.starts_with('/')))),
+                "token minted for another audience ({aud})"
+            );
+            claims
+        }
     };
-    use base64::Engine;
-    let claims: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('='))?,
-    )?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    anyhow::ensure!(
-        claims["exp"].as_u64().is_some_and(|e| e > now),
-        "expired token"
-    );
-    anyhow::ensure!(
-        matches!(
-            claims["iss"].as_str(),
-            Some("https://accounts.google.com" | "accounts.google.com")
-        ),
-        "token not issued by Google"
-    );
     let verified = claims["email_verified"] == "true" || claims["email_verified"] == true;
     let email = claims["email"]
         .as_str()
@@ -456,16 +484,16 @@ mod tests {
             serde_json::json!({"iss": "https://accounts.google.com", "exp": exp, "sub": "42",
                                           "email": "ana@x.com", "email_verified": true})
         };
-        let who = google_caller(&stripped(ok(u64::MAX / 2)), true)
+        let who = google_caller(&stripped(ok(u64::MAX / 2)), true, &[])
             .await
             .unwrap();
         assert_eq!(who, (Some("ana@x.com".into()), "42".into()));
         assert!(
-            google_caller(&stripped(ok(1)), true).await.is_err(),
+            google_caller(&stripped(ok(1)), true, &[]).await.is_err(),
             "expired"
         );
         assert!(
-            google_caller(&stripped(ok(u64::MAX / 2)), false)
+            google_caller(&stripped(ok(u64::MAX / 2)), false, &[])
                 .await
                 .is_err(),
             "IAM not confirmed"
@@ -473,12 +501,14 @@ mod tests {
         let mut other = ok(u64::MAX / 2);
         other["iss"] = "https://evil.example".into();
         assert!(
-            google_caller(&stripped(other), true).await.is_err(),
+            google_caller(&stripped(other), true, &[]).await.is_err(),
             "foreign issuer"
         );
         let mut unverified = ok(u64::MAX / 2);
         unverified["email_verified"] = false.into();
-        let who = google_caller(&stripped(unverified), true).await.unwrap();
+        let who = google_caller(&stripped(unverified), true, &[])
+            .await
+            .unwrap();
         assert_eq!(who, (None, "42".into()), "an unverified email names no one");
     }
 

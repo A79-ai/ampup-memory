@@ -54,7 +54,10 @@ struct State {
 enum Identity {
     Fixed,
     Snowflake,
-    Google { bigquery: Option<String> },
+    Google {
+        bigquery: Option<String>,
+        audiences: Vec<String>,
+    },
 }
 
 /// Caller tokens are valid for about two minutes; a cached identity never outlives that.
@@ -67,6 +70,13 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         Ok("snowflake") => Identity::Snowflake,
         Ok("google") => Identity::Google {
             bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
+            // This service's URLs, comma-separated: intact tokens must be minted for one of them.
+            audiences: std::env::var("MEMSTORE_ID_AUDIENCE")
+                .unwrap_or_default()
+                .split(',')
+                .map(|a| a.trim().trim_end_matches('/').to_string())
+                .filter(|a| !a.is_empty())
+                .collect(),
         },
         Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
         Err(_) => Identity::Fixed,
@@ -162,12 +172,16 @@ async fn request_principal(
         return Ok(p.clone());
     }
     let p = match &state.identity {
-        Identity::Google { bigquery } => {
+        Identity::Google {
+            bigquery,
+            audiences,
+        } => {
             let (email, sub) = platform::google_caller(
                 token,
                 state
                     .cloud_run_verifies
                     .load(std::sync::atomic::Ordering::Relaxed),
+                audiences,
             )
             .await?;
             // Only BigQuery's own service agent (known by its subject id: its tokens carry no email) may say
@@ -327,8 +341,12 @@ async fn handle(
         let trust = state
             .cloud_run_verifies
             .load(std::sync::atomic::Ordering::Relaxed);
+        let Identity::Google { audiences, .. } = &state.identity else {
+            unreachable!()
+        };
         return Ok(
-            match token.map(|t| async move { platform::google_caller(&t, trust).await }) {
+            match token.map(|t| async move { platform::google_caller(&t, trust, audiences).await })
+            {
                 Some(f) => match f.await {
                     Ok((_, sub)) => reply(StatusCode::OK, json!({"replies": [sub]})),
                     Err(e) => {
