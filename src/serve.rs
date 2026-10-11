@@ -623,26 +623,7 @@ async fn mcp(state: &State, who: &Principal, body: &[u8]) -> Option<Value> {
                 its source episodes. Search first; read an episode when you need the source text.",
         })),
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({"tools": [
-            {
-                "name": "search_memory",
-                "description": "Full-text search over the team memory's facts. Returns the best \
-                    matches with entity, predicate, value, valid_from (microseconds since epoch) \
-                    and the ids of the episodes each fact cites.",
-                "inputSchema": {"type": "object", "properties": {
-                    "query": {"type": "string", "description": "Words to search for"},
-                    "k": {"type": "integer", "description": "How many facts (default 10, at most 50)"},
-                }, "required": ["query"]},
-            },
-            {
-                "name": "get_episode",
-                "description": "The source text of an episode (a Slack thread, PR, call, doc) by \
-                    the id a fact cites in source_episodes.",
-                "inputSchema": {"type": "object", "properties": {
-                    "episode_id": {"type": "string"},
-                }, "required": ["episode_id"]},
-            },
-        ]})),
+        "tools/list" => ok(json!({"tools": tools()})),
         "tools/call" => {
             let args = &req["params"]["arguments"];
             let store = state.store.read().unwrap().clone();
@@ -664,18 +645,204 @@ async fn mcp(state: &State, who: &Principal, body: &[u8]) -> Option<Value> {
                             None => "no such episode (or not visible)".into(),
                         })
                 }
+                "remember_memory" if inbox_table().is_some() => remember(state, who, args).await,
+                "ask_memory" if answer_model().is_some() => ask(state, &store, who, args).await,
                 _ => return err(-32602, "unknown tool"),
             };
             match result {
                 Ok(t) => ok(text(t, false)),
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");
-                    ok(text("tool failed".into(), true))
+                    // Only messages written for the caller (bad arguments) are shown; the rest stay in the log.
+                    let msg = e
+                        .downcast_ref::<ToolError>()
+                        .map_or("tool failed".into(), |m| m.0.clone());
+                    ok(text(msg, true))
                 }
             }
         }
         _ => err(-32601, "method not found"),
     }
+}
+
+/// A tool failure the caller should see (bad arguments), as opposed to an internal error.
+#[derive(Debug)]
+struct ToolError(String);
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ToolError {}
+
+/// `MEMSTORE_INBOX_TABLE` (GCP: `project.dataset.table` of the BigQuery inbox) turns on `remember_memory`.
+fn inbox_table() -> Option<String> {
+    std::env::var("MEMSTORE_INBOX_TABLE").ok().filter(|t| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    })
+}
+
+/// `MEMSTORE_ANSWER_MODEL` (GCP: a Gemini model on Vertex AI) turns on `ask_memory`.
+fn answer_model() -> Option<String> {
+    std::env::var("MEMSTORE_ANSWER_MODEL").ok().filter(|m| {
+        !m.is_empty()
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    })
+}
+
+fn tools() -> Value {
+    let mut tools = vec![
+        json!({
+                "name": "search_memory",
+                "description": "Full-text search over the team memory's facts. Returns the best \
+                    matches with entity, predicate, value, valid_from (microseconds since epoch) \
+                    and the ids of the episodes each fact cites.",
+                "inputSchema": {"type": "object", "properties": {
+                    "query": {"type": "string", "description": "Words to search for"},
+                    "k": {"type": "integer", "description": "How many facts (default 10, at most 50)"},
+                }, "required": ["query"]},
+        }),
+        json!({
+                "name": "get_episode",
+                "description": "The source text of an episode (a Slack thread, PR, call, doc) by \
+                    the id a fact cites in source_episodes.",
+                "inputSchema": {"type": "object", "properties": {
+                    "episode_id": {"type": "string"},
+                }, "required": ["episode_id"]},
+        }),
+    ];
+    if inbox_table().is_some() {
+        tools.push(json!({
+            "name": "remember_memory",
+            "description": "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
+                extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
+                the whole team; `acl` narrows it to entries you hold: \"user:<your email>\" or \
+                \"group:<a group you're in>\".",
+            "inputSchema": {"type": "object", "properties": {
+                "source": {"type": "string", "description": "Where it came from, e.g. slack:#eng or call:2026-10-11"},
+                "body": {"type": "string", "description": "The text to remember"},
+                "acl": {"type": "array", "items": {"type": "string"}, "description": "Who may see it"},
+            }, "required": ["source", "body"]},
+        }));
+    }
+    if answer_model().is_some() {
+        tools.push(json!({
+            "name": "ask_memory",
+            "description": "Answer a question from the team memory: the best-matching facts plus excerpts of the \
+                episodes they cite, answered by Gemini with [episode <id>] citations. Says \"unknown\" when the \
+                memory doesn't cover it.",
+            "inputSchema": {"type": "object", "properties": {
+                "question": {"type": "string"},
+                "use_sources": {"type": "boolean", "description": "Read cited episode excerpts too (default true)"},
+            }, "required": ["question"]},
+        }));
+    }
+    json!(tools)
+}
+
+/// `remember_memory`: one row into the BigQuery inbox, readable by `acl` (default: the deployment's audience).
+/// A caller may only name entries they hold, so nobody can plant memories in someone else's view.
+async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String> {
+    let source = args["source"].as_str().unwrap_or_default().trim();
+    let body = args["body"].as_str().unwrap_or_default();
+    if source.is_empty() || body.trim().is_empty() {
+        return Err(ToolError("source and body are required".into()).into());
+    }
+    if body.len() > MAX_BODY / 2 {
+        return Err(ToolError("body is too long".into()).into());
+    }
+    let acl = remember_acl(&state.groups, who, args["acl"].as_array())?;
+    let table = inbox_table().ok_or_else(|| anyhow::anyhow!("no inbox"))?;
+    platform::bigquery_dml(
+        &format!("INSERT `{table}` (source, body, occurred_at, acl) VALUES (@source, @body, CURRENT_TIMESTAMP(), @acl)"),
+        &[
+            ("source", "STRING", json!(source)),
+            ("body", "STRING", json!(body)),
+            ("acl", "ARRAY<STRING>", json!(acl)),
+        ],
+    )
+    .await?;
+    Ok(format!(
+        "queued for the next ingest, visible to {}",
+        acl.join(", ")
+    ))
+}
+
+/// Who a remembered text is visible to: `requested` if every entry is one the caller holds, else an error;
+/// none requested means the deployment's audience (or just the caller, if it has none).
+fn remember_acl(
+    audience: &[String],
+    who: &Principal,
+    requested: Option<&Vec<Value>>,
+) -> Result<Vec<String>> {
+    let held: Vec<String> = std::iter::once(format!("user:{}", who.user))
+        .chain(who.groups.iter().map(|g| match g.strip_prefix("role:") {
+            Some(r) => format!("role:{r}"),
+            None => format!("group:{g}"),
+        }))
+        .collect();
+    let acl: Vec<String> = match requested {
+        Some(a) if !a.is_empty() => a
+            .iter()
+            .map(|e| e.as_str().unwrap_or_default().to_string())
+            .collect(),
+        _ if audience.is_empty() => vec![format!("user:{}", who.user)],
+        _ => audience.iter().map(|g| format!("group:{g}")).collect(),
+    };
+    match acl.iter().find(|e| !held.contains(e)) {
+        Some(bad) => Err(ToolError(format!(
+            "you can't share with {bad}: name only entries you hold"
+        ))
+        .into()),
+        None => Ok(acl),
+    }
+}
+
+/// `ask_memory`: the SQL `ask` (deploy/gcp/sql/ask.sql) as the caller, answered by Gemini.
+async fn ask(state: &State, store: &Store, who: &Principal, args: &Value) -> Result<String> {
+    let q = args["question"].as_str().unwrap_or_default();
+    if q.trim().is_empty() {
+        return Err(ToolError("question is required".into()).into());
+    }
+    let hits = facts(&state.scope, store, who, q, 15, Some(i64::MAX), 0).await?;
+    let mut sources = String::new();
+    if args["use_sources"].as_bool().unwrap_or(true) {
+        let mut seen = Vec::new();
+        for h in &hits {
+            for e in h["source_episodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str())
+            {
+                if seen.len() < 5 && !seen.contains(&e) {
+                    seen.push(e);
+                    // the caller's own access applies: an episode they can't see gives no text
+                    if let Some(b) = store.episode_body(&state.scope, who, e).await? {
+                        let text = excerpt(&String::from_utf8_lossy(&b), h["quote"].as_str(), 4000);
+                        sources
+                            .push_str(&format!("[episode {}]\n{text}\n\n", &e[..e.len().min(12)]));
+                    }
+                }
+            }
+        }
+    }
+    let prompt = format!(
+        "Answer the question from the team memory below: facts (JSON, best match first) and, when present, \
+         excerpts of the source episodes the facts cite. Use the excerpts for detail and reasons; cite them as \
+         [episode <id>]. Be concise and name the people, features and dates involved. If the memory does not \
+         answer it, say \"unknown\".\n\nFacts: {}{}\n\nQuestion: {q}",
+        Value::from(hits),
+        if sources.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nSource excerpts:\n{sources}")
+        }
+    );
+    platform::gemini(&answer_model().unwrap_or_default(), &prompt).await
 }
 
 /// At most `max` bytes of `body`: all of it when it fits, else a window centred on the first
@@ -707,7 +874,30 @@ fn excerpt(body: &str, around: Option<&str>, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::excerpt;
+    use super::{Principal, Value, excerpt, json};
+
+    #[test]
+    fn remember_names_only_entries_the_caller_holds() {
+        let ana = Principal::new("ana@x.com", &["acme", "sales@x.com"]);
+        let acl = |v: Value| super::remember_acl(&["acme".into()], &ana, v.as_array());
+        assert_eq!(acl(Value::Null).unwrap(), ["group:acme"]);
+        assert_eq!(
+            acl(json!(["user:ana@x.com", "group:sales@x.com"]))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            acl(json!(["group:eng@x.com"])).is_err(),
+            "a group she isn't in"
+        );
+        assert!(acl(json!(["user:bob@x.com"])).is_err(), "someone else");
+        assert!(acl(json!(["*"])).is_err(), "everyone");
+        assert_eq!(
+            super::remember_acl(&[], &ana, None).unwrap(),
+            ["user:ana@x.com"]
+        );
+    }
 
     #[test]
     fn excerpt_centres_on_the_quote_and_keeps_short_bodies_whole() {

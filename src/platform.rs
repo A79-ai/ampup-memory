@@ -367,7 +367,75 @@ pub async fn google_caller(
     ))
 }
 
-/// Google: the groups (direct and nested) a user belongs to, as `group:<group email>` entries. Needs the
+/// GCP: run one parameterized GoogleSQL statement as the engine's service account (`params`: name, type,
+/// value; type `ARRAY<STRING>` takes a JSON array of strings). A DML insert, not streaming: rows in the
+/// streaming buffer couldn't be deleted by ingest afterwards.
+pub async fn bigquery_dml(sql: &str, params: &[(&str, &str, serde_json::Value)]) -> Result<()> {
+    let project = env("GCP_PROJECT")?;
+    let params: Vec<serde_json::Value> = params
+        .iter()
+        .map(
+            |(name, ty, v)| match ty.strip_prefix("ARRAY<").and_then(|t| t.strip_suffix('>')) {
+                Some(inner) => serde_json::json!({"name": name,
+                "parameterType": {"type": "ARRAY", "arrayType": {"type": inner}},
+                "parameterValue": {"arrayValues": v.as_array().into_iter().flatten()
+                    .map(|x| serde_json::json!({"value": x})).collect::<Vec<_>>()}}),
+                None => serde_json::json!({"name": name, "parameterType": {"type": ty},
+                "parameterValue": {"value": v}}),
+            },
+        )
+        .collect();
+    let mut body = serde_json::json!({"query": sql, "useLegacySql": false, "parameterMode": "NAMED",
+        "queryParameters": params, "timeoutMs": 30000});
+    if let Ok(region) = std::env::var("GCP_REGION") {
+        body["location"] = region.into();
+    }
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries"
+        ))
+        .bearer_auth(metadata_token()?)
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let out: serde_json::Value = resp.json().await.unwrap_or_default();
+    anyhow::ensure!(
+        status.is_success(),
+        "BigQuery: HTTP {status} {}",
+        out["error"]["message"]
+    );
+    anyhow::ensure!(out["errors"].is_null(), "BigQuery: {}", out["errors"]);
+    Ok(())
+}
+
+/// GCP: one Gemini completion through Vertex AI, as the engine's service account (roles/aiplatform.user).
+pub async fn gemini(model: &str, prompt: &str) -> Result<String> {
+    let project = env("GCP_PROJECT")?;
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{model}:generateContent"
+        ))
+        .bearer_auth(metadata_token()?)
+        .json(&serde_json::json!({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}))
+        .send()
+        .await?;
+    let status = resp.status();
+    let out: serde_json::Value = resp.json().await.unwrap_or_default();
+    anyhow::ensure!(
+        status.is_success(),
+        "Vertex AI: HTTP {status} {}",
+        out["error"]["message"]
+    );
+    Ok(out["candidates"][0]["content"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str())
+        .collect())
+}
+
+/// Google: the groups (direct and nested) a user belongs to, by group email (matched by `group:<email>` ACL entries). Needs the
 /// Cloud Identity API and, in the Workspace admin console, the Groups Reader role for the engine's service
 /// account; without it the lookup fails and the caller gets no groups (fewer rights, never more).
 /// ponytail: first page only (500 groups); follow nextPageToken if a user ever has more.
@@ -402,7 +470,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
         .into_iter()
         .flatten()
         .filter_map(|m| m["groupKey"]["id"].as_str())
-        .map(|g| format!("group:{}", g.to_lowercase()))
+        .map(|g| g.to_lowercase())
         .collect())
 }
 

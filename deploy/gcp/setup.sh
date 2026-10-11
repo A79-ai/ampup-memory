@@ -68,6 +68,13 @@ for f in inbox remember ask; do
   sed -e "s/\${PROJECT}/$P/g" -e "s/\${REGION}/$R/g" -e "s/\${MODEL}/$MODEL/g" "$(dirname "$0")/sql/$f.sql" |
     bq query --project_id "$P" --location "$R" --use_legacy_sql=false --quiet  # stdin: the files open with comments
 done
+# MCP remember_memory and ask_memory: the engine writes the inbox and calls Gemini as its own service account.
+gcloud projects add-iam-policy-binding "$P" --member "serviceAccount:$SA" --role roles/bigquery.jobUser --condition=None >/dev/null
+gcloud projects add-iam-policy-binding "$P" --member "serviceAccount:$SA" --role roles/aiplatform.user --condition=None >/dev/null
+bq query --project_id "$P" --location "$R" --use_legacy_sql=false --quiet \
+  "GRANT \`roles/bigquery.dataEditor\` ON TABLE \`$P.memstore_api.inbox\` TO 'serviceAccount:$SA'"
+gcloud run services update memstore-engine --project "$P" --region "$R" --quiet \
+  --update-env-vars "MEMSTORE_INBOX_TABLE=$P.memstore_api.inbox,MEMSTORE_ANSWER_MODEL=$MODEL,GCP_REGION=$R"
 
 # Scheduled ingest: deploy/gcp/ingest.sh, unchanged, as a Cloud Run job on the Cloud SDK image (the script is read
 # from the bucket), run by Cloud Scheduler as its own service account.
