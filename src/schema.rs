@@ -37,6 +37,20 @@ pub struct Schema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_type: Option<String>,
     pub types: BTreeMap<String, TypeDef>,
+    /// Named counts agents call by name (`{"metric": "pricing_objections_by_stage"}`) instead of
+    /// composing `group_by` themselves: the questions that matter most, written once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metrics: BTreeMap<String, MetricDef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MetricDef {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// A `find: count` query. A caller may add `where` clauses and set `time`, `group_by` and
+    /// `limit`; the rest stays as written.
+    pub query: serde_json::Value,
 }
 
 fn first_version() -> u32 {
@@ -244,6 +258,22 @@ impl Schema {
                     );
                 }
             }
+        }
+        for (m, def) in &self.metrics {
+            ensure!(
+                is_ident(m),
+                "metric name {m:?} must be lower_snake_case and not start with _"
+            );
+            let q = def.query.as_object();
+            ensure!(
+                q.and_then(|q| q.get("find")).and_then(|f| f.as_str()) == Some("count"),
+                "metric {m}: query must be an object with \"find\": \"count\""
+            );
+            let ty = q.and_then(|q| q.get("type")).and_then(|t| t.as_str());
+            ensure!(
+                ty.is_some_and(|t| self.types.contains_key(t)),
+                "metric {m}: query needs a \"type\" this schema declares"
+            );
         }
         Ok(())
     }
@@ -480,6 +510,9 @@ impl Schema {
                 .collect();
             out.push_str(&format!("\n- {ty}: {}", preds.join("; ")));
         }
+        for (m, def) in &self.metrics {
+            out.push_str(&format!("\n- metric {m}: {}", def.description));
+        }
         out
     }
 }
@@ -637,6 +670,14 @@ mod tests {
                 .contains("only for enum")
         );
         assert!(refuse(r#"{"name":"x","types":{"a":{}},"extra":1}"#).contains("unknown field"));
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{}},"metrics":{"m":{"query":{"find":"facts"}}}}"#)
+                .contains("find")
+        );
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{}},"metrics":{"m":{"query":{"find":"count","type":"b"}}}}"#)
+                .contains("declares")
+        );
     }
 
     #[test]

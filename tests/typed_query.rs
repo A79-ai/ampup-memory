@@ -331,6 +331,33 @@ async fn queries_hold(store: &Store, scope: &Scope) {
     .await;
     assert_eq!(r["total"], 2, "{r}");
 
+    // Named metrics from the schema; a caller can narrow them.
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"metric": "objections_by_deal_stage"}),
+    )
+    .await;
+    assert_eq!(r["total"], 3, "{r}");
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"metric": "objections_by_category",
+               "where": [{"attr": "raised_in", "eq": "meeting:m1"}]}),
+    )
+    .await;
+    assert_eq!(r["total"], 2, "{r}");
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"metric": "open_commitments_by_owner"}),
+    )
+    .await;
+    assert_eq!(r["groups"][0]["owner.name"], "Ana Ruiz", "{r}");
+
     // What changed on deal 42 this week.
     let r = q(
         store,
@@ -462,6 +489,11 @@ async fn queries_hold(store: &Store, scope: &Scope) {
         (
             json!({"find": "count", "type": "objection", "group_by": "about.account.name"}),
             "one hop",
+        ),
+        (json!({"metric": "win_rate"}), "no metric"),
+        (
+            json!({"metric": "pipeline_by_stage", "select": ["x"]}),
+            "a metric query takes",
         ),
     ] {
         let e = query::run_json(store, &session, &bo, &bad)

@@ -115,5 +115,25 @@
         "period_end": {"type": "date"}
       }
     }
+  },
+  "metrics": {
+    "pipeline_by_stage": {
+      "description": "Open deals per stage, with their total amount.",
+      "query": {"find": "count", "type": "deal", "where": [{"attr": "status", "eq": "open"}],
+                "group_by": "stage", "metrics": ["count", {"sum": "amount"}]}
+    },
+    "objections_by_category": {
+      "description": "Objections per category.",
+      "query": {"find": "count", "type": "objection", "group_by": "category"}
+    },
+    "objections_by_deal_stage": {
+      "description": "Objections per stage of the deal they are about.",
+      "query": {"find": "count", "type": "objection", "group_by": "about.stage"}
+    },
+    "open_commitments_by_owner": {
+      "description": "Open or stale commitments per owner.",
+      "query": {"find": "count", "type": "commitment",
+                "where": [{"attr": "status", "in": ["open", "stale"]}], "group_by": "owner.name"}
+    }
   }
 }

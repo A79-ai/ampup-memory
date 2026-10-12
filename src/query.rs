@@ -463,8 +463,57 @@ pub async fn run_json(
     who: &Principal,
     v: &Value,
 ) -> Result<Value> {
-    let q = Query::parse(v, chrono::Utc::now().timestamp_micros())?;
+    let v = expand_metric(v, session.schema().as_deref())?;
+    let q = Query::parse(&v, chrono::Utc::now().timestamp_micros())?;
     run(store, session, who, &q).await
+}
+
+/// `{"metric": name, ...}`: the schema's stored count, plus the caller's extra `where` clauses
+/// and its `time`, `group_by` and `limit`. Anything else is passed through unchanged.
+fn expand_metric(v: &Value, schema: Option<&Schema>) -> Result<Value> {
+    let Some(name) = v.get("metric") else {
+        return Ok(v.clone());
+    };
+    let Some(name) = name.as_str() else {
+        return bad("metric is a name");
+    };
+    let known = || {
+        schema
+            .map(|s| s.metrics.keys().cloned().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default()
+    };
+    let Some(def) = schema.and_then(|s| s.metrics.get(name)) else {
+        return bad(format!("no metric {name:?} (metrics: {})", known()));
+    };
+    let mut q = def.query.clone();
+    for (k, extra) in v.as_object().into_iter().flatten() {
+        match k.as_str() {
+            "metric" => {}
+            "where" => {
+                let Some(extra) = extra.as_array() else {
+                    return bad("where is a list");
+                };
+                let base = q
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("where")
+                    .or_insert_with(|| json!([]));
+                match base.as_array_mut() {
+                    Some(b) => b.extend(extra.iter().cloned()),
+                    None => return bad(format!("metric {name}: stored where is not a list")),
+                }
+            }
+            "time" | "group_by" | "limit" => {
+                q[k.as_str()] = extra.clone();
+            }
+            other => {
+                return bad(format!(
+                    "a metric query takes where, time, group_by and limit, not {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(q)
 }
 
 struct Exec<'a> {
