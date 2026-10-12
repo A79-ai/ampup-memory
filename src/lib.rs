@@ -623,17 +623,42 @@ impl Store {
 
     /// Commit `schema` as the scope's schema on `branch` (main, or a branch to try it on). Facts
     /// already written keep the typed columns they were written with; later writes are checked
-    /// against the new schema. Returns the commit id.
+    /// against the new schema. So on main a change that would read those facts differently
+    /// (`Schema::breaking_changes`) needs a higher version and `allow_breaking`; a branch takes
+    /// any change, which is where a breaking one is tried before merging. Returns the commit id.
     pub async fn set_schema(
         &self,
         scope: &Scope,
         branch: &str,
         actor: &str,
         schema: &schema::Schema,
+        allow_breaking: bool,
     ) -> Result<String> {
         schema.check()?;
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
+        if let Some(old) = self.schema(scope, branch).await? {
+            anyhow::ensure!(
+                schema.version >= old.version,
+                "{ns} on {branch} is at schema {} v{}; v{} would go backwards",
+                old.name,
+                old.version,
+                schema.version
+            );
+            // Branches are where breaking changes are tried (and backfilled); main takes one only
+            // with a higher version and an explicit go-ahead.
+            let breaks = schema.breaking_changes(&old);
+            if branch == MAIN && !breaks.is_empty() {
+                anyhow::ensure!(
+                    allow_breaking && schema.version > old.version,
+                    "breaking change to {ns} schema {} v{}: {}. Try it on a branch, or raise \
+                     the version and allow breaking changes",
+                    old.name,
+                    old.version,
+                    breaks.join("; ")
+                );
+            }
+        }
         if branch != MAIN {
             let ledger = self.ledger(scope).await?;
             anyhow::ensure!(

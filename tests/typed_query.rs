@@ -417,7 +417,7 @@ async fn sales_schema() {
     let scope = Scope::Team("sales".into());
     store.ensure_scope(&scope).await.unwrap();
     store
-        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap())
+        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap(), false)
         .await
         .unwrap();
     seed(&store, &scope).await;
@@ -490,11 +490,17 @@ async fn per_scope_and_branch() {
         store.ensure_scope(s).await.unwrap();
     }
     store
-        .set_schema(&sales, MAIN, "t", &Schema::load("sales").unwrap())
+        .set_schema(&sales, MAIN, "t", &Schema::load("sales").unwrap(), false)
         .await
         .unwrap();
     store
-        .set_schema(&eng, MAIN, "t", &Schema::load("engineering").unwrap())
+        .set_schema(
+            &eng,
+            MAIN,
+            "t",
+            &Schema::load("engineering").unwrap(),
+            false,
+        )
         .await
         .unwrap();
     let ep = Episode::new(
@@ -565,6 +571,7 @@ async fn per_scope_and_branch() {
             "try-eng",
             "t",
             &Schema::load("engineering").unwrap(),
+            false,
         )
         .await
         .unwrap();
@@ -597,4 +604,75 @@ async fn per_scope_and_branch() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn breaking_schema_changes_need_a_version_on_main() {
+    Box::pin(breaking_on_main()).await
+}
+
+async fn breaking_on_main() {
+    let (_dir, store) = store().await;
+    let scope = Scope::Team("sales".into());
+    store.ensure_scope(&scope).await.unwrap();
+    let v1 = Schema::load("sales").unwrap();
+    store
+        .set_schema(&scope, MAIN, "t", &v1, false)
+        .await
+        .unwrap();
+
+    // Additive (a new predicate) goes straight onto main at the same version.
+    let mut more = v1.clone();
+    more.types.get_mut("deal").unwrap().predicates.insert(
+        "region".into(),
+        serde_json::from_value(json!({"type": "string"})).unwrap(),
+    );
+    store
+        .set_schema(&scope, MAIN, "t", &more, false)
+        .await
+        .unwrap();
+
+    // Breaking (an enum value removed): refused on main, even when allowed, until the version rises.
+    let mut fewer = more.clone();
+    let status = fewer
+        .types
+        .get_mut("deal")
+        .unwrap()
+        .predicates
+        .get_mut("status")
+        .unwrap();
+    status.values = Some(vec!["open".into(), "won".into()]);
+    let e = store
+        .set_schema(&scope, MAIN, "t", &fewer, false)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("enum values removed"), "{e}");
+    let e = store
+        .set_schema(&scope, MAIN, "t", &fewer, true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("breaking change"), "{e}");
+
+    // A branch takes it as is; main takes it at v2 with the go-ahead.
+    store.create_branch(&scope, "v2", "t").await.unwrap();
+    store
+        .set_schema(&scope, "v2", "t", &fewer, false)
+        .await
+        .unwrap();
+    fewer.version = 2;
+    store
+        .set_schema(&scope, MAIN, "t", &fewer, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.schema(&scope, MAIN).await.unwrap().unwrap().version,
+        2
+    );
+
+    // Never backwards.
+    let e = store
+        .set_schema(&scope, MAIN, "t", &more, true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("backwards"), "{e}");
 }

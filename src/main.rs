@@ -12,7 +12,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore index <scope>   (bring the scope's Lance search index up to date)
        memstore schema list   (built-in schemas: sales, engineering, corpus)
        memstore schema get <scope> [branch]
-       memstore schema set <scope> <built-in name|file.json> [branch]   (commit the scope's schema)
+       memstore schema set <scope> <built-in name|file.json> [branch] [breaking]   (commit the scope's schema; on main a breaking change needs a higher version and `breaking`)
        memstore query <scope> <user[:group,...]> <json|@file>   (typed query; see src/query.rs)
        memstore search <scope> <user[:group,...]> <query...>
        memstore search-batch <in.jsonl> <out.jsonl>   (many searches in one warm process, for benchmarks)
@@ -156,10 +156,15 @@ async fn cli() -> Result<()> {
             }
         }
         ["schema", "set", scope, schema, rest @ ..] => {
-            let branch = rest.first().copied().unwrap_or(memstore::MAIN);
+            let breaking = rest.contains(&"breaking");
+            let branch = rest
+                .iter()
+                .copied()
+                .find(|a| *a != "breaking")
+                .unwrap_or(memstore::MAIN);
             let s = memstore::schema::Schema::load(schema)?;
             let id = store
-                .set_schema(&Scope::parse(scope)?, branch, "cli", &s)
+                .set_schema(&Scope::parse(scope)?, branch, "cli", &s, breaking)
                 .await?;
             println!(
                 "{scope} on {branch} now uses schema {} v{} (commit {id})",
