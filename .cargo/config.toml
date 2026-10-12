@@ -1,0 +1,5 @@
+[env]
+# Debug builds poll nested query futures (rel sub-queries over Lance scans) with large stack
+# frames; the default 2 MiB test-thread stack is too small for them. The binary sets its own
+# runtime's worker stacks (src/main.rs).
+RUST_MIN_STACK = "8388608"

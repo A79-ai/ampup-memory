@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::{MAIN, Principal, Scope, Store, platform, search};
+use crate::{MAIN, Principal, Scope, Store, platform, query, search};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -423,7 +423,7 @@ async fn handle(
         });
     }
     let acl_roles = internal && path == "/acl_roles";
-    if path != "/search" && path != "/episode" && path != "/mcp" && !acl_roles {
+    if path != "/search" && path != "/episode" && path != "/query" && path != "/mcp" && !acl_roles {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.
@@ -527,7 +527,8 @@ async fn handle(
     )
 }
 
-/// Row-at-a-time functions over HTTP. `/search` takes (query, k?) and returns facts; `/episode`
+/// Row-at-a-time functions over HTTP. `/query` takes a query (see `query`) and returns its answer;
+/// `/search` takes (query, k?) and returns facts; `/episode`
 /// takes (episode_id, around?, max_chars?) and returns an excerpt of the episode's text centred on
 /// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
 async fn search_rows(
@@ -560,7 +561,22 @@ async fn search_rows(
             )?),
         };
         let who = who.or(row_who.as_ref()).expect("a principal");
-        let result = if path == "/episode" {
+        let result = if path == "/query" {
+            // The query is a JSON object, or a JSON string holding one (a SQL VARIANT / STRING).
+            let ir = match &r[arg] {
+                Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                v => v.clone(),
+            };
+            let session = store.pin(&state.scope, MAIN).await?;
+            match query::run_json(&store, &session, who, &ir).await {
+                Ok(v) => v,
+                // A mistake in the query goes back to the caller; anything else is logged.
+                Err(e) => match e.downcast_ref::<query::QueryError>() {
+                    Some(q) => json!({"error": q.0}),
+                    None => return Err(e),
+                },
+            }
+        } else if path == "/episode" {
             let eid = r[arg].as_str().unwrap_or_default();
             let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
             store
@@ -682,12 +698,17 @@ async fn mcp(state: &State, who: &Principal, body: &[u8]) -> Option<Value> {
             "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "memstore", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Team memory: facts (decisions, issues, owners, how things work, how to \
-                enable them) extracted from the team's conversations, PRs and calls, each citing \
-                its source episodes. Search first; read an episode when you need the source text.",
+            "instructions": "Memory: facts extracted from the organization's conversations, documents \
+                and systems, each citing its source episodes. query_memory filters typed entities (its \
+                description lists this memory's types); search_memory is free-text search over facts; \
+                read an episode when you need the source text.",
         })),
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({"tools": tools()})),
+        "tools/list" => {
+            let store = state.store.read().unwrap().clone();
+            let schema = store.schema(&state.scope, MAIN).await.ok().flatten();
+            ok(json!({"tools": tools(schema.as_deref())}))
+        }
         "tools/call" => {
             let args = &req["params"]["arguments"];
             let store = state.store.read().unwrap().clone();
@@ -709,6 +730,17 @@ async fn mcp(state: &State, who: &Principal, body: &[u8]) -> Option<Value> {
                             None => "no such episode (or not visible)".into(),
                         })
                 }
+                "query_memory" => run_query(state, &store, who, &args["query"]).await,
+                "get_entity" => {
+                    let mut ir = json!({"id": args["id"], "include": ["evidence"]});
+                    if args["select"].is_array() {
+                        ir["select"] = args["select"].clone();
+                    }
+                    if let Some(t) = args["as_of"].as_str() {
+                        ir["time"] = json!({"as_of": t});
+                    }
+                    run_query(state, &store, who, &ir).await
+                }
                 "remember_memory" if inbox_table().is_some() => remember(state, who, args).await,
                 "ask_memory" if answer_model().is_some() => ask(state, &store, who, args).await,
                 _ => return err(-32602, "unknown tool"),
@@ -726,6 +758,18 @@ async fn mcp(state: &State, who: &Principal, body: &[u8]) -> Option<Value> {
             }
         }
         _ => err(-32601, "method not found"),
+    }
+}
+
+/// A query's answer as pretty JSON; a mistake in the query is shown to the caller.
+async fn run_query(state: &State, store: &Store, who: &Principal, ir: &Value) -> Result<String> {
+    let session = store.pin(&state.scope, MAIN).await?;
+    match query::run_json(store, &session, who, ir).await {
+        Ok(v) => Ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+        Err(e) => match e.downcast_ref::<query::QueryError>() {
+            Some(q) => Err(ToolError(q.0.clone()).into()),
+            None => Err(e),
+        },
     }
 }
 
@@ -767,8 +811,47 @@ fn answer_model() -> Option<String> {
     })
 }
 
-fn tools() -> Value {
+/// How to write a query, for the `query_memory` description. The schema's own types follow it.
+const QUERY_GUIDE: &str = "Query the memory with filters over typed entities. A query is a JSON object: \
+find (entities | facts | count | changes | schema; default entities), type (an entity type below), \
+id (an id or list), match ({\"name\": text}: resolve a name or alias), where (a list of clauses that \
+all hold: {\"attr\": a, op: value} with op one of eq ne in gt gte lt lte between exists missing \
+contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query} follows a \
+reference; {\"rel_from\": a, \"from\": query} finds what another entity points at; {\"any\": [...]}; \
+{\"not\": clause}), time (\"now\" default, \"all\", {\"as_of\": date}, {\"between\": [from, to]}), \
+text (rank by keyword and meaning), select (attributes; \"owner.name\" follows a reference), \
+group_by and metrics ([\"count\", {\"sum\": attr}]) for find count, order (\"relevance\", \"time\", \
+\"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
+limit. Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
+Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \
+{\"attr\": \"amount\", \"gte\": 50000}], \"select\": [\"stage\", \"amount\", \"owner.name\"]}.";
+
+fn tools(schema: Option<&crate::schema::Schema>) -> Value {
+    let types = match schema {
+        Some(s) => format!("\n\nThis memory's {}", s.summary()),
+        None => {
+            "\n\nThis memory has no schema: leave out type; attributes are untyped text.".into()
+        }
+    };
     let mut tools = vec![
+        json!({
+                "name": "query_memory",
+                "description": format!("{QUERY_GUIDE}{types}"),
+                "inputSchema": {"type": "object", "properties": {
+                    "query": {"type": "object", "description": "The query (see above)"},
+                }, "required": ["query"]},
+        }),
+        json!({
+                "name": "get_entity",
+                "description": "Everything the memory holds about one entity, by id (such as deal:42): \
+                    its current values, each with the source episodes and quote it came from. Use \
+                    query_memory to find ids by filters or by name.",
+                "inputSchema": {"type": "object", "properties": {
+                    "id": {"type": "string"},
+                    "select": {"type": "array", "items": {"type": "string"}, "description": "Only these attributes"},
+                    "as_of": {"type": "string", "description": "A date: the values as they were then"},
+                }, "required": ["id"]},
+        }),
         json!({
                 "name": "search_memory",
                 "description": "Full-text search over the team memory's facts. Returns the best \

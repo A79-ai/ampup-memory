@@ -10,16 +10,29 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore load <dir> [episodes-per-commit] [only-scope|questions]
        memstore eval <dir> [only-scope|questions|all] [warm]
        memstore index <scope>   (bring the scope's Lance search index up to date)
+       memstore schema list   (built-in schemas: sales, engineering, corpus)
+       memstore schema get <scope> [branch]
+       memstore schema set <scope> <built-in name|file.json> [branch]   (commit the scope's schema)
+       memstore query <scope> <user[:group,...]> <json|@file>   (typed query; see src/query.rs)
        memstore search <scope> <user[:group,...]> <query...>
        memstore search-batch <in.jsonl> <out.jsonl>   (many searches in one warm process, for benchmarks)
-       memstore serve <scope> [port] [group,...]   (read service: POST /search, Snowflake service-function protocol)
+       memstore serve <scope> [port] [group,...]   (read service: POST /query, /search, /episode, /mcp; Snowflake or BigQuery row protocol)
        memstore maintain <scope> [keep]   (expire all but the last `keep` Iceberg snapshots)
        memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl, throughput)
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Debug builds poll deep futures (nested query sub-queries over Lance scans) with large
+    // frames; tokio's default 2 MiB worker stacks are too small for them.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 << 20)
+        .build()?
+        .block_on(Box::pin(cli()))
+}
+
+async fn cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // Generating a corpus needs no catalog.
@@ -128,6 +141,47 @@ async fn main() -> Result<()> {
             for (table, before, after) in store.maintain(&Scope::parse(scope)?, keep).await? {
                 println!("{table}: {before} -> {after} snapshots");
             }
+        }
+        ["schema", "list"] => {
+            for name in memstore::schema::BUILTIN {
+                let s = memstore::schema::Schema::load(name)?;
+                println!("{}\n", s.summary());
+            }
+        }
+        ["schema", "get", scope, rest @ ..] => {
+            let branch = rest.first().copied().unwrap_or(memstore::MAIN);
+            match store.schema(&Scope::parse(scope)?, branch).await? {
+                Some(s) => println!("{}", serde_json::to_string_pretty(&*s)?),
+                None => println!("{scope} has no schema (untyped)"),
+            }
+        }
+        ["schema", "set", scope, schema, rest @ ..] => {
+            let branch = rest.first().copied().unwrap_or(memstore::MAIN);
+            let s = memstore::schema::Schema::load(schema)?;
+            let id = store
+                .set_schema(&Scope::parse(scope)?, branch, "cli", &s)
+                .await?;
+            println!(
+                "{scope} on {branch} now uses schema {} v{} (commit {id})",
+                s.name, s.version
+            );
+        }
+        ["query", scope, user, ir] => {
+            let (user, groups) = user.split_once(':').unwrap_or((user, ""));
+            let groups: Vec<&str> = groups.split(',').filter(|g| !g.is_empty()).collect();
+            let text = match ir.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path)?,
+                None => ir.to_string(),
+            };
+            let ir: serde_json::Value = serde_json::from_str(&text)?;
+            let scope = Scope::parse(scope)?;
+            let session = store.pin(&scope, memstore::MAIN).await?;
+            let t = std::time::Instant::now();
+            let answer =
+                memstore::query::run_json(&store, &session, &Principal::new(user, &groups), &ir)
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&answer)?);
+            eprintln!("{} ms", t.elapsed().as_millis());
         }
         ["index", scope] => {
             let t = std::time::Instant::now();

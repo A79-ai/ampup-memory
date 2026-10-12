@@ -1,0 +1,23 @@
+{
+  "name": "engineering",
+  "version": 1,
+  "description": "What the warehouse extraction writes today: facts about product features, one entity per feature name, in nine kinds.",
+  "mode": "open",
+  "default_type": "feature",
+  "types": {
+    "feature": {
+      "description": "A product feature or component, named in lower case (csv export, notetaker).",
+      "predicates": {
+        "decision": {"type": "text", "card": "many"},
+        "issue": {"type": "text", "card": "many"},
+        "owner": {"type": "text", "card": "many"},
+        "how_it_works": {"type": "text", "card": "many"},
+        "how_to_enable": {"type": "text", "card": "many"},
+        "supports": {"type": "text", "card": "many"},
+        "shipped_in": {"type": "text", "card": "many"},
+        "changed_in": {"type": "text", "card": "many"},
+        "requested_by": {"type": "text", "card": "many"}
+      }
+    }
+  }
+}

@@ -1,0 +1,569 @@
+//! Pluggable schemas: the entity types a scope holds, their predicates, and each predicate's value
+//! type and cardinality. A schema is data (JSON), not code: it is committed into the scope like any
+//! write (`Store::set_schema`), so one engine serves scopes with different schemas, a branch can
+//! try a new schema without touching main, and nothing in the engine knows about any one domain.
+//! `schemas/` ships three: `sales`, `engineering` (the kinds the warehouse extraction emits) and
+//! `corpus` (the synthetic test corpus). A scope without a schema stays untyped, as before.
+//!
+//! A typed fact's entity names its type: `deal:42` (type `deal`), an id starting with a type's
+//! `id_prefix` followed by a digit (`p000123` with prefix `p`), or the schema's `default_type`.
+//! On write, each fact's value is checked against its predicate and its typed columns are filled
+//! (`value_num`, `value_ts`, `value_ref`), which is what filters and ranges query.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::Fact;
+
+/// Every type has these: a display name and other names it goes by (`match` searches both).
+pub const NAME: &str = "_name";
+pub const ALIAS: &str = "_alias";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Schema {
+    pub name: String,
+    #[serde(default = "first_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// `strict` (default): a fact's predicate must be declared for its entity's type.
+    /// `open`: undeclared predicates are stored untyped (no value checks, many-valued).
+    #[serde(default)]
+    pub mode: Mode,
+    /// The type of an entity id that names none (no `<type>:` prefix, no matching `id_prefix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_type: Option<String>,
+    pub types: BTreeMap<String, TypeDef>,
+}
+
+fn first_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Strict,
+    Open,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TypeDef {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Ids such as `p000123`: this prefix followed by a digit names this type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_prefix: Option<String>,
+    #[serde(default)]
+    pub predicates: BTreeMap<String, PredicateDef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PredicateDef {
+    #[serde(rename = "type")]
+    pub value: ValueType,
+    /// `one` (default): a newer value supersedes the older one. `many`: values accumulate.
+    #[serde(default)]
+    pub card: Card,
+    /// `enum`: the allowed values. Absent means any value (an open enum, such as an org's stages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
+    /// `ref`: the entity types a value may name. Empty means any type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+    /// `number` / `money`: the unit values are in, such as `USD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum ValueType {
+    /// A short label: compared exactly.
+    String,
+    /// Free text: searched, compared with `contains`.
+    Text,
+    Enum,
+    Number,
+    Money,
+    /// A calendar day, `YYYY-MM-DD`.
+    Date,
+    /// An instant, RFC 3339.
+    Timestamp,
+    Bool,
+    /// Another entity's id.
+    Ref,
+}
+
+impl ValueType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ValueType::String => "string",
+            ValueType::Text => "text",
+            ValueType::Enum => "enum",
+            ValueType::Number => "number",
+            ValueType::Money => "money",
+            ValueType::Date => "date",
+            ValueType::Timestamp => "timestamp",
+            ValueType::Bool => "bool",
+            ValueType::Ref => "ref",
+        }
+    }
+
+    /// Ordered by number (`value_num`).
+    pub fn numeric(self) -> bool {
+        matches!(self, ValueType::Number | ValueType::Money)
+    }
+
+    /// Ordered by time (`value_ts`).
+    pub fn temporal(self) -> bool {
+        matches!(self, ValueType::Date | ValueType::Timestamp)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Card {
+    #[default]
+    One,
+    Many,
+}
+
+/// The schemas in `schemas/`, built in so `memstore schema set org sales` needs no file.
+pub fn builtin(name: &str) -> Option<&'static str> {
+    match name {
+        "sales" => Some(include_str!("../schemas/sales.json")),
+        "engineering" => Some(include_str!("../schemas/engineering.json")),
+        "corpus" => Some(include_str!("../schemas/corpus.json")),
+        _ => None,
+    }
+}
+
+pub const BUILTIN: &[&str] = &["sales", "engineering", "corpus"];
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !s.starts_with('_')
+}
+
+impl Schema {
+    /// Parse and check a schema.
+    pub fn parse(json: &str) -> Result<Schema> {
+        let s: Schema =
+            serde_json::from_str(json).map_err(|e| anyhow::anyhow!("parse schema: {e}"))?;
+        s.check()?;
+        Ok(s)
+    }
+
+    /// A built-in schema by name, or a schema file by path.
+    pub fn load(name_or_path: &str) -> Result<Schema> {
+        match builtin(name_or_path) {
+            Some(json) => Schema::parse(json),
+            None => {
+                let json = std::fs::read_to_string(name_or_path).with_context(|| {
+                    format!(
+                        "{name_or_path} is neither a built-in schema ({}) nor a readable file",
+                        BUILTIN.join(", ")
+                    )
+                })?;
+                Schema::parse(&json)
+            }
+        }
+    }
+
+    /// Names are identifiers, references name declared types, prefixes are unambiguous.
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.name.trim().is_empty(), "schema needs a name");
+        ensure!(
+            !self.types.is_empty(),
+            "schema {} declares no types",
+            self.name
+        );
+        if let Some(d) = &self.default_type {
+            ensure!(
+                self.types.contains_key(d),
+                "default_type {d} is not a declared type"
+            );
+        }
+        let mut prefixes: Vec<(&str, &str)> = vec![];
+        for (ty, def) in &self.types {
+            ensure!(
+                is_ident(ty),
+                "type name {ty:?} must be lower_snake_case and not start with _"
+            );
+            if let Some(p) = &def.id_prefix {
+                ensure!(
+                    !p.is_empty() && !p.ends_with(|c: char| c.is_ascii_digit()),
+                    "id_prefix of {ty} must be non-empty and not end in a digit"
+                );
+                if let Some((other, _)) = prefixes.iter().find(|(_, q)| q == p) {
+                    bail!("types {other} and {ty} share id_prefix {p:?}");
+                }
+                prefixes.push((ty, p));
+            }
+            for (p, pd) in &def.predicates {
+                ensure!(
+                    is_ident(p),
+                    "predicate {ty}.{p}: name must be lower_snake_case and not start with _"
+                );
+                match pd.value {
+                    ValueType::Ref => {
+                        for t in &pd.to {
+                            ensure!(
+                                self.types.contains_key(t),
+                                "predicate {ty}.{p} refers to undeclared type {t}"
+                            );
+                        }
+                    }
+                    _ => ensure!(
+                        pd.to.is_empty(),
+                        "predicate {ty}.{p}: `to` is only for ref values"
+                    ),
+                }
+                if let Some(vs) = &pd.values {
+                    ensure!(
+                        pd.value == ValueType::Enum,
+                        "predicate {ty}.{p}: `values` is only for enum values"
+                    );
+                    ensure!(!vs.is_empty(), "predicate {ty}.{p}: empty `values`");
+                }
+                if pd.unit.is_some() {
+                    ensure!(
+                        pd.value.numeric(),
+                        "predicate {ty}.{p}: `unit` is only for number and money values"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The type an entity id names, if any.
+    pub fn entity_type(&self, entity: &str) -> Option<&str> {
+        if let Some((ty, rest)) = entity.split_once(':')
+            && !rest.is_empty()
+            && let Some((name, _)) = self.types.get_key_value(ty)
+        {
+            return Some(name);
+        }
+        let by_prefix = self
+            .types
+            .iter()
+            .filter_map(|(ty, d)| Some((ty, d.id_prefix.as_deref()?)))
+            .filter(|(_, p)| {
+                entity.len() > p.len()
+                    && entity.starts_with(p)
+                    && entity.as_bytes()[p.len()].is_ascii_digit()
+            })
+            .max_by_key(|(_, p)| p.len());
+        if let Some((ty, _)) = by_prefix {
+            return Some(ty);
+        }
+        self.default_type.as_deref()
+    }
+
+    /// The definition of `predicate` on `ty`, including the built-in `_name` and `_alias`.
+    pub fn predicate(&self, ty: &str, predicate: &str) -> Option<PredicateDef> {
+        let plain = |card| PredicateDef {
+            value: ValueType::String,
+            card,
+            values: None,
+            to: vec![],
+            unit: None,
+            description: String::new(),
+        };
+        match predicate {
+            NAME => Some(plain(Card::One)),
+            ALIAS => Some(plain(Card::Many)),
+            p => self.types.get(ty)?.predicates.get(p).cloned(),
+        }
+    }
+
+    /// Cardinality of a predicate; anything undeclared accumulates (never superseded).
+    pub fn card(&self, ty: Option<&str>, predicate: &str) -> Card {
+        ty.and_then(|t| self.predicate(t, predicate))
+            .map_or(Card::Many, |p| p.card)
+    }
+
+    /// Check a fact against the schema and fill its typed columns. Values are canonicalised
+    /// (`2026-10-12`, `50000`, `true`) so equal values compare equal.
+    pub fn normalize(&self, f: &mut Fact) -> Result<()> {
+        let ty = self
+            .entity_type(&f.entity)
+            .with_context(|| {
+                format!(
+                    "entity {:?} names no type of schema {} (use <type>:<id>, one of: {})",
+                    f.entity,
+                    self.name,
+                    self.types.keys().cloned().collect::<Vec<_>>().join(", ")
+                )
+            })?
+            .to_string();
+        f.entity_type = Some(ty.clone());
+        let Some(pd) = self.predicate(&ty, &f.predicate) else {
+            ensure!(
+                self.mode == Mode::Open,
+                "{ty} has no predicate {:?} in schema {} (declared: {})",
+                f.predicate,
+                self.name,
+                self.types[&ty]
+                    .predicates
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Ok(());
+        };
+        let what = || format!("{ty}.{} = {:?}", f.predicate, f.value);
+        f.value_type = Some(pd.value.as_str().into());
+        match pd.value {
+            ValueType::String | ValueType::Text => {
+                ensure!(!f.value.trim().is_empty(), "{}: empty value", what())
+            }
+            ValueType::Enum => {
+                if let Some(vs) = &pd.values {
+                    ensure!(
+                        vs.contains(&f.value),
+                        "{}: not one of {}",
+                        what(),
+                        vs.join(", ")
+                    );
+                }
+            }
+            ValueType::Number | ValueType::Money => {
+                let n = parse_number(&f.value, pd.unit.as_deref())
+                    .with_context(|| format!("{}: not a number", what()))?;
+                f.value = format_number(n);
+                f.value_num = Some(n);
+            }
+            ValueType::Date => {
+                let d = parse_day(&f.value).with_context(|| format!("{}: not a date", what()))?;
+                f.value = d.format("%Y-%m-%d").to_string();
+                f.value_ts = Some(day_micros(d));
+            }
+            ValueType::Timestamp => {
+                let t = parse_instant(&f.value)
+                    .with_context(|| format!("{}: not a timestamp", what()))?;
+                f.value = format_instant(t);
+                f.value_ts = Some(t);
+            }
+            ValueType::Bool => {
+                let b = match f.value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "1" => true,
+                    "false" | "no" | "0" => false,
+                    _ => bail!("{}: not true or false", what()),
+                };
+                f.value = b.to_string();
+            }
+            ValueType::Ref => {
+                let target = self
+                    .entity_type(&f.value)
+                    .with_context(|| format!("{}: names no entity of a declared type", what()))?;
+                ensure!(
+                    pd.to.is_empty() || pd.to.iter().any(|t| t == target),
+                    "{}: is a {target}, expected {}",
+                    what(),
+                    pd.to.join(" or ")
+                );
+                f.value_ref = Some(f.value.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// A compact listing for agents: one line per type with its predicates and their types.
+    pub fn summary(&self) -> String {
+        let mut out = format!("schema {} v{}", self.name, self.version);
+        if !self.description.is_empty() {
+            out.push_str(&format!(": {}", self.description));
+        }
+        for (ty, def) in &self.types {
+            let preds: Vec<String> = def
+                .predicates
+                .iter()
+                .map(|(p, d)| {
+                    let mut t = d.value.as_str().to_string();
+                    if !d.to.is_empty() {
+                        t = format!("ref {}", d.to.join("|"));
+                    }
+                    if let Some(vs) = &d.values {
+                        t = format!("enum {}", vs.join("|"));
+                    }
+                    if d.card == Card::Many {
+                        t.push_str(", many");
+                    }
+                    format!("{p} ({t})")
+                })
+                .collect();
+            out.push_str(&format!("\n- {ty}: {}", preds.join("; ")));
+        }
+        out
+    }
+}
+
+/// A number, optionally with thousands separators, a leading currency symbol, or the unit after it.
+fn parse_number(s: &str, unit: Option<&str>) -> Result<f64> {
+    let mut t = s.trim();
+    if let Some(u) = unit {
+        t = t.strip_suffix(u).map_or(t, str::trim_end);
+    }
+    let t = t.trim_start_matches(['$', '€', '£']).replace(',', "");
+    let n: f64 = t.trim().parse()?;
+    ensure!(n.is_finite(), "not finite");
+    Ok(n)
+}
+
+pub fn format_number(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// `YYYY-MM-DD`, or the day of an RFC 3339 instant.
+pub fn parse_day(s: &str) -> Result<chrono::NaiveDate> {
+    let s = s.trim();
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d);
+    }
+    Ok(chrono::DateTime::parse_from_rfc3339(s)?.date_naive())
+}
+
+/// Microseconds at the start of a day, UTC.
+pub fn day_micros(d: chrono::NaiveDate) -> i64 {
+    d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_micros()
+}
+
+/// An RFC 3339 instant, or a day (its start, UTC), as microseconds since the epoch.
+pub fn parse_instant(s: &str) -> Result<i64> {
+    let s = s.trim();
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(t.timestamp_micros());
+    }
+    Ok(day_micros(parse_day(s)?))
+}
+
+pub fn format_instant(us: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(us)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .unwrap_or_else(|| us.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(e: &str, p: &str, v: &str) -> Fact {
+        Fact::new(e, p, v)
+    }
+
+    #[test]
+    fn builtin_schemas_parse() {
+        for name in BUILTIN {
+            let s = Schema::load(name).unwrap();
+            assert_eq!(&s.name, name);
+            assert!(!s.summary().is_empty());
+        }
+    }
+
+    #[test]
+    fn entity_types_come_from_the_id() {
+        let sales = Schema::load("sales").unwrap();
+        assert_eq!(sales.entity_type("deal:42"), Some("deal"));
+        assert_eq!(
+            sales.entity_type("deal:"),
+            None,
+            "an empty id names nothing"
+        );
+        assert_eq!(sales.entity_type("acme"), None);
+        let corpus = Schema::load("corpus").unwrap();
+        assert_eq!(corpus.entity_type("p000123"), Some("person"));
+        // the longest prefix wins, and only when a digit follows it
+        assert_eq!(corpus.entity_type("proj00001"), Some("project"));
+        assert_eq!(corpus.entity_type("pizza1"), None);
+        let eng = Schema::load("engineering").unwrap();
+        assert_eq!(eng.entity_type("csv export"), Some("feature"));
+    }
+
+    #[test]
+    fn normalize_types_and_checks_values() {
+        let s = Schema::load("sales").unwrap();
+        let mut f = fact("deal:1", "amount", "$50,000");
+        s.normalize(&mut f).unwrap();
+        assert_eq!((f.value.as_str(), f.value_num), ("50000", Some(50000.0)));
+        assert_eq!(f.entity_type.as_deref(), Some("deal"));
+        assert_eq!(f.value_type.as_deref(), Some("money"));
+
+        let mut f = fact("deal:1", "close_date", "2026-12-31T15:00:00Z");
+        s.normalize(&mut f).unwrap();
+        assert_eq!(f.value, "2026-12-31");
+        assert_eq!(f.value_ts, Some(1_798_675_200_000_000));
+
+        let mut f = fact("deal:1", "account", "account:7");
+        s.normalize(&mut f).unwrap();
+        assert_eq!(f.value_ref.as_deref(), Some("account:7"));
+
+        let bad = |e: &str, p: &str, v: &str| {
+            let mut f = fact(e, p, v);
+            s.normalize(&mut f).unwrap_err().to_string()
+        };
+        assert!(bad("deal:1", "account", "contact:3").contains("expected account"));
+        assert!(bad("deal:1", "status", "maybe").contains("not one of"));
+        assert!(bad("deal:1", "amount", "lots").contains("not a number"));
+        assert!(bad("deal:1", "favourite_colour", "red").contains("no predicate"));
+        assert!(bad("acme", "name", "Acme").contains("names no type"));
+
+        // every type has a name and aliases
+        let mut f = fact("account:7", "_alias", "Acme Corp");
+        s.normalize(&mut f).unwrap();
+        assert_eq!(s.card(Some("account"), "_alias"), Card::Many);
+        assert_eq!(s.card(Some("deal"), "stage"), Card::One);
+        assert_eq!(
+            s.card(None, "stage"),
+            Card::Many,
+            "untyped never supersedes"
+        );
+    }
+
+    #[test]
+    fn open_mode_keeps_undeclared_predicates_untyped() {
+        let s = Schema::load("engineering").unwrap();
+        assert_eq!(s.mode, Mode::Open);
+        let mut f = fact("csv export", "rollout_percent", "40");
+        s.normalize(&mut f).unwrap();
+        assert_eq!(f.entity_type.as_deref(), Some("feature"));
+        assert_eq!(f.value_type, None);
+    }
+
+    #[test]
+    fn bad_schemas_are_refused() {
+        let refuse = |j: &str| Schema::parse(j).unwrap_err().to_string();
+        assert!(refuse(r#"{"name":"x","types":{}}"#).contains("no types"));
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{"predicates":{"b":{"type":"ref","to":["zz"]}}}}}"#)
+                .contains("undeclared type zz")
+        );
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{"id_prefix":"p"},"b":{"id_prefix":"p"}}}"#)
+                .contains("share id_prefix")
+        );
+        assert!(refuse(r#"{"name":"x","types":{"Bad":{}}}"#).contains("lower_snake_case"));
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{"predicates":{"b":{"type":"string","values":["q"]}}}}}"#)
+                .contains("only for enum")
+        );
+        assert!(refuse(r#"{"name":"x","types":{"a":{}},"extra":1}"#).contains("unknown field"));
+    }
+}
