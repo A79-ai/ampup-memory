@@ -24,7 +24,9 @@ use lance::Dataset;
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
-use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
+use lance_index::scalar::{
+    BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
+};
 
 use crate::{Fact, Principal, Scope, Store};
 
@@ -138,9 +140,10 @@ pub fn default_index_base() -> String {
 }
 
 fn base_uri(base: &str, scope: &Scope) -> String {
-    // v5: open/closed parts with the fact's quote and embedding, plus a files marker; older
-    // layouts are ignored (the next `update` rebuilds the index from the facts table).
-    format!("{}/{}/v5", base.trim_end_matches('/'), scope.namespace())
+    // v6: open/closed parts with the fact's quote, embedding and typed columns (filterable),
+    // plus a files marker; older layouts are ignored (the next `update` rebuilds the index from
+    // the facts table).
+    format!("{}/{}/v6", base.trim_end_matches('/'), scope.namespace())
 }
 
 /// A scope's index is two Lance datasets of fact rows, split by whether the row's validity
@@ -190,6 +193,12 @@ fn lance_schema() -> Arc<Schema> {
         s("vkey"),
         Field::new("quote", DataType::Utf8, true),
         vec_field(),
+        // Typed columns (null in untyped scopes), each with a scalar index for filters.
+        Field::new("entity_type", DataType::Utf8, true),
+        Field::new("value_type", DataType::Utf8, true),
+        Field::new("value_num", DataType::Float64, true),
+        Field::new("value_ts", DataType::Int64, true),
+        Field::new("value_ref", DataType::Utf8, true),
     ]))
 }
 
@@ -266,6 +275,14 @@ async fn to_lance(
             st(vkey),
             Arc::new(StringArray::from(crate::optional_strings(b, "quote"))),
             vec,
+            Arc::new(StringArray::from(crate::optional_strings(b, "entity_type"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "value_type"))),
+            Arc::new(arrow_array::Float64Array::from(crate::optional_f64(
+                b,
+                "value_num",
+            ))),
+            Arc::new(Int64Array::from(crate::optional_micros(b, "value_ts"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "value_ref"))),
         ],
     )?)
 }
@@ -501,20 +518,38 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             )
             .await?;
         }
-        let cols: &[&str] = if time_cols {
-            &["ekey", "vkey", "valid_from", "valid_to"]
-        } else {
-            &["ekey", "vkey"]
-        };
-        for col in cols {
-            ds.create_index(
-                &[col],
-                IndexType::BTree,
-                Some((*col).into()),
-                &ScalarIndexParams::default(),
-                true,
-            )
-            .await?;
+        // Key lookups and filters: BTree for ids, numbers and times, Bitmap for the few
+        // distinct types and predicates.
+        let mut btree = vec![
+            "ekey",
+            "vkey",
+            "entity",
+            "value_num",
+            "value_ts",
+            "value_ref",
+            "valid_from",
+        ];
+        if time_cols {
+            btree.push("valid_to");
+        }
+        for (cols, kind) in [
+            (btree, BuiltinIndexType::BTree),
+            (vec!["entity_type", "predicate"], BuiltinIndexType::Bitmap),
+        ] {
+            let index_type = match &kind {
+                BuiltinIndexType::Bitmap => IndexType::Bitmap,
+                _ => IndexType::BTree,
+            };
+            for col in cols {
+                ds.create_index(
+                    &[col],
+                    index_type,
+                    Some(col.into()),
+                    &ScalarIndexParams::for_builtin(kind.clone()),
+                    true,
+                )
+                .await?;
+            }
         }
     }
     let marks = RecordBatch::try_new(
@@ -526,6 +561,280 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
     OPEN.lock().unwrap().remove(&base_uri(base, scope));
     Ok((n_rows, files.len()))
+}
+
+/// A fact column a filter can test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Col {
+    Entity,
+    EntityType,
+    Predicate,
+    Value,
+    ValueNum,
+    ValueTs,
+    ValueRef,
+    ValidFrom,
+    ValidTo,
+}
+
+impl Col {
+    fn sql(self) -> &'static str {
+        match self {
+            Col::Entity => "`entity`",
+            Col::EntityType => "`entity_type`",
+            Col::Predicate => "`predicate`",
+            Col::Value => "`value`",
+            Col::ValueNum => "`value_num`",
+            Col::ValueTs => "`value_ts`",
+            Col::ValueRef => "`value_ref`",
+            Col::ValidFrom => "`valid_from`",
+            Col::ValidTo => "`valid_to`",
+        }
+    }
+
+    fn of(self, f: &Fact) -> Option<Lit> {
+        match self {
+            Col::Entity => Some(Lit::Str(f.entity.clone())),
+            Col::EntityType => f.entity_type.clone().map(Lit::Str),
+            Col::Predicate => Some(Lit::Str(f.predicate.clone())),
+            Col::Value => Some(Lit::Str(f.value.clone())),
+            Col::ValueNum => f.value_num.map(Lit::Num),
+            Col::ValueTs => f.value_ts.map(Lit::Int),
+            Col::ValueRef => f.value_ref.clone().map(Lit::Str),
+            Col::ValidFrom => Some(Lit::Int(f.valid_from)),
+            Col::ValidTo => f.valid_to.map(Lit::Int),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lit {
+    Str(String),
+    Num(f64),
+    Int(i64),
+}
+
+impl Lit {
+    fn sql(&self) -> String {
+        match self {
+            Lit::Str(s) => format!("'{}'", s.replace('\'', "''")),
+            Lit::Num(n) => format!("{n:?}"),
+            Lit::Int(i) => i.to_string(),
+        }
+    }
+
+    fn cmp(&self, other: &Lit) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Lit::Str(a), Lit::Str(b)) => Some(a.cmp(b)),
+            (Lit::Num(a), Lit::Num(b)) => a.partial_cmp(b),
+            (Lit::Int(a), Lit::Int(b)) => Some(a.cmp(b)),
+            (Lit::Num(a), Lit::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (Lit::Int(a), Lit::Num(b)) => (*a as f64).partial_cmp(b),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A predicate over fact rows. The index evaluates it as a Lance SQL prefilter (served by the
+/// scalar indexes); unindexed rows, and every index row again, are checked in memory by
+/// [`Filter::matches`], with SQL's three-valued logic, so both paths agree and the SQL only has
+/// to be no stricter than the in-memory check.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Filter {
+    Eq(Col, Lit),
+    In(Col, Vec<Lit>),
+    Cmp(Col, Op, Lit),
+    Null(Col),
+    NotNull(Col),
+    /// Case-insensitive substring of a text column.
+    Contains(Col, String),
+    And(Vec<Filter>),
+    Or(Vec<Filter>),
+    Not(Box<Filter>),
+}
+
+impl Filter {
+    pub fn and(filters: impl IntoIterator<Item = Filter>) -> Filter {
+        let v: Vec<Filter> = filters.into_iter().collect();
+        if v.len() == 1 {
+            v.into_iter().next().unwrap()
+        } else {
+            Filter::And(v)
+        }
+    }
+
+    pub fn to_sql(&self) -> String {
+        match self {
+            Filter::Eq(c, l) => format!("{} = {}", c.sql(), l.sql()),
+            Filter::In(_, ls) if ls.is_empty() => "false".into(),
+            Filter::In(c, ls) => format!(
+                "{} IN ({})",
+                c.sql(),
+                ls.iter().map(Lit::sql).collect::<Vec<_>>().join(", ")
+            ),
+            Filter::Cmp(c, op, l) => {
+                let op = match op {
+                    Op::Ne => "<>",
+                    Op::Lt => "<",
+                    Op::Le => "<=",
+                    Op::Gt => ">",
+                    Op::Ge => ">=",
+                };
+                format!("{} {op} {}", c.sql(), l.sql())
+            }
+            Filter::Null(c) => format!("{} IS NULL", c.sql()),
+            Filter::NotNull(c) => format!("{} IS NOT NULL", c.sql()),
+            // LIKE wildcards in the needle widen the pattern; the in-memory check is exact.
+            Filter::Contains(c, s) => format!(
+                "lower({}) LIKE '%{}%'",
+                c.sql(),
+                s.to_lowercase()
+                    .replace(['%', '_'], "%")
+                    .replace('\'', "''")
+            ),
+            Filter::And(fs) if fs.is_empty() => "true".into(),
+            Filter::Or(fs) if fs.is_empty() => "false".into(),
+            Filter::And(fs) => fs
+                .iter()
+                .map(|f| format!("({})", f.to_sql()))
+                .collect::<Vec<_>>()
+                .join(" AND "),
+            Filter::Or(fs) => fs
+                .iter()
+                .map(|f| format!("({})", f.to_sql()))
+                .collect::<Vec<_>>()
+                .join(" OR "),
+            Filter::Not(f) => format!("NOT ({})", f.to_sql()),
+        }
+    }
+
+    pub fn matches(&self, f: &Fact) -> bool {
+        self.eval(f) == Some(true)
+    }
+
+    /// SQL semantics: a comparison with a null column is unknown (None), and NOT unknown is too.
+    fn eval(&self, f: &Fact) -> Option<bool> {
+        use std::cmp::Ordering::*;
+        match self {
+            Filter::Eq(c, l) => Some(c.of(f)?.cmp(l)? == Equal),
+            Filter::In(c, ls) => {
+                let v = c.of(f)?;
+                Some(ls.iter().any(|l| v.cmp(l) == Some(Equal)))
+            }
+            Filter::Cmp(c, op, l) => {
+                let o = c.of(f)?.cmp(l)?;
+                Some(match op {
+                    Op::Ne => o != Equal,
+                    Op::Lt => o == Less,
+                    Op::Le => o != Greater,
+                    Op::Gt => o == Greater,
+                    Op::Ge => o != Less,
+                })
+            }
+            Filter::Null(c) => Some(c.of(f).is_none()),
+            Filter::NotNull(c) => Some(c.of(f).is_some()),
+            Filter::Contains(c, s) => match c.of(f)? {
+                Lit::Str(v) => Some(v.to_lowercase().contains(&s.to_lowercase())),
+                _ => None,
+            },
+            Filter::And(fs) => {
+                let mut unknown = false;
+                for x in fs {
+                    match x.eval(f) {
+                        Some(false) => return Some(false),
+                        None => unknown = true,
+                        Some(true) => {}
+                    }
+                }
+                (!unknown).then_some(true)
+            }
+            Filter::Or(fs) => {
+                let mut unknown = false;
+                for x in fs {
+                    match x.eval(f) {
+                        Some(true) => return Some(true),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                }
+                (!unknown).then_some(false)
+            }
+            Filter::Not(x) => x.eval(f).map(|b| !b),
+        }
+    }
+}
+
+/// Columns read back from the index for a fact (everything but the embedding).
+const FACT_COLUMNS: &[&str] = &[
+    "data_file",
+    "commit_id",
+    "fact_id",
+    "entity",
+    "predicate",
+    "value",
+    "valid_from",
+    "valid_to",
+    "sources",
+    "quote",
+    "entity_type",
+    "value_type",
+    "value_num",
+    "value_ts",
+    "value_ref",
+];
+
+/// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the
+/// index (the filter as a prefilter, served by its scalar indexes) for files it holds that are
+/// still current, and from the unindexed tail in memory. With `history`, superseded rows (the
+/// closed part) are read too.
+pub(crate) async fn scan(
+    store: &Store,
+    scope: &Scope,
+    filter: &Filter,
+    history: bool,
+) -> Result<Vec<(String, Fact)>> {
+    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let (current, tail) = store.fact_files(scope, &index.held).await?;
+    let sql = filter.to_sql();
+    let mut out = vec![];
+    let parts = [Some(&index.open), history.then_some(&index.closed)];
+    for ds in parts.into_iter().flatten().flatten() {
+        let batches: Vec<RecordBatch> = ds
+            .scan()
+            .filter(&sql)?
+            .project(FACT_COLUMNS)?
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
+        for b in &batches {
+            let file = crate::strings(b, "data_file");
+            for (i, row) in crate::decode_facts(b, "sources").into_iter().enumerate() {
+                if current.contains(&file[i]) && filter.matches(&row.1) {
+                    out.push(row);
+                }
+            }
+        }
+    }
+    for (_, rows) in &tail {
+        for b in rows.iter() {
+            out.extend(
+                crate::decode_facts(b, "source_episodes")
+                    .into_iter()
+                    .filter(|(_, f)| (history || f.valid_to.is_none()) && filter.matches(f)),
+            );
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -577,7 +886,15 @@ pub async fn search(
     session.search(store, who, query, k, valid_at).await
 }
 
-/// [`search`] against an already-pinned visibility state.
+/// Index rows fetched per search part start at this multiple of `k`, and grow by 4x while too
+/// few of them are visible to the principal (a selective filter or a narrow ACL), up to
+/// MAX_FETCH, so a principal who may see few facts still gets their top `k`.
+const FETCH_MULTIPLE: usize = 20;
+const MAX_FETCH: usize = 20_000;
+
+/// [`search`] against an already-pinned visibility state, optionally restricted by `filter`
+/// (applied before ranking).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_with(
     store: &Store,
     scope: &Scope,
@@ -586,6 +903,7 @@ pub(crate) async fn search_with(
     query: &str,
     k: usize,
     valid_at: Option<i64>,
+    filter: Option<&Filter>,
 ) -> Result<Vec<Hit>> {
     let q_terms: HashSet<String> = terms(query)
         .into_iter()
@@ -598,12 +916,15 @@ pub(crate) async fn search_with(
     fts_query.sort_unstable();
     let fts_query = fts_query.join(" ");
     let q_vec = Float32Array::from(embed(vec![query.to_string()]).await?.remove(0));
-    let mut hits: HashMap<String, Hit> = HashMap::new();
+    // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
+    let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
     // A fact the principal may see, found by keyword (with its BM25) or by vector (with its
     // distance), or both.
-    let mut consider =
+    let consider =
         |fact: Fact, commit: &str, bm25: Option<f32>, distance: Option<f32>, from_tail: bool| {
-            if !vis.allows(commit, &fact, who, valid_at) {
+            if !vis.allows(commit, &fact, who, valid_at)
+                || filter.is_some_and(|flt| !flt.matches(&fact))
+            {
                 return;
             }
             let matched = terms(&fact_text(&fact.entity, &fact.predicate, &fact.value))
@@ -613,6 +934,7 @@ pub(crate) async fn search_with(
             if bm25.is_none() && distance.is_none() {
                 return;
             }
+            let mut hits = hits.lock().unwrap();
             let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
                 fact: vis.annotate(fact),
                 terms_matched: matched,
@@ -636,78 +958,94 @@ pub(crate) async fn search_with(
     // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
     // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
     // be, so that part is skipped.
+    let user_sql = filter.map(Filter::to_sql);
     let parts: Vec<(&Dataset, Option<String>)> = [
-        index.open.as_ref().map(|d| (d, None)),
+        index.open.as_ref().map(|d| (d, user_sql.clone())),
         index
             .closed
             .as_ref()
             .filter(|_| valid_at != Some(i64::MAX))
             .map(|d| {
-                let filter = valid_at.map(|t| {
+                let time = valid_at.map(|t| {
                     format!("(valid_from IS NULL OR valid_from <= {t}) AND valid_to > {t}")
                 });
-                (d, filter)
+                let both = match (time, &user_sql) {
+                    (Some(t), Some(u)) => Some(format!("({t}) AND ({u})")),
+                    (t, u) => t.or(u.clone()),
+                };
+                (d, both)
             }),
     ]
     .into_iter()
     .flatten()
     .collect();
-    for (ds, filter) in parts {
-        // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
-        // the query, which makes the index return the BM25 top-k; a scanner limit would
-        // truncate an unranked match stream instead.
-        for by_vector in [false, true] {
-            if !by_vector && q_terms.is_empty() {
-                continue;
-            }
-            let mut scan = ds.scan();
-            if let Some(f) = &filter {
-                scan.filter(f)?.prefilter(true);
-            }
-            if by_vector {
-                scan.nearest("vec", &q_vec, k * 20)?.nprobes(NPROBES);
-            } else {
-                scan.full_text_search(
-                    FullTextSearchQuery::new(fts_query.clone()).limit(Some((k * 20) as i64)),
-                )?;
-            }
-            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
-            for b in &batches {
-                let file = crate::strings(b, "data_file");
-                let col = if by_vector { "_distance" } else { "_score" };
-                let v = b
-                    .column_by_name(col)
-                    .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
-                // Keyword hits are scored by vector too, from their stored embedding: every
-                // candidate gets both ranks. Otherwise a fact that only keywords find (outside
-                // the nearest k*20, say behind hundreds of near-duplicates of one entity) is
-                // outvoted by any fact both lists happen to hold.
-                let vecs = b
-                    .column_by_name("vec")
-                    .map(|c| c.as_fixed_size_list().clone());
-                let q = q_vec.values();
-                for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate()
-                {
-                    if current.contains(&file[i]) {
-                        let x = v.as_ref().map_or(0.0, |s| s.value(i));
-                        if by_vector {
-                            consider(fact, &commit, None, Some(x), false);
-                        } else {
-                            let d = vecs.as_ref().map(|vs| {
-                                let row = vs.value(i);
-                                let e = row.as_primitive::<arrow_array::types::Float32Type>();
-                                e.values()
-                                    .iter()
-                                    .zip(q.iter())
-                                    .map(|(a, b)| (a - b) * (a - b))
-                                    .sum()
-                            });
-                            consider(fact, &commit, Some(x), d, false);
+    let mut fetch = k * FETCH_MULTIPLE;
+    loop {
+        // Whether some ranked list was cut at `fetch` rows (more candidates exist past it).
+        let mut saturated = false;
+        for (ds, filter) in &parts {
+            // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
+            // the query, which makes the index return the BM25 top-k; a scanner limit would
+            // truncate an unranked match stream instead.
+            for by_vector in [false, true] {
+                if !by_vector && q_terms.is_empty() {
+                    continue;
+                }
+                let mut scan = ds.scan();
+                if let Some(f) = filter {
+                    scan.filter(f)?.prefilter(true);
+                }
+                if by_vector {
+                    scan.nearest("vec", &q_vec, fetch)?.nprobes(NPROBES);
+                } else {
+                    scan.full_text_search(
+                        FullTextSearchQuery::new(fts_query.clone()).limit(Some(fetch as i64)),
+                    )?;
+                }
+                let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+                saturated |= batches.iter().map(|b| b.num_rows()).sum::<usize>() >= fetch;
+                for b in &batches {
+                    let file = crate::strings(b, "data_file");
+                    let col = if by_vector { "_distance" } else { "_score" };
+                    let v = b
+                        .column_by_name(col)
+                        .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
+                    // Keyword hits are scored by vector too, from their stored embedding: every
+                    // candidate gets both ranks. Otherwise a fact that only keywords find (outside
+                    // the nearest k*20, say behind hundreds of near-duplicates of one entity) is
+                    // outvoted by any fact both lists happen to hold.
+                    let vecs = b
+                        .column_by_name("vec")
+                        .map(|c| c.as_fixed_size_list().clone());
+                    let q = q_vec.values();
+                    for (i, (commit, fact)) in
+                        crate::decode_facts(b, "sources").into_iter().enumerate()
+                    {
+                        if current.contains(&file[i]) {
+                            let x = v.as_ref().map_or(0.0, |s| s.value(i));
+                            if by_vector {
+                                consider(fact, &commit, None, Some(x), false);
+                            } else {
+                                let d = vecs.as_ref().map(|vs| {
+                                    let row = vs.value(i);
+                                    let e = row.as_primitive::<arrow_array::types::Float32Type>();
+                                    e.values()
+                                        .iter()
+                                        .zip(q.iter())
+                                        .map(|(a, b)| (a - b) * (a - b))
+                                        .sum()
+                                });
+                                consider(fact, &commit, Some(x), d, false);
+                            }
                         }
                     }
                 }
             }
         }
+        if hits.lock().unwrap().len() >= k || !saturated || fetch >= MAX_FETCH {
+            break;
+        }
+        fetch = (fetch * 4).min(MAX_FETCH);
     }
 
     // The unindexed tail: newer, rewritten or newly-deleted-from data files, scanned directly.
@@ -774,7 +1112,7 @@ pub(crate) async fn search_with(
     // informative terms they contain, times the best indexed score, so a fresh exact match
     // ranks with the best hits.
     // ponytail: the tail estimate ignores IDF; keep index-wide term stats if fresh rows misrank.
-    let mut out: Vec<Hit> = hits.into_values().collect();
+    let mut out: Vec<Hit> = hits.into_inner().unwrap().into_values().collect();
     let top = out
         .iter()
         .filter(|h| !h.from_tail)

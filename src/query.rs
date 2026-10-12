@@ -1,0 +1,1603 @@
+//! The query language: one JSON shape for HTTP (`/query`), MCP (`query_memory`) and the CLI.
+//! It knows no domain. Types, predicates, value types and cardinality all come from the scope's
+//! schema (`crate::schema`), so the same engine answers a sales scope, an engineering scope or
+//! the test corpus.
+//!
+//! ```json
+//! {"find": "entities", "type": "deal",
+//!  "where": [{"attr": "stage", "in": ["proposal", "negotiation"]},
+//!            {"attr": "amount", "gte": 50000},
+//!            {"rel": "account", "to": {"where": [{"attr": "industry", "eq": "insurance"}]}}],
+//!  "select": ["stage", "amount", "owner.name"], "order": [{"by": "amount", "dir": "desc"}],
+//!  "time": "now", "limit": 20}
+//! ```
+//!
+//! `find`: `entities` (cards: each entity's values), `facts`, `count` (with `group_by` and
+//! `metrics`), `changes` (what started or ended in a `between` window) or `schema`. `where`
+//! clauses all hold; each is `{"attr", <op>: value}` (`eq ne in gt gte lt lte between exists
+//! missing contains older_than within`), `{"rel": attr, "to": query}` (follow a reference),
+//! `{"rel_from": attr, "from": query}` (entities another entity points at), `{"any": [...]}`
+//! or `{"not": clause}`. `time` is `now`, `all`, `{"as_of": T}` or `{"between": [T1, T2]}`.
+//! Under `now` and `as_of`, a newer value of a one-valued predicate hides the older ones.
+//! The caller's identity is never a clause: every fact is filtered by what they may see.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde_json::{Map, Value, json};
+
+use crate::schema::{self, Card, Schema, ValueType};
+use crate::search::{Col, Filter, Lit, Op};
+use crate::{Fact, Principal, Session, Store};
+
+/// Rel and rel_from sub-queries nest at most this deep.
+const MAX_DEPTH: usize = 2;
+/// Ids per IN list sent to the index.
+const CHUNK: usize = 500;
+const DEFAULT_LIMIT: usize = 25;
+const MAX_LIMIT: usize = 500;
+
+/// A query the caller got wrong: the message is meant for them.
+#[derive(Debug)]
+pub struct QueryError(pub String);
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+fn bad<T>(msg: impl Into<String>) -> Result<T> {
+    Err(QueryError(msg.into()).into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Find {
+    Entities,
+    Facts,
+    Count,
+    Changes,
+    Schema,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Time {
+    Now,
+    All,
+    AsOf(i64),
+    Between(i64, i64),
+}
+
+#[derive(Clone, Debug)]
+pub enum Cond {
+    Eq(Value),
+    Ne(Value),
+    In(Vec<Value>),
+    Gt(Value),
+    Gte(Value),
+    Lt(Value),
+    Lte(Value),
+    Between(Value, Value),
+    Exists,
+    Missing,
+    Contains(String),
+    /// Older than this many microseconds before the query's reference time.
+    OlderThan(i64),
+    Within(i64),
+    /// The value names one of these entities (a resolved `rel`).
+    RefIn(Arc<BTreeSet<String>>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Clause {
+    Attr { attr: String, conds: Vec<Cond> },
+    Rel { attr: String, to: Box<Query> },
+    RelFrom { attr: String, from: Box<Query> },
+    Any(Vec<Clause>),
+    Not(Box<Clause>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Order {
+    Relevance,
+    Time,
+    Id,
+    By { attr: String, desc: bool },
+}
+
+#[derive(Clone, Debug)]
+pub enum Metric {
+    Count,
+    Sum(String),
+    Avg(String),
+    Min(String),
+    Max(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub find: Find,
+    pub ty: Option<String>,
+    pub ids: Vec<String>,
+    pub name: Option<String>,
+    pub clauses: Vec<Clause>,
+    pub time: Time,
+    pub text: Option<String>,
+    pub select: Option<Vec<String>>,
+    pub group_by: Option<String>,
+    pub metrics: Vec<Metric>,
+    pub order: Option<Order>,
+    pub evidence: bool,
+    pub limit: usize,
+}
+
+impl Query {
+    /// Parse a query; `now` (µs) resolves `"now"` and relative times.
+    pub fn parse(v: &Value, now: i64) -> Result<Query> {
+        let Some(o) = v.as_object() else {
+            return bad("a query is a JSON object");
+        };
+        const KEYS: &[&str] = &[
+            "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
+            "metrics", "order", "include", "limit",
+        ];
+        if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return bad(format!(
+                "unknown query key {k:?} (known: {})",
+                KEYS.join(", ")
+            ));
+        }
+        let find = match o.get("find").and_then(Value::as_str).unwrap_or("entities") {
+            "entities" => Find::Entities,
+            "facts" => Find::Facts,
+            "count" => Find::Count,
+            "changes" => Find::Changes,
+            "schema" => Find::Schema,
+            f => {
+                return bad(format!(
+                    "find must be entities, facts, count, changes or schema, not {f:?}"
+                ));
+            }
+        };
+        let ids = match o.get("id") {
+            None | Some(Value::Null) => vec![],
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|x| x.as_str().map(String::from))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| QueryError("id must be a string or a list of strings".into()))?,
+            _ => return bad("id must be a string or a list of strings"),
+        };
+        let name = match o.get("match") {
+            None | Some(Value::Null) => None,
+            Some(m) => match m.get("name").and_then(Value::as_str) {
+                Some(n) if !n.trim().is_empty() => Some(n.trim().to_string()),
+                _ => return bad("match is {\"name\": \"…\"}"),
+            },
+        };
+        let clauses = match o.get("where") {
+            None | Some(Value::Null) => vec![],
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|c| parse_clause(c, now))
+                .collect::<Result<_>>()?,
+            Some(c @ Value::Object(_)) => vec![parse_clause(c, now)?],
+            _ => return bad("where is a list of clauses"),
+        };
+        let time = match o.get("time") {
+            None | Some(Value::Null) => Time::Now,
+            Some(Value::String(s)) if s == "now" => Time::Now,
+            Some(Value::String(s)) if s == "all" => Time::All,
+            Some(Value::Object(t)) if t.contains_key("as_of") => {
+                Time::AsOf(instant(&t["as_of"], now)?)
+            }
+            Some(Value::Object(t)) if t.contains_key("between") => match t["between"].as_array() {
+                Some(b) if b.len() == 2 => {
+                    let (a, z) = (instant(&b[0], now)?, instant(&b[1], now)?);
+                    if a > z {
+                        return bad("time.between must run from earlier to later");
+                    }
+                    Time::Between(a, z)
+                }
+                _ => return bad("time.between is [from, to]"),
+            },
+            _ => return bad("time is \"now\", \"all\", {\"as_of\": T} or {\"between\": [T1, T2]}"),
+        };
+        let strings = |k: &str| -> Result<Option<Vec<String>>> {
+            match o.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|x| x.as_str().map(String::from))
+                    .collect::<Option<Vec<_>>>()
+                    .map(Some)
+                    .ok_or_else(|| QueryError(format!("{k} is a list of strings")).into()),
+                _ => bad(format!("{k} is a list of strings")),
+            }
+        };
+        let metrics = match o.get("metrics") {
+            None | Some(Value::Null) => vec![],
+            Some(Value::Array(a)) => a.iter().map(parse_metric).collect::<Result<_>>()?,
+            _ => return bad("metrics is a list"),
+        };
+        let order = match o.get("order") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(match s.as_str() {
+                "relevance" => Order::Relevance,
+                "time" => Order::Time,
+                "id" => Order::Id,
+                _ => {
+                    return bad(
+                        "order is relevance, time, id or [{\"by\": attr, \"dir\": asc|desc}]",
+                    );
+                }
+            }),
+            Some(Value::Array(a)) if a.len() == 1 => {
+                let by = a[0]["by"]
+                    .as_str()
+                    .ok_or_else(|| QueryError("order needs \"by\"".into()))?;
+                let desc = match a[0]["dir"].as_str().unwrap_or("asc") {
+                    "asc" => false,
+                    "desc" => true,
+                    _ => return bad("order dir is asc or desc"),
+                };
+                Some(Order::By {
+                    attr: by.to_string(),
+                    desc,
+                })
+            }
+            _ => return bad("order is relevance, time, id or [{\"by\": attr, \"dir\": asc|desc}]"),
+        };
+        let include = strings("include")?.unwrap_or_default();
+        if let Some(i) = include.iter().find(|i| *i != "evidence") {
+            return bad(format!("include knows only \"evidence\", not {i:?}"));
+        }
+        let limit = match o.get("limit") {
+            None | Some(Value::Null) => DEFAULT_LIMIT,
+            Some(l) => match l.as_u64() {
+                Some(n) if n >= 1 => (n as usize).min(MAX_LIMIT),
+                _ => return bad("limit is a positive integer"),
+            },
+        };
+        Ok(Query {
+            find,
+            ty: o.get("type").and_then(Value::as_str).map(String::from),
+            ids,
+            name,
+            clauses,
+            time,
+            text: o
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from),
+            select: strings("select")?,
+            group_by: o.get("group_by").and_then(Value::as_str).map(String::from),
+            metrics,
+            order,
+            evidence: !include.is_empty(),
+            limit,
+        })
+    }
+}
+
+fn parse_metric(m: &Value) -> Result<Metric> {
+    if m.as_str() == Some("count") {
+        return Ok(Metric::Count);
+    }
+    let Some(o) = m.as_object().filter(|o| o.len() == 1) else {
+        return bad("a metric is \"count\" or {\"sum\"|\"avg\"|\"min\"|\"max\": attr}");
+    };
+    let (k, v) = o.iter().next().unwrap();
+    let attr = v
+        .as_str()
+        .ok_or_else(|| QueryError(format!("{k} takes an attribute name")))?
+        .to_string();
+    Ok(match k.as_str() {
+        "sum" => Metric::Sum(attr),
+        "avg" => Metric::Avg(attr),
+        "min" => Metric::Min(attr),
+        "max" => Metric::Max(attr),
+        _ => return bad(format!("unknown metric {k}")),
+    })
+}
+
+fn parse_clause(c: &Value, now: i64) -> Result<Clause> {
+    let Some(o) = c.as_object() else {
+        return bad("a where clause is an object");
+    };
+    if let Some(a) = o.get("any") {
+        let Some(a) = a.as_array() else {
+            return bad("any is a list of clauses");
+        };
+        return Ok(Clause::Any(
+            a.iter()
+                .map(|x| parse_clause(x, now))
+                .collect::<Result<_>>()?,
+        ));
+    }
+    if let Some(n) = o.get("not") {
+        return Ok(Clause::Not(Box::new(parse_clause(n, now)?)));
+    }
+    if let Some(attr) = o.get("rel").and_then(Value::as_str) {
+        let to = o
+            .get("to")
+            .ok_or_else(|| QueryError("rel needs \"to\": a query".into()))?;
+        return Ok(Clause::Rel {
+            attr: attr.into(),
+            to: Box::new(Query::parse(to, now)?),
+        });
+    }
+    if let Some(attr) = o.get("rel_from").and_then(Value::as_str) {
+        let from = o
+            .get("from")
+            .ok_or_else(|| QueryError("rel_from needs \"from\": a query".into()))?;
+        return Ok(Clause::RelFrom {
+            attr: attr.into(),
+            from: Box::new(Query::parse(from, now)?),
+        });
+    }
+    let Some(attr) = o.get("attr").and_then(Value::as_str) else {
+        return bad("a where clause has attr, rel, rel_from, any or not");
+    };
+    let mut conds = vec![];
+    for (k, v) in o.iter().filter(|(k, _)| *k != "attr") {
+        conds.push(match k.as_str() {
+            "eq" => Cond::Eq(v.clone()),
+            "ne" => Cond::Ne(v.clone()),
+            "in" => Cond::In(
+                v.as_array()
+                    .ok_or_else(|| QueryError("in takes a list".into()))?
+                    .clone(),
+            ),
+            "gt" => Cond::Gt(v.clone()),
+            "gte" => Cond::Gte(v.clone()),
+            "lt" => Cond::Lt(v.clone()),
+            "lte" => Cond::Lte(v.clone()),
+            "between" => match v.as_array() {
+                Some(b) if b.len() == 2 => Cond::Between(b[0].clone(), b[1].clone()),
+                _ => return bad("between takes [low, high]"),
+            },
+            "exists" if v.as_bool() == Some(true) => Cond::Exists,
+            "exists" if v.as_bool() == Some(false) => Cond::Missing,
+            "missing" if v.as_bool() == Some(true) => Cond::Missing,
+            "contains" => Cond::Contains(
+                v.as_str()
+                    .ok_or_else(|| QueryError("contains takes text".into()))?
+                    .to_string(),
+            ),
+            "older_than" => Cond::OlderThan(duration(v)?),
+            "within" => Cond::Within(duration(v)?),
+            other => {
+                return bad(format!(
+                    "unknown operator {other:?} on {attr} (eq ne in gt gte lt lte between exists missing contains older_than within)"
+                ));
+            }
+        });
+    }
+    if conds.is_empty() {
+        conds.push(Cond::Exists);
+    }
+    let _ = now;
+    Ok(Clause::Attr {
+        attr: attr.into(),
+        conds,
+    })
+}
+
+/// `"now"`, microseconds since the epoch, a date or an RFC 3339 instant.
+fn instant(v: &Value, now: i64) -> Result<i64> {
+    match v {
+        Value::String(s) if s == "now" => Ok(now),
+        Value::Number(n) => n
+            .as_i64()
+            .ok_or_else(|| QueryError("times are integer microseconds".into()).into()),
+        Value::String(s) => schema::parse_instant(s)
+            .map_err(|_| QueryError(format!("{s:?} is not a date or RFC 3339 time")).into()),
+        _ => bad("a time is \"now\", microseconds, a date or an RFC 3339 instant"),
+    }
+}
+
+/// `"14d"`, `"6h"`, `"2w"`, `"30m"` as microseconds.
+fn duration(v: &Value) -> Result<i64> {
+    let s = v.as_str().unwrap_or_default().trim();
+    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: i64 = n
+        .parse()
+        .map_err(|_| QueryError(format!("{s:?} is not a duration like 14d, 6h, 2w or 30m")))?;
+    let us = match unit {
+        "m" => 60_000_000,
+        "h" => 3_600_000_000,
+        "d" => 86_400_000_000,
+        "w" => 7 * 86_400_000_000,
+        _ => return bad(format!("{s:?} is not a duration like 14d, 6h, 2w or 30m")),
+    };
+    Ok(n * us)
+}
+
+/// Run a query against a pinned session as `who`. Returns the JSON answer.
+pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -> Result<Value> {
+    let x = Exec {
+        store,
+        session,
+        who,
+        schema: session.schema(),
+        now: chrono::Utc::now().timestamp_micros(),
+    };
+    let mut out = match q.find {
+        Find::Schema => json!({
+            "schema": x.schema.as_deref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
+        }),
+        // Boxed: these futures are large (index scans), and callers may poll them on a small stack.
+        Find::Entities => Box::pin(x.entities(q)).await?,
+        Find::Facts => Box::pin(x.facts(q)).await?,
+        Find::Count => Box::pin(x.count(q)).await?,
+        Find::Changes => Box::pin(x.changes(q)).await?,
+    };
+    if let Some(o) = out.as_object_mut() {
+        o.insert(
+            "schema_version".into(),
+            json!(
+                x.schema
+                    .as_ref()
+                    .map(|s| format!("{}@{}", s.name, s.version))
+            ),
+        );
+        o.insert(
+            "as_of".into(),
+            json!(schema::format_instant(x.reference(q.time))),
+        );
+    }
+    Ok(out)
+}
+
+/// Parse and run in one go (what the HTTP, MCP and CLI surfaces call).
+pub async fn run_json(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    v: &Value,
+) -> Result<Value> {
+    let q = Query::parse(v, chrono::Utc::now().timestamp_micros())?;
+    run(store, session, who, &q).await
+}
+
+struct Exec<'a> {
+    store: &'a Store,
+    session: &'a Session,
+    who: &'a Principal,
+    schema: Option<Arc<Schema>>,
+    now: i64,
+}
+
+impl Exec<'_> {
+    /// The instant relative times count back from.
+    fn reference(&self, t: Time) -> i64 {
+        match t {
+            Time::AsOf(t) | Time::Between(_, t) => t,
+            _ => self.now,
+        }
+    }
+
+    fn card(&self, f: &Fact) -> Card {
+        self.schema.as_ref().map_or(Card::Many, |s| {
+            s.card(f.entity_type.as_deref(), &f.predicate)
+        })
+    }
+
+    /// The value type of `attr` on `ty`, or on whichever types declare it when they agree.
+    fn value_type(&self, ty: Option<&str>, attr: &str) -> Option<ValueType> {
+        let s = self.schema.as_ref()?;
+        if attr == schema::NAME || attr == schema::ALIAS {
+            return Some(ValueType::String);
+        }
+        match ty {
+            Some(t) => s.predicate(t, attr).map(|p| p.value),
+            None => {
+                let kinds: BTreeSet<_> = s
+                    .types
+                    .values()
+                    .filter_map(|d| d.predicates.get(attr).map(|p| p.value))
+                    .collect();
+                (kinds.len() == 1).then(|| *kinds.iter().next().unwrap())
+            }
+        }
+    }
+
+    fn check_type(&self, ty: Option<&str>) -> Result<()> {
+        if let (Some(t), Some(s)) = (ty, &self.schema)
+            && !s.types.contains_key(t)
+        {
+            return bad(format!(
+                "schema {} has no type {t:?} (types: {})",
+                s.name,
+                s.types.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if ty.is_some() && self.schema.is_none() {
+            return bad("this scope has no schema, so it has no types; leave out \"type\"");
+        }
+        Ok(())
+    }
+
+    fn check_attr(&self, ty: Option<&str>, attr: &str) -> Result<()> {
+        if let (Some(t), Some(s)) = (ty, &self.schema)
+            && s.predicate(t, attr).is_none()
+            && s.mode == schema::Mode::Strict
+        {
+            return bad(format!(
+                "type {t} has no attribute {attr:?} (attributes: {})",
+                s.types[t]
+                    .predicates
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Facts matching `filter` that the caller may see under `time` (history read when the time
+    /// needs it), with backfilled quotes filled in.
+    async fn visible(&self, filter: &Filter, time: Time) -> Result<Vec<Fact>> {
+        let history = !matches!(time, Time::Now);
+        let rows = crate::search::scan(self.store, self.session.scope(), filter, history).await?;
+        let vis = self.session.vis();
+        let valid_at = match time {
+            Time::Now => Some(i64::MAX),
+            Time::AsOf(t) => Some(t),
+            Time::All | Time::Between(..) => None,
+        };
+        Ok(rows
+            .into_iter()
+            .filter(|(c, f)| vis.allows(c, f, self.who, valid_at))
+            .filter(|(_, f)| match time {
+                // overlaps the window
+                Time::Between(a, z) => f.valid_from <= z && f.valid_to.is_none_or(|e| e > a),
+                _ => true,
+            })
+            .map(|(_, f)| vis.annotate(f))
+            .collect())
+    }
+
+    /// `visible` over `ids` in chunks, each with `base` and `col IN chunk`.
+    async fn visible_in(
+        &self,
+        base: &[Filter],
+        col: Col,
+        ids: &BTreeSet<String>,
+        time: Time,
+    ) -> Result<Vec<Fact>> {
+        let ids: Vec<&String> = ids.iter().collect();
+        let mut out = vec![];
+        for chunk in ids.chunks(CHUNK) {
+            let mut f = base.to_vec();
+            f.push(Filter::In(
+                col,
+                chunk.iter().map(|s| Lit::Str((*s).clone())).collect(),
+            ));
+            out.extend(self.visible(&Filter::and(f), time).await?);
+        }
+        Ok(out)
+    }
+
+    /// Under `now` and `as_of`, keep only the latest value of each one-valued (entity, predicate).
+    fn current(&self, facts: Vec<Fact>, time: Time) -> Vec<Fact> {
+        if !matches!(time, Time::Now | Time::AsOf(_)) {
+            return facts;
+        }
+        let mut latest: HashMap<(String, String), Fact> = HashMap::new();
+        let mut out = vec![];
+        for f in facts {
+            if self.card(&f) == Card::Many {
+                out.push(f);
+                continue;
+            }
+            let key = (f.entity.clone(), f.predicate.clone());
+            match latest.get(&key) {
+                Some(g) if (g.valid_from, &g.fact_id) >= (f.valid_from, &f.fact_id) => {}
+                _ => {
+                    latest.insert(key, f);
+                }
+            }
+        }
+        out.extend(latest.into_values());
+        out
+    }
+
+    /// The column and literal a condition compares, by the attribute's value type.
+    fn lit(&self, vt: Option<ValueType>, v: &Value, reference: i64) -> Result<(Col, Lit)> {
+        let text = || match v {
+            Value::String(s) => Ok(s.clone()),
+            Value::Number(n) => Ok(n.to_string()),
+            Value::Bool(b) => Ok(b.to_string()),
+            _ => bad(format!("{v} is not a value to compare with")),
+        };
+        Ok(match vt {
+            Some(t) if t.numeric() => {
+                let n = match v {
+                    Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+                    Value::String(s) => s
+                        .trim_start_matches(['$', '€', '£'])
+                        .replace(',', "")
+                        .trim()
+                        .parse()
+                        .unwrap_or(f64::NAN),
+                    _ => f64::NAN,
+                };
+                if !n.is_finite() {
+                    return bad(format!("{v} is not a number"));
+                }
+                (Col::ValueNum, Lit::Num(n))
+            }
+            Some(t) if t.temporal() => (Col::ValueTs, Lit::Int(instant(v, reference)?)),
+            Some(ValueType::Ref) => (Col::ValueRef, Lit::Str(text()?)),
+            Some(ValueType::Bool) => (
+                Col::Value,
+                Lit::Str(match v {
+                    Value::Bool(b) => b.to_string(),
+                    _ => text()?.to_ascii_lowercase(),
+                }),
+            ),
+            _ => (Col::Value, Lit::Str(text()?)),
+        })
+    }
+
+    /// The fact-level filter for one condition on an attribute of value type `vt`.
+    fn cond_filter(
+        &self,
+        vt: Option<ValueType>,
+        c: &Cond,
+        reference: i64,
+    ) -> Result<Option<Filter>> {
+        let cmp = |op: Op, v: &Value| -> Result<Filter> {
+            let (col, lit) = self.lit(vt, v, reference)?;
+            if col == Col::Value && op != Op::Ne {
+                return bad("ranges need a number, money, date or timestamp attribute");
+            }
+            Ok(Filter::Cmp(col, op, lit))
+        };
+        let relative = |op: Op, d: i64| -> Result<Filter> {
+            if !vt.is_some_and(ValueType::temporal) {
+                return bad("older_than and within need a date or timestamp attribute");
+            }
+            Ok(Filter::Cmp(Col::ValueTs, op, Lit::Int(reference - d)))
+        };
+        Ok(Some(match c {
+            Cond::Eq(v) => {
+                let (col, lit) = self.lit(vt, v, reference)?;
+                Filter::Eq(col, lit)
+            }
+            Cond::Ne(v) => cmp(Op::Ne, v)?,
+            Cond::In(vs) => {
+                let lits = vs
+                    .iter()
+                    .map(|v| self.lit(vt, v, reference))
+                    .collect::<Result<Vec<_>>>()?;
+                let col = lits.first().map_or(Col::Value, |(c, _)| *c);
+                Filter::In(col, lits.into_iter().map(|(_, l)| l).collect())
+            }
+            Cond::Gt(v) => cmp(Op::Gt, v)?,
+            Cond::Gte(v) => cmp(Op::Ge, v)?,
+            Cond::Lt(v) => cmp(Op::Lt, v)?,
+            Cond::Lte(v) => cmp(Op::Le, v)?,
+            Cond::Between(a, z) => Filter::And(vec![cmp(Op::Ge, a)?, cmp(Op::Le, z)?]),
+            Cond::Contains(s) => Filter::Contains(Col::Value, s.clone()),
+            Cond::OlderThan(d) => relative(Op::Lt, *d)?,
+            Cond::Within(d) => Filter::And(vec![
+                relative(Op::Ge, *d)?,
+                Filter::Cmp(Col::ValueTs, Op::Le, Lit::Int(reference)),
+            ]),
+            Cond::RefIn(set) => Filter::In(
+                if vt == Some(ValueType::Ref) {
+                    Col::ValueRef
+                } else {
+                    Col::Value
+                },
+                set.iter().map(|s| Lit::Str(s.clone())).collect(),
+            ),
+            Cond::Exists | Cond::Missing => return Ok(None),
+        }))
+    }
+
+    /// Every entity (of `ty`) with any fact the caller may see under `time`.
+    async fn universe(&self, ty: Option<&str>, time: Time) -> Result<BTreeSet<String>> {
+        let filter = match ty {
+            Some(t) => Filter::Eq(Col::EntityType, Lit::Str(t.into())),
+            None => Filter::And(vec![]),
+        };
+        Ok(self
+            .visible(&filter, time)
+            .await?
+            .into_iter()
+            .map(|f| f.entity)
+            .collect())
+    }
+
+    /// Entities of `ty` the query's id, match and where clauses select.
+    async fn select(&self, q: &Query, depth: usize) -> Result<BTreeSet<String>> {
+        if depth > MAX_DEPTH {
+            return bad(format!("rel and rel_from nest at most {MAX_DEPTH} deep"));
+        }
+        let ty = q.ty.as_deref();
+        self.check_type(ty)?;
+        let mut set: Option<BTreeSet<String>> = None;
+        let narrow = |s: BTreeSet<String>, set: &mut Option<BTreeSet<String>>| {
+            *set = Some(match set.take() {
+                None => s,
+                Some(prev) => prev.intersection(&s).cloned().collect(),
+            });
+        };
+        if !q.ids.is_empty() {
+            let ids: BTreeSet<String> = q
+                .ids
+                .iter()
+                .filter(|id| {
+                    ty.is_none()
+                        || self
+                            .schema
+                            .as_ref()
+                            .and_then(|s| s.entity_type(id))
+                            .is_some_and(|t| Some(t) == ty)
+                })
+                .cloned()
+                .collect();
+            narrow(ids, &mut set);
+        }
+        if let Some(name) = &q.name {
+            let mut f = vec![
+                Filter::In(
+                    Col::Predicate,
+                    vec![
+                        Lit::Str(schema::NAME.into()),
+                        Lit::Str(schema::ALIAS.into()),
+                    ],
+                ),
+                Filter::Contains(Col::Value, name.clone()),
+            ];
+            if let Some(t) = ty {
+                f.push(Filter::Eq(Col::EntityType, Lit::Str(t.into())));
+            }
+            let found = self.visible(&Filter::and(f), q.time).await?;
+            narrow(found.into_iter().map(|f| f.entity).collect(), &mut set);
+        }
+        for c in &q.clauses {
+            let s = Box::pin(self.clause(c, ty, q.time, depth)).await?;
+            narrow(s, &mut set);
+        }
+        match set {
+            Some(s) => Ok(s),
+            None if ty.is_some() || q.text.is_some() || self.schema.is_none() => {
+                self.universe(ty, q.time).await
+            }
+            None => bad("say which entities: give a type, an id, match or where"),
+        }
+    }
+
+    /// Entities of `ty` a clause holds for.
+    async fn clause(
+        &self,
+        c: &Clause,
+        ty: Option<&str>,
+        time: Time,
+        depth: usize,
+    ) -> Result<BTreeSet<String>> {
+        match c {
+            Clause::Any(cs) => {
+                let mut out = BTreeSet::new();
+                for c in cs {
+                    out.extend(Box::pin(self.clause(c, ty, time, depth)).await?);
+                }
+                Ok(out)
+            }
+            Clause::Not(c) => {
+                let all = self.universe(ty, time).await?;
+                let hit = Box::pin(self.clause(c, ty, time, depth)).await?;
+                Ok(all.difference(&hit).cloned().collect())
+            }
+            Clause::Rel { attr, to } => {
+                self.check_attr(ty, attr)?;
+                let mut to = (**to).clone();
+                to.time = time;
+                if to.ty.is_none() {
+                    to.ty = self.ref_target(ty, attr);
+                }
+                let targets = Box::pin(self.select(&to, depth + 1)).await?;
+                let cond = Cond::RefIn(Arc::new(targets));
+                self.attr(ty, attr, std::slice::from_ref(&cond), time).await
+            }
+            Clause::RelFrom { attr, from } => {
+                let mut from = (**from).clone();
+                from.time = time;
+                let sources = Box::pin(self.select(&from, depth + 1)).await?;
+                self.check_attr(from.ty.as_deref(), attr)?;
+                let facts = self
+                    .visible_in(
+                        &[Filter::Eq(Col::Predicate, Lit::Str(attr.clone()))],
+                        Col::Entity,
+                        &sources,
+                        time,
+                    )
+                    .await?;
+                Ok(self
+                    .current(facts, time)
+                    .into_iter()
+                    .map(|f| f.value_ref.unwrap_or(f.value))
+                    .filter(|target| {
+                        ty.is_none()
+                            || self
+                                .schema
+                                .as_ref()
+                                .and_then(|s| s.entity_type(target))
+                                .is_some_and(|t| Some(t) == ty)
+                    })
+                    .collect())
+            }
+            Clause::Attr { attr, conds } => {
+                self.check_attr(ty, attr)?;
+                self.attr(ty, attr, conds, time).await
+            }
+        }
+    }
+
+    /// The single type a ref attribute points at, if the schema says so.
+    fn ref_target(&self, ty: Option<&str>, attr: &str) -> Option<String> {
+        let s = self.schema.as_ref()?;
+        let p = s.predicate(ty?, attr)?;
+        (p.to.len() == 1).then(|| p.to[0].clone())
+    }
+
+    /// Entities of `ty` whose `attr` satisfies every condition: for a one-valued attribute under
+    /// `now`/`as_of`, its current value must; otherwise any of its values.
+    async fn attr(
+        &self,
+        ty: Option<&str>,
+        attr: &str,
+        conds: &[Cond],
+        time: Time,
+    ) -> Result<BTreeSet<String>> {
+        let vt = self.value_type(ty, attr);
+        let reference = self.reference(time);
+        if conds.iter().any(|c| matches!(c, Cond::Missing)) {
+            let rest: Vec<Cond> = conds
+                .iter()
+                .filter(|c| !matches!(c, Cond::Missing))
+                .cloned()
+                .collect();
+            let has = Box::pin(self.attr(ty, attr, &[Cond::Exists], time)).await?;
+            let all = self.universe(ty, time).await?;
+            let missing: BTreeSet<String> = all.difference(&has).cloned().collect();
+            if rest.is_empty() {
+                return Ok(missing);
+            }
+            let other = Box::pin(self.attr(ty, attr, &rest, time)).await?;
+            return Ok(missing.intersection(&other).cloned().collect());
+        }
+        let mut base = vec![Filter::Eq(Col::Predicate, Lit::Str(attr.into()))];
+        if let Some(t) = ty {
+            base.push(Filter::Eq(Col::EntityType, Lit::Str(t.into())));
+        }
+        let mut wanted = vec![];
+        for c in conds {
+            if let Some(f) = self.cond_filter(vt, c, reference)? {
+                wanted.push(f);
+            }
+        }
+        // A resolved rel can name thousands of targets: scan them in chunks.
+        let refs = conds.iter().find_map(|c| match c {
+            Cond::RefIn(s) => Some(s.clone()),
+            _ => None,
+        });
+        let scan_filters: Vec<Filter> = wanted
+            .iter()
+            .filter(|f| !matches!(f, Filter::In(Col::ValueRef | Col::Value, _)) || refs.is_none())
+            .cloned()
+            .collect();
+        let hits: Vec<Fact> = match &refs {
+            Some(set) => {
+                let col = if vt == Some(ValueType::Ref) {
+                    Col::ValueRef
+                } else {
+                    Col::Value
+                };
+                let mut b = base.clone();
+                b.extend(scan_filters.iter().cloned());
+                self.visible_in(&b, col, set, time).await?
+            }
+            None => {
+                let mut b = base.clone();
+                b.extend(scan_filters.iter().cloned());
+                self.visible(&Filter::and(b), time).await?
+            }
+        };
+        let candidates: BTreeSet<String> = hits.iter().map(|f| f.entity.clone()).collect();
+        let one = self
+            .schema
+            .as_ref()
+            .is_some_and(|s| ty.is_some_and(|t| s.card(Some(t), attr) == Card::One))
+            && matches!(time, Time::Now | Time::AsOf(_));
+        if !one {
+            return Ok(candidates);
+        }
+        // One-valued: a candidate matched some value, but only its current value counts.
+        let all = self
+            .visible_in(&base, Col::Entity, &candidates, time)
+            .await?;
+        let check = Filter::and(wanted);
+        Ok(self
+            .current(all, time)
+            .into_iter()
+            .filter(|f| check.matches(f))
+            .map(|f| f.entity)
+            .collect())
+    }
+
+    /// The facts of `ids` (only `preds` when given), visible and current under `time`.
+    async fn facts_of(
+        &self,
+        ids: &BTreeSet<String>,
+        preds: Option<&[String]>,
+        time: Time,
+    ) -> Result<Vec<Fact>> {
+        let mut base = vec![];
+        if let Some(p) = preds {
+            base.push(Filter::In(
+                Col::Predicate,
+                p.iter().map(|s| Lit::Str(s.clone())).collect(),
+            ));
+        }
+        let facts = self.visible_in(&base, Col::Entity, ids, time).await?;
+        Ok(self.current(facts, time))
+    }
+
+    /// A fact's value as JSON: a number for numbers and money, a bool for bools, else its text.
+    fn json_value(&self, f: &Fact, evidence: bool) -> Value {
+        let value = match (f.value_num, f.value_type.as_deref()) {
+            (Some(n), _) => json!(n),
+            (_, Some("bool")) => json!(f.value == "true"),
+            _ => json!(f.value),
+        };
+        let mut v = json!({"value": value, "valid_from": schema::format_instant(f.valid_from)});
+        if let Some(t) = f.valid_to {
+            v["valid_to"] = json!(schema::format_instant(t));
+        }
+        if evidence {
+            v["evidence"] = json!({
+                "fact_id": f.fact_id, "source_episodes": f.source_episodes, "quote": f.quote,
+            });
+        }
+        v
+    }
+
+    /// Entity cards: each entity's (selected) values, one-valued as an object, many as a list.
+    async fn cards(&self, ids: &[String], q: &Query) -> Result<Vec<Value>> {
+        let set: BTreeSet<String> = ids.iter().cloned().collect();
+        // `owner.name`: the owner's own `_name` (`name` is shorthand for `_name`).
+        let (plain, dotted): (Vec<String>, Vec<String>) = q
+            .select
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|s| !s.contains('.'));
+        let mut preds: Option<Vec<String>> = q.select.as_ref().map(|_| {
+            let mut p: Vec<String> = plain.iter().map(|s| alias_name(s)).collect();
+            p.extend(
+                dotted
+                    .iter()
+                    .map(|d| d.split('.').next().unwrap().to_string()),
+            );
+            p.push(schema::NAME.into());
+            p
+        });
+        if let Some(p) = &mut preds {
+            p.sort();
+            p.dedup();
+        }
+        let facts = self.facts_of(&set, preds.as_deref(), q.time).await?;
+        let mut by_entity: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
+        for f in facts {
+            by_entity.entry(f.entity.clone()).or_default().push(f);
+        }
+        // Dotted selects: the referenced entities' values.
+        let mut hop: HashMap<(String, String), Value> = HashMap::new();
+        for d in &dotted {
+            let (head, tail) = d.split_once('.').unwrap();
+            let tail = alias_name(tail);
+            let targets: BTreeSet<String> = by_entity
+                .values()
+                .flatten()
+                .filter(|f| f.predicate == head)
+                .filter_map(|f| f.value_ref.clone())
+                .collect();
+            for f in self
+                .facts_of(&targets, Some(std::slice::from_ref(&tail)), q.time)
+                .await?
+            {
+                hop.insert((f.entity.clone(), tail.clone()), json!(f.value));
+            }
+        }
+        let mut cards = vec![];
+        for id in ids {
+            let facts = by_entity.remove(id).unwrap_or_default();
+            let mut values = Map::new();
+            let mut name = Value::Null;
+            let mut sorted = facts.clone();
+            sorted.sort_by_key(|f| std::cmp::Reverse(f.valid_from));
+            for f in &sorted {
+                if f.predicate == schema::NAME {
+                    name = json!(f.value);
+                    if q.select
+                        .as_ref()
+                        .is_none_or(|s| !s.iter().any(|x| x == "name" || x == schema::NAME))
+                    {
+                        continue;
+                    }
+                }
+                let v = self.json_value(f, q.evidence);
+                if self.card(f) == Card::Many {
+                    values
+                        .entry(f.predicate.clone())
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                        .unwrap()
+                        .push(v);
+                } else {
+                    values.entry(f.predicate.clone()).or_insert(v);
+                }
+            }
+            for d in &dotted {
+                let (head, tail) = d.split_once('.').unwrap();
+                let targets: Vec<String> = sorted
+                    .iter()
+                    .filter(|f| f.predicate == head)
+                    .filter_map(|f| f.value_ref.clone())
+                    .collect();
+                let got: Vec<Value> = targets
+                    .iter()
+                    .filter_map(|t| hop.get(&(t.clone(), alias_name(tail))).cloned())
+                    .collect();
+                if !got.is_empty() {
+                    values.insert(
+                        d.clone(),
+                        if got.len() == 1 {
+                            got.into_iter().next().unwrap()
+                        } else {
+                            json!(got)
+                        },
+                    );
+                }
+            }
+            let ty = sorted
+                .iter()
+                .find_map(|f| f.entity_type.clone())
+                .or_else(|| {
+                    self.schema
+                        .as_ref()
+                        .and_then(|s| s.entity_type(id).map(String::from))
+                });
+            cards.push(json!({"id": id, "type": ty, "name": name, "values": values}));
+        }
+        Ok(cards)
+    }
+
+    /// Order entity ids: by relevance (scores), latest activity, id, or an attribute's value.
+    async fn order(
+        &self,
+        q: &Query,
+        ids: BTreeSet<String>,
+        scores: Option<&HashMap<String, f32>>,
+    ) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = ids.into_iter().collect();
+        let order = q.order.clone().unwrap_or(if scores.is_some() {
+            Order::Relevance
+        } else {
+            Order::Id
+        });
+        match order {
+            Order::Id => ids.sort(),
+            Order::Relevance => {
+                let Some(s) = scores else {
+                    return bad("order relevance needs text");
+                };
+                ids.retain(|i| s.contains_key(i));
+                ids.sort_by(|a, b| s[b].total_cmp(&s[a]).then(a.cmp(b)));
+            }
+            Order::Time => {
+                let set: BTreeSet<String> = ids.iter().cloned().collect();
+                let mut latest: HashMap<String, i64> = HashMap::new();
+                for f in self.facts_of(&set, None, q.time).await? {
+                    let e = latest.entry(f.entity).or_insert(i64::MIN);
+                    *e = (*e).max(f.valid_from);
+                }
+                ids.sort_by(|a, b| {
+                    latest
+                        .get(b)
+                        .unwrap_or(&i64::MIN)
+                        .cmp(latest.get(a).unwrap_or(&i64::MIN))
+                        .then(a.cmp(b))
+                });
+            }
+            Order::By { attr, desc } => {
+                let attr = alias_name(&attr);
+                let set: BTreeSet<String> = ids.iter().cloned().collect();
+                let mut key: HashMap<String, Lit> = HashMap::new();
+                for f in self
+                    .facts_of(&set, Some(std::slice::from_ref(&attr)), q.time)
+                    .await?
+                {
+                    let k = match (f.value_num, f.value_ts) {
+                        (Some(n), _) => Lit::Num(n),
+                        (_, Some(t)) => Lit::Int(t),
+                        _ => Lit::Str(f.value.clone()),
+                    };
+                    key.insert(f.entity, k);
+                }
+                // Entities without the attribute sort last either way.
+                ids.sort_by(|a, b| match (key.get(a), key.get(b)) {
+                    (Some(x), Some(y)) => {
+                        let o = x.partial_cmp_lit(y);
+                        (if desc { o.reverse() } else { o }).then(a.cmp(b))
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.cmp(b),
+                });
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Text relevance per entity: the best hit among its facts, restricted to `ids` when given.
+    async fn text_scores(
+        &self,
+        q: &Query,
+        ids: Option<&BTreeSet<String>>,
+    ) -> Result<HashMap<String, f32>> {
+        let text = q.text.as_deref().unwrap_or_default();
+        let mut base = vec![];
+        if let Some(t) = &q.ty {
+            base.push(Filter::Eq(Col::EntityType, Lit::Str(t.clone())));
+        }
+        let valid_at = match q.time {
+            Time::Now => Some(i64::MAX),
+            Time::AsOf(t) => Some(t),
+            _ => None,
+        };
+        let k = (q.limit * 4).clamp(20, 200);
+        let mut scores = HashMap::new();
+        let mut run = |hits: Vec<crate::search::Hit>| {
+            for h in hits {
+                let s = scores.entry(h.fact.entity.clone()).or_insert(0.0_f32);
+                *s = s.max(h.score);
+            }
+        };
+        match ids {
+            Some(set) if set.len() <= CHUNK => {
+                let mut f = base.clone();
+                f.push(Filter::In(
+                    Col::Entity,
+                    set.iter().map(|s| Lit::Str(s.clone())).collect(),
+                ));
+                run(self
+                    .session
+                    .search_filtered(self.store, self.who, text, k, valid_at, &Filter::and(f))
+                    .await?);
+            }
+            _ => {
+                let hits = self
+                    .session
+                    .search_filtered(self.store, self.who, text, k, valid_at, &Filter::and(base))
+                    .await?;
+                run(hits
+                    .into_iter()
+                    .filter(|h| ids.is_none_or(|s| s.contains(&h.fact.entity)))
+                    .collect());
+            }
+        }
+        Ok(scores)
+    }
+
+    async fn entities(&self, q: &Query) -> Result<Value> {
+        let constrained = !q.ids.is_empty() || q.name.is_some() || !q.clauses.is_empty();
+        let (ids, scores) = match &q.text {
+            Some(_) if !constrained => {
+                self.check_type(q.ty.as_deref())?;
+                let s = self.text_scores(q, None).await?;
+                (s.keys().cloned().collect(), Some(s))
+            }
+            Some(_) => {
+                let ids = self.select(q, 0).await?;
+                let s = self.text_scores(q, Some(&ids)).await?;
+                (ids, Some(s))
+            }
+            None => (self.select(q, 0).await?, None),
+        };
+        let total = ids.len();
+        let mut ordered = self.order(q, ids, scores.as_ref()).await?;
+        ordered.truncate(q.limit);
+        let mut cards = self.cards(&ordered, q).await?;
+        if let Some(s) = &scores {
+            for c in &mut cards {
+                if let Some(x) = c["id"].as_str().and_then(|id| s.get(id)) {
+                    c["score"] = json!(x);
+                }
+            }
+        }
+        Ok(json!({"find": "entities", "total": total, "results": cards}))
+    }
+
+    async fn facts(&self, q: &Query) -> Result<Value> {
+        let constrained = !q.ids.is_empty() || q.name.is_some() || !q.clauses.is_empty();
+        let ids = if constrained {
+            Some(self.select(q, 0).await?)
+        } else {
+            None
+        };
+        self.check_type(q.ty.as_deref())?;
+        let preds: Option<Vec<String>> = q
+            .select
+            .as_ref()
+            .map(|s| s.iter().map(|p| alias_name(p)).collect());
+        let mut base = vec![];
+        if let Some(t) = &q.ty {
+            base.push(Filter::Eq(Col::EntityType, Lit::Str(t.clone())));
+        }
+        if let Some(p) = &preds {
+            base.push(Filter::In(
+                Col::Predicate,
+                p.iter().map(|s| Lit::Str(s.clone())).collect(),
+            ));
+        }
+        let mut out: Vec<(Fact, Option<f32>)> = match &q.text {
+            Some(text) => {
+                let valid_at = match q.time {
+                    Time::Now => Some(i64::MAX),
+                    Time::AsOf(t) => Some(t),
+                    _ => None,
+                };
+                let mut f = base.clone();
+                if let Some(set) = ids.as_ref().filter(|s| s.len() <= CHUNK) {
+                    f.push(Filter::In(
+                        Col::Entity,
+                        set.iter().map(|s| Lit::Str(s.clone())).collect(),
+                    ));
+                }
+                let hits = self
+                    .session
+                    .search_filtered(
+                        self.store,
+                        self.who,
+                        text,
+                        q.limit,
+                        valid_at,
+                        &Filter::and(f),
+                    )
+                    .await?;
+                // Under now/as_of a superseded one-valued fact is not an answer.
+                let current: BTreeSet<String> = {
+                    let facts: Vec<Fact> = hits.iter().map(|h| h.fact.clone()).collect();
+                    let keys: BTreeSet<String> = facts.iter().map(|f| f.entity.clone()).collect();
+                    let all = self
+                        .visible_in(
+                            &[Filter::In(
+                                Col::Predicate,
+                                facts
+                                    .iter()
+                                    .map(|f| Lit::Str(f.predicate.clone()))
+                                    .collect(),
+                            )],
+                            Col::Entity,
+                            &keys,
+                            q.time,
+                        )
+                        .await?;
+                    self.current(all, q.time)
+                        .into_iter()
+                        .map(|f| f.fact_id)
+                        .collect()
+                };
+                hits.into_iter()
+                    .filter(|h| ids.as_ref().is_none_or(|s| s.contains(&h.fact.entity)))
+                    .filter(|h| current.contains(&h.fact.fact_id))
+                    .map(|h| (h.fact, Some(h.score)))
+                    .collect()
+            }
+            None => {
+                let facts = match &ids {
+                    Some(set) => self.visible_in(&base, Col::Entity, set, q.time).await?,
+                    None => self.visible(&Filter::and(base), q.time).await?,
+                };
+                let mut facts = self.current(facts, q.time);
+                facts.sort_by(|a, b| {
+                    b.valid_from
+                        .cmp(&a.valid_from)
+                        .then(a.fact_id.cmp(&b.fact_id))
+                });
+                facts.into_iter().map(|f| (f, None)).collect()
+            }
+        };
+        let total = out.len();
+        out.truncate(q.limit);
+        let results: Vec<Value> = out
+            .into_iter()
+            .map(|(f, score)| {
+                let mut v = self.json_value(&f, true);
+                v["entity"] = json!(f.entity);
+                v["type"] = json!(f.entity_type);
+                v["predicate"] = json!(f.predicate);
+                if let Some(s) = score {
+                    v["score"] = json!(s);
+                }
+                v
+            })
+            .collect();
+        Ok(json!({"find": "facts", "total": total, "results": results}))
+    }
+
+    async fn count(&self, q: &Query) -> Result<Value> {
+        let ids = self.select(q, 0).await?;
+        let total = ids.len();
+        let numeric: BTreeSet<String> = q
+            .metrics
+            .iter()
+            .filter_map(|m| match m {
+                Metric::Sum(a) | Metric::Avg(a) | Metric::Min(a) | Metric::Max(a) => {
+                    Some(a.clone())
+                }
+                Metric::Count => None,
+            })
+            .collect();
+        for a in &numeric {
+            if !self
+                .value_type(q.ty.as_deref(), a)
+                .is_some_and(ValueType::numeric)
+            {
+                return bad(format!("{a} is not a number or money attribute"));
+            }
+        }
+        let mut preds: Vec<String> = numeric.iter().cloned().collect();
+        if let Some(g) = &q.group_by {
+            self.check_attr(q.ty.as_deref(), g)?;
+            preds.push(alias_name(g));
+        }
+        let facts = if preds.is_empty() {
+            vec![]
+        } else {
+            self.facts_of(&ids, Some(&preds), q.time).await?
+        };
+        // Per entity: its group keys and its numbers.
+        let mut groups_of: HashMap<String, Vec<String>> = HashMap::new();
+        let mut nums: HashMap<(String, String), f64> = HashMap::new();
+        for f in &facts {
+            if q.group_by.as_deref().map(alias_name).as_deref() == Some(f.predicate.as_str()) {
+                groups_of
+                    .entry(f.entity.clone())
+                    .or_default()
+                    .push(f.value.clone());
+            }
+            if let Some(n) = f.value_num {
+                nums.insert((f.entity.clone(), f.predicate.clone()), n);
+            }
+        }
+        let mut buckets: BTreeMap<Option<String>, Vec<&String>> = BTreeMap::new();
+        for id in &ids {
+            match (&q.group_by, groups_of.get(id)) {
+                (None, _) => buckets.entry(None).or_default().push(id),
+                (Some(_), None) => buckets.entry(Some("(none)".into())).or_default().push(id),
+                (Some(_), Some(keys)) => {
+                    for k in keys {
+                        buckets.entry(Some(k.clone())).or_default().push(id);
+                    }
+                }
+            }
+        }
+        let stat = |members: &[&String], m: &Metric| -> (String, Value) {
+            let vals = |a: &String| -> Vec<f64> {
+                members
+                    .iter()
+                    .filter_map(|e| nums.get(&((*e).clone(), a.clone())).copied())
+                    .collect()
+            };
+            match m {
+                Metric::Count => ("count".into(), json!(members.len())),
+                Metric::Sum(a) => (format!("sum_{a}"), json!(vals(a).iter().sum::<f64>())),
+                Metric::Avg(a) => {
+                    let v = vals(a);
+                    (
+                        format!("avg_{a}"),
+                        if v.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(v.iter().sum::<f64>() / v.len() as f64)
+                        },
+                    )
+                }
+                Metric::Min(a) => (
+                    format!("min_{a}"),
+                    vals(a)
+                        .into_iter()
+                        .reduce(f64::min)
+                        .map_or(Value::Null, |x| json!(x)),
+                ),
+                Metric::Max(a) => (
+                    format!("max_{a}"),
+                    vals(a)
+                        .into_iter()
+                        .reduce(f64::max)
+                        .map_or(Value::Null, |x| json!(x)),
+                ),
+            }
+        };
+        let metrics: Vec<Metric> = if q.metrics.is_empty() {
+            vec![Metric::Count]
+        } else {
+            q.metrics.clone()
+        };
+        let mut groups: Vec<Value> = buckets
+            .iter()
+            .map(|(k, members)| {
+                let mut g = Map::new();
+                if let Some(k) = k {
+                    g.insert(q.group_by.clone().unwrap(), json!(k));
+                }
+                g.insert("count".into(), json!(members.len()));
+                for m in &metrics {
+                    let (name, v) = stat(members, m);
+                    g.insert(name, v);
+                }
+                Value::Object(g)
+            })
+            .collect();
+        groups.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
+        Ok(json!({"find": "count", "total": total, "groups": groups}))
+    }
+
+    async fn changes(&self, q: &Query) -> Result<Value> {
+        let Time::Between(from, to) = q.time else {
+            return bad("find changes needs time {\"between\": [from, to]}");
+        };
+        // Select entities as of the window's end, then read their whole history.
+        let mut sel = q.clone();
+        sel.time = Time::All;
+        let ids = self.select(&sel, 0).await?;
+        let preds: Option<Vec<String>> = q
+            .select
+            .as_ref()
+            .map(|s| s.iter().map(|p| alias_name(p)).collect());
+        let mut base = vec![];
+        if let Some(p) = &preds {
+            base.push(Filter::In(
+                Col::Predicate,
+                p.iter().map(|s| Lit::Str(s.clone())).collect(),
+            ));
+        }
+        let facts = self.visible_in(&base, Col::Entity, &ids, Time::All).await?;
+        let mut by_key: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
+        for f in facts {
+            by_key
+                .entry((f.entity.clone(), f.predicate.clone()))
+                .or_default()
+                .push(f);
+        }
+        let mut out: Vec<(i64, Value)> = vec![];
+        for ((entity, predicate), mut vs) in by_key {
+            vs.sort_by(|a, b| {
+                a.valid_from
+                    .cmp(&b.valid_from)
+                    .then(a.fact_id.cmp(&b.fact_id))
+            });
+            let one = self.card(&vs[0]) == Card::One;
+            for (i, f) in vs.iter().enumerate() {
+                if f.valid_from >= from && f.valid_from <= to {
+                    let mut v = self.json_value(f, q.evidence);
+                    v["entity"] = json!(entity);
+                    v["predicate"] = json!(predicate);
+                    v["change"] = json!(if one && i > 0 { "changed" } else { "added" });
+                    if one && i > 0 {
+                        v["previous"] = self.json_value(&vs[i - 1], false)["value"].clone();
+                    }
+                    out.push((f.valid_from, v));
+                }
+                if let Some(end) = f.valid_to
+                    && end >= from
+                    && end <= to
+                    && !(one && vs.get(i + 1).is_some_and(|n| n.valid_from == end))
+                {
+                    let mut v = self.json_value(f, q.evidence);
+                    v["entity"] = json!(entity);
+                    v["predicate"] = json!(predicate);
+                    v["change"] = json!("ended");
+                    out.push((end, v));
+                }
+            }
+        }
+        out.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        let total = out.len();
+        out.truncate(q.limit);
+        Ok(
+            json!({"find": "changes", "total": total, "results": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}),
+        )
+    }
+}
+
+/// `name` is shorthand for the built-in `_name`.
+fn alias_name(s: &str) -> String {
+    if s == "name" {
+        schema::NAME.into()
+    } else {
+        s.to_string()
+    }
+}
+
+trait LitOrd {
+    fn partial_cmp_lit(&self, other: &Lit) -> std::cmp::Ordering;
+}
+
+impl LitOrd for Lit {
+    fn partial_cmp_lit(&self, other: &Lit) -> std::cmp::Ordering {
+        use std::cmp::Ordering::Equal;
+        match (self, other) {
+            (Lit::Str(a), Lit::Str(b)) => a.cmp(b),
+            (Lit::Num(a), Lit::Num(b)) => a.partial_cmp(b).unwrap_or(Equal),
+            (Lit::Int(a), Lit::Int(b)) => a.cmp(b),
+            _ => Equal,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_790_000_000_000_000;
+
+    #[test]
+    fn parses_every_clause_shape() {
+        let q = Query::parse(
+            &json!({"find": "entities", "type": "deal", "where": [
+                {"attr": "stage", "in": ["proposal", "negotiation"]},
+                {"attr": "amount", "gte": 50000, "lt": 1e6},
+                {"rel": "account", "to": {"where": [{"attr": "industry", "eq": "insurance"}]}},
+                {"rel_from": "champion", "from": {"id": "deal:1"}},
+                {"any": [{"attr": "status", "eq": "open"}, {"not": {"attr": "next_step", "exists": true}}]},
+                {"attr": "close_date", "within": "14d"}
+            ], "select": ["stage", "owner.name"], "order": [{"by": "amount", "dir": "desc"}],
+               "time": {"as_of": "2026-09-15"}, "limit": 5, "include": ["evidence"]}),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(q.clauses.len(), 6);
+        assert!(matches!(&q.clauses[1], Clause::Attr { conds, .. } if conds.len() == 2));
+        assert_eq!(q.time, Time::AsOf(1_789_430_400_000_000));
+        assert!(q.evidence);
+        assert!(matches!(q.order, Some(Order::By { desc: true, .. })));
+    }
+
+    #[test]
+    fn refuses_bad_queries_with_a_reason() {
+        let err = |v: Value| Query::parse(&v, NOW).unwrap_err().to_string();
+        assert!(err(json!({"fnd": "entities"})).contains("unknown query key"));
+        assert!(err(json!({"find": "rows"})).contains("find must be"));
+        assert!(err(json!({"where": [{"attr": "x", "like": "y"}]})).contains("unknown operator"));
+        assert!(
+            err(json!({"time": {"between": ["2026-02-01", "2026-01-01"]}}))
+                .contains("earlier to later")
+        );
+        assert!(err(json!({"where": [{"attr": "d", "within": "two weeks"}]})).contains("duration"));
+        assert!(err(json!({"limit": 0})).contains("positive"));
+        assert!(err(json!({"include": ["everything"]})).contains("evidence"));
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(&json!("14d")).unwrap(), 14 * 86_400_000_000);
+        assert_eq!(duration(&json!("2w")).unwrap(), 14 * 86_400_000_000);
+        assert_eq!(duration(&json!("90m")).unwrap(), 90 * 60_000_000);
+    }
+}

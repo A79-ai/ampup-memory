@@ -6,6 +6,8 @@
 pub mod checks;
 pub mod corpus;
 pub mod platform;
+pub mod query;
+pub mod schema;
 pub mod search;
 pub mod serve;
 
@@ -44,6 +46,9 @@ const EPISODES: &str = "episodes";
 /// Quotes attached to facts after they were written (backfill); facts keep their own `quote`
 /// when extraction produced one. Append-only, committed through the ledger like any write.
 const QUOTES: &str = "fact_quotes";
+/// The scope's schema, versioned through the ledger: the latest committed row on a branch wins,
+/// so a branch can try a different schema without touching main.
+const SCHEMAS: &str = "schemas";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +143,7 @@ impl Episode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
     pub fact_id: String,
     pub entity: String,
@@ -150,6 +155,15 @@ pub struct Fact {
     pub source_episodes: Vec<String>,
     /// The verbatim span of a source episode that supports the fact, when extraction kept one.
     pub quote: Option<String>,
+    /// Typed columns, filled from the scope's schema on write (see `schema::Schema::normalize`);
+    /// all None in a scope without a schema.
+    pub entity_type: Option<String>,
+    pub value_type: Option<String>,
+    pub value_num: Option<f64>,
+    /// A date or timestamp value, microseconds since the epoch.
+    pub value_ts: Option<i64>,
+    /// A ref value: the id of the entity it names.
+    pub value_ref: Option<String>,
 }
 
 impl Fact {
@@ -163,6 +177,7 @@ impl Fact {
             valid_to: None,
             source_episodes: vec![],
             quote: None,
+            ..Default::default()
         }
     }
 
@@ -287,6 +302,8 @@ pub(crate) struct Vis {
     acls: HashMap<String, Vec<String>>,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
     quotes: HashMap<String, String>,
+    /// The branch's schema: the latest committed one, if any.
+    pub(crate) schema: Option<Arc<schema::Schema>>,
 }
 
 impl Vis {
@@ -343,7 +360,7 @@ impl Vis {
 
 type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
-type CachedVis = ([Arc<Vec<RecordBatch>>; 3], Arc<Vis>);
+type CachedVis = ([Arc<Vec<RecordBatch>>; 4], Arc<Vis>);
 
 /// A read session pinned to one ledger state (spec D-9): every read through it sees exactly
 /// the commits (and episode ACLs) that were visible on its branch when it was pinned, however
@@ -356,6 +373,19 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    /// The schema of the session's branch, if the scope has one.
+    pub fn schema(&self) -> Option<Arc<schema::Schema>> {
+        self.vis.schema.clone()
+    }
+
+    pub(crate) fn vis(&self) -> &Vis {
+        &self.vis
+    }
+
     pub async fn read(
         &self,
         store: &Store,
@@ -404,7 +434,30 @@ impl Session {
         k: usize,
         valid_at: Option<i64>,
     ) -> Result<Vec<search::Hit>> {
-        search::search_with(store, &self.scope, &self.vis, who, query, k, valid_at).await
+        search::search_with(store, &self.scope, &self.vis, who, query, k, valid_at, None).await
+    }
+
+    /// [`Session::search`] restricted to facts matching `filter`, applied before ranking.
+    pub async fn search_filtered(
+        &self,
+        store: &Store,
+        who: &Principal,
+        query: &str,
+        k: usize,
+        valid_at: Option<i64>,
+        filter: &search::Filter,
+    ) -> Result<Vec<search::Hit>> {
+        search::search_with(
+            store,
+            &self.scope,
+            &self.vis,
+            who,
+            query,
+            k,
+            valid_at,
+            Some(filter),
+        )
+        .await
     }
 
     async fn key(
@@ -466,6 +519,9 @@ pub struct Store {
     /// Per scope: decoded facts data files not covered by the search index, by file key.
     tail: Mutex<HashMap<String, DecodedFiles>>,
     vis: Mutex<HashMap<(String, String), CachedVis>>,
+    /// Per scope: when its schemas table was last found missing (a scope created before schemas
+    /// existed, not yet evolved by `ensure_scope`), so reads don't ask the catalog every time.
+    no_schemas_table: Mutex<HashMap<String, Instant>>,
     clock_offset_us: i64,
     index_base: String,
     group: Mutex<Group>,
@@ -487,6 +543,7 @@ impl Store {
             plan_generation: Arc::default(),
             tail: Mutex::default(),
             vis: Mutex::default(),
+            no_schemas_table: Mutex::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
             group: Mutex::default(),
@@ -559,7 +616,92 @@ impl Store {
         self.ensure_ledger_cas().await?;
         self.ensure_table(&ns, EPISODES, episodes_schema()?).await?;
         self.ensure_table(&ns, QUOTES, quotes_schema()?).await?;
+        self.ensure_table(&ns, SCHEMAS, schemas_schema()?).await?;
+        self.no_schemas_table.lock().unwrap().remove(&ns);
         self.ensure_table(&ns, FACTS, facts_schema()?).await
+    }
+
+    /// Commit `schema` as the scope's schema on `branch` (main, or a branch to try it on). Facts
+    /// already written keep the typed columns they were written with; later writes are checked
+    /// against the new schema. Returns the commit id.
+    pub async fn set_schema(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        schema: &schema::Schema,
+    ) -> Result<String> {
+        schema.check()?;
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        if branch != MAIN {
+            let ledger = self.ledger(scope).await?;
+            anyhow::ensure!(
+                ledger.base(branch).is_some(),
+                "no branch {branch:?} in {ns}"
+            );
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, SCHEMAS).await?;
+        let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("commit_id", s(&id)),
+                ("name", s(&schema.name)),
+                ("version", s(&schema.version.to_string())),
+                ("body", s(&serde_json::to_string(schema)?)),
+                ("recorded_at", ts([Some(now_micros())])),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, SCHEMAS);
+        let branch_name = branch.to_string();
+        self.append_ledger(&id, scope, branch, actor, &move |l: &Ledger| {
+            Ok(l.heads(&branch_name))
+        })
+        .await?;
+        // Rebuild the cached visibility now, so this store's next write is checked against it.
+        self.visibility(scope, branch).await?;
+        Ok(id)
+    }
+
+    /// The scope's schema on `branch`, if it has one.
+    pub async fn schema(&self, scope: &Scope, branch: &str) -> Result<Option<Arc<schema::Schema>>> {
+        Ok(self.visibility(scope, branch).await?.schema.clone())
+    }
+
+    /// The schema to check a write against: the cached visibility's when there is one (schemas
+    /// change rarely, and `set_schema` refreshes this store's cache), else a fresh read.
+    async fn write_schema(
+        &self,
+        scope: &Scope,
+        branch: &str,
+    ) -> Result<Option<Arc<schema::Schema>>> {
+        let cached = self
+            .vis
+            .lock()
+            .unwrap()
+            .get(&(scope.namespace(), branch.to_string()))
+            .map(|(_, v)| v.schema.clone());
+        match cached {
+            Some(s) => Ok(s),
+            None => self.schema(scope, branch).await,
+        }
+    }
+
+    /// Check facts against the branch's schema and fill their typed columns; unchanged when the
+    /// scope has no schema.
+    async fn typed(&self, scope: &Scope, branch: &str, facts: &[Fact]) -> Result<Vec<Fact>> {
+        let mut out = facts.to_vec();
+        if let Some(schema) = self.write_schema(scope, branch).await? {
+            for f in &mut out {
+                schema.normalize(f)?;
+            }
+        }
+        Ok(out)
     }
 
     /// The ledger append is a compare-and-set on the ledger table's snapshot. iceberg-rust's
@@ -663,6 +805,7 @@ impl Store {
         facts: &[Fact],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        let facts = &self.typed(scope, branch, facts).await?;
         // Main always exists; only a named branch needs a ledger read to check.
         if branch != MAIN {
             let ledger = self.ledger(scope).await?;
@@ -783,12 +926,12 @@ impl Store {
             }
             let s = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
             let columns = vec![
-                s(ids),
-                s(branches),
-                s(actors),
-                s(scopes),
-                ts(times),
-                s(parents),
+                ("commit_id", s(ids)),
+                ("branch", s(branches)),
+                ("actor", s(actors)),
+                ("scope", s(scopes)),
+                ("recorded_at", ts(times)),
+                ("parents", s(parents)),
             ];
             match append(&*self.catalog, &snap.table, columns, OnConflict::Fail).await {
                 Ok(()) => {
@@ -922,6 +1065,7 @@ impl Store {
         facts: &[Fact],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        let facts = &self.typed(scope, MAIN, facts).await?;
         let commit_id = uuid::Uuid::new_v4().to_string();
         let ns = scope.namespace();
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
@@ -963,13 +1107,22 @@ impl Store {
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
             };
-            let columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
-                col(|e| e.episode_id.clone()),
-                col(|e| e.source.clone()),
-                ts(episodes.iter().map(|e| Some(e.occurred_at))),
-                ts(std::iter::repeat_n(Some(now_micros()), n)),
-                col(|e| e.acl.join(",")),
+            let columns: Vec<(&str, ArrayRef)> = vec![
+                (
+                    "commit_id",
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
+                ),
+                ("episode_id", col(|e| e.episode_id.clone())),
+                ("source", col(|e| e.source.clone())),
+                (
+                    "occurred_at",
+                    ts(episodes.iter().map(|e| Some(e.occurred_at))),
+                ),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                ),
+                ("acl", col(|e| e.acl.join(","))),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, EPISODES);
@@ -985,19 +1138,38 @@ impl Store {
             let col = |g: fn(&Fact) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(facts.iter().map(|f| g(f))))
             };
-            let columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
-                col(|f| f.fact_id.clone()),
-                col(|f| f.entity.clone()),
-                col(|f| f.predicate.clone()),
-                col(|f| f.value.clone()),
-                ts(facts.iter().map(|f| Some(f.valid_from))),
-                ts(facts.iter().map(|f| f.valid_to)),
-                ts(std::iter::repeat_n(Some(now_micros()), n)),
-                col(|f| f.source_episodes.join(",")),
+            let opt = |g: fn(&Fact) -> Option<String>| -> ArrayRef {
                 Arc::new(StringArray::from(
-                    facts.iter().map(|f| f.quote.clone()).collect::<Vec<_>>(),
-                )),
+                    facts.iter().map(|f| g(f)).collect::<Vec<_>>(),
+                ))
+            };
+            let columns: Vec<(&str, ArrayRef)> = vec![
+                (
+                    "commit_id",
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
+                ),
+                ("fact_id", col(|f| f.fact_id.clone())),
+                ("entity", col(|f| f.entity.clone())),
+                ("predicate", col(|f| f.predicate.clone())),
+                ("value", col(|f| f.value.clone())),
+                ("valid_from", ts(facts.iter().map(|f| Some(f.valid_from)))),
+                ("valid_to", ts(facts.iter().map(|f| f.valid_to))),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                ),
+                ("source_episodes", col(|f| f.source_episodes.join(","))),
+                ("quote", opt(|f| f.quote.clone())),
+                ("entity_type", opt(|f| f.entity_type.clone())),
+                ("value_type", opt(|f| f.value_type.clone())),
+                (
+                    "value_num",
+                    Arc::new(arrow_array::Float64Array::from(
+                        facts.iter().map(|f| f.value_num).collect::<Vec<_>>(),
+                    )),
+                ),
+                ("value_ts", ts(facts.iter().map(|f| f.value_ts))),
+                ("value_ref", opt(|f| f.value_ref.clone())),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, FACTS);
@@ -1048,12 +1220,12 @@ impl Store {
             let recorded = latest_parent.map_or(self.now(), |t| self.now().max(t + 1));
             let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
             let columns = vec![
-                s(commit_id),
-                s(branch),
-                s(actor),
-                s(&ns),
-                ts([Some(recorded)]),
-                s(&parents.join(",")),
+                ("commit_id", s(commit_id)),
+                ("branch", s(branch)),
+                ("actor", s(actor)),
+                ("scope", s(&ns)),
+                ("recorded_at", ts([Some(recorded)])),
+                ("parents", s(&parents.join(","))),
             ];
             match append(&*self.catalog, &snap.table, columns, OnConflict::Fail).await {
                 Ok(()) => {
@@ -1171,6 +1343,8 @@ impl Store {
             (SYSTEM_NS, LEDGER),
             (ns.as_str(), EPISODES),
             (ns.as_str(), FACTS),
+            (ns.as_str(), QUOTES),
+            (ns.as_str(), SCHEMAS),
         ] {
             let mut before = None;
             for attempt in 0u32.. {
@@ -1244,15 +1418,17 @@ impl Store {
 
     pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
-        let (ledger, episodes, quotes) = tokio::try_join!(
+        let (ledger, episodes, quotes, schemas) = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
             self.rows(&ns, EPISODES),
-            self.rows(&ns, QUOTES)
+            self.rows(&ns, QUOTES),
+            self.schema_rows(&ns)
         )?;
         let stamp = [
             ledger.rows.clone(),
             episodes.rows.clone(),
             quotes.rows.clone(),
+            schemas.clone(),
         ];
         let key = (ns.clone(), branch.to_string());
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
@@ -1282,15 +1458,61 @@ impl Store {
                 }
             }
             let quote_of = latest.into_iter().map(|(f, (_, q))| (f, q)).collect();
-            Arc::new(Vis {
+            // The branch's schema: its latest committed row.
+            let mut newest: Option<(i64, String)> = None;
+            for b in schemas.iter() {
+                let (commit, body) = (strings(b, "commit_id"), strings(b, "body"));
+                let at = timestamps(b, "recorded_at");
+                for i in 0..b.num_rows() {
+                    let t = at[i].unwrap_or_default();
+                    if committed.contains(&commit[i])
+                        && newest.as_ref().is_none_or(|(s, _)| t >= *s)
+                    {
+                        newest = Some((t, body[i].clone()));
+                    }
+                }
+            }
+            let schema = match newest {
+                None => None,
+                Some((_, body)) => Some(Arc::new(schema::Schema::parse(&body)?)),
+            };
+            Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
                 acls,
                 quotes: quote_of,
-            })
+                schema,
+            }))
         })
-        .await?;
+        .await??;
         self.vis.lock().unwrap().insert(key, (stamp, vis.clone()));
         Ok(vis)
+    }
+
+    /// The scope's schema rows; none when the table predates schemas and no one evolved the scope.
+    async fn schema_rows(&self, ns: &str) -> Result<Arc<Vec<RecordBatch>>> {
+        static NONE: std::sync::LazyLock<Arc<Vec<RecordBatch>>> =
+            std::sync::LazyLock::new(Arc::default);
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), SCHEMAS.into());
+        let known = self
+            .cache
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(&format!("{ns}.{SCHEMAS}"));
+        if !known {
+            let checked = self.no_schemas_table.lock().unwrap().get(ns).copied();
+            if checked.is_some_and(|at| at.elapsed() < self.max_staleness) {
+                return Ok(NONE.clone());
+            }
+            if !self.catalog.table_exists(&ident).await? {
+                self.no_schemas_table
+                    .lock()
+                    .unwrap()
+                    .insert(ns.to_string(), Instant::now());
+                return Ok(NONE.clone());
+            }
+        }
+        Ok(self.rows(ns, SCHEMAS).await?.rows)
     }
 
     /// The facts table's current data files, by file key (path plus delete files): the set of
@@ -1483,13 +1705,19 @@ impl Store {
                 Arc::new(StringArray::from_iter_values(chunk.iter().map(g)))
             };
             let columns = vec![
-                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-                    id.as_str(),
-                    chunk.len(),
-                ))) as ArrayRef,
-                col(|r| &r.0),
-                col(|r| &r.1),
-                ts(std::iter::repeat_n(Some(now_micros()), chunk.len())),
+                (
+                    "commit_id",
+                    Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                        id.as_str(),
+                        chunk.len(),
+                    ))) as ArrayRef,
+                ),
+                ("fact_id", col(|r| &r.0)),
+                ("quote", col(|r| &r.1)),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now_micros()), chunk.len())),
+                ),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(&ns, QUOTES);
@@ -1787,6 +2015,16 @@ fn episodes_schema() -> Result<Schema> {
     ])
 }
 
+fn schemas_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("name", true, PrimitiveType::String),
+        ("version", true, PrimitiveType::String),
+        ("body", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
 fn quotes_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
@@ -1857,6 +2095,12 @@ fn facts_schema() -> Result<Schema> {
         ("recorded_at", true, PrimitiveType::Timestamptz),
         ("source_episodes", true, PrimitiveType::String),
         ("quote", false, PrimitiveType::String),
+        // Typed columns (scopes with a schema); older rows read them as null.
+        ("entity_type", false, PrimitiveType::String),
+        ("value_type", false, PrimitiveType::String),
+        ("value_num", false, PrimitiveType::Double),
+        ("value_ts", false, PrimitiveType::Timestamptz),
+        ("value_ref", false, PrimitiveType::String),
     ])
 }
 
@@ -1882,14 +2126,39 @@ enum OnConflict {
     Fail,
 }
 
+/// Columns are matched to the table's current schema by name, so a table evolved by a newer
+/// writer still takes an older writer's rows (its new optional columns are null) and a column
+/// order change never shifts values. A writer's column the table lacks is an error unless it is
+/// all null, so typed values are never silently dropped by a table nobody evolved.
 async fn append(
     catalog: &dyn Catalog,
     table: &Table,
-    columns: Vec<ArrayRef>,
+    columns: Vec<(&str, ArrayRef)>,
     on_conflict: OnConflict,
 ) -> Result<()> {
     let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
-    let batch = RecordBatch::try_new(arrow_schema, columns)?;
+    let rows = columns.first().map_or(0, |(_, c)| c.len());
+    let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();
+    let ordered = arrow_schema
+        .fields()
+        .iter()
+        .map(|field| match named.remove(field.name().as_str()) {
+            Some(c) => Ok(c),
+            None if field.is_nullable() => Ok(arrow_array::new_null_array(field.data_type(), rows)),
+            None => anyhow::bail!(
+                "no value for required column {} of {}",
+                field.name(),
+                table.identifier()
+            ),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some((name, _)) = named.iter().find(|(_, c)| c.null_count() < c.len()) {
+        anyhow::bail!(
+            "{} has no column {name}; run ensure_scope to evolve it",
+            table.identifier()
+        );
+    }
+    let batch = RecordBatch::try_new(arrow_schema, ordered)?;
     // A failed write leaves at most an unreferenced file; write a fresh one.
     let files = with_retries(|| async {
         let rolling = RollingFileWriterBuilder::new_with_default_file_size(
@@ -2309,8 +2578,15 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
         }
     };
     let (from, to) = (ts("valid_from"), ts("valid_to"));
-    // Rows written before the quote column existed have none.
+    // Rows written before the quote and typed columns existed have none.
     let quote = optional_strings(b, "quote");
+    let (etype, vtype, vref) = (
+        optional_strings(b, "entity_type"),
+        optional_strings(b, "value_type"),
+        optional_strings(b, "value_ref"),
+    );
+    let vnum = optional_f64(b, "value_num");
+    let vts = optional_micros(b, "value_ts");
     (0..b.num_rows())
         .map(|i| {
             (
@@ -2324,10 +2600,43 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
                     valid_to: to[i],
                     source_episodes: split_list(&src[i]),
                     quote: quote[i].clone(),
+                    entity_type: etype[i].clone(),
+                    value_type: vtype[i].clone(),
+                    value_num: vnum[i],
+                    value_ts: vts[i],
+                    value_ref: vref[i].clone(),
                 },
             )
         })
         .collect()
+}
+
+pub(crate) fn optional_f64(b: &RecordBatch, col: &str) -> Vec<Option<f64>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(a) => {
+            let a = a.as_primitive::<arrow_array::types::Float64Type>();
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                .collect()
+        }
+    }
+}
+
+/// Microseconds from a timestamp column (the Iceberg table) or an Int64 one (the index).
+pub(crate) fn optional_micros(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(a) => match a.data_type() {
+            arrow_schema::DataType::Int64 => {
+                let a = a.as_primitive::<arrow_array::types::Int64Type>();
+                (0..a.len())
+                    .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                    .collect()
+            }
+            _ => timestamps(b, col),
+        },
+    }
 }
 
 /// Reject malformed ACL entries and source ids before anything is written.

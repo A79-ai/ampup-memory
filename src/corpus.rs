@@ -809,6 +809,7 @@ pub async fn load(
                     valid_to: f.valid_to,
                     source_episodes: f.source_episodes.clone(),
                     quote: f.quote.clone(),
+                    ..Default::default()
                 })
                 .collect();
             n_eps += episodes.len();
