@@ -8,6 +8,7 @@ use memstore::schema::{self, Schema};
 use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn at(day: &str) -> i64 {
     schema::parse_instant(day).unwrap()
@@ -754,13 +755,25 @@ async fn breaking_on_main() {
         .unwrap_err();
     assert!(e.to_string().contains("breaking change"), "{e}");
 
-    // A branch takes it as is; main takes it at v2 with the go-ahead.
+    // A branch takes it as is, but merging it onto main needs the version raised.
     store.create_branch(&scope, "v2", "t").await.unwrap();
     store
         .set_schema(&scope, "v2", "t", &fewer, false)
         .await
         .unwrap();
+    let e = store.merge(&scope, "v2", "t").await.unwrap_err();
+    assert!(e.to_string().contains("raise"), "{e}");
+    assert_eq!(
+        store.schema(&scope, MAIN).await.unwrap().unwrap(),
+        Arc::new(more.clone())
+    );
     fewer.version = 2;
+    store
+        .set_schema(&scope, "v2", "t", &fewer, false)
+        .await
+        .unwrap();
+    store.merge(&scope, "v2", "t").await.unwrap();
+    // Main can also take it directly at v2 with the go-ahead.
     store
         .set_schema(&scope, MAIN, "t", &fewer, true)
         .await

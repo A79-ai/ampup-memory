@@ -274,6 +274,30 @@ impl Schema {
                 ty.is_some_and(|t| self.types.contains_key(t)),
                 "metric {m}: query needs a \"type\" this schema declares"
             );
+            // The attributes it names must exist, or the metric fails the first time it's called.
+            let ty = ty.unwrap();
+            let q = q.unwrap();
+            let mut attrs: Vec<&str> = vec![];
+            if let Some(g) = q.get("group_by").and_then(|g| g.as_str()) {
+                attrs.push(g.split('.').next().unwrap());
+            }
+            for c in q
+                .get("where")
+                .and_then(|w| w.as_array())
+                .into_iter()
+                .flatten()
+            {
+                if let Some(a) = c.get("attr").or(c.get("rel")).and_then(|a| a.as_str()) {
+                    attrs.push(a);
+                }
+            }
+            for a in attrs {
+                let a = if a == "name" { NAME } else { a };
+                ensure!(
+                    self.mode == Mode::Open || self.predicate(ty, a).is_some(),
+                    "metric {m}: {ty} has no attribute {a:?}"
+                );
+            }
         }
         Ok(())
     }
@@ -677,6 +701,10 @@ mod tests {
         assert!(
             refuse(r#"{"name":"x","types":{"a":{}},"metrics":{"m":{"query":{"find":"count","type":"b"}}}}"#)
                 .contains("declares")
+        );
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{}},"metrics":{"m":{"query":{"find":"count","type":"a","group_by":"colour"}}}}"#)
+                .contains("no attribute")
         );
     }
 

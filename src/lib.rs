@@ -637,6 +637,13 @@ impl Store {
         schema.check()?;
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
+        if branch != MAIN {
+            let ledger = self.ledger(scope).await?;
+            anyhow::ensure!(
+                ledger.base(branch).is_some(),
+                "no branch {branch:?} in {ns}"
+            );
+        }
         if let Some(old) = self.schema(scope, branch).await? {
             anyhow::ensure!(
                 schema.version >= old.version,
@@ -658,13 +665,6 @@ impl Store {
                     breaks.join("; ")
                 );
             }
-        }
-        if branch != MAIN {
-            let ledger = self.ledger(scope).await?;
-            anyhow::ensure!(
-                ledger.base(branch).is_some(),
-                "no branch {branch:?} in {ns}"
-            );
         }
         let id = uuid::Uuid::new_v4().to_string();
         let table = self.write_target(&ns, SCHEMAS).await?;
@@ -1064,6 +1064,42 @@ impl Store {
             conflicts.len(),
             conflicts.join("; ")
         );
+
+        // A schema committed on the branch becomes main's by this merge, so it meets main's rules
+        // here: never backwards, and a breaking change only with a higher version.
+        self.invalidate(&ns, SCHEMAS);
+        let schemas = self.schema_rows(&ns).await?;
+        let changed = |since: &HashSet<String>| {
+            schemas
+                .iter()
+                .any(|b| strings(b, "commit_id").iter().any(|c| since.contains(c)))
+        };
+        if changed(&branch_new) {
+            let (ours, theirs) =
+                tokio::try_join!(self.schema(scope, MAIN), self.schema(scope, branch))?;
+            anyhow::ensure!(
+                !changed(&main_new) || ours == theirs,
+                "merge of {branch:?}: main and the branch both changed the schema"
+            );
+            if let (Some(ours), Some(theirs)) = (ours, theirs) {
+                let breaks = theirs.breaking_changes(&ours);
+                anyhow::ensure!(
+                    theirs.version >= ours.version
+                        && (breaks.is_empty() || theirs.version > ours.version),
+                    "merge of {branch:?} would change main's schema {} v{} to {} v{}{}; raise \
+                     the branch schema's version",
+                    ours.name,
+                    ours.version,
+                    theirs.name,
+                    theirs.version,
+                    if breaks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", breaking: {}", breaks.join("; "))
+                    }
+                );
+            }
+        }
 
         let sorted = |mut v: Vec<String>| {
             v.sort();
