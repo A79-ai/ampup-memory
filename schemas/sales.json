@@ -95,6 +95,7 @@
         "text": {"type": "text"},
         "about": {"type": "ref", "to": ["deal", "account"]},
         "raised_by": {"type": "ref", "to": ["contact"]},
+        "raised_in": {"type": "ref", "to": ["meeting"], "card": "many", "description": "The meetings it came up in, so counts per meeting work."},
         "status": {"type": "enum", "values": ["open", "addressed", "resolved"]}
       }
     },

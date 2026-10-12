@@ -1362,9 +1362,27 @@ impl Exec<'_> {
             }
         }
         let mut preds: Vec<String> = numeric.iter().cloned().collect();
-        if let Some(g) = &q.group_by {
-            self.check_attr(q.ty.as_deref(), g)?;
-            preds.push(alias_name(g));
+        // `group_by: "about.stage"` groups by a value of the referenced entity (one hop).
+        let (g_head, g_tail) = match q.group_by.as_deref().map(|g| g.split_once('.')) {
+            None => (None, None),
+            Some(None) => (q.group_by.as_deref().map(alias_name), None),
+            Some(Some((head, tail))) => {
+                if tail.contains('.') {
+                    return bad(format!("group_by {tail:?}: one hop at most"));
+                }
+                (Some(head.to_string()), Some(alias_name(tail)))
+            }
+        };
+        if let Some(head) = &g_head {
+            self.check_attr(q.ty.as_deref(), head)?;
+            if g_tail.is_some()
+                && self
+                    .value_type(q.ty.as_deref(), head)
+                    .is_some_and(|t| t != ValueType::Ref)
+            {
+                return bad(format!("group_by: {head} is not a reference"));
+            }
+            preds.push(head.clone());
         }
         let facts = if preds.is_empty() {
             vec![]
@@ -1374,12 +1392,30 @@ impl Exec<'_> {
         // Per entity: its group keys and its numbers.
         let mut groups_of: HashMap<String, Vec<String>> = HashMap::new();
         let mut nums: HashMap<(String, String), f64> = HashMap::new();
+        let mut hop: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(tail) = &g_tail {
+            let targets: BTreeSet<String> = facts
+                .iter()
+                .filter(|f| g_head.as_deref() == Some(f.predicate.as_str()))
+                .filter_map(|f| f.value_ref.clone())
+                .collect();
+            for f in self
+                .facts_of(&targets, Some(std::slice::from_ref(tail)), q.time)
+                .await?
+            {
+                hop.entry(f.entity).or_default().push(f.value);
+            }
+        }
         for f in &facts {
-            if q.group_by.as_deref().map(alias_name).as_deref() == Some(f.predicate.as_str()) {
-                groups_of
-                    .entry(f.entity.clone())
-                    .or_default()
-                    .push(f.value.clone());
+            if g_head.as_deref() == Some(f.predicate.as_str()) {
+                let keys = match (&g_tail, &f.value_ref) {
+                    (None, _) => vec![f.value.clone()],
+                    (Some(_), Some(t)) => hop.get(t).cloned().unwrap_or_default(),
+                    (Some(_), None) => vec![],
+                };
+                if !keys.is_empty() {
+                    groups_of.entry(f.entity.clone()).or_default().extend(keys);
+                }
             }
             if let Some(n) = f.value_num {
                 nums.insert((f.entity.clone(), f.predicate.clone()), n);

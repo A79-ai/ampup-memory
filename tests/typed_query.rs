@@ -7,6 +7,7 @@
 use memstore::schema::{self, Schema};
 use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 fn at(day: &str) -> i64 {
     schema::parse_instant(day).unwrap()
@@ -138,6 +139,31 @@ async fn seed(store: &Store, scope: &Scope) {
         fact("commitment:1", "due", "2026-10-20", "2026-10-08", &call),
         fact("commitment:1", "status", "open", "2026-10-08", &call),
         fact("commitment:1", "about", "deal:42", "2026-10-08", &call),
+        // objections, each tied to the meeting it was raised in
+        fact("meeting:m1", "status", "completed", "2026-10-08", &call),
+        fact("meeting:m2", "status", "completed", "2026-09-10", e),
+        fact("meeting:m3", "status", "completed", "2026-09-20", e),
+        fact("objection:1", "category", "pricing", "2026-10-08", &call),
+        fact("objection:1", "about", "deal:42", "2026-10-08", &call),
+        fact(
+            "objection:1",
+            "raised_in",
+            "meeting:m1",
+            "2026-10-08",
+            &call,
+        ),
+        fact("objection:2", "category", "security", "2026-10-08", &call),
+        fact("objection:2", "about", "deal:42", "2026-10-08", &call),
+        fact(
+            "objection:2",
+            "raised_in",
+            "meeting:m1",
+            "2026-10-08",
+            &call,
+        ),
+        fact("objection:3", "category", "pricing", "2026-09-10", e),
+        fact("objection:3", "about", "deal:44", "2026-09-10", e),
+        fact("objection:3", "raised_in", "meeting:m2", "2026-09-10", e),
     ];
     facts[0].quote = Some("Ana Ruiz".into());
     store
@@ -270,6 +296,41 @@ async fn queries_hold(store: &Store, scope: &Scope) {
         (Some(1), Some(120000.0))
     );
 
+    // Counts per event: objections grouped by their deal's stage (one hop), and how many of
+    // the meetings raised a pricing objection.
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"find": "count", "type": "objection", "group_by": "about.stage"}),
+    )
+    .await;
+    let by: BTreeMap<String, u64> = r["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["about.stage"].as_str().unwrap().to_string(),
+                g["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by,
+        BTreeMap::from([("negotiation".into(), 2), ("proposal".into(), 1)]),
+        "{r}"
+    );
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"find": "count", "type": "meeting", "where": [{"rel_from": "raised_in", "from":
+            {"type": "objection", "where": [{"attr": "category", "eq": "pricing"}]}}]}),
+    )
+    .await;
+    assert_eq!(r["total"], 2, "{r}");
+
     // What changed on deal 42 this week.
     let r = q(
         store,
@@ -394,6 +455,14 @@ async fn queries_hold(store: &Store, scope: &Scope) {
             "ranges need",
         ),
         (json!({"find": "changes", "id": "deal:42"}), "between"),
+        (
+            json!({"find": "count", "type": "objection", "group_by": "category.x"}),
+            "not a reference",
+        ),
+        (
+            json!({"find": "count", "type": "objection", "group_by": "about.account.name"}),
+            "one hop",
+        ),
     ] {
         let e = query::run_json(store, &session, &bo, &bad)
             .await
