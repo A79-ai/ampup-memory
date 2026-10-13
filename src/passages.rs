@@ -200,11 +200,8 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
 }
 
 fn uri(base: &str, scope: &Scope, part: &str) -> String {
-    // Named by the embedder too (see `search::embedder_id`), except the built-in model's.
-    let emb = match search::embedder_id().as_str() {
-        "local" => String::new(),
-        id => format!("-{id}"),
-    };
+    // Named by the embedding provider too, except the default local model (see `crate::embed`).
+    let emb = crate::embed::provider().layout_tag();
     format!(
         "{}/{}/{LAYOUT}{emb}/{part}.lance",
         base.trim_end_matches('/'),
@@ -330,7 +327,7 @@ fn to_batch(rows: &[(String, String, Passage)], vecs: Vec<Vec<f32>>) -> Result<R
     }
     let vec: ArrayRef = Arc::new(FixedSizeListArray::try_new(
         Arc::new(Field::new("item", DataType::Float32, true)),
-        search::DIMS,
+        search::dims(),
         Arc::new(Float32Array::from(vecs.concat())),
         None,
     )?);

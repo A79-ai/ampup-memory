@@ -31,9 +31,10 @@ use lance_index::scalar::{
 use crate::{Fact, Principal, Scope, Store};
 
 const FTS_INDEX: &str = "facts_text";
-/// Embedding width of [`EMBED_MODEL`].
-pub(crate) const DIMS: i32 = 384;
-const EMBED_MODEL: fastembed::EmbeddingModel = fastembed::EmbeddingModel::BGESmallENV15;
+/// Embedding width of the process's provider (see `crate::embed`).
+pub(crate) fn dims() -> i32 {
+    crate::embed::dims()
+}
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
 pub(crate) const RRF_K: f32 = 60.0;
@@ -52,165 +53,23 @@ static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>
     std::sync::LazyLock::new(Default::default);
 const TAIL_CACHE_MAX: usize = 50_000;
 
-/// The local embedding model, loaded once per process. Its files are fetched on first use into
-/// `MEMSTORE_MODEL_DIR` (default `~/.cache/memstore/models`); bake them into images that have
-/// no egress.
-static EMBEDDER: std::sync::LazyLock<std::sync::Mutex<Option<fastembed::TextEmbedding>>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// The unit-length embedding of one text.
 pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
     Ok(embed(vec![text.to_string()]).await?.remove(0))
 }
 
-/// The embedding provider, from `MEMSTORE_EMBED`:
-/// - `local` (default): the built-in model (`EMBED_MODEL`), on this machine's CPU.
-/// - `openai`: any OpenAI-compatible `/embeddings` endpoint (OpenAI, Gemini's compatible endpoint,
-///   Together, Fireworks, a self-hosted TEI or Ollama...): `MEMSTORE_EMBED_URL` (the base URL, e.g.
-///   `https://api.openai.com/v1`), `MEMSTORE_EMBED_MODEL`, and a key in `MEMSTORE_EMBED_KEY` or a
-///   file named by `MEMSTORE_EMBED_KEY_FILE` (none for keyless local servers). Texts go in
-///   batches of `MEMSTORE_EMBED_BATCH` (default 256), `MEMSTORE_EMBED_CONCURRENCY` at a time
-///   (default 8), asking for `DIMS`-wide vectors (models that support `dimensions`).
-///
-/// Every provider yields `DIMS` dimensions, so the index layout is the same; the index path names
-/// the provider and model (`embedder_id`), so switching models builds a fresh index instead of
-/// mixing vectors from two models.
-pub fn embedder_id() -> String {
-    match std::env::var("MEMSTORE_EMBED").as_deref() {
-        Ok("openai") => {
-            let m = std::env::var("MEMSTORE_EMBED_MODEL").unwrap_or_default();
-            format!(
-                "openai-{}",
-                m.chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
-                    .collect::<String>()
-            )
-        }
-        _ => "local".into(),
-    }
-}
-
-/// Unit-length embeddings of `texts`.
+/// Unit-length embeddings of `texts`, from the process's provider (`crate::embed`).
 pub(crate) async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-    let mut v = match std::env::var("MEMSTORE_EMBED").as_deref() {
-        Ok("openai") => embed_http(texts).await?,
-        Ok("local") | Err(_) => embed_local(texts).await?,
-        Ok(other) => anyhow::bail!("unknown MEMSTORE_EMBED {other:?} (local | openai)"),
-    };
-    for e in &mut v {
-        anyhow::ensure!(
-            e.len() == DIMS as usize,
-            "embedder {} returned {} dimensions, the index holds {DIMS}",
-            embedder_id(),
-            e.len()
-        );
-        let n = e.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
-        e.iter_mut().for_each(|x| *x /= n);
-    }
-    Ok(v)
-}
-
-async fn embed_http(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-    use futures::StreamExt;
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let url = format!(
-        "{}/embeddings",
-        env("MEMSTORE_EMBED_URL")
-            .context("MEMSTORE_EMBED=openai needs MEMSTORE_EMBED_URL")?
-            .trim_end_matches('/')
-    );
-    let model = env("MEMSTORE_EMBED_MODEL").context("MEMSTORE_EMBED=openai needs MEMSTORE_EMBED_MODEL")?;
-    let key = match env("MEMSTORE_EMBED_KEY") {
-        Some(k) => Some(k),
-        None => env("MEMSTORE_EMBED_KEY_FILE")
-            .map(std::fs::read_to_string)
-            .transpose()?
-            .map(|k| k.trim().to_string()),
-    };
-    let batch = env("MEMSTORE_EMBED_BATCH").map_or(Ok(256), |b| b.parse())?;
-    let conc = env("MEMSTORE_EMBED_CONCURRENCY").map_or(Ok(8), |c| c.parse())?;
-    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(reqwest::Client::new);
-    let chunks: Vec<Vec<String>> = texts.chunks(batch).map(|c| c.to_vec()).collect();
-    let results: Vec<Result<Vec<Vec<f32>>>> = futures::stream::iter(chunks)
-        .map(|chunk| {
-            let (url, model, key) = (url.clone(), model.clone(), key.clone());
-            async move {
-                // Empty strings are refused by some providers; a single space embeds the same.
-                let input: Vec<String> = chunk
-                    .into_iter()
-                    .map(|t| if t.trim().is_empty() { " ".into() } else { t })
-                    .collect();
-                let body = serde_json::json!({"model": model, "input": input, "dimensions": DIMS});
-                let mut wait = std::time::Duration::from_millis(500);
-                for attempt in 0.. {
-                    let mut req = CLIENT.post(&url).json(&body);
-                    if let Some(k) = &key {
-                        req = req.bearer_auth(k);
-                    }
-                    let resp = req.send().await?;
-                    let status = resp.status();
-                    if (status.as_u16() == 429 || status.is_server_error()) && attempt < 6 {
-                        tokio::time::sleep(wait).await;
-                        wait *= 2;
-                        continue;
-                    }
-                    let text = resp.text().await?;
-                    anyhow::ensure!(status.is_success(), "embeddings {status}: {}", &text[..text.len().min(300)]);
-                    let v: serde_json::Value = serde_json::from_str(&text)?;
-                    let mut data: Vec<&serde_json::Value> =
-                        v["data"].as_array().context("embeddings reply has no data")?.iter().collect();
-                    data.sort_by_key(|d| d["index"].as_u64().unwrap_or(0));
-                    return data
-                        .iter()
-                        .map(|d| {
-                            d["embedding"]
-                                .as_array()
-                                .context("embedding is not a list")?
-                                .iter()
-                                .map(|x| x.as_f64().map(|f| f as f32).context("embedding value"))
-                                .collect()
-                        })
-                        .collect();
-                }
-                unreachable!()
-            }
-        })
-        .buffered(conc)
-        .collect()
-        .await;
-    let mut out = Vec::with_capacity(texts.len());
-    for r in results {
-        out.extend(r?);
-    }
-    anyhow::ensure!(out.len() == texts.len(), "embeddings: {} texts, {} vectors", texts.len(), out.len());
-    Ok(out)
-}
-
-async fn embed_local(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-    tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
-        let mut m = EMBEDDER.lock().unwrap();
-        if m.is_none() {
-            let dir = std::env::var("MEMSTORE_MODEL_DIR").unwrap_or_else(|_| {
-                format!(
-                    "{}/.cache/memstore/models",
-                    std::env::var("HOME").unwrap_or_else(|_| ".".into())
-                )
-            });
-            *m = Some(fastembed::TextEmbedding::try_new(
-                fastembed::TextInitOptions::new(EMBED_MODEL)
-                    .with_cache_dir(dir.into())
-                    .with_show_download_progress(false),
-            )?);
-        }
-        Ok(m.as_mut().unwrap().embed(&texts, Some(64))?)
-    })
-    .await?
+    crate::embed::embed(texts).await
 }
 
 pub(crate) fn vec_field() -> Field {
     Field::new(
         "vec",
-        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIMS),
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dims(),
+        ),
         false,
     )
 }
@@ -260,12 +119,14 @@ fn base_uri(base: &str, scope: &Scope) -> String {
     // v6: open/closed parts with the fact's quote, embedding and typed columns (filterable),
     // plus a files marker; older layouts are ignored (the next `update` rebuilds the index from
     // the facts table).
-    // The built-in model keeps the original path, so existing indexes stay valid.
-    let emb = match embedder_id().as_str() {
-        "local" => String::new(),
-        id => format!("-{id}"),
-    };
-    format!("{}/{}/v6{emb}", base.trim_end_matches('/'), scope.namespace())
+    // The default local model keeps the original path, so existing indexes stay valid; any other
+    // embedding provider or model gets its own (see `crate::embed`).
+    format!(
+        "{}/{}/v6{}",
+        base.trim_end_matches('/'),
+        scope.namespace(),
+        crate::embed::provider().layout_tag()
+    )
 }
 
 /// A scope's index is two Lance datasets of fact rows, split by whether the row's validity
@@ -374,7 +235,7 @@ async fn to_lance(
         .collect();
     let vec: ArrayRef = Arc::new(FixedSizeListArray::try_new(
         Arc::new(Field::new("item", DataType::Float32, true)),
-        DIMS,
+        dims(),
         Arc::new(Float32Array::from(vecs.concat())),
         None,
     )?);
@@ -1418,73 +1279,4 @@ pub(crate) async fn key_lookup(
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod embed_tests {
-    use super::*;
-
-    /// A one-shot OpenAI-compatible embeddings server: each text's vector encodes its position
-    /// and its batch, and replies list the data out of order, as some providers do.
-    fn serve(batches: usize) -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for _ in 0..batches {
-                let (mut s, _) = l.accept().unwrap();
-                let mut buf = vec![];
-                let mut chunk = [0u8; 65536];
-                let body = loop {
-                    let n = s.read(&mut chunk).unwrap();
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                        let len: usize = head
-                            .lines()
-                            .find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
-                            .unwrap_or(0);
-                        if body.len() >= len {
-                            break body.to_string();
-                        }
-                    }
-                };
-                let req: serde_json::Value = serde_json::from_str(&body).unwrap();
-                assert_eq!(req["dimensions"], DIMS);
-                let input = req["input"].as_array().unwrap();
-                let mut data: Vec<serde_json::Value> = input
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        let mut v = vec![0.0f32; DIMS as usize];
-                        let n: usize = t.as_str().unwrap().trim().parse().unwrap_or(0);
-                        v[n % DIMS as usize] = 1.0;
-                        serde_json::json!({"index": i, "embedding": v})
-                    })
-                    .collect();
-                data.reverse();
-                let reply = serde_json::json!({"data": data}).to_string();
-                write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    #[tokio::test]
-    async fn http_embeddings_keep_order_across_batches() {
-        let url = serve(3);
-        // SAFETY: this test alone sets these variables; other tests use the local model.
-        unsafe {
-            std::env::set_var("MEMSTORE_EMBED_URL", &url);
-            std::env::set_var("MEMSTORE_EMBED_MODEL", "test-model");
-            std::env::set_var("MEMSTORE_EMBED_BATCH", "4");
-            std::env::set_var("MEMSTORE_EMBED_CONCURRENCY", "2");
-        }
-        let texts: Vec<String> = (0..10).map(|i| i.to_string()).collect();
-        let v = embed_http(texts).await.unwrap();
-        assert_eq!(v.len(), 10);
-        for (i, e) in v.iter().enumerate() {
-            assert_eq!(e[i], 1.0, "text {i} got another text's vector");
-        }
-    }
 }
