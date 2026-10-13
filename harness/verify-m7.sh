@@ -49,7 +49,7 @@ eval_corpus() { # episodes, label
   t=$SECONDS
   for s in $(scopes_of "$dir"); do $B index "$s" >/dev/null || return 1; done
   echo "index_s=$((SECONDS - t))"
-  with_rss $B eval "$dir" questions warm > /tmp/m7eval.json 2>/tmp/m7eval.time
+  with_rss $B eval "$dir" questions --warm > /tmp/m7eval.json 2>/tmp/m7eval.time
   grep max_rss /tmp/m7eval.time
   python3 - /tmp/m7eval.json <<'PY'
 import json, sys

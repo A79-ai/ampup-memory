@@ -11,7 +11,7 @@ out=reports/writes.jsonl
 : > "$out"
 run() { # label writers commits facts [shared]
   local line
-  line=$($B check throughput "team:tp_$1" "$2" "$3" "$4" ${5:-} 2>&1 | tail -1)
+  line=$($B check throughput "team:tp_$1" "$2" "$3" "$4" ${5:+--shared} 2>&1 | tail -1)
   echo "$line" | grep -q '^{' || { echo "$1: $line"; return; }
   echo "$line" >> "$out"; echo "$1: $line"
 }
