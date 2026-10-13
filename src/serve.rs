@@ -829,7 +829,7 @@ limit (at most 500; a result with more returns a cursor: send the same query wit
 and narrowed by about (an id, ids, or a query whose entities the source must be about) and evidence \
 ({\"source\": [\"email\"], \"occurred\": {\"gte\": date}}). Under now and as_of, a newer value of a one-valued attribute replaces the older one, and a value \
 can also end with no replacement (it is then absent under now; find changes reports it as \"ended\", and \
-as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} or \"all\". \
+as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} (a date as to includes that whole day) or \"all\". \
 Which to use: records, their history, relations and counts come from entities, facts, count and changes; what \
 someone said or wrote (objections, commitments, concerns, exact wording) comes from find passages. A question \
 about a named deal or account often needs both: find the record, then passages about it. \

@@ -237,7 +237,7 @@ impl Query {
             }
             Some(Value::Object(t)) if t.contains_key("between") => match t["between"].as_array() {
                 Some(b) if b.len() == 2 => {
-                    let (a, z) = (instant(&b[0], now)?, instant(&b[1], now)?);
+                    let (a, z) = (instant(&b[0], now)?, window_end(&b[1], now)?);
                     if a > z {
                         return bad("time.between must run from earlier to later");
                     }
@@ -525,6 +525,18 @@ fn instant(v: &Value, now: i64) -> Result<i64> {
         Value::String(s) => schema::parse_instant(s)
             .map_err(|_| QueryError(format!("{s:?} is not a date or RFC 3339 time")).into()),
         _ => bad("a time is \"now\", microseconds, a date or an RFC 3339 instant"),
+    }
+}
+
+/// The end of a `between` window: a plain date covers that whole day, so a window ending on
+/// a date includes what happened on it.
+fn window_end(v: &Value, now: i64) -> Result<i64> {
+    match v {
+        Value::String(s) if chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok() => {
+            let day = schema::parse_day(s)?;
+            Ok(schema::day_micros(day + chrono::Days::new(1)) - 1)
+        }
+        _ => instant(v, now),
     }
 }
 
