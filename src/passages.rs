@@ -179,8 +179,13 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
 }
 
 fn uri(base: &str, scope: &Scope, part: &str) -> String {
+    // Named by the embedder too (see `search::embedder_id`), except the built-in model's.
+    let emb = match search::embedder_id().as_str() {
+        "local" => String::new(),
+        id => format!("-{id}"),
+    };
     format!(
-        "{}/{}/{LAYOUT}/{part}.lance",
+        "{}/{}/{LAYOUT}{emb}/{part}.lance",
         base.trim_end_matches('/'),
         scope.namespace()
     )

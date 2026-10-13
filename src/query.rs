@@ -1501,7 +1501,7 @@ impl Exec<'_> {
                 p.iter().map(|s| Lit::Str(s.clone())).collect(),
             ));
         }
-        let mut out: Vec<(Fact, Option<f32>)> = match &q.text {
+        let out: Vec<(Fact, Option<f32>)> = match &q.text {
             Some(text) => {
                 let valid_at = match q.time {
                     Time::Now => Some(i64::MAX),
