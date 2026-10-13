@@ -331,10 +331,26 @@ async fn refresh(state: &State) -> Result<()> {
             }
         }
     }
-    let store = Store::new(platform::catalog_from_env().await?);
-    search::update(&store, &state.scope).await?;
-    crate::passages::update(&store, &state.scope).await?;
-    *state.store.write().unwrap() = Arc::new(store);
+    // A fresh catalog (and with it fresh catalog and storage tokens, which expire after about an
+    // hour) goes in at once, every refresh. The index update follows in the background, one at a
+    // time: a long first build must not hold back the credentials.
+    let store = Arc::new(Store::new(platform::catalog_from_env().await?));
+    *state.store.write().unwrap() = store.clone();
+    static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let scope = state.scope.clone();
+        tokio::spawn(async move {
+            let r = async {
+                search::update(&store, &scope).await?;
+                crate::passages::update(&store, &scope).await
+            }
+            .await;
+            if let Err(e) = r {
+                eprintln!("index update failed (search keeps the previous index): {e:#}");
+            }
+            INDEXING.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
     Ok(())
 }
 
