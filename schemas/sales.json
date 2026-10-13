@@ -153,7 +153,7 @@
     }
   },
   "guidance": [
-    "close_date is when a deal is expected to close. When a deal was won or lost is when its status changed: for deals lost in a period, use find changes with type deal, select [\"status\"] and that window.",
+    "Deals won in a period: count by close_date, which the CRM sets when a deal is won. Deals lost in a period: a lost deal's close_date often keeps its old expected date, so count by when its status changed to lost (find changes with type deal, select [\"status\"] and that window). When close_date and the status change disagree, say which you counted.",
     "A stakeholder's CRM role is often missing or stale. For who decides, the champion or a blocker, also read passages about the deal (deal context, qualification reviews, calls) and say where they disagree with the CRM.",
     "Tasks are records, not passages: find them with type task, for example where {\"rel\": \"deal\", \"to\": {\"id\": \"deal:<id>\"}} and status eq open."
   ]
