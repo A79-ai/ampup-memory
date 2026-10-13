@@ -60,7 +60,25 @@ pub enum Find {
     Facts,
     Count,
     Changes,
+    /// Chunks of episode text (emails, notes, call summaries), filtered by `about` and
+    /// `evidence`, ranked by `text`.
+    Passages,
     Schema,
+}
+
+/// What passages must be about: these entity ids, or the entities a sub-query selects.
+#[derive(Clone, Debug)]
+pub enum About {
+    Ids(Vec<String>),
+    Query(Box<Query>),
+}
+
+/// Which episodes passages may come from: their source kinds and when they happened.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EvidenceFilter {
+    pub sources: Vec<String>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,6 +149,8 @@ pub struct Query {
     pub metrics: Vec<Metric>,
     pub order: Option<Order>,
     pub evidence: bool,
+    pub about: Option<About>,
+    pub evidence_filter: EvidenceFilter,
     pub limit: usize,
 }
 
@@ -142,7 +162,7 @@ impl Query {
         };
         const KEYS: &[&str] = &[
             "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
-            "metrics", "order", "include", "limit",
+            "metrics", "order", "include", "limit", "about", "evidence",
         ];
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return bad(format!(
@@ -155,10 +175,11 @@ impl Query {
             "facts" => Find::Facts,
             "count" => Find::Count,
             "changes" => Find::Changes,
+            "passages" => Find::Passages,
             "schema" => Find::Schema,
             f => {
                 return bad(format!(
-                    "find must be entities, facts, count, changes or schema, not {f:?}"
+                    "find must be entities, facts, count, changes, passages or schema, not {f:?}"
                 ));
             }
         };
@@ -263,6 +284,59 @@ impl Query {
                 _ => return bad("limit is a positive integer"),
             },
         };
+        let about = match o.get("about") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(About::Ids(vec![s.clone()])),
+            Some(Value::Array(a)) => Some(About::Ids(
+                a.iter()
+                    .map(|x| x.as_str().map(String::from))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| QueryError("about is an id, a list of ids or a query".into()))?,
+            )),
+            Some(sub @ Value::Object(_)) => Some(About::Query(Box::new(Query::parse(sub, now)?))),
+            _ => return bad("about is an id, a list of ids or a query"),
+        };
+        let evidence_filter = match o.get("evidence") {
+            None | Some(Value::Null) => EvidenceFilter::default(),
+            Some(Value::Object(e)) => {
+                if let Some(k) = e.keys().find(|k| *k != "source" && *k != "occurred") {
+                    return bad(format!("evidence knows source and occurred, not {k:?}"));
+                }
+                let sources = match e.get("source") {
+                    None | Some(Value::Null) => vec![],
+                    Some(Value::String(s)) => vec![s.to_lowercase()],
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|x| x.as_str().map(str::to_lowercase))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| QueryError("evidence.source is a list of kinds".into()))?,
+                    _ => return bad("evidence.source is a list of kinds"),
+                };
+                let (mut from, mut to) = (None, None);
+                match e.get("occurred") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(r)) => {
+                        for (k, v) in r {
+                            match k.as_str() {
+                                "gte" => from = Some(instant(v, now)?),
+                                "gt" => from = Some(instant(v, now)? + 1),
+                                "lte" => to = Some(instant(v, now)?),
+                                "lt" => to = Some(instant(v, now)? - 1),
+                                "within" => from = Some(now - duration(v)?),
+                                _ => {
+                                    return bad(format!(
+                                        "evidence.occurred takes gte, gt, lte, lt or within, not {k:?}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => return bad("evidence.occurred is {\"gte\": T, \"lte\": T}"),
+                }
+                EvidenceFilter { sources, from, to }
+            }
+            _ => return bad("evidence is {\"source\": [...], \"occurred\": {...}}"),
+        };
         Ok(Query {
             find,
             ty: o.get("type").and_then(Value::as_str).map(String::from),
@@ -281,6 +355,8 @@ impl Query {
             metrics,
             order,
             evidence: !include.is_empty(),
+            about,
+            evidence_filter,
             limit,
         })
     }
@@ -429,7 +505,13 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         schema: session.schema(),
         now: chrono::Utc::now().timestamp_micros(),
     };
+    if q.find != Find::Passages
+        && (q.about.is_some() || q.evidence_filter != EvidenceFilter::default())
+    {
+        return bad("about and evidence apply to find: passages");
+    }
     let mut out = match q.find {
+        Find::Passages => Box::pin(x.passages(q)).await?,
         Find::Schema => json!({
             "schema": x.schema.as_deref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
         }),
@@ -1201,6 +1283,74 @@ impl Exec<'_> {
             }
         }
         Ok(scores)
+    }
+
+    async fn passages(&self, q: &Query) -> Result<Value> {
+        let about = match &q.about {
+            None => None,
+            Some(About::Ids(ids)) => Some(ids.iter().cloned().collect::<BTreeSet<_>>()),
+            Some(About::Query(sub)) => {
+                let mut sub = (**sub).clone();
+                if sub.time == Time::Now {
+                    sub.time = q.time;
+                }
+                Some(Box::pin(self.select(&sub, 1)).await?)
+            }
+        };
+        if about.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Ok(json!({"find": "passages", "total": 0, "results": []}));
+        }
+        let by_time = match &q.order {
+            None => q.text.is_none(),
+            Some(Order::Time) => true,
+            Some(Order::Relevance) => false,
+            Some(_) => return bad("passages order by relevance or time"),
+        };
+        if !by_time && q.text.is_none() {
+            return bad("order relevance needs text");
+        }
+        let filter = crate::passages::PassageFilter {
+            about,
+            source_kinds: q.evidence_filter.sources.clone(),
+            occurred_from: q.evidence_filter.from,
+            occurred_to: q.evidence_filter.to,
+        };
+        // Ordered by time with text: the most relevant few, newest first.
+        let k = if by_time && q.text.is_some() {
+            q.limit * 4
+        } else {
+            q.limit
+        };
+        let mut hits = crate::passages::search(
+            self.store,
+            self.session.scope(),
+            self.session.vis(),
+            self.who,
+            q.text.as_deref(),
+            &filter,
+            k,
+        )
+        .await?;
+        if by_time {
+            hits.sort_by_key(|h| std::cmp::Reverse(h.passage.occurred_at));
+        }
+        hits.truncate(q.limit);
+        let results: Vec<Value> = hits
+            .into_iter()
+            .map(|h| {
+                let p = h.passage;
+                let mut v = json!({
+                    "episode_id": p.episode_id, "chunk": p.chunk, "source": p.source,
+                    "occurred_at": schema::format_instant(p.occurred_at), "about": p.about,
+                    "text": p.text,
+                });
+                if q.text.is_some() {
+                    v["score"] = json!(h.score);
+                }
+                v
+            })
+            .collect();
+        Ok(json!({"find": "passages", "total": results.len(), "results": results}))
     }
 
     async fn entities(&self, q: &Query) -> Result<Value> {

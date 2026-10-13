@@ -5,6 +5,7 @@
 
 pub mod checks;
 pub mod corpus;
+pub mod passages;
 pub mod platform;
 pub mod query;
 pub mod schema;
@@ -124,6 +125,8 @@ pub struct Episode {
     pub occurred_at: i64,
     /// Who may see this episode at its source; facts inherit it (D-6).
     pub acl: Vec<String>,
+    /// Ids of the entities the episode is about (`deal:42`): what passage search filters on.
+    pub about: Vec<String>,
     pub body: Vec<u8>,
 }
 
@@ -138,8 +141,15 @@ impl Episode {
             source: source.into(),
             occurred_at: now_micros(),
             acl: acl.iter().map(|a| a.to_string()).collect(),
+            about: vec![],
             body: body.to_vec(),
         }
+    }
+
+    /// The same episode, about these entities.
+    pub fn with_about(mut self, ids: &[&str]) -> Self {
+        self.about = ids.iter().map(|a| a.to_string()).collect();
+        self
     }
 }
 
@@ -692,6 +702,26 @@ impl Store {
         }
     }
 
+    /// In a typed scope, every id an episode is about must name one of the schema's types.
+    async fn check_about(&self, scope: &Scope, branch: &str, episodes: &[Episode]) -> Result<()> {
+        if episodes.iter().all(|e| e.about.is_empty()) {
+            return Ok(());
+        }
+        if let Some(schema) = self.write_schema(scope, branch).await? {
+            for e in episodes {
+                for id in &e.about {
+                    anyhow::ensure!(
+                        schema.entity_type(id).is_some(),
+                        "episode {} is about {id:?}, which names no type of schema {}",
+                        e.episode_id,
+                        schema.name
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check facts against the branch's schema and fill their typed columns; unchanged when the
     /// scope has no schema.
     async fn typed(&self, scope: &Scope, branch: &str, facts: &[Fact]) -> Result<Vec<Fact>> {
@@ -806,6 +836,7 @@ impl Store {
     ) -> Result<String> {
         validate_write(episodes, facts)?;
         let facts = &self.typed(scope, branch, facts).await?;
+        self.check_about(scope, branch, episodes).await?;
         // Main always exists; only a named branch needs a ledger read to check.
         if branch != MAIN {
             let ledger = self.ledger(scope).await?;
@@ -1066,6 +1097,7 @@ impl Store {
     ) -> Result<String> {
         validate_write(episodes, facts)?;
         let facts = &self.typed(scope, MAIN, facts).await?;
+        self.check_about(scope, MAIN, episodes).await?;
         let commit_id = uuid::Uuid::new_v4().to_string();
         let ns = scope.namespace();
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
@@ -1123,6 +1155,7 @@ impl Store {
                     ts(std::iter::repeat_n(Some(now_micros()), n)),
                 ),
                 ("acl", col(|e| e.acl.join(","))),
+                ("about", col(|e| e.about.join(","))),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, EPISODES);
@@ -1621,6 +1654,45 @@ impl Store {
         Ok((current, tail))
     }
 
+    /// The episodes table's current data files, by file key (path plus delete files), decoded.
+    pub(crate) async fn episode_files(
+        &self,
+        scope: &Scope,
+    ) -> Result<HashMap<String, Arc<Vec<RecordBatch>>>> {
+        let ns = scope.namespace();
+        self.rows(&ns, EPISODES).await?;
+        Ok(self
+            .cache
+            .entries
+            .lock()
+            .unwrap()
+            .get(&format!("{ns}.{EPISODES}"))
+            .map(|e| e.files.clone())
+            .unwrap_or_default())
+    }
+
+    /// Bodies of these episodes, read concurrently; an unreadable body is left out.
+    pub(crate) async fn episode_bodies(
+        &self,
+        scope: &Scope,
+        ids: Vec<String>,
+    ) -> Result<HashMap<String, Vec<u8>>> {
+        let table = self.rows(&scope.namespace(), EPISODES).await?.table;
+        let reads = ids.into_iter().map(|id| {
+            let (io, path) = (table.file_io().clone(), body_path(&table, &id));
+            async move {
+                let body =
+                    with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) }).await;
+                (id, body.ok().map(|b| b.to_vec()))
+            }
+        });
+        Ok(futures::stream::iter(reads)
+            .buffer_unordered(64)
+            .filter_map(|(id, b)| async move { b.map(|b| (id, b)) })
+            .collect()
+            .await)
+    }
+
     /// An episode's body, if it is committed and the principal may see it.
     pub async fn episode_body(
         &self,
@@ -2012,6 +2084,8 @@ fn episodes_schema() -> Result<Schema> {
         ("occurred_at", true, PrimitiveType::Timestamptz),
         ("recorded_at", true, PrimitiveType::Timestamptz),
         ("acl", true, PrimitiveType::String),
+        // Entity ids the episode is about (comma-joined); older rows read it as empty.
+        ("about", false, PrimitiveType::String),
     ])
 }
 
@@ -2644,6 +2718,12 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
     for e in episodes {
         for a in &e.acl {
             validate_acl_entry(a)?;
+        }
+        for id in &e.about {
+            anyhow::ensure!(
+                !id.trim().is_empty() && !id.contains(','),
+                "episode about ids must be non-empty and contain no comma, got {id:?}"
+            );
         }
     }
     for f in facts {
