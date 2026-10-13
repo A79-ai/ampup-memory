@@ -13,7 +13,8 @@
 //! ```
 //!
 //! `find`: `entities` (cards: each entity's values), `facts`, `count` (with `group_by` and
-//! `metrics`), `changes` (what started or ended in a `between` window) or `schema`. `where`
+//! `metrics`), `changes` (what started or ended in a window, or ever), `passages` (snippets of
+//! source text with ids; the same ids read the whole text) or `schema`. `where`
 //! clauses all hold; each is `{"attr", <op>: value}` (`eq ne in gt gte lt lte between exists
 //! missing contains older_than within`), `{"rel": attr, "to": query}` (follow a reference),
 //! `{"rel_from": attr, "from": query}` (entities another entity points at), `{"any": [...]}`
@@ -37,6 +38,19 @@ const MAX_DEPTH: usize = 2;
 const CHUNK: usize = 500;
 const DEFAULT_LIMIT: usize = 25;
 const MAX_LIMIT: usize = 500;
+/// Passages one search returns unless `limit` says otherwise: snippets are short, so a call can
+/// show this many.
+const PASSAGE_LIMIT: usize = 20;
+/// Passages ranked for `group_by`, before they are rolled up into groups.
+const GROUP_POOL: usize = 400;
+/// A group's best hit shows this much: groups are an overview, searched into by their id.
+const GROUP_SNIPPET_BYTES: usize = 240;
+/// Episodes one read by id may name.
+const MAX_READ: usize = 10;
+/// How far `part_of` is followed: a meeting of a deal of an account is two hops.
+const PART_HOPS: usize = 2;
+/// Said when a query finds nothing, so a reader doesn't take it for proof of absence.
+const NOTHING_VISIBLE: &str = "Nothing you can see matches. Records you may not see are left out, so this doesn't show they don't exist.";
 
 /// A query the caller got wrong: the message is meant for them.
 #[derive(Debug)]
@@ -145,7 +159,8 @@ pub struct Query {
     pub time: Time,
     pub text: Option<String>,
     pub select: Option<Vec<String>>,
-    pub group_by: Option<String>,
+    /// Attributes (or one-hop dotted paths such as `owner.name`) to group counts by.
+    pub group_by: Vec<String>,
     pub metrics: Vec<Metric>,
     pub order: Option<Order>,
     pub evidence: bool,
@@ -236,7 +251,7 @@ impl Query {
             }
             Some(Value::Object(t)) if t.contains_key("between") => match t["between"].as_array() {
                 Some(b) if b.len() == 2 => {
-                    let (a, z) = (instant(&b[0], now)?, instant(&b[1], now)?);
+                    let (a, z) = (instant(&b[0], now)?, window_end(&b[1], now)?);
                     if a > z {
                         return bad("time.between must run from earlier to later");
                     }
@@ -296,6 +311,7 @@ impl Query {
             return bad(format!("include knows only \"evidence\", not {i:?}"));
         }
         let limit = match o.get("limit") {
+            None | Some(Value::Null) if find == Find::Passages => PASSAGE_LIMIT,
             None | Some(Value::Null) => DEFAULT_LIMIT,
             Some(l) => match l.as_u64() {
                 Some(n) if n >= 1 => (n as usize).min(MAX_LIMIT),
@@ -316,8 +332,11 @@ impl Query {
         let offset = match o.get("cursor") {
             None | Some(Value::Null) => 0,
             Some(c) => {
-                if !matches!(find, Find::Entities | Find::Facts | Find::Changes) {
-                    return bad("cursor pages entities, facts and changes");
+                if !matches!(
+                    find,
+                    Find::Entities | Find::Facts | Find::Changes | Find::Passages
+                ) {
+                    return bad("cursor pages entities, facts, changes and passages");
                 }
                 let parsed = c
                     .as_str()
@@ -397,7 +416,7 @@ impl Query {
                 .filter(|t| !t.is_empty())
                 .map(String::from),
             select: strings("select")?,
-            group_by: o.get("group_by").and_then(Value::as_str).map(String::from),
+            group_by: parse_group_by(o.get("group_by"))?,
             metrics,
             order,
             evidence: !include.is_empty(),
@@ -527,6 +546,48 @@ fn instant(v: &Value, now: i64) -> Result<i64> {
     }
 }
 
+/// The end of a `between` window: a plain date covers that whole day, so a window ending on
+/// a date includes what happened on it.
+fn window_end(v: &Value, now: i64) -> Result<i64> {
+    match v {
+        Value::String(s) if chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok() => {
+            let day = schema::parse_day(s)?;
+            Ok(schema::day_micros(day + chrono::Days::new(1)) - 1)
+        }
+        _ => instant(v, now),
+    }
+}
+
+/// `group_by`: an attribute, a one-hop dotted path (`owner.name`), or a list of up to three.
+fn parse_group_by(v: Option<&Value>) -> Result<Vec<String>> {
+    let attrs: Vec<String> = match v {
+        None | Some(Value::Null) => vec![],
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| QueryError("group_by is a list of attribute names".into()))?,
+        _ => {
+            return bad(
+                "group_by is an attribute, a dotted path like owner.name, or a list of them",
+            );
+        }
+    };
+    if attrs.len() > 3 {
+        return bad("group_by takes at most three attributes");
+    }
+    if let Some(a) = attrs
+        .iter()
+        .find(|a| a.trim().is_empty() || a.matches('.').count() > 1)
+    {
+        return bad(format!(
+            "group_by {a:?}: one hop at most: an attribute or a dotted path like owner.name"
+        ));
+    }
+    Ok(attrs)
+}
+
 /// `"14d"`, `"6h"`, `"2w"`, `"30m"` as microseconds.
 fn duration(v: &Value) -> Result<i64> {
     let s = v.as_str().unwrap_or_default().trim();
@@ -570,6 +631,9 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         Find::Changes => Box::pin(x.changes(q)).await?,
     };
     if let Some(o) = out.as_object_mut() {
+        if o.get("total").and_then(Value::as_u64) == Some(0) && o.get("note").is_none() {
+            o.insert("note".into(), json!(NOTHING_VISIBLE));
+        }
         o.insert(
             "schema_version".into(),
             json!(
@@ -736,12 +800,13 @@ impl Exec<'_> {
         Ok(rows
             .into_iter()
             .filter(|(c, f)| vis.allows(c, f, self.who, valid_at))
-            .filter(|(_, f)| match time {
+            // as this reader sees it, so `valid_to` includes any closure they can see
+            .map(|(_, f)| vis.annotate(f, self.who))
+            .filter(|f| match time {
                 // overlaps the window
                 Time::Between(a, z) => f.valid_from <= z && f.valid_to.is_none_or(|e| e > a),
                 _ => true,
             })
-            .map(|(_, f)| vis.annotate(f))
             .collect())
     }
 
@@ -766,11 +831,15 @@ impl Exec<'_> {
         Ok(out)
     }
 
-    /// Under `now` and `as_of`, keep only the latest value of each one-valued (entity, predicate).
-    fn current(&self, facts: Vec<Fact>, time: Time) -> Vec<Fact> {
-        if !matches!(time, Time::Now | Time::AsOf(_)) {
-            return facts;
-        }
+    /// Under `now` and `as_of`, keep only the current value of each one-valued (entity,
+    /// predicate): the newest version this reader can see that began by then, if it is among
+    /// `facts` (still valid then). An older version stays superseded after the newer one ends.
+    async fn current(&self, facts: Vec<Fact>, time: Time) -> Result<Vec<Fact>> {
+        let t = match time {
+            Time::Now => i64::MAX,
+            Time::AsOf(t) => t,
+            _ => return Ok(facts),
+        };
         let mut latest: HashMap<(String, String), Fact> = HashMap::new();
         let mut out = vec![];
         for f in facts {
@@ -786,8 +855,26 @@ impl Exec<'_> {
                 }
             }
         }
-        out.extend(latest.into_values());
-        out
+        if latest.is_empty() {
+            return Ok(out);
+        }
+        let keys = latest.keys().cloned().collect();
+        let newest = crate::search::newest_versions(
+            self.store,
+            self.session.scope(),
+            self.session.vis(),
+            self.who,
+            &keys,
+            t,
+        )
+        .await?;
+        out.extend(latest.into_iter().filter_map(|(key, f)| {
+            let superseded = newest
+                .get(&key)
+                .is_some_and(|(from, id)| (*from, id) > (f.valid_from, &f.fact_id));
+            (!superseded).then_some(f)
+        }));
+        Ok(out)
     }
 
     /// The column and literal a condition compares, by the attribute's value type.
@@ -1006,6 +1093,7 @@ impl Exec<'_> {
                     .await?;
                 Ok(self
                     .current(facts, time)
+                    .await?
                     .into_iter()
                     .map(|f| f.value_ref.unwrap_or(f.value))
                     .filter(|target| {
@@ -1023,6 +1111,70 @@ impl Exec<'_> {
                 self.attr(ty, attr, conds, time).await
             }
         }
+    }
+
+    /// The values each of `ids` groups under for `attr` (current under now/as_of). A dotted path
+    /// (`owner.name`) follows the reference one hop and groups by the target's attribute.
+    async fn group_values(
+        &self,
+        q: &Query,
+        ids: &BTreeSet<String>,
+        attr: &str,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let ty = q.ty.as_deref();
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        match attr.split_once('.') {
+            None => {
+                self.check_attr(ty, &alias_name(attr))?;
+                for f in self
+                    .facts_of(ids, Some(&[alias_name(attr)]), q.time)
+                    .await?
+                {
+                    out.entry(f.entity).or_default().push(f.value);
+                }
+            }
+            Some((head, tail)) => {
+                self.check_attr(ty, head)?;
+                if ty.is_some_and(|t| {
+                    self.value_type(Some(t), head)
+                        .is_some_and(|v| v != ValueType::Ref)
+                }) {
+                    return bad(format!(
+                        "group_by {attr}: {head} is not a reference, so it has no {tail}"
+                    ));
+                }
+                if let Some(target) = self.ref_target(ty, head) {
+                    self.check_attr(Some(&target), &alias_name(tail))?;
+                }
+                let mut targets_of: HashMap<String, Vec<String>> = HashMap::new();
+                for f in self
+                    .facts_of(ids, Some(&[head.to_string()]), q.time)
+                    .await?
+                {
+                    let target = f.value_ref.clone().unwrap_or(f.value);
+                    targets_of.entry(f.entity).or_default().push(target);
+                }
+                let targets: BTreeSet<String> = targets_of.values().flatten().cloned().collect();
+                let mut value_of: HashMap<String, Vec<String>> = HashMap::new();
+                for f in self
+                    .facts_of(&targets, Some(&[alias_name(tail)]), q.time)
+                    .await?
+                {
+                    value_of.entry(f.entity).or_default().push(f.value);
+                }
+                for (entity, targets) in targets_of {
+                    let values = out.entry(entity).or_default();
+                    for t in targets {
+                        values.extend(value_of.get(&t).cloned().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        for v in out.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        Ok(out)
     }
 
     /// The single type a ref attribute points at, if the schema says so.
@@ -1111,6 +1263,7 @@ impl Exec<'_> {
         let check = Filter::and(wanted);
         Ok(self
             .current(all, time)
+            .await?
             .into_iter()
             .filter(|f| check.matches(f))
             .map(|f| f.entity)
@@ -1132,7 +1285,7 @@ impl Exec<'_> {
             ));
         }
         let facts = self.visible_in(&base, Col::Entity, ids, time).await?;
-        Ok(self.current(facts, time))
+        self.current(facts, time).await
     }
 
     /// A fact's value as JSON: a number for numbers and money, a bool for bools, else its text.
@@ -1383,6 +1536,17 @@ impl Exec<'_> {
     }
 
     async fn passages(&self, q: &Query) -> Result<Value> {
+        if !q.ids.is_empty() {
+            return self.read_passages(q).await;
+        }
+        let group = match q.group_by.as_slice() {
+            [] => None,
+            [t] if !t.contains('.') => {
+                self.check_type(Some(t))?;
+                Some(t.clone())
+            }
+            _ => return bad("find passages groups by one entity type, such as \"account\""),
+        };
         let about = match &q.about {
             None => None,
             Some(About::Ids(ids)) => Some(ids.iter().cloned().collect::<BTreeSet<_>>()),
@@ -1394,9 +1558,13 @@ impl Exec<'_> {
                 Some(Box::pin(self.select(&sub, 1)).await?)
             }
         };
-        if about.as_ref().is_some_and(BTreeSet::is_empty) {
-            return Ok(json!({"find": "passages", "total": 0, "results": []}));
-        }
+        let about = match about {
+            Some(ids) if ids.is_empty() => {
+                return Ok(json!({"find": "passages", "total": 0, "results": []}));
+            }
+            Some(ids) => Some(self.with_parts(ids, q.time).await?),
+            None => None,
+        };
         let by_time = match &q.order {
             None => q.text.is_none(),
             Some(Order::Time) => true,
@@ -1406,17 +1574,24 @@ impl Exec<'_> {
         if !by_time && q.text.is_none() {
             return bad("order relevance needs text");
         }
+        let variants = match &q.text {
+            Some(t) => self.variants(t).await?,
+            None => BTreeMap::new(),
+        };
+        let extra: Vec<String> = variants.values().flatten().cloned().collect();
         let filter = crate::passages::PassageFilter {
             about,
             source_kinds: q.evidence_filter.sources.clone(),
             occurred_from: q.evidence_filter.from,
             occurred_to: q.evidence_filter.to,
         };
+        let want = q.offset + q.limit;
         // Ordered by time with text: the most relevant few, newest first.
-        let k = if by_time && q.text.is_some() {
-            q.limit * 4
-        } else {
-            q.limit
+        let k = match (&group, by_time && q.text.is_some()) {
+            (Some(_), _) => GROUP_POOL.max(want * 4),
+            (None, true) => want * 4,
+            // one more than the page, to tell whether there is a next one
+            (None, false) => want + 1,
         };
         let mut hits = crate::passages::search(
             self.store,
@@ -1424,6 +1599,7 @@ impl Exec<'_> {
             self.session.vis(),
             self.who,
             q.text.as_deref(),
+            &extra,
             &filter,
             k,
         )
@@ -1431,23 +1607,321 @@ impl Exec<'_> {
         if by_time {
             hits.sort_by_key(|h| std::cmp::Reverse(h.passage.occurred_at));
         }
-        hits.truncate(q.limit);
-        let results: Vec<Value> = hits
+        let terms = crate::passages::query_terms(q.text.as_deref().unwrap_or(""), &extra);
+        let mut out = match group {
+            Some(ty) => self.group_passages(q, &ty, &hits, &terms).await?,
+            None => {
+                let (page, next) = q.page(hits);
+                let titles = self.titles(page.iter().map(|h| &h.passage)).await?;
+                let results: Vec<Value> = page
+                    .iter()
+                    .map(|h| hit_json(&h.passage, &titles, &terms, crate::passages::SNIPPET_BYTES))
+                    .collect();
+                json!({"find": "passages", "total": results.len(), "results": results, "cursor": next})
+            }
+        };
+        if !variants.is_empty() {
+            out["variants"] = json!(variants);
+        }
+        Ok(out)
+    }
+
+    /// Titles of these passages' episodes.
+    async fn titles<'p>(
+        &self,
+        ps: impl Iterator<Item = &'p crate::passages::Passage>,
+    ) -> Result<HashMap<String, String>> {
+        let ids: Vec<String> = ps.map(|p| p.episode_id.clone()).collect();
+        crate::passages::titles(self.store, self.session.scope(), &ids).await
+    }
+
+    /// `find: passages` with `id`: the text of those passages' episodes.
+    async fn read_passages(&self, q: &Query) -> Result<Value> {
+        if q.text.is_some() || q.about.is_some() || !q.group_by.is_empty() {
+            return bad("read passages by id, or search them with text and about, not both");
+        }
+        if q.ids.len() > MAX_READ {
+            return bad(format!("read at most {MAX_READ} passages at a time"));
+        }
+        let (mut wanted, mut missing) = (vec![], vec![]);
+        for id in &q.ids {
+            let (episode, chunk) = match id.split_once('#') {
+                Some((e, c)) => (
+                    e,
+                    Some(c.trim().parse::<i32>().map_err(|_| {
+                        QueryError(format!("{id:?}: a passage id is <episode>#<chunk number>"))
+                    })?),
+                ),
+                None => (id.as_str(), None),
+            };
+            match crate::passages::resolve(self.session.vis(), self.who, episode)
+                .map_err(QueryError)?
+            {
+                Some(e) => wanted.push((e, chunk)),
+                None => missing.push(id.clone()),
+            }
+        }
+        let reads = crate::passages::read(self.store, self.session.scope(), &wanted).await?;
+        let results: Vec<Value> = reads
             .into_iter()
-            .map(|h| {
-                let p = h.passage;
+            .map(|r| {
                 let mut v = json!({
-                    "episode_id": p.episode_id, "chunk": p.chunk, "source": p.source,
-                    "occurred_at": schema::format_instant(p.occurred_at), "about": p.about,
-                    "text": p.text,
+                    "id": crate::passages::short_id(&r.episode_id, r.shown.0 as i32),
+                    "source": r.source, "occurred_at": schema::format_instant(r.occurred_at),
+                    "about": r.about, "text": r.text,
                 });
-                if q.text.is_some() {
-                    v["score"] = json!(h.score);
+                if r.shown != (0, r.chunks - 1) {
+                    v["chunks"] = json!(r.chunks);
+                    v["shown"] = json!(format!(
+                        "chunks {} to {} of {}",
+                        r.shown.0, r.shown.1, r.chunks
+                    ));
                 }
                 v
             })
             .collect();
-        Ok(json!({"find": "passages", "total": results.len(), "results": results}))
+        let mut out = json!({"find": "passages", "total": results.len(), "results": results});
+        if !missing.is_empty() {
+            out["not_found"] = json!(missing);
+        }
+        Ok(out)
+    }
+
+    /// Search hits rolled up into the entities of type `ty` they are about (through `part_of`):
+    /// one row per entity with how many hits it has and its best one.
+    async fn group_passages(
+        &self,
+        q: &Query,
+        ty: &str,
+        hits: &[crate::passages::PassageHit],
+        terms: &std::collections::HashSet<String>,
+    ) -> Result<Value> {
+        let about: BTreeSet<String> = hits
+            .iter()
+            .flat_map(|h| h.passage.about.iter().cloned())
+            .collect();
+        let up = self.roll_up(&about, ty, q.time).await?;
+        // groups in order of their best hit: (entity, hits)
+        let mut groups: Vec<(String, Vec<&crate::passages::Passage>)> = vec![];
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut ungrouped = 0;
+        for h in hits {
+            let targets: BTreeSet<&String> = h
+                .passage
+                .about
+                .iter()
+                .filter_map(|a| up.get(a))
+                .flatten()
+                .collect();
+            if targets.is_empty() {
+                ungrouped += 1;
+            }
+            for t in targets {
+                let i = *index.entry(t.clone()).or_insert_with(|| {
+                    groups.push((t.clone(), vec![]));
+                    groups.len() - 1
+                });
+                groups[i].1.push(&h.passage);
+            }
+        }
+        let total = groups.len();
+        let (page, next) = q.page(groups);
+        let ids: BTreeSet<String> = page.iter().map(|(e, _)| e.clone()).collect();
+        let names: HashMap<String, String> = self
+            .facts_of(&ids, Some(&[schema::NAME.to_string()]), q.time)
+            .await?
+            .into_iter()
+            .map(|f| (f.entity, f.value))
+            .collect();
+        let titles = self.titles(page.iter().map(|(_, ps)| ps[0])).await?;
+        let results: Vec<Value> = page
+            .iter()
+            .map(|(e, ps)| {
+                let with_terms = ps
+                    .iter()
+                    .filter(|p| {
+                        crate::search::terms(&p.text)
+                            .iter()
+                            .any(|t| terms.contains(t))
+                    })
+                    .count();
+                let times = ps.iter().map(|p| p.occurred_at);
+                // The group says what the hit is about.
+                let mut best = hit_json(ps[0], &titles, terms, GROUP_SNIPPET_BYTES);
+                best.as_object_mut().map(|o| o.remove("about"));
+                let mut v = json!({
+                    "id": e, "name": names.get(e), "passages": ps.len(),
+                    "first": schema::format_instant(times.clone().min().unwrap_or_default()),
+                    "last": schema::format_instant(times.max().unwrap_or_default()),
+                    "best": best,
+                });
+                if !terms.is_empty() {
+                    v["with_query_words"] = json!(with_terms);
+                }
+                v
+            })
+            .collect();
+        Ok(json!({
+            "find": "passages", "group_by": ty, "ranked": hits.len(), "ungrouped": ungrouped,
+            "total": total, "results": results, "cursor": next,
+        }))
+    }
+
+    /// `ids` and every entity that is part of one of them (an account's deals and contacts, a
+    /// deal's meetings), following `part_of` references up to [`PART_HOPS`] deep.
+    async fn with_parts(&self, ids: BTreeSet<String>, time: Time) -> Result<BTreeSet<String>> {
+        let part_of = self
+            .schema
+            .as_ref()
+            .map(|s| s.part_of())
+            .unwrap_or_default();
+        if part_of.is_empty() {
+            return Ok(ids);
+        }
+        let preds: BTreeSet<&String> = part_of.iter().map(|(_, p)| p).collect();
+        let base = [Filter::In(
+            Col::Predicate,
+            preds.iter().map(|p| Lit::Str((*p).clone())).collect(),
+        )];
+        let mut all = ids.clone();
+        let mut frontier = ids;
+        for _ in 0..PART_HOPS {
+            if frontier.is_empty() {
+                break;
+            }
+            let facts = self
+                .visible_in(&base, Col::ValueRef, &frontier, time)
+                .await?;
+            let next: BTreeSet<String> = self
+                .current(facts, time)
+                .await?
+                .into_iter()
+                .filter(|f| {
+                    f.entity_type
+                        .as_ref()
+                        .is_some_and(|t| part_of.contains(&(t.clone(), f.predicate.clone())))
+                })
+                .map(|f| f.entity)
+                .filter(|e| !all.contains(e))
+                .collect();
+            all.extend(next.iter().cloned());
+            frontier = next;
+        }
+        Ok(all)
+    }
+
+    /// For each of `ids`, the entities of type `ty` it is or is part of (within [`PART_HOPS`]).
+    async fn roll_up(
+        &self,
+        ids: &BTreeSet<String>,
+        ty: &str,
+        time: Time,
+    ) -> Result<HashMap<String, BTreeSet<String>>> {
+        let Some(s) = self.schema.clone() else {
+            return Ok(HashMap::new());
+        };
+        let part_of = s.part_of();
+        let preds: Vec<String> = part_of
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+        // a node still to climb from, and the ids it was reached from
+        let mut frontier: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for id in ids {
+            if s.entity_type(id) == Some(ty) {
+                out.entry(id.clone()).or_default().insert(id.clone());
+            } else {
+                frontier.insert(id.clone(), [id.clone()].into());
+            }
+        }
+        for _ in 0..PART_HOPS {
+            if frontier.is_empty() || preds.is_empty() {
+                break;
+            }
+            let nodes: BTreeSet<String> = frontier.keys().cloned().collect();
+            let mut next: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for f in self.facts_of(&nodes, Some(&preds), time).await? {
+                if !f
+                    .entity_type
+                    .as_ref()
+                    .is_some_and(|t| part_of.contains(&(t.clone(), f.predicate.clone())))
+                {
+                    continue;
+                }
+                let target = f.value_ref.clone().unwrap_or(f.value.clone());
+                let origins = frontier.get(&f.entity).cloned().unwrap_or_default();
+                if s.entity_type(&target) == Some(ty) {
+                    for o in origins {
+                        out.entry(o).or_default().insert(target.clone());
+                    }
+                } else {
+                    next.entry(target).or_default().extend(origins);
+                }
+            }
+            frontier = next;
+        }
+        Ok(out)
+    }
+
+    /// Other names of the entities `text` names, keyed by the name it used: keyword search adds
+    /// them, so a passage that spells a name another way (an alias) still matches. A name that
+    /// only adds words to the one used is left out, since its extra words match too widely.
+    async fn variants(&self, text: &str) -> Result<BTreeMap<String, Vec<String>>> {
+        let aliased: BTreeSet<String> = self
+            .visible(
+                &Filter::Eq(Col::Predicate, Lit::Str(schema::ALIAS.into())),
+                Time::Now,
+            )
+            .await?
+            .into_iter()
+            .map(|f| f.entity)
+            .collect();
+        if aliased.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for f in self
+            .facts_of(
+                &aliased,
+                Some(&[schema::NAME.to_string(), schema::ALIAS.to_string()]),
+                Time::Now,
+            )
+            .await?
+        {
+            names.entry(f.entity).or_default().push(f.value);
+        }
+        let words = |s: &str| -> Vec<String> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let said = words(text);
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for ns in names.values() {
+            let Some(used) = ns.iter().find(|n| {
+                let w = words(n);
+                !w.is_empty() && said.windows(w.len()).any(|x| x == w.as_slice())
+            }) else {
+                continue;
+            };
+            // Other spellings, not longer forms: "Jump AI" for "Jump" would only add "ai".
+            let base: BTreeSet<String> = words(used).into_iter().collect();
+            let mut others: Vec<String> = ns
+                .iter()
+                .filter(|n| !base.is_subset(&words(n).into_iter().collect()))
+                .cloned()
+                .collect();
+            others.sort();
+            others.dedup();
+            if !others.is_empty() {
+                out.entry(used.clone()).or_default().extend(others);
+            }
+        }
+        Ok(out)
     }
 
     async fn entities(&self, q: &Query) -> Result<Value> {
@@ -1501,7 +1975,7 @@ impl Exec<'_> {
                 p.iter().map(|s| Lit::Str(s.clone())).collect(),
             ));
         }
-        let mut out: Vec<(Fact, Option<f32>)> = match &q.text {
+        let out: Vec<(Fact, Option<f32>)> = match &q.text {
             Some(text) => {
                 let valid_at = match q.time {
                     Time::Now => Some(i64::MAX),
@@ -1526,32 +2000,9 @@ impl Exec<'_> {
                         &Filter::and(f),
                     )
                     .await?;
-                // Under now/as_of a superseded one-valued fact is not an answer.
-                let current: BTreeSet<String> = {
-                    let facts: Vec<Fact> = hits.iter().map(|h| h.fact.clone()).collect();
-                    let keys: BTreeSet<String> = facts.iter().map(|f| f.entity.clone()).collect();
-                    let all = self
-                        .visible_in(
-                            &[Filter::In(
-                                Col::Predicate,
-                                facts
-                                    .iter()
-                                    .map(|f| Lit::Str(f.predicate.clone()))
-                                    .collect(),
-                            )],
-                            Col::Entity,
-                            &keys,
-                            q.time,
-                        )
-                        .await?;
-                    self.current(all, q.time)
-                        .into_iter()
-                        .map(|f| f.fact_id)
-                        .collect()
-                };
+                // Search leaves out superseded one-valued facts under now/as_of itself.
                 hits.into_iter()
                     .filter(|h| ids.as_ref().is_none_or(|s| s.contains(&h.fact.entity)))
-                    .filter(|h| current.contains(&h.fact.fact_id))
                     .map(|h| (h.fact, Some(h.score)))
                     .collect()
             }
@@ -1560,7 +2011,7 @@ impl Exec<'_> {
                     Some(set) => self.visible_in(&base, Col::Entity, set, q.time).await?,
                     None => self.visible(&Filter::and(base), q.time).await?,
                 };
-                let mut facts = self.current(facts, q.time);
+                let mut facts = self.current(facts, q.time).await?;
                 facts.sort_by(|a, b| {
                     b.valid_from
                         .cmp(&a.valid_from)
@@ -1608,76 +2059,44 @@ impl Exec<'_> {
                 return bad(format!("{a} is not a number or money attribute"));
             }
         }
-        let mut preds: Vec<String> = numeric.iter().cloned().collect();
-        // `group_by: "about.stage"` groups by a value of the referenced entity (one hop).
-        let (g_head, g_tail) = match q.group_by.as_deref().map(|g| g.split_once('.')) {
-            None => (None, None),
-            Some(None) => (q.group_by.as_deref().map(alias_name), None),
-            Some(Some((head, tail))) => {
-                if tail.contains('.') {
-                    return bad(format!("group_by {tail:?}: one hop at most"));
-                }
-                (Some(head.to_string()), Some(alias_name(tail)))
-            }
-        };
-        if let Some(head) = &g_head {
-            self.check_attr(q.ty.as_deref(), head)?;
-            if g_tail.is_some()
-                && self
-                    .value_type(q.ty.as_deref(), head)
-                    .is_some_and(|t| t != ValueType::Ref)
-            {
-                return bad(format!("group_by: {head} is not a reference"));
-            }
-            preds.push(head.clone());
-        }
-        let facts = if preds.is_empty() {
-            vec![]
-        } else {
-            self.facts_of(&ids, Some(&preds), q.time).await?
-        };
-        // Per entity: its group keys and its numbers.
-        let mut groups_of: HashMap<String, Vec<String>> = HashMap::new();
+        let numeric_preds: Vec<String> = numeric.iter().cloned().collect();
         let mut nums: HashMap<(String, String), f64> = HashMap::new();
-        let mut hop: HashMap<String, Vec<String>> = HashMap::new();
-        if let Some(tail) = &g_tail {
-            let targets: BTreeSet<String> = facts
-                .iter()
-                .filter(|f| g_head.as_deref() == Some(f.predicate.as_str()))
-                .filter_map(|f| f.value_ref.clone())
-                .collect();
-            for f in self
-                .facts_of(&targets, Some(std::slice::from_ref(tail)), q.time)
-                .await?
-            {
-                hop.entry(f.entity).or_default().push(f.value);
-            }
-        }
-        for f in &facts {
-            if g_head.as_deref() == Some(f.predicate.as_str()) {
-                let keys = match (&g_tail, &f.value_ref) {
-                    (None, _) => vec![f.value.clone()],
-                    (Some(_), Some(t)) => hop.get(t).cloned().unwrap_or_default(),
-                    (Some(_), None) => vec![],
-                };
-                if !keys.is_empty() {
-                    groups_of.entry(f.entity.clone()).or_default().extend(keys);
+        if !numeric_preds.is_empty() {
+            for f in self.facts_of(&ids, Some(&numeric_preds), q.time).await? {
+                if let Some(n) = f.value_num {
+                    nums.insert((f.entity.clone(), f.predicate.clone()), n);
                 }
             }
-            if let Some(n) = f.value_num {
-                nums.insert((f.entity.clone(), f.predicate.clone()), n);
-            }
         }
-        let mut buckets: BTreeMap<Option<String>, Vec<&String>> = BTreeMap::new();
+        // Per group attribute: the values each entity groups under.
+        let mut group_values = Vec::with_capacity(q.group_by.len());
+        for g in &q.group_by {
+            group_values.push(Box::pin(self.group_values(q, &ids, g)).await?);
+        }
+        // An entity with several values (a many-valued attribute) counts in each of its groups;
+        // one with none counts under "(none)".
+        let mut buckets: BTreeMap<Vec<String>, Vec<&String>> = BTreeMap::new();
         for id in &ids {
-            match (&q.group_by, groups_of.get(id)) {
-                (None, _) => buckets.entry(None).or_default().push(id),
-                (Some(_), None) => buckets.entry(Some("(none)".into())).or_default().push(id),
-                (Some(_), Some(keys)) => {
-                    for k in keys {
-                        buckets.entry(Some(k.clone())).or_default().push(id);
-                    }
-                }
+            let mut keys: Vec<Vec<String>> = vec![vec![]];
+            for values in &group_values {
+                let vals = values
+                    .get(id)
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| vec!["(none)".to_string()]);
+                keys = keys
+                    .into_iter()
+                    .flat_map(|k| {
+                        vals.iter().map(move |v| {
+                            let mut k = k.clone();
+                            k.push(v.clone());
+                            k
+                        })
+                    })
+                    .collect();
+            }
+            for k in keys {
+                buckets.entry(k).or_default().push(id);
             }
         }
         let stat = |members: &[&String], m: &Metric| -> (String, Value) {
@@ -1726,8 +2145,8 @@ impl Exec<'_> {
             .iter()
             .map(|(k, members)| {
                 let mut g = Map::new();
-                if let Some(k) = k {
-                    g.insert(q.group_by.clone().unwrap(), json!(k));
+                for (attr, value) in q.group_by.iter().zip(k) {
+                    g.insert(attr.clone(), json!(value));
                 }
                 g.insert("count".into(), json!(members.len()));
                 for m in &metrics {
@@ -1742,8 +2161,15 @@ impl Exec<'_> {
     }
 
     async fn changes(&self, q: &Query) -> Result<Value> {
-        let Time::Between(from, to) = q.time else {
-            return bad("find changes needs time {\"between\": [from, to]}");
+        let (from, to) = match q.time {
+            Time::Between(from, to) => (from, to),
+            Time::All => (i64::MIN, i64::MAX),
+            Time::AsOf(t) => (i64::MIN, t),
+            Time::Now => {
+                return bad(
+                    "find changes needs a window: time {\"between\": [from, to]}, or \"all\" for the whole history",
+                );
+            }
         };
         // Select entities as of the window's end, then read their whole history.
         let mut sel = q.clone();
@@ -1807,6 +2233,26 @@ impl Exec<'_> {
             json!({"find": "changes", "total": total, "cursor": next, "results": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}),
         )
     }
+}
+
+/// A passage search hit: its id, where and when it's from, what it's about, its episode's
+/// title and the part of it that best matches the query.
+fn hit_json(
+    p: &crate::passages::Passage,
+    titles: &HashMap<String, String>,
+    terms: &std::collections::HashSet<String>,
+    snippet_bytes: usize,
+) -> Value {
+    let mut v = json!({
+        "id": crate::passages::short_id(&p.episode_id, p.chunk),
+        "source": p.source, "occurred_at": schema::format_instant(p.occurred_at),
+        "about": p.about,
+    });
+    if let Some(t) = titles.get(&p.episode_id).filter(|t| !t.is_empty()) {
+        v["title"] = json!(t);
+    }
+    v["snippet"] = json!(crate::passages::snippet(&p.text, terms, snippet_bytes));
+    v
 }
 
 /// `name` is shorthand for the built-in `_name`.

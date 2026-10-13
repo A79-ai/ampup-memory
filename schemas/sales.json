@@ -11,7 +11,7 @@
         "amount": {"type": "money", "unit": "USD"},
         "close_date": {"type": "date"},
         "owner": {"type": "ref", "to": ["rep"]},
-        "account": {"type": "ref", "to": ["account"]},
+        "account": {"type": "ref", "to": ["account"], "part_of": true},
         "champion": {"type": "ref", "to": ["contact"], "card": "many"},
         "economic_buyer": {"type": "ref", "to": ["contact"], "card": "many"},
         "competitor": {"type": "ref", "to": ["competitor"], "card": "many"},
@@ -42,14 +42,15 @@
       "predicates": {
         "email": {"type": "string"},
         "title": {"type": "string"},
-        "account": {"type": "ref", "to": ["account"]},
+        "account": {"type": "ref", "to": ["account"], "part_of": true},
+        "company": {"type": "string", "description": "The company name on the CRM record, which may name a company that has no account."},
         "last_contacted_at": {"type": "timestamp"}
       }
     },
     "stakeholder": {
       "description": "A contact's part in one deal: an edge with properties. Ids are stakeholder:<deal id>:<contact id>.",
       "predicates": {
-        "deal": {"type": "ref", "to": ["deal"]},
+        "deal": {"type": "ref", "to": ["deal"], "part_of": true},
         "contact": {"type": "ref", "to": ["contact"]},
         "role": {"type": "enum", "values": ["champion", "economic_buyer", "technical_evaluator", "decision_maker", "influencer", "blocker", "other"]},
         "stance": {"type": "enum", "values": ["supportive", "neutral", "skeptical", "opposed"]},
@@ -71,8 +72,8 @@
       "predicates": {
         "scheduled_at": {"type": "timestamp"},
         "status": {"type": "enum", "values": ["scheduled", "completed", "cancelled", "no_show"]},
-        "deal": {"type": "ref", "to": ["deal"]},
-        "account": {"type": "ref", "to": ["account"]},
+        "deal": {"type": "ref", "to": ["deal"], "part_of": true},
+        "account": {"type": "ref", "to": ["account"], "part_of": true},
         "participant": {"type": "ref", "to": ["contact", "rep"], "card": "many"},
         "series": {"type": "string"}
       }
@@ -84,8 +85,23 @@
         "action": {"type": "text"},
         "due": {"type": "date"},
         "status": {"type": "enum", "values": ["open", "done", "stale", "dropped"]},
-        "about": {"type": "ref", "to": ["deal", "account"]},
+        "about": {"type": "ref", "to": ["deal", "account"], "part_of": true},
         "stated_in": {"type": "ref", "to": ["meeting"]}
+      }
+    },
+    "task": {
+      "description": "A to-do in AmpUp or the CRM; its name is the subject. Ids are task:<id>.",
+      "predicates": {
+        "status": {"type": "enum", "description": "open, completed, dismissed, expired and the like (open enum)."},
+        "priority": {"type": "enum"},
+        "due": {"type": "timestamp"},
+        "owner": {"type": "ref", "to": ["rep"]},
+        "source": {"type": "string", "description": "Where the task came from, such as AmpUp or hubspot."},
+        "resolved_at": {"type": "timestamp"},
+        "deal": {"type": "ref", "to": ["deal"], "card": "many", "part_of": true},
+        "account": {"type": "ref", "to": ["account"], "card": "many", "part_of": true},
+        "meeting": {"type": "ref", "to": ["meeting"], "card": "many", "part_of": true},
+        "contact": {"type": "ref", "to": ["contact"], "card": "many"}
       }
     },
     "objection": {
@@ -93,7 +109,7 @@
       "predicates": {
         "category": {"type": "enum", "description": "The org's own objection categories (open enum)."},
         "text": {"type": "text"},
-        "about": {"type": "ref", "to": ["deal", "account"]},
+        "about": {"type": "ref", "to": ["deal", "account"], "part_of": true},
         "raised_by": {"type": "ref", "to": ["contact"]},
         "raised_in": {"type": "ref", "to": ["meeting"], "card": "many", "description": "The meetings it came up in, so counts per meeting work."},
         "status": {"type": "enum", "values": ["open", "addressed", "resolved"]}
@@ -135,5 +151,10 @@
       "query": {"find": "count", "type": "commitment",
                 "where": [{"attr": "status", "in": ["open", "stale"]}], "group_by": "owner.name"}
     }
-  }
+  },
+  "guidance": [
+    "Deals won in a period: count by close_date, which the CRM sets when a deal is won. Deals lost in a period: a lost deal's close_date often keeps its old expected date, so count by when its status changed to lost (find changes with type deal, select [\"status\"] and that window). When close_date and the status change disagree, say which you counted.",
+    "A stakeholder's CRM role is often missing or stale. For who decides, the champion or a blocker, also read passages about the deal (deal context, qualification reviews, calls) and say where they disagree with the CRM.",
+    "Tasks are records, not passages: find them with type task, for example where {\"rel\": \"deal\", \"to\": {\"id\": \"deal:<id>\"}} and status eq open."
+  ]
 }

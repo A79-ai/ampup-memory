@@ -821,13 +821,25 @@ contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query}
 reference; {\"rel_from\": a, \"from\": query} finds what another entity points at; {\"any\": [...]}; \
 {\"not\": clause}), time (\"now\" default, \"all\", {\"as_of\": date}, {\"between\": [from, to]}), \
 text (rank by keyword and meaning), select (attributes; \"owner.name\" follows a reference), \
-group_by (an attribute, or one hop such as \"about.stage\") and metrics ([\"count\", {\"sum\": \
-attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
+group_by (an attribute, a dotted path like \"owner.name\" or \"about.stage\", or a list of them) and metrics \
+([\"count\", {\"sum\": attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
 optionally with extra where clauses, time, group_by or limit. order (\"relevance\", \"time\", \
 \"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
-limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). find passages returns chunks of source text (emails, notes, call summaries) ranked by text \
-and narrowed by about (an id, ids, or a query whose entities the source must be about) and evidence \
-({\"source\": [\"email\"], \"occurred\": {\"gte\": date}}). Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
+limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). find passages searches source text (emails, notes, call summaries): text ranks by keyword and \
+meaning; about (an id, ids, or a query) keeps sources about those entities or their parts (an account's \
+deals and meetings); evidence filters by source and time ({\"source\": [\"email\"], \"occurred\": \
+{\"gte\": date}}). Each hit is a short snippet with an id, title, source, date and about: read the whole \
+text of the hits that matter with {\"find\": \"passages\", \"id\": [ids]} (up to 10 at a time). Hits come 20 \
+at a time. group_by a type (\"account\", \"deal\") turns hits into one row \
+per entity with how many hits it has and its best one: use it for which or how many of them mention \
+something. Known aliases of a name are searched too (\"variants\" lists them); transcripts misspell names, \
+so try other spellings when a name finds little. An empty result means nothing you can see matches, not \
+that it doesn't exist. Under now and as_of, a newer value of a one-valued attribute replaces the older one, and a value \
+can also end with no replacement (it is then absent under now; find changes reports it as \"ended\", and \
+as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} (a date as to includes that whole day) or \"all\". \
+Which to use: records, their history, relations and counts come from entities, facts, count and changes; what \
+someone said or wrote (objections, commitments, concerns, exact wording) comes from find passages. A question \
+about a named deal or account often needs both: find the record, then passages about it. \
 Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \
 {\"attr\": \"amount\", \"gte\": 50000}], \"select\": [\"stage\", \"amount\", \"owner.name\"]}.";
 

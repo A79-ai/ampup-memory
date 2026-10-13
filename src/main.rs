@@ -4,6 +4,7 @@ use memstore::{Episode, Fact, Principal, Scope, Store, corpus, platform, smoke};
 const USAGE: &str = "usage: memstore smoke <scope>
        memstore put <scope> <acl,...> <entity> <predicate> <value>
        memstore ingest <scope> <source> <acl,...> <body>   (acl entries: *, user:<id>, group:<id>)
+       memstore close <scope> <fact_id> <when> <acl,...> <reason...>   (the fact ended then; the reason is the evidence, seen by acl)
        memstore get <scope> <user> [group,...]
        memstore bench <scope> [reads] [gap_ms]   (read latency, then write-to-visible freshness)
        memstore gen <seed> <episodes> <dir|->   (corpus + gold questions; `-` only counts and hashes)
@@ -77,6 +78,19 @@ async fn cli() -> Result<()> {
                 .commit(&scope, "cli", std::slice::from_ref(&ep), &[])
                 .await?;
             println!("episode {}", ep.episode_id);
+        }
+        ["close", scope, fact_id, when, acl, reason @ ..] if !reason.is_empty() => {
+            // The reason is the closure's evidence: its own episode, readable by `acl`. Readers who
+            // can't see it still see the fact as it was.
+            let scope = Scope::parse(scope)?;
+            let end = memstore::schema::parse_instant(when)?;
+            let acl: Vec<&str> = acl.split(',').collect();
+            let body = format!("cli closure of {fact_id} at {when}: {}", reason.join(" "));
+            let ep = Episode::new("cli", body.as_bytes(), &acl);
+            let id = store
+                .close_facts(&scope, memstore::MAIN, "cli", &[(fact_id, end, &ep)])
+                .await?;
+            println!("committed {id} (episode {})", ep.episode_id);
         }
         ["get", scope, user, groups @ ..] => {
             let groups: Vec<&str> = groups.iter().flat_map(|g| g.split(',')).collect();
