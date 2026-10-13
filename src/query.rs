@@ -570,7 +570,7 @@ fn parse_group_by(v: Option<&Value>) -> Result<Vec<String>> {
             .ok_or_else(|| QueryError("group_by is a list of attribute names".into()))?,
         _ => {
             return bad(
-                "group_by is an attribute, a dotted path like owner.name, or a list of them",
+                "group_by is an attribute, a dotted path through a reference (ref.attr), or a list of them",
             );
         }
     };
@@ -582,7 +582,7 @@ fn parse_group_by(v: Option<&Value>) -> Result<Vec<String>> {
         .find(|a| a.trim().is_empty() || a.matches('.').count() > 1)
     {
         return bad(format!(
-            "group_by {a:?}: one hop at most: an attribute or a dotted path like owner.name"
+            "group_by {a:?}: one hop at most: an attribute or a dotted path through one reference (ref.attr)"
         ));
     }
     Ok(attrs)
@@ -1545,7 +1545,9 @@ impl Exec<'_> {
                 self.check_type(Some(t))?;
                 Some(t.clone())
             }
-            _ => return bad("find passages groups by one entity type, such as \"account\""),
+            _ => {
+                return bad("find passages groups by one entity type, not a list or a dotted path");
+            }
         };
         let about = match &q.about {
             None => None,
