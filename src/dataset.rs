@@ -115,11 +115,11 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 pub async fn list() -> Result<Vec<(String, String)>> {
     let r = root()?;
     let client = reqwest::Client::new();
-    let prefix = object(&r, "");
+    let prefix = if r.prefix.is_empty() { String::new() } else { format!("{}/", r.prefix) };
     let url = format!(
         "https://storage.googleapis.com/storage/v1/b/{}/o?prefix={}&delimiter=%2F",
         r.bucket,
-        enc(&if prefix.is_empty() { String::new() } else { format!("{prefix}/") })
+        enc(&prefix)
     );
     let v: serde_json::Value = client
         .get(url)
