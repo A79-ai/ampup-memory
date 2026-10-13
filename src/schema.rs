@@ -10,7 +10,7 @@
 //! On write, each fact's value is checked against its predicate and its typed columns are filled
 //! (`value_num`, `value_ts`, `value_ref`), which is what filters and ranges query.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,10 @@ pub struct Schema {
     /// composing `group_by` themselves: the questions that matter most, written once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metrics: BTreeMap<String, MetricDef>,
+    /// Advice for agents querying a scope with this schema, shown with its summary: how this
+    /// domain's questions map onto its types (the engine itself knows no domain).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -94,6 +98,11 @@ pub struct PredicateDef {
     /// `number` / `money`: the unit values are in, such as `USD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// `ref`: the entity is part of the one it names (a meeting of its deal, a deal of its
+    /// account), so passages about the part count as about the whole, and passages roll up
+    /// along it when grouped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part_of: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }
@@ -257,6 +266,10 @@ impl Schema {
                         "predicate {ty}.{p}: `unit` is only for number and money values"
                     );
                 }
+                ensure!(
+                    !pd.part_of || pd.value == ValueType::Ref,
+                    "predicate {ty}.{p}: `part_of` is only for ref values"
+                );
             }
         }
         for (m, def) in &self.metrics {
@@ -334,6 +347,7 @@ impl Schema {
             values: None,
             to: vec![],
             unit: None,
+            part_of: false,
             description: String::new(),
         };
         match predicate {
@@ -341,6 +355,19 @@ impl Schema {
             ALIAS => Some(plain(Card::Many)),
             p => self.types.get(ty)?.predicates.get(p).cloned(),
         }
+    }
+
+    /// The (type, predicate) pairs that make an entity part of another.
+    pub fn part_of(&self) -> BTreeSet<(String, String)> {
+        self.types
+            .iter()
+            .flat_map(|(ty, d)| {
+                d.predicates
+                    .iter()
+                    .filter(|(_, p)| p.part_of)
+                    .map(move |(p, _)| (ty.clone(), p.clone()))
+            })
+            .collect()
     }
 
     /// Cardinality of a predicate; anything undeclared accumulates (never superseded).
@@ -529,6 +556,9 @@ impl Schema {
                     if d.card == Card::Many {
                         t.push_str(", many");
                     }
+                    if d.part_of {
+                        t.push_str(", part of");
+                    }
                     format!("{p} ({t})")
                 })
                 .collect();
@@ -536,6 +566,9 @@ impl Schema {
         }
         for (m, def) in &self.metrics {
             out.push_str(&format!("\n- metric {m}: {}", def.description));
+        }
+        for g in &self.guidance {
+            out.push_str(&format!("\n{g}"));
         }
         out
     }
@@ -625,6 +658,25 @@ mod tests {
             parse_instant("2026-10-12T00:00:00Z").unwrap()
         );
         assert!(parse_instant("2026-10-12T25:00").is_err());
+    }
+
+    #[test]
+    fn part_of_is_for_refs_and_guidance_is_shown() {
+        let s = Schema::load("sales").unwrap();
+        assert!(s.part_of().contains(&("meeting".into(), "deal".into())));
+        assert!(!s.part_of().contains(&("deal".into(), "owner".into())));
+        let summary = s.summary();
+        assert!(
+            summary.contains("account (ref account, part of)"),
+            "{summary}"
+        );
+        assert!(summary.contains("find changes with type deal"), "{summary}");
+        let bad = r#"{"name": "x", "types": {"t": {"predicates": {"n": {"type": "number", "part_of": true}}}}}"#;
+        let e = Schema::parse(bad).unwrap_err();
+        assert!(
+            e.to_string().contains("`part_of` is only for ref values"),
+            "{e}"
+        );
     }
 
     #[test]

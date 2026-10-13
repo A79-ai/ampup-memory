@@ -110,8 +110,8 @@ async fn seed(store: &Store, scope: &Scope) {
         fact("deal:43", "owner", "rep:bo", "2026-07-01", e),
         fact("deal:43", "amount", "30000", "2026-07-01", e),
         fact("deal:43", "stage", "negotiation", "2026-09-01", e),
-        fact("deal:43", "stage", "closed_won", "2026-10-01", e),
-        fact("deal:43", "status", "won", "2026-10-01", e),
+        fact("deal:43", "stage", "closed_won", "2026-10-01T15:30:00Z", e),
+        fact("deal:43", "status", "won", "2026-10-01T15:30:00Z", e),
         // deal 44
         fact("deal:44", "_name", "Acme expansion", "2026-09-01", e),
         fact("deal:44", "account", "account:7", "2026-09-01", e),
@@ -445,6 +445,20 @@ async fn queries_hold(store: &Store, scope: &Scope) {
     )
     .await;
     assert_eq!(r["groups"][0]["owner.name"], "Ana Ruiz", "{r}");
+
+    // A window ending on a date includes that whole day: deal 43 was won at 15:30 on Oct 1.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "changes", "id": "deal:43", "select": ["status"],
+        "time": {"between": ["2026-09-25", "2026-10-01"]}}),
+    )
+    .await;
+    assert_eq!(
+        r["total"], 1,
+        "the Oct 1 win is inside a window ending Oct 1: {r}"
+    );
 
     // What changed on deal 42 this week.
     let r = q(
