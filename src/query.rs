@@ -13,7 +13,8 @@
 //! ```
 //!
 //! `find`: `entities` (cards: each entity's values), `facts`, `count` (with `group_by` and
-//! `metrics`), `changes` (what started or ended in a window, or ever) or `schema`. `where`
+//! `metrics`), `changes` (what started or ended in a window, or ever), `passages` (snippets of
+//! source text with ids; the same ids read the whole text) or `schema`. `where`
 //! clauses all hold; each is `{"attr", <op>: value}` (`eq ne in gt gte lt lte between exists
 //! missing contains older_than within`), `{"rel": attr, "to": query}` (follow a reference),
 //! `{"rel_from": attr, "from": query}` (entities another entity points at), `{"any": [...]}`
@@ -37,6 +38,19 @@ const MAX_DEPTH: usize = 2;
 const CHUNK: usize = 500;
 const DEFAULT_LIMIT: usize = 25;
 const MAX_LIMIT: usize = 500;
+/// Passages one search returns unless `limit` says otherwise: snippets are short, so a call can
+/// show this many.
+const PASSAGE_LIMIT: usize = 20;
+/// Passages ranked for `group_by`, before they are rolled up into groups.
+const GROUP_POOL: usize = 400;
+/// A group's best hit shows this much: groups are an overview, searched into by their id.
+const GROUP_SNIPPET_BYTES: usize = 240;
+/// Episodes one read by id may name.
+const MAX_READ: usize = 10;
+/// How far `part_of` is followed: a meeting of a deal of an account is two hops.
+const PART_HOPS: usize = 2;
+/// Said when a query finds nothing, so a reader doesn't take it for proof of absence.
+const NOTHING_VISIBLE: &str = "Nothing you can see matches. Records you may not see are left out, so this doesn't show they don't exist.";
 
 /// A query the caller got wrong: the message is meant for them.
 #[derive(Debug)]
@@ -297,6 +311,7 @@ impl Query {
             return bad(format!("include knows only \"evidence\", not {i:?}"));
         }
         let limit = match o.get("limit") {
+            None | Some(Value::Null) if find == Find::Passages => PASSAGE_LIMIT,
             None | Some(Value::Null) => DEFAULT_LIMIT,
             Some(l) => match l.as_u64() {
                 Some(n) if n >= 1 => (n as usize).min(MAX_LIMIT),
@@ -317,8 +332,11 @@ impl Query {
         let offset = match o.get("cursor") {
             None | Some(Value::Null) => 0,
             Some(c) => {
-                if !matches!(find, Find::Entities | Find::Facts | Find::Changes) {
-                    return bad("cursor pages entities, facts and changes");
+                if !matches!(
+                    find,
+                    Find::Entities | Find::Facts | Find::Changes | Find::Passages
+                ) {
+                    return bad("cursor pages entities, facts, changes and passages");
                 }
                 let parsed = c
                     .as_str()
@@ -613,6 +631,9 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         Find::Changes => Box::pin(x.changes(q)).await?,
     };
     if let Some(o) = out.as_object_mut() {
+        if o.get("total").and_then(Value::as_u64) == Some(0) && o.get("note").is_none() {
+            o.insert("note".into(), json!(NOTHING_VISIBLE));
+        }
         o.insert(
             "schema_version".into(),
             json!(
@@ -1515,6 +1536,17 @@ impl Exec<'_> {
     }
 
     async fn passages(&self, q: &Query) -> Result<Value> {
+        if !q.ids.is_empty() {
+            return self.read_passages(q).await;
+        }
+        let group = match q.group_by.as_slice() {
+            [] => None,
+            [t] if !t.contains('.') => {
+                self.check_type(Some(t))?;
+                Some(t.clone())
+            }
+            _ => return bad("find passages groups by one entity type, such as \"account\""),
+        };
         let about = match &q.about {
             None => None,
             Some(About::Ids(ids)) => Some(ids.iter().cloned().collect::<BTreeSet<_>>()),
@@ -1526,9 +1558,13 @@ impl Exec<'_> {
                 Some(Box::pin(self.select(&sub, 1)).await?)
             }
         };
-        if about.as_ref().is_some_and(BTreeSet::is_empty) {
-            return Ok(json!({"find": "passages", "total": 0, "results": []}));
-        }
+        let about = match about {
+            Some(ids) if ids.is_empty() => {
+                return Ok(json!({"find": "passages", "total": 0, "results": []}));
+            }
+            Some(ids) => Some(self.with_parts(ids, q.time).await?),
+            None => None,
+        };
         let by_time = match &q.order {
             None => q.text.is_none(),
             Some(Order::Time) => true,
@@ -1538,17 +1574,24 @@ impl Exec<'_> {
         if !by_time && q.text.is_none() {
             return bad("order relevance needs text");
         }
+        let variants = match &q.text {
+            Some(t) => self.variants(t).await?,
+            None => BTreeMap::new(),
+        };
+        let extra: Vec<String> = variants.values().flatten().cloned().collect();
         let filter = crate::passages::PassageFilter {
             about,
             source_kinds: q.evidence_filter.sources.clone(),
             occurred_from: q.evidence_filter.from,
             occurred_to: q.evidence_filter.to,
         };
+        let want = q.offset + q.limit;
         // Ordered by time with text: the most relevant few, newest first.
-        let k = if by_time && q.text.is_some() {
-            q.limit * 4
-        } else {
-            q.limit
+        let k = match (&group, by_time && q.text.is_some()) {
+            (Some(_), _) => GROUP_POOL.max(want * 4),
+            (None, true) => want * 4,
+            // one more than the page, to tell whether there is a next one
+            (None, false) => want + 1,
         };
         let mut hits = crate::passages::search(
             self.store,
@@ -1556,6 +1599,7 @@ impl Exec<'_> {
             self.session.vis(),
             self.who,
             q.text.as_deref(),
+            &extra,
             &filter,
             k,
         )
@@ -1563,23 +1607,321 @@ impl Exec<'_> {
         if by_time {
             hits.sort_by_key(|h| std::cmp::Reverse(h.passage.occurred_at));
         }
-        hits.truncate(q.limit);
-        let results: Vec<Value> = hits
+        let terms = crate::passages::query_terms(q.text.as_deref().unwrap_or(""), &extra);
+        let mut out = match group {
+            Some(ty) => self.group_passages(q, &ty, &hits, &terms).await?,
+            None => {
+                let (page, next) = q.page(hits);
+                let titles = self.titles(page.iter().map(|h| &h.passage)).await?;
+                let results: Vec<Value> = page
+                    .iter()
+                    .map(|h| hit_json(&h.passage, &titles, &terms, crate::passages::SNIPPET_BYTES))
+                    .collect();
+                json!({"find": "passages", "total": results.len(), "results": results, "cursor": next})
+            }
+        };
+        if !variants.is_empty() {
+            out["variants"] = json!(variants);
+        }
+        Ok(out)
+    }
+
+    /// Titles of these passages' episodes.
+    async fn titles<'p>(
+        &self,
+        ps: impl Iterator<Item = &'p crate::passages::Passage>,
+    ) -> Result<HashMap<String, String>> {
+        let ids: Vec<String> = ps.map(|p| p.episode_id.clone()).collect();
+        crate::passages::titles(self.store, self.session.scope(), &ids).await
+    }
+
+    /// `find: passages` with `id`: the text of those passages' episodes.
+    async fn read_passages(&self, q: &Query) -> Result<Value> {
+        if q.text.is_some() || q.about.is_some() || !q.group_by.is_empty() {
+            return bad("read passages by id, or search them with text and about, not both");
+        }
+        if q.ids.len() > MAX_READ {
+            return bad(format!("read at most {MAX_READ} passages at a time"));
+        }
+        let (mut wanted, mut missing) = (vec![], vec![]);
+        for id in &q.ids {
+            let (episode, chunk) = match id.split_once('#') {
+                Some((e, c)) => (
+                    e,
+                    Some(c.trim().parse::<i32>().map_err(|_| {
+                        QueryError(format!("{id:?}: a passage id is <episode>#<chunk number>"))
+                    })?),
+                ),
+                None => (id.as_str(), None),
+            };
+            match crate::passages::resolve(self.session.vis(), self.who, episode)
+                .map_err(QueryError)?
+            {
+                Some(e) => wanted.push((e, chunk)),
+                None => missing.push(id.clone()),
+            }
+        }
+        let reads = crate::passages::read(self.store, self.session.scope(), &wanted).await?;
+        let results: Vec<Value> = reads
             .into_iter()
-            .map(|h| {
-                let p = h.passage;
+            .map(|r| {
                 let mut v = json!({
-                    "episode_id": p.episode_id, "chunk": p.chunk, "source": p.source,
-                    "occurred_at": schema::format_instant(p.occurred_at), "about": p.about,
-                    "text": p.text,
+                    "id": crate::passages::short_id(&r.episode_id, r.shown.0 as i32),
+                    "source": r.source, "occurred_at": schema::format_instant(r.occurred_at),
+                    "about": r.about, "text": r.text,
                 });
-                if q.text.is_some() {
-                    v["score"] = json!(h.score);
+                if r.shown != (0, r.chunks - 1) {
+                    v["chunks"] = json!(r.chunks);
+                    v["shown"] = json!(format!(
+                        "chunks {} to {} of {}",
+                        r.shown.0, r.shown.1, r.chunks
+                    ));
                 }
                 v
             })
             .collect();
-        Ok(json!({"find": "passages", "total": results.len(), "results": results}))
+        let mut out = json!({"find": "passages", "total": results.len(), "results": results});
+        if !missing.is_empty() {
+            out["not_found"] = json!(missing);
+        }
+        Ok(out)
+    }
+
+    /// Search hits rolled up into the entities of type `ty` they are about (through `part_of`):
+    /// one row per entity with how many hits it has and its best one.
+    async fn group_passages(
+        &self,
+        q: &Query,
+        ty: &str,
+        hits: &[crate::passages::PassageHit],
+        terms: &std::collections::HashSet<String>,
+    ) -> Result<Value> {
+        let about: BTreeSet<String> = hits
+            .iter()
+            .flat_map(|h| h.passage.about.iter().cloned())
+            .collect();
+        let up = self.roll_up(&about, ty, q.time).await?;
+        // groups in order of their best hit: (entity, hits)
+        let mut groups: Vec<(String, Vec<&crate::passages::Passage>)> = vec![];
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut ungrouped = 0;
+        for h in hits {
+            let targets: BTreeSet<&String> = h
+                .passage
+                .about
+                .iter()
+                .filter_map(|a| up.get(a))
+                .flatten()
+                .collect();
+            if targets.is_empty() {
+                ungrouped += 1;
+            }
+            for t in targets {
+                let i = *index.entry(t.clone()).or_insert_with(|| {
+                    groups.push((t.clone(), vec![]));
+                    groups.len() - 1
+                });
+                groups[i].1.push(&h.passage);
+            }
+        }
+        let total = groups.len();
+        let (page, next) = q.page(groups);
+        let ids: BTreeSet<String> = page.iter().map(|(e, _)| e.clone()).collect();
+        let names: HashMap<String, String> = self
+            .facts_of(&ids, Some(&[schema::NAME.to_string()]), q.time)
+            .await?
+            .into_iter()
+            .map(|f| (f.entity, f.value))
+            .collect();
+        let titles = self.titles(page.iter().map(|(_, ps)| ps[0])).await?;
+        let results: Vec<Value> = page
+            .iter()
+            .map(|(e, ps)| {
+                let with_terms = ps
+                    .iter()
+                    .filter(|p| {
+                        crate::search::terms(&p.text)
+                            .iter()
+                            .any(|t| terms.contains(t))
+                    })
+                    .count();
+                let times = ps.iter().map(|p| p.occurred_at);
+                // The group says what the hit is about.
+                let mut best = hit_json(ps[0], &titles, terms, GROUP_SNIPPET_BYTES);
+                best.as_object_mut().map(|o| o.remove("about"));
+                let mut v = json!({
+                    "id": e, "name": names.get(e), "passages": ps.len(),
+                    "first": schema::format_instant(times.clone().min().unwrap_or_default()),
+                    "last": schema::format_instant(times.max().unwrap_or_default()),
+                    "best": best,
+                });
+                if !terms.is_empty() {
+                    v["with_query_words"] = json!(with_terms);
+                }
+                v
+            })
+            .collect();
+        Ok(json!({
+            "find": "passages", "group_by": ty, "ranked": hits.len(), "ungrouped": ungrouped,
+            "total": total, "results": results, "cursor": next,
+        }))
+    }
+
+    /// `ids` and every entity that is part of one of them (an account's deals and contacts, a
+    /// deal's meetings), following `part_of` references up to [`PART_HOPS`] deep.
+    async fn with_parts(&self, ids: BTreeSet<String>, time: Time) -> Result<BTreeSet<String>> {
+        let part_of = self
+            .schema
+            .as_ref()
+            .map(|s| s.part_of())
+            .unwrap_or_default();
+        if part_of.is_empty() {
+            return Ok(ids);
+        }
+        let preds: BTreeSet<&String> = part_of.iter().map(|(_, p)| p).collect();
+        let base = [Filter::In(
+            Col::Predicate,
+            preds.iter().map(|p| Lit::Str((*p).clone())).collect(),
+        )];
+        let mut all = ids.clone();
+        let mut frontier = ids;
+        for _ in 0..PART_HOPS {
+            if frontier.is_empty() {
+                break;
+            }
+            let facts = self
+                .visible_in(&base, Col::ValueRef, &frontier, time)
+                .await?;
+            let next: BTreeSet<String> = self
+                .current(facts, time)
+                .await?
+                .into_iter()
+                .filter(|f| {
+                    f.entity_type
+                        .as_ref()
+                        .is_some_and(|t| part_of.contains(&(t.clone(), f.predicate.clone())))
+                })
+                .map(|f| f.entity)
+                .filter(|e| !all.contains(e))
+                .collect();
+            all.extend(next.iter().cloned());
+            frontier = next;
+        }
+        Ok(all)
+    }
+
+    /// For each of `ids`, the entities of type `ty` it is or is part of (within [`PART_HOPS`]).
+    async fn roll_up(
+        &self,
+        ids: &BTreeSet<String>,
+        ty: &str,
+        time: Time,
+    ) -> Result<HashMap<String, BTreeSet<String>>> {
+        let Some(s) = self.schema.clone() else {
+            return Ok(HashMap::new());
+        };
+        let part_of = s.part_of();
+        let preds: Vec<String> = part_of
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+        // a node still to climb from, and the ids it was reached from
+        let mut frontier: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for id in ids {
+            if s.entity_type(id) == Some(ty) {
+                out.entry(id.clone()).or_default().insert(id.clone());
+            } else {
+                frontier.insert(id.clone(), [id.clone()].into());
+            }
+        }
+        for _ in 0..PART_HOPS {
+            if frontier.is_empty() || preds.is_empty() {
+                break;
+            }
+            let nodes: BTreeSet<String> = frontier.keys().cloned().collect();
+            let mut next: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for f in self.facts_of(&nodes, Some(&preds), time).await? {
+                if !f
+                    .entity_type
+                    .as_ref()
+                    .is_some_and(|t| part_of.contains(&(t.clone(), f.predicate.clone())))
+                {
+                    continue;
+                }
+                let target = f.value_ref.clone().unwrap_or(f.value.clone());
+                let origins = frontier.get(&f.entity).cloned().unwrap_or_default();
+                if s.entity_type(&target) == Some(ty) {
+                    for o in origins {
+                        out.entry(o).or_default().insert(target.clone());
+                    }
+                } else {
+                    next.entry(target).or_default().extend(origins);
+                }
+            }
+            frontier = next;
+        }
+        Ok(out)
+    }
+
+    /// Other names of the entities `text` names, keyed by the name it used: keyword search adds
+    /// them, so a passage that spells a name another way (an alias) still matches. A name that
+    /// only adds words to the one used is left out, since its extra words match too widely.
+    async fn variants(&self, text: &str) -> Result<BTreeMap<String, Vec<String>>> {
+        let aliased: BTreeSet<String> = self
+            .visible(
+                &Filter::Eq(Col::Predicate, Lit::Str(schema::ALIAS.into())),
+                Time::Now,
+            )
+            .await?
+            .into_iter()
+            .map(|f| f.entity)
+            .collect();
+        if aliased.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for f in self
+            .facts_of(
+                &aliased,
+                Some(&[schema::NAME.to_string(), schema::ALIAS.to_string()]),
+                Time::Now,
+            )
+            .await?
+        {
+            names.entry(f.entity).or_default().push(f.value);
+        }
+        let words = |s: &str| -> Vec<String> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let said = words(text);
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for ns in names.values() {
+            let Some(used) = ns.iter().find(|n| {
+                let w = words(n);
+                !w.is_empty() && said.windows(w.len()).any(|x| x == w.as_slice())
+            }) else {
+                continue;
+            };
+            // Other spellings, not longer forms: "Jump AI" for "Jump" would only add "ai".
+            let base: BTreeSet<String> = words(used).into_iter().collect();
+            let mut others: Vec<String> = ns
+                .iter()
+                .filter(|n| !base.is_subset(&words(n).into_iter().collect()))
+                .cloned()
+                .collect();
+            others.sort();
+            others.dedup();
+            if !others.is_empty() {
+                out.entry(used.clone()).or_default().extend(others);
+            }
+        }
+        Ok(out)
     }
 
     async fn entities(&self, q: &Query) -> Result<Value> {
@@ -1891,6 +2233,26 @@ impl Exec<'_> {
             json!({"find": "changes", "total": total, "cursor": next, "results": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}),
         )
     }
+}
+
+/// A passage search hit: its id, where and when it's from, what it's about, its episode's
+/// title and the part of it that best matches the query.
+fn hit_json(
+    p: &crate::passages::Passage,
+    titles: &HashMap<String, String>,
+    terms: &std::collections::HashSet<String>,
+    snippet_bytes: usize,
+) -> Value {
+    let mut v = json!({
+        "id": crate::passages::short_id(&p.episode_id, p.chunk),
+        "source": p.source, "occurred_at": schema::format_instant(p.occurred_at),
+        "about": p.about,
+    });
+    if let Some(t) = titles.get(&p.episode_id).filter(|t| !t.is_empty()) {
+        v["title"] = json!(t);
+    }
+    v["snippet"] = json!(crate::passages::snippet(&p.text, terms, snippet_bytes));
+    v
 }
 
 /// `name` is shorthand for the built-in `_name`.

@@ -1,7 +1,9 @@
 //! Passage search end to end on a local catalog: episodes that say which entities they are about,
-//! chunked and searched by text, narrowed by `about` (ids or a sub-query) and `evidence` (source
-//! and time), visible only to readers of the episode, and the same before the passage index holds
-//! them (searched from memory) and after (Lance prefilters).
+//! chunked and searched by text, narrowed by `about` (ids or a sub-query, with the parts of what
+//! it names) and `evidence` (source and time), visible only to readers of the episode, and the
+//! same before the passage index holds them (searched from memory) and after (Lance prefilters).
+//! Hits are snippets with ids; reading the ids returns the text. Hits roll up into the entities
+//! they are about, and names' aliases widen the keyword search.
 
 use memstore::schema::{self, Schema};
 use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, passages, platform, query, search};
@@ -62,10 +64,13 @@ async fn seed(store: &Store, scope: &Scope) {
         f("deal:42", "account", "account:7"),
         f("deal:43", "_name", "Globex pilot"),
         f("deal:43", "account", "account:8"),
+        f("competitor:zocks", "_name", "Zocks"),
+        f("competitor:zocks", "_alias", "Zox"),
+        f("competitor:zocks", "_alias", "Zocks AI"),
     ];
     // A long call summary: several chunks, the budget line deep in a later one.
     let filler =
-        "We walked through onboarding, reporting and the rollout plan in detail. ".repeat(40);
+        "We walked through onboarding, reporting and the rollout plan in detail. ".repeat(120);
     let call = format!("{CALL}\n\n{filler}\n\nDana confirmed the budget was approved for Q1.");
     let episodes = vec![
         crm.clone(),
@@ -89,6 +94,13 @@ async fn seed(store: &Store, scope: &Scope) {
             &["group:sales"],
             &["deal:42"],
             "2026-08-20",
+        ),
+        episode(
+            "note:globex-tools",
+            "Globex already records advisor calls in Zox and likes its summaries.",
+            &["group:sales"],
+            &["deal:43"],
+            "2026-09-16",
         ),
         episode(
             "note:ana",
@@ -127,7 +139,13 @@ async fn passages_hold(store: &Store, scope: &Scope) {
         json!({"find": "passages", "about": "deal:43", "text": "timeline"}),
     )
     .await;
-    assert_eq!(sources(&r), ["note:globex"], "{r}");
+    assert_eq!(sources(&r)[0], "note:globex", "{r}");
+    assert!(
+        sources(&r)
+            .iter()
+            .all(|s| s == "note:globex" || s == "note:globex-tools"),
+        "{r}"
+    );
 
     // about by sub-query: passages about deals at insurance accounts, newest first; the private
     // note is Ana's alone.
@@ -146,9 +164,10 @@ async fn passages_hold(store: &Store, scope: &Scope) {
         got.iter().all(|s| s != "note:globex" && s != "note:ana"),
         "{r}"
     );
-    assert!(
-        got.iter().filter(|s| *s == "call:2026-08-20").count() >= 2,
-        "call chunked: {r}"
+    assert_eq!(
+        got.iter().filter(|s| *s == "call:2026-08-20").count(),
+        1,
+        "one hit per episode, though the call has several chunks: {r}"
     );
     let r = q(
         store,
@@ -176,7 +195,7 @@ async fn passages_hold(store: &Store, scope: &Scope) {
         "evidence": {"occurred": {"gte": "2026-09-01", "lte": "2026-09-30"}}}),
     )
     .await;
-    assert_eq!(sources(&r), ["note:globex"], "{r}");
+    assert_eq!(sources(&r), ["note:globex-tools", "note:globex"], "{r}");
 
     // An episode written without a text index never surfaces as a passage, though its facts do.
     let r = q(
@@ -218,13 +237,148 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     .await;
     let hit = &r["results"][0];
     assert_eq!(hit["source"], "call:2026-08-20", "{r}");
+    assert_eq!(hit["title"], CALL, "{r}");
+    let id = hit["id"].as_str().unwrap();
+    let (episode, chunk) = id.split_once('#').unwrap();
+    assert!(chunk.parse::<i32>().unwrap() > 0, "{r}");
+    let snippet = hit["snippet"].as_str().unwrap();
     assert!(
-        hit["chunk"].as_i64().unwrap() > 0
-            && hit["text"]
-                .as_str()
-                .unwrap()
-                .contains("budget was approved")
+        snippet.contains("budget was approved") && snippet.starts_with('…'),
+        "a short stretch around the match: {r}"
     );
+    assert!(snippet.len() <= passages::SNIPPET_BYTES + 8, "{r}");
+
+    // Reading a hit's id returns the text around it; an episode id alone, its start.
+    let r = q(store, scope, &bo, json!({"find": "passages", "id": [id]})).await;
+    let text = r["results"][0]["text"].as_str().unwrap();
+    assert!(text.contains("budget was approved for Q1"), "{r}");
+    assert!(
+        r["results"][0]["shown"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("of {}", r["results"][0]["chunks"])),
+        "{r}"
+    );
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "id": episode}),
+    )
+    .await;
+    let text = r["results"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(CALL) && text.len() <= passages::READ_BYTES,
+        "{r}"
+    );
+
+    // Searching the email and reading it gives the whole message.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "text": "SOC 2 report", "limit": 1}),
+    )
+    .await;
+    let id = r["results"][0]["id"].as_str().unwrap().to_string();
+    let r = q(store, scope, &bo, json!({"find": "passages", "id": [id]})).await;
+    assert!(
+        r["results"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("Pricing looks fine."),
+        "{r}"
+    );
+    assert!(r["results"][0].get("shown").is_none(), "whole: {r}");
+
+    // about an account includes passages about its deals.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "account:7", "text": "security procurement"}),
+    )
+    .await;
+    assert_eq!(r["results"][0]["source"], "email:dana@acme.example", "{r}");
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "account:8"}),
+    )
+    .await;
+    assert_eq!(sources(&r), ["note:globex-tools", "note:globex"], "{r}");
+
+    // Grouped by account: one row per account the hits roll up to, with its best hit.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "text": "implementation timeline security report",
+        "group_by": "account"}),
+    )
+    .await;
+    let groups: Vec<(&str, &str)> = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["id"].as_str().unwrap(), g["name"].as_str().unwrap()))
+        .collect();
+    assert!(
+        groups.contains(&("account:7", "Acme Insurance"))
+            && groups.contains(&("account:8", "Globex Retail")),
+        "{r}"
+    );
+    let acme = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == "account:7")
+        .unwrap();
+    assert!(
+        acme["passages"].as_u64().unwrap() >= 2,
+        "email and call: {r}"
+    );
+    assert!(acme["best"]["snippet"].is_string(), "{r}");
+
+    // A name's alias joins the keyword search: the note says Zox, the question Zocks.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "text": "Zocks", "limit": 3}),
+    )
+    .await;
+    assert_eq!(r["results"][0]["source"], "note:globex-tools", "{r}");
+    assert_eq!(r["variants"], json!({"Zocks": ["Zox"]}), "{r}");
+
+    // Pages: the cursor continues where a limited search stopped.
+    let first = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "text": "Globex", "limit": 1}),
+    )
+    .await;
+    let cursor = first["cursor"].as_str().expect("more hits remain");
+    let second = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "text": "Globex", "limit": 1, "cursor": cursor}),
+    )
+    .await;
+    assert_ne!(first["results"][0]["id"], second["results"][0]["id"]);
+
+    // Nothing found says so without claiming absence.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:404"}),
+    )
+    .await;
+    assert!(r["note"].as_str().unwrap().contains("may not see"), "{r}");
 
     // Permissions: the private note never reaches Bo.
     let r = q(
@@ -243,6 +397,11 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     )
     .await;
     assert_eq!(sources(&r), ["note:ana"], "{r}");
+    // ... nor does reading its id.
+    let id = r["results"][0]["id"].as_str().unwrap().to_string();
+    let r = q(store, scope, &bo, json!({"find": "passages", "id": [&id]})).await;
+    assert_eq!(r["total"], 0, "{r}");
+    assert_eq!(r["not_found"], json!([id]), "{r}");
 
     // about and evidence belong to find passages.
     let session = store.pin(scope, MAIN).await.unwrap();
@@ -255,6 +414,30 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("find: passages"), "{e}");
+    for (bad, says) in [
+        (json!({"find": "passages", "id": "abc"}), "too short"),
+        (
+            json!({"find": "passages", "id": "abcdefgh#x"}),
+            "<episode>#<chunk number>",
+        ),
+        (
+            json!({"find": "passages", "id": "abcdefgh", "text": "x"}),
+            "not both",
+        ),
+        (
+            json!({"find": "passages", "text": "x", "group_by": "owner.name"}),
+            "one entity type",
+        ),
+        (
+            json!({"find": "passages", "text": "x", "group_by": "planet"}),
+            "no type",
+        ),
+    ] {
+        let e = query::run_json(store, &session, &bo, &bad)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(says), "{bad}: {e}");
+    }
 }
 
 #[tokio::test]
