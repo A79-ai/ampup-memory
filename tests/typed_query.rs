@@ -7,6 +7,8 @@
 use memstore::schema::{self, Schema};
 use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn at(day: &str) -> i64 {
     schema::parse_instant(day).unwrap()
@@ -138,6 +140,31 @@ async fn seed(store: &Store, scope: &Scope) {
         fact("commitment:1", "due", "2026-10-20", "2026-10-08", &call),
         fact("commitment:1", "status", "open", "2026-10-08", &call),
         fact("commitment:1", "about", "deal:42", "2026-10-08", &call),
+        // objections, each tied to the meeting it was raised in
+        fact("meeting:m1", "status", "completed", "2026-10-08", &call),
+        fact("meeting:m2", "status", "completed", "2026-09-10", e),
+        fact("meeting:m3", "status", "completed", "2026-09-20", e),
+        fact("objection:1", "category", "pricing", "2026-10-08", &call),
+        fact("objection:1", "about", "deal:42", "2026-10-08", &call),
+        fact(
+            "objection:1",
+            "raised_in",
+            "meeting:m1",
+            "2026-10-08",
+            &call,
+        ),
+        fact("objection:2", "category", "security", "2026-10-08", &call),
+        fact("objection:2", "about", "deal:42", "2026-10-08", &call),
+        fact(
+            "objection:2",
+            "raised_in",
+            "meeting:m1",
+            "2026-10-08",
+            &call,
+        ),
+        fact("objection:3", "category", "pricing", "2026-09-10", e),
+        fact("objection:3", "about", "deal:44", "2026-09-10", e),
+        fact("objection:3", "raised_in", "meeting:m2", "2026-09-10", e),
     ];
     facts[0].quote = Some("Ana Ruiz".into());
     store
@@ -270,6 +297,68 @@ async fn queries_hold(store: &Store, scope: &Scope) {
         (Some(1), Some(120000.0))
     );
 
+    // Counts per event: objections grouped by their deal's stage (one hop), and how many of
+    // the meetings raised a pricing objection.
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"find": "count", "type": "objection", "group_by": "about.stage"}),
+    )
+    .await;
+    let by: BTreeMap<String, u64> = r["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["about.stage"].as_str().unwrap().to_string(),
+                g["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by,
+        BTreeMap::from([("negotiation".into(), 2), ("proposal".into(), 1)]),
+        "{r}"
+    );
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"find": "count", "type": "meeting", "where": [{"rel_from": "raised_in", "from":
+            {"type": "objection", "where": [{"attr": "category", "eq": "pricing"}]}}]}),
+    )
+    .await;
+    assert_eq!(r["total"], 2, "{r}");
+
+    // Named metrics from the schema; a caller can narrow them.
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"metric": "objections_by_deal_stage"}),
+    )
+    .await;
+    assert_eq!(r["total"], 3, "{r}");
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"metric": "objections_by_category",
+               "where": [{"attr": "raised_in", "eq": "meeting:m1"}]}),
+    )
+    .await;
+    assert_eq!(r["total"], 2, "{r}");
+    let r = q(
+        store,
+        scope,
+        &ana,
+        json!({"metric": "open_commitments_by_owner"}),
+    )
+    .await;
+    assert_eq!(r["groups"][0]["owner.name"], "Ana Ruiz", "{r}");
+
     // What changed on deal 42 this week.
     let r = q(
         store,
@@ -381,6 +470,43 @@ async fn queries_hold(store: &Store, scope: &Scope) {
     .await;
     assert_eq!(r["total"], 2, "{r}");
 
+    // Paging: the pages of a query, followed by their cursors, are exactly its full result.
+    for base in [
+        json!({"find": "facts", "type": "deal"}),
+        json!({"type": "deal", "order": [{"by": "amount", "dir": "desc"}]}),
+    ] {
+        let mut all = base.clone();
+        all["limit"] = json!(500);
+        let whole = q(store, scope, &ana, all).await;
+        let key = |v: &Value| match v.get("evidence") {
+            Some(e) => e["fact_id"].as_str().unwrap().to_string(),
+            None => v["id"].as_str().unwrap().to_string(),
+        };
+        let want: Vec<String> = whole["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(key)
+            .collect();
+        assert!(want.len() > 2, "{whole}");
+        assert_eq!(whole["cursor"], Value::Null);
+        let (mut got, mut cursor) = (vec![], Value::Null);
+        loop {
+            let mut page = base.clone();
+            page["limit"] = json!(2);
+            if !cursor.is_null() {
+                page["cursor"] = cursor.clone();
+            }
+            let r = q(store, scope, &ana, page).await;
+            got.extend(r["results"].as_array().unwrap().iter().map(key));
+            cursor = r["cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        assert_eq!(got, want, "{base}");
+    }
+
     // Mistakes come back as reasons.
     let session = store.pin(scope, MAIN).await.unwrap();
     for (bad, why) in [
@@ -394,6 +520,27 @@ async fn queries_hold(store: &Store, scope: &Scope) {
             "ranges need",
         ),
         (json!({"find": "changes", "id": "deal:42"}), "between"),
+        (
+            json!({"find": "count", "type": "objection", "group_by": "category.x"}),
+            "not a reference",
+        ),
+        (
+            json!({"find": "count", "type": "objection", "group_by": "about.account.name"}),
+            "one hop",
+        ),
+        (json!({"metric": "win_rate"}), "no metric"),
+        (
+            json!({"type": "deal", "cursor": "2.0000000000000000"}),
+            "different query",
+        ),
+        (
+            json!({"find": "count", "type": "deal", "cursor": "2.x"}),
+            "cursor pages",
+        ),
+        (
+            json!({"metric": "pipeline_by_stage", "select": ["x"]}),
+            "a metric query takes",
+        ),
     ] {
         let e = query::run_json(store, &session, &bo, &bad)
             .await
@@ -417,7 +564,7 @@ async fn sales_schema() {
     let scope = Scope::Team("sales".into());
     store.ensure_scope(&scope).await.unwrap();
     store
-        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap())
+        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap(), false)
         .await
         .unwrap();
     seed(&store, &scope).await;
@@ -490,11 +637,17 @@ async fn per_scope_and_branch() {
         store.ensure_scope(s).await.unwrap();
     }
     store
-        .set_schema(&sales, MAIN, "t", &Schema::load("sales").unwrap())
+        .set_schema(&sales, MAIN, "t", &Schema::load("sales").unwrap(), false)
         .await
         .unwrap();
     store
-        .set_schema(&eng, MAIN, "t", &Schema::load("engineering").unwrap())
+        .set_schema(
+            &eng,
+            MAIN,
+            "t",
+            &Schema::load("engineering").unwrap(),
+            false,
+        )
         .await
         .unwrap();
     let ep = Episode::new(
@@ -565,6 +718,7 @@ async fn per_scope_and_branch() {
             "try-eng",
             "t",
             &Schema::load("engineering").unwrap(),
+            false,
         )
         .await
         .unwrap();
@@ -597,4 +751,87 @@ async fn per_scope_and_branch() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn breaking_schema_changes_need_a_version_on_main() {
+    Box::pin(breaking_on_main()).await
+}
+
+async fn breaking_on_main() {
+    let (_dir, store) = store().await;
+    let scope = Scope::Team("sales".into());
+    store.ensure_scope(&scope).await.unwrap();
+    let v1 = Schema::load("sales").unwrap();
+    store
+        .set_schema(&scope, MAIN, "t", &v1, false)
+        .await
+        .unwrap();
+
+    // Additive (a new predicate) goes straight onto main at the same version.
+    let mut more = v1.clone();
+    more.types.get_mut("deal").unwrap().predicates.insert(
+        "region".into(),
+        serde_json::from_value(json!({"type": "string"})).unwrap(),
+    );
+    store
+        .set_schema(&scope, MAIN, "t", &more, false)
+        .await
+        .unwrap();
+
+    // Breaking (an enum value removed): refused on main, even when allowed, until the version rises.
+    let mut fewer = more.clone();
+    let status = fewer
+        .types
+        .get_mut("deal")
+        .unwrap()
+        .predicates
+        .get_mut("status")
+        .unwrap();
+    status.values = Some(vec!["open".into(), "won".into()]);
+    let e = store
+        .set_schema(&scope, MAIN, "t", &fewer, false)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("enum values removed"), "{e}");
+    let e = store
+        .set_schema(&scope, MAIN, "t", &fewer, true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("breaking change"), "{e}");
+
+    // A branch takes it as is, but merging it onto main needs the version raised.
+    store.create_branch(&scope, "v2", "t").await.unwrap();
+    store
+        .set_schema(&scope, "v2", "t", &fewer, false)
+        .await
+        .unwrap();
+    let e = store.merge(&scope, "v2", "t").await.unwrap_err();
+    assert!(e.to_string().contains("raise"), "{e}");
+    assert_eq!(
+        store.schema(&scope, MAIN).await.unwrap().unwrap(),
+        Arc::new(more.clone())
+    );
+    fewer.version = 2;
+    store
+        .set_schema(&scope, "v2", "t", &fewer, false)
+        .await
+        .unwrap();
+    store.merge(&scope, "v2", "t").await.unwrap();
+    // Main can also take it directly at v2 with the go-ahead.
+    store
+        .set_schema(&scope, MAIN, "t", &fewer, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.schema(&scope, MAIN).await.unwrap().unwrap().version,
+        2
+    );
+
+    // Never backwards.
+    let e = store
+        .set_schema(&scope, MAIN, "t", &more, true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("backwards"), "{e}");
 }

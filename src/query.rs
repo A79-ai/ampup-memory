@@ -152,9 +152,27 @@ pub struct Query {
     pub about: Option<About>,
     pub evidence_filter: EvidenceFilter,
     pub limit: usize,
+    /// Where this page starts (from `cursor`): results are in a total order (ties broken by
+    /// id), so the next page is the next slice of the same ordering.
+    pub offset: usize,
+    /// The query without `cursor` and `limit`, hashed: a cursor only continues its own query.
+    pub fingerprint: String,
 }
 
 impl Query {
+    /// This page of `items` (already in the query's order), and the cursor for the next one.
+    pub fn page<T>(&self, items: Vec<T>) -> (Vec<T>, Option<String>) {
+        let total = items.len();
+        let page: Vec<T> = items
+            .into_iter()
+            .skip(self.offset)
+            .take(self.limit)
+            .collect();
+        let end = self.offset + self.limit;
+        let next = (end < total).then(|| format!("{end}.{}", self.fingerprint));
+        (page, next)
+    }
+
     /// Parse a query; `now` (µs) resolves `"now"` and relative times.
     pub fn parse(v: &Value, now: i64) -> Result<Query> {
         let Some(o) = v.as_object() else {
@@ -162,7 +180,7 @@ impl Query {
         };
         const KEYS: &[&str] = &[
             "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
-            "metrics", "order", "include", "limit", "about", "evidence",
+            "metrics", "order", "include", "limit", "cursor", "about", "evidence",
         ];
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return bad(format!(
@@ -284,6 +302,34 @@ impl Query {
                 _ => return bad("limit is a positive integer"),
             },
         };
+        let fingerprint = {
+            use sha2::Digest;
+            let mut rest = o.clone();
+            rest.remove("cursor");
+            rest.remove("limit");
+            let h = sha2::Sha256::digest(Value::Object(rest).to_string().as_bytes());
+            h.iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let offset = match o.get("cursor") {
+            None | Some(Value::Null) => 0,
+            Some(c) => {
+                if !matches!(find, Find::Entities | Find::Facts | Find::Changes) {
+                    return bad("cursor pages entities, facts and changes");
+                }
+                let parsed = c
+                    .as_str()
+                    .and_then(|c| c.split_once('.'))
+                    .and_then(|(n, fp)| Some((n.parse::<usize>().ok()?, fp)));
+                match parsed {
+                    Some((n, fp)) if fp == fingerprint => n,
+                    Some(_) => return bad("cursor belongs to a different query"),
+                    None => return bad("cursor is the value a previous page returned"),
+                }
+            }
+        };
         let about = match o.get("about") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(About::Ids(vec![s.clone()])),
@@ -358,6 +404,8 @@ impl Query {
             about,
             evidence_filter,
             limit,
+            offset,
+            fingerprint,
         })
     }
 }
@@ -545,8 +593,57 @@ pub async fn run_json(
     who: &Principal,
     v: &Value,
 ) -> Result<Value> {
-    let q = Query::parse(v, chrono::Utc::now().timestamp_micros())?;
+    let v = expand_metric(v, session.schema().as_deref())?;
+    let q = Query::parse(&v, chrono::Utc::now().timestamp_micros())?;
     run(store, session, who, &q).await
+}
+
+/// `{"metric": name, ...}`: the schema's stored count, plus the caller's extra `where` clauses
+/// and its `time`, `group_by` and `limit`. Anything else is passed through unchanged.
+fn expand_metric(v: &Value, schema: Option<&Schema>) -> Result<Value> {
+    let Some(name) = v.get("metric") else {
+        return Ok(v.clone());
+    };
+    let Some(name) = name.as_str() else {
+        return bad("metric is a name");
+    };
+    let known = || {
+        schema
+            .map(|s| s.metrics.keys().cloned().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default()
+    };
+    let Some(def) = schema.and_then(|s| s.metrics.get(name)) else {
+        return bad(format!("no metric {name:?} (metrics: {})", known()));
+    };
+    let mut q = def.query.clone();
+    for (k, extra) in v.as_object().into_iter().flatten() {
+        match k.as_str() {
+            "metric" => {}
+            "where" => {
+                let Some(extra) = extra.as_array() else {
+                    return bad("where is a list");
+                };
+                let base = q
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("where")
+                    .or_insert_with(|| json!([]));
+                match base.as_array_mut() {
+                    Some(b) => b.extend(extra.iter().cloned()),
+                    None => return bad(format!("metric {name}: stored where is not a list")),
+                }
+            }
+            "time" | "group_by" | "limit" => {
+                q[k.as_str()] = extra.clone();
+            }
+            other => {
+                return bad(format!(
+                    "a metric query takes where, time, group_by and limit, not {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(q)
 }
 
 struct Exec<'a> {
@@ -1369,8 +1466,8 @@ impl Exec<'_> {
             None => (self.select(q, 0).await?, None),
         };
         let total = ids.len();
-        let mut ordered = self.order(q, ids, scores.as_ref()).await?;
-        ordered.truncate(q.limit);
+        let ordered = self.order(q, ids, scores.as_ref()).await?;
+        let (ordered, next) = q.page(ordered);
         let mut cards = self.cards(&ordered, q).await?;
         if let Some(s) = &scores {
             for c in &mut cards {
@@ -1379,7 +1476,7 @@ impl Exec<'_> {
                 }
             }
         }
-        Ok(json!({"find": "entities", "total": total, "results": cards}))
+        Ok(json!({"find": "entities", "total": total, "results": cards, "cursor": next}))
     }
 
     async fn facts(&self, q: &Query) -> Result<Value> {
@@ -1473,7 +1570,7 @@ impl Exec<'_> {
             }
         };
         let total = out.len();
-        out.truncate(q.limit);
+        let (out, next) = q.page(out);
         let results: Vec<Value> = out
             .into_iter()
             .map(|(f, score)| {
@@ -1487,7 +1584,7 @@ impl Exec<'_> {
                 v
             })
             .collect();
-        Ok(json!({"find": "facts", "total": total, "results": results}))
+        Ok(json!({"find": "facts", "total": total, "results": results, "cursor": next}))
     }
 
     async fn count(&self, q: &Query) -> Result<Value> {
@@ -1512,9 +1609,27 @@ impl Exec<'_> {
             }
         }
         let mut preds: Vec<String> = numeric.iter().cloned().collect();
-        if let Some(g) = &q.group_by {
-            self.check_attr(q.ty.as_deref(), g)?;
-            preds.push(alias_name(g));
+        // `group_by: "about.stage"` groups by a value of the referenced entity (one hop).
+        let (g_head, g_tail) = match q.group_by.as_deref().map(|g| g.split_once('.')) {
+            None => (None, None),
+            Some(None) => (q.group_by.as_deref().map(alias_name), None),
+            Some(Some((head, tail))) => {
+                if tail.contains('.') {
+                    return bad(format!("group_by {tail:?}: one hop at most"));
+                }
+                (Some(head.to_string()), Some(alias_name(tail)))
+            }
+        };
+        if let Some(head) = &g_head {
+            self.check_attr(q.ty.as_deref(), head)?;
+            if g_tail.is_some()
+                && self
+                    .value_type(q.ty.as_deref(), head)
+                    .is_some_and(|t| t != ValueType::Ref)
+            {
+                return bad(format!("group_by: {head} is not a reference"));
+            }
+            preds.push(head.clone());
         }
         let facts = if preds.is_empty() {
             vec![]
@@ -1524,12 +1639,30 @@ impl Exec<'_> {
         // Per entity: its group keys and its numbers.
         let mut groups_of: HashMap<String, Vec<String>> = HashMap::new();
         let mut nums: HashMap<(String, String), f64> = HashMap::new();
+        let mut hop: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(tail) = &g_tail {
+            let targets: BTreeSet<String> = facts
+                .iter()
+                .filter(|f| g_head.as_deref() == Some(f.predicate.as_str()))
+                .filter_map(|f| f.value_ref.clone())
+                .collect();
+            for f in self
+                .facts_of(&targets, Some(std::slice::from_ref(tail)), q.time)
+                .await?
+            {
+                hop.entry(f.entity).or_default().push(f.value);
+            }
+        }
         for f in &facts {
-            if q.group_by.as_deref().map(alias_name).as_deref() == Some(f.predicate.as_str()) {
-                groups_of
-                    .entry(f.entity.clone())
-                    .or_default()
-                    .push(f.value.clone());
+            if g_head.as_deref() == Some(f.predicate.as_str()) {
+                let keys = match (&g_tail, &f.value_ref) {
+                    (None, _) => vec![f.value.clone()],
+                    (Some(_), Some(t)) => hop.get(t).cloned().unwrap_or_default(),
+                    (Some(_), None) => vec![],
+                };
+                if !keys.is_empty() {
+                    groups_of.entry(f.entity.clone()).or_default().extend(keys);
+                }
             }
             if let Some(n) = f.value_num {
                 nums.insert((f.entity.clone(), f.predicate.clone()), n);
@@ -1669,9 +1802,9 @@ impl Exec<'_> {
         }
         out.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
         let total = out.len();
-        out.truncate(q.limit);
+        let (out, next) = q.page(out);
         Ok(
-            json!({"find": "changes", "total": total, "results": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}),
+            json!({"find": "changes", "total": total, "cursor": next, "results": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}),
         )
     }
 }

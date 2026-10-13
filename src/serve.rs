@@ -821,9 +821,11 @@ contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query}
 reference; {\"rel_from\": a, \"from\": query} finds what another entity points at; {\"any\": [...]}; \
 {\"not\": clause}), time (\"now\" default, \"all\", {\"as_of\": date}, {\"between\": [from, to]}), \
 text (rank by keyword and meaning), select (attributes; \"owner.name\" follows a reference), \
-group_by and metrics ([\"count\", {\"sum\": attr}]) for find count, order (\"relevance\", \"time\", \
+group_by (an attribute, or one hop such as \"about.stage\") and metrics ([\"count\", {\"sum\": \
+attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
+optionally with extra where clauses, time, group_by or limit. order (\"relevance\", \"time\", \
 \"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
-limit. find passages returns chunks of source text (emails, notes, call summaries) ranked by text \
+limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). find passages returns chunks of source text (emails, notes, call summaries) ranked by text \
 and narrowed by about (an id, ids, or a query whose entities the source must be about) and evidence \
 ({\"source\": [\"email\"], \"occurred\": {\"gte\": date}}). Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
 Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \

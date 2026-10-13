@@ -37,6 +37,20 @@ pub struct Schema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_type: Option<String>,
     pub types: BTreeMap<String, TypeDef>,
+    /// Named counts agents call by name (`{"metric": "pricing_objections_by_stage"}`) instead of
+    /// composing `group_by` themselves: the questions that matter most, written once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metrics: BTreeMap<String, MetricDef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MetricDef {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// A `find: count` query. A caller may add `where` clauses and set `time`, `group_by` and
+    /// `limit`; the rest stays as written.
+    pub query: serde_json::Value,
 }
 
 fn first_version() -> u32 {
@@ -245,6 +259,46 @@ impl Schema {
                 }
             }
         }
+        for (m, def) in &self.metrics {
+            ensure!(
+                is_ident(m),
+                "metric name {m:?} must be lower_snake_case and not start with _"
+            );
+            let q = def.query.as_object();
+            ensure!(
+                q.and_then(|q| q.get("find")).and_then(|f| f.as_str()) == Some("count"),
+                "metric {m}: query must be an object with \"find\": \"count\""
+            );
+            let ty = q.and_then(|q| q.get("type")).and_then(|t| t.as_str());
+            ensure!(
+                ty.is_some_and(|t| self.types.contains_key(t)),
+                "metric {m}: query needs a \"type\" this schema declares"
+            );
+            // The attributes it names must exist, or the metric fails the first time it's called.
+            let ty = ty.unwrap();
+            let q = q.unwrap();
+            let mut attrs: Vec<&str> = vec![];
+            if let Some(g) = q.get("group_by").and_then(|g| g.as_str()) {
+                attrs.push(g.split('.').next().unwrap());
+            }
+            for c in q
+                .get("where")
+                .and_then(|w| w.as_array())
+                .into_iter()
+                .flatten()
+            {
+                if let Some(a) = c.get("attr").or(c.get("rel")).and_then(|a| a.as_str()) {
+                    attrs.push(a);
+                }
+            }
+            for a in attrs {
+                let a = if a == "name" { NAME } else { a };
+                ensure!(
+                    self.mode == Mode::Open || self.predicate(ty, a).is_some(),
+                    "metric {m}: {ty} has no attribute {a:?}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -382,6 +436,78 @@ impl Schema {
         Ok(())
     }
 
+    /// What moving from `old` to this schema would break for facts already written. Facts keep
+    /// the typed columns and the type they were written with, so a change that reads them
+    /// differently (a new value type, cardinality, unit or id rule, a narrower enum or ref, a
+    /// removed type or predicate) silently changes answers. Additive changes (new types and
+    /// predicates, more enum values, an enum opened, a ref widened, descriptions, strict to open)
+    /// return nothing.
+    pub fn breaking_changes(&self, old: &Schema) -> Vec<String> {
+        let mut out = vec![];
+        if self.name != old.name {
+            out.push(format!("schema {} replaced by {}", old.name, self.name));
+        }
+        if self.mode == Mode::Strict && old.mode == Mode::Open {
+            out.push("mode open -> strict".into());
+        }
+        if self.default_type != old.default_type {
+            out.push(format!(
+                "default_type {:?} -> {:?}",
+                old.default_type, self.default_type
+            ));
+        }
+        for (ty, od) in &old.types {
+            let Some(nd) = self.types.get(ty) else {
+                out.push(format!("type {ty} removed"));
+                continue;
+            };
+            if nd.id_prefix != od.id_prefix {
+                out.push(format!(
+                    "{ty}.id_prefix {:?} -> {:?}",
+                    od.id_prefix, nd.id_prefix
+                ));
+            }
+            for (p, op) in &od.predicates {
+                let Some(np) = nd.predicates.get(p) else {
+                    out.push(format!("{ty}.{p} removed"));
+                    continue;
+                };
+                if np.value != op.value {
+                    out.push(format!(
+                        "{ty}.{p} type {} -> {}",
+                        op.value.as_str(),
+                        np.value.as_str()
+                    ));
+                }
+                if np.card != op.card {
+                    out.push(format!("{ty}.{p} card {:?} -> {:?}", op.card, np.card));
+                }
+                if np.unit != op.unit {
+                    out.push(format!("{ty}.{p} unit {:?} -> {:?}", op.unit, np.unit));
+                }
+                match (&op.values, &np.values) {
+                    (None, Some(_)) => out.push(format!("{ty}.{p} enum closed")),
+                    (Some(ov), Some(nv)) => {
+                        let gone: Vec<&String> = ov.iter().filter(|v| !nv.contains(v)).collect();
+                        if !gone.is_empty() {
+                            out.push(format!("{ty}.{p} enum values removed: {gone:?}"));
+                        }
+                    }
+                    _ => {}
+                }
+                let narrowed = match (op.to.is_empty(), np.to.is_empty()) {
+                    (_, true) => false,
+                    (true, false) => true,
+                    (false, false) => op.to.iter().any(|t| !np.to.contains(t)),
+                };
+                if narrowed {
+                    out.push(format!("{ty}.{p} ref to {:?} -> {:?}", op.to, np.to));
+                }
+            }
+        }
+        out
+    }
+
     /// A compact listing for agents: one line per type with its predicates and their types.
     pub fn summary(&self) -> String {
         let mut out = format!("schema {} v{}", self.name, self.version);
@@ -407,6 +533,9 @@ impl Schema {
                 })
                 .collect();
             out.push_str(&format!("\n- {ty}: {}", preds.join("; ")));
+        }
+        for (m, def) in &self.metrics {
+            out.push_str(&format!("\n- metric {m}: {}", def.description));
         }
         out
     }
@@ -565,5 +694,80 @@ mod tests {
                 .contains("only for enum")
         );
         assert!(refuse(r#"{"name":"x","types":{"a":{}},"extra":1}"#).contains("unknown field"));
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{}},"metrics":{"m":{"query":{"find":"facts"}}}}"#)
+                .contains("find")
+        );
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{}},"metrics":{"m":{"query":{"find":"count","type":"b"}}}}"#)
+                .contains("declares")
+        );
+        assert!(
+            refuse(r#"{"name":"x","types":{"a":{}},"metrics":{"m":{"query":{"find":"count","type":"a","group_by":"colour"}}}}"#)
+                .contains("no attribute")
+        );
+    }
+
+    #[test]
+    fn breaking_changes_classify() {
+        let base = r#"{"name":"s","version":1,"types":{
+            "deal":{"predicates":{
+                "stage":{"type":"enum","values":["a","b"]},
+                "kind":{"type":"enum"},
+                "amount":{"type":"money","unit":"USD"},
+                "owner":{"type":"ref","to":["rep"]},
+                "tags":{"type":"string","card":"many"}}},
+            "rep":{}}}"#;
+        let old = Schema::parse(base).unwrap();
+        let with = |from: &str, to: &str| {
+            assert!(base.contains(from), "{from}");
+            Schema::parse(&base.replacen(from, to, 1))
+                .unwrap()
+                .breaking_changes(&old)
+        };
+        // Additive: nothing breaks.
+        for (from, to) in [
+            (r#"["a","b"]"#, r#"["a","b","c"]"#),
+            (r#""values":["a","b"]"#, r#""description":"open now""#),
+            (r#""to":["rep"]"#, r#""to":["rep","deal"]"#),
+            (r#""rep":{}"#, r#""rep":{},"meeting":{}"#),
+            (r#""tags""#, r#""note":{"type":"text"},"tags""#),
+        ] {
+            assert_eq!(with(from, to), Vec::<String>::new(), "{from} -> {to}");
+        }
+        // Breaking: each names what changed.
+        for (from, to, why) in [
+            (r#"["a","b"]"#, r#"["a"]"#, "enum values removed"),
+            (
+                r#""kind":{"type":"enum"}"#,
+                r#""kind":{"type":"enum","values":["x"]}"#,
+                "enum closed",
+            ),
+            (r#""unit":"USD""#, r#""unit":"EUR""#, "unit"),
+            (r#""to":["rep"]"#, r#""to":["deal"]"#, "ref to"),
+            (
+                r#""type":"string","card":"many""#,
+                r#""type":"string""#,
+                "card",
+            ),
+            (
+                r#""type":"money","unit":"USD""#,
+                r#""type":"number""#,
+                "type money -> number",
+            ),
+            (
+                r#",
+                "tags":{"type":"string","card":"many"}"#,
+                r#""#,
+                "deal.tags removed",
+            ),
+            (r#""name":"s""#, r#""name":"t""#, "replaced"),
+        ] {
+            let breaks = with(from, to);
+            assert!(
+                breaks.iter().any(|b| b.contains(why)),
+                "{from} -> {to}: {breaks:?}"
+            );
+        }
     }
 }
