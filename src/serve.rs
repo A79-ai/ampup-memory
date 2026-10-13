@@ -333,6 +333,7 @@ async fn refresh(state: &State) -> Result<()> {
     }
     let store = Store::new(platform::catalog_from_env().await?);
     search::update(&store, &state.scope).await?;
+    crate::passages::update(&store, &state.scope).await?;
     *state.store.write().unwrap() = Arc::new(store);
     Ok(())
 }
@@ -813,7 +814,7 @@ fn answer_model() -> Option<String> {
 
 /// How to write a query, for the `query_memory` description. The schema's own types follow it.
 const QUERY_GUIDE: &str = "Query the memory with filters over typed entities. A query is a JSON object: \
-find (entities | facts | count | changes | schema; default entities), type (an entity type below), \
+find (entities | facts | count | changes | passages | schema; default entities), type (an entity type below), \
 id (an id or list), match ({\"name\": text}: resolve a name or alias), where (a list of clauses that \
 all hold: {\"attr\": a, op: value} with op one of eq ne in gt gte lt lte between exists missing \
 contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query} follows a \
@@ -824,7 +825,9 @@ group_by (an attribute, or one hop such as \"about.stage\") and metrics ([\"coun
 attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
 optionally with extra where clauses, time, group_by or limit. order (\"relevance\", \"time\", \
 \"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
-limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
+limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). find passages returns chunks of source text (emails, notes, call summaries) ranked by text \
+and narrowed by about (an id, ids, or a query whose entities the source must be about) and evidence \
+({\"source\": [\"email\"], \"occurred\": {\"gte\": date}}). Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
 Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \
 {\"attr\": \"amount\", \"gte\": 50000}], \"select\": [\"stage\", \"amount\", \"owner.name\"]}.";
 

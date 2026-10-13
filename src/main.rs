@@ -9,7 +9,7 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore gen <seed> <episodes> <dir|->   (corpus + gold questions; `-` only counts and hashes)
        memstore load <dir> [episodes-per-commit] [only-scope|questions]
        memstore eval <dir> [only-scope|questions|all] [warm]
-       memstore index <scope>   (bring the scope's Lance search index up to date)
+       memstore index <scope>   (bring the scope's Lance fact and passage indexes up to date)
        memstore schema list   (built-in schemas: sales, engineering, corpus)
        memstore schema get <scope> [branch]
        memstore schema set <scope> <built-in name|file.json> [branch] [breaking]   (commit the scope's schema; on main a breaking change needs a higher version and `breaking`)
@@ -190,9 +190,16 @@ async fn cli() -> Result<()> {
         }
         ["index", scope] => {
             let t = std::time::Instant::now();
-            let (rows, files) = memstore::search::update(&store, &Scope::parse(scope)?).await?;
+            let scope = Scope::parse(scope)?;
+            let (rows, files) = memstore::search::update(&store, &scope).await?;
             println!(
                 "indexed {rows} rows from {files} new data files in {:.1}s",
+                t.elapsed().as_secs_f64()
+            );
+            let t = std::time::Instant::now();
+            let (passages, files) = memstore::passages::update(&store, &scope).await?;
+            println!(
+                "indexed {passages} passages from {files} new episodes files in {:.1}s",
                 t.elapsed().as_secs_f64()
             );
         }

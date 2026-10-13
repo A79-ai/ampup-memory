@@ -36,3 +36,8 @@ tempfile = "3.27.0"
 
 [profile.dev]
 debug = false
+
+# Dependencies optimized a little in dev builds: an unoptimized binary with Lance, DataFusion and
+# ONNX outgrows arm64's 128 MB branch range at link time, and debug Lance is slow in tests.
+[profile.dev.package."*"]
+opt-level = 1

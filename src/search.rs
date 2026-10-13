@@ -32,20 +32,20 @@ use crate::{Fact, Principal, Scope, Store};
 
 const FTS_INDEX: &str = "facts_text";
 /// Embedding width of [`EMBED_MODEL`].
-const DIMS: i32 = 384;
+pub(crate) const DIMS: i32 = 384;
 const EMBED_MODEL: fastembed::EmbeddingModel = fastembed::EmbeddingModel::BGESmallENV15;
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
-const RRF_K: f32 = 60.0;
+pub(crate) const RRF_K: f32 = 60.0;
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
-const VEC_INDEX_ROWS: usize = 20_000;
+pub(crate) const VEC_INDEX_ROWS: usize = 20_000;
 /// IVF partitions probed per vector search: all of them (a part has ~sqrt(rows) partitions,
 /// so up to ~260k rows). Measured on 87k facts: probing 32 of 295 changed 22% of the top 15
 /// and cost 8 points on R1; probing all gives the exact top 15 at 58 ms vs 132 ms for a scan
 /// without the index, whose layout is what makes it faster.
-const NPROBES: usize = 512;
+pub(crate) const NPROBES: usize = 512;
 /// Most unindexed facts one search embeds (see `search_with`).
-const TAIL_EMBED_MAX: usize = 500;
+pub(crate) const TAIL_EMBED_MAX: usize = 500;
 /// Vectors of unindexed facts by text, so repeated searches don't re-embed the same tail.
 /// Cleared when it passes TAIL_CACHE_MAX entries (about 1.5 KB each).
 static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
@@ -64,7 +64,7 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
 }
 
 /// Unit-length embeddings of `texts`, computed off the async runtime.
-async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+pub(crate) async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
         let mut m = EMBEDDER.lock().unwrap();
         if m.is_none() {
@@ -90,7 +90,7 @@ async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     .await?
 }
 
-fn vec_field() -> Field {
+pub(crate) fn vec_field() -> Field {
     Field::new(
         "vec",
         DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIMS),
@@ -202,7 +202,7 @@ fn lance_schema() -> Arc<Schema> {
     ]))
 }
 
-fn files_schema() -> Arc<Schema> {
+pub(crate) fn files_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new(
         "data_file",
         DataType::Utf8,
@@ -362,7 +362,7 @@ async fn open_cached(
 }
 
 /// File keys a dataset holds rows for.
-async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
+pub(crate) async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
     let batches: Vec<RecordBatch> = ds
         .scan()
         .project(&["data_file"])?
@@ -381,7 +381,7 @@ async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
         .collect())
 }
 
-fn in_list(keys: &[String]) -> String {
+pub(crate) fn in_list(keys: &[String]) -> String {
     let list = keys
         .iter()
         .map(|k| format!("'{}'", k.replace('\'', "''")))
@@ -889,8 +889,8 @@ pub async fn search(
 /// Index rows fetched per search part start at this multiple of `k`, and grow by 4x while too
 /// few of them are visible to the principal (a selective filter or a narrow ACL), up to
 /// MAX_FETCH, so a principal who may see few facts still gets their top `k`.
-const FETCH_MULTIPLE: usize = 20;
-const MAX_FETCH: usize = 20_000;
+pub(crate) const FETCH_MULTIPLE: usize = 20;
+pub(crate) const MAX_FETCH: usize = 20_000;
 
 /// [`search`] against an already-pinned visibility state, optionally restricted by `filter`
 /// (applied before ranking).
