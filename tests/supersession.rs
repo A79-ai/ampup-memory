@@ -438,7 +438,7 @@ async fn supersession() {
     let scope = Scope::Team("sales".into());
     store.ensure_scope(&scope).await.unwrap();
     store
-        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap())
+        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap(), false)
         .await
         .unwrap();
     seed(&store, &scope).await;
