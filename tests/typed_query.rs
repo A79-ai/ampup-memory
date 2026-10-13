@@ -270,6 +270,93 @@ async fn queries_hold(store: &Store, scope: &Scope) {
         (Some(1), Some(120000.0))
     );
 
+    // Several attributes group together; a dotted path groups by the referenced record.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "count", "type": "deal", "group_by": ["owner.name", "status"],
+        "metrics": [{"sum": "amount"}]}),
+    )
+    .await;
+    let groups: Vec<(String, String, u64, f64)> = r["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["owner.name"].as_str().unwrap().to_string(),
+                g["status"].as_str().unwrap().to_string(),
+                g["count"].as_u64().unwrap(),
+                g["sum_amount"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("Ana Ruiz".into(), "open".into(), 2, 180000.0),
+            ("Bo Chen".into(), "won".into(), 1, 30000.0)
+        ],
+        "{r}"
+    );
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "count", "type": "contact", "group_by": "account.industry"}),
+    )
+    .await;
+    let mut industries: Vec<(String, u64)> = r["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["account.industry"].as_str().unwrap().to_string(),
+                g["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    industries.sort();
+    assert_eq!(
+        industries,
+        [("insurance".into(), 1), ("retail".into(), 1)],
+        "{r}"
+    );
+
+    // The whole history of deal 42, oldest change last; a naive timestamp reads as UTC.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "changes", "id": "deal:42", "select": ["stage"], "time": "all"}),
+    )
+    .await;
+    let stages: Vec<(&str, &str)> = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["change"].as_str().unwrap(), c["value"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        stages,
+        [("changed", "negotiation"), ("added", "discovery")],
+        "{r}"
+    );
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "changes", "id": "deal:42", "select": ["stage"],
+        "time": {"as_of": "2026-10-01T00:00:00"}}),
+    )
+    .await;
+    assert_eq!(
+        r["total"], 1,
+        "only the discovery stage had begun by Oct 1: {r}"
+    );
+
     // What changed on deal 42 this week.
     let r = q(
         store,
@@ -394,6 +481,22 @@ async fn queries_hold(store: &Store, scope: &Scope) {
             "ranges need",
         ),
         (json!({"find": "changes", "id": "deal:42"}), "between"),
+        (
+            json!({"find": "count", "type": "deal", "group_by": "stage.name"}),
+            "not a reference",
+        ),
+        (
+            json!({"find": "count", "type": "deal", "group_by": "owner.colour"}),
+            "no attribute",
+        ),
+        (
+            json!({"find": "count", "type": "deal", "group_by": "account.owner.name"}),
+            "one dotted hop",
+        ),
+        (
+            json!({"find": "count", "type": "deal", "group_by": 7}),
+            "group_by is",
+        ),
     ] {
         let e = query::run_json(store, &session, &bo, &bad)
             .await

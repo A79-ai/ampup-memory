@@ -452,6 +452,17 @@ pub fn parse_instant(s: &str) -> Result<i64> {
     if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
         return Ok(t.timestamp_micros());
     }
+    // A date and time with no zone is read as UTC.
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, format) {
+            return Ok(t.and_utc().timestamp_micros());
+        }
+    }
     Ok(day_micros(parse_day(s)?))
 }
 
@@ -467,6 +478,24 @@ mod tests {
 
     fn fact(e: &str, p: &str, v: &str) -> Fact {
         Fact::new(e, p, v)
+    }
+
+    #[test]
+    fn instants_without_a_zone_are_utc() {
+        let utc = parse_instant("2026-10-12T09:30:00Z").unwrap();
+        for s in [
+            "2026-10-12T09:30:00",
+            "2026-10-12 09:30:00",
+            "2026-10-12T09:30",
+            "2026-10-12T09:30:00.000",
+        ] {
+            assert_eq!(parse_instant(s).unwrap(), utc, "{s}");
+        }
+        assert_eq!(
+            parse_instant("2026-10-12").unwrap(),
+            parse_instant("2026-10-12T00:00:00Z").unwrap()
+        );
+        assert!(parse_instant("2026-10-12T25:00").is_err());
     }
 
     #[test]

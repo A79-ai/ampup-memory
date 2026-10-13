@@ -13,7 +13,7 @@
 //! ```
 //!
 //! `find`: `entities` (cards: each entity's values), `facts`, `count` (with `group_by` and
-//! `metrics`), `changes` (what started or ended in a `between` window) or `schema`. `where`
+//! `metrics`), `changes` (what started or ended in a window, or ever) or `schema`. `where`
 //! clauses all hold; each is `{"attr", <op>: value}` (`eq ne in gt gte lt lte between exists
 //! missing contains older_than within`), `{"rel": attr, "to": query}` (follow a reference),
 //! `{"rel_from": attr, "from": query}` (entities another entity points at), `{"any": [...]}`
@@ -145,7 +145,8 @@ pub struct Query {
     pub time: Time,
     pub text: Option<String>,
     pub select: Option<Vec<String>>,
-    pub group_by: Option<String>,
+    /// Attributes (or one-hop dotted paths such as `owner.name`) to group counts by.
+    pub group_by: Vec<String>,
     pub metrics: Vec<Metric>,
     pub order: Option<Order>,
     pub evidence: bool,
@@ -351,7 +352,7 @@ impl Query {
                 .filter(|t| !t.is_empty())
                 .map(String::from),
             select: strings("select")?,
-            group_by: o.get("group_by").and_then(Value::as_str).map(String::from),
+            group_by: parse_group_by(o.get("group_by"))?,
             metrics,
             order,
             evidence: !include.is_empty(),
@@ -477,6 +478,36 @@ fn instant(v: &Value, now: i64) -> Result<i64> {
             .map_err(|_| QueryError(format!("{s:?} is not a date or RFC 3339 time")).into()),
         _ => bad("a time is \"now\", microseconds, a date or an RFC 3339 instant"),
     }
+}
+
+/// `group_by`: an attribute, a one-hop dotted path (`owner.name`), or a list of up to three.
+fn parse_group_by(v: Option<&Value>) -> Result<Vec<String>> {
+    let attrs: Vec<String> = match v {
+        None | Some(Value::Null) => vec![],
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| QueryError("group_by is a list of attribute names".into()))?,
+        _ => {
+            return bad(
+                "group_by is an attribute, a dotted path like owner.name, or a list of them",
+            );
+        }
+    };
+    if attrs.len() > 3 {
+        return bad("group_by takes at most three attributes");
+    }
+    if let Some(a) = attrs
+        .iter()
+        .find(|a| a.trim().is_empty() || a.matches('.').count() > 1)
+    {
+        return bad(format!(
+            "group_by {a:?}: use an attribute or one dotted hop like owner.name"
+        ));
+    }
+    Ok(attrs)
 }
 
 /// `"14d"`, `"6h"`, `"2w"`, `"30m"` as microseconds.
@@ -950,6 +981,70 @@ impl Exec<'_> {
                 self.attr(ty, attr, conds, time).await
             }
         }
+    }
+
+    /// The values each of `ids` groups under for `attr` (current under now/as_of). A dotted path
+    /// (`owner.name`) follows the reference one hop and groups by the target's attribute.
+    async fn group_values(
+        &self,
+        q: &Query,
+        ids: &BTreeSet<String>,
+        attr: &str,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let ty = q.ty.as_deref();
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        match attr.split_once('.') {
+            None => {
+                self.check_attr(ty, &alias_name(attr))?;
+                for f in self
+                    .facts_of(ids, Some(&[alias_name(attr)]), q.time)
+                    .await?
+                {
+                    out.entry(f.entity).or_default().push(f.value);
+                }
+            }
+            Some((head, tail)) => {
+                self.check_attr(ty, head)?;
+                if ty.is_some_and(|t| {
+                    self.value_type(Some(t), head)
+                        .is_some_and(|v| v != ValueType::Ref)
+                }) {
+                    return bad(format!(
+                        "group_by {attr}: {head} is not a reference, so it has no {tail}"
+                    ));
+                }
+                if let Some(target) = self.ref_target(ty, head) {
+                    self.check_attr(Some(&target), &alias_name(tail))?;
+                }
+                let mut targets_of: HashMap<String, Vec<String>> = HashMap::new();
+                for f in self
+                    .facts_of(ids, Some(&[head.to_string()]), q.time)
+                    .await?
+                {
+                    let target = f.value_ref.clone().unwrap_or(f.value);
+                    targets_of.entry(f.entity).or_default().push(target);
+                }
+                let targets: BTreeSet<String> = targets_of.values().flatten().cloned().collect();
+                let mut value_of: HashMap<String, Vec<String>> = HashMap::new();
+                for f in self
+                    .facts_of(&targets, Some(&[alias_name(tail)]), q.time)
+                    .await?
+                {
+                    value_of.entry(f.entity).or_default().push(f.value);
+                }
+                for (entity, targets) in targets_of {
+                    let values = out.entry(entity).or_default();
+                    for t in targets {
+                        values.extend(value_of.get(&t).cloned().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        for v in out.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        Ok(out)
     }
 
     /// The single type a ref attribute points at, if the schema says so.
@@ -1513,40 +1608,44 @@ impl Exec<'_> {
                 return bad(format!("{a} is not a number or money attribute"));
             }
         }
-        let mut preds: Vec<String> = numeric.iter().cloned().collect();
-        if let Some(g) = &q.group_by {
-            self.check_attr(q.ty.as_deref(), g)?;
-            preds.push(alias_name(g));
-        }
-        let facts = if preds.is_empty() {
-            vec![]
-        } else {
-            self.facts_of(&ids, Some(&preds), q.time).await?
-        };
-        // Per entity: its group keys and its numbers.
-        let mut groups_of: HashMap<String, Vec<String>> = HashMap::new();
+        let numeric_preds: Vec<String> = numeric.iter().cloned().collect();
         let mut nums: HashMap<(String, String), f64> = HashMap::new();
-        for f in &facts {
-            if q.group_by.as_deref().map(alias_name).as_deref() == Some(f.predicate.as_str()) {
-                groups_of
-                    .entry(f.entity.clone())
-                    .or_default()
-                    .push(f.value.clone());
-            }
-            if let Some(n) = f.value_num {
-                nums.insert((f.entity.clone(), f.predicate.clone()), n);
+        if !numeric_preds.is_empty() {
+            for f in self.facts_of(&ids, Some(&numeric_preds), q.time).await? {
+                if let Some(n) = f.value_num {
+                    nums.insert((f.entity.clone(), f.predicate.clone()), n);
+                }
             }
         }
-        let mut buckets: BTreeMap<Option<String>, Vec<&String>> = BTreeMap::new();
+        // Per group attribute: the values each entity groups under.
+        let mut group_values = Vec::with_capacity(q.group_by.len());
+        for g in &q.group_by {
+            group_values.push(Box::pin(self.group_values(q, &ids, g)).await?);
+        }
+        // An entity with several values (a many-valued attribute) counts in each of its groups;
+        // one with none counts under "(none)".
+        let mut buckets: BTreeMap<Vec<String>, Vec<&String>> = BTreeMap::new();
         for id in &ids {
-            match (&q.group_by, groups_of.get(id)) {
-                (None, _) => buckets.entry(None).or_default().push(id),
-                (Some(_), None) => buckets.entry(Some("(none)".into())).or_default().push(id),
-                (Some(_), Some(keys)) => {
-                    for k in keys {
-                        buckets.entry(Some(k.clone())).or_default().push(id);
-                    }
-                }
+            let mut keys: Vec<Vec<String>> = vec![vec![]];
+            for values in &group_values {
+                let vals = values
+                    .get(id)
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| vec!["(none)".to_string()]);
+                keys = keys
+                    .into_iter()
+                    .flat_map(|k| {
+                        vals.iter().map(move |v| {
+                            let mut k = k.clone();
+                            k.push(v.clone());
+                            k
+                        })
+                    })
+                    .collect();
+            }
+            for k in keys {
+                buckets.entry(k).or_default().push(id);
             }
         }
         let stat = |members: &[&String], m: &Metric| -> (String, Value) {
@@ -1595,8 +1694,8 @@ impl Exec<'_> {
             .iter()
             .map(|(k, members)| {
                 let mut g = Map::new();
-                if let Some(k) = k {
-                    g.insert(q.group_by.clone().unwrap(), json!(k));
+                for (attr, value) in q.group_by.iter().zip(k) {
+                    g.insert(attr.clone(), json!(value));
                 }
                 g.insert("count".into(), json!(members.len()));
                 for m in &metrics {
@@ -1611,8 +1710,15 @@ impl Exec<'_> {
     }
 
     async fn changes(&self, q: &Query) -> Result<Value> {
-        let Time::Between(from, to) = q.time else {
-            return bad("find changes needs time {\"between\": [from, to]}");
+        let (from, to) = match q.time {
+            Time::Between(from, to) => (from, to),
+            Time::All => (i64::MIN, i64::MAX),
+            Time::AsOf(t) => (i64::MIN, t),
+            Time::Now => {
+                return bad(
+                    "find changes needs a window: time {\"between\": [from, to]}, or \"all\" for the whole history",
+                );
+            }
         };
         // Select entities as of the window's end, then read their whole history.
         let mut sel = q.clone();
