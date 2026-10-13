@@ -639,12 +639,13 @@ impl Exec<'_> {
         Ok(rows
             .into_iter()
             .filter(|(c, f)| vis.allows(c, f, self.who, valid_at))
-            .filter(|(_, f)| match time {
+            // as this reader sees it, so `valid_to` includes any closure they can see
+            .map(|(_, f)| vis.annotate(f, self.who))
+            .filter(|f| match time {
                 // overlaps the window
                 Time::Between(a, z) => f.valid_from <= z && f.valid_to.is_none_or(|e| e > a),
                 _ => true,
             })
-            .map(|(_, f)| vis.annotate(f))
             .collect())
     }
 
@@ -669,11 +670,15 @@ impl Exec<'_> {
         Ok(out)
     }
 
-    /// Under `now` and `as_of`, keep only the latest value of each one-valued (entity, predicate).
-    fn current(&self, facts: Vec<Fact>, time: Time) -> Vec<Fact> {
-        if !matches!(time, Time::Now | Time::AsOf(_)) {
-            return facts;
-        }
+    /// Under `now` and `as_of`, keep only the current value of each one-valued (entity,
+    /// predicate): the newest version this reader can see that began by then, if it is among
+    /// `facts` (still valid then). An older version stays superseded after the newer one ends.
+    async fn current(&self, facts: Vec<Fact>, time: Time) -> Result<Vec<Fact>> {
+        let t = match time {
+            Time::Now => i64::MAX,
+            Time::AsOf(t) => t,
+            _ => return Ok(facts),
+        };
         let mut latest: HashMap<(String, String), Fact> = HashMap::new();
         let mut out = vec![];
         for f in facts {
@@ -689,8 +694,26 @@ impl Exec<'_> {
                 }
             }
         }
-        out.extend(latest.into_values());
-        out
+        if latest.is_empty() {
+            return Ok(out);
+        }
+        let keys = latest.keys().cloned().collect();
+        let newest = crate::search::newest_versions(
+            self.store,
+            self.session.scope(),
+            self.session.vis(),
+            self.who,
+            &keys,
+            t,
+        )
+        .await?;
+        out.extend(latest.into_iter().filter_map(|(key, f)| {
+            let superseded = newest
+                .get(&key)
+                .is_some_and(|(from, id)| (*from, id) > (f.valid_from, &f.fact_id));
+            (!superseded).then_some(f)
+        }));
+        Ok(out)
     }
 
     /// The column and literal a condition compares, by the attribute's value type.
@@ -909,6 +932,7 @@ impl Exec<'_> {
                     .await?;
                 Ok(self
                     .current(facts, time)
+                    .await?
                     .into_iter()
                     .map(|f| f.value_ref.unwrap_or(f.value))
                     .filter(|target| {
@@ -1014,6 +1038,7 @@ impl Exec<'_> {
         let check = Filter::and(wanted);
         Ok(self
             .current(all, time)
+            .await?
             .into_iter()
             .filter(|f| check.matches(f))
             .map(|f| f.entity)
@@ -1035,7 +1060,7 @@ impl Exec<'_> {
             ));
         }
         let facts = self.visible_in(&base, Col::Entity, ids, time).await?;
-        Ok(self.current(facts, time))
+        self.current(facts, time).await
     }
 
     /// A fact's value as JSON: a number for numbers and money, a bool for bools, else its text.
@@ -1429,32 +1454,9 @@ impl Exec<'_> {
                         &Filter::and(f),
                     )
                     .await?;
-                // Under now/as_of a superseded one-valued fact is not an answer.
-                let current: BTreeSet<String> = {
-                    let facts: Vec<Fact> = hits.iter().map(|h| h.fact.clone()).collect();
-                    let keys: BTreeSet<String> = facts.iter().map(|f| f.entity.clone()).collect();
-                    let all = self
-                        .visible_in(
-                            &[Filter::In(
-                                Col::Predicate,
-                                facts
-                                    .iter()
-                                    .map(|f| Lit::Str(f.predicate.clone()))
-                                    .collect(),
-                            )],
-                            Col::Entity,
-                            &keys,
-                            q.time,
-                        )
-                        .await?;
-                    self.current(all, q.time)
-                        .into_iter()
-                        .map(|f| f.fact_id)
-                        .collect()
-                };
+                // Search leaves out superseded one-valued facts under now/as_of itself.
                 hits.into_iter()
                     .filter(|h| ids.as_ref().is_none_or(|s| s.contains(&h.fact.entity)))
-                    .filter(|h| current.contains(&h.fact.fact_id))
                     .map(|h| (h.fact, Some(h.score)))
                     .collect()
             }
@@ -1463,7 +1465,7 @@ impl Exec<'_> {
                     Some(set) => self.visible_in(&base, Col::Entity, set, q.time).await?,
                     None => self.visible(&Filter::and(base), q.time).await?,
                 };
-                let mut facts = self.current(facts, q.time);
+                let mut facts = self.current(facts, q.time).await?;
                 facts.sort_by(|a, b| {
                     b.valid_from
                         .cmp(&a.valid_from)
