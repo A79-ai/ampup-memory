@@ -370,6 +370,66 @@ impl Schema {
             .collect()
     }
 
+    /// Each type that others are part of, with those parts; the one with the most parts first.
+    pub fn wholes(&self) -> Vec<(String, Vec<String>)> {
+        let mut parts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (ty, p) in self.part_of() {
+            for whole in &self.types[&ty].predicates[&p].to {
+                parts.entry(whole.clone()).or_default().insert(ty.clone());
+            }
+        }
+        let mut out: Vec<(String, Vec<String>)> = parts
+            .into_iter()
+            .map(|(w, ps)| (w, ps.into_iter().collect()))
+            .collect();
+        out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// A query in this schema's own terms, to show agents the syntax: the first type with a
+    /// closed enum (preferring one that also has a number), filtered on both and selecting them
+    /// plus a reference's name. A type without one asks for its first attribute. None when no
+    /// type has an attribute.
+    pub fn example_query(&self) -> Option<serde_json::Value> {
+        let (ty, d) = self
+            .types
+            .iter()
+            .find(|(_, d)| closed(d).is_some() && number(d).is_some())
+            .or_else(|| self.types.iter().find(|(_, d)| closed(d).is_some()))
+            .or_else(|| self.types.iter().find(|(_, d)| !d.predicates.is_empty()))?;
+        let mut clauses = vec![];
+        let mut select = vec![];
+        match closed(d) {
+            Some((p, vs)) => {
+                clauses.push(
+                    serde_json::json!({"attr": p, "in": vs.iter().take(2).collect::<Vec<_>>()}),
+                );
+                select.push(p.clone());
+                if let Some(n) = number(d) {
+                    clauses.push(serde_json::json!({"attr": n, "gte": 1000}));
+                    select.push(n.clone());
+                }
+            }
+            None => {
+                let p = d.predicates.keys().next()?;
+                clauses.push(serde_json::json!({"attr": p, "exists": true}));
+                select.push(p.clone());
+            }
+        }
+        if let Some(r) = one_ref(d) {
+            select.push(format!("{r}.name"));
+        }
+        Some(serde_json::json!({"type": ty, "where": clauses, "select": select}))
+    }
+
+    /// A dotted path through a one-valued reference (`<attribute>.name`), if any type has one.
+    pub fn reference_path(&self) -> Option<String> {
+        self.types
+            .values()
+            .find_map(one_ref)
+            .map(|r| format!("{r}.name"))
+    }
+
     /// Cardinality of a predicate; anything undeclared accumulates (never superseded).
     pub fn card(&self, ty: Option<&str>, predicate: &str) -> Card {
         ty.and_then(|t| self.predicate(t, predicate))
@@ -572,6 +632,30 @@ impl Schema {
         }
         out
     }
+}
+
+/// A type's closed enum with the fewest values, and those values.
+fn closed(d: &TypeDef) -> Option<(&String, &Vec<String>)> {
+    d.predicates
+        .iter()
+        .filter_map(|(p, pd)| Some((p, pd.values.as_ref().filter(|v| !v.is_empty())?)))
+        .min_by_key(|(_, vs)| vs.len())
+}
+
+/// The first number or money attribute a type declares.
+fn number(d: &TypeDef) -> Option<&String> {
+    d.predicates
+        .iter()
+        .find(|(_, pd)| pd.value.numeric())
+        .map(|(p, _)| p)
+}
+
+/// The first one-valued reference a type declares.
+fn one_ref(d: &TypeDef) -> Option<&String> {
+    d.predicates
+        .iter()
+        .find(|(_, pd)| pd.value == ValueType::Ref && pd.card == Card::One)
+        .map(|(p, _)| p)
 }
 
 /// A number, optionally with thousands separators, a leading currency symbol, or the unit after it.

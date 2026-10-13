@@ -952,3 +952,25 @@ async fn breaking_on_main() {
         .unwrap_err();
     assert!(e.to_string().contains("backwards"), "{e}");
 }
+
+/// The example query a built-in schema gives agents runs on a scope with that schema.
+#[tokio::test]
+async fn schema_example_queries_run() {
+    Box::pin(async {
+        let (_dir, store) = store().await;
+        let who = Principal::new("ana", &[]);
+        for name in schema::BUILTIN {
+            let scope = Scope::Team((*name).into());
+            store.ensure_scope(&scope).await.unwrap();
+            let s = Schema::load(name).unwrap();
+            store
+                .set_schema(&scope, MAIN, "test", &s, false)
+                .await
+                .unwrap();
+            let example = s.example_query().unwrap();
+            let out = q(&store, &scope, &who, example).await;
+            assert!(out["results"].is_array(), "{name}: {out}");
+        }
+    })
+    .await
+}

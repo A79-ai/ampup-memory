@@ -812,7 +812,8 @@ fn answer_model() -> Option<String> {
     })
 }
 
-/// How to write a query, for the `query_memory` description. The schema's own types follow it.
+/// How to write a query, for the `query_memory` description. The engine names no domain: the
+/// `@...@` slots are filled from the scope's schema by [`query_guide`], and its types follow.
 const QUERY_GUIDE: &str = "Query the memory with filters over typed entities. A query is a JSON object: \
 find (entities | facts | count | changes | passages | schema; default entities), type (an entity type below), \
 id (an id or list), match ({\"name\": text}: resolve a name or alias), where (a list of clauses that \
@@ -820,17 +821,17 @@ all hold: {\"attr\": a, op: value} with op one of eq ne in gt gte lt lte between
 contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query} follows a \
 reference; {\"rel_from\": a, \"from\": query} finds what another entity points at; {\"any\": [...]}; \
 {\"not\": clause}), time (\"now\" default, \"all\", {\"as_of\": date}, {\"between\": [from, to]}), \
-text (rank by keyword and meaning), select (attributes; \"owner.name\" follows a reference), \
-group_by (an attribute, a dotted path like \"owner.name\" or \"about.stage\", or a list of them) and metrics \
+text (rank by keyword and meaning), select (attributes; \"@PATH@\" follows a reference), \
+group_by (an attribute, a dotted path like \"@PATH@\", or a list of them) and metrics \
 ([\"count\", {\"sum\": attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
 optionally with extra where clauses, time, group_by or limit. order (\"relevance\", \"time\", \
 \"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
-limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). find passages searches source text (emails, notes, call summaries): text ranks by keyword and \
-meaning; about (an id, ids, or a query) keeps sources about those entities or their parts (an account's \
-deals and meetings); evidence filters by source and time ({\"source\": [\"email\"], \"occurred\": \
+limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). find passages searches source text (messages, notes, documents, transcripts): text ranks by keyword and \
+meaning; about (an id, ids, or a query) keeps sources about those entities or their parts, up to two \
+hops@PARTS@; evidence filters by source and time ({\"source\": [\"email\"], \"occurred\": \
 {\"gte\": date}}). Each hit is a short snippet with an id, title, source, date and about: read the whole \
 text of the hits that matter with {\"find\": \"passages\", \"id\": [ids]} (up to 10 at a time). Hits come 20 \
-at a time. group_by a type (\"account\", \"deal\") turns hits into one row \
+at a time. group_by a type@GROUP@ turns hits into one row \
 per entity with how many hits it has and its best one: use it for which or how many of them mention \
 something. Known aliases of a name are searched too (\"variants\" lists them); transcripts misspell names, \
 so try other spellings when a name finds little. An empty result means nothing you can see matches, not \
@@ -838,10 +839,52 @@ that it doesn't exist. Under now and as_of, a newer value of a one-valued attrib
 can also end with no replacement (it is then absent under now; find changes reports it as \"ended\", and \
 as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} (a date as to includes that whole day) or \"all\". \
 Which to use: records, their history, relations and counts come from entities, facts, count and changes; what \
-someone said or wrote (objections, commitments, concerns, exact wording) comes from find passages. A question \
-about a named deal or account often needs both: find the record, then passages about it. \
-Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \
-{\"attr\": \"amount\", \"gte\": 50000}], \"select\": [\"stage\", \"amount\", \"owner.name\"]}.";
+someone said or wrote (opinions, promises, concerns, exact wording) comes from find passages. A question \
+about a named entity often needs both: find the record, then passages about it. Example: @EXAMPLE@.";
+
+/// [`QUERY_GUIDE`] with its examples drawn from `schema`, so each scope sees its own types.
+fn query_guide(schema: Option<&crate::schema::Schema>) -> String {
+    let path = schema
+        .and_then(|s| s.reference_path())
+        .unwrap_or_else(|| "<reference>.name".into());
+    let wholes = schema.map(|s| s.wholes()).unwrap_or_default();
+    // One part of the biggest whole, preferring a part that is itself a whole (both hops).
+    let parts = wholes.first().map_or(String::new(), |(whole, parts)| {
+        let part = parts
+            .iter()
+            .find(|p| wholes.iter().any(|(w, _)| w == *p))
+            .unwrap_or(&parts[0]);
+        format!(" (here {} {part} is part of its {whole})", article(part))
+    });
+    let mut group: Vec<&str> = wholes.iter().take(2).map(|(w, _)| w.as_str()).collect();
+    if group.is_empty() {
+        group = schema.map_or(vec![], |s| {
+            s.types.keys().take(2).map(String::as_str).collect()
+        });
+    }
+    let group = if group.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = group.iter().map(|t| format!("\"{t}\"")).collect();
+        format!(" ({})", quoted.join(", "))
+    };
+    let example = schema
+        .and_then(|s| s.example_query())
+        .unwrap_or_else(|| json!({"where": [{"attr": "<attribute>", "eq": "<value>"}]}));
+    QUERY_GUIDE
+        .replace("@PATH@", &path)
+        .replace("@PARTS@", &parts)
+        .replace("@GROUP@", &group)
+        .replace("@EXAMPLE@", &example.to_string())
+}
+
+fn article(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
 
 fn tools(schema: Option<&crate::schema::Schema>) -> Value {
     let types = match schema {
@@ -853,14 +896,14 @@ fn tools(schema: Option<&crate::schema::Schema>) -> Value {
     let mut tools = vec![
         json!({
                 "name": "query_memory",
-                "description": format!("{QUERY_GUIDE}{types}"),
+                "description": format!("{}{types}", query_guide(schema)),
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "object", "description": "The query (see above)"},
                 }, "required": ["query"]},
         }),
         json!({
                 "name": "get_entity",
-                "description": "Everything the memory holds about one entity, by id (such as deal:42): \
+                "description": "Everything the memory holds about one entity, by id (<type>:<key>, as query results give it): \
                     its current values, each with the source episodes and quote it came from. Use \
                     query_memory to find ids by filters or by name.",
                 "inputSchema": {"type": "object", "properties": {
@@ -1050,6 +1093,54 @@ fn excerpt(body: &str, around: Option<&str>, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Principal, Value, excerpt, json};
+
+    /// Every tool description an agent on a scope with `schema` reads.
+    fn described(schema: Option<&crate::schema::Schema>) -> String {
+        super::tools(schema)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["description"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tool_text_draws_its_examples_from_the_scope_schema() {
+        let load = |n| crate::schema::Schema::load(n).unwrap();
+        let sales = described(Some(&load("sales")));
+        for want in [
+            r#""type":"deal""#,
+            r#""attr":"amount","gte":1000"#,
+            "a deal is part of its account",
+            r#"group_by a type ("account", "deal")"#,
+            r#""owner.name" follows a reference"#,
+        ] {
+            assert!(sales.contains(want), "sales tools lack {want:?}");
+        }
+        // Other scopes never see one domain's words: the engine's own text names none.
+        let sales_words = [
+            "deal",
+            "account",
+            "stage",
+            "amount",
+            "proposal",
+            "objection",
+            "commitment",
+        ];
+        let engineering = described(Some(&load("engineering")));
+        assert!(engineering.contains(r#""type":"feature""#), "{engineering}");
+        let untyped = described(None);
+        assert!(untyped.contains(r#""attr":"<attribute>""#), "{untyped}");
+        for (scope, text) in [("engineering", &engineering), ("untyped", &untyped)] {
+            for w in sales_words {
+                assert!(
+                    !text.to_lowercase().contains(w),
+                    "{scope} tools mention {w:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn remember_names_only_entries_the_caller_holds() {
