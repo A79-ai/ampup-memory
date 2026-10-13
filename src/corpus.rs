@@ -53,6 +53,14 @@ fn int_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error
     }
 }
 
+fn indexed() -> bool {
+    true
+}
+
+fn is_indexed(b: &bool) -> bool {
+    *b
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GenEpisode {
     pub episode_id: String,
@@ -62,6 +70,10 @@ pub struct GenEpisode {
     /// `org`, `team:<id>` or `user:<id>`.
     pub scope: String,
     pub acl: Vec<String>,
+    /// Whether passage search indexes the body (false for records that aren't prose). Absent means
+    /// true, and true is never written, so generated corpora stay byte-identical.
+    #[serde(default = "indexed", skip_serializing_if = "is_indexed")]
+    pub index_text: bool,
     /// Entity ids the episode is about; absent in generated corpora and older exports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub about: Vec<String>,
@@ -186,6 +198,7 @@ impl State<'_> {
             scope: scope.into(),
             acl: acl.to_vec(),
             about: vec![],
+            index_text: true,
             body,
         }))?;
         Ok(id)
@@ -794,6 +807,7 @@ pub async fn load(
                     occurred_at: e.occurred_at,
                     acl: e.acl.clone(),
                     about: e.about.clone(),
+                    index_text: e.index_text,
                     body: e.body.clone().into_bytes(),
                 })
                 .collect();

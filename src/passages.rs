@@ -247,6 +247,7 @@ struct EpisodeRow {
     about: Vec<String>,
 }
 
+/// Episodes passage search indexes: all but those whose writer turned text indexing off.
 fn episode_rows(b: &RecordBatch) -> Vec<EpisodeRow> {
     let (commit, id, source) = (
         crate::strings(b, "commit_id"),
@@ -254,9 +255,11 @@ fn episode_rows(b: &RecordBatch) -> Vec<EpisodeRow> {
         crate::strings(b, "source"),
     );
     let at = crate::timestamps(b, "occurred_at");
-    // Rows written before episodes had `about` read it as empty.
+    // Rows written before episodes had `about` read it as empty, and are indexed.
     let about = crate::optional_strings(b, "about");
+    let indexed = crate::optional_bools(b, "index_text");
     (0..b.num_rows())
+        .filter(|&i| indexed[i] != Some(false))
         .map(|i| EpisodeRow {
             commit: commit[i].clone(),
             id: id[i].clone(),

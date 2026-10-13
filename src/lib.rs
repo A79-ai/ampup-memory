@@ -127,6 +127,9 @@ pub struct Episode {
     pub acl: Vec<String>,
     /// Ids of the entities the episode is about (`deal:42`): what passage search filters on.
     pub about: Vec<String>,
+    /// Whether passage search indexes the body. Writers turn it off for records that aren't
+    /// prose (a CRM row's JSON); the body is still stored and its facts still cite it.
+    pub index_text: bool,
     pub body: Vec<u8>,
 }
 
@@ -142,6 +145,7 @@ impl Episode {
             occurred_at: now_micros(),
             acl: acl.iter().map(|a| a.to_string()).collect(),
             about: vec![],
+            index_text: true,
             body: body.to_vec(),
         }
     }
@@ -149,6 +153,12 @@ impl Episode {
     /// The same episode, about these entities.
     pub fn with_about(mut self, ids: &[&str]) -> Self {
         self.about = ids.iter().map(|a| a.to_string()).collect();
+        self
+    }
+
+    /// The same episode, left out of passage search (its body isn't prose).
+    pub fn without_text_index(mut self) -> Self {
+        self.index_text = false;
         self
     }
 }
@@ -1156,6 +1166,12 @@ impl Store {
                 ),
                 ("acl", col(|e| e.acl.join(","))),
                 ("about", col(|e| e.about.join(","))),
+                (
+                    "index_text",
+                    Arc::new(arrow_array::BooleanArray::from(
+                        episodes.iter().map(|e| e.index_text).collect::<Vec<_>>(),
+                    )),
+                ),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, EPISODES);
@@ -2086,6 +2102,8 @@ fn episodes_schema() -> Result<Schema> {
         ("acl", true, PrimitiveType::String),
         // Entity ids the episode is about (comma-joined); older rows read it as empty.
         ("about", false, PrimitiveType::String),
+        // Null (rows written before it existed) reads as true.
+        ("index_text", false, PrimitiveType::Boolean),
     ])
 }
 
@@ -2683,6 +2701,18 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
             )
         })
         .collect()
+}
+
+pub(crate) fn optional_bools(b: &RecordBatch, col: &str) -> Vec<Option<bool>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(a) => {
+            let a = a.as_boolean();
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                .collect()
+        }
+    }
 }
 
 pub(crate) fn optional_f64(b: &RecordBatch, col: &str) -> Vec<Option<f64>> {

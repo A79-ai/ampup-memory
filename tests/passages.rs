@@ -45,7 +45,13 @@ fn sources(v: &Value) -> Vec<String> {
 const CALL: &str = "Call with Acme, Aug 20.";
 
 async fn seed(store: &Store, scope: &Scope) {
-    let crm = Episode::new("crm:hubspot", b"crm sync", &["group:sales"]);
+    // A CRM record's JSON isn't prose: stored and cited, but left out of passage search.
+    let crm = Episode::new(
+        "crm:hubspot",
+        br#"{"record": "crm sync", "marker": "zanzibar"}"#,
+        &["group:sales"],
+    )
+    .without_text_index();
     let f = |e: &str, p: &str, v: &str| Fact::new(e, p, v).from_episodes(&[&crm]);
     let facts = vec![
         f("account:7", "_name", "Acme Insurance"),
@@ -171,6 +177,35 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     )
     .await;
     assert_eq!(sources(&r), ["note:globex"], "{r}");
+
+    // An episode written without a text index never surfaces as a passage, though its facts do.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "text": "zanzibar crm sync record"}),
+    )
+    .await;
+    assert!(sources(&r).iter().all(|s| s != "crm:hubspot"), "{r}");
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "evidence": {"source": ["crm"]}}),
+    )
+    .await;
+    assert!(sources(&r).is_empty(), "{r}");
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"id": "account:7", "select": ["industry"]}),
+    )
+    .await;
+    assert_eq!(
+        r["results"][0]["values"]["industry"]["value"], "insurance",
+        "{r}"
+    );
 
     // A line deep in a long episode is found in its own chunk.
     let r = q(
