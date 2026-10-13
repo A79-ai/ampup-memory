@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -53,6 +53,14 @@ fn int_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error
     }
 }
 
+fn indexed() -> bool {
+    true
+}
+
+fn is_indexed(b: &bool) -> bool {
+    *b
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GenEpisode {
     pub episode_id: String,
@@ -62,6 +70,10 @@ pub struct GenEpisode {
     /// `org`, `team:<id>` or `user:<id>`.
     pub scope: String,
     pub acl: Vec<String>,
+    /// Whether passage search indexes the body (false for records that aren't prose). Absent means
+    /// true, and true is never written, so generated corpora stay byte-identical.
+    #[serde(default = "indexed", skip_serializing_if = "is_indexed")]
+    pub index_text: bool,
     /// Entity ids the episode is about; absent in generated corpora and older exports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub about: Vec<String>,
@@ -83,6 +95,17 @@ pub struct GenFact {
     /// Verbatim supporting span from extraction; absent in generated corpora and older exports.
     #[serde(default)]
     pub quote: Option<String>,
+}
+
+/// An explicit end of a fact: it stopped being true at `valid_to`, as episode `episode_id` (in
+/// the same scope) shows. Loaded after the scope's facts, committed with its episode.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GenClosure {
+    pub fact_id: String,
+    pub scope: String,
+    #[serde(deserialize_with = "int_or_string")]
+    pub valid_to: i64,
+    pub episode_id: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -186,6 +209,7 @@ impl State<'_> {
             scope: scope.into(),
             acl: acl.to_vec(),
             about: vec![],
+            index_text: true,
             body,
         }))?;
         Ok(id)
@@ -753,7 +777,8 @@ pub fn scope_filter(
 }
 
 /// Load a corpus into the engine: per scope, `batch` episodes per commit together with the
-/// facts they source. Ground-truth facts stand in for extraction, which is not built yet.
+/// facts they source, then the scope's closures (`closures*.jsonl`), each committed with the
+/// episode it cites. Ground-truth facts stand in for extraction, which is not built yet.
 pub async fn load(
     store: &crate::Store,
     dir: &std::path::Path,
@@ -764,13 +789,8 @@ pub async fn load(
     let episodes: Vec<GenEpisode> = read_parts(dir, "episodes")?;
     // A batch with nothing extracted may have no facts file (Snowflake's COPY writes none for 0 rows).
     let facts: Vec<GenFact> = read_parts(dir, "facts")?;
+    let closures: Vec<GenClosure> = read_parts(dir, "closures")?;
     let wanted = scope_filter(dir, only_scope)?;
-    let mut by_scope: BTreeMap<String, Vec<GenEpisode>> = BTreeMap::new();
-    for e in episodes {
-        if wanted.as_ref().is_none_or(|w| w.contains(&e.scope)) {
-            by_scope.entry(e.scope.clone()).or_default().push(e);
-        }
-    }
     // Keyed by scope too: the same content-addressed episode can appear in several scopes, each
     // with its own facts.
     let mut facts_by_ep: HashMap<(String, String), Vec<GenFact>> = HashMap::new();
@@ -780,23 +800,45 @@ pub async fn load(
             .or_default()
             .push(f);
     }
-    let (mut commits, mut n_eps, mut n_facts) = (0, 0, 0);
+    let mut closures_by_scope: BTreeMap<String, Vec<GenClosure>> = BTreeMap::new();
+    for c in closures {
+        if wanted.as_ref().is_none_or(|w| w.contains(&c.scope)) {
+            closures_by_scope
+                .entry(c.scope.clone())
+                .or_default()
+                .push(c);
+        }
+    }
+    // An episode only closures cite is committed with them, not ahead of them.
+    let closing: std::collections::HashSet<(String, String)> = closures_by_scope
+        .values()
+        .flatten()
+        .map(|c| (c.scope.clone(), c.episode_id.clone()))
+        .filter(|k| !facts_by_ep.contains_key(k))
+        .collect();
+    let mut by_scope: BTreeMap<String, Vec<GenEpisode>> = BTreeMap::new();
+    let mut episode_of: HashMap<(String, String), Episode> = HashMap::new();
+    for e in episodes {
+        if wanted.as_ref().is_none_or(|w| w.contains(&e.scope)) {
+            let key = (e.scope.clone(), e.episode_id.clone());
+            if closures_by_scope.contains_key(&e.scope) {
+                episode_of.insert(key.clone(), to_episode(&e));
+            }
+            if !closing.contains(&key) {
+                by_scope.entry(e.scope.clone()).or_default().push(e);
+            }
+        }
+    }
+    for scope in closures_by_scope.keys() {
+        by_scope.entry(scope.clone()).or_default();
+    }
+    let (mut commits, mut n_eps, mut n_facts, mut n_closures) = (0, 0, 0, 0);
     let t0 = std::time::Instant::now();
-    for (scope, eps) in &by_scope {
-        let scope = Scope::parse(scope)?;
+    for (name, eps) in &by_scope {
+        let scope = Scope::parse(name)?;
         store.ensure_scope(&scope).await?;
         for chunk in eps.chunks(batch) {
-            let episodes: Vec<Episode> = chunk
-                .iter()
-                .map(|e| Episode {
-                    episode_id: e.episode_id.clone(),
-                    source: e.source.clone(),
-                    occurred_at: e.occurred_at,
-                    acl: e.acl.clone(),
-                    about: e.about.clone(),
-                    body: e.body.clone().into_bytes(),
-                })
-                .collect();
+            let episodes: Vec<Episode> = chunk.iter().map(to_episode).collect();
             let facts: Vec<Fact> = chunk
                 .iter()
                 .flat_map(|e| {
@@ -822,12 +864,58 @@ pub async fn load(
             store.commit(&scope, "load", &episodes, &facts).await?;
             commits += 1;
         }
+        for chunk in closures_by_scope
+            .get(name)
+            .map_or(&[][..], Vec::as_slice)
+            .chunks(20_000)
+        {
+            let mut rows = vec![];
+            for c in chunk {
+                let e = episode_of
+                    .get(&(c.scope.clone(), c.episode_id.clone()))
+                    .with_context(|| {
+                        format!(
+                            "closure of {} cites episode {}, which is not in {}'s episodes",
+                            c.fact_id, c.episode_id, c.scope
+                        )
+                    })?;
+                rows.push((c.fact_id.as_str(), c.valid_to, e));
+            }
+            store
+                .close_facts(&scope, crate::MAIN, "load", &rows)
+                .await?;
+            n_eps += chunk
+                .iter()
+                .map(|c| &c.episode_id)
+                .filter(|id| closing.contains(&(name.clone(), (*id).clone())))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            n_closures += chunk.len();
+            commits += 1;
+        }
     }
+    let closed = match n_closures {
+        0 => String::new(),
+        n => format!(" (and {n} closures)"),
+    };
     Ok(format!(
-        "loaded {n_eps} episodes and {n_facts} facts into {} scopes in {commits} commits, {:.1}s",
+        "loaded {n_eps} episodes and {n_facts} facts{closed} into {} scopes in {commits} commits, \
+         {:.1}s",
         by_scope.len(),
         t0.elapsed().as_secs_f64()
     ))
+}
+
+fn to_episode(e: &GenEpisode) -> crate::Episode {
+    crate::Episode {
+        episode_id: e.episode_id.clone(),
+        source: e.source.clone(),
+        occurred_at: e.occurred_at,
+        acl: e.acl.clone(),
+        about: e.about.clone(),
+        index_text: e.index_text,
+        body: e.body.clone().into_bytes(),
+    }
 }
 
 #[derive(Debug, Default, Serialize)]

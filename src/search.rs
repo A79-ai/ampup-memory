@@ -592,6 +592,10 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     if files.is_empty() && stale == 0 {
         return Ok((0, 0));
     }
+    // Split on the stored `valid_to` alone. A closure (`fact_closures`) or a newer version ends a
+    // fact only for readers who can see that evidence, and current reads skip `closed`, so moving
+    // such a row there would hide it from everyone else too. Those rows stay in `open`, and reads
+    // apply closures and supersession per reader.
     let (mut open_rows, mut closed_rows) = (vec![], vec![]);
     for (file, rows) in &files {
         for b in rows.iter() {
@@ -959,6 +963,53 @@ pub(crate) async fn scan(
     Ok(out)
 }
 
+/// An (entity, predicate) pair: the key a one-valued attribute's versions share.
+pub(crate) type VersionKey = (String, String);
+
+/// For each key, the newest version `who` can see that began by `t`, as (valid_from, fact_id).
+/// That version is the attribute's value at `t` (if it is still valid then); every older version
+/// is superseded by it. Visibility is the reader's own: a newer version they can't see doesn't
+/// count, so it never hides the one they can. Whether the newer version is still valid at `t`
+/// doesn't matter: once a value is replaced, the old one doesn't come back when the new one
+/// ends. History is read (superseded rows live in the closed part), in chunks of keys.
+pub(crate) async fn newest_versions(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    who: &Principal,
+    keys: &std::collections::BTreeSet<VersionKey>,
+    t: i64,
+) -> Result<HashMap<VersionKey, (i64, String)>> {
+    const CHUNK: usize = 500;
+    let mut by_pred: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (e, p) in keys {
+        by_pred.entry(p.as_str()).or_default().push(e.as_str());
+    }
+    let mut out: HashMap<VersionKey, (i64, String)> = HashMap::new();
+    for (pred, entities) in by_pred {
+        for chunk in entities.chunks(CHUNK) {
+            let filter = Filter::And(vec![
+                Filter::Eq(Col::Predicate, Lit::Str(pred.to_string())),
+                Filter::In(
+                    Col::Entity,
+                    chunk.iter().map(|e| Lit::Str(e.to_string())).collect(),
+                ),
+            ]);
+            for (commit, f) in scan(store, scope, &filter, true).await? {
+                if f.valid_from > t || !vis.allows(&commit, &f, who, None) {
+                    continue;
+                }
+                let v = (f.valid_from, f.fact_id);
+                let n = out.entry((f.entity, f.predicate)).or_insert(v.clone());
+                if v > *n {
+                    *n = v;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub fact: Fact,
@@ -1058,7 +1109,7 @@ pub(crate) async fn search_with(
             }
             let mut hits = hits.lock().unwrap();
             let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
-                fact: vis.annotate(fact),
+                fact: vis.annotate(fact, who),
                 terms_matched: matched,
                 bm25: 0.0,
                 distance: None,
@@ -1101,6 +1152,47 @@ pub(crate) async fn search_with(
     .into_iter()
     .flatten()
     .collect();
+    // Supersession: under now/as_of, a hit on a one-valued attribute is dropped when the reader
+    // can see a newer version of it (see `newest_versions`). Decided per reader at read time,
+    // never in the index, so a version one principal can't see never hides one they can.
+    let one = |f: &Fact| {
+        valid_at.is_some()
+            && vis.schema.as_ref().is_some_and(|s| {
+                s.card(f.entity_type.as_deref(), &f.predicate) == crate::schema::Card::One
+            })
+    };
+    let mut newest: HashMap<VersionKey, (i64, String)> = HashMap::new();
+    let mut looked_up: std::collections::BTreeSet<VersionKey> = Default::default();
+    let superseded = |f: &Fact, newest: &HashMap<VersionKey, (i64, String)>| {
+        one(f)
+            && newest
+                .get(&(f.entity.clone(), f.predicate.clone()))
+                .is_some_and(|(from, id)| (*from, id) > (f.valid_from, &f.fact_id))
+    };
+    // Looks up the keys of one-valued hits not looked up yet; returns how many hits are current.
+    let settle = async |newest: &mut HashMap<VersionKey, (i64, String)>,
+                        looked_up: &mut std::collections::BTreeSet<VersionKey>|
+           -> Result<usize> {
+        let todo: std::collections::BTreeSet<VersionKey> = hits
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|h| one(&h.fact))
+            .map(|h| (h.fact.entity.clone(), h.fact.predicate.clone()))
+            .filter(|key| !looked_up.contains(key))
+            .collect();
+        if !todo.is_empty() {
+            let t = valid_at.unwrap_or(i64::MAX);
+            newest.extend(newest_versions(store, scope, vis, who, &todo, t).await?);
+            looked_up.extend(todo);
+        }
+        Ok(hits
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|h| !superseded(&h.fact, newest))
+            .count())
+    };
     let mut fetch = k * FETCH_MULTIPLE;
     loop {
         // Whether some ranked list was cut at `fetch` rows (more candidates exist past it).
@@ -1164,7 +1256,7 @@ pub(crate) async fn search_with(
                 }
             }
         }
-        if hits.lock().unwrap().len() >= k || !saturated || fetch >= MAX_FETCH {
+        if !saturated || fetch >= MAX_FETCH || settle(&mut newest, &mut looked_up).await? >= k {
             break;
         }
         fetch = (fetch * 4).min(MAX_FETCH);
@@ -1228,13 +1320,19 @@ pub(crate) async fn search_with(
         });
         consider(fact, &commit, Some(0.0), d, true);
     }
+    settle(&mut newest, &mut looked_up).await?;
 
     // Keyword ranking is by BM25 (IDF-weighted: a rare word counts for more than a common one).
     // Rows from the unindexed tail have no BM25 yet; they get the share of the query's
     // informative terms they contain, times the best indexed score, so a fresh exact match
     // ranks with the best hits.
     // ponytail: the tail estimate ignores IDF; keep index-wide term stats if fresh rows misrank.
-    let mut out: Vec<Hit> = hits.into_inner().unwrap().into_values().collect();
+    let mut out: Vec<Hit> = hits
+        .into_inner()
+        .unwrap()
+        .into_values()
+        .filter(|h| !superseded(&h.fact, &newest))
+        .collect();
     let top = out
         .iter()
         .filter(|h| !h.from_tail)

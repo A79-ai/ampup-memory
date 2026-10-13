@@ -36,7 +36,18 @@ const CHUNK_BYTES: usize = 1500;
 /// Consecutive chunks share about this much text, so a sentence cut in two is whole in one.
 const OVERLAP_BYTES: usize = 150;
 /// IN lists longer than this are checked in memory only, not sent to the index as a prefilter.
-const MAX_PREFILTER_IDS: usize = 1000;
+const MAX_PREFILTER_IDS: usize = 5000;
+/// A search hit shows about this much of its chunk: enough to judge it, short enough that
+/// twenty fit in one answer. Reading the passage by id gives the whole text.
+pub const SNIPPET_BYTES: usize = 400;
+/// Reading by id returns at most this much of an episode: all of it, or the chunks around one.
+pub const READ_BYTES: usize = 8000;
+/// Passage ids are this many characters of the episode id, then `#` and the chunk.
+const SHORT_ID: usize = 16;
+const TITLE_CHARS: usize = 100;
+/// Episode titles by episode id, so repeated searches don't re-read bodies.
+static TITLES: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
 /// Most rows a search without text reads from the index (newest first after filtering).
 const MAX_SCAN_ROWS: usize = 20_000;
 /// Unindexed episodes' chunks, by episode id, so repeated searches don't re-read bodies.
@@ -124,6 +135,14 @@ impl PassageFilter {
 /// line, then word boundaries in the second half of each window, with [`OVERLAP_BYTES`] overlap.
 pub fn chunks(body: &str) -> Vec<String> {
     let body = body.trim();
+    spans(body)
+        .into_iter()
+        .map(|(a, z)| body[a..z].to_string())
+        .collect()
+}
+
+/// The byte ranges of `body` that [`chunks`] cuts it into (`body` already trimmed).
+fn spans(body: &str) -> Vec<(usize, usize)> {
     let n = body.len();
     let mut out = vec![];
     let mut start = 0;
@@ -147,9 +166,11 @@ pub fn chunks(body: &str) -> Vec<String> {
         if end <= start {
             end = ceil_boundary(body, start + 1);
         }
-        let piece = body[start..end].trim();
+        let raw = &body[start..end];
+        let piece = raw.trim();
         if !piece.is_empty() {
-            out.push(piece.to_string());
+            let a = start + (raw.len() - raw.trim_start().len());
+            out.push((a, a + piece.len()));
         }
         if end >= n {
             break;
@@ -252,16 +273,24 @@ struct EpisodeRow {
     about: Vec<String>,
 }
 
+/// Episodes passage search indexes: all but those whose writer turned text indexing off.
 fn episode_rows(b: &RecordBatch) -> Vec<EpisodeRow> {
+    rows_of(b, false)
+}
+
+/// The rows of an episodes batch, with or without those left out of passage search.
+fn rows_of(b: &RecordBatch, unindexed: bool) -> Vec<EpisodeRow> {
     let (commit, id, source) = (
         crate::strings(b, "commit_id"),
         crate::strings(b, "episode_id"),
         crate::strings(b, "source"),
     );
     let at = crate::timestamps(b, "occurred_at");
-    // Rows written before episodes had `about` read it as empty.
+    // Rows written before episodes had `about` read it as empty, and are indexed.
     let about = crate::optional_strings(b, "about");
+    let indexed = crate::optional_bools(b, "index_text");
     (0..b.num_rows())
+        .filter(|&i| unindexed || indexed[i] != Some(false))
         .map(|i| EpisodeRow {
             commit: commit[i].clone(),
             id: id[i].clone(),
@@ -576,14 +605,27 @@ async fn tail(
         .collect())
 }
 
+/// The keyword terms a search for `text` matches: its informative words and `extra` ones (other
+/// spellings of names it uses).
+pub fn query_terms(text: &str, extra: &[String]) -> HashSet<String> {
+    std::iter::once(text)
+        .chain(extra.iter().map(String::as_str))
+        .flat_map(terms)
+        .filter(|t| informative(t))
+        .collect()
+}
+
 /// Passages the principal may see that match `filter`: ranked by keyword and meaning when there
-/// is `text`, newest first otherwise. At most `k`, one hit per (episode, chunk).
+/// is `text` (`extra` adds keyword terms), newest first otherwise. At most `k`, one hit per
+/// episode: its best chunk, or its first without text.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn search(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
     who: &Principal,
     text: Option<&str>,
+    extra: &[String],
     filter: &PassageFilter,
     k: usize,
 ) -> Result<Vec<PassageHit>> {
@@ -626,6 +668,8 @@ pub(crate) async fn search(
                 .then(a.episode_id.cmp(&b.episode_id))
                 .then(a.chunk.cmp(&b.chunk))
         });
+        // each episode once, from its start
+        out.dedup_by(|a, b| a.episode_id == b.episode_id);
         out.truncate(k);
         return Ok(out
             .into_iter()
@@ -636,7 +680,7 @@ pub(crate) async fn search(
             .collect());
     };
 
-    let q_terms: HashSet<String> = terms(text).into_iter().filter(|t| informative(t)).collect();
+    let q_terms = query_terms(text, extra);
     let mut fts: Vec<&str> = q_terms.iter().map(String::as_str).collect();
     fts.sort_unstable();
     let fts = fts.join(" ");
@@ -685,7 +729,8 @@ pub(crate) async fn search(
                     }
                 }
             }
-            if hits.len() >= k || !saturated || fetch >= search::MAX_FETCH {
+            let episodes = hits.keys().map(|(e, _)| e).collect::<HashSet<_>>().len();
+            if episodes >= k || !saturated || fetch >= search::MAX_FETCH {
                 break;
             }
             fetch = (fetch * 4).min(search::MAX_FETCH);
@@ -718,15 +763,45 @@ pub(crate) async fn search(
             .or_insert((p, bm25, d));
     }
 
-    // Reciprocal-rank fusion of the keyword and vector rankings, as for facts.
+    Ok(fuse(hits.into_values().collect(), k))
+}
+
+/// Reciprocal-rank fusion of the keyword and vector rankings, as for facts, over episodes: each
+/// ranks by its best chunk in each, so one long episode can't fill a ranking with its chunks.
+/// Each episode shows its best keyword chunk, else its nearest. Ties go to the stronger keyword
+/// match, then the nearer. At most `k`.
+fn fuse(chunks: Vec<Ranked>, k: usize) -> Vec<PassageHit> {
+    // per episode: the chunk to show, its best keyword score and its nearest distance
+    let mut eps: HashMap<String, (Passage, Option<f32>, Option<f32>)> = HashMap::new();
+    for (p, bm25, d) in chunks {
+        let e = eps
+            .entry(p.episode_id.clone())
+            .or_insert_with(|| (p.clone(), None, None));
+        let better = match (bm25, e.1) {
+            (Some(b), Some(best)) => b > best,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => d.unwrap_or(f32::INFINITY) < e.2.unwrap_or(f32::INFINITY),
+        };
+        if better {
+            e.0 = p;
+        }
+        e.1 = match (e.1, bm25) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        e.2 = match (e.2, d) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
     let mut out: Vec<(Passage, Option<f32>, Option<f32>, f32)> =
-        hits.into_values().map(|(p, b, d)| (p, b, d, 0.0)).collect();
-    let tiebreak =
-        |a: &Passage, b: &Passage| a.episode_id.cmp(&b.episode_id).then(a.chunk.cmp(&b.chunk));
+        eps.into_values().map(|(p, b, d)| (p, b, d, 0.0)).collect();
+    let by_id = |a: &Passage, b: &Passage| a.episode_id.cmp(&b.episode_id);
     out.sort_by(|a, b| {
         b.1.unwrap_or(0.0)
             .total_cmp(&a.1.unwrap_or(0.0))
-            .then(tiebreak(&a.0, &b.0))
+            .then(by_id(&a.0, &b.0))
     });
     for (r, h) in out.iter_mut().filter(|h| h.1.is_some()).enumerate() {
         h.3 += 1.0 / (search::RRF_K + r as f32);
@@ -734,17 +809,227 @@ pub(crate) async fn search(
     out.sort_by(|a, b| {
         a.2.unwrap_or(f32::INFINITY)
             .total_cmp(&b.2.unwrap_or(f32::INFINITY))
-            .then(tiebreak(&a.0, &b.0))
+            .then(by_id(&a.0, &b.0))
     });
     for (r, h) in out.iter_mut().filter(|h| h.2.is_some()).enumerate() {
         h.3 += 1.0 / (search::RRF_K + r as f32);
     }
-    out.sort_by(|a, b| b.3.total_cmp(&a.3).then(tiebreak(&a.0, &b.0)));
+    out.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then(b.1.unwrap_or(0.0).total_cmp(&a.1.unwrap_or(0.0)))
+            .then(
+                a.2.unwrap_or(f32::INFINITY)
+                    .total_cmp(&b.2.unwrap_or(f32::INFINITY)),
+            )
+            .then(by_id(&a.0, &b.0))
+    });
     out.truncate(k);
-    Ok(out
-        .into_iter()
+    out.into_iter()
         .map(|(passage, _, _, score)| PassageHit { passage, score })
+        .collect()
+}
+
+/// A passage's id: the start of its episode id, then `#` and the chunk.
+pub fn short_id(episode_id: &str, chunk: i32) -> String {
+    format!("{}#{chunk}", &episode_id[..episode_id.len().min(SHORT_ID)])
+}
+
+/// The stretch of `text` (whitespace folded) of about `max` bytes holding the most of `terms`,
+/// marked with … where it was cut; the start of the text when none of them occurs.
+pub fn snippet(text: &str, terms: &HashSet<String>, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.len() <= max {
+        return flat;
+    }
+    // (offset, the query terms the word holds) for each word holding any
+    let mut at = 0;
+    let mut hits: Vec<(usize, HashSet<String>)> = vec![];
+    for w in flat.split(' ') {
+        let found: HashSet<String> = search::terms(w)
+            .into_iter()
+            .filter(|t| terms.contains(t))
+            .collect();
+        if !found.is_empty() {
+            hits.push((at, found));
+        }
+        at += w.len() + 1;
+    }
+    // the window starting at a hit that holds the most distinct terms, then the most hits
+    let mut anchor = 0;
+    let mut best = (0, 0);
+    for (j, (start, _)) in hits.iter().enumerate() {
+        let mut seen: HashSet<&String> = HashSet::new();
+        let mut n = 0;
+        for (_, ts) in hits[j..]
+            .iter()
+            .take_while(|(o, _)| *o < start + max * 3 / 4)
+        {
+            seen.extend(ts);
+            n += 1;
+        }
+        if (seen.len(), n) > best {
+            best = (seen.len(), n);
+            anchor = *start;
+        }
+    }
+    // a little context before it, from a sentence start when there is one
+    let mut start = 0;
+    if anchor > max / 4 {
+        let lead = floor_boundary(&flat, anchor - max / 4);
+        start = match [". ", "? ", "! ", "; "]
+            .iter()
+            .filter_map(|sep| flat[lead..anchor].rfind(sep).map(|i| lead + i + sep.len()))
+            .max()
+        {
+            Some(s) => s,
+            None => flat[lead..]
+                .find(' ')
+                .map_or(lead, |i| lead + i + 1)
+                .min(anchor),
+        };
+    }
+    let mut end = floor_boundary(&flat, (start + max).min(flat.len()));
+    if end < flat.len()
+        && let Some(i) = flat[start..end].rfind(' ')
+    {
+        end = start + i;
+    }
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        flat[start..end].trim(),
+        if end < flat.len() { "…" } else { "" }
+    )
+}
+
+/// An episode's first line, as its title (an email's subject, a document's name).
+pub fn title(body: &str) -> String {
+    let first = body.trim().lines().next().unwrap_or_default().trim();
+    match first.char_indices().nth(TITLE_CHARS) {
+        Some((i, _)) => format!("{}…", &first[..i]),
+        None => first.to_string(),
+    }
+}
+
+/// Titles of these episodes, read from their bodies once per process.
+pub(crate) async fn titles(
+    store: &Store,
+    scope: &Scope,
+    ids: &[String],
+) -> Result<HashMap<String, String>> {
+    let missing: Vec<String> = {
+        let cache = TITLES.lock().unwrap();
+        ids.iter()
+            .filter(|id| !cache.contains_key(*id))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    if !missing.is_empty() {
+        let bodies = store.episode_bodies(scope, missing).await?;
+        let mut cache = TITLES.lock().unwrap();
+        if cache.len() + bodies.len() > TAIL_MAX {
+            cache.clear();
+        }
+        for (id, b) in bodies {
+            cache.insert(id, title(&String::from_utf8_lossy(&b)));
+        }
+    }
+    let cache = TITLES.lock().unwrap();
+    Ok(ids
+        .iter()
+        .filter_map(|id| cache.get(id).map(|t| (id.clone(), t.clone())))
         .collect())
+}
+
+/// The episode an id names (a whole episode id or its start, at least 8 characters), if
+/// exactly one committed episode the principal may see starts with it.
+pub(crate) fn resolve(vis: &Vis, who: &Principal, id: &str) -> Result<Option<String>, String> {
+    let id = id.trim();
+    if id.len() < 8 {
+        return Err(format!(
+            "passage id {id:?} is too short: give at least 8 characters"
+        ));
+    }
+    let mut found = vis
+        .acls
+        .iter()
+        .filter(|(e, acl)| e.starts_with(id) && who.can_see(acl))
+        .map(|(e, _)| e);
+    match (found.next(), found.next()) {
+        (Some(e), None) => Ok(Some(e.clone())),
+        (None, _) => Ok(None),
+        (Some(_), Some(_)) => Err(format!(
+            "passage id {id:?} matches several episodes: give more of it"
+        )),
+    }
+}
+
+/// One episode's text as reading by id returns it.
+pub struct Read {
+    pub episode_id: String,
+    pub source: String,
+    pub occurred_at: i64,
+    pub about: Vec<String>,
+    pub text: String,
+    /// How many chunks the episode has, and the first and last shown (inclusive).
+    pub chunks: usize,
+    pub shown: (usize, usize),
+}
+
+/// The text of these (visible, resolved) episodes: all of it when it fits in [`READ_BYTES`],
+/// else the chunk asked for with its neighbours, or the first chunks.
+pub(crate) async fn read(
+    store: &Store,
+    scope: &Scope,
+    wanted: &[(String, Option<i32>)],
+) -> Result<Vec<Read>> {
+    let ids: HashSet<&String> = wanted.iter().map(|(e, _)| e).collect();
+    let mut meta: HashMap<String, EpisodeRow> = HashMap::new();
+    for bs in store.episode_files(scope).await?.values() {
+        for r in bs.iter().flat_map(|b| rows_of(b, true)) {
+            if ids.contains(&r.id) {
+                meta.insert(r.id.clone(), r);
+            }
+        }
+    }
+    let bodies = store
+        .episode_bodies(scope, ids.into_iter().cloned().collect())
+        .await?;
+    let mut out = vec![];
+    for (id, chunk) in wanted {
+        let (Some(m), Some(body)) = (meta.get(id), bodies.get(id)) else {
+            continue;
+        };
+        let body = String::from_utf8_lossy(body);
+        let body = body.trim();
+        let sp = spans(body);
+        let n = sp.len().max(1);
+        let (text, shown) = if body.len() <= READ_BYTES || sp.is_empty() {
+            (body.to_string(), (0, n - 1))
+        } else {
+            let k = chunk.map_or(0, |c| (c.max(0) as usize).min(n - 1));
+            let (mut a, mut z) = (k.saturating_sub(1), (k + 1).min(n - 1));
+            if chunk.is_none() {
+                (a, z) = (0, 0);
+                while z + 1 < n && sp[z + 1].1 - sp[0].0 <= READ_BYTES {
+                    z += 1;
+                }
+            }
+            (body[sp[a].0..sp[z].1].to_string(), (a, z))
+        };
+        out.push(Read {
+            episode_id: id.clone(),
+            source: m.source.clone(),
+            occurred_at: m.occurred_at,
+            about: m.about.clone(),
+            text,
+            chunks: n,
+            shown,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -774,6 +1059,59 @@ mod tests {
         // multi-byte text never splits a character
         let wide = "é".repeat(4000);
         assert!(chunks(&wide).iter().all(|c| c.chars().all(|ch| ch == 'é')));
+    }
+
+    #[test]
+    fn spans_are_the_chunks() {
+        let para = "Dana asked about the security review. ".repeat(30);
+        let body = format!("{para}\n\n{para}\n\n{para}");
+        let body = body.trim();
+        let cs = chunks(body);
+        let sp = spans(body);
+        assert_eq!(cs.len(), sp.len());
+        assert!(cs.iter().zip(&sp).all(|(c, (a, z))| c == &body[*a..*z]));
+    }
+
+    #[test]
+    fn snippets_show_where_the_query_matches() {
+        let terms = |ws: &[&str]| ws.iter().map(|w| w.to_string()).collect::<HashSet<_>>();
+        let filler = "We reviewed onboarding and the rollout plan. ".repeat(20);
+        let text = format!("{filler}Dana said the budget is approved for Q1.\n\n{filler}");
+        let s = snippet(&text, &terms(&["budget", "approved"]), 160);
+        assert!(
+            s.contains("Dana said the budget is approved for Q1."),
+            "{s}"
+        );
+        assert!(s.starts_with('…') && s.ends_with('…'), "{s}");
+        assert!(s.len() <= 160 + 2 * '…'.len_utf8(), "{s}");
+        assert!(!s.contains('\n'), "whitespace is folded: {s}");
+        // No term in the text: its start.
+        let s = snippet(&text, &terms(&["zanzibar"]), 160);
+        assert!(s.starts_with("We reviewed") && s.ends_with('…'), "{s}");
+        // Short text comes back whole.
+        assert_eq!(
+            snippet("Pricing  looks\nfine.", &terms(&["pricing"]), 160),
+            "Pricing looks fine."
+        );
+        // The window holding the most distinct terms wins over one term said often.
+        let text = format!(
+            "{}{filler}security and procurement both need the SOC report.",
+            "security ".repeat(10)
+        );
+        let s = snippet(&text, &terms(&["security", "procurement", "soc"]), 120);
+        assert!(s.contains("procurement") && s.contains("SOC"), "{s}");
+    }
+
+    #[test]
+    fn titles_and_ids() {
+        assert_eq!(title("Email: Pricing\n\nHi Zach, yes."), "Email: Pricing");
+        let long = "x".repeat(150);
+        assert_eq!(title(&long).chars().count(), TITLE_CHARS + 1);
+        assert_eq!(
+            short_id(&"ab".repeat(32), 3),
+            format!("{}#3", "ab".repeat(8))
+        );
+        assert_eq!(short_id("short", 0), "short#0");
     }
 
     #[test]

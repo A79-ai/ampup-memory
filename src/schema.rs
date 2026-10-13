@@ -10,7 +10,7 @@
 //! On write, each fact's value is checked against its predicate and its typed columns are filled
 //! (`value_num`, `value_ts`, `value_ref`), which is what filters and ranges query.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,10 @@ pub struct Schema {
     /// composing `group_by` themselves: the questions that matter most, written once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metrics: BTreeMap<String, MetricDef>,
+    /// Advice for agents querying a scope with this schema, shown with its summary: how this
+    /// domain's questions map onto its types (the engine itself knows no domain).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -94,6 +98,11 @@ pub struct PredicateDef {
     /// `number` / `money`: the unit values are in, such as `USD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// `ref`: the entity is part of the one it names (a meeting of its deal, a deal of its
+    /// account), so passages about the part count as about the whole, and passages roll up
+    /// along it when grouped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part_of: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }
@@ -257,6 +266,10 @@ impl Schema {
                         "predicate {ty}.{p}: `unit` is only for number and money values"
                     );
                 }
+                ensure!(
+                    !pd.part_of || pd.value == ValueType::Ref,
+                    "predicate {ty}.{p}: `part_of` is only for ref values"
+                );
             }
         }
         for (m, def) in &self.metrics {
@@ -334,6 +347,7 @@ impl Schema {
             values: None,
             to: vec![],
             unit: None,
+            part_of: false,
             description: String::new(),
         };
         match predicate {
@@ -341,6 +355,79 @@ impl Schema {
             ALIAS => Some(plain(Card::Many)),
             p => self.types.get(ty)?.predicates.get(p).cloned(),
         }
+    }
+
+    /// The (type, predicate) pairs that make an entity part of another.
+    pub fn part_of(&self) -> BTreeSet<(String, String)> {
+        self.types
+            .iter()
+            .flat_map(|(ty, d)| {
+                d.predicates
+                    .iter()
+                    .filter(|(_, p)| p.part_of)
+                    .map(move |(p, _)| (ty.clone(), p.clone()))
+            })
+            .collect()
+    }
+
+    /// Each type that others are part of, with those parts; the one with the most parts first.
+    pub fn wholes(&self) -> Vec<(String, Vec<String>)> {
+        let mut parts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (ty, p) in self.part_of() {
+            for whole in &self.types[&ty].predicates[&p].to {
+                parts.entry(whole.clone()).or_default().insert(ty.clone());
+            }
+        }
+        let mut out: Vec<(String, Vec<String>)> = parts
+            .into_iter()
+            .map(|(w, ps)| (w, ps.into_iter().collect()))
+            .collect();
+        out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// A query in this schema's own terms, to show agents the syntax: the first type with a
+    /// closed enum (preferring one that also has a number), filtered on both and selecting them
+    /// plus a reference's name. A type without one asks for its first attribute. None when no
+    /// type has an attribute.
+    pub fn example_query(&self) -> Option<serde_json::Value> {
+        let (ty, d) = self
+            .types
+            .iter()
+            .find(|(_, d)| closed(d).is_some() && number(d).is_some())
+            .or_else(|| self.types.iter().find(|(_, d)| closed(d).is_some()))
+            .or_else(|| self.types.iter().find(|(_, d)| !d.predicates.is_empty()))?;
+        let mut clauses = vec![];
+        let mut select = vec![];
+        match closed(d) {
+            Some((p, vs)) => {
+                clauses.push(
+                    serde_json::json!({"attr": p, "in": vs.iter().take(2).collect::<Vec<_>>()}),
+                );
+                select.push(p.clone());
+                if let Some(n) = number(d) {
+                    clauses.push(serde_json::json!({"attr": n, "gte": 1000}));
+                    select.push(n.clone());
+                }
+            }
+            None => {
+                let p = d.predicates.keys().next()?;
+                clauses.push(serde_json::json!({"attr": p, "exists": true}));
+                select.push(p.clone());
+            }
+        }
+        if let Some(r) = one_ref(d) {
+            select.push(format!("{r}.name"));
+        }
+        Some(serde_json::json!({"type": ty, "where": clauses, "select": select}))
+    }
+
+    /// A dotted path through a one-valued reference (`<attribute>.name`), if any type has one.
+    pub fn reference_path(&self) -> Option<String> {
+        self.types
+            .values()
+            .find_map(one_ref)
+            .map(|r| format!("{r}.name"))
     }
 
     /// Cardinality of a predicate; anything undeclared accumulates (never superseded).
@@ -529,6 +616,9 @@ impl Schema {
                     if d.card == Card::Many {
                         t.push_str(", many");
                     }
+                    if d.part_of {
+                        t.push_str(", part of");
+                    }
                     format!("{p} ({t})")
                 })
                 .collect();
@@ -537,8 +627,35 @@ impl Schema {
         for (m, def) in &self.metrics {
             out.push_str(&format!("\n- metric {m}: {}", def.description));
         }
+        for g in &self.guidance {
+            out.push_str(&format!("\n{g}"));
+        }
         out
     }
+}
+
+/// A type's closed enum with the fewest values, and those values.
+fn closed(d: &TypeDef) -> Option<(&String, &Vec<String>)> {
+    d.predicates
+        .iter()
+        .filter_map(|(p, pd)| Some((p, pd.values.as_ref().filter(|v| !v.is_empty())?)))
+        .min_by_key(|(_, vs)| vs.len())
+}
+
+/// The first number or money attribute a type declares.
+fn number(d: &TypeDef) -> Option<&String> {
+    d.predicates
+        .iter()
+        .find(|(_, pd)| pd.value.numeric())
+        .map(|(p, _)| p)
+}
+
+/// The first one-valued reference a type declares.
+fn one_ref(d: &TypeDef) -> Option<&String> {
+    d.predicates
+        .iter()
+        .find(|(_, pd)| pd.value == ValueType::Ref && pd.card == Card::One)
+        .map(|(p, _)| p)
 }
 
 /// A number, optionally with thousands separators, a leading currency symbol, or the unit after it.
@@ -581,6 +698,17 @@ pub fn parse_instant(s: &str) -> Result<i64> {
     if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
         return Ok(t.timestamp_micros());
     }
+    // A date and time with no zone is read as UTC.
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, format) {
+            return Ok(t.and_utc().timestamp_micros());
+        }
+    }
     Ok(day_micros(parse_day(s)?))
 }
 
@@ -596,6 +724,43 @@ mod tests {
 
     fn fact(e: &str, p: &str, v: &str) -> Fact {
         Fact::new(e, p, v)
+    }
+
+    #[test]
+    fn instants_without_a_zone_are_utc() {
+        let utc = parse_instant("2026-10-12T09:30:00Z").unwrap();
+        for s in [
+            "2026-10-12T09:30:00",
+            "2026-10-12 09:30:00",
+            "2026-10-12T09:30",
+            "2026-10-12T09:30:00.000",
+        ] {
+            assert_eq!(parse_instant(s).unwrap(), utc, "{s}");
+        }
+        assert_eq!(
+            parse_instant("2026-10-12").unwrap(),
+            parse_instant("2026-10-12T00:00:00Z").unwrap()
+        );
+        assert!(parse_instant("2026-10-12T25:00").is_err());
+    }
+
+    #[test]
+    fn part_of_is_for_refs_and_guidance_is_shown() {
+        let s = Schema::load("sales").unwrap();
+        assert!(s.part_of().contains(&("meeting".into(), "deal".into())));
+        assert!(!s.part_of().contains(&("deal".into(), "owner".into())));
+        let summary = s.summary();
+        assert!(
+            summary.contains("account (ref account, part of)"),
+            "{summary}"
+        );
+        assert!(summary.contains("find changes with type deal"), "{summary}");
+        let bad = r#"{"name": "x", "types": {"t": {"predicates": {"n": {"type": "number", "part_of": true}}}}}"#;
+        let e = Schema::parse(bad).unwrap_err();
+        assert!(
+            e.to_string().contains("`part_of` is only for ref values"),
+            "{e}"
+        );
     }
 
     #[test]

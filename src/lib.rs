@@ -51,6 +51,10 @@ const QUOTES: &str = "fact_quotes";
 /// The scope's schema, versioned through the ledger: the latest committed row on a branch wins,
 /// so a branch can try a different schema without touching main.
 const SCHEMAS: &str = "schemas";
+/// Explicit ends: a fact stopped being true at a time, with no successor to supersede it (a
+/// champion left, a role was removed). Append-only, committed through the ledger like quotes; each
+/// row cites the episode that shows the end, and applies only to readers who can see it.
+const CLOSURES: &str = "fact_closures";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
 #[derive(Clone, Debug, PartialEq)]
@@ -128,6 +132,9 @@ pub struct Episode {
     pub acl: Vec<String>,
     /// Ids of the entities the episode is about (`deal:42`): what passage search filters on.
     pub about: Vec<String>,
+    /// Whether passage search indexes the body. Writers turn it off for records that aren't
+    /// prose (a CRM row's JSON); the body is still stored and its facts still cite it.
+    pub index_text: bool,
     pub body: Vec<u8>,
 }
 
@@ -143,6 +150,7 @@ impl Episode {
             occurred_at: now_micros(),
             acl: acl.iter().map(|a| a.to_string()).collect(),
             about: vec![],
+            index_text: true,
             body: body.to_vec(),
         }
     }
@@ -150,6 +158,12 @@ impl Episode {
     /// The same episode, about these entities.
     pub fn with_about(mut self, ids: &[&str]) -> Self {
         self.about = ids.iter().map(|a| a.to_string()).collect();
+        self
+    }
+
+    /// The same episode, left out of passage search (its body isn't prose).
+    pub fn without_text_index(mut self) -> Self {
+        self.index_text = false;
         self
     }
 }
@@ -315,15 +329,38 @@ pub(crate) struct Vis {
     quotes: HashMap<String, String>,
     /// The branch's schema: the latest committed one, if any.
     pub(crate) schema: Option<Arc<schema::Schema>>,
+    /// Committed closures by fact id, newest recorded first: (when it ended, the episode that
+    /// shows it).
+    closures: HashMap<String, Vec<(i64, String)>>,
 }
 
 impl Vis {
-    /// The fact with its quote filled in from `fact_quotes` when it was written without one.
-    pub(crate) fn annotate(&self, mut f: Fact) -> Fact {
+    /// The fact as this reader sees it: its quote filled in from `fact_quotes` when it was written
+    /// without one, and its `valid_to` as [`Vis::valid_to`] gives it.
+    pub(crate) fn annotate(&self, mut f: Fact, who: &Principal) -> Fact {
         if f.quote.is_none() {
             f.quote = self.quotes.get(&f.fact_id).cloned();
         }
+        f.valid_to = self.valid_to(&f, who);
         f
+    }
+
+    /// When the fact stops being true for this reader: its stored `valid_to`, or an earlier end
+    /// from the newest committed closure whose episode the reader can see (a later closure
+    /// corrects an earlier one). A closure the reader can't see is ignored for them, so it can
+    /// neither end the fact nor override a closure they can see.
+    pub(crate) fn valid_to(&self, f: &Fact, who: &Principal) -> Option<i64> {
+        let closed = self
+            .closures
+            .get(&f.fact_id)
+            .into_iter()
+            .flatten()
+            .find(|(_, episode)| self.acls.get(episode).is_some_and(|acl| who.can_see(acl)))
+            .map(|(end, _)| *end);
+        match (f.valid_to, closed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Committed on this branch, valid at `valid_at`, cites at least one episode, and the
@@ -338,7 +375,7 @@ impl Vis {
         self.allows_parts(
             commit,
             Some(f.valid_from),
-            f.valid_to,
+            self.valid_to(f, who),
             &f.source_episodes,
             who,
             valid_at,
@@ -371,7 +408,7 @@ impl Vis {
 
 type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
-type CachedVis = ([Arc<Vec<RecordBatch>>; 4], Arc<Vis>);
+type CachedVis = ([Arc<Vec<RecordBatch>>; 5], Arc<Vis>);
 
 /// A read session pinned to one ledger state (spec D-9): every read through it sees exactly
 /// the commits (and episode ACLs) that were visible on its branch when it was pinned, however
@@ -409,7 +446,7 @@ impl Session {
             .iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
             .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
-            .map(|(_, f)| self.vis.annotate(f))
+            .map(|(_, f)| self.vis.annotate(f, who))
             .collect())
     }
 
@@ -482,7 +519,7 @@ impl Session {
         Ok(rows
             .into_iter()
             .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
-            .map(|(_, f)| self.vis.annotate(f))
+            .map(|(_, f)| self.vis.annotate(f, who))
             .collect())
     }
 }
@@ -530,9 +567,10 @@ pub struct Store {
     /// Per scope: decoded facts data files not covered by the search index, by file key.
     tail: Mutex<HashMap<String, DecodedFiles>>,
     vis: Mutex<HashMap<(String, String), CachedVis>>,
-    /// Per scope: when its schemas table was last found missing (a scope created before schemas
-    /// existed, not yet evolved by `ensure_scope`), so reads don't ask the catalog every time.
-    no_schemas_table: Mutex<HashMap<String, Instant>>,
+    /// Per side table (`<ns>.<name>`: schemas, closures): when it was last found missing (a scope
+    /// created before the table existed, not yet evolved by `ensure_scope`), so reads don't ask
+    /// the catalog every time.
+    no_side_table: Mutex<HashMap<String, Instant>>,
     clock_offset_us: i64,
     index_base: String,
     group: Mutex<Group>,
@@ -554,7 +592,7 @@ impl Store {
             plan_generation: Arc::default(),
             tail: Mutex::default(),
             vis: Mutex::default(),
-            no_schemas_table: Mutex::default(),
+            no_side_table: Mutex::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
             group: Mutex::default(),
@@ -628,7 +666,12 @@ impl Store {
         self.ensure_table(&ns, EPISODES, episodes_schema()?).await?;
         self.ensure_table(&ns, QUOTES, quotes_schema()?).await?;
         self.ensure_table(&ns, SCHEMAS, schemas_schema()?).await?;
-        self.no_schemas_table.lock().unwrap().remove(&ns);
+        self.ensure_table(&ns, CLOSURES, closures_schema()?).await?;
+        {
+            let mut absent = self.no_side_table.lock().unwrap();
+            absent.remove(&format!("{ns}.{SCHEMAS}"));
+            absent.remove(&format!("{ns}.{CLOSURES}"));
+        }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
 
@@ -702,6 +745,110 @@ impl Store {
         // Rebuild the cached visibility now, so this store's next write is checked against it.
         self.visibility(scope, branch).await?;
         Ok(id)
+    }
+
+    /// End facts that stopped being true with no successor to supersede them (a champion left, a
+    /// role was removed). Each closure says when the fact ended and cites the episode that shows
+    /// it; the episodes and closure rows are committed together on `branch`. A closure applies
+    /// only to readers who can see its episode: for anyone else the fact stays as it was. The
+    /// fact keeps its row; reads use the earlier of its stored `valid_to` and the closure's.
+    /// Returns the commit id.
+    pub async fn close_facts(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        closures: &[(&str, i64, &Episode)],
+    ) -> Result<String> {
+        let id = self.write_closures(scope, branch, closures).await?;
+        let branch_name = branch.to_string();
+        self.append_ledger(&id, scope, branch, actor, &move |l: &Ledger| {
+            anyhow::ensure!(
+                branch_name == MAIN || l.base(&branch_name).is_some(),
+                "no branch {branch_name:?}"
+            );
+            Ok(l.heads(&branch_name))
+        })
+        .await?;
+        self.visibility(scope, branch).await?;
+        Ok(id)
+    }
+
+    /// Step 1 of [`Store::close_facts`] on main: the episodes and closure rows under a commit id
+    /// with no ledger row, so none of it is visible yet.
+    pub async fn write_pending_closures(
+        &self,
+        scope: &Scope,
+        closures: &[(&str, i64, &Episode)],
+    ) -> Result<String> {
+        self.write_closures(scope, MAIN, closures).await
+    }
+
+    async fn write_closures(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        closures: &[(&str, i64, &Episode)],
+    ) -> Result<String> {
+        anyhow::ensure!(!closures.is_empty(), "no closures to write");
+        let mut episodes: Vec<Episode> = vec![];
+        for (_, _, e) in closures {
+            if !episodes.iter().any(|x| x.episode_id == e.episode_id) {
+                episodes.push((*e).clone());
+            }
+        }
+        validate_write(&episodes, &[])?;
+        self.ensure_scope(scope).await?;
+        self.check_about(scope, branch, &episodes).await?;
+        let ns = scope.namespace();
+        // Each closure must end a fact the branch has, after it began.
+        self.invalidate(&ns, FACTS);
+        let (vis, facts) = tokio::try_join!(self.visibility(scope, branch), self.rows(&ns, FACTS))?;
+        let wanted: HashMap<&str, i64> = closures.iter().map(|(f, t, _)| (*f, *t)).collect();
+        let mut began: HashMap<String, i64> = HashMap::new();
+        for b in facts.rows.iter() {
+            for (commit, f) in decode_facts(b, "source_episodes") {
+                if wanted.contains_key(f.fact_id.as_str()) && vis.committed.contains(&commit) {
+                    began.insert(f.fact_id, f.valid_from);
+                }
+            }
+        }
+        for (fact, end) in &wanted {
+            let from = began
+                .get(*fact)
+                .with_context(|| format!("no committed fact {fact} in {ns} to close"))?;
+            anyhow::ensure!(
+                end > from,
+                "closure of {fact} must end after the fact began ({end} <= {from})"
+            );
+        }
+        let commit_id = uuid::Uuid::new_v4().to_string();
+        let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
+        self.write_episodes(&ns, &eps).await?;
+        let table = self.write_target(&ns, CLOSURES).await?;
+        let n = closures.len();
+        let strs = |v: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(v)) };
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("commit_id", strs(vec![commit_id.as_str(); n])),
+                ("fact_id", strs(closures.iter().map(|c| c.0).collect())),
+                ("valid_to", ts(closures.iter().map(|c| Some(c.1)))),
+                (
+                    "episode_id",
+                    strs(closures.iter().map(|c| c.2.episode_id.as_str()).collect()),
+                ),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                ),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, CLOSURES);
+        Ok(commit_id)
     }
 
     /// The scope's schema on `branch`, if it has one.
@@ -1100,7 +1247,7 @@ impl Store {
         // A schema committed on the branch becomes main's by this merge, so it meets main's rules
         // here: never backwards, and a breaking change only with a higher version.
         self.invalidate(&ns, SCHEMAS);
-        let schemas = self.schema_rows(&ns).await?;
+        let schemas = self.side_rows(&ns, SCHEMAS).await?;
         let changed = |since: &HashSet<String>| {
             schemas
                 .iter()
@@ -1218,6 +1365,12 @@ impl Store {
                 ),
                 ("acl", col(|e| e.acl.join(","))),
                 ("about", col(|e| e.about.join(","))),
+                (
+                    "index_text",
+                    Arc::new(arrow_array::BooleanArray::from(
+                        episodes.iter().map(|e| e.index_text).collect::<Vec<_>>(),
+                    )),
+                ),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, EPISODES);
@@ -1440,6 +1593,7 @@ impl Store {
             (ns.as_str(), FACTS),
             (ns.as_str(), QUOTES),
             (ns.as_str(), SCHEMAS),
+            (ns.as_str(), CLOSURES),
         ] {
             let mut before = None;
             for attempt in 0u32.. {
@@ -1513,17 +1667,19 @@ impl Store {
 
     pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
-        let (ledger, episodes, quotes, schemas) = tokio::try_join!(
+        let (ledger, episodes, quotes, schemas, closures) = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
             self.rows(&ns, EPISODES),
             self.rows(&ns, QUOTES),
-            self.schema_rows(&ns)
+            self.side_rows(&ns, SCHEMAS),
+            self.side_rows(&ns, CLOSURES)
         )?;
         let stamp = [
             ledger.rows.clone(),
             episodes.rows.clone(),
             quotes.rows.clone(),
             schemas.clone(),
+            closures.clone(),
         ];
         let key = (ns.clone(), branch.to_string());
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
@@ -1571,11 +1727,40 @@ impl Store {
                 None => None,
                 Some((_, body)) => Some(Arc::new(schema::Schema::parse(&body)?)),
             };
+            // Closures: every committed row per fact, newest recorded first. Which one applies
+            // depends on the reader (see `Vis::valid_to`).
+            let mut ends: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
+            for b in closures.iter() {
+                let (commit, fid, episode) = (
+                    strings(b, "commit_id"),
+                    strings(b, "fact_id"),
+                    strings(b, "episode_id"),
+                );
+                let (end, at) = (timestamps(b, "valid_to"), timestamps(b, "recorded_at"));
+                for i in 0..b.num_rows() {
+                    if let Some(end) = end[i]
+                        && committed.contains(&commit[i])
+                    {
+                        let t = at[i].unwrap_or_default();
+                        ends.entry(fid[i].clone())
+                            .or_default()
+                            .push((t, end, episode[i].clone()));
+                    }
+                }
+            }
+            let closures = ends
+                .into_iter()
+                .map(|(f, mut rows)| {
+                    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+                    (f, rows.into_iter().map(|(_, end, ep)| (end, ep)).collect())
+                })
+                .collect();
             Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
                 acls,
                 quotes: quote_of,
                 schema,
+                closures,
             }))
         })
         .await??;
@@ -1583,31 +1768,28 @@ impl Store {
         Ok(vis)
     }
 
-    /// The scope's schema rows; none when the table predates schemas and no one evolved the scope.
-    async fn schema_rows(&self, ns: &str) -> Result<Arc<Vec<RecordBatch>>> {
+    /// A side table's rows (schemas, closures); none when the scope predates the table and no one
+    /// has evolved it with `ensure_scope` yet.
+    async fn side_rows(&self, ns: &str, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
         static NONE: std::sync::LazyLock<Arc<Vec<RecordBatch>>> =
             std::sync::LazyLock::new(Arc::default);
-        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), SCHEMAS.into());
-        let known = self
-            .cache
-            .entries
-            .lock()
-            .unwrap()
-            .contains_key(&format!("{ns}.{SCHEMAS}"));
+        let key = format!("{ns}.{name}");
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+        let known = self.cache.entries.lock().unwrap().contains_key(&key);
         if !known {
-            let checked = self.no_schemas_table.lock().unwrap().get(ns).copied();
+            let checked = self.no_side_table.lock().unwrap().get(&key).copied();
             if checked.is_some_and(|at| at.elapsed() < self.max_staleness) {
                 return Ok(NONE.clone());
             }
             if !self.catalog.table_exists(&ident).await? {
-                self.no_schemas_table
+                self.no_side_table
                     .lock()
                     .unwrap()
-                    .insert(ns.to_string(), Instant::now());
+                    .insert(key, Instant::now());
                 return Ok(NONE.clone());
             }
         }
-        Ok(self.rows(ns, SCHEMAS).await?.rows)
+        Ok(self.rows(ns, name).await?.rows)
     }
 
     /// The facts table's current data files, by file key (path plus delete files): the set of
@@ -2148,6 +2330,18 @@ fn episodes_schema() -> Result<Schema> {
         ("acl", true, PrimitiveType::String),
         // Entity ids the episode is about (comma-joined); older rows read it as empty.
         ("about", false, PrimitiveType::String),
+        // Null (rows written before it existed) reads as true.
+        ("index_text", false, PrimitiveType::Boolean),
+    ])
+}
+
+fn closures_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("fact_id", true, PrimitiveType::String),
+        ("valid_to", true, PrimitiveType::Timestamptz),
+        ("episode_id", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }
 
@@ -2745,6 +2939,18 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
             )
         })
         .collect()
+}
+
+pub(crate) fn optional_bools(b: &RecordBatch, col: &str) -> Vec<Option<bool>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(a) => {
+            let a = a.as_boolean();
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                .collect()
+        }
+    }
 }
 
 pub(crate) fn optional_f64(b: &RecordBatch, col: &str) -> Vec<Option<f64>> {

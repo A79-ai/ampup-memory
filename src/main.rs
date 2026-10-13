@@ -31,6 +31,17 @@ enum Cmd {
     },
     /// Record one episode (no facts)
     Ingest { scope: String, source: String, acl: String, body: String },
+    /// End a fact at a time; the reason is the closure's evidence, its own episode readable by `acl`
+    /// (readers who can't see it still see the fact as it was)
+    Close {
+        scope: String,
+        fact_id: String,
+        /// When the fact stopped being true (RFC 3339 or YYYY-MM-DD)
+        when: String,
+        acl: String,
+        #[arg(required = true, num_args = 1..)]
+        reason: Vec<String>,
+    },
     /// Every fact a reader can see, tab-separated: entity, predicate, value, fact id
     Get {
         scope: String,
@@ -265,6 +276,15 @@ async fn run(cmd: Cmd) -> Result<()> {
             let ep = Episode::new(&source, body.as_bytes(), &acl);
             store.commit(&scope, "cli", std::slice::from_ref(&ep), &[]).await?;
             println!("episode {}", ep.episode_id);
+        }
+        Cmd::Close { scope, fact_id, when, acl, reason } => {
+            let scope = Scope::parse(&scope)?;
+            let end = memstore::schema::parse_instant(&when)?;
+            let acl: Vec<&str> = acl.split(',').collect();
+            let body = format!("cli closure of {fact_id} at {when}: {}", reason.join(" "));
+            let ep = Episode::new("cli", body.as_bytes(), &acl);
+            let id = store.close_facts(&scope, memstore::MAIN, "cli", &[(fact_id.as_str(), end, &ep)]).await?;
+            println!("committed {id} (episode {})", ep.episode_id);
         }
         Cmd::Get { scope, user, groups } => {
             let groups: Vec<&str> = groups.iter().flat_map(|g| g.split(',')).collect();
