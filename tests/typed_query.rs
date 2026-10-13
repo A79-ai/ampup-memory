@@ -470,6 +470,43 @@ async fn queries_hold(store: &Store, scope: &Scope) {
     .await;
     assert_eq!(r["total"], 2, "{r}");
 
+    // Paging: the pages of a query, followed by their cursors, are exactly its full result.
+    for base in [
+        json!({"find": "facts", "type": "deal"}),
+        json!({"type": "deal", "order": [{"by": "amount", "dir": "desc"}]}),
+    ] {
+        let mut all = base.clone();
+        all["limit"] = json!(500);
+        let whole = q(store, scope, &ana, all).await;
+        let key = |v: &Value| match v.get("evidence") {
+            Some(e) => e["fact_id"].as_str().unwrap().to_string(),
+            None => v["id"].as_str().unwrap().to_string(),
+        };
+        let want: Vec<String> = whole["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(key)
+            .collect();
+        assert!(want.len() > 2, "{whole}");
+        assert_eq!(whole["cursor"], Value::Null);
+        let (mut got, mut cursor) = (vec![], Value::Null);
+        loop {
+            let mut page = base.clone();
+            page["limit"] = json!(2);
+            if !cursor.is_null() {
+                page["cursor"] = cursor.clone();
+            }
+            let r = q(store, scope, &ana, page).await;
+            got.extend(r["results"].as_array().unwrap().iter().map(key));
+            cursor = r["cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        assert_eq!(got, want, "{base}");
+    }
+
     // Mistakes come back as reasons.
     let session = store.pin(scope, MAIN).await.unwrap();
     for (bad, why) in [
@@ -492,6 +529,14 @@ async fn queries_hold(store: &Store, scope: &Scope) {
             "one hop",
         ),
         (json!({"metric": "win_rate"}), "no metric"),
+        (
+            json!({"type": "deal", "cursor": "2.0000000000000000"}),
+            "different query",
+        ),
+        (
+            json!({"find": "count", "type": "deal", "cursor": "2.x"}),
+            "cursor pages",
+        ),
         (
             json!({"metric": "pipeline_by_stage", "select": ["x"]}),
             "a metric query takes",

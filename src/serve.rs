@@ -824,7 +824,7 @@ group_by (an attribute, or one hop such as \"about.stage\") and metrics ([\"coun
 attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
 optionally with extra where clauses, time, group_by or limit. order (\"relevance\", \"time\", \
 \"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
-limit. Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
+limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
 Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \
 {\"attr\": \"amount\", \"gte\": 50000}], \"select\": [\"stage\", \"amount\", \"owner.name\"]}.";
 

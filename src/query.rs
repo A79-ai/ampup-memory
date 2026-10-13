@@ -132,9 +132,27 @@ pub struct Query {
     pub order: Option<Order>,
     pub evidence: bool,
     pub limit: usize,
+    /// Where this page starts (from `cursor`): results are in a total order (ties broken by
+    /// id), so the next page is the next slice of the same ordering.
+    pub offset: usize,
+    /// The query without `cursor` and `limit`, hashed: a cursor only continues its own query.
+    pub fingerprint: String,
 }
 
 impl Query {
+    /// This page of `items` (already in the query's order), and the cursor for the next one.
+    pub fn page<T>(&self, items: Vec<T>) -> (Vec<T>, Option<String>) {
+        let total = items.len();
+        let page: Vec<T> = items
+            .into_iter()
+            .skip(self.offset)
+            .take(self.limit)
+            .collect();
+        let end = self.offset + self.limit;
+        let next = (end < total).then(|| format!("{end}.{}", self.fingerprint));
+        (page, next)
+    }
+
     /// Parse a query; `now` (µs) resolves `"now"` and relative times.
     pub fn parse(v: &Value, now: i64) -> Result<Query> {
         let Some(o) = v.as_object() else {
@@ -142,7 +160,7 @@ impl Query {
         };
         const KEYS: &[&str] = &[
             "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
-            "metrics", "order", "include", "limit",
+            "metrics", "order", "include", "limit", "cursor",
         ];
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return bad(format!(
@@ -263,6 +281,34 @@ impl Query {
                 _ => return bad("limit is a positive integer"),
             },
         };
+        let fingerprint = {
+            use sha2::Digest;
+            let mut rest = o.clone();
+            rest.remove("cursor");
+            rest.remove("limit");
+            let h = sha2::Sha256::digest(Value::Object(rest).to_string().as_bytes());
+            h.iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let offset = match o.get("cursor") {
+            None | Some(Value::Null) => 0,
+            Some(c) => {
+                if !matches!(find, Find::Entities | Find::Facts | Find::Changes) {
+                    return bad("cursor pages entities, facts and changes");
+                }
+                let parsed = c
+                    .as_str()
+                    .and_then(|c| c.split_once('.'))
+                    .and_then(|(n, fp)| Some((n.parse::<usize>().ok()?, fp)));
+                match parsed {
+                    Some((n, fp)) if fp == fingerprint => n,
+                    Some(_) => return bad("cursor belongs to a different query"),
+                    None => return bad("cursor is the value a previous page returned"),
+                }
+            }
+        };
         Ok(Query {
             find,
             ty: o.get("type").and_then(Value::as_str).map(String::from),
@@ -282,6 +328,8 @@ impl Query {
             order,
             evidence: !include.is_empty(),
             limit,
+            offset,
+            fingerprint,
         })
     }
 }
@@ -1268,8 +1316,8 @@ impl Exec<'_> {
             None => (self.select(q, 0).await?, None),
         };
         let total = ids.len();
-        let mut ordered = self.order(q, ids, scores.as_ref()).await?;
-        ordered.truncate(q.limit);
+        let ordered = self.order(q, ids, scores.as_ref()).await?;
+        let (ordered, next) = q.page(ordered);
         let mut cards = self.cards(&ordered, q).await?;
         if let Some(s) = &scores {
             for c in &mut cards {
@@ -1278,7 +1326,7 @@ impl Exec<'_> {
                 }
             }
         }
-        Ok(json!({"find": "entities", "total": total, "results": cards}))
+        Ok(json!({"find": "entities", "total": total, "results": cards, "cursor": next}))
     }
 
     async fn facts(&self, q: &Query) -> Result<Value> {
@@ -1372,7 +1420,7 @@ impl Exec<'_> {
             }
         };
         let total = out.len();
-        out.truncate(q.limit);
+        let (out, next) = q.page(out);
         let results: Vec<Value> = out
             .into_iter()
             .map(|(f, score)| {
@@ -1386,7 +1434,7 @@ impl Exec<'_> {
                 v
             })
             .collect();
-        Ok(json!({"find": "facts", "total": total, "results": results}))
+        Ok(json!({"find": "facts", "total": total, "results": results, "cursor": next}))
     }
 
     async fn count(&self, q: &Query) -> Result<Value> {
@@ -1604,9 +1652,9 @@ impl Exec<'_> {
         }
         out.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
         let total = out.len();
-        out.truncate(q.limit);
+        let (out, next) = q.page(out);
         Ok(
-            json!({"find": "changes", "total": total, "results": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}),
+            json!({"find": "changes", "total": total, "cursor": next, "results": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}),
         )
     }
 }
