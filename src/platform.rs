@@ -201,6 +201,12 @@ pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
     Ok(Arc::new(catalog))
 }
 
+/// A Google access token for the caller (gcloud's application default credentials, or the
+/// metadata server on Cloud Run and GKE).
+pub fn google_token() -> Result<String> {
+    gcp_token()
+}
+
 // ponytail: shells out to gcloud and never refreshes (1h token). Swap for workload identity
 // via the metadata server when the engine runs on GKE/Cloud Run.
 fn gcp_token() -> Result<String> {

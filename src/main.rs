@@ -20,6 +20,8 @@ const USAGE: &str = "usage: memstore smoke <scope>
        memstore maintain <scope> [keep]   (expire all but the last `keep` Iceberg snapshots)
        memstore check <name> ...   (M7 checks: concurrent, pinning, crash, model, skew, freshness, index-equivalence, source-acl, throughput)
        memstore verify-corpus <dir>   (every fact and gold answer cites an existing episode)
+       memstore dataset list | get <name>[@version] [dir] | put <name> <dir> [version] [description]
+                (datasets in GCS under MEMSTORE_DATASETS; get fetches what is missing and checks hashes)
 scope = org | team:<id> | user:<id>; platform from MEMSTORE_PLATFORM (see README)";
 
 fn main() -> Result<()> {
@@ -52,6 +54,33 @@ async fn cli() -> Result<()> {
         let v = memstore::search::embed_text(&text.join(" ")).await?;
         println!("{} dims, first {:?}", v.len(), &v[..3.min(v.len())]);
         return Ok(());
+    }
+    // Datasets live in GCS and need no catalog either.
+    match args.as_slice() {
+        ["dataset", "list"] => {
+            for (name, latest) in memstore::dataset::list().await? {
+                println!("{name}\t{latest}");
+            }
+            return Ok(());
+        }
+        ["dataset", "get", spec, rest @ ..] => {
+            let name = spec.split('@').next().unwrap_or(spec);
+            let default = format!("claude_corpora/{name}");
+            let dir = rest.first().copied().unwrap_or(&default);
+            let (fetched, kept) = memstore::dataset::get(spec, std::path::Path::new(dir)).await?;
+            println!("{spec} -> {dir}: {fetched} fetched, {kept} already there");
+            return Ok(());
+        }
+        ["dataset", "put", name, dir, rest @ ..] => {
+            let version = rest.first().map_or_else(
+                || chrono::Utc::now().format("%Y%m%d-%H%M").to_string(),
+                |v| v.to_string(),
+            );
+            let n = memstore::dataset::put(name, std::path::Path::new(dir), &version, rest.get(1).copied().unwrap_or("")).await?;
+            println!("{name}@{version}: {n} files");
+            return Ok(());
+        }
+        _ => {}
     }
     let catalog = platform::catalog_from_env().await?;
     let store = Store::new(catalog.clone());
