@@ -6,6 +6,7 @@
 pub mod checks;
 pub mod corpus;
 pub mod dataset;
+pub mod embed;
 pub mod passages;
 pub mod platform;
 pub mod query;

@@ -30,7 +30,12 @@ enum Cmd {
         value: String,
     },
     /// Record one episode (no facts)
-    Ingest { scope: String, source: String, acl: String, body: String },
+    Ingest {
+        scope: String,
+        source: String,
+        acl: String,
+        body: String,
+    },
     /// End a fact at a time; the reason is the closure's evidence, its own episode readable by `acl`
     /// (readers who can't see it still see the fact as it was)
     Close {
@@ -58,7 +63,11 @@ enum Cmd {
         gap_ms: u64,
     },
     /// Generate a synthetic corpus with gold questions (`-` only counts and hashes)
-    Gen { seed: u64, episodes: usize, dir: String },
+    Gen {
+        seed: u64,
+        episodes: usize,
+        dir: String,
+    },
     /// Every fact and gold answer in a corpus cites an existing episode
     VerifyCorpus { dir: PathBuf },
     /// Load a corpus directory (episodes.jsonl, facts.jsonl)
@@ -84,7 +93,11 @@ enum Cmd {
     #[command(subcommand)]
     Schema(SchemaCmd),
     /// Run a typed query (JSON, or @file)
-    Query { scope: String, user: String, query: String },
+    Query {
+        scope: String,
+        user: String,
+        query: String,
+    },
     /// Text search over facts
     Search {
         scope: String,
@@ -186,11 +199,24 @@ enum CheckCmd {
     /// A pinned session's reads don't change while writers commit
     Pinning { scope: String, writes: usize },
     /// Seeded crashes before the ledger append leave nothing visible
-    Crash { scope: String, crashes: usize, seed: u64 },
+    Crash {
+        scope: String,
+        crashes: usize,
+        seed: u64,
+    },
     /// Random branch and merge sequences match an in-memory model
-    Model { sequences: usize, ops: usize, seed: u64 },
+    Model {
+        sequences: usize,
+        ops: usize,
+        seed: u64,
+    },
     /// Writers with skewed clocks keep recorded time increasing along the ledger
-    Skew { scope: String, writers: usize, commits: usize, skew_secs: u64 },
+    Skew {
+        scope: String,
+        writers: usize,
+        commits: usize,
+        skew_secs: u64,
+    },
     /// A write becomes visible to another warm reader within NFR-3's 5 minutes
     Freshness { scope: String, samples: usize },
     /// Commits per second and facts per second
@@ -203,9 +229,18 @@ enum CheckCmd {
         shared: bool,
     },
     /// An index updated batch by batch equals a full rebuild
-    IndexEquivalence { scope: String, batches: usize, per_batch: usize, seed: u64 },
+    IndexEquivalence {
+        scope: String,
+        batches: usize,
+        per_batch: usize,
+        seed: u64,
+    },
     /// Sampled facts are visible exactly to the principals that may see their sources
-    SourceAcl { dir: PathBuf, sample: usize, seed: u64 },
+    SourceAcl {
+        dir: PathBuf,
+        sample: usize,
+        seed: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -233,7 +268,11 @@ async fn run(cmd: Cmd) -> Result<()> {
             println!("{}", corpus::verify(dir)?);
             return Ok(());
         }
-        Cmd::Gen { seed, episodes, dir } => {
+        Cmd::Gen {
+            seed,
+            episodes,
+            dir,
+        } => {
             let dir = (dir != "-").then(|| std::path::Path::new(dir));
             let m = corpus::write(*seed, *episodes, dir)?;
             println!("{}", serde_json::to_string_pretty(&m)?);
@@ -242,7 +281,12 @@ async fn run(cmd: Cmd) -> Result<()> {
         // Fetches the model into MEMSTORE_MODEL_DIR when building an image.
         Cmd::Embed { text } => {
             let v = memstore::search::embed_text(&text.join(" ")).await?;
-            println!("{} dims, first {:?}", v.len(), &v[..3.min(v.len())]);
+            println!(
+                "{}: {} dims, first {:?}",
+                memstore::embed::provider().describe(),
+                v.len(),
+                &v[..3.min(v.len())]
+            );
             return Ok(());
         }
         Cmd::Schema(SchemaCmd::List) => {
@@ -258,7 +302,13 @@ async fn run(cmd: Cmd) -> Result<()> {
     let store = Store::new(catalog.clone());
     match cmd {
         Cmd::Smoke { scope } => println!("{}", smoke(&store, &Scope::parse(&scope)?).await?),
-        Cmd::Put { scope, acl, entity, predicate, value } => {
+        Cmd::Put {
+            scope,
+            acl,
+            entity,
+            predicate,
+            value,
+        } => {
             // A claim is recorded as its own episode, so the fact has an access set (D-6, D-8).
             let scope = Scope::parse(&scope)?;
             store.ensure_scope(&scope).await?;
@@ -269,31 +319,59 @@ async fn run(cmd: Cmd) -> Result<()> {
             let id = store.commit(&scope, "cli", &[ep], &[fact]).await?;
             println!("committed {id}");
         }
-        Cmd::Ingest { scope, source, acl, body } => {
+        Cmd::Ingest {
+            scope,
+            source,
+            acl,
+            body,
+        } => {
             let scope = Scope::parse(&scope)?;
             store.ensure_scope(&scope).await?;
             let acl: Vec<&str> = acl.split(',').collect();
             let ep = Episode::new(&source, body.as_bytes(), &acl);
-            store.commit(&scope, "cli", std::slice::from_ref(&ep), &[]).await?;
+            store
+                .commit(&scope, "cli", std::slice::from_ref(&ep), &[])
+                .await?;
             println!("episode {}", ep.episode_id);
         }
-        Cmd::Close { scope, fact_id, when, acl, reason } => {
+        Cmd::Close {
+            scope,
+            fact_id,
+            when,
+            acl,
+            reason,
+        } => {
             let scope = Scope::parse(&scope)?;
             let end = memstore::schema::parse_instant(&when)?;
             let acl: Vec<&str> = acl.split(',').collect();
             let body = format!("cli closure of {fact_id} at {when}: {}", reason.join(" "));
             let ep = Episode::new("cli", body.as_bytes(), &acl);
-            let id = store.close_facts(&scope, memstore::MAIN, "cli", &[(fact_id.as_str(), end, &ep)]).await?;
+            let id = store
+                .close_facts(
+                    &scope,
+                    memstore::MAIN,
+                    "cli",
+                    &[(fact_id.as_str(), end, &ep)],
+                )
+                .await?;
             println!("committed {id} (episode {})", ep.episode_id);
         }
-        Cmd::Get { scope, user, groups } => {
+        Cmd::Get {
+            scope,
+            user,
+            groups,
+        } => {
             let groups: Vec<&str> = groups.iter().flat_map(|g| g.split(',')).collect();
             let who = Principal::new(&user, &groups);
             for f in store.read(&Scope::parse(&scope)?, &who, None).await? {
                 println!("{}\t{}\t{}\t{}", f.entity, f.predicate, f.value, f.fact_id);
             }
         }
-        Cmd::Bench { scope, reads, gap_ms } => bench(&store, &Scope::parse(&scope)?, reads, gap_ms).await?,
+        Cmd::Bench {
+            scope,
+            reads,
+            gap_ms,
+        } => bench(&store, &Scope::parse(&scope)?, reads, gap_ms).await?,
         Cmd::Maintain { scope, keep } => {
             for (table, before, after) in store.maintain(&Scope::parse(&scope)?, keep).await? {
                 println!("{table}: {before} -> {after} snapshots");
@@ -305,10 +383,20 @@ async fn run(cmd: Cmd) -> Result<()> {
                 None => println!("{scope} has no schema (untyped)"),
             }
         }
-        Cmd::Schema(SchemaCmd::Set { scope, schema, branch, breaking }) => {
+        Cmd::Schema(SchemaCmd::Set {
+            scope,
+            schema,
+            branch,
+            breaking,
+        }) => {
             let s = memstore::schema::Schema::load(&schema)?;
-            let id = store.set_schema(&Scope::parse(&scope)?, &branch, "cli", &s, breaking).await?;
-            println!("{scope} on {branch} now uses schema {} v{} (commit {id})", s.name, s.version);
+            let id = store
+                .set_schema(&Scope::parse(&scope)?, &branch, "cli", &s, breaking)
+                .await?;
+            println!(
+                "{scope} on {branch} now uses schema {} v{} (commit {id})",
+                s.name, s.version
+            );
         }
         Cmd::Query { scope, user, query } => {
             let text = match query.strip_prefix('@') {
@@ -318,7 +406,8 @@ async fn run(cmd: Cmd) -> Result<()> {
             let ir: serde_json::Value = serde_json::from_str(&text)?;
             let session = store.pin(&Scope::parse(&scope)?, memstore::MAIN).await?;
             let t = std::time::Instant::now();
-            let answer = memstore::query::run_json(&store, &session, &principal(&user), &ir).await?;
+            let answer =
+                memstore::query::run_json(&store, &session, &principal(&user), &ir).await?;
             println!("{}", serde_json::to_string_pretty(&answer)?);
             eprintln!("{} ms", t.elapsed().as_millis());
         }
@@ -326,7 +415,10 @@ async fn run(cmd: Cmd) -> Result<()> {
             let scope = Scope::parse(&scope)?;
             let t = std::time::Instant::now();
             let (rows, files) = memstore::search::update(&store, &scope).await?;
-            println!("indexed {rows} rows from {files} new data files in {:.1}s", t.elapsed().as_secs_f64());
+            println!(
+                "indexed {rows} rows from {files} new data files in {:.1}s",
+                t.elapsed().as_secs_f64()
+            );
             let t = std::time::Instant::now();
             let (passages, files) = memstore::passages::update(&store, &scope).await?;
             println!(
@@ -334,7 +426,11 @@ async fn run(cmd: Cmd) -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
         }
-        Cmd::Serve { scope, port, groups } => {
+        Cmd::Serve {
+            scope,
+            port,
+            groups,
+        } => {
             let groups = groups.map_or(vec![], |g| memstore::split_list(&g));
             memstore::serve::serve(port, Scope::parse(&scope)?, groups).await?;
         }
@@ -366,10 +462,22 @@ async fn run(cmd: Cmd) -> Result<()> {
             println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
         }
         Cmd::BackfillQuotes { scope, redo } => {
-            println!("{}", store.backfill_quotes(&Scope::parse(&scope)?, "backfill", redo).await?);
+            println!(
+                "{}",
+                store
+                    .backfill_quotes(&Scope::parse(&scope)?, "backfill", redo)
+                    .await?
+            );
         }
-        Cmd::Load { dir, episodes_per_commit, only } => {
-            println!("{}", corpus::load(&store, &dir, episodes_per_commit, only.as_deref()).await?);
+        Cmd::Load {
+            dir,
+            episodes_per_commit,
+            only,
+        } => {
+            println!(
+                "{}",
+                corpus::load(&store, &dir, episodes_per_commit, only.as_deref()).await?
+            );
         }
         Cmd::Eval { dir, scope, warm } => {
             let scope = scope.as_deref().filter(|s| *s != "all");
@@ -382,7 +490,11 @@ async fn run(cmd: Cmd) -> Result<()> {
             anyhow::ensure!(wrong == 0, "{wrong} gold questions answered wrong");
         }
         Cmd::Check(c) => println!("{}", check(c, catalog, &store).await?),
-        Cmd::VerifyCorpus { .. } | Cmd::Gen { .. } | Cmd::Embed { .. } | Cmd::Dataset(_) | Cmd::Schema(SchemaCmd::List) => {
+        Cmd::VerifyCorpus { .. }
+        | Cmd::Gen { .. }
+        | Cmd::Embed { .. }
+        | Cmd::Dataset(_)
+        | Cmd::Schema(SchemaCmd::List) => {
             unreachable!("handled before the catalog")
         }
     }
@@ -398,12 +510,24 @@ async fn dataset(d: &DatasetCmd) -> Result<()> {
         }
         DatasetCmd::Get { spec, dir } => {
             let name = spec.split('@').next().unwrap_or(spec);
-            let dir = dir.clone().unwrap_or_else(|| PathBuf::from(format!("claude_corpora/{name}")));
+            let dir = dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(format!("claude_corpora/{name}")));
             let (fetched, kept) = memstore::dataset::get(spec, &dir).await?;
-            println!("{spec} -> {}: {fetched} fetched, {kept} already there", dir.display());
+            println!(
+                "{spec} -> {}: {fetched} fetched, {kept} already there",
+                dir.display()
+            );
         }
-        DatasetCmd::Put { name, dir, version, description } => {
-            let version = version.clone().unwrap_or_else(|| chrono::Utc::now().format("%Y%m%d-%H%M").to_string());
+        DatasetCmd::Put {
+            name,
+            dir,
+            version,
+            description,
+        } => {
+            let version = version
+                .clone()
+                .unwrap_or_else(|| chrono::Utc::now().format("%Y%m%d-%H%M").to_string());
             let n = memstore::dataset::put(name, dir, &version, description).await?;
             println!("{name}@{version}: {n} files");
         }
@@ -411,31 +535,79 @@ async fn dataset(d: &DatasetCmd) -> Result<()> {
     Ok(())
 }
 
-async fn check(c: CheckCmd, catalog: std::sync::Arc<dyn iceberg::Catalog>, store: &Store) -> Result<String> {
+async fn check(
+    c: CheckCmd,
+    catalog: std::sync::Arc<dyn iceberg::Catalog>,
+    store: &Store,
+) -> Result<String> {
     use memstore::checks;
     Ok(match c {
-        CheckCmd::Concurrent { scope, writers, commits, shared } => {
-            checks::concurrent_commits(catalog, &Scope::parse(&scope)?, writers, commits, shared).await?
+        CheckCmd::Concurrent {
+            scope,
+            writers,
+            commits,
+            shared,
+        } => {
+            checks::concurrent_commits(catalog, &Scope::parse(&scope)?, writers, commits, shared)
+                .await?
         }
-        CheckCmd::Pinning { scope, writes } => checks::snapshot_pinning(store, &Scope::parse(&scope)?, writes).await?,
-        CheckCmd::Crash { scope, crashes, seed } => {
-            checks::crash_atomicity(store, &Scope::parse(&scope)?, crashes, seed).await?
+        CheckCmd::Pinning { scope, writes } => {
+            checks::snapshot_pinning(store, &Scope::parse(&scope)?, writes).await?
         }
-        CheckCmd::Model { sequences, ops, seed } => checks::branch_model(store, sequences, ops, seed).await?,
-        CheckCmd::Skew { scope, writers, commits, skew_secs } => {
+        CheckCmd::Crash {
+            scope,
+            crashes,
+            seed,
+        } => checks::crash_atomicity(store, &Scope::parse(&scope)?, crashes, seed).await?,
+        CheckCmd::Model {
+            sequences,
+            ops,
+            seed,
+        } => checks::branch_model(store, sequences, ops, seed).await?,
+        CheckCmd::Skew {
+            scope,
+            writers,
+            commits,
+            skew_secs,
+        } => {
             let skew = std::time::Duration::from_secs(skew_secs);
             checks::clock_skew(catalog, &Scope::parse(&scope)?, writers, commits, skew).await?
         }
         CheckCmd::Freshness { scope, samples } => {
             let (p50, p95) = checks::freshness(catalog, &Scope::parse(&scope)?, samples).await?;
-            anyhow::ensure!(p95 < 300_000.0, "freshness p95 {p95:.0} ms over NFR-3 (5 min)");
-            format!("ok: write visible to another warm reader p50 {p50:.0} ms, p95 {p95:.0} ms (NFR-3: 5 min)")
+            anyhow::ensure!(
+                p95 < 300_000.0,
+                "freshness p95 {p95:.0} ms over NFR-3 (5 min)"
+            );
+            format!(
+                "ok: write visible to another warm reader p50 {p50:.0} ms, p95 {p95:.0} ms (NFR-3: 5 min)"
+            )
         }
-        CheckCmd::Throughput { scope, writers, commits, facts, shared } => {
-            checks::throughput(catalog, &Scope::parse(&scope)?, writers, commits, facts, shared).await?
+        CheckCmd::Throughput {
+            scope,
+            writers,
+            commits,
+            facts,
+            shared,
+        } => {
+            checks::throughput(
+                catalog,
+                &Scope::parse(&scope)?,
+                writers,
+                commits,
+                facts,
+                shared,
+            )
+            .await?
         }
-        CheckCmd::IndexEquivalence { scope, batches, per_batch, seed } => {
-            checks::index_equivalence(catalog, &Scope::parse(&scope)?, batches, per_batch, seed).await?
+        CheckCmd::IndexEquivalence {
+            scope,
+            batches,
+            per_batch,
+            seed,
+        } => {
+            checks::index_equivalence(catalog, &Scope::parse(&scope)?, batches, per_batch, seed)
+                .await?
         }
         CheckCmd::SourceAcl { dir, sample, seed } => {
             let only = corpus::scope_filter(&dir, Some("questions"))?.unwrap_or_default();
@@ -467,16 +639,27 @@ async fn bench(store: &Store, scope: &Scope, n: usize, gap: u64) -> Result<()> {
     let mut wrote = vec![];
     let mut fact = None;
     for _ in 0..3 {
-        let ep = Episode::new("bench", format!("bench probe {:?}", std::time::SystemTime::now()).as_bytes(), &["*"]);
+        let ep = Episode::new(
+            "bench",
+            format!("bench probe {:?}", std::time::SystemTime::now()).as_bytes(),
+            &["*"],
+        );
         let f = Fact::new("bench", "probe", "x").from_episodes(&[&ep]);
         let t = std::time::Instant::now();
-        writer.commit(scope, "bench", &[ep], std::slice::from_ref(&f)).await?;
+        writer
+            .commit(scope, "bench", &[ep], std::slice::from_ref(&f))
+            .await?;
         wrote.push(t.elapsed().as_millis());
         fact = Some(f);
     }
     let fact = fact.unwrap();
     let t = std::time::Instant::now();
-    while !store.read(scope, &who, None).await?.iter().any(|f| f.fact_id == fact.fact_id) {
+    while !store
+        .read(scope, &who, None)
+        .await?
+        .iter()
+        .any(|f| f.fact_id == fact.fact_id)
+    {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     println!(
@@ -489,7 +672,11 @@ async fn bench(store: &Store, scope: &Scope, n: usize, gap: u64) -> Result<()> {
 /// One warm process for many searches (benchmarks): each input line is
 /// {"id", "scope", "query", "k", "snippet_chars"?, "snippet_episodes"?}; each output line has the
 /// hits, the best-matching passage of the top distinct source episodes, and the time.
-async fn search_batch(store: &Store, input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+async fn search_batch(
+    store: &Store,
+    input: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<()> {
     use std::io::{BufRead, Write};
     let who = Principal::new("eval", &["acme"]);
     let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
@@ -525,7 +712,8 @@ async fn search_batch(store: &Store, input: &std::path::Path, output: &std::path
                     continue;
                 }
                 if let Some(b) = store.episode_body(&scope, &who, src).await? {
-                    let text = memstore::serve::best_window(&String::from_utf8_lossy(&b), query, chars);
+                    let text =
+                        memstore::serve::best_window(&String::from_utf8_lossy(&b), query, chars);
                     snippets.insert(src.clone(), serde_json::json!(text));
                 }
             }

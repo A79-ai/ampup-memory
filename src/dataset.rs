@@ -36,7 +36,9 @@ struct Root {
 
 fn root() -> Result<Root> {
     let r = std::env::var("MEMSTORE_DATASETS").unwrap_or_else(|_| DEFAULT_ROOT.into());
-    let rest = r.strip_prefix("gs://").context("MEMSTORE_DATASETS must be gs://bucket/prefix")?;
+    let rest = r
+        .strip_prefix("gs://")
+        .context("MEMSTORE_DATASETS must be gs://bucket/prefix")?;
     let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
     Ok(Root {
         bucket: bucket.into(),
@@ -55,7 +57,9 @@ fn object(r: &Root, rel: &str) -> String {
 fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -75,7 +79,13 @@ async fn fetch(client: &reqwest::Client, r: &Root, rel: &str) -> Result<Option<b
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    ensure!(resp.status().is_success(), "GET gs://{}/{}: {}", r.bucket, object(r, rel), resp.status());
+    ensure!(
+        resp.status().is_success(),
+        "GET gs://{}/{}: {}",
+        r.bucket,
+        object(r, rel),
+        resp.status()
+    );
     Ok(Some(resp.bytes().await?))
 }
 
@@ -91,12 +101,21 @@ async fn store(client: &reqwest::Client, r: &Root, rel: &str, body: Vec<u8>) -> 
         .body(body)
         .send()
         .await?;
-    ensure!(resp.status().is_success(), "upload gs://{}/{}: {}", r.bucket, object(r, rel), resp.status());
+    ensure!(
+        resp.status().is_success(),
+        "upload gs://{}/{}: {}",
+        r.bucket,
+        object(r, rel),
+        resp.status()
+    );
     Ok(())
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -115,7 +134,11 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 pub async fn list() -> Result<Vec<(String, String)>> {
     let r = root()?;
     let client = reqwest::Client::new();
-    let prefix = if r.prefix.is_empty() { String::new() } else { format!("{}/", r.prefix) };
+    let prefix = if r.prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", r.prefix)
+    };
     let url = format!(
         "https://storage.googleapis.com/storage/v1/b/{}/o?prefix={}&delimiter=%2F",
         r.bucket,
@@ -131,9 +154,17 @@ pub async fn list() -> Result<Vec<(String, String)>> {
         .await?;
     let mut out = vec![];
     for p in v["prefixes"].as_array().into_iter().flatten() {
-        let name = p.as_str().unwrap_or_default().trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        let name = p
+            .as_str()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
         let latest = fetch(&client, &r, &format!("{name}/LATEST")).await?;
-        let latest = latest.map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default();
+        let latest = latest
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .unwrap_or_default();
         out.push((name.to_string(), latest));
     }
     Ok(out)
@@ -150,7 +181,10 @@ pub async fn get(spec: &str, dir: &Path) -> Result<(usize, usize)> {
             let latest = fetch(&client, &r, &format!("{spec}/LATEST"))
                 .await?
                 .with_context(|| format!("no dataset {spec:?} (try `memstore dataset list`)"))?;
-            (spec.to_string(), String::from_utf8_lossy(&latest).trim().to_string())
+            (
+                spec.to_string(),
+                String::from_utf8_lossy(&latest).trim().to_string(),
+            )
         }
     };
     let m: Manifest = serde_json::from_slice(
@@ -180,7 +214,10 @@ pub async fn get(spec: &str, dir: &Path) -> Result<(usize, usize)> {
             .await?
             .with_context(|| format!("missing file {} in {name}@{version}", f.path))?;
         if sha256(&body) != f.sha256 {
-            bail!("{} from {name}@{version} does not match its manifest hash", f.path);
+            bail!(
+                "{} from {name}@{version} does not match its manifest hash",
+                f.path
+            );
         }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
@@ -202,12 +239,33 @@ pub async fn put(name: &str, dir: &Path, version: &str, description: &str) -> Re
     for p in &paths {
         let body = std::fs::read(dir.join(p))?;
         let path = p.to_string_lossy().replace('\\', "/");
-        files.push(Entry { path: path.clone(), size: body.len() as u64, sha256: sha256(&body) });
+        files.push(Entry {
+            path: path.clone(),
+            size: body.len() as u64,
+            sha256: sha256(&body),
+        });
         store(&client, &r, &format!("{name}/{version}/files/{path}"), body).await?;
     }
-    let m = Manifest { name: name.into(), version: version.into(), description: description.into(), files };
-    store(&client, &r, &format!("{name}/{version}/manifest.json"), serde_json::to_vec_pretty(&m)?).await?;
-    store(&client, &r, &format!("{name}/LATEST"), version.as_bytes().to_vec()).await?;
+    let m = Manifest {
+        name: name.into(),
+        version: version.into(),
+        description: description.into(),
+        files,
+    };
+    store(
+        &client,
+        &r,
+        &format!("{name}/{version}/manifest.json"),
+        serde_json::to_vec_pretty(&m)?,
+    )
+    .await?;
+    store(
+        &client,
+        &r,
+        &format!("{name}/LATEST"),
+        version.as_bytes().to_vec(),
+    )
+    .await?;
     Ok(m.files.len())
 }
 
@@ -216,7 +274,10 @@ mod tests {
     use std::path::{Component, Path};
 
     fn inside(p: &str) -> bool {
-        !p.is_empty() && Path::new(p).components().all(|c| matches!(c, Component::Normal(_)))
+        !p.is_empty()
+            && Path::new(p)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
     }
 
     #[test]
