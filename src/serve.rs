@@ -333,6 +333,7 @@ async fn refresh(state: &State) -> Result<()> {
     }
     let store = Store::new(platform::catalog_from_env().await?);
     search::update(&store, &state.scope).await?;
+    crate::passages::update(&store, &state.scope).await?;
     *state.store.write().unwrap() = Arc::new(store);
     Ok(())
 }
@@ -813,7 +814,7 @@ fn answer_model() -> Option<String> {
 
 /// How to write a query, for the `query_memory` description. The schema's own types follow it.
 const QUERY_GUIDE: &str = "Query the memory with filters over typed entities. A query is a JSON object: \
-find (entities | facts | count | changes | schema; default entities), type (an entity type below), \
+find (entities | facts | count | changes | passages | schema; default entities), type (an entity type below), \
 id (an id or list), match ({\"name\": text}: resolve a name or alias), where (a list of clauses that \
 all hold: {\"attr\": a, op: value} with op one of eq ne in gt gte lt lte between exists missing \
 contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query} follows a \
@@ -822,7 +823,9 @@ reference; {\"rel_from\": a, \"from\": query} finds what another entity points a
 text (rank by keyword and meaning), select (attributes; \"owner.name\" follows a reference), \
 group_by and metrics ([\"count\", {\"sum\": attr}]) for find count, order (\"relevance\", \"time\", \
 \"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
-limit. Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
+limit. find passages returns chunks of source text (emails, notes, call summaries) ranked by text \
+and narrowed by about (an id, ids, or a query whose entities the source must be about) and evidence \
+({\"source\": [\"email\"], \"occurred\": {\"gte\": date}}). Under now and as_of, a newer value of a one-valued attribute replaces the older one. \
 Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \
 {\"attr\": \"amount\", \"gte\": 50000}], \"select\": [\"stage\", \"amount\", \"owner.name\"]}.";
 

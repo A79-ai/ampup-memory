@@ -62,6 +62,9 @@ pub struct GenEpisode {
     /// `org`, `team:<id>` or `user:<id>`.
     pub scope: String,
     pub acl: Vec<String>,
+    /// Entity ids the episode is about; absent in generated corpora and older exports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub about: Vec<String>,
     pub body: String,
 }
 
@@ -182,6 +185,7 @@ impl State<'_> {
             occurred_at: self.t,
             scope: scope.into(),
             acl: acl.to_vec(),
+            about: vec![],
             body,
         }))?;
         Ok(id)
@@ -789,6 +793,7 @@ pub async fn load(
                     source: e.source.clone(),
                     occurred_at: e.occurred_at,
                     acl: e.acl.clone(),
+                    about: e.about.clone(),
                     body: e.body.clone().into_bytes(),
                 })
                 .collect();
