@@ -821,13 +821,16 @@ contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query}
 reference; {\"rel_from\": a, \"from\": query} finds what another entity points at; {\"any\": [...]}; \
 {\"not\": clause}), time (\"now\" default, \"all\", {\"as_of\": date}, {\"between\": [from, to]}), \
 text (rank by keyword and meaning), select (attributes; \"owner.name\" follows a reference), \
-group_by and metrics ([\"count\", {\"sum\": attr}]) for find count, order (\"relevance\", \"time\", \
+group_by (an attribute, a dotted path like \"owner.name\", or a list of them) and metrics ([\"count\", {\"sum\": attr}]) for find count, order (\"relevance\", \"time\", \
 \"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
 limit. find passages returns chunks of source text (emails, notes, call summaries) ranked by text \
 and narrowed by about (an id, ids, or a query whose entities the source must be about) and evidence \
 ({\"source\": [\"email\"], \"occurred\": {\"gte\": date}}). Under now and as_of, a newer value of a one-valued attribute replaces the older one, and a value \
-can also end with no replacement (it is then absent under now; find changes with time between reports it as \
-\"ended\", and as_of an earlier date shows it with its valid_to). \
+can also end with no replacement (it is then absent under now; find changes reports it as \"ended\", and \
+as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} or \"all\". \
+Which to use: records, their history, relations and counts come from entities, facts, count and changes; what \
+someone said or wrote (objections, commitments, concerns, exact wording) comes from find passages. A question \
+about a named deal or account often needs both: find the record, then passages about it. \
 Example: {\"type\": \"deal\", \"where\": [{\"attr\": \"stage\", \"in\": [\"proposal\"]}, \
 {\"attr\": \"amount\", \"gte\": 50000}], \"select\": [\"stage\", \"amount\", \"owner.name\"]}.";
 
