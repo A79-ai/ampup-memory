@@ -161,7 +161,16 @@ pub async fn get(spec: &str, dir: &Path) -> Result<(usize, usize)> {
     std::fs::create_dir_all(dir)?;
     let (mut fetched, mut kept) = (0, 0);
     for f in &m.files {
-        ensure!(!f.path.contains(".."), "manifest path {:?} leaves the dataset", f.path);
+        // Only plain relative parts: no root, drive, `..` or `.`, so a manifest cannot write
+        // outside `dir`.
+        ensure!(
+            !f.path.is_empty()
+                && Path::new(&f.path)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "manifest path {:?} leaves the dataset",
+            f.path
+        );
         let dest = dir.join(&f.path);
         if std::fs::read(&dest).is_ok_and(|b| b.len() as u64 == f.size && sha256(&b) == f.sha256) {
             kept += 1;
@@ -200,4 +209,23 @@ pub async fn put(name: &str, dir: &Path, version: &str, description: &str) -> Re
     store(&client, &r, &format!("{name}/{version}/manifest.json"), serde_json::to_vec_pretty(&m)?).await?;
     store(&client, &r, &format!("{name}/LATEST"), version.as_bytes().to_vec()).await?;
     Ok(m.files.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Component, Path};
+
+    fn inside(p: &str) -> bool {
+        !p.is_empty() && Path::new(p).components().all(|c| matches!(c, Component::Normal(_)))
+    }
+
+    #[test]
+    fn manifest_paths_stay_inside() {
+        for ok in ["eval/brain/x.db", "facts.jsonl", "a/b/c"] {
+            assert!(inside(ok), "{ok}");
+        }
+        for bad in ["/etc/passwd", "../x", "a/../../x", "./x", ""] {
+            assert!(!inside(bad), "{bad}");
+        }
+    }
 }
