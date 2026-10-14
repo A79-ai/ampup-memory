@@ -3,6 +3,7 @@
 
 pub mod acl;
 pub mod oidc;
+pub mod secret;
 pub mod tokens;
 
 pub use acl::*;

@@ -392,7 +392,8 @@ pub struct SetupArgs {
     /// The client people sign in with (repeat for more: Claude's, Cursor's, ...); the first is the CLI's
     #[arg(long = "client-id")]
     pub client_ids: Vec<String>,
-    /// The CLI client's secret, for providers that give installed apps one (Google)
+    /// The CLI client's secret, for providers that give installed apps one (Google): the secret (the
+    /// server seals it with its MEMSTORE_SECRET_KEY) or env:NAME (the server's environment variable NAME)
     #[arg(long)]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists groups
@@ -806,7 +807,9 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 .unwrap_or_else(|| "<server url>".into());
             let query = format!(
                 "org={org}{}",
-                team.as_deref().map(|t| format!("&team={t}")).unwrap_or_default()
+                team.as_deref()
+                    .map(|t| format!("&team={t}"))
+                    .unwrap_or_default()
             );
             println!("\nThe key (shown once; keep it in your CI's secrets):\n  {key}");
             println!("\nUse it:");
@@ -827,7 +830,9 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                     "{name}\t{}\t{}\texpires {}\tcreated by {} at {}",
                     k["team"].as_str().unwrap_or("(org)"),
                     s("role"),
-                    k["expires_at"].as_i64().map_or("never".into(), |t| t.to_string()),
+                    k["expires_at"]
+                        .as_i64()
+                        .map_or("never".into(), |t| t.to_string()),
                     s("created_by"),
                     k["created_at"].as_i64().unwrap_or_default()
                 );
@@ -996,9 +1001,12 @@ struct Target<'a> {
 
 impl Target<'_> {
     /// Make (or with `dry_run`, show) a change and print what changed.
-    async fn change(&self, change: Change, dry_run: bool) -> Result<Vec<String>> {
+    async fn change(&self, mut change: Change, dry_run: bool) -> Result<Vec<String>> {
         let changes: Vec<String> = match self.store {
             Some(store) => {
+                // Straight to the catalog: this machine seals a client secret, with the server's key.
+                let key = crate::auth::secret::SecretKey::from_env()?;
+                directory::seal_secrets(&mut change, key.as_ref())?;
                 let actor = owner();
                 let events = if dry_run {
                     directory::plan(&Directory::load(store).await?, &actor, &change)?
