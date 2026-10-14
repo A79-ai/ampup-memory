@@ -598,12 +598,14 @@ async fn request_principal(
             } else {
                 email.ok_or_else(|| anyhow::anyhow!("token has no verified email"))?
             };
-            let mut p = principal_of(state, &user, &[]);
-            match platform::google_groups(&user).await {
-                Ok(groups) => p.add_groups(groups),
-                Err(e) => eprintln!("groups of {user} unavailable (no group access): {e:#}"),
-            }
-            p
+            let groups = match platform::google_groups(&user).await {
+                Ok(groups) => groups,
+                Err(e) => {
+                    eprintln!("groups of {user} unavailable (no group access): {e:#}");
+                    vec![]
+                }
+            };
+            gateway_principal(state, user, groups)?
         }
         Identity::Token(auth) => {
             // Orgs' own providers and keys live in the directory: read it only for a token that may be
@@ -682,7 +684,8 @@ async fn request_principal(
             let store = state.store.read().unwrap().clone();
             let candidates = store.acl_roles(&state.scope).await?;
             let (user, held) = platform::snowflake_caller(token, &candidates).await?;
-            principal_of(state, &user, &held)
+            let roles = held.iter().map(|r| format!("role:{r}")).collect();
+            gateway_principal(state, user, roles)?
         }
     };
     if cached {
@@ -785,13 +788,19 @@ fn row_principal(state: &State, row: &[Value]) -> Result<Principal> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(principal_of(state, user, &roles))
+    let roles = roles.iter().map(|r| format!("role:{r}")).collect();
+    gateway_principal(state, user.to_string(), roles)
 }
 
-fn principal_of(state: &State, user: &str, roles: &[String]) -> Principal {
-    let mut groups = state.groups.clone();
-    groups.extend(roles.iter().map(|r| format!("role:{r}")));
-    Principal::from_parts(user.to_string(), groups)
+/// The caller a platform's gateway proves (Snowflake, Cloud Run), with what the platform says they hold:
+/// the same closure edits, team csv and disabling as a token caller. A disable bumps the closure generation,
+/// so a cached gateway caller is re-made and refused on their next request.
+fn gateway_principal(state: &State, user: String, held: Vec<String>) -> Result<Principal> {
+    anyhow::ensure!(
+        !state.closures.any_disabled(std::slice::from_ref(&user)),
+        "user is disabled"
+    );
+    Ok(token_principal(state, user, held))
 }
 
 /// The caller a token proves, with the deployment's groups and any membership changes pushed since.
@@ -1159,11 +1168,19 @@ async fn sources_from(
     let mut token_auth = token_auth;
     let names: Vec<&str> = match spec {
         None => vec![],
-        Some(s) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .collect(),
+        Some(s) => {
+            let names: Vec<&str> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .collect();
+            // Set but naming nothing is a mistake, not "identify nobody": that would serve everyone as one.
+            anyhow::ensure!(
+                !names.is_empty(),
+                "MEMSTORE_CALLER_IDENTITY is set but names no source"
+            );
+            names
+        }
     };
     let mut sources = Vec::new();
     for (i, name) in names.iter().enumerate() {
