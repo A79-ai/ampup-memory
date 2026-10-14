@@ -5,8 +5,9 @@
 //! Hits are snippets with ids; reading the ids returns the text. Hits roll up into the entities
 //! they are about, and names' aliases widen the keyword search.
 
-use memstore::schema::{self, Schema};
-use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, passages, platform, query, search};
+use memstore::query::schema::{self, Schema};
+use memstore::search::passages;
+use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
 
 fn at(day: &str) -> i64 {

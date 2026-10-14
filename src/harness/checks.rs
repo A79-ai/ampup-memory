@@ -469,7 +469,7 @@ pub async fn source_acl(
     sample: usize,
     seed: u64,
 ) -> Result<String> {
-    use crate::corpus::{GenEpisode, GenFact, read_jsonl};
+    use crate::harness::corpus::{GenEpisode, GenFact, read_jsonl};
     let episodes: Vec<GenEpisode> = read_jsonl(&dir.join("episodes.jsonl"))?;
     let acl: HashMap<String, Vec<String>> = episodes
         .into_iter()

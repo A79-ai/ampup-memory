@@ -1,0 +1,1570 @@
+//! The people side of the CLI: orgs, teams, invites, signing in, and which memory you're pointed at.
+//!
+//! ```text
+//! memstore create-org acme --admin alice@acme.com     # and switch to it
+//! memstore org init                                   # what acme wants from memory
+//! memstore create-team sales
+//! memstore invite --email bob@acme.com --team sales   # or --file people.csv
+//! memstore join https://memory.acme.com --org acme --team sales   # what bob runs
+//! memstore use acme/sales                             # switch context, like kubectl
+//!
+//! memstore auth setup --provider okta --issuer https://acme.okta.com --client-id 0oa1 --require
+//! memstore auth domain add acme.com --team everyone     # verified acme.com emails join on their own
+//! memstore auth map-group Sales --team sales            # the provider's groups decide teams
+//! ```
+//!
+//! Signed in to a server (a context with a server and credentials for it), these go to the server as you;
+//! otherwise, or with `--direct`, they reach the catalog directly as its owner.
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result};
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+
+use crate::Store;
+use crate::people::client::{self, Config, Context, Credentials};
+use crate::people::directory::{self, Actor, Change, Directory, Profile, Role, SyncMember};
+
+#[derive(Subcommand)]
+pub enum PeopleCmd {
+    /// Create an org and switch to it (catalog owner or a platform admin key)
+    CreateOrg {
+        org: String,
+        /// Its first admin (you, by default, when signed in as a person)
+        #[arg(long)]
+        admin: Option<String>,
+        /// Don't switch the current context to it
+        #[arg(long)]
+        no_use: bool,
+    },
+    /// Create a team in the org
+    CreateTeam {
+        team: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Give people access: they become members of the org (and the team), and sign in with that email
+    Invite(InviteArgs),
+    /// Sign in to a server and add a context for an org (and team) there: what an invited person runs
+    Join {
+        server: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        team: Option<String>,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Switch context: a context's name, or `<org>` / `<org>/<team>` on the current server
+    Use { target: String },
+    /// Who you are and which memory you're pointed at
+    Whoami,
+    /// Which caller-identity source this environment configures, and whether each part works
+    #[command(subcommand)]
+    Identity(IdentityCmd),
+    /// API keys for `MEMSTORE_CALLER_IDENTITY=token` (the keys file)
+    #[command(subcommand)]
+    Keys(KeysCmd),
+    /// Disable or re-enable a user on a running server
+    #[command(subcommand)]
+    Users(UsersCmd),
+    /// Change episodes' ACLs on a running server
+    #[command(subcommand)]
+    Acl(AclCmd),
+    /// Orgs: init, list, show, delete, sync members from an IdP export
+    #[command(subcommand)]
+    Org(OrgCmd),
+    /// Teams in an org (--org, else the context's org)
+    #[command(subcommand)]
+    Team(TeamCmd),
+    /// An org's members and their roles
+    #[command(subcommand)]
+    Member(MemberCmd),
+    /// Sign in to a server the way MCP clients do (OAuth with PKCE in the browser), or with an API key
+    #[command(subcommand)]
+    Auth(AuthCmd),
+    /// Contexts (server, org, team), like `kubectl config`
+    #[command(subcommand)]
+    Config(ConfigCmd),
+    /// The selected memory on the server, as you
+    #[command(subcommand)]
+    Remote(RemoteCmd),
+}
+
+#[derive(Args)]
+pub struct InviteArgs {
+    /// An email to invite (repeat for several)
+    #[arg(long)]
+    email: Vec<String>,
+    /// A CSV of `email[,role[,team;team]]` (a header line is skipped), or the JSON `org sync` takes
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// Also add everyone invited to this team
+    #[arg(long)]
+    team: Option<String>,
+    #[arg(long)]
+    org: Option<String>,
+    /// admin or member
+    #[arg(long, default_value = "member")]
+    role: String,
+}
+
+#[derive(Subcommand)]
+pub enum OrgCmd {
+    /// Set up an org's memory: a few questions about what matters, then teams and next steps
+    Init(InitArgs),
+    /// Create an org (same as create-org, without switching)
+    Create {
+        org: String,
+        #[arg(long)]
+        admin: Option<String>,
+    },
+    /// Every org (direct or admin key), or yours (signed in)
+    List,
+    /// An org's teams, members and memory profile
+    Show { org: Option<String> },
+    /// Delete an org from the directory (its memory stays in the catalog)
+    Delete { org: String },
+    /// Make the org's members, roles and teams match an IdP export (JSON or CSV `user,role,team;team`)
+    Sync {
+        file: PathBuf,
+        #[arg(long)]
+        org: Option<String>,
+        /// Keep members the file doesn't list
+        #[arg(long)]
+        keep_absent: bool,
+        /// Show the changes without making them
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct InitArgs {
+    #[arg(long)]
+    org: Option<String>,
+    /// What the org does, in a sentence
+    #[arg(long)]
+    description: Option<String>,
+    /// sales, engineering or general (general: no fixed types)
+    #[arg(long)]
+    kind: Option<String>,
+    /// What memory should pay most attention to (`;`-separated)
+    #[arg(long)]
+    focus: Option<String>,
+    /// What memory must never keep (`;`-separated)
+    #[arg(long)]
+    avoid: Option<String>,
+    /// Where knowledge lives: slack, email, calls, docs, github, crm (comma-separated)
+    #[arg(long)]
+    sources: Option<String>,
+    /// Teams to create now (comma-separated)
+    #[arg(long)]
+    teams: Option<String>,
+    /// Take the suggested answer to every question not given as a flag
+    #[arg(long, short)]
+    yes: bool,
+}
+
+#[derive(Subcommand)]
+pub enum TeamCmd {
+    /// Create a team (same as create-team)
+    Create {
+        team: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Delete {
+        team: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Teams and their members
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Add members to a team (and to its org if they aren't yet)
+    Add {
+        team: String,
+        #[arg(required = true, num_args = 1..)]
+        users: Vec<String>,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Remove {
+        team: String,
+        #[arg(required = true, num_args = 1..)]
+        users: Vec<String>,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Pilot from a csv (`email,name,manager,role,team`), no IdP: print each person's closure
+    Check { csv: PathBuf },
+    /// Pilot: issue one API key per person into the keys file (`MEMSTORE_API_KEYS`), printing each once
+    Keys {
+        csv: PathBuf,
+        /// JSON rows; created if missing
+        keys_file: PathBuf,
+        /// Only these people (comma-separated emails); otherwise everyone without a key
+        #[arg(long)]
+        only: Option<String>,
+        /// Re-issue for everyone (old keys stop working)
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Pilot: replace a running server's team: POST the csv to its `/team` with an admin key
+    Load {
+        csv: PathBuf,
+        /// The server, e.g. http://127.0.0.1:8080
+        url: String,
+        /// An admin API key (or MEMSTORE_ADMIN_KEY)
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY")]
+        key: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MemberCmd {
+    /// Add a member, or change their role
+    Add {
+        user: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Remove {
+        user: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum IdentityCmd {
+    /// What `serve` would make of this environment's caller identity, each part tried (files read,
+    /// JWKS fetched, the provider discovered, Cloud Run asked); exits non-zero if any part fails
+    Check,
+}
+
+#[derive(Subcommand)]
+pub enum KeysCmd {
+    /// Issue an API key into the keys file (`MEMSTORE_API_KEYS`, created if missing), printing it once
+    New {
+        keys_file: PathBuf,
+        /// The user the key acts as (an email, or `svc:<name>` for a service)
+        #[arg(long)]
+        user: String,
+        /// Groups the key holds, comma-separated
+        #[arg(long)]
+        groups: Option<String>,
+        /// May change the directory, closures and ACLs
+        #[arg(long)]
+        admin: bool,
+        /// The row's id (default: the user)
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Remove a key by its id (takes effect when the server next starts)
+    Revoke { keys_file: PathBuf, id: String },
+}
+
+#[derive(Subcommand)]
+pub enum UsersCmd {
+    /// Refuse every request as this user from now on (a deprovisioned account)
+    Disable {
+        /// The server, e.g. http://127.0.0.1:8080
+        url: String,
+        user: String,
+        /// An admin API key (or MEMSTORE_ADMIN_KEY)
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY", hide_env_values = true)]
+        key: String,
+    },
+    /// Let a disabled user back in
+    Enable {
+        url: String,
+        user: String,
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY", hide_env_values = true)]
+        key: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AclCmd {
+    /// Change who may read some committed episodes (the source's change feed)
+    Set {
+        /// The server, e.g. http://127.0.0.1:8080
+        url: String,
+        /// The new ACL: `*`, `user:<id>`, `group:<id>`, `role:<name>` (comma-separated)
+        acl: String,
+        /// Every episode whose source starts with this
+        #[arg(long, conflicts_with_all = ["source", "episode"])]
+        source_prefix: Option<String>,
+        /// Every episode of exactly this source
+        #[arg(long, conflicts_with = "episode")]
+        source: Option<String>,
+        /// One episode
+        #[arg(long)]
+        episode: Option<String>,
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY", hide_env_values = true)]
+        key: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AuthCmd {
+    /// Sign in to the context's server (or --server); the server says which identity provider to use
+    Login {
+        #[arg(long)]
+        server: Option<String>,
+        /// Sign in with an API key instead (service callers, CI, a platform admin)
+        #[arg(long, env = "MEMSTORE_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+        /// The identity provider, when the server doesn't publish it (e.g. https://accounts.google.com)
+        #[arg(long)]
+        issuer: Option<String>,
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Only for providers that give public (installed-app) clients one, like Google
+        #[arg(long, env = "MEMSTORE_OIDC_CLIENT_SECRET", hide_env_values = true)]
+        client_secret: Option<String>,
+        /// Print the sign-in URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Forget the sign-in for the context's server
+    Logout,
+    /// Who is signed in, and what the server says they belong to
+    Status,
+    /// Print a current bearer token (renewed if needed), for curl or an MCP client's header
+    PrintToken,
+    /// Connect the org's own identity provider (org admins), and/or try signing in through it (--test)
+    Setup(SetupArgs),
+    /// Go back to signing in through the server's identity provider
+    RemoveProvider {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Email domains whose verified addresses join the org without an invite
+    #[command(subcommand)]
+    Domain(DomainCmd),
+    /// People the org's provider puts in <group> are members of --team, for as long as it does
+    MapGroup {
+        group: String,
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    UnmapGroup {
+        group: String,
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct SetupArgs {
+    #[arg(long)]
+    pub org: Option<String>,
+    /// google, okta, entra or oidc (any OpenID Connect provider)
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// The provider's issuer URL (okta: https://<you>.okta.com; oidc: any; entra: or --tenant)
+    #[arg(long)]
+    pub issuer: Option<String>,
+    /// Entra ID: the directory (tenant) id
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// The client people sign in with (repeat for more: Claude's, Cursor's, ...); the first is the CLI's
+    #[arg(long = "client-id")]
+    pub client_ids: Vec<String>,
+    /// The CLI client's secret, for providers that give installed apps one (Google)
+    #[arg(long)]
+    pub client_secret: Option<String>,
+    /// The ID-token claim that lists groups
+    #[arg(long, default_value = "groups")]
+    pub groups_claim: String,
+    /// Members must sign in through this provider
+    #[arg(long)]
+    pub require: bool,
+    /// Sign in through the org's provider and show what it says about you
+    #[arg(long)]
+    pub test: bool,
+    #[arg(long)]
+    pub no_browser: bool,
+}
+
+#[derive(Subcommand)]
+pub enum DomainCmd {
+    /// Verified emails at <domain> join the org (and --team); org admins can add their own email's domain
+    Add {
+        domain: String,
+        #[arg(long)]
+        team: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Remove {
+        domain: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+impl AuthCmd {
+    /// Changes the directory (rather than this machine's sign-in).
+    fn changes_directory(&self) -> bool {
+        match self {
+            AuthCmd::Setup(a) => a.provider.is_some(),
+            AuthCmd::RemoveProvider { .. }
+            | AuthCmd::Domain(_)
+            | AuthCmd::MapGroup { .. }
+            | AuthCmd::UnmapGroup { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum ConfigCmd {
+    /// Every context; `*` marks the current one
+    GetContexts,
+    CurrentContext,
+    UseContext {
+        name: String,
+    },
+    /// Create or change a context (and switch to it with --use)
+    SetContext {
+        name: String,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        team: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long = "use")]
+        use_it: bool,
+    },
+    DeleteContext {
+        name: String,
+    },
+    /// The whole config file
+    View,
+    /// Set server, org, team or user on the current context
+    Set {
+        key: String,
+        value: String,
+    },
+    Get {
+        key: String,
+    },
+    Unset {
+        key: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RemoteCmd {
+    /// Who the server says you are, the memory you selected, and your orgs and teams
+    Me,
+    /// Text search over the selected memory's facts
+    Search {
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        k: usize,
+    },
+    /// A typed query (JSON, or @file) on the selected memory
+    Query { query: String },
+}
+
+/// Whether `cmd` needs the catalog: directory commands do when they don't go to a server.
+pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
+    let directory = matches!(
+        cmd,
+        PeopleCmd::CreateOrg { .. }
+            | PeopleCmd::CreateTeam { .. }
+            | PeopleCmd::Invite(_)
+            | PeopleCmd::Org(_)
+            | PeopleCmd::Team(
+                TeamCmd::Create { .. }
+                    | TeamCmd::Delete { .. }
+                    | TeamCmd::List { .. }
+                    | TeamCmd::Add { .. }
+                    | TeamCmd::Remove { .. }
+            )
+            | PeopleCmd::Member(_)
+    ) || matches!(cmd, PeopleCmd::Auth(a) if a.changes_directory());
+    Ok(directory && (direct || !signed_in()?))
+}
+
+/// The context has a server and a sign-in for it.
+fn signed_in() -> Result<bool> {
+    Ok(Credentials::load(None)?.is_some())
+}
+
+/// Run `cmd`; `store` is the catalog when [`needs_catalog`] said so.
+pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
+    let to = Target { store };
+    match cmd {
+        PeopleCmd::CreateOrg { org, admin, no_use } => {
+            let admin = match admin {
+                Some(a) => Some(a.clone()),
+                // Signed in as a person: the creator is its first admin.
+                None if store.is_none() => Credentials::load(None)?
+                    .filter(|c| c.api_key.is_none())
+                    .map(|c| c.user),
+                None => None,
+            };
+            to.change(
+                Change::CreateOrg {
+                    org: org.clone(),
+                    admin,
+                },
+                false,
+            )
+            .await?;
+            if !no_use {
+                let mut config = Config::load()?;
+                let mut ctx = config.context();
+                ctx.set("org", Some(org))?;
+                config.put_context(org, ctx);
+                config.save()?;
+                println!("Switched to context {org}. Next: memstore org init");
+            }
+        }
+        PeopleCmd::CreateTeam { team, org } | PeopleCmd::Team(TeamCmd::Create { team, org }) => {
+            let org = org_of(org)?;
+            to.change(
+                Change::CreateTeam {
+                    org: org.clone(),
+                    team: team.clone(),
+                },
+                false,
+            )
+            .await?;
+            println!(
+                "Next: memstore invite --email <email> --team {team}; memstore use {org}/{team}"
+            );
+        }
+        PeopleCmd::Invite(a) => invite(&to, a).await?,
+        PeopleCmd::Join {
+            server,
+            org,
+            team,
+            no_browser,
+        } => join(server, org.as_deref(), team.as_deref(), *no_browser).await?,
+        PeopleCmd::Use { target } => {
+            let mut config = Config::load()?;
+            if config.contexts.contains_key(target) {
+                config.use_context(target)?;
+            } else {
+                let (org, team) = match target.split_once('/') {
+                    Some((o, t)) => (o, Some(t)),
+                    None => (target.as_str(), None),
+                };
+                let mut ctx = config.context();
+                ctx.set("org", Some(org))?;
+                ctx.set("team", team)?;
+                config.put_context(target, ctx);
+            }
+            config.save()?;
+            let ctx = config.context();
+            println!(
+                "Switched to context {target} ({}{}{})",
+                ctx.org.as_deref().unwrap_or("no org"),
+                ctx.team
+                    .as_deref()
+                    .map(|t| format!("/{t}"))
+                    .unwrap_or_default(),
+                ctx.server
+                    .as_deref()
+                    .map(|s| format!(" on {s}"))
+                    .unwrap_or_default()
+            );
+        }
+        PeopleCmd::Whoami | PeopleCmd::Remote(RemoteCmd::Me) => {
+            print_json(&client::call("GET", "/me", None).await?)?
+        }
+        PeopleCmd::Remote(r) => remote(r).await?,
+        PeopleCmd::Org(OrgCmd::Init(a)) => init(&to, a).await?,
+        PeopleCmd::Org(OrgCmd::Create { org, admin }) => {
+            to.change(
+                Change::CreateOrg {
+                    org: org.clone(),
+                    admin: admin.clone(),
+                },
+                false,
+            )
+            .await?;
+        }
+        PeopleCmd::Org(OrgCmd::Delete { org }) => {
+            to.change(Change::DeleteOrg { org: org.clone() }, false)
+                .await?;
+        }
+        PeopleCmd::Org(OrgCmd::Sync {
+            file,
+            org,
+            keep_absent,
+            dry_run,
+        }) => {
+            let members = directory::parse_members(&std::fs::read_to_string(file)?)?;
+            let change = Change::Sync {
+                org: org_of(org)?,
+                members,
+                keep_absent: *keep_absent,
+            };
+            to.change(change, *dry_run).await?;
+        }
+        PeopleCmd::Org(OrgCmd::List) => print_json(&to.view(None).await?)?,
+        PeopleCmd::Org(OrgCmd::Show { org }) => print_json(&to.view(Some(&org_of(org)?)).await?)?,
+        PeopleCmd::Team(TeamCmd::List { org }) => {
+            let view = to.view(Some(&org_of(org)?)).await?;
+            for (t, members) in view["teams"].as_object().into_iter().flatten() {
+                let m: Vec<&str> = members
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|u| u.as_str())
+                    .collect();
+                println!("{t}\t{}", m.join(", "));
+            }
+        }
+        PeopleCmd::Member(MemberCmd::List { org }) => {
+            let view = to.view(Some(&org_of(org)?)).await?;
+            for (u, role) in view["members"].as_object().into_iter().flatten() {
+                println!("{u}\t{}", role.as_str().unwrap_or_default());
+            }
+        }
+        PeopleCmd::Team(TeamCmd::Delete { team, org }) => {
+            to.change(
+                Change::DeleteTeam {
+                    org: org_of(org)?,
+                    team: team.clone(),
+                },
+                false,
+            )
+            .await?;
+        }
+        PeopleCmd::Team(TeamCmd::Add { team, users, org }) => {
+            to.change(
+                Change::AddToTeam {
+                    org: org_of(org)?,
+                    team: team.clone(),
+                    users: users.clone(),
+                },
+                false,
+            )
+            .await?;
+        }
+        PeopleCmd::Team(TeamCmd::Remove { team, users, org }) => {
+            to.change(
+                Change::RemoveFromTeam {
+                    org: org_of(org)?,
+                    team: team.clone(),
+                    users: users.clone(),
+                },
+                false,
+            )
+            .await?;
+        }
+        PeopleCmd::Member(MemberCmd::Add { user, role, org }) => {
+            let change = Change::AddMember {
+                org: org_of(org)?,
+                user: user.clone(),
+                role: Role::parse(role)?,
+            };
+            to.change(change, false).await?;
+        }
+        PeopleCmd::Member(MemberCmd::Remove { user, org }) => {
+            let change = Change::RemoveMember {
+                org: org_of(org)?,
+                user: user.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        PeopleCmd::Auth(a) => auth(&to, a).await?,
+        PeopleCmd::Team(
+            t @ (TeamCmd::Check { .. } | TeamCmd::Keys { .. } | TeamCmd::Load { .. }),
+        ) => pilot(t).await?,
+        PeopleCmd::Config(c) => config(c)?,
+        PeopleCmd::Identity(IdentityCmd::Check) => identity_check().await?,
+        PeopleCmd::Keys(k) => keys(k)?,
+        PeopleCmd::Users(u) => users(u).await?,
+        PeopleCmd::Acl(a) => acl(a).await?,
+    }
+    Ok(())
+}
+
+async fn identity_check() -> Result<()> {
+    let checks = crate::server::identity_check().await;
+    let mut failed = 0;
+    for c in &checks {
+        println!(
+            "{} {}: {}",
+            if c.ok { "ok  " } else { "FAIL" },
+            c.what,
+            c.detail
+        );
+        failed += usize::from(!c.ok);
+    }
+    anyhow::ensure!(failed == 0, "{failed} of {} checks failed", checks.len());
+    Ok(())
+}
+
+/// The keys file's rows; none if it doesn't exist yet.
+fn read_keys(path: &PathBuf) -> Result<Vec<Value>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => serde_json::from_str(&t).with_context(|| path.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
+    }
+}
+
+fn write_keys(path: &PathBuf, rows: &[Value]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(rows)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn keys(cmd: &KeysCmd) -> Result<()> {
+    match cmd {
+        KeysCmd::New {
+            keys_file,
+            user,
+            groups,
+            admin,
+            id,
+        } => {
+            // Stored as compared: an email folds, so the row reads as the server will name the user.
+            let user = crate::auth::norm_id(user);
+            let id = id.clone().unwrap_or_else(|| user.clone());
+            let mut rows = read_keys(keys_file)?;
+            anyhow::ensure!(
+                !rows.iter().any(|r| r["id"] == id),
+                "a key with id {id} exists: revoke it first, or pass --id"
+            );
+            let key = crate::people::team::new_key();
+            rows.push(json!({
+                "id": id,
+                "sha256": crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes())),
+                "user": user,
+                "groups": groups.as_deref().map_or(vec![], crate::split_list),
+                "admin": admin,
+            }));
+            write_keys(keys_file, &rows)?;
+            println!("{key}");
+            eprintln!(
+                "added {id} to {} (restart the server to pick it up)",
+                keys_file.display()
+            );
+        }
+        KeysCmd::Revoke { keys_file, id } => {
+            let mut rows = read_keys(keys_file)?;
+            let before = rows.len();
+            rows.retain(|r| &r["id"] != id);
+            anyhow::ensure!(
+                rows.len() < before,
+                "no key with id {id} in {}",
+                keys_file.display()
+            );
+            write_keys(keys_file, &rows)?;
+            eprintln!("revoked {id} (restart the server to drop it)");
+        }
+    }
+    Ok(())
+}
+
+/// POST JSON to a running server with an admin key; the body, or an error naming the status.
+async fn admin_post(url: &str, path: &str, key: &str, body: Value) -> Result<String> {
+    let res = reqwest::Client::new()
+        .post(format!("{}{path}", url.trim_end_matches('/')))
+        .bearer_auth(key)
+        .body(body.to_string())
+        .send()
+        .await?;
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    anyhow::ensure!(status.is_success(), "{url}{path}: {status} {text}");
+    Ok(text)
+}
+
+async fn users(cmd: &UsersCmd) -> Result<()> {
+    let (url, user, key, disabled) = match cmd {
+        UsersCmd::Disable { url, user, key } => (url, user, key, true),
+        UsersCmd::Enable { url, user, key } => (url, user, key, false),
+    };
+    admin_post(
+        url,
+        "/closure",
+        key,
+        json!({"user": user, "disabled": disabled}),
+    )
+    .await?;
+    println!("{user} {}", if disabled { "disabled" } else { "enabled" });
+    Ok(())
+}
+
+async fn acl(cmd: &AclCmd) -> Result<()> {
+    let AclCmd::Set {
+        url,
+        acl,
+        source_prefix,
+        source,
+        episode,
+        key,
+    } = cmd;
+    let mut body = json!({"acl": crate::split_list(acl)});
+    match (source_prefix, source, episode) {
+        (Some(p), _, _) => body["source_prefix"] = p.as_str().into(),
+        (_, Some(s), _) => body["source"] = s.as_str().into(),
+        (_, _, Some(e)) => body["episode_id"] = e.as_str().into(),
+        _ => anyhow::bail!("say which episodes: --source-prefix, --source or --episode"),
+    }
+    println!("{}", admin_post(url, "/acl", key, body).await?);
+    Ok(())
+}
+
+fn print_json(v: &Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+/// The org a command means: --org, else the context's org, else the default org.
+fn org_of(org: &Option<String>) -> Result<String> {
+    Ok(match org {
+        Some(o) => o.clone(),
+        None => Config::load()?
+            .get("org")
+            .unwrap_or_else(|| crate::DEFAULT_ORG.to_string()),
+    })
+}
+
+/// Where directory changes go: the catalog (as its owner), or the signed-in server (as you).
+struct Target<'a> {
+    store: Option<&'a Store>,
+}
+
+impl Target<'_> {
+    /// Make (or with `dry_run`, show) a change and print what changed.
+    async fn change(&self, change: Change, dry_run: bool) -> Result<Vec<String>> {
+        let changes: Vec<String> = match self.store {
+            Some(store) => {
+                let actor = owner();
+                let events = if dry_run {
+                    directory::plan(&Directory::load(store).await?, &actor, &change)?
+                } else {
+                    directory::apply(store, &actor, &change).await?
+                };
+                events.iter().map(|e| e.describe()).collect()
+            }
+            None => {
+                let mut body = serde_json::to_value(&change)?;
+                body["dry_run"] = json!(dry_run);
+                strings(&client::call("POST", "/admin", Some(body)).await?["changes"])
+            }
+        };
+        if changes.is_empty() {
+            println!("nothing to change");
+        }
+        for c in &changes {
+            println!("{}{c}", if dry_run { "would: " } else { "" });
+        }
+        Ok(changes)
+    }
+
+    /// The list of orgs (None) or one org.
+    async fn view(&self, org: Option<&str>) -> Result<Value> {
+        match self.store {
+            Some(store) => {
+                let dir = Directory::load(store).await?;
+                Ok(match org {
+                    None => json!(dir.orgs.keys().collect::<Vec<_>>()),
+                    Some(o) => json!(dir.orgs.get(o).with_context(|| format!("no org {o}"))?),
+                })
+            }
+            None => {
+                let v =
+                    client::call("POST", "/admin", Some(json!({"op": "show", "org": org}))).await?;
+                Ok(v["view"].clone())
+            }
+        }
+    }
+
+    /// Type an org's memory with a built-in schema.
+    async fn set_schema(&self, org: &str, kind: &str) -> Result<()> {
+        match self.store {
+            Some(store) => {
+                let schema = crate::query::schema::Schema::load(kind)?;
+                store
+                    .set_schema(
+                        &crate::Scope::org(org)?,
+                        crate::MAIN,
+                        &owner().user,
+                        &schema,
+                        false,
+                    )
+                    .await?;
+                println!(
+                    "{org} memory uses schema {} v{}",
+                    schema.name, schema.version
+                );
+            }
+            None => {
+                let v = client::call(
+                    "POST",
+                    "/admin",
+                    Some(json!({"op": "set_schema", "org": org, "schema": kind})),
+                )
+                .await?;
+                for c in strings(&v["changes"]) {
+                    println!("{c}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reaching the catalog directly is owning it.
+fn owner() -> Actor {
+    Actor {
+        user: format!(
+            "cli:{}",
+            std::env::var("USER").unwrap_or_else(|_| "owner".into())
+        ),
+        superuser: true,
+        ..Default::default()
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str().map(String::from))
+        .collect()
+}
+
+async fn invite(to: &Target<'_>, a: &InviteArgs) -> Result<()> {
+    let org = org_of(&a.org)?;
+    let role = Role::parse(&a.role)?;
+    let mut members: Vec<SyncMember> = a
+        .email
+        .iter()
+        .map(|e| SyncMember {
+            user: e.clone(),
+            role,
+            teams: vec![],
+        })
+        .collect();
+    if let Some(f) = &a.file {
+        members.extend(directory::parse_members(&std::fs::read_to_string(f)?)?);
+    }
+    anyhow::ensure!(!members.is_empty(), "invite whom? --email or --file");
+    if let Some(t) = &a.team {
+        for m in &mut members {
+            if !m.teams.contains(t) {
+                m.teams.push(t.clone());
+            }
+        }
+    }
+    let n = members.len();
+    to.change(
+        Change::Invite {
+            org: org.clone(),
+            members,
+        },
+        false,
+    )
+    .await?;
+    println!("\nInvited {n}. Share this with them:");
+    let server = Config::load()?
+        .get("server")
+        .unwrap_or_else(|| "<server url>".into());
+    let team = a.team.as_deref();
+    println!(
+        "  memstore join {server} --org {org}{}",
+        team.map(|t| format!(" --team {t}")).unwrap_or_default()
+    );
+    println!(
+        "  claude mcp add --transport http memstore '{server}/mcp?org={org}{}'",
+        team.map(|t| format!("&team={t}")).unwrap_or_default()
+    );
+    Ok(())
+}
+
+async fn join(server: &str, org: Option<&str>, team: Option<&str>, no_browser: bool) -> Result<()> {
+    let server = server.trim_end_matches('/');
+    let opts = client::LoginOptions {
+        no_browser,
+        org: org.map(String::from),
+        ..Default::default()
+    };
+    let creds = client::login(Some(server), &opts).await?;
+    println!("Signed in as {}", creds.user);
+    let mut ctx = Context::default();
+    ctx.set("server", Some(server))?;
+    // With no org named, the one org the server says you're in.
+    let org = match org {
+        Some(o) => o.to_string(),
+        None => {
+            let me = client::call_on(server, None, None, "GET", "/me", None).await?;
+            let orgs: Vec<&String> = me["memberships"]
+                .as_object()
+                .map(|m| m.keys().collect())
+                .unwrap_or_default();
+            match orgs.as_slice() {
+                [one] => one.to_string(),
+                [] => anyhow::bail!("{} isn't a member of any org on {server} yet", creds.user),
+                many => anyhow::bail!(
+                    "{} is in several orgs ({}): pass --org",
+                    creds.user,
+                    many.iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        }
+    };
+    ctx.set("org", Some(&org))?;
+    ctx.set("team", team)?;
+    let name = ctx.default_name();
+    let mut config = Config::load()?;
+    config.put_context(&name, ctx);
+    config.save()?;
+    println!("Switched to context {name}");
+    Ok(())
+}
+
+/// Suggested answers, by the kind of memory.
+fn suggestions(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "sales" => (
+            "deals at risk and why; customer commitments and next steps; objections and competitors; champions and decision makers",
+            "slack, email, calls, crm",
+        ),
+        "engineering" => (
+            "decisions and the reasons for them; who owns what; incidents and their fixes; roadmap and scope changes",
+            "slack, github, docs",
+        ),
+        _ => (
+            "decisions and the reasons for them; who owns what; commitments and deadlines",
+            "slack, docs",
+        ),
+    }
+}
+
+/// Ask on the terminal (stderr), reading one line of stdin; `given` (a flag) skips the question, and
+/// `yes` or an empty answer takes `default`.
+fn ask(
+    n: usize,
+    question: &str,
+    given: &Option<String>,
+    default: &str,
+    yes: bool,
+) -> Result<String> {
+    if let Some(g) = given {
+        return Ok(g.clone());
+    }
+    if yes {
+        return Ok(default.to_string());
+    }
+    let hint = if default.is_empty() {
+        String::new()
+    } else {
+        format!(" [{default}]")
+    };
+    eprint!("{n}/6 {question}{hint}\n> ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let line = line.trim();
+    Ok(if line.is_empty() { default } else { line }.to_string())
+}
+
+fn list(s: &str, sep: char) -> Vec<String> {
+    // Focus items may hold commas; `;` separates them when present.
+    let sep = if sep == ';' && !s.contains(';') {
+        ','
+    } else {
+        sep
+    };
+    s.split(sep)
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// `memstore org init`: what the org wants from memory, stored as its profile (agents read it when they
+/// connect), the schema that fits, and the teams to start with.
+async fn init(to: &Target<'_>, a: &InitArgs) -> Result<()> {
+    let org = org_of(&a.org)?;
+    let yes = a.yes || !std::io::stdin().is_terminal() && a.description.is_some();
+    eprintln!("Setting up memory for {org}. Enter takes the suggestion in brackets.\n");
+    let description = ask(
+        1,
+        &format!("What does {org} do, in a sentence?"),
+        &a.description,
+        "",
+        yes,
+    )?;
+    let kind = ask(
+        2,
+        "Which fits your memory best: sales (accounts, deals, meetings), engineering (features, decisions, incidents) or general?",
+        &a.kind,
+        "general",
+        yes,
+    )?
+    .to_lowercase();
+    anyhow::ensure!(
+        ["sales", "engineering", "general"].contains(&kind.as_str()),
+        "kind is sales, engineering or general"
+    );
+    let (focus_default, sources_default) = suggestions(&kind);
+    let focus = ask(
+        3,
+        "What should memory pay most attention to?",
+        &a.focus,
+        focus_default,
+        yes,
+    )?;
+    let avoid = ask(
+        4,
+        "What must memory never keep?",
+        &a.avoid,
+        "passwords and secrets; health and compensation details",
+        yes,
+    )?;
+    let sources = ask(
+        5,
+        "Where does your knowledge live?",
+        &a.sources,
+        sources_default,
+        yes,
+    )?;
+    let teams = ask(
+        6,
+        "Teams to create now (comma-separated)?",
+        &a.teams,
+        "",
+        yes,
+    )?;
+    let profile = Profile {
+        description,
+        kind: kind.clone(),
+        focus: list(&focus, ';'),
+        avoid: list(&avoid, ';'),
+        sources: list(&sources, ','),
+    };
+    eprintln!();
+    to.change(
+        Change::SetProfile {
+            org: org.clone(),
+            profile: profile.clone(),
+        },
+        false,
+    )
+    .await?;
+    if kind != "general" {
+        to.set_schema(&org, &kind).await?;
+    }
+    for t in list(&teams, ',') {
+        let r = to
+            .change(
+                Change::CreateTeam {
+                    org: org.clone(),
+                    team: t.clone(),
+                },
+                false,
+            )
+            .await;
+        if let Err(e) = r
+            && !e.to_string().contains("already exists")
+        {
+            return Err(e);
+        }
+    }
+    let server = Config::load()?
+        .get("server")
+        .unwrap_or_else(|| "<server url>".into());
+    println!(
+        "\nAgents connecting to {org} are told:\n  {}",
+        profile.instructions(&org)
+    );
+    println!("\nNext:");
+    println!("  memstore invite --email <email> [--team <team>]   # or --file people.csv");
+    for s in &profile.sources {
+        let how = match s.as_str() {
+            "slack" => "export channels, or have the AmpUp writer stream them",
+            "github" => "issues and PRs through a GitHub export",
+            "email" | "calls" | "crm" => {
+                "load through your warehouse (memstore load / the SQL remember procedure)"
+            }
+            _ => "memstore ingest, or memstore load for a directory of episodes",
+        };
+        println!("  {s}: {how}");
+    }
+    println!("  claude mcp add --transport http memstore '{server}/mcp?org={org}'");
+    Ok(())
+}
+
+async fn auth(to: &Target<'_>, a: &AuthCmd) -> Result<()> {
+    match a {
+        AuthCmd::Login {
+            server,
+            api_key,
+            issuer,
+            client_id,
+            client_secret,
+            no_browser,
+        } => {
+            let mut config = Config::load()?;
+            if let Some(s) = server {
+                config.set("server", Some(s))?;
+                config.save()?;
+            }
+            let server = config.get("server");
+            if let Some(key) = api_key {
+                let server = server.context("an API key signs in to a server: --server")?;
+                let c = Credentials::api_key(&server, key).await?;
+                println!("Signed in to {server} as {} (API key)", c.user);
+                return Ok(());
+            }
+            let opts = client::LoginOptions {
+                issuer: issuer.clone(),
+                client_id: client_id.clone(),
+                client_secret: client_secret.clone(),
+                no_browser: *no_browser,
+                org: config.get("org"),
+            };
+            let creds = client::login(server.as_deref(), &opts).await?;
+            println!("Signed in as {} ({})", creds.user, creds.issuer);
+            if let Some(o) = creds.org() {
+                println!("Through {o}'s own identity provider: this sign-in counts in {o} only");
+            }
+            if config.get("org").is_none() {
+                println!("Choose your memory: memstore use <org> (or <org>/<team>)");
+            }
+        }
+        AuthCmd::Logout => {
+            let server = Config::load()?
+                .get("server")
+                .context("no server in this context")?;
+            let out = if Credentials::remove(&server)? {
+                "Signed out"
+            } else {
+                "Not signed in"
+            };
+            println!("{out}");
+        }
+        AuthCmd::Status => match Credentials::load(None)? {
+            None => println!("Not signed in"),
+            Some(c) => {
+                println!(
+                    "Signed in as {} ({})",
+                    c.user,
+                    if c.api_key.is_some() {
+                        "API key"
+                    } else {
+                        &c.issuer
+                    }
+                );
+                print_json(&client::call("GET", "/me", None).await?)?;
+            }
+        },
+        AuthCmd::PrintToken => {
+            let mut c =
+                Credentials::load(None)?.context("not signed in: run `memstore auth login`")?;
+            println!("{}", c.bearer().await?);
+        }
+        AuthCmd::Setup(s) => setup(to, s).await?,
+        AuthCmd::RemoveProvider { org } => {
+            to.change(Change::RemoveProvider { org: org_of(org)? }, false)
+                .await?;
+        }
+        AuthCmd::Domain(DomainCmd::Add { domain, team, org }) => {
+            let change = Change::AddDomain {
+                org: org_of(org)?,
+                domain: domain.clone(),
+                team: team.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        AuthCmd::Domain(DomainCmd::Remove { domain, org }) => {
+            let change = Change::RemoveDomain {
+                org: org_of(org)?,
+                domain: domain.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        AuthCmd::MapGroup { group, team, org } => {
+            let change = Change::MapGroup {
+                org: org_of(org)?,
+                group: group.clone(),
+                team: team.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        AuthCmd::UnmapGroup { group, team, org } => {
+            let change = Change::UnmapGroup {
+                org: org_of(org)?,
+                group: group.clone(),
+                team: team.clone(),
+            };
+            to.change(change, false).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `memstore auth setup`: connect the org's provider, then (with --test) sign in through it and show what
+/// it says about you and what that gets you.
+async fn setup(to: &Target<'_>, a: &SetupArgs) -> Result<()> {
+    let org = org_of(&a.org)?;
+    if let Some(kind) = &a.provider {
+        let issuer = match (kind.as_str(), &a.issuer, &a.tenant) {
+            (_, Some(i), _) => i.clone(),
+            ("google", None, _) => "https://accounts.google.com".into(),
+            ("entra", None, Some(t)) => format!("https://login.microsoftonline.com/{t}/v2.0"),
+            ("entra", None, None) => anyhow::bail!("entra needs --tenant (or --issuer)"),
+            (_, None, _) => anyhow::bail!("{kind} needs --issuer"),
+        };
+        anyhow::ensure!(
+            !a.client_ids.is_empty(),
+            "--client-id: the client registered with {kind} for memstore"
+        );
+        let provider = directory::Provider {
+            kind: kind.clone(),
+            issuer,
+            client_ids: a.client_ids.clone(),
+            client_secret: a.client_secret.clone(),
+            groups_claim: a.groups_claim.clone(),
+            required: a.require,
+        };
+        to.change(
+            Change::SetProvider {
+                org: org.clone(),
+                provider,
+            },
+            false,
+        )
+        .await?;
+        if !a.test {
+            println!("Members sign in with: memstore auth login (with org {org} selected)");
+            println!("Try it first: memstore auth setup --org {org} --test");
+        }
+    }
+    if a.test {
+        let server = Config::load()?
+            .get("server")
+            .context("--test signs in to the server: memstore config set server <url>")?;
+        let opts = client::LoginOptions {
+            no_browser: a.no_browser,
+            org: Some(org.clone()),
+            ..Default::default()
+        };
+        let creds = client::login(Some(&server), &opts).await?;
+        println!("Signed in as {} ({})", creds.user, creds.issuer);
+        if creds.org().is_none() {
+            println!("{org} has no identity provider of its own: this was the server's");
+        }
+        let c = creds.claims();
+        let groups_claim = a.groups_claim.as_str();
+        println!("The provider says:");
+        for k in ["email", "email_verified", groups_claim, "iss", "aud"] {
+            println!(
+                "  {k}: {}",
+                c.get(k).map_or("(not sent)".into(), |v| v.to_string())
+            );
+        }
+        let me = client::call_on(&server, Some(&org), None, "GET", "/me", None).await?;
+        match me["memberships"].get(&org) {
+            Some(m) => println!("In {org}: {m}"),
+            None => println!(
+                "In {org}: nothing{}",
+                me["refused"]
+                    .as_str()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+    anyhow::ensure!(
+        a.provider.is_some() || a.test,
+        "connect a provider (--provider ...) or try the one there is (--test)"
+    );
+    Ok(())
+}
+
+fn config(c: &ConfigCmd) -> Result<()> {
+    let mut config = Config::load()?;
+    match c {
+        ConfigCmd::GetContexts => {
+            let current = config.current_name();
+            println!("CURRENT\tNAME\tSERVER\tORG\tTEAM");
+            for (name, ctx) in &config.contexts {
+                println!(
+                    "{}\t{name}\t{}\t{}\t{}",
+                    if current.as_deref() == Some(name) {
+                        "*"
+                    } else {
+                        ""
+                    },
+                    ctx.server.as_deref().unwrap_or("-"),
+                    ctx.org.as_deref().unwrap_or("-"),
+                    ctx.team.as_deref().unwrap_or("-"),
+                );
+            }
+            return Ok(());
+        }
+        ConfigCmd::CurrentContext => {
+            println!("{}", config.current_name().context("no current context")?);
+            return Ok(());
+        }
+        ConfigCmd::View => return print_json(&serde_json::to_value(&config)?),
+        ConfigCmd::Get { key } => {
+            println!("{}", config.get(key).unwrap_or_default());
+            return Ok(());
+        }
+        ConfigCmd::UseContext { name } => config.use_context(name)?,
+        ConfigCmd::SetContext {
+            name,
+            server,
+            org,
+            team,
+            user,
+            use_it,
+        } => {
+            let mut ctx = config.contexts.get(name).cloned().unwrap_or_default();
+            for (k, v) in [
+                ("server", server),
+                ("org", org),
+                ("team", team),
+                ("user", user),
+            ] {
+                if let Some(v) = v {
+                    ctx.set(k, Some(v))?;
+                }
+            }
+            config.contexts.insert(name.clone(), ctx);
+            if *use_it || config.current.is_none() {
+                config.current = Some(name.clone());
+            }
+        }
+        ConfigCmd::DeleteContext { name } => {
+            anyhow::ensure!(config.contexts.remove(name).is_some(), "no context {name}");
+            if config.current.as_deref() == Some(name) {
+                config.current = None;
+            }
+        }
+        ConfigCmd::Set { key, value } => config.set(key, Some(value))?,
+        ConfigCmd::Unset { key } => config.set(key, None)?,
+    }
+    config.save()
+}
+
+async fn remote(r: &RemoteCmd) -> Result<()> {
+    let v = match r {
+        RemoteCmd::Me => client::call("GET", "/me", None).await?,
+        RemoteCmd::Search { text, k } => {
+            let body = json!({"data": [[0, text.join(" "), k]]});
+            client::call("POST", "/search", Some(body)).await?["data"][0][1].clone()
+        }
+        RemoteCmd::Query { query } => {
+            let text = match query.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path)?,
+                None => query.clone(),
+            };
+            let ir: Value = serde_json::from_str(&text)?;
+            let body = json!({"data": [[0, ir]]});
+            client::call("POST", "/query", Some(body)).await?["data"][0][1].clone()
+        }
+    };
+    print_json(&v)
+}
+
+/// `memstore team check|keys|load`: a team pilot from a csv.
+async fn pilot(cmd: &TeamCmd) -> Result<()> {
+    use crate::people::team::{Team, issue_keys};
+    let read = |p: &PathBuf| {
+        std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+    };
+    match cmd {
+        TeamCmd::Create { .. }
+        | TeamCmd::Delete { .. }
+        | TeamCmd::List { .. }
+        | TeamCmd::Add { .. }
+        | TeamCmd::Remove { .. } => unreachable!("directory commands"),
+        TeamCmd::Check { csv } => {
+            let team = Team::parse(&read(csv)?)?;
+            for (email, closure) in team.closures() {
+                let p = team.get(&email).unwrap();
+                println!(
+                    "{email} ({}; manager {}): {}",
+                    p.name,
+                    p.manager.as_deref().unwrap_or("-"),
+                    closure.join(" ")
+                );
+            }
+            println!("{} people, ok", team.people().len());
+        }
+        TeamCmd::Keys {
+            csv,
+            keys_file,
+            only,
+            rotate,
+        } => {
+            let team = Team::parse(&read(csv)?)?;
+            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(keys_file) {
+                Ok(t) => serde_json::from_str(&t)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", keys_file.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) => anyhow::bail!("{}: {e}", keys_file.display()),
+            };
+            let only = only.as_deref().map_or(vec![], crate::split_list);
+            let (issued, rows) = issue_keys(&team, &existing, &only, *rotate)?;
+            let tmp = keys_file.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(&rows)?)?;
+            std::fs::rename(&tmp, keys_file)?;
+            for (email, key) in &issued {
+                println!("{email} {key}");
+            }
+            eprintln!(
+                "{} keys issued, {} rows in {} (restart the server to pick them up)",
+                issued.len(),
+                rows.len(),
+                keys_file.display()
+            );
+        }
+        TeamCmd::Load { csv, url, key } => {
+            let text = read(csv)?;
+            Team::parse(&text)?; // say what's wrong here, not through the server
+            let res = reqwest::Client::new()
+                .post(format!("{}/team", url.trim_end_matches('/')))
+                .bearer_auth(key)
+                .body(text)
+                .send()
+                .await?;
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            anyhow::ensure!(status.is_success(), "{url}/team: {status} {body}");
+            println!("{body}");
+        }
+    }
+    Ok(())
+}

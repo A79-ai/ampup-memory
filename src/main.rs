@@ -2,45 +2,30 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use memstore::{Episode, Fact, Principal, Scope, Store, corpus, platform, smoke};
+use memstore::harness::corpus;
+use memstore::{Episode, Fact, Principal, Scope, Store, platform, smoke};
 
 /// Adaptive Memory Store: facts in the customer's Iceberg catalog, read and written through a
 /// ledger.
 ///
 /// The catalog comes from MEMSTORE_PLATFORM (local | rest | gcp | snowflake | databricks; see the
-/// README). A scope is `org`, `team:<id>` or `user:<id>`. A reader is `user` or `user:group,...`.
+/// README). A scope is `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`. A reader
+/// is `user` or `user:group,...`.
+///
+/// People and orgs: `create-org`, `org init`, `create-team`, `invite`, `join`, `use`. Signed in to a
+/// server they go to it as you; otherwise (or with --direct) they reach the catalog as its owner.
+/// Contexts (server, org, team) live in ~/.memstore, like kubectl's.
 #[derive(Parser)]
 #[command(name = "memstore", version, propagate_version = true)]
 struct Cli {
+    /// Directory commands go to the catalog (as its owner) even when signed in to a server
+    #[arg(long, global = true)]
+    direct: bool,
+    /// Use this context for one command (also MEMSTORE_CONTEXT)
+    #[arg(long, global = true)]
+    context: Option<String>,
     #[command(subcommand)]
     command: Cmd,
-}
-
-#[derive(Subcommand)]
-enum TeamCmd {
-    /// Parse the csv and print each person's closure (what `group:` entries they can read)
-    Check { csv: PathBuf },
-    /// Issue one API key per person into the keys file (`MEMSTORE_API_KEYS`), printing each once
-    Keys {
-        csv: PathBuf,
-        /// JSON rows; created if missing
-        keys_file: PathBuf,
-        /// Only these people (comma-separated emails); otherwise everyone without a key
-        #[arg(long)]
-        only: Option<String>,
-        /// Re-issue for everyone (old keys stop working)
-        #[arg(long)]
-        rotate: bool,
-    },
-    /// Replace a running server's team: POST the csv to its `/team` with an admin key
-    Load {
-        csv: PathBuf,
-        /// The server, e.g. http://127.0.0.1:8080
-        url: String,
-        /// An admin API key (or MEMSTORE_ADMIN_KEY)
-        #[arg(long, env = "MEMSTORE_ADMIN_KEY")]
-        key: String,
-    },
 }
 
 #[derive(Subcommand)]
@@ -155,11 +140,6 @@ enum Cmd {
         #[arg(long, env = "MEMSTORE_BACKFILL_REDO")]
         redo: bool,
     },
-    /// A team pilot from a csv (`email,name,manager,role,team`): check it, issue keys, load it
-    Team {
-        #[command(subcommand)]
-        cmd: TeamCmd,
-    },
     /// Load the embedding model and embed some text (checks an image's baked-in model)
     Embed {
         #[arg(required = true, num_args = 1..)]
@@ -171,6 +151,8 @@ enum Cmd {
     /// Engine checks (spec M7)
     #[command(subcommand)]
     Check(CheckCmd),
+    #[command(flatten)]
+    People(memstore::people::cli::PeopleCmd),
 }
 
 #[derive(Subcommand)]
@@ -277,13 +259,16 @@ enum CheckCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(c) = &cli.context {
+        memstore::people::client::override_context(c);
+    }
     // Debug builds poll deep futures (nested query sub-queries over Lance scans) with large
     // frames; tokio's default 2 MiB worker stacks are too small for them.
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 << 20)
         .build()?
-        .block_on(Box::pin(run(cli.command)))
+        .block_on(Box::pin(run(cli.command, cli.direct)))
 }
 
 /// `user` or `user:group1,group2`.
@@ -293,14 +278,11 @@ fn principal(user: &str) -> Principal {
     Principal::new(user, &groups)
 }
 
-async fn run(cmd: Cmd) -> Result<()> {
+async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     // Commands that need no catalog.
     match &cmd {
-        Cmd::Team { .. } => {
-            let Cmd::Team { cmd } = cmd else {
-                unreachable!()
-            };
-            return team_cmd(cmd).await;
+        Cmd::People(p) if !memstore::people::cli::needs_catalog(p, direct)? => {
+            return memstore::people::cli::run(p, None).await;
         }
         Cmd::VerifyCorpus { dir } => {
             println!("{}", corpus::verify(dir)?);
@@ -321,15 +303,18 @@ async fn run(cmd: Cmd) -> Result<()> {
             let v = memstore::search::embed_text(&text.join(" ")).await?;
             println!(
                 "{}: {} dims, first {:?}",
-                memstore::embed::provider().describe(),
+                memstore::search::embed::provider().describe(),
                 v.len(),
                 &v[..3.min(v.len())]
             );
             return Ok(());
         }
         Cmd::Schema(SchemaCmd::List) => {
-            for name in memstore::schema::BUILTIN {
-                println!("{}\n", memstore::schema::Schema::load(name)?.summary());
+            for name in memstore::query::schema::BUILTIN {
+                println!(
+                    "{}\n",
+                    memstore::query::schema::Schema::load(name)?.summary()
+                );
             }
             return Ok(());
         }
@@ -380,7 +365,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             reason,
         } => {
             let scope = Scope::parse(&scope)?;
-            let end = memstore::schema::parse_instant(&when)?;
+            let end = memstore::query::schema::parse_instant(&when)?;
             let acl: Vec<&str> = acl.split(',').collect();
             let body = format!("cli closure of {fact_id} at {when}: {}", reason.join(" "));
             let ep = Episode::new("cli", body.as_bytes(), &acl);
@@ -427,7 +412,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             branch,
             breaking,
         }) => {
-            let s = memstore::schema::Schema::load(&schema)?;
+            let s = memstore::query::schema::Schema::load(&schema)?;
             let id = store
                 .set_schema(&Scope::parse(&scope)?, &branch, "cli", &s, breaking)
                 .await?;
@@ -458,7 +443,7 @@ async fn run(cmd: Cmd) -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
             let t = std::time::Instant::now();
-            let (passages, files) = memstore::passages::update(&store, &scope).await?;
+            let (passages, files) = memstore::search::passages::update(&store, &scope).await?;
             println!(
                 "indexed {passages} passages from {files} new episodes files in {:.1}s",
                 t.elapsed().as_secs_f64()
@@ -470,9 +455,8 @@ async fn run(cmd: Cmd) -> Result<()> {
             groups,
         } => {
             let groups = groups.map_or(vec![], |g| memstore::split_list(&g));
-            memstore::serve::serve(port, Scope::parse(&scope)?, groups).await?;
+            memstore::server::serve(port, Scope::parse(&scope)?, groups).await?;
         }
-        Cmd::Team { .. } => unreachable!("handled above"),
         Cmd::SearchBatch { input, output } => search_batch(&store, &input, &output).await?,
         Cmd::Search { scope, user, text } => {
             let t = std::time::Instant::now();
@@ -529,6 +513,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             anyhow::ensure!(wrong == 0, "{wrong} gold questions answered wrong");
         }
         Cmd::Check(c) => println!("{}", check(c, catalog, &store).await?),
+        Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
@@ -543,7 +528,7 @@ async fn run(cmd: Cmd) -> Result<()> {
 async fn dataset(d: &DatasetCmd) -> Result<()> {
     match d {
         DatasetCmd::List => {
-            for (name, latest) in memstore::dataset::list().await? {
+            for (name, latest) in memstore::harness::dataset::list().await? {
                 println!("{name}\t{latest}");
             }
         }
@@ -552,7 +537,7 @@ async fn dataset(d: &DatasetCmd) -> Result<()> {
             let dir = dir
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(format!("claude_corpora/{name}")));
-            let (fetched, kept) = memstore::dataset::get(spec, &dir).await?;
+            let (fetched, kept) = memstore::harness::dataset::get(spec, &dir).await?;
             println!(
                 "{spec} -> {}: {fetched} fetched, {kept} already there",
                 dir.display()
@@ -567,7 +552,7 @@ async fn dataset(d: &DatasetCmd) -> Result<()> {
             let version = version
                 .clone()
                 .unwrap_or_else(|| chrono::Utc::now().format("%Y%m%d-%H%M").to_string());
-            let n = memstore::dataset::put(name, dir, &version, description).await?;
+            let n = memstore::harness::dataset::put(name, dir, &version, description).await?;
             println!("{name}@{version}: {n} files");
         }
     }
@@ -579,7 +564,7 @@ async fn check(
     catalog: std::sync::Arc<dyn iceberg::Catalog>,
     store: &Store,
 ) -> Result<String> {
-    use memstore::checks;
+    use memstore::harness::checks;
     Ok(match c {
         CheckCmd::Concurrent {
             scope,
@@ -752,7 +737,7 @@ async fn search_batch(
                 }
                 if let Some(b) = store.episode_body(&scope, &who, src).await? {
                     let text =
-                        memstore::serve::best_window(&String::from_utf8_lossy(&b), query, chars);
+                        memstore::server::best_window(&String::from_utf8_lossy(&b), query, chars);
                     snippets.insert(src.clone(), serde_json::json!(text));
                 }
             }
@@ -770,71 +755,6 @@ async fn search_batch(
             serde_json::json!({"id": r["id"], "hits": hits, "snippets": snippets,
                 "search_ms": search_ms, "total_ms": t.elapsed().as_secs_f64() * 1e3})
         )?;
-    }
-    Ok(())
-}
-
-async fn team_cmd(cmd: TeamCmd) -> Result<()> {
-    use memstore::team::{Team, issue_keys};
-    let read = |p: &PathBuf| {
-        std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
-    };
-    match cmd {
-        TeamCmd::Check { csv } => {
-            let team = Team::parse(&read(&csv)?)?;
-            for (email, closure) in team.closures() {
-                let p = team.get(&email).unwrap();
-                println!(
-                    "{email} ({}; manager {}): {}",
-                    p.name,
-                    p.manager.as_deref().unwrap_or("-"),
-                    closure.join(" ")
-                );
-            }
-            println!("{} people, ok", team.people().len());
-        }
-        TeamCmd::Keys {
-            csv,
-            keys_file,
-            only,
-            rotate,
-        } => {
-            let team = Team::parse(&read(&csv)?)?;
-            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(&keys_file) {
-                Ok(t) => serde_json::from_str(&t)
-                    .map_err(|e| anyhow::anyhow!("{}: {e}", keys_file.display()))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-                Err(e) => anyhow::bail!("{}: {e}", keys_file.display()),
-            };
-            let only = only.map_or(vec![], |o| memstore::split_list(&o));
-            let (issued, rows) = issue_keys(&team, &existing, &only, rotate)?;
-            let tmp = keys_file.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_string_pretty(&rows)?)?;
-            std::fs::rename(&tmp, &keys_file)?;
-            for (email, key) in &issued {
-                println!("{email} {key}");
-            }
-            eprintln!(
-                "{} keys issued, {} rows in {} (restart the server to pick them up)",
-                issued.len(),
-                rows.len(),
-                keys_file.display()
-            );
-        }
-        TeamCmd::Load { csv, url, key } => {
-            let text = read(&csv)?;
-            Team::parse(&text)?; // say what's wrong here, not through the server
-            let res = reqwest::Client::new()
-                .post(format!("{}/team", url.trim_end_matches('/')))
-                .bearer_auth(key)
-                .body(text)
-                .send()
-                .await?;
-            let status = res.status();
-            let body = res.text().await.unwrap_or_default();
-            anyhow::ensure!(status.is_success(), "{url}/team: {status} {body}");
-            println!("{body}");
-        }
     }
     Ok(())
 }

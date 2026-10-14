@@ -1,295 +1,16 @@
-//! Authorization: who a caller is and which episodes they may read, fast.
-//!
-//! The hierarchy (org chart, teams, roles, account teams, Slack channel membership) lives in the
-//! customer's systems. It reaches the engine already flattened into a caller's **closure**: the
-//! `groups` on their `Principal`. Episodes carry only a short flat ACL (1-3 entries), never an
-//! expanded member list, so a membership change rewrites one caller's closure and no episode.
-//!
-//! [`AclIndex`] answers "may this closure read this episode" with roaring bitmaps: one bitmap of
-//! episode ordinals per ACL entry, and a caller's visible set is the OR of the bitmaps of the
-//! entries their closure can match. The result is cached per closure, so after the first request
-//! a visibility test is one bit test.
-//!
-//! Callers are authenticated by [`TokenAuth`]: per-org API keys (service callers) or signed JWTs
-//! (a user's identity and groups, passed on by the app).
+//! How a caller proves who they are: API keys (service callers), signed JWTs (a user's identity and
+//! groups, passed on by the app) and, through [`OidcConfig`], an identity provider's ID tokens.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use roaring::RoaringBitmap;
 use serde::Deserialize;
 use sha2::Digest;
 
-/// What an ACL id may be made of. Group names from an IdP that don't fit (a space, a colon, a comma) can never
-/// match an ACL entry, and a colon would let a group pose as another kind of entry (`role:`), so they are dropped.
-pub fn is_acl_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
-}
-
-/// An id as compared. Emails (anything with an `@`) are case-insensitive, so an IdP's `Amy@X.com` and a
-/// writer's `amy@x.com` are one person; every other id (a Snowflake user, a role) stays exact. Only ASCII
-/// letters fold: a Unicode lower-casing would make a Kelvin sign (`K`) in someone else's address equal to `k`.
-pub fn norm_id(id: &str) -> String {
-    if id.contains('@') {
-        id.to_ascii_lowercase()
-    } else {
-        id.to_string()
-    }
-}
-
-/// An ACL entry as compared: the ids of `user:` and `group:` entries (a Google group is an email) go through
-/// [`norm_id`].
-pub fn norm_entry(entry: &str) -> String {
-    match entry.split_once(':') {
-        Some((kind @ ("user" | "group"), id)) => format!("{kind}:{}", norm_id(id)),
-        _ => entry.to_string(),
-    }
-}
-
-/// The ACL entries a caller can match: `*`, `user:<id>`, `group:<g>`, `role:<r>`. A closure entry
-/// `role:<r>` is a held role and never matches a `group:` entry (mirrors `Principal::can_see`).
-pub fn tokens_of(user: &str, groups: &[String]) -> Vec<String> {
-    let mut t = Vec::with_capacity(groups.len() + 2);
-    t.push("*".to_string());
-    t.push(format!("user:{}", norm_id(user)));
-    for g in groups {
-        match g.strip_prefix("role:") {
-            Some(r) => t.push(format!("role:{r}")),
-            None => t.push(format!("group:{}", norm_id(g))),
-        }
-    }
-    t.sort_unstable();
-    t.dedup();
-    t
-}
-
-/// Cap on cached per-closure bitmaps (a dense one is ~100 KB at 1M episodes); a full cache is dropped whole (they rebuild in microseconds).
-const CACHE_MAX: usize = 512;
-
-static NEXT_INDEX: AtomicU64 = AtomicU64::new(1);
-
-/// Episode ordinals and, per ACL entry, the bitmap of episodes it grants. Built once per ledger
-/// state (it lives inside the branch's visibility snapshot).
-pub struct AclIndex {
-    id: u64,
-    ordinal: HashMap<String, u32>,
-    /// Episode ids by ordinal.
-    ids: Vec<String>,
-    by_entry: HashMap<String, RoaringBitmap>,
-    cache: Mutex<HashMap<Vec<String>, Arc<RoaringBitmap>>>,
-}
-
-impl AclIndex {
-    pub fn build(acls: &HashMap<String, Vec<String>>) -> Self {
-        let mut ordinal = HashMap::with_capacity(acls.len());
-        let mut ids = Vec::with_capacity(acls.len());
-        let mut by_entry: HashMap<String, RoaringBitmap> = HashMap::new();
-        for (i, (episode, acl)) in acls.iter().enumerate() {
-            let o = i as u32;
-            ordinal.insert(episode.clone(), o);
-            ids.push(episode.clone());
-            for entry in acl {
-                by_entry.entry(norm_entry(entry)).or_default().insert(o);
-            }
-        }
-        AclIndex {
-            id: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
-            ordinal,
-            ids,
-            by_entry,
-            cache: Mutex::default(),
-        }
-    }
-
-    /// Identifies this snapshot, so a caller can memoize its visible set per snapshot.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub fn ordinal(&self, episode: &str) -> Option<u32> {
-        self.ordinal.get(episode).copied()
-    }
-
-    /// The episodes a closure may read, given as its sorted [`tokens_of`].
-    pub fn visible(&self, tokens: &[String]) -> Arc<RoaringBitmap> {
-        if let Some(b) = self.cache.lock().unwrap().get(tokens) {
-            return b.clone();
-        }
-        let mut seen = RoaringBitmap::new();
-        for t in tokens {
-            if let Some(b) = self.by_entry.get(t) {
-                seen |= b;
-            }
-        }
-        let seen = Arc::new(seen);
-        let mut cache = self.cache.lock().unwrap();
-        if cache.len() >= CACHE_MAX {
-            cache.clear();
-        }
-        cache.insert(tokens.to_vec(), seen.clone());
-        seen
-    }
-
-    /// The ids of the episodes in `seen`, when there are at most `max` of them: a narrow reader's whole
-    /// visible set, small enough to hand to the search index as a prefilter. `None` for a wide one.
-    pub fn ids_if_narrow(&self, seen: &RoaringBitmap, max: usize) -> Option<Vec<String>> {
-        (seen.len() <= max as u64)
-            .then(|| seen.iter().map(|o| self.ids[o as usize].clone()).collect())
-    }
-
-    /// Episodes in the index.
-    pub fn len(&self) -> usize {
-        self.ordinal.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ordinal.is_empty()
-    }
-}
-
-/// Membership changes pushed by the customer's systems (IdP/SCIM, account-team, Slack join/leave
-/// events), applied on top of whatever groups a caller's token carries. Changes take effect on the
-/// caller's next request: no token re-minting, no re-indexing.
-#[derive(Default)]
-pub struct ClosureStore {
-    /// The pilot team csv's closures by email (`crate::team`), under every caller's token groups and
-    /// the edits; replaced whole when the csv is reloaded.
-    team: Mutex<HashMap<String, Vec<String>>>,
-    edits: Mutex<HashMap<String, Edit>>,
-    generation: AtomicU64,
-    /// Users refused outright (lower-cased: an IdP's casing of an email must not slip past), and the file
-    /// they are kept in so a restart doesn't let them back in.
-    disabled: Mutex<std::collections::BTreeSet<String>>,
-    disabled_file: Option<std::path::PathBuf>,
-}
-
-#[derive(Default, Clone, Debug, PartialEq)]
-struct Edit {
-    add: Vec<String>,
-    remove: Vec<String>,
-}
-
-impl ClosureStore {
-    /// A store whose disabled users are kept in `path` (a JSON list), read now and rewritten on every
-    /// change. A file that exists but can't be read is an error: starting without it would let disabled users in.
-    pub fn with_disabled_file(path: std::path::PathBuf) -> Result<Self> {
-        let disabled = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<Vec<String>>(&text)
-                .with_context(|| format!("disabled users file {}", path.display()))?
-                .into_iter()
-                .map(|u| u.to_ascii_lowercase())
-                .collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-        };
-        Ok(ClosureStore {
-            disabled: Mutex::new(disabled),
-            disabled_file: Some(path),
-            ..Default::default()
-        })
-    }
-
-    /// Whether any of a caller's ids is disabled.
-    pub fn any_disabled(&self, ids: &[String]) -> bool {
-        let set = self.disabled.lock().unwrap();
-        ids.iter().any(|id| set.contains(&id.to_ascii_lowercase()))
-    }
-
-    /// Refuse (or let back in) every request made as `user`. Kept on disk first when there is a file: a
-    /// disable that couldn't be saved is an error, not a silent loss at the next restart.
-    pub fn set_disabled(&self, user: &str, disabled: bool) -> Result<()> {
-        let mut set = self.disabled.lock().unwrap();
-        let mut next = set.clone();
-        if disabled {
-            next.insert(user.to_ascii_lowercase());
-        } else {
-            next.remove(&user.to_ascii_lowercase());
-        }
-        if let Some(path) = &self.disabled_file {
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_string(&next)?)
-                .and_then(|_| std::fs::rename(&tmp, path))
-                .with_context(|| format!("save {}", path.display()))?;
-        }
-        *set = next;
-        self.generation.fetch_add(1, Ordering::Release);
-        Ok(())
-    }
-
-    /// Groups to add and remove for `user`; a later call replaces the earlier one.
-    pub fn set(&self, user: &str, add: Vec<String>, remove: Vec<String>) {
-        let mut e = self.edits.lock().unwrap();
-        if add.is_empty() && remove.is_empty() {
-            e.remove(&norm_id(user));
-        } else {
-            e.insert(norm_id(user), Edit { add, remove });
-        }
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// Replace the team csv's closures (emails already normalized).
-    pub fn set_team(&self, closures: HashMap<String, Vec<String>>) {
-        *self.team.lock().unwrap() = closures;
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// Bumps whenever any caller's closure was edited; a cached principal is only good for the
-    /// generation it was made in.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    pub fn apply(&self, user: &str, mut groups: Vec<String>) -> Vec<String> {
-        if let Some(team) = self.team.lock().unwrap().get(&norm_id(user)) {
-            for g in team {
-                if !groups.contains(g) {
-                    groups.push(g.clone());
-                }
-            }
-        }
-        let edits = self.edits.lock().unwrap();
-        match edits.get(&norm_id(user)) {
-            None => groups,
-            Some(e) => {
-                let mut g: Vec<String> = groups
-                    .into_iter()
-                    .filter(|g| !e.remove.contains(g))
-                    .collect();
-                for a in &e.add {
-                    if !g.contains(a) {
-                        g.push(a.clone());
-                    }
-                }
-                g
-            }
-        }
-    }
-}
-
-/// Slack episodes. An episode's ACL names its channel, never its members; membership lives in each
-/// member's closure (`closure_entry`), so a join or leave touches one caller and no episode.
-pub mod slack {
-    /// ACL entries for an episode from a Slack channel. Public channels are readable by the whole
-    /// org; private channels, DMs and group DMs by whoever holds that channel in their closure.
-    /// The org prefix keeps tenants' channel ids from colliding.
-    pub fn episode_acl(org: &str, channel_id: &str, is_private: bool) -> Vec<String> {
-        if is_private {
-            vec![format!("group:{}", closure_entry(org, channel_id))]
-        } else {
-            vec![format!("group:{org}")]
-        }
-    }
-
-    /// The closure entry that holds a member's access to a channel's history.
-    pub fn closure_entry(org: &str, channel_id: &str) -> String {
-        format!("{org}.slack.{channel_id}")
-    }
-}
+use super::acl::is_acl_id;
+use super::oidc::{provider_http, token_issuer};
+use super::{OidcConfig, OrgProvider};
 
 #[derive(Deserialize)]
 struct ApiKeyRow {
@@ -439,6 +160,26 @@ pub struct JwtConfig {
 }
 
 impl JwtConfig {
+    /// A line saying how tokens are checked, having fetched the JWKS if that is the key source (so a wrong
+    /// URL or an unreachable issuer shows up before a user does).
+    pub async fn probe(&self) -> Result<String> {
+        let keys = match &self.keys {
+            Keys::Fixed(_) => format!("{:?} key", self.validation.algorithms[0]),
+            Keys::Jwks(j) => format!("{} RS256 keys at {}", j.fetch().await?.len(), j.url),
+        };
+        Ok(format!(
+            "{keys}; issuer {}, audience {}, user from {}, groups from `{}`{}",
+            self.opts.issuer,
+            self.opts.audience,
+            self.opts.user_claims.join("|"),
+            self.opts.groups_claim,
+            match &self.opts.org {
+                Some((claim, org)) => format!(", `{claim}` must be {org}"),
+                None => ", no org claim".to_string(),
+            }
+        ))
+    }
+
     pub fn new(keys: KeySource, opts: JwtOptions) -> Result<Self> {
         use jsonwebtoken::{Algorithm, DecodingKey, Validation};
         // The algorithm is pinned by the key source, never read from the token: a token can't pick HS256 and
@@ -567,11 +308,13 @@ impl JwtConfig {
             groups,
             admin: false,
             aliases,
+            ..Default::default()
         })
     }
 }
 
 /// Who a token or key proves the caller is.
+#[derive(Default)]
 pub struct Caller {
     /// The id requests run as.
     pub user: String,
@@ -579,12 +322,40 @@ pub struct Caller {
     pub admin: bool,
     /// Every id the credential names them by (a JWT's `sub` and email, `key:<id>` for an API key).
     pub aliases: Vec<String>,
+    /// Signed in through an identity provider (a person).
+    pub person: bool,
+    /// Signed in through these orgs' own provider: it vouches for them in these orgs only.
+    pub orgs: Option<std::collections::BTreeSet<String>>,
+    /// The groups their org's provider says they're in.
+    pub idp_groups: Vec<String>,
+    /// The provider said, in so many words, that the email is verified (some leave it out, and some
+    /// let people set an email they don't own).
+    pub email_verified: bool,
 }
+
+fn says_verified(claims: &serde_json::Value) -> bool {
+    claims["email_verified"] == true || claims["email_verified"] == "true"
+}
+
+/// What is known of an org's provider: its keys, or that reading them failed (and when).
+enum Issuer {
+    Ready(Arc<OidcConfig>),
+    Failed(std::time::Instant),
+}
+
+/// A provider that couldn't be read isn't asked again for this long: tokens naming it can't make the
+/// server fetch on every request.
+const ISSUER_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// API keys and signed tokens: how a caller proves who they are.
 pub struct TokenAuth {
     keys: Vec<ApiKeyRow>,
     jwt: Option<JwtConfig>,
+    oidc: Option<OidcConfig>,
+    /// Orgs' own providers, by issuer, discovered when their first token arrives.
+    org_issuers: std::sync::Mutex<HashMap<String, Issuer>>,
+    /// Orgs' providers may be served over http from this machine (a provider running locally, in tests).
+    local_issuers: bool,
 }
 
 /// API keys start with this, so a bearer is told from a JWT without trying both.
@@ -596,10 +367,6 @@ impl TokenAuth {
             Some(j) => serde_json::from_str(j).context("MEMSTORE_API_KEYS")?,
             None => vec![],
         };
-        anyhow::ensure!(
-            !keys.is_empty() || jwt.is_some(),
-            "token auth needs MEMSTORE_API_KEYS or a JWT key"
-        );
         let mut seen = HashSet::new();
         for k in &keys {
             anyhow::ensure!(
@@ -609,7 +376,60 @@ impl TokenAuth {
             );
             anyhow::ensure!(seen.insert(&k.id), "duplicate api key id {}", k.id);
         }
-        Ok(TokenAuth { keys, jwt })
+        Ok(TokenAuth {
+            keys,
+            jwt,
+            oidc: None,
+            org_issuers: Default::default(),
+            local_issuers: false,
+        })
+    }
+
+    /// Also accept people's ID tokens from an identity provider.
+    pub fn with_oidc(mut self, oidc: OidcConfig) -> Self {
+        self.oidc = Some(oidc);
+        self
+    }
+
+    /// Let orgs connect providers served over http on this machine (`MEMSTORE_ALLOW_LOCAL_ISSUERS`): for
+    /// a provider run locally. Otherwise an org's provider and its keys must be https.
+    pub fn allow_local_issuers(mut self) -> Self {
+        self.local_issuers = true;
+        self
+    }
+
+    /// An org admin names the provider, and the server fetches from it: only https (or, when allowed,
+    /// http on this machine).
+    fn fetchable(&self, url: &str) -> Result<()> {
+        let u = reqwest::Url::parse(url).with_context(|| format!("{url} is not a URL"))?;
+        let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        anyhow::ensure!(
+            u.scheme() == "https" || (self.local_issuers && u.scheme() == "http" && local),
+            "{url}: an org's identity provider must be served over https"
+        );
+        Ok(())
+    }
+
+    /// Whether any caller could authenticate.
+    pub fn has_credentials(&self) -> bool {
+        !self.keys.is_empty() || self.jwt.is_some() || self.oidc.is_some()
+    }
+
+    /// The identity provider people sign in with, if any.
+    pub fn oidc(&self) -> Option<&OidcConfig> {
+        self.oidc.as_ref()
+    }
+
+    /// How many API keys there are, and how many of them are admin keys.
+    pub fn key_counts(&self) -> (usize, usize) {
+        (
+            self.keys.len(),
+            self.keys.iter().filter(|k| k.admin).count(),
+        )
+    }
+
+    pub fn jwt(&self) -> Option<&JwtConfig> {
+        self.jwt.as_ref()
     }
 
     /// A key's caller, if `token` is one of ours.
@@ -641,6 +461,7 @@ impl TokenAuth {
                 user: k.user,
                 groups: k.groups,
                 admin: k.admin,
+                ..Default::default()
             });
         }
         let jwt = self
@@ -648,6 +469,143 @@ impl TokenAuth {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("signed tokens aren't accepted here"))?;
         jwt.verify(token).await
+    }
+
+    /// Whether `token` may be an org's own provider's: a JWT from an issuer neither this server's
+    /// provider nor the app's tokens use. Only then does the caller need the directory's providers.
+    pub fn wants_org_providers(&self, token: &str) -> bool {
+        if token.starts_with(KEY_PREFIX) {
+            return false;
+        }
+        match token_issuer(token) {
+            Some(iss) => {
+                !self.oidc.as_ref().is_some_and(|o| o.issuer == iss)
+                    && !self
+                        .jwt
+                        .as_ref()
+                        .is_some_and(|j| j.opts.issuer.trim_end_matches('/') == iss)
+            }
+            None => false,
+        }
+    }
+
+    /// [`Self::authenticate`], also accepting ID tokens from this server's identity provider and from
+    /// orgs' own (`providers`). People hold no groups of their own: what they may read comes from the
+    /// scope they select. One signed in through an org's provider is bound to that org.
+    pub async fn authenticate_any(&self, token: &str, providers: &[OrgProvider]) -> Result<Caller> {
+        if token.starts_with(KEY_PREFIX) {
+            return self.authenticate(token).await;
+        }
+        let iss = token_issuer(token).unwrap_or_default();
+        let mine: Vec<&OrgProvider> = providers
+            .iter()
+            .filter(|p| p.issuer.trim_end_matches('/') == iss)
+            .collect();
+        if let Some(o) = &self.oidc
+            && o.issuer == iss
+        {
+            // The server's provider; an org may use the same issuer with its own client.
+            match o.verify_for(token, &o.audiences).await {
+                Ok((user, claims)) => {
+                    return Ok(Caller {
+                        aliases: vec![user.clone()],
+                        user,
+                        person: true,
+                        email_verified: says_verified(&claims),
+                        ..Default::default()
+                    });
+                }
+                Err(e) if mine.is_empty() => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if mine.is_empty() {
+            return self.authenticate(token).await;
+        }
+        let config = self.org_issuer(&iss).await?;
+        let audiences: Vec<String> = mine
+            .iter()
+            .flat_map(|p| p.client_ids.iter().cloned())
+            .collect();
+        let (user, claims) = config.verify_for(token, &audiences).await?;
+        let aud: Vec<&str> = match &claims["aud"] {
+            serde_json::Value::String(a) => vec![a.as_str()],
+            serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect(),
+            _ => vec![],
+        };
+        let mine: Vec<&&OrgProvider> = mine
+            .iter()
+            .filter(|p| p.client_ids.iter().any(|c| aud.contains(&c.as_str())))
+            .collect();
+        let mut idp_groups: Vec<String> = mine
+            .iter()
+            .flat_map(|p| {
+                claims[p.groups_claim.as_str()]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|g| g.as_str().map(String::from))
+            .collect();
+        idp_groups.sort();
+        idp_groups.dedup();
+        Ok(Caller {
+            aliases: vec![user.clone()],
+            user,
+            person: true,
+            email_verified: says_verified(&claims),
+            orgs: Some(mine.iter().map(|p| p.org.clone()).collect()),
+            idp_groups,
+            ..Default::default()
+        })
+    }
+
+    /// An org provider's keys, read once per issuer.
+    async fn org_issuer(&self, issuer: &str) -> Result<Arc<OidcConfig>> {
+        match self.org_issuers.lock().unwrap().get(issuer) {
+            Some(Issuer::Ready(c)) => return Ok(c.clone()),
+            Some(Issuer::Failed(at)) if at.elapsed() < ISSUER_RETRY => {
+                anyhow::bail!("{issuer} couldn't be read lately")
+            }
+            _ => {}
+        }
+        // Read without holding the lock: one slow provider doesn't hold up the others.
+        let read = async {
+            self.fetchable(issuer)?;
+            let c = OidcConfig::discover_issuer(issuer, vec![]).await?;
+            self.fetchable(&c.jwks_uri)?;
+            anyhow::Ok(Arc::new(c))
+        }
+        .await;
+        let entry = match &read {
+            Ok(c) => Issuer::Ready(c.clone()),
+            Err(_) => Issuer::Failed(std::time::Instant::now()),
+        };
+        self.org_issuers
+            .lock()
+            .unwrap()
+            .insert(issuer.to_string(), entry);
+        read
+    }
+
+    /// Check that an org's provider can be used: its discovery document and keys are readable.
+    pub async fn check_issuer(&self, issuer: &str) -> Result<()> {
+        self.fetchable(issuer)?;
+        let c = OidcConfig::discover_issuer(issuer, vec![]).await?;
+        self.fetchable(&c.jwks_uri)?;
+        provider_http()
+            .get(&c.jwks_uri)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<jsonwebtoken::jwk::JwkSet>()
+            .await
+            .context("the issuer's signing keys")?;
+        self.org_issuers
+            .lock()
+            .unwrap()
+            .insert(c.issuer.clone(), Issuer::Ready(Arc::new(c)));
+        Ok(())
     }
 }
 

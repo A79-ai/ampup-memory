@@ -1,0 +1,1144 @@
+//! Orgs, teams and signing in, end to end: a real `memstore serve` that accepts an identity provider's ID
+//! tokens, a stand-in identity provider (OpenID discovery, PKCE authorization codes, RS256 ID tokens), and
+//! the `memstore` binary run the way people run it: `auth login`, `config set org|team`, `team …`,
+//! `org sync`, `remote search`.
+
+use std::collections::HashMap;
+use std::io::BufRead;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::people::directory::{self, Actor, Change};
+use memstore::server::{Options, serve_with};
+use memstore::{Episode, Fact, Scope, Store, platform};
+use serde_json::{Value, json};
+use sha2::Digest;
+
+const CLIENT_ID: &str = "memstore-cli";
+const ADMIN_KEY: &str = "msk_platform_admin_for_tests";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The identity provider: whoever `signs_in` is approves the next sign-in at once, in `groups`.
+struct Idp {
+    url: String,
+    signs_in: Arc<Mutex<String>>,
+    groups: Arc<Mutex<Vec<String>>>,
+}
+
+/// code -> (user, PKCE challenge)
+type Codes = Arc<Mutex<HashMap<String, (String, String)>>>;
+
+fn id_token(issuer: &str, user: &str, pem: &[u8]) -> String {
+    id_token_for(issuer, user, CLIENT_ID, &[], pem)
+}
+
+fn id_token_for(issuer: &str, user: &str, aud: &str, groups: &[String], pem: &[u8]) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    jsonwebtoken::encode(
+        &header,
+        &json!({"iss": issuer, "aud": aud, "sub": format!("sub-{user}"), "email": user,
+                "email_verified": true, "groups": groups, "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(pem).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn start_idp() -> Idp {
+    start_idp_for(CLIENT_ID).await
+}
+
+/// An identity provider whose one client is `client_id`.
+async fn start_idp_for(client_id: &'static str) -> Idp {
+    let port = free_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let signs_in = Arc::new(Mutex::new(String::new()));
+    let groups: Arc<Mutex<Vec<String>>> = Arc::default();
+    let codes: Codes = Arc::default();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (issuer, who, in_groups) = (url.clone(), signs_in.clone(), groups.clone());
+    tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let (issuer, who, codes, in_groups) = (
+                issuer.clone(),
+                who.clone(),
+                codes.clone(),
+                in_groups.clone(),
+            );
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let (issuer, who, codes, in_groups) = (
+                            issuer.clone(),
+                            who.clone(),
+                            codes.clone(),
+                            in_groups.clone(),
+                        );
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let query: HashMap<String, String> =
+                                url_pairs(req.uri().query().unwrap_or(""));
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let form: HashMap<String, String> =
+                                url_pairs(std::str::from_utf8(&body).unwrap());
+                            let ok = |v: Value| {
+                                hyper::Response::builder()
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(v.to_string())))
+                                    .unwrap()
+                            };
+                            let refuse = |e: &str| {
+                                hyper::Response::builder()
+                                    .status(400)
+                                    .body(Full::new(Bytes::from(json!({"error": e}).to_string())))
+                                    .unwrap()
+                            };
+                            Ok::<_, hyper::Error>(match path.as_str() {
+                                "/.well-known/openid-configuration" => ok(json!({
+                                    "issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize"),
+                                    "token_endpoint": format!("{issuer}/token"), "jwks_uri": format!("{issuer}/jwks"),
+                                })),
+                                "/jwks" => ok(
+                                    json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+                                "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]}),
+                                ),
+                                "/authorize" => {
+                                    assert_eq!(query["client_id"], client_id);
+                                    assert_eq!(query["code_challenge_method"], "S256");
+                                    let code = uuid::Uuid::new_v4().to_string();
+                                    let user = who.lock().unwrap().clone();
+                                    codes.lock().unwrap().insert(
+                                        code.clone(),
+                                        (user, query["code_challenge"].clone()),
+                                    );
+                                    hyper::Response::builder()
+                                        .status(302)
+                                        .header(
+                                            "location",
+                                            format!(
+                                                "{}?code={code}&state={}",
+                                                query["redirect_uri"], query["state"]
+                                            ),
+                                        )
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                }
+                                "/token" if form["grant_type"] == "authorization_code" => {
+                                    let Some((user, challenge)) =
+                                        codes.lock().unwrap().remove(&form["code"])
+                                    else {
+                                        return Ok(refuse("invalid_grant"));
+                                    };
+                                    let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                        .encode(sha2::Sha256::digest(
+                                            form["code_verifier"].as_bytes(),
+                                        ));
+                                    if proof != challenge {
+                                        return Ok(refuse("invalid_grant"));
+                                    }
+                                    let groups = in_groups.lock().unwrap().clone();
+                                    let id = id_token_for(
+                                        &issuer,
+                                        &user,
+                                        client_id,
+                                        &groups,
+                                        include_bytes!("fixtures/idp_key.pem"),
+                                    );
+                                    ok(
+                                        json!({"access_token": "opaque", "token_type": "Bearer", "expires_in": 3600,
+                                    "refresh_token": format!("refresh-{user}"), "id_token": id}),
+                                    )
+                                }
+                                _ => refuse("unsupported"),
+                            })
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    Idp {
+        url,
+        signs_in,
+        groups,
+    }
+}
+
+fn url_pairs(s: &str) -> HashMap<String, String> {
+    reqwest::Url::parse(&format!("http://x/?{s}"))
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
+}
+
+struct Env {
+    server: String,
+    idp: Idp,
+    store: Store,
+    _dir: tempfile::TempDir,
+}
+
+/// A store on a local catalog with org `acme` (alice its admin), served with sign-in through `idp`.
+/// `directory_only`: every caller must select an org or team they belong to.
+async fn start(directory_only: bool) -> Env {
+    let idp = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let owner = Actor {
+        user: "owner".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let create = Change::CreateOrg {
+        org: "acme".into(),
+        admin: Some("Alice@acme.com".into()),
+    };
+    directory::apply(&store, &owner, &create).await.unwrap();
+
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&idp.url, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog),
+            token_auth: Some(auth),
+            directory_only,
+            ..Default::default()
+        },
+    ));
+    let server = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&server).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Env {
+        server,
+        idp,
+        store,
+        _dir: dir,
+    }
+}
+
+/// One person at a terminal: their own config directory.
+struct Person {
+    home: tempfile::TempDir,
+}
+
+impl Person {
+    fn new() -> Self {
+        Person {
+            home: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
+        c.args(args)
+            .env("MEMSTORE_CONFIG_DIR", self.home.path())
+            .env_remove("MEMSTORE_PLATFORM");
+        c
+    }
+
+    /// Run `memstore <args>`: (succeeded, stdout + stderr).
+    async fn run(&self, args: &[&str]) -> (bool, String) {
+        let mut c = self.cmd(args);
+        let out = tokio::task::spawn_blocking(move || c.output().unwrap())
+            .await
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    }
+
+    async fn ok(&self, args: &[&str]) -> String {
+        let (ok, out) = self.run(args).await;
+        assert!(ok, "memstore {} failed: {out}", args.join(" "));
+        out
+    }
+
+    async fn refused(&self, args: &[&str]) -> String {
+        let (ok, out) = self.run(args).await;
+        assert!(
+            !ok,
+            "memstore {} should have been refused: {out}",
+            args.join(" ")
+        );
+        out
+    }
+
+    /// `memstore auth login --no-browser`, with this person approving in "their browser".
+    async fn login(&self, env: &Env, email: &str) {
+        self.sign_in(
+            env,
+            email,
+            &["auth", "login", "--server", &env.server, "--no-browser"],
+        )
+        .await;
+    }
+
+    /// Run a command that signs in through the browser (`auth login`, `join`), approving as `email`.
+    async fn sign_in(&self, env: &Env, email: &str, args: &[&str]) -> String {
+        self.sign_in_at(&env.idp, email, args).await
+    }
+
+    /// [`Self::sign_in`] at `idp`.
+    async fn sign_in_at(&self, idp: &Idp, email: &str, args: &[&str]) -> String {
+        *idp.signs_in.lock().unwrap() = email.into();
+        let mut child = self
+            .cmd(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let url = tokio::task::spawn_blocking(move || {
+            std::io::BufReader::new(stderr)
+                .lines()
+                .map(|l| l.unwrap())
+                .find(|l| l.starts_with("http"))
+                .expect("a sign-in URL")
+        })
+        .await
+        .unwrap();
+        // The browser: the provider approves and redirects to the CLI's loopback listener.
+        let page = reqwest::get(&url).await.unwrap().text().await.unwrap();
+        assert!(page.contains("Signed in to memstore"), "{page}");
+        let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "login failed: {stdout}");
+        assert!(
+            stdout.contains(&format!("Signed in as {email}")),
+            "{stdout}"
+        );
+        stdout.into_owned()
+    }
+
+    /// Run `memstore <args>` answering its questions with `answers` on stdin.
+    async fn answer(&self, args: &[&str], answers: &str) -> String {
+        let mut c = self.cmd(args);
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let answers = answers.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut child = c.spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), answers.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        })
+        .await
+        .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success(),
+            "memstore {} failed: {text}",
+            args.join(" ")
+        );
+        text
+    }
+
+    /// The facts `remote search` returns, as `entity value` lines; retried until `want` shows up or 15 s
+    /// pass (the server reads a snapshot up to ~1 s old).
+    async fn search_until(&self, text: &str, want: &str) -> String {
+        let t = Instant::now();
+        loop {
+            let out = self.ok(&["remote", "search", text]).await;
+            if out.contains(want) || t.elapsed() > Duration::from_secs(15) {
+                return out;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+async fn remember(store: &Store, scope: &Scope, entity: &str, value: &str) {
+    store.ensure_scope(scope).await.unwrap();
+    let ep = Episode::new("note", format!("{entity} owner {value}").as_bytes(), &["*"]);
+    let f = Fact::new(entity, "owner", value).from_episodes(&[&ep]);
+    store.commit(scope, "test", &[ep], &[f]).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_org_admin_builds_teams_and_each_member_reads_only_the_team_they_select() {
+    let env = start(true).await;
+    let (alice, bob) = (Person::new(), Person::new());
+
+    // Alice signs in the way an MCP client would and manages her org through the server.
+    alice.login(&env, "alice@acme.com").await;
+    let status = alice.ok(&["auth", "status"]).await;
+    assert!(
+        status.contains("\"admin\""),
+        "alice is acme's admin: {status}"
+    );
+    alice.ok(&["config", "set", "org", "acme"]).await;
+    alice.ok(&["team", "create", "sales"]).await;
+    alice.ok(&["team", "add", "sales", "bob@acme.com"]).await;
+
+    // An IdP export: a dry run shows the plan, then the sync makes it so.
+    let export = alice.home.path().join("acme.csv");
+    std::fs::write(
+        &export,
+        "user,role,teams\nalice@acme.com,admin,\nbob@acme.com,member,sales\ncarol@acme.com,member,eng\n",
+    )
+    .unwrap();
+    let plan = alice
+        .ok(&["org", "sync", export.to_str().unwrap(), "--dry-run"])
+        .await;
+    assert!(plan.contains("would: create team acme/eng"), "{plan}");
+    assert!(
+        plan.contains("would: add carol@acme.com to acme/eng"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("bob"),
+        "bob is already as the export says: {plan}"
+    );
+    alice.ok(&["org", "sync", export.to_str().unwrap()]).await;
+    let teams = alice.ok(&["team", "list"]).await;
+    assert!(teams.contains("eng\tcarol@acme.com"), "{teams}");
+    assert!(teams.contains("sales\tbob@acme.com"), "{teams}");
+
+    // Each team's memory is its own.
+    remember(
+        &env.store,
+        &Scope::team("acme", "sales").unwrap(),
+        "deal:1",
+        "priya",
+    )
+    .await;
+    remember(
+        &env.store,
+        &Scope::team("acme", "eng").unwrap(),
+        "deal:2",
+        "marco",
+    )
+    .await;
+    remember(&env.store, &Scope::org("acme").unwrap(), "deal:3", "lena").await;
+
+    // Bob signs in and selects his team: he reads its memory and nothing of eng's.
+    bob.login(&env, "bob@acme.com").await;
+    bob.ok(&["config", "set", "org", "acme"]).await;
+    bob.ok(&["config", "set", "team", "sales"]).await;
+    let me = bob.ok(&["remote", "me"]).await;
+    assert!(me.contains("\"scope\": \"team:acme/sales\""), "{me}");
+    let found = bob.search_until("deal owner", "priya").await;
+    assert!(found.contains("priya"), "{found}");
+    assert!(
+        !found.contains("marco") && !found.contains("lena"),
+        "{found}"
+    );
+
+    // Selecting the org instead gives him the org's own memory.
+    bob.ok(&["config", "unset", "team"]).await;
+    let found = bob.search_until("deal owner", "lena").await;
+    assert!(
+        found.contains("lena") && !found.contains("priya"),
+        "{found}"
+    );
+
+    // Refused: a team he isn't in, an org he isn't in, and managing the org.
+    bob.ok(&["config", "set", "team", "eng"]).await;
+    let out = bob.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("not a member of team acme/eng"), "{out}");
+    bob.ok(&["config", "set", "org", "default"]).await;
+    let out = bob.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("not a member of org default"), "{out}");
+    bob.ok(&["config", "set", "org", "acme"]).await;
+    let out = bob.refused(&["team", "create", "bobs_team"]).await;
+    assert!(out.contains("may not change org acme"), "{out}");
+    let out = bob.refused(&["org", "create", "bobcorp"]).await;
+    assert!(out.contains("may not change org bobcorp"), "{out}");
+
+    // Alice can't sync herself out of her own org.
+    std::fs::write(&export, "bob@acme.com,member,sales\n").unwrap();
+    let out = alice
+        .refused(&["org", "sync", export.to_str().unwrap()])
+        .await;
+    assert!(out.contains("can't remove their own admin role"), "{out}");
+
+    // Removing Bob from sales takes the team's memory away from him on his next request.
+    alice.ok(&["team", "remove", "sales", "bob@acme.com"]).await;
+    bob.ok(&["config", "set", "team", "sales"]).await;
+    let out = bob.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("not a member of team acme/sales"), "{out}");
+
+    // Signing out forgets the credentials.
+    bob.ok(&["auth", "logout"]).await;
+    let out = bob.refused(&["remote", "me"]).await;
+    assert!(out.contains("not signed in"), "{out}");
+}
+
+#[tokio::test]
+async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_issue() {
+    // Callers may select nothing here, falling back to the served scope; people still may not.
+    let env = start(false).await;
+    remember(&env.store, &Scope::Org, "deal:9", "default-org-secret").await;
+    let http = reqwest::Client::new();
+
+    // An MCP client without a token learns where to sign in.
+    let r = http
+        .post(format!("{}/mcp", env.server))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let challenge = r.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        challenge.contains(&format!(
+            "resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+            env.server
+        )),
+        "{challenge}"
+    );
+    let meta: Value = http
+        .get(format!(
+            "{}/.well-known/oauth-protected-resource",
+            env.server
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta["authorization_servers"][0], env.idp.url);
+    assert_eq!(meta["memstore_cli_client_id"], CLIENT_ID);
+
+    // The provider's token is accepted; the same claims signed by another key are not.
+    let me = |token: String| {
+        let http = http.clone();
+        let url = format!("{}/me", env.server);
+        async move {
+            http.get(url)
+                .bearer_auth(token)
+                .header("x-memstore-org", "acme")
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let good = id_token(
+        &env.idp.url,
+        "alice@acme.com",
+        include_bytes!("fixtures/idp_key.pem"),
+    );
+    let r = me(good).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["scope"], "org:acme");
+    let forged = id_token(
+        &env.idp.url,
+        "alice@acme.com",
+        include_bytes!("fixtures/forged_key.pem"),
+    );
+    assert_eq!(me(forged).await.status(), 401);
+
+    // A provider token with no email can't pose as a member through a subject id that looks like one.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    let no_email = jsonwebtoken::encode(
+        &header,
+        &json!({"iss": env.idp.url, "aud": CLIENT_ID, "sub": "alice@acme.com", "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(me(no_email).await.status(), 401);
+
+    // A token from the provider for a user outside the org reads nothing of it.
+    let mallory = id_token(
+        &env.idp.url,
+        "mallory@evil.com",
+        include_bytes!("fixtures/idp_key.pem"),
+    );
+    let r = http
+        .post(format!("{}/search", env.server))
+        .bearer_auth(mallory)
+        .header("x-memstore-org", "acme")
+        .body(json!({"data": [[0, "deal", 10]]}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Selecting nothing doesn't hand a person the served scope: they're in no org, so nothing. Alice,
+    // in one org, gets that org's memory, not the served one.
+    let unselected = |token: String| {
+        let http = http.clone();
+        let url = format!("{}/search", env.server);
+        async move {
+            http.post(url)
+                .bearer_auth(token)
+                .body(json!({"data": [[0, "deal owner", 10]]}).to_string())
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let r = unselected(id_token(
+        &env.idp.url,
+        "mallory@evil.com",
+        include_bytes!("fixtures/idp_key.pem"),
+    ))
+    .await;
+    assert_eq!(r.status(), 403);
+    let alice = id_token(
+        &env.idp.url,
+        "alice@acme.com",
+        include_bytes!("fixtures/idp_key.pem"),
+    );
+    let r = unselected(alice).await;
+    assert_eq!(r.status(), 200);
+    let body = r.text().await.unwrap();
+    assert!(!body.contains("default-org-secret"), "{body}");
+
+    // Only the platform's admin key creates orgs over HTTP.
+    let r = http
+        .post(format!("{}/admin", env.server))
+        .bearer_auth(ADMIN_KEY)
+        .body(json!({"op": "create_org", "org": "globex", "admin": "gina@globex.com"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let dir = directory::Directory::load(&env.store).await.unwrap();
+    assert!(dir.is_admin("gina@globex.com", &Default::default(), "globex"));
+}
+
+#[tokio::test]
+async fn a_new_org_is_created_set_up_and_joined_from_the_cli() {
+    let env = start(true).await;
+    let (ops, gina, hal, ivy) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let s = env.server.as_str();
+
+    // The platform's operator creates the org with an admin key; it becomes their current context.
+    let out = ops
+        .ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    assert!(out.contains("svc:platform"), "{out}");
+    let out = ops
+        .ok(&["create-org", "globex", "--admin", "gina@globex.com"])
+        .await;
+    assert!(out.contains("Switched to context globex"), "{out}");
+    assert_eq!(
+        ops.ok(&["config", "current-context"]).await.trim(),
+        "globex"
+    );
+
+    // Gina joins: she's in one org, so she needn't name it.
+    let out = gina
+        .sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+        .await;
+    assert!(out.contains("Switched to context globex"), "{out}");
+
+    // `org init` asks what matters; she answers at the terminal, taking two suggestions.
+    let out = gina
+        .answer(
+            &["org", "init"],
+            "Globex sells wind turbines\nsales\n\n\nslack, crm\nfield, research\n",
+        )
+        .await;
+    assert!(out.contains("1/6 What does globex do"), "{out}");
+    assert!(out.contains("globex memory uses schema sales"), "{out}");
+    assert!(
+        out.contains("create team globex/field") && out.contains("create team globex/research"),
+        "{out}"
+    );
+    assert!(
+        out.contains("This is the memory of globex (Globex sells wind turbines). It matters most here: deals at risk and why"),
+        "{out}"
+    );
+
+    // Teams and invites, by email and from a file.
+    gina.ok(&["create-team", "ops"]).await;
+    let out = gina
+        .ok(&["invite", "--email", "hal@globex.com", "--team", "research"])
+        .await;
+    assert!(out.contains("hal@globex.com is member of globex"), "{out}");
+    assert!(
+        out.contains(&format!("memstore join {s} --org globex --team research")),
+        "{out}"
+    );
+    let people = gina.home.path().join("people.csv");
+    std::fs::write(&people, "email,role,teams\nivy@globex.com,member,field\n").unwrap();
+    let out = gina
+        .ok(&[
+            "invite",
+            "--file",
+            people.to_str().unwrap(),
+            "--team",
+            "research",
+        ])
+        .await;
+    assert!(out.contains("add ivy@globex.com to globex/field"), "{out}");
+    assert!(
+        out.contains("add ivy@globex.com to globex/research"),
+        "{out}"
+    );
+    let out = gina
+        .refused(&["invite", "--email", "x@globex.com", "--team", "nosuch"])
+        .await;
+    assert!(out.contains("no team globex/nosuch"), "{out}");
+    let out = gina.refused(&["invite", "--email", "not-an-email"]).await;
+    assert!(out.contains("is not an email address"), "{out}");
+
+    // Hal joins straight into his team. The server tells him, and his agents, what globex cares about.
+    let args = [
+        "join",
+        s,
+        "--org",
+        "globex",
+        "--team",
+        "research",
+        "--no-browser",
+    ];
+    let out = hal.sign_in(&env, "hal@globex.com", &args).await;
+    assert!(out.contains("Switched to context globex/research"), "{out}");
+    let me = hal.ok(&["whoami"]).await;
+    assert!(me.contains("\"scope\": \"team:globex/research\""), "{me}");
+    assert!(me.contains("deals at risk and why"), "{me}");
+    let token = hal.ok(&["auth", "print-token"]).await;
+    let init: Value = reqwest::Client::new()
+        .post(format!("{s}/mcp?org=globex&team=research"))
+        .bearer_auth(token.trim())
+        .body(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let told = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        told.starts_with("This is the memory of globex (Globex sells wind turbines)"),
+        "{told}"
+    );
+    assert!(
+        told.contains("Never record or repeat: passwords and secrets"),
+        "{told}"
+    );
+
+    // Contexts switch like kubectl's.
+    hal.ok(&["use", "globex"]).await;
+    assert!(
+        hal.ok(&["whoami"])
+            .await
+            .contains("\"scope\": \"org:globex\"")
+    );
+    let contexts = hal.ok(&["config", "get-contexts"]).await;
+    assert!(contexts.contains("*\tglobex\t"), "{contexts}");
+    assert!(contexts.contains("\tglobex/research\t"), "{contexts}");
+    hal.ok(&["use", "globex/research"]).await;
+    let me = hal.ok(&["--context", "globex", "whoami"]).await;
+    assert!(
+        me.contains("\"scope\": \"org:globex\""),
+        "--context overrides once: {me}"
+    );
+    assert!(hal.ok(&["whoami"]).await.contains("team:globex/research"));
+
+    // Refused: a member managing the org, and a team he isn't in.
+    let out = hal.refused(&["invite", "--email", "eve@globex.com"]).await;
+    assert!(out.contains("may not change org globex"), "{out}");
+    let out = hal.refused(&["org", "init", "--yes"]).await;
+    assert!(out.contains("may not change org globex"), "{out}");
+    hal.ok(&["use", "globex/field"]).await;
+    let out = hal.refused(&["remote", "search", "turbine"]).await;
+    assert!(out.contains("not a member of team globex/field"), "{out}");
+
+    // Ivy, invited from the file, is in both her teams.
+    ivy.sign_in(
+        &env,
+        "ivy@globex.com",
+        &[
+            "join",
+            s,
+            "--org",
+            "globex",
+            "--team",
+            "field",
+            "--no-browser",
+        ],
+    )
+    .await;
+    let me = ivy.ok(&["whoami"]).await;
+    assert!(
+        me.contains("\"field\"") && me.contains("\"research\""),
+        "{me}"
+    );
+}
+
+#[tokio::test]
+async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() {
+    let env = start(true).await;
+    let okta = start_idp_for("initech-cli").await;
+    let s = env.server.as_str();
+    let pem = include_bytes!("fixtures/idp_key.pem");
+    let (ops, peter, alice, hank, ivy) = (
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+    );
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "initech", "--admin", "peter@initech.com"])
+        .await;
+    ops.ok(&["create-team", "eng"]).await;
+    ops.ok(&["create-team", "sales"]).await;
+    remember(
+        &env.store,
+        &Scope::team("initech", "eng").unwrap(),
+        "bug:1",
+        "milton",
+    )
+    .await;
+    remember(
+        &env.store,
+        &Scope::team("initech", "sales").unwrap(),
+        "deal:9",
+        "lumbergh",
+    )
+    .await;
+
+    // Until initech connects a provider, the server's signs its people in.
+    peter
+        .sign_in(
+            &env,
+            "peter@initech.com",
+            &["join", s, "--org", "initech", "--no-browser"],
+        )
+        .await;
+    alice.login(&env, "alice@acme.com").await;
+
+    // Only initech's admins connect its provider, never with the server's own client, and a client
+    // already signing people in to one org can't be claimed by another.
+    let u = okta.url.as_str();
+    let connect = |org: &'static str, client: &'static str| {
+        [
+            "auth",
+            "setup",
+            "--org",
+            org,
+            "--provider",
+            "okta",
+            "--issuer",
+            u,
+            "--client-id",
+            client,
+        ]
+    };
+    let out = alice.refused(&connect("initech", "initech-cli")).await;
+    assert!(out.contains("may not change org initech"), "{out}");
+    let out = peter
+        .refused(&[
+            "auth",
+            "setup",
+            "--provider",
+            "oidc",
+            "--issuer",
+            &env.idp.url,
+            "--client-id",
+            CLIENT_ID,
+        ])
+        .await;
+    assert!(out.contains("the server's own sign-in"), "{out}");
+    let out = peter
+        .refused(&[
+            "auth",
+            "setup",
+            "--provider",
+            "oidc",
+            "--issuer",
+            "http://memory.example.com",
+            "--client-id",
+            "x",
+        ])
+        .await;
+    assert!(out.contains("must be an https:// URL"), "{out}");
+    let out = peter
+        .ok(&[&connect("initech", "initech-cli")[..], &["--require"]].concat())
+        .await;
+    assert!(out.contains("initech signs in with okta"), "{out}");
+    let out = alice.refused(&connect("acme", "initech-cli")).await;
+    assert!(
+        out.contains("already signs people in to org initech"),
+        "{out}"
+    );
+
+    // MCP clients (and `auth login`) asking about initech are sent to its provider; others to the server's.
+    let http = reqwest::Client::new();
+    let meta = |q: &'static str| {
+        let http = http.clone();
+        let url = format!("{s}/.well-known/oauth-protected-resource{q}");
+        async move {
+            http.get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let m = meta("?org=initech").await;
+    assert_eq!(m["authorization_servers"][0], okta.url.as_str(), "{m}");
+    assert_eq!(m["memstore_cli_client_id"], "initech-cli");
+    assert_eq!(
+        meta("").await["authorization_servers"][0],
+        env.idp.url.as_str()
+    );
+    let r = http
+        .post(format!("{s}/mcp?org=initech"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let challenge = r.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        challenge.contains("oauth-protected-resource?org=initech"),
+        "{challenge}"
+    );
+
+    // initech requires its provider: Peter's sign-in through the server's no longer counts there, until he
+    // signs in again and the server sends him to initech's.
+    let out = peter.refused(&["remote", "search", "anything"]).await;
+    assert!(out.contains("its own identity provider only"), "{out}");
+    let out = peter
+        .sign_in_at(
+            &okta,
+            "peter@initech.com",
+            &["auth", "login", "--no-browser"],
+        )
+        .await;
+    assert!(out.contains("counts in initech only"), "{out}");
+    peter.ok(&["remote", "search", "anything"]).await;
+
+    // Verified emails at initech.com join on their own, into eng. An admin can only claim their own
+    // domain, never a public mail service, and a domain joins people to one org.
+    let out = peter.refused(&["auth", "domain", "add", "gmail.com"]).await;
+    assert!(out.contains("public mail service"), "{out}");
+    let out = peter.refused(&["auth", "domain", "add", "acme.com"]).await;
+    assert!(out.contains("their own email's domain"), "{out}");
+    // Initech's own provider says whatever initech's admins make it say, so it can't prove a domain:
+    // the platform's operator adds it.
+    let out = peter
+        .refused(&["auth", "domain", "add", "initech.com"])
+        .await;
+    assert!(
+        out.contains("through the server's identity provider"),
+        "{out}"
+    );
+    ops.ok(&[
+        "auth",
+        "domain",
+        "add",
+        "initech.com",
+        "--team",
+        "eng",
+        "--org",
+        "initech",
+    ])
+    .await;
+    let out = ops
+        .refused(&["auth", "domain", "add", "initech.com", "--org", "acme"])
+        .await;
+    assert!(out.contains("already joins people to org initech"), "{out}");
+    hank.sign_in_at(
+        &okta,
+        "hank@initech.com",
+        &[
+            "join",
+            s,
+            "--org",
+            "initech",
+            "--team",
+            "eng",
+            "--no-browser",
+        ],
+    )
+    .await;
+    let out = hank.search_until("bug owner", "milton").await;
+    assert!(out.contains("milton"), "{out}");
+
+    // The provider's groups decide teams: Ivy, from outside initech.com, is in Sales.
+    let out = peter
+        .refused(&["auth", "map-group", "Sales", "--team", "marketing"])
+        .await;
+    assert!(out.contains("no team initech/marketing"), "{out}");
+    peter
+        .ok(&["auth", "map-group", "Sales", "--team", "sales"])
+        .await;
+    peter
+        .ok(&["auth", "map-group", "Engineering", "--team", "eng"])
+        .await;
+    *okta.groups.lock().unwrap() = vec!["Sales".into()];
+    ivy.sign_in_at(
+        &okta,
+        "ivy@contractor.io",
+        &[
+            "join",
+            s,
+            "--org",
+            "initech",
+            "--team",
+            "sales",
+            "--no-browser",
+        ],
+    )
+    .await;
+    let out = ivy.search_until("deal owner", "lumbergh").await;
+    assert!(out.contains("lumbergh"), "{out}");
+    ivy.ok(&["use", "initech/eng"]).await;
+    let out = ivy.refused(&["remote", "search", "bug owner"]).await;
+    assert!(out.contains("not a member of team initech/eng"), "{out}");
+
+    // The provider moves her to Engineering: her next sign-in follows, with no change here.
+    *okta.groups.lock().unwrap() = vec!["Engineering".into()];
+    let out = ivy
+        .sign_in_at(
+            &okta,
+            "ivy@contractor.io",
+            &[
+                "auth",
+                "setup",
+                "--org",
+                "initech",
+                "--test",
+                "--no-browser",
+            ],
+        )
+        .await;
+    assert!(out.contains("groups: [\"Engineering\"]"), "{out}");
+    assert!(out.contains("\"eng\""), "{out}");
+    let out = ivy.search_until("bug owner", "milton").await;
+    assert!(out.contains("milton"), "{out}");
+    ivy.ok(&["use", "initech/sales"]).await;
+    let out = ivy.refused(&["remote", "search", "deal owner"]).await;
+    assert!(out.contains("not a member of team initech/sales"), "{out}");
+
+    // initech's provider vouches for initech only: its token for alice@acme.com gets nothing in acme,
+    // where Alice is an admin, while the server's provider's token for her does.
+    let as_alice = |token: String, org: &'static str| {
+        let http = http.clone();
+        async move {
+            http.post(format!("{s}/search"))
+                .bearer_auth(token)
+                .header("x-memstore-org", org)
+                .body(json!({"data": [[0, "deal", 10]]}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let foreign = id_token_for(&okta.url, "alice@acme.com", "initech-cli", &[], pem);
+    assert_eq!(as_alice(foreign.clone(), "acme").await, 403);
+    assert_eq!(
+        as_alice(id_token(&env.idp.url, "alice@acme.com", pem), "acme").await,
+        200
+    );
+    let r = http
+        .post(format!("{s}/admin"))
+        .bearer_auth(&foreign)
+        .body(json!({"op": "create_team", "org": "acme", "team": "takeover"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    // Nor does a token issued to a client initech didn't register.
+    let stray = id_token_for(&okta.url, "hank@initech.com", "someone-else", &[], pem);
+    assert_eq!(as_alice(stray, "initech").await, 401);
+
+    // A domain admits only emails the provider says are verified.
+    ops.ok(&["auth", "domain", "add", "acme.com", "--org", "acme"])
+        .await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    let dave = |verified: Value| {
+        let mut claims = json!({"iss": env.idp.url, "aud": CLIENT_ID, "sub": "dave", "email": "dave@acme.com",
+                                "iat": now, "exp": now + 3600});
+        if !verified.is_null() {
+            claims["email_verified"] = verified;
+        }
+        jsonwebtoken::encode(
+            &header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_rsa_pem(pem).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(as_alice(dave(Value::Null), "acme").await, 403);
+    assert_eq!(as_alice(dave(json!(true)), "acme").await, 200);
+
+    // Removing someone holds against their domain.
+    peter.ok(&["member", "remove", "hank@initech.com"]).await;
+    let out = hank.refused(&["remote", "search", "bug owner"]).await;
+    assert!(out.contains("not a member of org initech"), "{out}");
+}

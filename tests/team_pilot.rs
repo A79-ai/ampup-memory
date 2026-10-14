@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use memstore::authz::TokenAuth;
-use memstore::serve::{Options, serve_with};
+use memstore::auth::TokenAuth;
+use memstore::server::{Options, serve_with};
 use memstore::{Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -70,7 +70,7 @@ async fn start(
 ) -> Server {
     let mut rows: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(keys_file).unwrap()).unwrap();
-    rows.push(json!({"id": "ops", "sha256": memstore::authz::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
+    rows.push(json!({"id": "ops", "sha256": memstore::auth::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
                      "user": "svc:ops", "groups": [], "admin": true}));
     let auth = TokenAuth::new(Some(&Value::Array(rows).to_string()), None).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")

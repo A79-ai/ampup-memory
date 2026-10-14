@@ -200,8 +200,8 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
 }
 
 fn uri(base: &str, scope: &Scope, part: &str) -> String {
-    // Named by the embedding provider too, except the default local model (see `crate::embed`).
-    let emb = crate::embed::provider().layout_tag();
+    // Named by the embedding provider too, except the default local model (see `crate::search::embed`).
+    let emb = crate::search::embed::provider().layout_tag();
     format!(
         "{}/{}/{LAYOUT}{emb}/{part}.lance",
         base.trim_end_matches('/'),
