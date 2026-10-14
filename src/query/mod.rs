@@ -450,18 +450,21 @@ impl Query {
     /// How text searches order their hits: recency as of the query's time (its `as_of`, the end
     /// of its window, or now; no later than the evidence window's end), and diversity for passages.
     pub fn rank(&self) -> crate::search::Rank {
-        let mut as_of = match self.time {
+        crate::search::Rank {
+            as_of: self.recency.then_some(self.reference_time()),
+            diverse: self.diverse,
+        }
+    }
+
+    /// The time a text search is judged as of: the query's `as_of`, the end of its `between`
+    /// window, or now, and no later than an `evidence.occurred` upper bound.
+    pub fn reference_time(&self) -> i64 {
+        let t = match self.time {
             Time::AsOf(t) => t,
             Time::Between(_, to) => to,
             Time::Now | Time::All => self.now,
         };
-        if let Some(to) = self.evidence_filter.to {
-            as_of = as_of.min(to);
-        }
-        crate::search::Rank {
-            as_of: self.recency.then_some(as_of),
-            diverse: self.diverse,
-        }
+        self.evidence_filter.to.map_or(t, |to| t.min(to))
     }
 }
 
@@ -1689,12 +1692,13 @@ impl Exec<'_> {
             out["variants"] = json!(variants);
         }
         // How fresh the memory behind the answer is: when the newest source the reader may see
-        // occurred (`as_of`, what recency was judged against, is on every answer).
+        // occurred by the time the search is judged as of.
         if let Some(t) = crate::search::passages::newest_visible(
             self.store,
             self.session.scope(),
             self.session.vis(),
             self.who,
+            q.reference_time(),
         )
         .await?
         {

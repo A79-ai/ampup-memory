@@ -875,13 +875,15 @@ fn diversify(
     picked
 }
 
-/// When the newest episode the reader may see occurred, over the whole scope (passages or not),
-/// so an answer can say how far its memory reaches. None when they may see nothing.
+/// When the newest episode the reader may see occurred by `by`, over the whole scope (passages or
+/// not), so an answer can say how far its memory reaches; an episode dated later (a meeting not
+/// held yet) says nothing about that. None when they may see nothing.
 pub(crate) async fn newest_visible(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
     who: &Principal,
+    by: i64,
 ) -> Result<Option<i64>> {
     /// Per namespace: the set of episode files it was computed from, and (occurred_at, id) of
     /// every episode, newest first.
@@ -926,7 +928,7 @@ pub(crate) async fn newest_visible(
     };
     Ok(by_time
         .iter()
-        .find(|(_, id)| vis.can_see_episode(id, who))
+        .find(|(t, id)| *t <= by && vis.can_see_episode(id, who))
         .map(|(t, _)| *t))
 }
 

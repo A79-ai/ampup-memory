@@ -3296,7 +3296,7 @@ can also end with no replacement (it is then absent under now; find changes repo
 as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} (a date as to includes that whole day) or \"all\". \
 Text searches rank newer sources and facts a little higher as of the query's time (recency: false ranks by match \
 alone), and a page of passages spreads over kinds of source (diverse: false keeps pure rank order). A passage answer \
-says newest_source (when the newest source you may see occurred): nothing in memory is newer than that. \
+says newest_source (when the newest source you may see occurred, by the answer's as_of): memory reaches no further. \
 Which to use: records, their history, relations and counts come from entities, facts, count and changes; what \
 someone said or wrote (opinions, promises, concerns, exact wording) comes from find passages. A question \
 about a named entity often needs both: find the record, then passages about it. Example: @EXAMPLE@.";

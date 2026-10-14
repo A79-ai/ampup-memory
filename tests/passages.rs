@@ -161,6 +161,15 @@ async fn seed(store: &Store, scope: &Scope) {
             &["deal:44"],
             "2026-10-07",
         ),
+        // Freshness: a meeting booked for later is dated when it will be held.
+        episode(
+            "calendar:initech-qbr",
+            r#"{"meeting": "Initech QBR", "status": "scheduled"}"#,
+            &["group:sales"],
+            &["deal:44"],
+            "2099-01-15",
+        )
+        .without_text_index(),
     ];
     store
         .commit(scope, "seed", &episodes, &facts)
@@ -264,6 +273,7 @@ async fn passages_hold(store: &Store, scope: &Scope) {
         r["as_of"].as_str().unwrap().starts_with("2026-"),
         "ranked as of now: {r}"
     );
+    // The meeting booked for 2099 isn't how far memory reaches.
     assert_eq!(r["newest_source"], "2026-10-07T00:00:00Z", "{r}");
     let r = q(
         store,
@@ -284,6 +294,7 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     )
     .await;
     assert_eq!(r["as_of"], "2025-07-01T00:00:00Z", "{r}");
+    assert_eq!(r["newest_source"], "2025-06-01T00:00:00Z", "{r}");
     // Without text, passages come newest first and say how far memory reaches too.
     let r = q(
         store,
