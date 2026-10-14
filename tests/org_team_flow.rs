@@ -2021,8 +2021,8 @@ async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and
 
     // The operator's keys file, as `memstore keys new` writes it: Hal's CI key, an admin key, a key that
     // holds groups, and someone else's key. A second server reads it at start, as servers always have.
-    const HAL_KEY: &str = "msk_hal_ci_file_key_for_tests";
-    const OPS_KEY: &str = "msk_ops_file_admin_key_for_tests";
+    const HAL_KEY: &str = "msk_hal_ci_file_key_for_tests_0123456789";
+    const OPS_KEY: &str = "msk_ops_file_admin_key_for_tests_0123456789";
     let hash = |k: &str| auth::hex(&sha2::Sha256::digest(k.as_bytes()));
     let rows = vec![
         json!({"id": "Hal-CI", "sha256": hash(HAL_KEY), "user": "hal@globex.com"}),
@@ -2044,18 +2044,41 @@ async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and
         a.into_iter().map(String::from).collect::<Vec<_>>()
     };
 
-    // Only an org's admins import keys into it: Hal, a member, is refused, and nothing is written.
+    // A file key is imported by the operator or by its own holder, never by anyone else: an import makes
+    // the directory answer for the key, and revoking it stops the key. Hal, a member signed in as
+    // himself (not with the key), is refused; so is Gina, globex's admin, even through the server that
+    // holds the keys file. Nothing is written.
     hal.sign_in(&env, "hal@globex.com", &["join", s, "--no-browser"])
         .await;
-    let out = hal.refused(&strs(&import(&["--only", "Hal-CI"]))).await;
-    assert!(out.contains("may not change org globex"), "{out}");
+    let hal_ci = import(&["--only", "Hal-CI", "--team", "sales"]);
+    let out = hal.refused(&strs(&hal_ci)).await;
+    assert!(out.contains("may not import file keys"), "{out}");
+    gina.sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+        .await;
+    let gina2 = Person::new();
+    gina2
+        .sign_in(&env, "gina@globex.com", &["join", &s2, "--no-browser"])
+        .await;
+    let out = gina2.refused(&strs(&hal_ci)).await;
+    assert!(
+        out.contains("gina@globex.com may not import file keys"),
+        "{out}"
+    );
+    let out = gina
+        .refused(&[
+            "apikey", "import", "--org", "acme", "--from", &file, "--only", "Hal-CI",
+        ])
+        .await;
+    assert!(out.contains("may not import file keys"), "{out}");
     let events = format!("{:?}", env.store.directory_events().await.unwrap());
     assert!(!events.contains(&hash(HAL_KEY)), "{events}");
 
-    // Gina imports the whole file: refused, since some rows can't keep what they hold, and none goes in.
-    gina.sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+    // The operator imports the whole file: refused, since some rows can't keep what they hold, and none
+    // goes in.
+    let ops2 = Person::new();
+    ops2.ok(&["auth", "login", "--server", &s2, "--api-key", ADMIN_KEY])
         .await;
-    let out = gina.refused(&strs(&import(&[]))).await;
+    let out = ops2.refused(&strs(&import(&[]))).await;
     assert!(out.contains("file key ops is an admin key"), "{out}");
     assert!(gina.ok(&["apikey", "list"]).await.contains("no keys"));
     for (extra, why) in [
@@ -2073,16 +2096,17 @@ async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and
             "acts as hal@globex.com, who is not a member of globex/eng",
         ),
     ] {
-        let out = gina.refused(&strs(&import(&extra))).await;
+        let out = ops2.refused(&strs(&import(&extra))).await;
         assert!(out.contains(why), "{out}");
     }
-    // An admin of globex imports into globex only.
-    let out = gina
-        .refused(&[
-            "apikey", "import", "--org", "acme", "--from", &file, "--only", "Hal-CI",
-        ])
-        .await;
-    assert!(out.contains("may not change org acme"), "{out}");
+    // Through a server that doesn't hold the file key, even the operator's import can't be checked
+    // against the key: refused, so a hash read from a keys file never becomes a directory key (one that
+    // would answer the real key on such a server, its requests and writes landing in another org).
+    let out = ops.refused(&strs(&hal_ci)).await;
+    assert!(
+        out.contains("run the import against a server that has the keys file"),
+        "{out}"
+    );
 
     // A row passed off as a lesser key than the one the server holds under that hash is refused: the
     // admin key can't be taken over by importing it as Hal's.
@@ -2099,39 +2123,50 @@ async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and
         "{body}"
     );
 
-    // Through a server that doesn't hold the file key, an import can't be checked against it: it goes in
-    // unverified, and never takes the file key's place, so it can neither capture the key's requests nor,
-    // revoked, lock its holder out.
-    let hal_ci = import(&["--only", "Hal-CI", "--team", "sales"]);
-    let out = gina.ok(&strs(&hal_ci)).await;
-    assert!(
-        out.contains("import file key Hal-CI (hal@globex.com) (unverified) as writer key hal_ci"),
-        "{out}"
-    );
-    // (Other servers re-read the directory's keys every 5 s.)
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert_eq!(me_of(&s2, HAL_KEY).await["user"], "hal@globex.com");
-    gina.ok(&["apikey", "revoke", "hal_ci"]).await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert_eq!(me_of(&s2, HAL_KEY).await["user"], "hal@globex.com");
-    // Nor can a new key be given a file key's hash read from the keys file (here the admin key's) on a
-    // server that holds it.
+    // Nor can a key be created with a hash: the server hashes the key it is sent, so only a key's
+    // holder can register it. A hash passed off as the key is no key.
     let steal = json!({"op": "create_key", "org": "globex", "name": "stolen", "team": null,
-                       "role": "writer", "expires_at": null, "sha256": hash(OPS_KEY)});
-    let (status, body) = post(&s2, "/admin", gina_token.trim(), steal).await;
+                       "role": "writer", "expires_at": null, "sha256": hash(HAL_KEY)});
+    let (status, body) = post(s, "/admin", gina_token.trim(), steal).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("hash is computed by the server"),
+        "{body}"
+    );
+    let steal = json!({"op": "create_key", "org": "globex", "name": "stolen", "team": null,
+                       "role": "writer", "expires_at": null, "key": hash(HAL_KEY)});
+    let (status, body) = post(s, "/admin", gina_token.trim(), steal).await;
+    assert_eq!(status, 403, "{body}");
+    let events = format!("{:?}", env.store.directory_events().await.unwrap());
+    assert!(!events.contains(&hash(HAL_KEY)), "{events}");
+    // And a server's own file key (here the admin key) can't be made a directory key by its holder.
+    let reuse = json!({"op": "create_key", "org": "globex", "name": "stolen", "team": null,
+                       "role": "writer", "expires_at": null, "key": OPS_KEY});
+    let (status, body) = post(&s2, "/admin", gina_token.trim(), reuse).await;
     assert_eq!(status, 403, "{body}");
     assert!(
         body["error"].as_str().unwrap().contains("already in use"),
         "{body}"
     );
 
-    // Hal's CI key goes in for sales, the team he's in, through the server that holds it: checked
-    // against the file key, so it is the directory's key from now on. The directory holds its hash only.
-    let gina2 = Person::new();
-    gina2
-        .sign_in(&env, "gina@globex.com", &["join", &s2, "--no-browser"])
+    // Hal's CI job, holding the key, imports it itself, signed in with it, for sales, the team Hal is
+    // in (not eng, which he isn't). The directory holds its hash only.
+    ci.ok(&["auth", "login", "--server", &s2, "--api-key", HAL_KEY])
         .await;
-    let out = gina2.ok(&strs(&hal_ci)).await;
+    let out = ci
+        .refused(&[
+            "apikey", "import", "--self", "--org", "globex", "--team", "eng",
+        ])
+        .await;
+    assert!(out.contains("not a member of globex/eng"), "{out}");
+    let out = ci
+        .ok(&[
+            "apikey", "import", "--self", "--org", "globex", "--team", "sales",
+        ])
+        .await;
     assert!(
         out.contains(
             "import file key Hal-CI (hal@globex.com) as writer key hal_ci for globex/sales"
@@ -2140,9 +2175,13 @@ async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and
     );
     let events = format!("{:?}", env.store.directory_events().await.unwrap());
     assert!(!events.contains(HAL_KEY), "{events}");
-    // Importing it again changes nothing.
-    let out = gina2.ok(&strs(&hal_ci)).await;
-    assert!(out.contains("nothing to change"), "{out}");
+    // From now on the key is the directory's: as a service key it manages nothing, not even this.
+    let out = ci
+        .refused(&[
+            "apikey", "import", "--self", "--org", "globex", "--team", "sales",
+        ])
+        .await;
+    assert!(out.contains("is a service key"), "{out}");
     gina.ok(&["apikey", "create", "--name", "unused"]).await;
 
     // The same key works on the server whose file still lists it, now as the directory's key: its team
@@ -2215,10 +2254,10 @@ async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert_eq!(status, 401);
-    // And it stays revoked: no server, not even one without the keys file, takes a new key with its
-    // hash, which would bring the file key back.
+    // And it stays revoked: no server, not even one without the keys file, takes it as a new key, even
+    // from its holder, which would bring the file key back.
     let revive = json!({"op": "create_key", "org": "globex", "name": "revived", "team": null,
-                        "role": "writer", "expires_at": null, "sha256": hash(HAL_KEY)});
+                        "role": "writer", "expires_at": null, "key": HAL_KEY});
     let (status, body) = post(s, "/admin", gina_token.trim(), revive).await;
     assert_eq!(status, 403, "{body}");
     assert!(

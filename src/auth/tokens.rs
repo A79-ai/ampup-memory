@@ -365,13 +365,18 @@ impl OrgKey {
 /// not expired.
 pub fn org_key_caller(token: &str, keys: &[OrgKey]) -> Result<Caller> {
     let digest = hex(&sha2::Sha256::digest(token.as_bytes()));
-    let mut found = None;
+    let mut found = vec![];
     for k in keys {
         if constant_eq(k.sha256.as_bytes(), digest.as_bytes()) {
-            found = Some(k);
+            found.push(k);
         }
     }
-    let k = found.ok_or_else(|| anyhow::anyhow!("unknown api key"))?;
+    // A bearer is exactly one caller: two keys with one hash (made on two servers at once) name
+    // neither, rather than whichever comes last.
+    anyhow::ensure!(found.len() <= 1, "api key names {} keys", found.len());
+    let k = found
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("unknown api key"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;

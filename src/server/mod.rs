@@ -477,6 +477,8 @@ async fn request_principal(
                 true => Some(auth.key_caller(token)),
                 false => None,
             };
+            // Set when the request runs as a (non-admin) file key: the sha256 it proves holding.
+            let mut as_file_key = None;
             let c = if let Some(file_key) = file_key
                 && file_key.as_ref().is_none_or(|k| !k.admin)
             {
@@ -495,6 +497,7 @@ async fn request_principal(
                                 "api key {} was revoked from the directory",
                                 f.id
                             );
+                            as_file_key = Some(f.sha256.clone());
                             auth.authenticate(token).await?
                         } else {
                             // Expired or not, the imported key decides: never its file twin.
@@ -521,6 +524,7 @@ async fn request_principal(
                 groups: c.idp_groups,
                 verified_email: c.email_verified,
                 key: c.key,
+                file_key: as_file_key,
             };
             let who = if c.person || via.key.is_some() {
                 // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
@@ -1868,8 +1872,36 @@ async fn directory_change(
             }
         });
     }
+    // A key's hash is computed here from the key, never taken from the client (see `Change::CreateKey`).
+    if req["op"] == "create_key" && req.get("sha256").is_some() {
+        let msg = "a new key's hash is computed by the server: send the key itself (`memstore apikey create`)";
+        return Err(Refused(msg.into()).into());
+    }
     let mut change: Change = serde_json::from_value(req.clone())
         .map_err(|e| Refused(format!("not a directory change: {e}")))?;
+    // `apikey import --self`: the file key this request is made with, as this server holds it.
+    if let Change::ImportKeys {
+        keys,
+        self_import: true,
+        ..
+    } = &mut change
+    {
+        let held = via
+            .file_key
+            .as_deref()
+            .and_then(|sha| state.token_auth()?.file_key(sha));
+        let Some(h) = held else {
+            let msg = "--self imports the file key the request is made with: sign in with it (memstore auth login --api-key …)";
+            return Err(Refused(msg.into()).into());
+        };
+        *keys = vec![crate::people::directory::FileKey {
+            id: h.id,
+            sha256: h.sha256,
+            user: h.user,
+            groups: h.groups,
+            admin: h.admin,
+        }];
+    }
     // A provider's client secret is sealed here, before anything is planned or stored: the directory
     // never holds it in plain text.
     crate::people::directory::seal_secrets(&mut change, state.secret_key.as_ref())?;
@@ -1884,10 +1916,9 @@ async fn directory_change(
     // An imported row must be the key this server holds under that sha256, if it holds one: nobody can
     // pass off an operator's file key (an admin key above all) as a lesser one and so take it over.
     let mut vouched = std::collections::BTreeSet::new();
-    // A new key's hash is the client's to choose: never one of this server's file keys, which the
-    // client may have read from the keys file without holding the key.
-    if let (Change::CreateKey { sha256, .. }, Some(auth)) = (&change, state.token_auth())
-        && auth.file_key(sha256).is_some()
+    // One key, one caller: a new key may not be one of this server's file keys.
+    if let (Change::CreateKey { key, .. }, Some(auth)) = (&change, state.token_auth())
+        && auth.file_key(&key.sha256()).is_some()
     {
         return Err(Refused("that key is already in use".into()).into());
     }

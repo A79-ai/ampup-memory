@@ -409,6 +409,8 @@ pub struct SignIn {
     pub verified_email: bool,
     /// Signed in with an org's service key: it holds its own scope and nothing else.
     pub key: Option<crate::auth::OrgKey>,
+    /// Signed in with a (non-admin) file key: its sha256. Making a request with it proves holding it.
+    pub file_key: Option<String>,
 }
 
 impl SignIn {
@@ -923,8 +925,9 @@ pub enum Change {
         group: String,
         team: String,
     },
-    /// A service account's key (`memstore apikey create`). The CLI makes the key; only its sha256
-    /// comes here.
+    /// A service account's key (`memstore apikey create`). The CLI makes the key and sends it once;
+    /// it is hashed where it arrives, and only its sha256 is kept. A client never names a hash: it could
+    /// name one it doesn't hold the key for (a keys file's), and so capture that key's requests.
     CreateKey {
         org: String,
         name: String,
@@ -933,7 +936,7 @@ pub enum Change {
         role: KeyRole,
         /// Seconds since the epoch.
         expires_at: Option<i64>,
-        sha256: String,
+        key: NewKey,
     },
     RevokeKey {
         org: String,
@@ -947,7 +950,12 @@ pub enum Change {
         team: Option<String>,
         #[serde(default = "writer")]
         role: KeyRole,
+        #[serde(default)]
         keys: Vec<FileKey>,
+        /// The caller's own file key, the one the request is made with (`apikey import --self`): the
+        /// server fills `keys` with it.
+        #[serde(default, rename = "self")]
+        self_import: bool,
     },
 }
 
@@ -979,6 +987,24 @@ impl Change {
             | Change::RevokeKey { org, .. }
             | Change::ImportKeys { org, .. } => org,
         }
+    }
+}
+
+/// A new key, as the client made it: hashed where it arrives, never stored, logged or shown.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NewKey(pub String);
+
+impl std::fmt::Debug for NewKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NewKey(..)")
+    }
+}
+
+impl NewKey {
+    /// The sha256 the directory keeps, hex.
+    pub fn sha256(&self) -> String {
+        crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(self.0.as_bytes()))
     }
 }
 
@@ -1022,8 +1048,22 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
     }
     let me = actor.user.as_str();
     // Creating and deleting orgs is the catalog owner's; the rest is the org's admins'.
+    // A file key is the operator's or its holder's to import, never an org admin's: an import makes the
+    // directory answer for the key, and revoking it then stops the key.
+    if let Change::ImportKeys { keys, .. } = change {
+        let holder = !keys.is_empty()
+            && keys.iter().all(|k| {
+                actor.via.file_key.as_deref() == Some(k.sha256.to_ascii_lowercase().as_str())
+            });
+        if !actor.superuser && !holder {
+            refuse!(
+                "{me} may not import file keys: only the operator (an admin key, or the catalog's owner with --direct) or the key's own holder (`memstore apikey import --self`, signed in with that key) may"
+            );
+        }
+    }
     let owner_only = matches!(change, Change::CreateOrg { .. } | Change::DeleteOrg { .. });
-    if !actor.superuser && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
+    let imports = matches!(change, Change::ImportKeys { .. });
+    if !actor.superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
         refuse!(
             "{me} may not change org {org_name}{}",
             if owner_only {
@@ -1273,7 +1313,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             team,
             role,
             expires_at,
-            sha256,
+            key,
             ..
         } => {
             if check_name("key", name).is_err() {
@@ -1287,10 +1327,13 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             if let Some(t) = team {
                 has_team(t)?;
             }
-            let sha256 = sha256.to_ascii_lowercase();
-            if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                refuse!("a key's sha256 is 64 hex characters");
+            let prefix = crate::auth::KEY_PREFIX;
+            if !key.0.starts_with(prefix) || key.0.len() < prefix.len() + 32 {
+                refuse!(
+                    "a key is {prefix} and 32 or more characters after it, as `memstore apikey create` makes it"
+                );
             }
+            let sha256 = key.sha256();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs() as i64;
@@ -1403,9 +1446,12 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 {
                     refuse!("file key {id} is already in the directory under another name");
                 }
-                // A revoked import stays revoked unless the file key itself is checked again.
-                if dir.retired_keys.contains(&sha256) && !verified {
-                    refuse!("file key {id} was revoked from the directory");
+                // Only an import checked against the file key itself goes in: one that isn't could name
+                // any hash, a key it doesn't hold, and so capture that key's requests.
+                if !verified {
+                    refuse!(
+                        "file key {id} can't be checked against the key itself here: run the import against a server that has the keys file (or with --direct, as the catalog's owner)"
+                    );
                 }
                 let detail = KeyDetail {
                     name,

@@ -455,20 +455,28 @@ pub enum ApikeyCmd {
         #[arg(long)]
         org: Option<String>,
     },
-    /// Move a keys file's keys (`MEMSTORE_API_KEYS`, `memstore keys new`) into the directory as the
-    /// org's (or --team's) keys: same key, same holder, no more rights. Admin keys and keys holding
-    /// groups are refused (leave them out with --only); only their sha256 is read
+    /// Move file keys (`MEMSTORE_API_KEYS`, `memstore keys new`) into the directory as the org's (or
+    /// --team's) keys: same key, same holder, no more rights. The operator imports from the keys file
+    /// (--from, through a server that has it, or --direct); a key's holder imports their own (--self,
+    /// signed in with it). Admin keys and keys holding groups are refused; only sha256s are read
     Import {
         #[arg(long)]
         org: Option<String>,
         /// Each key reads (and writes) only this team's memory; its user must be in the team
         #[arg(long)]
         team: Option<String>,
-        /// The keys file: JSON rows of {id, sha256, user, groups, admin}
-        #[arg(long)]
-        from: PathBuf,
+        /// The keys file: JSON rows of {id, sha256, user, groups, admin} (the operator)
+        #[arg(
+            long,
+            required_unless_present = "self_import",
+            conflicts_with = "self_import"
+        )]
+        from: Option<PathBuf>,
+        /// The file key you are signed in with (its holder)
+        #[arg(long = "self")]
+        self_import: bool,
         /// Only these rows (comma-separated ids)
-        #[arg(long)]
+        #[arg(long, requires = "from")]
         only: Option<String>,
         /// writer (what a file key could do), or narrower: reader, ingest
         #[arg(long, default_value = "writer")]
@@ -814,14 +822,14 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            let sha256 = crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()));
+            // Sent once (over TLS to a server, which hashes it); the directory keeps only its sha256.
             let change = Change::CreateKey {
                 org: org.clone(),
                 name: name.clone(),
                 team: team.clone(),
                 role,
                 expires_at,
-                sha256,
+                key: directory::NewKey(key.clone()),
             };
             to.change(change, false).await?;
             let server = Config::load()?
@@ -869,32 +877,40 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             org,
             team,
             from,
+            self_import,
             only,
             role,
             dry_run,
         } => {
-            let text = std::fs::read_to_string(from)
-                .with_context(|| format!("--from {}", from.display()))?;
-            let mut keys = directory::parse_file_keys(&text)
-                .with_context(|| format!("{}: not a keys file", from.display()))?;
-            if let Some(only) = only {
-                let ids = crate::split_list(only);
-                if let Some(missing) = ids.iter().find(|i| !keys.iter().any(|k| &k.id == *i)) {
-                    anyhow::bail!("no key with id {missing} in {}", from.display());
+            let mut keys = vec![];
+            if let Some(from) = from {
+                let text = std::fs::read_to_string(from)
+                    .with_context(|| format!("--from {}", from.display()))?;
+                keys = directory::parse_file_keys(&text)
+                    .with_context(|| format!("{}: not a keys file", from.display()))?;
+                if let Some(only) = only {
+                    let ids = crate::split_list(only);
+                    if let Some(missing) = ids.iter().find(|i| !keys.iter().any(|k| &k.id == *i)) {
+                        anyhow::bail!("no key with id {missing} in {}", from.display());
+                    }
+                    keys.retain(|k| ids.contains(&k.id));
                 }
-                keys.retain(|k| ids.contains(&k.id));
             }
+            anyhow::ensure!(
+                !(*self_import && to.store.is_some()),
+                "--self goes to the server that has your key, signed in with it: memstore auth login --server <url> --api-key <key>"
+            );
             let change = Change::ImportKeys {
                 org: org_of(org)?,
                 team: team.clone(),
                 role: directory::KeyRole::parse(role)?,
                 keys,
+                self_import: *self_import,
             };
             let done = to.change(change, *dry_run).await?;
             if !dry_run && !done.is_empty() {
                 println!(
-                    "\nThe same keys work as before, now as the directory's: revoke them with `memstore apikey revoke`. Remove them from {} when you next restart the server.",
-                    from.display()
+                    "\nThe same keys work as before, now as the directory's: revoke them with `memstore apikey revoke`. Remove them from the keys file when the server next restarts."
                 );
             }
         }
