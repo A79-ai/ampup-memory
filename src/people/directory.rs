@@ -20,7 +20,8 @@
 //!
 //! Service accounts (`memstore apikey create`) are API keys an org's admins create for CI and other
 //! non-people. Only a key's sha256 is stored. A key reads its org's memory, or only its team's, never
-//! more, and writes there only if its role is `writer`.
+//! more, and writes there only if its role is `writer`. An `ingest` key only writes: it reads nothing, so
+//! a connector that feeds memory can't be used to read it back.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -217,6 +218,8 @@ pub enum KeyRole {
     Reader,
     /// Also writes (`remember_memory`).
     Writer,
+    /// Only writes: every read (search, query, episodes, the org's profile) is refused.
+    Ingest,
 }
 
 impl KeyRole {
@@ -224,6 +227,7 @@ impl KeyRole {
         match self {
             KeyRole::Reader => "reader",
             KeyRole::Writer => "writer",
+            KeyRole::Ingest => "ingest",
         }
     }
 
@@ -231,7 +235,8 @@ impl KeyRole {
         match s {
             "reader" => Ok(KeyRole::Reader),
             "writer" => Ok(KeyRole::Writer),
-            _ => anyhow::bail!("a key's role is reader or writer, got {s:?}"),
+            "ingest" => Ok(KeyRole::Ingest),
+            _ => anyhow::bail!("a key's role is reader, writer or ingest, got {s:?}"),
         }
     }
 }
@@ -324,7 +329,12 @@ pub struct SignIn {
 impl SignIn {
     /// Whether this caller may write memory: anyone but a reader key.
     pub fn may_write(&self) -> bool {
-        self.key.as_ref().is_none_or(|k| k.writer)
+        self.key.as_ref().is_none_or(|k| k.role != KeyRole::Reader)
+    }
+
+    /// Whether this caller may read memory: anyone but an ingest key.
+    pub fn may_read(&self) -> bool {
+        self.key.as_ref().is_none_or(|k| k.role != KeyRole::Ingest)
     }
 }
 
