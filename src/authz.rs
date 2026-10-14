@@ -321,11 +321,22 @@ impl JwtConfig {
         let c = jsonwebtoken::decode::<Claims>(token, &self.key, &self.validation)
             .context("invalid token")?
             .claims;
-        anyhow::ensure!(c.org.as_deref() == Some(&self.org), "token is for another org");
-        let user = c.email.clone().filter(|e| !e.is_empty()).unwrap_or(c.sub.clone());
+        anyhow::ensure!(
+            c.org.as_deref() == Some(&self.org),
+            "token is for another org"
+        );
+        let user = c
+            .email
+            .clone()
+            .filter(|e| !e.is_empty())
+            .unwrap_or(c.sub.clone());
         anyhow::ensure!(!user.is_empty(), "token names no user");
         // Everything the token calls this person: disabling any of them locks them out.
-        let aliases = [Some(c.sub), c.email].into_iter().flatten().filter(|a| !a.is_empty()).collect();
+        let aliases = [Some(c.sub), c.email]
+            .into_iter()
+            .flatten()
+            .filter(|a| !a.is_empty())
+            .collect();
         Ok(Caller {
             user,
             groups: c.groups,

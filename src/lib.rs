@@ -94,8 +94,11 @@ pub struct Principal {
     /// The ACL entries this closure can match (`authz::tokens_of`), sorted.
     tokens: Arc<Vec<String>>,
     /// The episodes this closure may read, for the last visibility snapshot it was asked about.
-    seen: Arc<Mutex<Option<(u64, Arc<roaring::RoaringBitmap>)>>>,
+    seen: Arc<Mutex<Option<SeenAt>>>,
 }
+
+/// A visibility snapshot id and the episodes readable at it.
+type SeenAt = (u64, Arc<roaring::RoaringBitmap>);
 
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
@@ -122,7 +125,10 @@ impl Principal {
     /// Adds groups to the closure.
     pub fn add_groups(&mut self, more: impl IntoIterator<Item = String>) {
         self.groups.extend(more);
-        *self = Self::from_parts(std::mem::take(&mut self.user), std::mem::take(&mut self.groups));
+        *self = Self::from_parts(
+            std::mem::take(&mut self.user),
+            std::mem::take(&mut self.groups),
+        );
     }
 
     /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
@@ -2073,7 +2079,10 @@ impl Store {
                 strings(b, "acl"),
             );
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed) = (optional_strings(b, "about"), optional_bools(b, "index_text"));
+            let (about, indexed) = (
+                optional_strings(b, "about"),
+                optional_bools(b, "index_text"),
+            );
             for i in 0..b.num_rows() {
                 let at = at[i].unwrap_or(i64::MIN);
                 if !vis.committed.contains(&commit[i]) {
@@ -2130,10 +2139,8 @@ impl Store {
                     async move { Ok::<_, anyhow::Error>(io.new_input(path)?.read().await?.to_vec()) }
                 })
                 .collect();
-            let bodies: Vec<Result<Vec<u8>>> = futures::stream::iter(reads)
-                .buffered(32)
-                .collect()
-                .await;
+            let bodies: Vec<Result<Vec<u8>>> =
+                futures::stream::iter(reads).buffered(32).collect().await;
             let mut eps = Vec::with_capacity(chunk.len());
             for (e, body) in chunk.iter().zip(bodies) {
                 eps.push(Episode {
@@ -2288,7 +2295,11 @@ impl Store {
             let at = timestamps(b, "recorded_at");
             for i in 0..b.num_rows() {
                 if committed.contains(&commit[i]) {
-                    rows.push((id[i].clone(), at[i].unwrap_or(i64::MIN), split_list(&acl[i])));
+                    rows.push((
+                        id[i].clone(),
+                        at[i].unwrap_or(i64::MIN),
+                        split_list(&acl[i]),
+                    ));
                 }
             }
         }

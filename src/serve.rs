@@ -82,7 +82,7 @@ enum Identity {
     /// rows of `{id, sha256, user, groups, admin}`); JWTs are checked with `MEMSTORE_JWT_SECRET` (HS256)
     /// or `MEMSTORE_JWT_PUBLIC_KEY` (RS256) against `MEMSTORE_JWT_ISSUER`, `MEMSTORE_JWT_AUDIENCE` and
     /// the deployment's `MEMSTORE_ORG`.
-    Token(authz::TokenAuth),
+    Token(Box<authz::TokenAuth>),
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
@@ -119,7 +119,7 @@ pub async fn serve_with(
     });
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
     let identity = match std::env::var("MEMSTORE_CALLER_IDENTITY").as_deref() {
-        _ if options.token_auth.is_some() => Identity::Token(options.token_auth.unwrap()),
+        _ if options.token_auth.is_some() => Identity::Token(Box::new(options.token_auth.unwrap())),
         Ok("snowflake") => Identity::Snowflake,
         Ok("google") => Identity::Google {
             bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
@@ -147,12 +147,13 @@ pub async fn serve_with(
                 }
             };
             let keys = match var("MEMSTORE_API_KEYS") {
-                Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
-                    anyhow::anyhow!("MEMSTORE_API_KEYS {path}: {e}")
-                })?),
+                Some(path) => Some(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| anyhow::anyhow!("MEMSTORE_API_KEYS {path}: {e}"))?,
+                ),
                 None => None,
             };
-            Identity::Token(authz::TokenAuth::new(keys.as_deref(), jwt)?)
+            Identity::Token(Box::new(authz::TokenAuth::new(keys.as_deref(), jwt)?))
         }
         Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
         Err(_) => Identity::Fixed,
@@ -164,7 +165,9 @@ pub async fn serve_with(
         Some(path) => authz::ClosureStore::with_disabled_file(path)?,
         None => {
             if matches!(identity, Identity::Token(_)) {
-                eprintln!("MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart");
+                eprintln!(
+                    "MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart"
+                );
             }
             Default::default()
         }
@@ -413,17 +416,23 @@ fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
 /// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
 /// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
 async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
-    let req: Value = serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
     let named: Vec<(&str, &str)> = ["episode_id", "source", "source_prefix"]
         .into_iter()
         .filter_map(|k| Some((k, req[k].as_str()?)))
         .collect();
     let [(kind, name)] = named.as_slice() else {
-        return Err(BadRequest("name exactly one of episode_id, source, source_prefix".into()).into());
+        return Err(
+            BadRequest("name exactly one of episode_id, source, source_prefix".into()).into(),
+        );
     };
     // A short prefix sweeps up whole sources by accident.
     if name.is_empty() || (*kind == "source_prefix" && name.len() < MIN_PREFIX) {
-        return Err(BadRequest(format!("{kind} is too short (at least {MIN_PREFIX} characters)")).into());
+        return Err(BadRequest(format!(
+            "{kind} is too short (at least {MIN_PREFIX} characters)"
+        ))
+        .into());
     }
     let target = match *kind {
         "episode_id" => crate::AclTarget::Episode(name.to_string()),
