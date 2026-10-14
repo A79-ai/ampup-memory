@@ -395,9 +395,10 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
 }
 
 /// Bring a scope's passage index up to date: drop rows of episodes files no longer current,
-/// chunk and embed the episodes of files it doesn't hold, then mark those files (the commit
-/// point of an update) and rebuild the indexes. Returns (passages written, files).
-pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
+/// chunk the episodes of files it doesn't hold and embed the chunks it has no vector for (a
+/// rewritten file keeps its chunks' vectors), then mark those files (the commit point of an
+/// update) and rebuild the indexes. Returns (passages written, files, chunks embedded).
+pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     let base = store.index_base();
     let (p_uri, f_uri) = (uri(base, scope, "passages"), uri(base, scope, "files"));
     let held = match open(&f_uri).await? {
@@ -416,6 +417,32 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let stale = clear.len();
     // Rows of files about to be added are cleared too, so a crashed update is redone cleanly.
     clear.extend(fresh.iter().map(|(k, _)| (*k).clone()));
+    // Vectors of the rows about to be cleared, by text: a rewritten file (compaction, a new
+    // delete) mostly carries the same chunks, and embedding is the slow part of an update.
+    let mut known: HashMap<String, Vec<f32>> = HashMap::new();
+    if let Some(d) = open(&p_uri).await? {
+        for keys in clear.chunks(500) {
+            let batches: Vec<RecordBatch> = d
+                .scan()
+                .filter(&search::in_list(keys))?
+                .project(&["text", "vec"])?
+                .try_into_stream()
+                .await?
+                .try_collect()
+                .await?;
+            for b in &batches {
+                let (t, v) = (
+                    b.column(0).as_string::<i32>(),
+                    b.column(1).as_fixed_size_list(),
+                );
+                for i in 0..b.num_rows() {
+                    let row = v.value(i);
+                    let f = row.as_primitive::<arrow_array::types::Float32Type>();
+                    known.insert(t.value(i).to_string(), f.values().to_vec());
+                }
+            }
+        }
+    }
     for u in [&p_uri, &f_uri] {
         if let Some(mut d) = open(u).await? {
             for keys in clear.chunks(500) {
@@ -424,7 +451,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         }
     }
     if fresh.is_empty() && stale == 0 {
-        return Ok((0, 0));
+        return Ok((0, 0, 0));
     }
     let rows: Vec<(String, EpisodeRow)> = fresh
         .iter()
@@ -454,9 +481,24 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
         }
     }
+    let missing: Vec<String> = out
+        .iter()
+        .map(|r| &r.2.text)
+        .filter(|t| !known.contains_key(*t))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    for part in missing.chunks(4096) {
+        known.extend(
+            part.iter()
+                .cloned()
+                .zip(search::embed(part.to_vec()).await?),
+        );
+    }
     let mut batches = vec![];
     for part in out.chunks(4096) {
-        let vecs = search::embed(part.iter().map(|r| r.2.text.clone()).collect()).await?;
+        let vecs = part.iter().map(|r| known[&r.2.text].clone()).collect();
         batches.push(to_batch(part, vecs)?);
     }
     if let Some(mut ds) = append(&p_uri, batches, schema()).await? {
@@ -506,7 +548,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     OPEN.lock().unwrap().remove(&p_uri);
-    Ok((out.len(), fresh.len()))
+    Ok((out.len(), fresh.len(), missing.len()))
 }
 
 /// The passages dataset and the files it holds, opened once per process and re-checked after
