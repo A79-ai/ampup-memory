@@ -12,14 +12,21 @@
 //!   `org delete` is run again, which finishes it;
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
 //!   tags are in no file under the warehouse or the index, its rows are gone from the audit and key usage
-//!   tables, and globex is untouched.
+//!   tables, and globex is untouched;
+//! - on a catalog that can't rename a table, put a second table at one location, or delete a purged table's
+//!   files (as some REST catalogs can't), a forget and a delete are refused before anything changes.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use http_body_util::Full;
 use hyper::body::Bytes;
+use iceberg::table::Table;
+use iceberg::{NamespaceIdent, TableIdent};
 use memstore::audit::{Entry, Kind};
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::people::directory::Event;
@@ -909,4 +916,249 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
     assert_eq!(status, 403, "{body}");
+}
+
+/// What the stand-in catalog below can't do.
+const CAN_ALL: u8 = 0;
+const NO_RENAME: u8 = 1;
+/// No table created at a location given to it (memstore gives one only to put a table where another is).
+const NO_SHARED_LOCATION: u8 = 2;
+/// A purge drops the table and keeps its files (a soft delete, or a purge done later).
+const SOFT_PURGE: u8 = 3;
+
+/// A catalog without some of what a table rewrite needs, as some REST catalogs are: the local catalog, with
+/// renames, creates at a given location or purges refused or watered down as `mode` says.
+#[derive(Debug)]
+struct Limited {
+    inner: Arc<dyn iceberg::Catalog>,
+    mode: Arc<AtomicU8>,
+}
+
+impl Limited {
+    fn mode(&self) -> u8 {
+        self.mode.load(Ordering::SeqCst)
+    }
+}
+
+fn unsupported(what: &str) -> iceberg::Error {
+    iceberg::Error::new(
+        iceberg::ErrorKind::FeatureUnsupported,
+        format!("{what} is not supported by this catalog"),
+    )
+}
+
+#[async_trait::async_trait]
+impl iceberg::Catalog for Limited {
+    async fn list_namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+    ) -> iceberg::Result<Vec<NamespaceIdent>> {
+        self.inner.list_namespaces(parent).await
+    }
+    async fn create_namespace(
+        &self,
+        ns: &NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.inner.create_namespace(ns, props).await
+    }
+    async fn get_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<iceberg::Namespace> {
+        self.inner.get_namespace(ns).await
+    }
+    async fn namespace_exists(&self, ns: &NamespaceIdent) -> iceberg::Result<bool> {
+        self.inner.namespace_exists(ns).await
+    }
+    async fn update_namespace(
+        &self,
+        ns: &NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.inner.update_namespace(ns, props).await
+    }
+    async fn drop_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<()> {
+        self.inner.drop_namespace(ns).await
+    }
+    async fn list_tables(&self, ns: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        self.inner.list_tables(ns).await
+    }
+    async fn create_table(
+        &self,
+        ns: &NamespaceIdent,
+        creation: iceberg::TableCreation,
+    ) -> iceberg::Result<Table> {
+        if self.mode() == NO_SHARED_LOCATION && creation.location.is_some() {
+            return Err(unsupported("a table at a location another table holds"));
+        }
+        self.inner.create_table(ns, creation).await
+    }
+    async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+        self.inner.load_table(table).await
+    }
+    async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.drop_table(table).await
+    }
+    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        match self.mode() {
+            SOFT_PURGE => self.inner.drop_table(table).await,
+            _ => self.inner.purge_table(table).await,
+        }
+    }
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(table).await
+    }
+    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+        if self.mode() == NO_RENAME {
+            return Err(unsupported("renaming a table"));
+        }
+        self.inner.rename_table(src, dest).await
+    }
+    async fn register_table(&self, table: &TableIdent, location: String) -> iceberg::Result<Table> {
+        self.inner.register_table(table, location).await
+    }
+    async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
+        self.inner.update_table(commit).await
+    }
+}
+
+/// On a catalog that can't rewrite a table (no rename, no second table at one location, or a purge that
+/// keeps the files), forgetting a person and deleting an org are refused before anything changes, saying
+/// what the catalog can't do, instead of stopping halfway with the person already out of the org. Callers
+/// who may not forget or delete are refused for that first. Once the catalog can, both go through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catalog_that_cant_rewrite_tables_refuses_forget_and_delete_up_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let issuer = start_idp().await;
+    let local = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let mode = Arc::new(AtomicU8::new(CAN_ALL));
+    let catalog: Arc<dyn iceberg::Catalog> = Arc::new(Limited {
+        inner: local,
+        mode: mode.clone(),
+    });
+    let set = |m: u8| mode.store(m, Ordering::SeqCst);
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+    ] {
+        admin(s, change).await;
+    }
+    let [alice, bob, carol] =
+        ["alice@acme.com", "bob@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
+    let note = remember(s, "?org=acme", &carol, "xqcarolkept owner note").await;
+    let ids = [note.as_str()];
+    let forget = json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"});
+    let delete = json!({"op": "delete_org", "org": "acme", "confirm": "acme"});
+
+    for (m, step) in [
+        (NO_RENAME, "can't rename a table"),
+        (
+            NO_SHARED_LOCATION,
+            "can't create a table at the location another table holds",
+        ),
+        (SOFT_PURGE, "can't delete a purged table's files"),
+    ] {
+        set(m);
+        // Refused for who they are first, whatever the catalog can do: a plain member forgetting, an org
+        // admin deleting their org.
+        let (status, body) = admin_as(s, &bob, forget.clone()).await;
+        assert!(
+            status == 403 && body.contains("only its admins may"),
+            "{body}"
+        );
+        let (status, body) = admin_as(s, &alice, delete.clone()).await;
+        assert!(
+            status == 403 && body.contains("may not change org acme"),
+            "{body}"
+        );
+        // Acme's admin forgetting Carol, the operator deleting acme: refused up front, saying why.
+        for (who, req) in [(alice.as_str(), &forget), (ADMIN_KEY, &delete)] {
+            let (status, body) = admin_as(s, who, req.clone()).await;
+            assert_eq!(status, 403, "{req}: {body}");
+            assert!(
+                body.contains(step) && body.contains("nothing was changed"),
+                "{body}"
+            );
+        }
+        // Nothing changed: Carol is still in acme and reads her note, its bytes are stored, acme is
+        // there, and the probe left no table behind.
+        let events = Store::new(catalog.clone())
+            .directory_events()
+            .await
+            .unwrap();
+        let changed: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.org == "acme"
+                    && matches!(
+                        e.op.as_str(),
+                        "member.remove" | "member.forget" | "org.delete"
+                    )
+            })
+            .collect();
+        assert!(changed.is_empty(), "{changed:?}");
+        until(
+            s,
+            "?org=acme",
+            &carol,
+            &ids,
+            "carol still reads acme",
+            |r| r.as_ref().is_some_and(|r| r.contains("xqcarolkept")),
+        )
+        .await;
+        assert!(!files_with(&warehouse, "xqcarolkept").is_empty());
+        let system = catalog
+            .list_tables(&NamespaceIdent::new("memory_system".into()))
+            .await
+            .unwrap();
+        assert!(
+            system
+                .iter()
+                .all(|t| !t.name().starts_with("rewrite_probe_")),
+            "{system:?}"
+        );
+    }
+
+    // On a catalog that can, the same forget and delete go through.
+    set(CAN_ALL);
+    let (status, body) = admin_as(s, &alice, forget.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(files_with(&warehouse, "xqcarolkept").is_empty());
+    let (status, body) = admin_as(s, ADMIN_KEY, delete.clone()).await;
+    assert_eq!(status, 200, "{body}");
 }

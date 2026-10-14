@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arrow_array::{BooleanArray, RecordBatch};
+use futures::TryStreamExt;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{NamespaceIdent, TableCreation, TableIdent};
 use serde_json::{Value, json};
@@ -252,6 +253,130 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this catalog can rewrite a table ([`Store::rewrite_table`]), tried on a throwaway table in
+    /// `memory_system` before forgetting someone or deleting an org changes anything: rename a table, create
+    /// a table at the location the renamed one still holds, and drop the renamed one with purge so that its
+    /// files are deleted (within a few seconds). Refused, naming the step the catalog didn't take, if it
+    /// can't: otherwise a forget or a delete would stop halfway, after the directory change.
+    pub async fn check_rewrites(&self) -> Result<()> {
+        let nsi = NamespaceIdent::new(SYSTEM_NS.into());
+        let id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let ident = TableIdent::new(nsi.clone(), format!("rewrite_probe_{id}"));
+        let aside = TableIdent::new(nsi, format!("rewrite_probe_{id}_aside"));
+        let result = self.probe_rewrite(&ident, &aside).await;
+        // Whatever the probe left goes (best effort: a catalog that can't purge gets a plain drop).
+        let mut left = None;
+        for t in [&ident, &aside] {
+            if let Ok(table) = self.catalog.load_table(t).await {
+                left.get_or_insert_with(|| {
+                    let loc = table.metadata().location().trim_end_matches('/');
+                    (table.file_io().clone(), loc.to_string())
+                });
+                if self.catalog.purge_table(t).await.is_err() {
+                    let _ = self.catalog.drop_table(t).await;
+                }
+            }
+        }
+        if let Some((io, loc)) = left {
+            let _ = io.delete_prefix(&loc).await;
+        }
+        result.map_err(|(step, e)| {
+            refused(format!(
+                "this catalog can't {step} ({e:#}): forgetting a person and deleting an org rewrite tables \
+                 that way, so nothing was changed"
+            ))
+        })
+    }
+
+    async fn probe_rewrite(
+        &self,
+        ident: &TableIdent,
+        aside: &TableIdent,
+    ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
+        fn at<E: Into<anyhow::Error>>(
+            step: &'static str,
+        ) -> impl Fn(E) -> (&'static str, anyhow::Error) {
+            move |e| (step, e.into())
+        }
+        let fields = crate::schema(&[("x", true, iceberg::spec::PrimitiveType::String)])
+            .map_err(at("create a table"))?;
+        self.ensure_table(SYSTEM_NS, ident.name(), fields)
+            .await
+            .map_err(at("create a table"))?;
+        let table = self
+            .catalog
+            .load_table(ident)
+            .await
+            .map_err(at("create a table"))?;
+        let column: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["probe"]));
+        crate::append(
+            &*self.catalog,
+            &table,
+            vec![("x", column)],
+            crate::OnConflict::Recommit,
+        )
+        .await
+        .map_err(at("append to a table"))?;
+        let table = self
+            .catalog
+            .load_table(ident)
+            .await
+            .map_err(at("append to a table"))?;
+        let files: Vec<String> = table
+            .scan()
+            .select_all()
+            .build()
+            .map_err(at("read a table"))?
+            .plan_files()
+            .await
+            .map_err(at("read a table"))?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(at("read a table"))?
+            .into_iter()
+            .map(|t| t.data_file_path)
+            .collect();
+        self.catalog
+            .rename_table(ident, aside)
+            .await
+            .map_err(at("rename a table"))?;
+        let creation = TableCreation::builder()
+            .name(ident.name().into())
+            .schema(table.metadata().current_schema().as_ref().clone())
+            .location(table.metadata().location().to_string())
+            .format_version(table.metadata().format_version())
+            .build();
+        self.catalog
+            .create_table(&ident.namespace, creation)
+            .await
+            .map_err(at("create a table at the location another table holds"))?;
+        self.catalog
+            .purge_table(aside)
+            .await
+            .map_err(at("drop a table with purge"))?;
+        // A catalog may take the purge and delete the files later, or never (a soft delete).
+        let io = table.file_io();
+        let t = std::time::Instant::now();
+        loop {
+            let mut left = 0;
+            for f in &files {
+                if io.exists(f).await.map_err(at("drop a table with purge"))? {
+                    left += 1;
+                }
+            }
+            if left == 0 {
+                return Ok(());
+            }
+            if t.elapsed() > std::time::Duration::from_secs(10) {
+                return Err((
+                    "delete a purged table's files",
+                    anyhow::anyhow!("{left} data file(s) still there 10 s after the purge"),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
     /// Purge a table renamed aside by a rewrite. It shares its location with the new table, so only the
     /// files it references go (`purge_table`), never the location.
     async fn purge_old(&self, ns: &str, old: &TableIdent) -> Result<()> {
@@ -476,6 +601,8 @@ pub async fn forget_user(
             return Err(refused(format!("no org {o}")));
         }
     }
+    // Before anything changes: a catalog that can't rewrite a table would leave the forget halfway.
+    store.check_rewrites().await?;
     let me = actor.user.clone();
     let mut changes = vec![];
     let mut counts = BTreeMap::new();

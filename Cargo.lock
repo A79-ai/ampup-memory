@@ -5268,6 +5268,7 @@ dependencies = [
  "lance",
  "lance-index",
  "lance-linalg",
+ "opendal 0.57.0",
  "p256",
  "prometheus",
  "rand 0.8.8",

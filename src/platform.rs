@@ -100,9 +100,15 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
         }
         other => bail!("unknown MEMSTORE_PLATFORM {other}"),
     };
+    rest(&platform, props).await
+}
+
+/// An Iceberg REST catalog from its props (`uri`, `warehouse`, auth, and storage props such as
+/// `s3.endpoint`), named `name`. Storage is resolved per table location (gs://, s3://, abfss://, file://).
+pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
     let catalog = RestCatalogBuilder::default()
         .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()))
-        .load(platform, props)
+        .load(name, props)
         .await?;
     Ok(Arc::new(catalog))
 }
