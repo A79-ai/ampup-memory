@@ -883,13 +883,19 @@ pub(crate) async fn newest_visible(
     vis: &Vis,
     who: &Principal,
 ) -> Result<Option<i64>> {
-    static NEWEST: std::sync::LazyLock<Mutex<HashMap<String, (String, Arc<Vec<(i64, String)>>)>>> =
-        std::sync::LazyLock::new(Default::default);
+    /// Per namespace: the set of episode files it was computed from, and (occurred_at, id) of
+    /// every episode, newest first.
+    type Newest = HashMap<String, (String, Arc<Vec<(i64, String)>>)>;
+    static NEWEST: std::sync::LazyLock<Mutex<Newest>> = std::sync::LazyLock::new(Default::default);
     let files = store.episode_files(scope).await?;
     let ns = scope.namespace();
     let mut key: Vec<&String> = files.keys().collect();
     key.sort_unstable();
-    let key = key.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
+    let key = key
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     let cached = NEWEST
         .lock()
         .unwrap()

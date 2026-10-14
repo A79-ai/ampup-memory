@@ -285,12 +285,24 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     .await;
     assert_eq!(r["as_of"], "2025-07-01T00:00:00Z", "{r}");
     // Without text, passages come newest first and say how far memory reaches too.
-    let r = q(store, scope, &bo, json!({"find": "passages", "about": "deal:44", "limit": 1})).await;
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:44", "limit": 1}),
+    )
+    .await;
     assert_eq!(sources(&r), ["call:2026-10-07"], "{r}");
     assert_eq!(r["newest_source"], "2026-10-07T00:00:00Z", "{r}");
     // A reader who may see nothing learns nothing about when anything happened.
     let cy = Principal::new("cy", &["ops"]);
-    let r = q(store, scope, &cy, json!({"find": "passages", "about": "deal:44", "limit": 1})).await;
+    let r = q(
+        store,
+        scope,
+        &cy,
+        json!({"find": "passages", "about": "deal:44", "limit": 1}),
+    )
+    .await;
     assert_eq!(r["total"], 0, "{r}");
     assert!(r.get("newest_source").is_none(), "{r}");
 
@@ -566,19 +578,23 @@ async fn diversity_holds(store: &Store, scope: &Scope) {
         "diverse": false}),
     )
     .await;
-    assert!(
-        sources(&r).iter().all(|s| s.starts_with("slack:")),
-        "{r}"
-    );
+    assert!(sources(&r).iter().all(|s| s.starts_with("slack:")), "{r}");
     for (bad, says) in [
-        (json!({"find": "passages", "text": "x", "recency": "yes"}), "true or false"),
-        (json!({"find": "passages", "text": "x", "diverse": 1}), "true or false"),
+        (
+            json!({"find": "passages", "text": "x", "recency": "yes"}),
+            "true or false",
+        ),
+        (
+            json!({"find": "passages", "text": "x", "diverse": 1}),
+            "true or false",
+        ),
     ] {
         let session = store.pin(scope, MAIN).await.unwrap();
-        let e = query::run_json(store, &session, &bo, &bad).await.unwrap_err();
+        let e = query::run_json(store, &session, &bo, &bad)
+            .await
+            .unwrap_err();
         assert!(e.to_string().contains(says), "{bad}: {e}");
     }
-
 }
 
 #[tokio::test]

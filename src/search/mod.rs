@@ -976,7 +976,11 @@ pub async fn search(
 ) -> Result<Vec<Hit>> {
     let session = store.pin(scope, branch).await?;
     let rank = Rank {
-        as_of: Some(valid_at.filter(|&t| t < i64::MAX).unwrap_or_else(crate::now_micros)),
+        as_of: Some(
+            valid_at
+                .filter(|&t| t < i64::MAX)
+                .unwrap_or_else(crate::now_micros),
+        ),
         diverse: false,
     };
     session.search(store, who, query, k, valid_at, rank).await

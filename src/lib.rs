@@ -703,7 +703,15 @@ impl Session {
         rank: search::Rank,
     ) -> Result<Vec<search::Hit>> {
         search::search_with(
-            store, &self.scope, &self.vis, who, query, k, valid_at, None, rank,
+            store,
+            &self.scope,
+            &self.vis,
+            who,
+            query,
+            k,
+            valid_at,
+            None,
+            rank,
         )
         .await
     }
