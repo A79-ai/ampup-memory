@@ -30,9 +30,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
-use schema::{Card, Schema, ValueType};
 use crate::search::{Col, Filter, Lit, Op};
 use crate::{Fact, Principal, Session, Store};
+use schema::{Card, Schema, ValueType};
 
 /// Rel and rel_from sub-queries nest at most this deep.
 const MAX_DEPTH: usize = 2;
@@ -1619,7 +1619,14 @@ impl Exec<'_> {
                 let titles = self.titles(page.iter().map(|h| &h.passage)).await?;
                 let results: Vec<Value> = page
                     .iter()
-                    .map(|h| hit_json(&h.passage, &titles, &terms, crate::search::passages::SNIPPET_BYTES))
+                    .map(|h| {
+                        hit_json(
+                            &h.passage,
+                            &titles,
+                            &terms,
+                            crate::search::passages::SNIPPET_BYTES,
+                        )
+                    })
                     .collect();
                 json!({"find": "passages", "total": results.len(), "results": results, "cursor": next})
             }
@@ -1665,7 +1672,8 @@ impl Exec<'_> {
                 None => missing.push(id.clone()),
             }
         }
-        let reads = crate::search::passages::read(self.store, self.session.scope(), &wanted).await?;
+        let reads =
+            crate::search::passages::read(self.store, self.session.scope(), &wanted).await?;
         let results: Vec<Value> = reads
             .into_iter()
             .map(|r| {
@@ -2255,7 +2263,11 @@ fn hit_json(
     if let Some(t) = titles.get(&p.episode_id).filter(|t| !t.is_empty()) {
         v["title"] = json!(t);
     }
-    v["snippet"] = json!(crate::search::passages::snippet(&p.text, terms, snippet_bytes));
+    v["snippet"] = json!(crate::search::passages::snippet(
+        &p.text,
+        terms,
+        snippet_bytes
+    ));
     v
 }
 

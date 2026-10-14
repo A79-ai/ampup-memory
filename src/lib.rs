@@ -220,9 +220,10 @@ impl Principal {
             _ if a == "*" => true,
             Some(("user", u)) => auth::norm_id(u) == auth::norm_id(&self.user),
             // held roles share `groups` as `role:<NAME>`; a group entry never matches one
-            Some(("group", g)) => self.groups.iter().any(|mine| {
-                auth::norm_id(mine) == auth::norm_id(g) && !mine.starts_with("role:")
-            }),
+            Some(("group", g)) => self
+                .groups
+                .iter()
+                .any(|mine| auth::norm_id(mine) == auth::norm_id(g) && !mine.starts_with("role:")),
             Some(("role", r)) => self
                 .groups
                 .iter()
@@ -1870,11 +1871,7 @@ impl Store {
             .unwrap()
             .remove(&format!("{SYSTEM_NS}.{DIRECTORY}"));
         // After the newest change already there, even if this writer's clock is behind.
-        let last = self
-            .directory_events()
-            .await?
-            .last()
-            .map_or(0, |e| e.at);
+        let last = self.directory_events().await?.last().map_or(0, |e| e.at);
         let start = self.now().max(last + 1);
         let n = events.len();
         let col = |f: &dyn Fn(&directory::Event) -> Option<&str>| -> ArrayRef {

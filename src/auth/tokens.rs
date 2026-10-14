@@ -8,9 +8,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use sha2::Digest;
 
+use super::acl::is_acl_id;
 use super::oidc::{provider_http, token_issuer};
 use super::{OidcConfig, OrgProvider};
-use super::acl::is_acl_id;
 
 #[derive(Deserialize)]
 struct ApiKeyRow {
@@ -160,6 +160,26 @@ pub struct JwtConfig {
 }
 
 impl JwtConfig {
+    /// A line saying how tokens are checked, having fetched the JWKS if that is the key source (so a wrong
+    /// URL or an unreachable issuer shows up before a user does).
+    pub async fn probe(&self) -> Result<String> {
+        let keys = match &self.keys {
+            Keys::Fixed(_) => format!("{:?} key", self.validation.algorithms[0]),
+            Keys::Jwks(j) => format!("{} RS256 keys at {}", j.fetch().await?.len(), j.url),
+        };
+        Ok(format!(
+            "{keys}; issuer {}, audience {}, user from {}, groups from `{}`{}",
+            self.opts.issuer,
+            self.opts.audience,
+            self.opts.user_claims.join("|"),
+            self.opts.groups_claim,
+            match &self.opts.org {
+                Some((claim, org)) => format!(", `{claim}` must be {org}"),
+                None => ", no org claim".to_string(),
+            }
+        ))
+    }
+
     pub fn new(keys: KeySource, opts: JwtOptions) -> Result<Self> {
         use jsonwebtoken::{Algorithm, DecodingKey, Validation};
         // The algorithm is pinned by the key source, never read from the token: a token can't pick HS256 and
@@ -452,6 +472,36 @@ impl TokenAuth {
         self.oidc.as_ref()
     }
 
+    /// How many API keys there are, and how many of them are admin keys.
+    pub fn key_counts(&self) -> (usize, usize) {
+        (
+            self.keys.len(),
+            self.keys.iter().filter(|k| k.admin).count(),
+        )
+    }
+
+    /// Whether a bearer is one this source takes: an API key, or a JWT from its JWT or OIDC issuer. Used to
+    /// tell its tokens from a platform's (Google's) when both are accepted.
+    pub fn issues(&self, token: &str) -> bool {
+        if token.starts_with(KEY_PREFIX) {
+            return true;
+        }
+        match token_issuer(token) {
+            Some(iss) => {
+                self.oidc.as_ref().is_some_and(|o| o.issuer == iss)
+                    || self
+                        .jwt
+                        .as_ref()
+                        .is_some_and(|j| j.opts.issuer.trim_end_matches('/') == iss)
+            }
+            None => false,
+        }
+    }
+
+    pub fn jwt(&self) -> Option<&JwtConfig> {
+        self.jwt.as_ref()
+    }
+
     /// A key's caller, if `token` is one of ours.
     pub fn key_caller(&self, token: &str) -> Option<KeyCaller> {
         let digest = hex(&sha2::Sha256::digest(token.as_bytes()));
@@ -500,7 +550,10 @@ impl TokenAuth {
         match token_issuer(token) {
             Some(iss) => {
                 !self.oidc.as_ref().is_some_and(|o| o.issuer == iss)
-                    && !self.jwt.as_ref().is_some_and(|j| j.opts.issuer.trim_end_matches('/') == iss)
+                    && !self
+                        .jwt
+                        .as_ref()
+                        .is_some_and(|j| j.opts.issuer.trim_end_matches('/') == iss)
             }
             None => false,
         }
