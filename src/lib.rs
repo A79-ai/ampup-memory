@@ -3120,20 +3120,21 @@ impl Store {
     /// Forget an episode its author wants gone: its ACL becomes [`FORGOTTEN`], an entry nobody holds, so
     /// no one reads it or the facts that cite it from the next read on (as a source's ACL change does).
     /// Nothing is deleted: the ledger keeps the change and an operator can restore the episode with
-    /// [`Store::change_acl`]. Only an episode whose source starts with `author` (the source records who
-    /// wrote it) is forgotten; any other, or none, is `false`, so a caller learns nothing of others'.
+    /// [`Store::change_acl`]. Only an episode every committed row of which has a source `is_author` accepts
+    /// (the source records who wrote it) is forgotten: one row from anyone else and it is not. Any other, or
+    /// none, is `false`, so a caller learns nothing of others'.
     pub async fn forget(
         &self,
         scope: &Scope,
         actor: &str,
         episode_id: &str,
-        author: &str,
+        is_author: impl Fn(&str) -> bool,
     ) -> Result<bool> {
         let ns = scope.namespace();
         self.invalidate(&ns, LEDGER);
         self.invalidate(&ns, EPISODES);
         let vis = self.visibility(scope, MAIN).await?;
-        let mut source = None;
+        let (mut rows, mut theirs) = (0, true);
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id, src) = (
                 strings(b, "commit_id"),
@@ -3142,11 +3143,12 @@ impl Store {
             );
             for i in 0..b.num_rows() {
                 if id[i] == episode_id && vis.committed.contains(&commit[i]) {
-                    source = Some(src[i].clone());
+                    rows += 1;
+                    theirs &= is_author(&src[i]);
                 }
             }
         }
-        if !source.is_some_and(|s| s.starts_with(author)) {
+        if rows == 0 || !theirs {
             return Ok(false);
         }
         self.change_acl(

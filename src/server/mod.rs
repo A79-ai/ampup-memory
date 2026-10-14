@@ -3872,8 +3872,13 @@ async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str)
     if episode_id.trim().is_empty() {
         return Err(ToolError("episode_id is required".into()).into());
     }
-    let author = provenance(who, "");
-    if store.forget(scope, who.user(), episode_id, &author).await? {
+    let me = who.user();
+    if store
+        .forget(scope, me, episode_id, |source| {
+            remembered_by(source) == Some(me)
+        })
+        .await?
+    {
         Ok(format!("forgot episode {episode_id}"))
     } else {
         Err(ToolError(format!(
@@ -3882,6 +3887,16 @@ async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str)
         ))
         .into())
     }
+}
+
+/// Who remembered an episode, from its source (see [`provenance`]): a service key's `key:<org>/<name>`, else
+/// everything up to the next `:` (an email or a user id). Parsed, not prefix-matched: a user named `key` must
+/// not pass for the author of `key:globex/ci`'s notes. None for an episode no agent remembered.
+fn remembered_by(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix(REMEMBER_SOURCE)?.strip_prefix(':')?;
+    let skip = if rest.starts_with("key:") { 4 } else { 0 };
+    let end = skip + rest[skip..].find(':')?;
+    Some(&rest[..end])
 }
 
 /// `remember_memory`'s source and body, checked.

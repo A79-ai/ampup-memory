@@ -2264,6 +2264,19 @@ async fn an_ingest_key_only_writes_and_every_agent_write_is_bounded_and_signed()
         source_of(s, &writer, &hal_ep).await,
         "mcp:remember_memory:hal@globex.com:call:2026-10-14"
     );
+    // Nor by remembering the same words: the copy is the copier's own episode, and forgetting it leaves
+    // Hal's alone.
+    let copy = json!({"source": "copy", "body": "hal heard the renewal is at risk"});
+    let (status, body) = post(s, "/remember", &writer, copy).await;
+    assert_eq!(status, 200, "{body}");
+    let copy_ep = body["episode_id"].as_str().unwrap().to_string();
+    let (status, body) = post(s, "/forget", &writer, json!({"episode_id": copy_ep})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(copy_ep, hal_ep, "a copy is its own episode");
+    assert_eq!(
+        source_of(s, &writer, &hal_ep).await,
+        "mcp:remember_memory:hal@globex.com:call:2026-10-14"
+    );
 
     // Hal forgets it: no one reads it any more, Hal included.
     let (text, failed) = call_tool(
