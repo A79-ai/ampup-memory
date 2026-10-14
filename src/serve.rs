@@ -133,17 +133,41 @@ pub async fn serve_with(
         },
         Ok("token") => {
             let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-            let jwt = match (var("MEMSTORE_JWT_SECRET"), var("MEMSTORE_JWT_PUBLIC_KEY")) {
-                (None, None) => None,
-                (secret, pem) => {
-                    let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
-                    Some(authz::JwtConfig::new(
-                        secret.as_deref(),
-                        pem.as_deref(),
+            let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
+            let keys = match (
+                var("MEMSTORE_JWT_SECRET"),
+                var("MEMSTORE_JWT_PUBLIC_KEY"),
+                var("MEMSTORE_JWT_JWKS_URL"),
+            ) {
+                (None, None, None) => None,
+                (Some(s), None, None) => Some(authz::KeySource::Secret(s)),
+                (None, Some(p), None) => Some(authz::KeySource::Pem(p)),
+                (None, None, Some(u)) => Some(authz::KeySource::Jwks(u)),
+                _ => anyhow::bail!(
+                    "set one of MEMSTORE_JWT_SECRET, MEMSTORE_JWT_PUBLIC_KEY, MEMSTORE_JWT_JWKS_URL"
+                ),
+            };
+            let jwt = match keys {
+                None => None,
+                Some(keys) => {
+                    let mut opts = authz::JwtOptions::new(
                         &need("MEMSTORE_JWT_ISSUER")?,
                         &need("MEMSTORE_JWT_AUDIENCE")?,
-                        &need("MEMSTORE_ORG")?,
-                    )?)
+                    );
+                    // Bound to one org by a claim, unless the issuer has none (`MEMSTORE_JWT_ORG_CLAIM=none`).
+                    let claim = var("MEMSTORE_JWT_ORG_CLAIM").unwrap_or_else(|| "org".into());
+                    if claim != "none" {
+                        opts = opts.with_org(&claim, &need("MEMSTORE_ORG")?);
+                    }
+                    if let Some(c) = var("MEMSTORE_JWT_GROUPS_CLAIM") {
+                        opts.groups_claim = c;
+                    }
+                    if let Some(c) = var("MEMSTORE_JWT_USER_CLAIMS") {
+                        opts.user_claims = c.split(',').map(|c| c.trim().to_string()).collect();
+                    }
+                    opts.require_verified_email =
+                        var("MEMSTORE_JWT_REQUIRE_VERIFIED_EMAIL").as_deref() != Some("false");
+                    Some(authz::JwtConfig::new(keys, opts)?)
                 }
             };
             let keys = match var("MEMSTORE_API_KEYS") {
@@ -304,7 +328,7 @@ async fn request_principal(
             p
         }
         Identity::Token(auth) => {
-            let c = auth.authenticate(token)?;
+            let c = auth.authenticate(token).await?;
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
             token_principal(state, c.user, c.groups)
         }
@@ -398,11 +422,13 @@ impl std::error::Error for BadRequest {}
 const MIN_PREFIX: usize = 4;
 
 /// The caller must hold an admin API key (token identity only).
-fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
+async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     let Identity::Token(auth) = &state.identity else {
         anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
     };
-    let c = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    let c = auth
+        .authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)
+        .await?;
     anyhow::ensure!(c.admin, "not an admin key");
     anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
     Ok(c.user)
@@ -457,8 +483,8 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 /// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
 /// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
 /// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
-fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
-    let admin = require_admin(state, token)?;
+async fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
+    let admin = require_admin(state, token).await?;
     let req: Value = serde_json::from_slice(body)?;
     let user = req["user"].as_str().unwrap_or_default();
     anyhow::ensure!(!user.is_empty(), "user is required");
@@ -706,7 +732,7 @@ async fn handle(
         ));
     };
     if acl_feed {
-        if let Err(e) = require_admin(&state, caller_token.as_deref()) {
+        if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
             return Ok(reply(
                 StatusCode::UNAUTHORIZED,
@@ -726,7 +752,7 @@ async fn handle(
         });
     }
     if closure {
-        return Ok(match set_closure(&state, caller_token.as_deref(), &body) {
+        return Ok(match set_closure(&state, caller_token.as_deref(), &body).await {
             Ok(v) => reply(StatusCode::OK, v),
             Err(e) => {
                 eprintln!("closure refused: {e:#}");
@@ -1276,7 +1302,8 @@ fn remember_acl(
         _ if audience.is_empty() => vec![format!("user:{}", who.user())],
         _ => audience.iter().map(|g| format!("group:{g}")).collect(),
     };
-    match acl.iter().find(|e| !held.contains(e)) {
+    let held: Vec<String> = held.iter().map(|e| authz::norm_entry(e)).collect();
+    match acl.iter().find(|e| !held.contains(&authz::norm_entry(e))) {
         Some(bad) => Err(ToolError(format!(
             "you can't share with {bad}: name only entries you hold"
         ))
