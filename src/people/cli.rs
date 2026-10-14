@@ -11,6 +11,7 @@
 //! memstore auth setup --provider okta --issuer https://acme.okta.com --client-id 0oa1 --require
 //! memstore auth domain add acme.com --team everyone     # verified acme.com emails join on their own
 //! memstore auth map-group Sales --team sales            # the provider's groups decide teams
+//! memstore apikey create --name ci --team sales         # a service account's key, shown once
 //! ```
 //!
 //! Signed in to a server (a context with a server and credentials for it), these go to the server as you;
@@ -85,6 +86,9 @@ pub enum PeopleCmd {
     /// Sign in to a server the way MCP clients do (OAuth with PKCE in the browser), or with an API key
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// Service accounts: API keys for CI and other non-people, scoped to an org or one of its teams
+    #[command(subcommand)]
+    Apikey(ApikeyCmd),
     /// Contexts (server, org, team), like `kubectl config`
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -421,6 +425,54 @@ pub enum DomainCmd {
     },
 }
 
+#[derive(Subcommand)]
+pub enum ApikeyCmd {
+    /// Make a key (shown once; the server keeps only its sha256)
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        org: Option<String>,
+        /// Read (and write) only this team's memory; otherwise the org's own
+        #[arg(long)]
+        team: Option<String>,
+        /// reader, or writer (may also add memory)
+        #[arg(long, default_value = "reader")]
+        role: String,
+        /// How long it works: e.g. 90d, 12h, 30m, 45s (default: until revoked)
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    /// The org's keys, without their secrets
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Stop a key working, from its next request
+    Revoke {
+        name: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+/// `90d`, `12h`, `30m` or `45s`, in seconds.
+fn parse_duration(s: &str) -> Result<i64> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: i64 = n.parse().ok().filter(|n| *n > 0).with_context(|| {
+        format!("--expires {s:?}: a number and a unit, like 90d, 12h, 30m or 45s")
+    })?;
+    let per = match unit {
+        "d" => 86_400,
+        "h" => 3_600,
+        "m" => 60,
+        "s" => 1,
+        _ => anyhow::bail!("--expires {s:?}: the unit is d, h, m or s"),
+    };
+    Ok(n * per)
+}
+
 impl AuthCmd {
     /// Changes the directory (rather than this machine's sign-in).
     fn changes_directory(&self) -> bool {
@@ -506,6 +558,7 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
                     | TeamCmd::Remove { .. }
             )
             | PeopleCmd::Member(_)
+            | PeopleCmd::Apikey(_)
     ) || matches!(cmd, PeopleCmd::Auth(a) if a.changes_directory());
     Ok(directory && (direct || !signed_in()?))
 }
@@ -704,6 +757,89 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         PeopleCmd::Keys(k) => keys(k)?,
         PeopleCmd::Users(u) => users(u).await?,
         PeopleCmd::Acl(a) => acl(a).await?,
+        PeopleCmd::Apikey(k) => apikey(&to, k).await?,
+    }
+    Ok(())
+}
+
+/// `memstore apikey`: service accounts' keys. The key is made here and shown once; the directory gets
+/// only its sha256, so neither the server nor the catalog ever holds it.
+async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
+    match cmd {
+        ApikeyCmd::Create {
+            name,
+            org,
+            team,
+            role,
+            expires,
+        } => {
+            let org = org_of(org)?;
+            let role = directory::KeyRole::parse(role)?;
+            let expires_at = match expires {
+                Some(e) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs() as i64;
+                    Some(now + parse_duration(e)?)
+                }
+                None => None,
+            };
+            // 256 random bits.
+            let key = format!(
+                "{}{}{}",
+                crate::auth::KEY_PREFIX,
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let sha256 = crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()));
+            let change = Change::CreateKey {
+                org: org.clone(),
+                name: name.clone(),
+                team: team.clone(),
+                role,
+                expires_at,
+                sha256,
+            };
+            to.change(change, false).await?;
+            let server = Config::load()?
+                .get("server")
+                .unwrap_or_else(|| "<server url>".into());
+            let query = format!(
+                "org={org}{}",
+                team.as_deref().map(|t| format!("&team={t}")).unwrap_or_default()
+            );
+            println!("\nThe key (shown once; keep it in your CI's secrets):\n  {key}");
+            println!("\nUse it:");
+            println!("  memstore auth login --server {server} --api-key {key}");
+            println!(
+                "  claude mcp add --transport http memstore '{server}/mcp?{query}' --header 'Authorization: Bearer {key}'"
+            );
+        }
+        ApikeyCmd::List { org } => {
+            let view = to.view(Some(&org_of(org)?)).await?;
+            let keys = view["keys"].as_object().cloned().unwrap_or_default();
+            if keys.is_empty() {
+                println!("no keys");
+            }
+            for (name, k) in &keys {
+                let s = |f: &str| k[f].as_str().unwrap_or("-").to_string();
+                println!(
+                    "{name}\t{}\t{}\texpires {}\tcreated by {} at {}",
+                    k["team"].as_str().unwrap_or("(org)"),
+                    s("role"),
+                    k["expires_at"].as_i64().map_or("never".into(), |t| t.to_string()),
+                    s("created_by"),
+                    k["created_at"].as_i64().unwrap_or_default()
+                );
+            }
+        }
+        ApikeyCmd::Revoke { name, org } => {
+            let change = Change::RevokeKey {
+                org: org_of(org)?,
+                name: name.clone(),
+            };
+            to.change(change, false).await?;
+        }
     }
     Ok(())
 }
