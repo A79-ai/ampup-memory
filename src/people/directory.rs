@@ -483,6 +483,188 @@ impl Profile {
     }
 }
 
+/// An org as a snapshot keeps it: every field the log folds to.
+#[derive(Serialize, Deserialize)]
+struct SnapOrg {
+    members: BTreeMap<String, Role>,
+    teams: BTreeMap<String, BTreeSet<String>>,
+    profile: Option<Profile>,
+    provider: Option<Provider>,
+    domains: BTreeMap<String, Option<String>>,
+    groups: BTreeMap<String, BTreeSet<String>>,
+    keys: BTreeMap<String, SnapKey>,
+    removed: BTreeSet<String>,
+}
+
+/// A service key as a snapshot keeps it: with its hash, never when it was last used (not the log's).
+#[derive(Serialize, Deserialize)]
+struct SnapKey {
+    team: Option<String>,
+    role: KeyRole,
+    expires_at: Option<i64>,
+    created_by: String,
+    created_at: i64,
+    sha256: String,
+    verified_import: bool,
+}
+
+/// The directory folded from its log, and how much of the log that is.
+#[derive(Clone, Debug)]
+pub struct Folded {
+    pub dir: Directory,
+    /// How many changes are folded in.
+    pub events: u64,
+    /// The time of the last of them (µs since the epoch; 0: none). Every later change is after it.
+    pub last_at: i64,
+    /// A hash chained over every change folded in, in order: equal digests, equal logs.
+    pub digest: String,
+    /// The changes the newest snapshot this fold knows of covers (0: none).
+    pub snapshot_events: u64,
+}
+
+impl Folded {
+    /// Before the first change.
+    pub fn empty() -> Self {
+        Folded {
+            dir: Directory::empty(),
+            events: 0,
+            last_at: 0,
+            digest: String::new(),
+            snapshot_events: 0,
+        }
+    }
+
+    /// Fold in `events`: all after what is folded in already, in order.
+    pub fn apply(&mut self, events: &[Event]) {
+        self.dir.apply_events(events);
+        for e in events {
+            self.digest = chain(&self.digest, e);
+            self.events += 1;
+            self.last_at = self.last_at.max(e.at);
+        }
+    }
+}
+
+/// The digest of a log: `prev`'s changes, then `e`.
+fn chain(prev: &str, e: &Event) -> String {
+    let row = json!([e.at, e.actor, e.op, e.org, e.team, e.user, e.role, e.detail]).to_string();
+    crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(
+        format!("{prev}\n{row}").as_bytes(),
+    ))
+}
+
+/// What a snapshot's state means changes when the fold does: a snapshot of another format is never
+/// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
+pub const SNAPSHOT_FORMAT: i64 = 1;
+
+/// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
+/// first `events` changes, the last of them at `at`.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub at: i64,
+    pub events: u64,
+    /// The log's digest after those changes ([`Folded::digest`]).
+    pub digest: String,
+    pub format: i64,
+    /// [`Directory::snapshot_json`].
+    pub state: String,
+    /// µs since the epoch.
+    pub taken_at: i64,
+    pub actor: String,
+}
+
+impl Snapshot {
+    pub fn of(f: &Folded, actor: &str, now: i64) -> Self {
+        Snapshot {
+            at: f.last_at,
+            events: f.events,
+            digest: f.digest.clone(),
+            format: SNAPSHOT_FORMAT,
+            state: f.dir.snapshot_json(),
+            taken_at: now,
+            actor: actor.into(),
+        }
+    }
+
+    /// The fold this snapshot stands for.
+    pub fn folded(&self) -> Result<Folded> {
+        anyhow::ensure!(
+            self.format == SNAPSHOT_FORMAT,
+            "snapshot format {} (this engine reads {SNAPSHOT_FORMAT})",
+            self.format
+        );
+        Ok(Folded {
+            dir: Directory::from_snapshot_json(&self.state)?,
+            events: self.events,
+            last_at: self.at,
+            digest: self.digest.clone(),
+            snapshot_events: self.events,
+        })
+    }
+}
+
+/// Whether the newest snapshot agrees with replaying the whole log (`memstore identity check`,
+/// `/admin {"op": "check_directory"}`).
+#[derive(Clone, Debug, Serialize)]
+pub struct SnapshotCheck {
+    /// Changes in the log.
+    pub events: u64,
+    /// The newest snapshot: the changes it covers and the time of the last; none: no snapshot yet.
+    pub snapshot: Option<(u64, i64)>,
+    /// What is wrong; empty: the snapshot is the log's first changes folded, and loading from it gives
+    /// what replaying the whole log gives.
+    pub problems: Vec<String>,
+}
+
+/// Check `snap` against the whole log, `events` (in order).
+pub fn check_snapshot(events: &[Event], snap: Option<&Snapshot>) -> SnapshotCheck {
+    let mut out = SnapshotCheck {
+        events: events.len() as u64,
+        snapshot: snap.map(|s| (s.events, s.at)),
+        problems: vec![],
+    };
+    let Some(snap) = snap else {
+        return out;
+    };
+    let from_snap = match snap.folded() {
+        Ok(f) => f,
+        Err(e) => {
+            out.problems
+                .push(format!("the snapshot can't be read: {e:#}"));
+            return out;
+        }
+    };
+    let covered = events.iter().take_while(|e| e.at <= snap.at).count();
+    if covered as u64 != snap.events || events[covered..].iter().any(|e| e.at <= snap.at) {
+        out.problems.push(format!(
+            "the snapshot folds {} changes up to {}, but the log has {covered} there (loading ignores it and replays the log)",
+            snap.events, snap.at
+        ));
+        return out;
+    }
+    let mut upto = Folded::empty();
+    upto.apply(&events[..covered]);
+    if upto.digest != snap.digest {
+        out.problems.push(
+            "the snapshot's digest is not the log's: it was folded from other changes".into(),
+        );
+    }
+    if upto.dir.snapshot_json() != snap.state {
+        out.problems
+            .push("the snapshot's state is not what the log's changes fold to".into());
+    }
+    let mut full = upto;
+    full.apply(&events[covered..]);
+    let mut loaded = from_snap;
+    loaded.apply(&events[covered..]);
+    if loaded.dir.snapshot_json() != full.dir.snapshot_json() {
+        out.problems.push(
+            "loading from the snapshot gives another directory than replaying the log".into(),
+        );
+    }
+    out
+}
+
 /// The directory as of its last change.
 #[derive(Clone, Debug, Serialize)]
 pub struct Directory {
@@ -501,9 +683,23 @@ pub fn user_id(u: &str) -> String {
 impl Directory {
     /// The state after `events`. The default org always exists: it is the catalog's own memory.
     pub fn fold(events: &[Event]) -> Self {
-        let mut orgs: BTreeMap<String, Org> = BTreeMap::new();
-        let mut retired: BTreeSet<String> = BTreeSet::new();
-        orgs.insert(DEFAULT_ORG.into(), Org::default());
+        let mut dir = Directory::empty();
+        dir.apply_events(events);
+        dir
+    }
+
+    /// The directory before its first change.
+    pub fn empty() -> Self {
+        Directory {
+            orgs: BTreeMap::from([(DEFAULT_ORG.into(), Org::default())]),
+            retired_keys: BTreeSet::new(),
+        }
+    }
+
+    /// Apply `events`, which come after every change already folded in, in order.
+    pub fn apply_events(&mut self, events: &[Event]) {
+        let orgs = &mut self.orgs;
+        let retired = &mut self.retired_keys;
         for e in events {
             let user = e.user.as_deref().map(user_id);
             let team = e.team.as_deref();
@@ -634,14 +830,99 @@ impl Directory {
                 _ => {} // a change from a newer engine: ignored
             }
         }
-        Directory {
-            orgs,
-            retired_keys: retired,
-        }
     }
 
+    /// The directory as of its last change: the newest snapshot this server knows plus the changes
+    /// after it (see [`Store::directory`]), at most `MEMSTORE_MAX_STALENESS_MS` behind other servers.
     pub async fn load(store: &Store) -> Result<Self> {
-        Ok(Self::fold(&store.directory_events().await?))
+        Ok(store.directory().await?.dir.clone())
+    }
+
+    /// The whole state, as a snapshot keeps it: everything the log folds to, hashes and all (unlike the
+    /// views, which leave hashes out). Deterministic: equal directories give equal text.
+    pub fn snapshot_json(&self) -> String {
+        let orgs: BTreeMap<&String, SnapOrg> = self
+            .orgs
+            .iter()
+            .map(|(name, o)| {
+                let keys = o
+                    .keys
+                    .iter()
+                    .map(|(n, k)| {
+                        let key = SnapKey {
+                            team: k.team.clone(),
+                            role: k.role,
+                            expires_at: k.expires_at,
+                            created_by: k.created_by.clone(),
+                            created_at: k.created_at,
+                            sha256: k.sha256.clone(),
+                            verified_import: k.verified_import,
+                        };
+                        (n.clone(), key)
+                    })
+                    .collect();
+                let org = SnapOrg {
+                    members: o.members.clone(),
+                    teams: o.teams.clone(),
+                    profile: o.profile.clone(),
+                    provider: o.provider.clone(),
+                    domains: o.domains.clone(),
+                    groups: o.groups.clone(),
+                    keys,
+                    removed: o.removed.clone(),
+                };
+                (name, org)
+            })
+            .collect();
+        json!({"orgs": orgs, "retired_keys": self.retired_keys}).to_string()
+    }
+
+    /// A directory from [`Self::snapshot_json`].
+    pub fn from_snapshot_json(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Snap {
+            orgs: BTreeMap<String, SnapOrg>,
+            retired_keys: BTreeSet<String>,
+        }
+        let snap: Snap = serde_json::from_str(text)?;
+        let orgs = snap
+            .orgs
+            .into_iter()
+            .map(|(name, o)| {
+                let keys = o
+                    .keys
+                    .into_iter()
+                    .map(|(n, k)| {
+                        let key = ServiceKey {
+                            team: k.team,
+                            role: k.role,
+                            expires_at: k.expires_at,
+                            created_by: k.created_by,
+                            created_at: k.created_at,
+                            sha256: k.sha256,
+                            last_used_at: None,
+                            verified_import: k.verified_import,
+                        };
+                        (n, key)
+                    })
+                    .collect();
+                let org = Org {
+                    members: o.members,
+                    teams: o.teams,
+                    profile: o.profile,
+                    provider: o.provider,
+                    domains: o.domains,
+                    groups: o.groups,
+                    keys,
+                    removed: o.removed,
+                };
+                (name, org)
+            })
+            .collect();
+        Ok(Directory {
+            orgs,
+            retired_keys: snap.retired_keys,
+        })
     }
 
     /// Fill in when each key was last used, from `usage` (µs since the epoch, by sha256).
@@ -1541,9 +1822,11 @@ pub fn secure_issuer(issuer: &str) -> bool {
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
-    let dir = Directory::load(store).await?;
-    let events = plan(&dir, actor, change)?;
-    store.append_directory(&events).await?;
+    // Planned against the directory as it is when the change commits: if another writer commits first,
+    // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
+    let events = store
+        .append_directory_with(|dir| plan(dir, actor, change))
+        .await?;
     for e in &events {
         match (e.op.as_str(), &e.team) {
             ("org.create", _) => store.ensure_scope(&Scope::org(&e.org)?).await?,
