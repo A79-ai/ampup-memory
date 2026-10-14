@@ -586,7 +586,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             // A refused selection, or an ingest key's read: the HTTP read paths answer 403.
             let want_status = if reads.is_some() { 200 } else { 403 };
 
-            // HTTP: /search, /query (facts, entities with evidence, passages), /episode (every episode id).
+            // HTTP: /search, /query (facts, entities with evidence, passages), /episode (every episode id),
+            // /document (the list of documents).
+            let no_documents: Vec<String> = vec![];
             let http = [
                 (
                     "/search",
@@ -620,6 +622,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"op": "ls", "path": ["entities", "deal"]}),
                     &mine_facts,
                 ),
+                // Documents kept in versions: there are none here, so a reader lists nothing.
+                ("/document", json!({"calls": [[""]]}), &no_documents),
             ];
             for (path, body, want) in http {
                 let (status, answer) = post(&format!("{s}{path}{sel}"), &c.bearer, &body).await;

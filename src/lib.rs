@@ -297,6 +297,11 @@ pub struct Episode {
     /// When the engine records this row (microseconds since the epoch); `None` is now. Rows rank by it
     /// (the newest ACL wins), so a change feed sets it past the row it replaces.
     pub recorded_at: Option<i64>,
+    /// The key of the document this episode is one version of (a wiki page, a policy, compiled
+    /// notes), or `None` for a record that has no versions. Of a document's versions a reader sees
+    /// one at a time: the newest they may read that occurred by the time asked (see
+    /// [`Store::document`]); passage search hides the others.
+    pub document: Option<String>,
 }
 
 impl Episode {
@@ -314,6 +319,7 @@ impl Episode {
             index_text: true,
             body: body.to_vec(),
             recorded_at: None,
+            document: None,
         }
     }
 
@@ -334,6 +340,12 @@ impl Episode {
     /// The same episode, about these entities.
     pub fn with_about(mut self, ids: &[&str]) -> Self {
         self.about = ids.iter().map(|a| a.to_string()).collect();
+        self
+    }
+
+    /// The same episode, as a version of the document `key`.
+    pub fn version_of(mut self, key: &str) -> Self {
+        self.document = Some(key.into());
         self
     }
 
@@ -531,9 +543,94 @@ pub(crate) struct Vis {
     /// Committed closures by fact id, newest recorded first: (when it ended, the episode that
     /// shows it).
     closures: HashMap<String, Vec<(i64, String)>>,
+    /// Which committed episodes are versions of a document.
+    documents: Documents,
+}
+
+/// Documents kept in versions: each version's document, and each document's versions, newest
+/// first, as (occurred_at, episode id).
+#[derive(Default)]
+struct Documents {
+    of: HashMap<String, String>,
+    versions: HashMap<String, Vec<(i64, String)>>,
+}
+
+impl Documents {
+    fn build(batches: &[RecordBatch], committed: &HashSet<String>) -> Self {
+        let mut of: HashMap<String, (String, i64)> = HashMap::new();
+        for b in batches {
+            let docs = optional_strings(b, "document");
+            if docs.iter().all(Option::is_none) {
+                continue;
+            }
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let occurred = timestamps(b, "occurred_at");
+            for i in 0..b.num_rows() {
+                if let Some(d) = &docs[i]
+                    && committed.contains(&commit[i])
+                {
+                    of.insert(id[i].clone(), (d.clone(), occurred[i].unwrap_or_default()));
+                }
+            }
+        }
+        let mut versions: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        for (id, (d, at)) in &of {
+            versions
+                .entry(d.clone())
+                .or_default()
+                .push((*at, id.clone()));
+        }
+        for v in versions.values_mut() {
+            v.sort_by(|a, b| b.cmp(a));
+        }
+        Documents {
+            of: of.into_iter().map(|(id, (d, _))| (id, d)).collect(),
+            versions,
+        }
+    }
 }
 
 impl Vis {
+    /// The version of `document` this reader sees at `at` (microseconds since the epoch; `None` is
+    /// now): the newest they may read that occurred by then, as (occurred_at, episode id).
+    pub(crate) fn version_at(
+        &self,
+        document: &str,
+        who: &Principal,
+        at: Option<i64>,
+    ) -> Option<(i64, &str)> {
+        self.documents
+            .versions
+            .get(document)?
+            .iter()
+            .find(|(t, id)| at.is_none_or(|at| *t <= at) && self.can_see_episode(id, who))
+            .map(|(t, id)| (*t, id.as_str()))
+    }
+
+    /// Whether search shows this episode at `at`: always, unless it is a version of a document and
+    /// another version is the one [`Vis::version_at`] gives then.
+    pub(crate) fn is_current(&self, episode_id: &str, who: &Principal, at: Option<i64>) -> bool {
+        match self.documents.of.get(episode_id) {
+            None => true,
+            Some(d) => self
+                .version_at(d, who, at)
+                .is_some_and(|(_, id)| id == episode_id),
+        }
+    }
+
+    /// The documents under `prefix` this reader sees a version of at `at`, sorted.
+    fn documents_under(&self, prefix: &str, who: &Principal, at: Option<i64>) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .documents
+            .versions
+            .keys()
+            .filter(|k| k.starts_with(prefix) && self.version_at(k, who, at).is_some())
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// The episodes this reader may see. Memoized on the reader for this snapshot, and shared
     /// across readers with the same closure.
     fn seen(&self, who: &Principal) -> Arc<roaring::RoaringBitmap> {
@@ -1431,6 +1528,7 @@ impl Store {
                     index_text: true,
                     body: vec![],
                     recorded_at: None,
+                    document: None,
                 });
             }
         }
@@ -1865,6 +1963,15 @@ impl Store {
                     "index_text",
                     Arc::new(arrow_array::BooleanArray::from(
                         episodes.iter().map(|e| e.index_text).collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    "document",
+                    Arc::new(StringArray::from(
+                        episodes
+                            .iter()
+                            .map(|e| e.document.as_deref())
+                            .collect::<Vec<_>>(),
                     )),
                 ),
             ];
@@ -2677,6 +2784,7 @@ impl Store {
         let vis = tokio::task::spawn_blocking(move || {
             let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
             let acls = Self::episode_acls(&episodes.rows, &committed);
+            let documents = Documents::build(&episodes.rows, &committed);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
                 let (commit, fid, q) = (
@@ -2748,6 +2856,7 @@ impl Store {
                 quotes: quote_of,
                 schema,
                 closures,
+                documents,
             }))
         })
         .await??;
@@ -2946,6 +3055,41 @@ impl Store {
         Ok(Some(body.to_vec()))
     }
 
+    /// The version of document `key` that `who` sees at `at` (microseconds since the epoch; `None` is
+    /// now): the newest version they may read that occurred by then, as (episode id, occurred_at,
+    /// body). `None` when they may read no version from by then.
+    pub async fn document(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        key: &str,
+        at: Option<i64>,
+    ) -> Result<Option<(String, i64, Vec<u8>)>> {
+        let vis = self.visibility(scope, MAIN).await?;
+        let Some((t, id)) = vis.version_at(key, who, at) else {
+            return Ok(None);
+        };
+        let id = id.to_string();
+        Ok(self
+            .episode_body(scope, who, &id)
+            .await?
+            .map(|b| (id, t, b)))
+    }
+
+    /// The keys of the documents under `prefix` that `who` sees a version of at `at`, sorted.
+    pub async fn documents(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        prefix: &str,
+        at: Option<i64>,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .visibility(scope, MAIN)
+            .await?
+            .documents_under(prefix, who, at))
+    }
+
     /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
     /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
     /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
@@ -2977,9 +3121,10 @@ impl Store {
                 strings(b, "acl"),
             );
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed) = (
+            let (about, indexed, document) = (
                 optional_strings(b, "about"),
                 optional_bools(b, "index_text"),
+                optional_strings(b, "document"),
             );
             for i in 0..b.num_rows() {
                 let at = at[i].unwrap_or(i64::MIN);
@@ -2995,6 +3140,7 @@ impl Store {
                     index_text: indexed[i].unwrap_or(true),
                     body: vec![],
                     recorded_at: Some(at),
+                    document: document[i].clone(),
                 };
                 match newest.get_mut(&id[i]) {
                     Some((seen, _)) if *seen > at => {}
@@ -3455,6 +3601,8 @@ fn episodes_schema() -> Result<Schema> {
         ("about", false, PrimitiveType::String),
         // Null (rows written before it existed) reads as true.
         ("index_text", false, PrimitiveType::Boolean),
+        // The document this episode is a version of; null for records without versions.
+        ("document", false, PrimitiveType::String),
     ])
 }
 

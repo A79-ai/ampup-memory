@@ -672,7 +672,12 @@ pub(crate) async fn search(
 ) -> Result<Vec<PassageHit>> {
     let index = open_cached(store, scope).await?;
     let files = store.episode_files(scope).await?;
-    let visible = |p: &Passage| vis.can_see_episode(&p.episode_id, who) && filter.matches(p);
+    // Of a document kept in versions, only the one current by the filter's end shows.
+    let visible = |p: &Passage| {
+        vis.can_see_episode(&p.episode_id, who)
+            && filter.matches(p)
+            && vis.is_current(&p.episode_id, who, filter.occurred_to)
+    };
     let tail = tail(store, scope, &files, &index.held).await?;
     let mut sql = filter.to_sql();
     // A reader who may see few episodes: ask the index for those only, rather than ranking everyone's

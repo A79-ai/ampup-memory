@@ -77,6 +77,9 @@ pub struct GenEpisode {
     /// Entity ids the episode is about; absent in generated corpora and older exports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub about: Vec<String>,
+    /// The document this episode is a version of (see [`crate::Episode::document`]); usually absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
     pub body: String,
 }
 
@@ -210,6 +213,7 @@ impl State<'_> {
             acl: acl.to_vec(),
             about: vec![],
             index_text: true,
+            document: None,
             body,
         }))?;
         Ok(id)
@@ -916,6 +920,7 @@ fn to_episode(e: &GenEpisode) -> crate::Episode {
         index_text: e.index_text,
         body: e.body.clone().into_bytes(),
         recorded_at: None,
+        document: e.document.clone(),
     }
 }
 
