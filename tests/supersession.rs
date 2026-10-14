@@ -5,8 +5,9 @@
 //! can see the closure's evidence. Each check runs before the search index holds the facts (the
 //! unindexed tail) and after.
 
-use memstore::schema::{self, Schema};
-use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, corpus, platform, query, search};
+use memstore::query::schema::{self, Schema};
+use memstore::harness::corpus;
+use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
 
 const DAY: i64 = 86_400_000_000;

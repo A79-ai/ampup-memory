@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use memstore::authz::{self, JwtConfig, TokenAuth, slack};
-use memstore::serve::{Options, serve_with};
-use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, passages, platform, query, search};
+use memstore::auth::{self, JwtConfig, TokenAuth, slack};
+use memstore::server::{Options, serve_with};
+use memstore::search::passages;
+use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -25,7 +26,7 @@ struct Env {
 
 fn token_auth() -> TokenAuth {
     let key_row = |id: &str, key: &str, groups: &[&str], admin: bool| {
-        json!({"id": id, "sha256": authz::hex(&sha2::Sha256::digest(key.as_bytes())),
+        json!({"id": id, "sha256": auth::hex(&sha2::Sha256::digest(key.as_bytes())),
                "user": format!("svc:{id}"), "groups": groups, "admin": admin})
     };
     let keys = json!([
@@ -33,8 +34,8 @@ fn token_auth() -> TokenAuth {
         key_row("ops", OPS_KEY, &[], true)
     ]);
     let jwt = JwtConfig::new(
-        authz::KeySource::Secret(SECRET.into()),
-        authz::JwtOptions::new("ampup", "memstore").with_org("org", ORG),
+        auth::KeySource::Secret(SECRET.into()),
+        auth::JwtOptions::new("ampup", "memstore").with_org("org", ORG),
     )
     .unwrap();
     TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap()
@@ -1019,11 +1020,11 @@ async fn email_casing_from_an_idp_never_locks_a_user_out() {
     assert!(!env.can_read(&lower, &snow.episode_id).await);
 }
 
-fn okta_like_auth(claims: impl FnOnce(&mut authz::JwtOptions)) -> TokenAuth {
-    let mut opts = authz::JwtOptions::new("https://acme.okta.com", "api://memstore");
+fn okta_like_auth(claims: impl FnOnce(&mut auth::JwtOptions)) -> TokenAuth {
+    let mut opts = auth::JwtOptions::new("https://acme.okta.com", "api://memstore");
     claims(&mut opts);
-    let jwt = JwtConfig::new(authz::KeySource::Secret(SECRET.into()), opts).unwrap();
-    let keys = json!([{"id": "ops", "sha256": authz::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
+    let jwt = JwtConfig::new(auth::KeySource::Secret(SECRET.into()), opts).unwrap();
+    let keys = json!([{"id": "ops", "sha256": auth::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
                        "user": "svc:ops", "groups": [], "admin": true}]);
     TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap()
 }
@@ -1221,11 +1222,11 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
         o.jwks_min_refetch = Duration::from_secs(2);
     });
     // The same auth, but keyed by the issuer's JWKS.
-    let mut opts = authz::JwtOptions::new("https://acme.okta.com", "api://memstore");
+    let mut opts = auth::JwtOptions::new("https://acme.okta.com", "api://memstore");
     opts.jwks_min_refetch = Duration::from_secs(2);
-    let jwt_cfg = JwtConfig::new(authz::KeySource::Jwks(jwks.url.clone()), opts).unwrap();
+    let jwt_cfg = JwtConfig::new(auth::KeySource::Jwks(jwks.url.clone()), opts).unwrap();
     drop(auth);
-    let keys = json!([{"id": "ops", "sha256": authz::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
+    let keys = json!([{"id": "ops", "sha256": auth::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
                        "user": "svc:ops", "groups": [], "admin": true}]);
     let env = start_auth(
         TokenAuth::new(Some(&keys.to_string()), Some(jwt_cfg)).unwrap(),

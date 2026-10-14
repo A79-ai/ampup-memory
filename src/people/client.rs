@@ -1,0 +1,640 @@
+//! The CLI as a client of a `memstore serve`: who you are (`memstore auth login`) and which memory you
+//! want, kept the way kubectl keeps clusters and namespaces. `config.json` holds named **contexts**
+//! (a server, an org, a team) and the current one; `credentials.json` holds one sign-in per server.
+//! Both live in `MEMSTORE_CONFIG_DIR` (default `~/.memstore`), readable by you only.
+//!
+//! Signing in is the MCP authorization flow (the one Claude and other MCP clients run when they connect):
+//! read the server's protected-resource metadata (RFC 9728) for its identity provider, read the provider's
+//! OpenID configuration, then an authorization-code grant with PKCE (S256) through the browser, redirected
+//! to a one-shot listener on 127.0.0.1. The ID token it returns is the bearer; its refresh token renews it.
+//! Service callers (CI, a platform admin) sign in with an API key instead.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Digest;
+
+/// The settings of a context.
+pub const KEYS: [&str; 4] = ["server", "org", "team", "user"];
+
+pub fn config_dir() -> PathBuf {
+    match std::env::var("MEMSTORE_CONFIG_DIR") {
+        Ok(d) if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".memstore"),
+    }
+}
+
+static CONTEXT_OVERRIDE: OnceLock<String> = OnceLock::new();
+
+/// `--context` (or `MEMSTORE_CONTEXT`): use this context for one command instead of the current one.
+pub fn override_context(name: &str) {
+    let _ = CONTEXT_OVERRIDE.set(name.to_string());
+}
+
+/// Where a command goes and whose memory it reads: a server, an org and (optionally) a team, plus
+/// `user`, who you read as when the CLI reaches the catalog directly.
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Context {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl Context {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        match key {
+            "server" => self.server.as_deref(),
+            "org" => self.org.as_deref(),
+            "team" => self.team.as_deref(),
+            "user" => self.user.as_deref(),
+            _ => None,
+        }
+        .filter(|v| !v.is_empty())
+    }
+
+    pub fn set(&mut self, key: &str, value: Option<&str>) -> Result<()> {
+        if let Some(v) = value {
+            match key {
+                "org" => crate::check_name("org", v)?,
+                "team" => crate::check_name("team", v)?,
+                "server" => anyhow::ensure!(
+                    v.starts_with("http://") || v.starts_with("https://"),
+                    "server is a URL (http:// or https://)"
+                ),
+                "user" => {}
+                _ => anyhow::bail!("unknown setting {key} (one of {})", KEYS.join(", ")),
+            }
+        }
+        let v = value.map(|v| v.trim_end_matches('/').to_string());
+        match key {
+            "server" => self.server = v,
+            // A team belongs to an org: choosing another org forgets the team.
+            "org" => {
+                if self.org != v {
+                    self.team = None;
+                }
+                self.org = v
+            }
+            "team" => self.team = v,
+            "user" => self.user = v,
+            _ => anyhow::bail!("unknown setting {key} (one of {})", KEYS.join(", ")),
+        }
+        Ok(())
+    }
+
+    /// `acme` or `acme/sales`: what `memstore use` and `create-org` name a context.
+    pub fn default_name(&self) -> String {
+        match (&self.org, &self.team) {
+            (Some(o), Some(t)) => format!("{o}/{t}"),
+            (Some(o), None) => o.clone(),
+            _ => "default".into(),
+        }
+    }
+}
+
+/// `config.json`.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(
+        rename = "current-context",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub contexts: BTreeMap<String, Context>,
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        match std::fs::read_to_string(config_dir().join("config.json")) {
+            Ok(t) => Ok(serde_json::from_str(&t).context("config.json")?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        write_private("config.json", &serde_json::to_string_pretty(self)?)
+    }
+
+    /// The context in use: `--context`, else `MEMSTORE_CONTEXT`, else the current one.
+    pub fn current_name(&self) -> Option<String> {
+        CONTEXT_OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| {
+                std::env::var("MEMSTORE_CONTEXT")
+                    .ok()
+                    .filter(|c| !c.is_empty())
+            })
+            .or_else(|| self.current.clone())
+    }
+
+    /// The context in use (empty when there is none).
+    pub fn context(&self) -> Context {
+        self.current_name()
+            .and_then(|n| self.contexts.get(&n).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.context().get(key).map(String::from)
+    }
+
+    /// Change a setting of the context in use, creating a `default` context if there's none yet.
+    pub fn set(&mut self, key: &str, value: Option<&str>) -> Result<()> {
+        let name = self.current_name().unwrap_or_else(|| "default".into());
+        if self.current.is_none() {
+            self.current = Some(name.clone());
+        }
+        self.contexts.entry(name).or_default().set(key, value)
+    }
+
+    /// Switch to `name`.
+    pub fn use_context(&mut self, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.contexts.contains_key(name),
+            "no context {name} (memstore config get-contexts)"
+        );
+        self.current = Some(name.into());
+        Ok(())
+    }
+
+    /// Add or replace context `name` and switch to it.
+    pub fn put_context(&mut self, name: &str, ctx: Context) {
+        self.contexts.insert(name.into(), ctx);
+        self.current = Some(name.into());
+    }
+}
+
+/// Written readable by the owner only: credentials sit beside the config.
+fn write_private(name: &str, text: &str) -> Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(&path)?.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// One server's sign-in, in `credentials.json`: a person's tokens from the identity provider, or an
+/// API key.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Credentials {
+    pub user: String,
+    #[serde(default)]
+    pub issuer: String,
+    #[serde(default)]
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub id_token: Option<String>,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Seconds since epoch.
+    #[serde(default)]
+    pub expires_at: u64,
+    /// A service caller's key (`msk_...`): sent as it is, never renewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Which server these are for (the key in `credentials.json`).
+    #[serde(skip)]
+    server: String,
+}
+
+type CredentialFile = BTreeMap<String, Credentials>;
+
+fn credential_file() -> Result<CredentialFile> {
+    match std::fs::read_to_string(config_dir().join("credentials.json")) {
+        Ok(t) => Ok(serde_json::from_str(&t).context("credentials.json")?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Credentials {
+    /// The sign-in for `server` (the context's server when None).
+    pub fn load(server: Option<&str>) -> Result<Option<Self>> {
+        let server = match server {
+            Some(s) => s.trim_end_matches('/').to_string(),
+            None => match Config::load()?.get("server") {
+                Some(s) => s,
+                None => return Ok(None),
+            },
+        };
+        Ok(credential_file()?.remove(&server).map(|mut c| {
+            c.server = server;
+            c
+        }))
+    }
+
+    fn save(&self) -> Result<()> {
+        let mut all = credential_file()?;
+        all.insert(self.server.clone(), self.clone());
+        write_private("credentials.json", &serde_json::to_string_pretty(&all)?)
+    }
+
+    /// Forget the sign-in for `server`; whether there was one.
+    pub fn remove(server: &str) -> Result<bool> {
+        let mut all = credential_file()?;
+        let had = all.remove(server.trim_end_matches('/')).is_some();
+        write_private("credentials.json", &serde_json::to_string_pretty(&all)?)?;
+        Ok(had)
+    }
+
+    /// Sign in to `server` with an API key; the server tells who it belongs to.
+    pub async fn api_key(server: &str, key: &str) -> Result<Self> {
+        anyhow::ensure!(
+            key.starts_with(crate::auth::KEY_PREFIX),
+            "API keys start with {}",
+            crate::auth::KEY_PREFIX
+        );
+        let server = server.trim_end_matches('/').to_string();
+        let r = http()
+            .get(format!("{server}/me"))
+            .bearer_auth(key)
+            .send()
+            .await?;
+        anyhow::ensure!(
+            r.status().is_success(),
+            "the server refused the key (HTTP {})",
+            r.status()
+        );
+        let me: Value = r.json().await?;
+        let c = Credentials {
+            user: me["user"].as_str().unwrap_or_default().to_string(),
+            api_key: Some(key.to_string()),
+            server,
+            ..Default::default()
+        };
+        c.save()?;
+        Ok(c)
+    }
+}
+
+/// How to sign in, when the server doesn't say (or to override it).
+#[derive(Default)]
+pub struct LoginOptions {
+    pub issuer: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    /// Print the sign-in URL instead of opening a browser.
+    pub no_browser: bool,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn random() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("http client")
+}
+
+async fn get_json(url: &str) -> Result<Value> {
+    let r = http()
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    let status = r.status();
+    anyhow::ensure!(status.is_success(), "GET {url}: HTTP {status}");
+    Ok(r.json().await?)
+}
+
+/// The claims of a JWT, unverified: only for showing who signed in and when the token expires. The
+/// server verifies every token it is given.
+fn claims(jwt: &str) -> Value {
+    jwt.split('.')
+        .nth(1)
+        .and_then(|p| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(p.trim_end_matches('='))
+                .ok()
+        })
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Sign in to `server`'s identity provider. Returns who signed in.
+pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credentials> {
+    let (mut issuer, mut client_id, mut client_secret) = (
+        opts.issuer.clone(),
+        opts.client_id.clone(),
+        opts.client_secret.clone(),
+    );
+    if issuer.is_none() || client_id.is_none() {
+        let server = server.context(
+            "no server to ask how to sign in: pass --server (or `memstore config set server <url>`), or --issuer and --client-id",
+        )?;
+        let meta = get_json(&format!("{server}/.well-known/oauth-protected-resource"))
+            .await
+            .context("the server didn't say how to sign in; pass --issuer and --client-id")?;
+        issuer = issuer.or_else(|| meta["authorization_servers"][0].as_str().map(String::from));
+        client_id = client_id.or_else(|| meta["memstore_cli_client_id"].as_str().map(String::from));
+        client_secret = client_secret.or_else(|| {
+            meta["memstore_cli_client_secret"]
+                .as_str()
+                .map(String::from)
+        });
+    }
+    let issuer = issuer
+        .context("no identity provider (--issuer)")?
+        .trim_end_matches('/')
+        .to_string();
+    let client_id = client_id.context("no client id (--client-id)")?;
+    let oidc = get_json(&format!("{issuer}/.well-known/openid-configuration")).await?;
+    let auth_endpoint = oidc["authorization_endpoint"]
+        .as_str()
+        .context("provider has no authorization_endpoint")?;
+    let token_endpoint = oidc["token_endpoint"]
+        .as_str()
+        .context("provider has no token_endpoint")?
+        .to_string();
+
+    // A one-shot listener for the provider's redirect; loopback redirects take any port (RFC 8252).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let redirect = format!(
+        "http://127.0.0.1:{}/callback",
+        listener.local_addr()?.port()
+    );
+    let verifier = random();
+    let challenge = b64(&sha2::Sha256::digest(verifier.as_bytes()));
+    let state = random();
+    let google = issuer == "https://accounts.google.com";
+    let mut url = reqwest::Url::parse(auth_endpoint)?;
+    // The provider's document names this URL, and it is handed to the system's browser opener: only
+    // https (or http to this machine, for a provider running locally).
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    anyhow::ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && local),
+        "the identity provider's sign-in URL must be https, got {auth_endpoint}"
+    );
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("response_type", "code")
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", &redirect)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &state);
+        if google {
+            // Google asks for a refresh token this way, not with the offline_access scope.
+            q.append_pair("scope", "openid email")
+                .append_pair("access_type", "offline")
+                .append_pair("prompt", "consent");
+        } else {
+            q.append_pair("scope", "openid email offline_access");
+            if let Some(s) = server {
+                q.append_pair("resource", &format!("{s}/mcp"));
+            }
+        }
+    }
+    eprintln!("Sign in at:\n{url}\n");
+    if !opts.no_browser {
+        open_browser(url.as_str());
+    }
+    let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &state)).await??;
+
+    let mut form = vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code),
+        ("redirect_uri", redirect),
+        ("client_id", client_id.clone()),
+        ("code_verifier", verifier),
+    ];
+    if let Some(s) = &client_secret {
+        form.push(("client_secret", s.clone()));
+    }
+    let tokens = token_request(&token_endpoint, &form).await?;
+    let mut creds = Credentials {
+        issuer: issuer.clone(),
+        token_endpoint,
+        client_id,
+        client_secret,
+        // Sign-ins are kept per server; one made without a server is kept under its provider.
+        server: server.map_or(issuer, String::from),
+        ..Default::default()
+    };
+    creds.take(&tokens)?;
+    creds.save()?;
+    Ok(creds)
+}
+
+impl Credentials {
+    /// Fill in a token response.
+    fn take(&mut self, t: &Value) -> Result<()> {
+        self.access_token = t["access_token"]
+            .as_str()
+            .context("no access_token in the provider's answer")?
+            .to_string();
+        if let Some(id) = t["id_token"].as_str() {
+            self.id_token = Some(id.to_string());
+        }
+        if let Some(r) = t["refresh_token"].as_str() {
+            self.refresh_token = Some(r.to_string());
+        }
+        let c = self.id_token.as_deref().map(claims).unwrap_or(Value::Null);
+        self.expires_at = c["exp"]
+            .as_u64()
+            .unwrap_or_else(|| now() + t["expires_in"].as_u64().unwrap_or(3600));
+        if let Some(u) = c["email"].as_str().or(c["sub"].as_str()) {
+            self.user = u.to_string();
+        }
+        Ok(())
+    }
+
+    /// The bearer to send: the API key, or the ID token (what servers verify), renewed first if it
+    /// expires within a minute.
+    pub async fn bearer(&mut self) -> Result<String> {
+        if let Some(k) = &self.api_key {
+            return Ok(k.clone());
+        }
+        if self.expires_at <= now() + 60 {
+            let refresh = self
+                .refresh_token
+                .clone()
+                .context("signed-in token expired: run `memstore auth login`")?;
+            let mut form = vec![
+                ("grant_type", "refresh_token".to_string()),
+                ("refresh_token", refresh),
+                ("client_id", self.client_id.clone()),
+            ];
+            if let Some(s) = &self.client_secret {
+                form.push(("client_secret", s.clone()));
+            }
+            let t = token_request(&self.token_endpoint, &form)
+                .await
+                .context("renewing the sign-in failed: run `memstore auth login`")?;
+            self.take(&t)?;
+            self.save()?;
+        }
+        Ok(self
+            .id_token
+            .clone()
+            .unwrap_or_else(|| self.access_token.clone()))
+    }
+}
+
+async fn token_request(endpoint: &str, form: &[(&str, String)]) -> Result<Value> {
+    let r = http().post(endpoint).form(form).send().await?;
+    let status = r.status();
+    let body: Value = r.json().await.unwrap_or(Value::Null);
+    anyhow::ensure!(
+        status.is_success(),
+        "token request refused (HTTP {status}): {}",
+        body["error_description"]
+            .as_str()
+            .or(body["error"].as_str())
+            .unwrap_or("no reason given")
+    );
+    Ok(body)
+}
+
+fn open_browser(url: &str) {
+    let r = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).status()
+    } else if cfg!(windows) {
+        // Not through cmd.exe, which would read the URL's `&`s as command separators.
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .status()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).status()
+    };
+    if !r.is_ok_and(|s| s.success()) {
+        eprintln!("(couldn't open a browser: open the URL above yourself)");
+    }
+}
+
+/// Wait (up to five minutes) for the provider to redirect the browser back with a code for `state`.
+fn wait_for_code(listener: std::net::TcpListener, state: &str) -> Result<String> {
+    listener.set_nonblocking(false)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "no sign-in within five minutes"
+        );
+        let (mut conn, _) = listener.accept()?;
+        conn.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut line = String::new();
+        BufReader::new(&conn).read_line(&mut line)?;
+        // "GET /callback?code=...&state=... HTTP/1.1"
+        let target = line.split_whitespace().nth(1).unwrap_or_default();
+        let Ok(url) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else {
+            continue;
+        };
+        if url.path() != "/callback" {
+            let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            continue;
+        }
+        let q: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        let (ok, msg) = match (q.get("code"), q.get("state"), q.get("error")) {
+            (_, _, Some(e)) => (
+                Err(anyhow::anyhow!("sign-in refused: {e}")),
+                "Sign-in was refused.",
+            ),
+            (Some(c), Some(s), None) if s == state => (
+                Ok(c.clone()),
+                "Signed in to memstore. You can close this tab.",
+            ),
+            _ => (
+                Err(anyhow::anyhow!("sign-in answer doesn't match this request")),
+                "That sign-in answer wasn't for this request.",
+            ),
+        };
+        let page = format!("<html><body><p>{msg}</p></body></html>");
+        let _ = write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+        return ok;
+    }
+}
+
+/// A request to the context's server as the signed-in user, selecting the context's org and team.
+pub async fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+    let ctx = Config::load()?.context();
+    let server = ctx
+        .get("server")
+        .context("no server: `memstore join <url>`, or `memstore config set server <url>`")?;
+    call_on(server, ctx.get("org"), ctx.get("team"), method, path, body).await
+}
+
+/// A request to `server` as the user signed in to it, selecting `org` and `team`.
+pub async fn call_on(
+    server: &str,
+    org: Option<&str>,
+    team: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let mut creds = Credentials::load(Some(server))?
+        .with_context(|| format!("not signed in to {server}: run `memstore auth login`"))?;
+    let bearer = creds.bearer().await?;
+    let url = format!("{server}{path}");
+    let mut req = match method {
+        "GET" => http().get(&url),
+        _ => http().post(&url).json(&body.unwrap_or(json!({}))),
+    }
+    .bearer_auth(bearer);
+    if let Some(o) = org {
+        req = req.header("x-memstore-org", o);
+    }
+    if let Some(t) = team {
+        req = req.header("x-memstore-team", t);
+    }
+    let r = req
+        .send()
+        .await
+        .with_context(|| format!("{method} {url}"))?;
+    let status = r.status();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    anyhow::ensure!(
+        status.is_success(),
+        "{path}: HTTP {status}: {}",
+        v["error"].as_str().unwrap_or("no reason given")
+    );
+    Ok(v)
+}
