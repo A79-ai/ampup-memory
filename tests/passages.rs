@@ -464,13 +464,35 @@ async fn run() {
     // From memory first, then from the index.
     Box::pin(passages_hold(&store, &scope)).await;
     Box::pin(search::update(&store, &scope)).await.unwrap();
-    let (n, files) = Box::pin(passages::update(&store, &scope)).await.unwrap();
+    let (n, files, embedded) = Box::pin(passages::update(&store, &scope)).await.unwrap();
     assert!(
-        n >= 6 && files >= 1,
-        "indexed {n} passages from {files} files"
+        n >= 6 && files >= 1 && embedded >= 1 && embedded <= n,
+        "indexed {n} passages ({embedded} embedded) from {files} files"
     );
     // Everything is held now: the second pass reads the index, not the tail.
     let again = Box::pin(passages::update(&store, &scope)).await.unwrap();
-    assert_eq!(again, (0, 0), "nothing left to index");
+    assert_eq!(again, (0, 0, 0), "nothing left to index");
     Box::pin(passages_hold(&store, &scope)).await;
+
+    // The same episodes in new data files (a reload, or a compaction outside the engine): every
+    // file the index holds is gone and every current one is new, yet no chunk is embedded again.
+    let reload = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}/wh", reload.path().display()))
+        .await
+        .unwrap();
+    let reloaded = Store::new(catalog).with_index_base(store.index_base().to_string());
+    reloaded.ensure_scope(&scope).await.unwrap();
+    reloaded
+        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap(), false)
+        .await
+        .unwrap();
+    seed(&reloaded, &scope).await;
+    Box::pin(search::update(&reloaded, &scope)).await.unwrap();
+    let (n2, files2, embedded2) = Box::pin(passages::update(&reloaded, &scope)).await.unwrap();
+    assert_eq!(
+        (n2, files2, embedded2),
+        (n, files, 0),
+        "a rewrite keeps every chunk's vector"
+    );
+    Box::pin(passages_hold(&reloaded, &scope)).await;
 }

@@ -466,9 +466,10 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
             let t = std::time::Instant::now();
-            let (passages, files) = memstore::search::passages::update(&store, &scope).await?;
+            let (passages, files, embedded) =
+                memstore::search::passages::update(&store, &scope).await?;
             println!(
-                "indexed {passages} passages from {files} new episodes files in {:.1}s",
+                "indexed {passages} passages ({embedded} embedded, the rest kept their vectors) from {files} new episodes files in {:.1}s",
                 t.elapsed().as_secs_f64()
             );
         }
