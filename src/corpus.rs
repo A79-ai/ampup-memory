@@ -915,6 +915,7 @@ fn to_episode(e: &GenEpisode) -> crate::Episode {
         about: e.about.clone(),
         index_text: e.index_text,
         body: e.body.clone().into_bytes(),
+        recorded_at: None,
     }
 }
 
