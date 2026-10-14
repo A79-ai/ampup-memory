@@ -393,7 +393,7 @@ pub struct SetupArgs {
     #[arg(long = "client-id")]
     pub client_ids: Vec<String>,
     /// The CLI client's secret, for providers that give installed apps one (Google): the secret (the
-    /// server seals it with its MEMSTORE_SECRET_KEY) or env:NAME (the server's environment variable NAME)
+    /// server seals it with its MEMSTORE_SECRET_KEY) or env:MEMSTORE_IDP_SECRET_<NAME> (that server variable)
     #[arg(long)]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists groups

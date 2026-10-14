@@ -1,5 +1,5 @@
 //! Secrets the directory refers to but never holds: an org's identity-provider client secret is stored as
-//! `env:NAME` (the server's environment variable NAME holds it) or `sealed:<base64 nonce+ciphertext>`
+//! `env:MEMSTORE_IDP_SECRET_<NAME>` (that variable in the server's environment holds it; no other) or `sealed:<base64 nonce+ciphertext>`
 //! (AES-256-GCM under the server's `MEMSTORE_SECRET_KEY`, bound to the org). The directory is an Iceberg
 //! table anyone with read access to the bucket can read, so a literal secret never goes into it.
 
@@ -116,18 +116,34 @@ pub fn stored(s: &str) -> Stored<'_> {
     }
 }
 
-fn valid_env_name(n: &str) -> bool {
-    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+/// The only environment variables an `env:` reference may name. An org's admin sets the reference, and
+/// the secret it resolves to is served to anyone who asks how to sign in to that org: a reference to any
+/// other variable (`MEMSTORE_SECRET_KEY`, cloud credentials) would hand the server's environment out.
+pub const ENV_PREFIX: &str = "MEMSTORE_IDP_SECRET_";
+
+fn allowed_env_name(n: &str) -> bool {
+    n.strip_prefix(ENV_PREFIX).is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    })
 }
 
-/// What `secret` (as given to `memstore auth setup`) is stored as: an `env:NAME` reference as is, a
-/// sealed one if it opens with `key`, a literal sealed with `key`. Without a key, a literal is refused.
+fn env_name_refused(n: &str) -> String {
+    format!(
+        "env:{n} is not allowed: a client secret's variable is named {ENV_PREFIX}<NAME> (capitals, digits \
+         and _), e.g. env:{ENV_PREFIX}ACME"
+    )
+}
+
+/// What `secret` (as given to `memstore auth setup`) is stored as: an `env:MEMSTORE_IDP_SECRET_…`
+/// reference as is, a sealed one if it opens with `key`, a literal sealed with `key`. Without a key, a
+/// literal is refused.
 pub fn protect(context: &str, secret: &str, key: Option<&SecretKey>) -> Result<String, String> {
     match stored(secret) {
-        Stored::Env(n) if valid_env_name(n) => Ok(secret.to_string()),
-        Stored::Env(n) => Err(format!(
-            "env:{n} is not an environment variable's name (letters, digits and _)"
-        )),
+        Stored::Env(n) if allowed_env_name(n) => Ok(secret.to_string()),
+        Stored::Env(n) => Err(env_name_refused(n)),
         Stored::Sealed(c) => match key {
             Some(k) => k
                 .open(context, c)
@@ -142,18 +158,29 @@ pub fn protect(context: &str, secret: &str, key: Option<&SecretKey>) -> Result<S
             None => Err(format!(
                 "this server keeps no client secret in plain text and has no {KEY_ENV} to seal it with: \
                  set {KEY_ENV} on the server (32 bytes, base64 or hex: `openssl rand -base64 32`), or pass \
-                 --client-secret env:NAME and set NAME in the server's environment"
+                 --client-secret env:{ENV_PREFIX}<NAME> and set that variable in the server's environment"
             )),
         },
     }
 }
 
-/// The secret a stored value stands for: the environment variable's value, the sealed secret opened, or
-/// (written before secrets were kept out of the directory) the value itself.
-pub fn resolve(context: &str, stored_value: &str, key: Option<&SecretKey>) -> Result<String> {
+/// The server's environment, as `env:` references read it.
+pub fn process_env(n: &str) -> Option<String> {
+    std::env::var(n).ok()
+}
+
+/// The secret a stored value stands for: the environment variable's value (`env` looks it up; only a
+/// `MEMSTORE_IDP_SECRET_…` variable, whatever a row says), the sealed secret opened, or (written before
+/// secrets were kept out of the directory) the value itself.
+pub fn resolve(
+    context: &str,
+    stored_value: &str,
+    key: Option<&SecretKey>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
     match stored(stored_value) {
-        Stored::Env(n) => std::env::var(n)
-            .ok()
+        Stored::Env(n) if !allowed_env_name(n) => anyhow::bail!(env_name_refused(n)),
+        Stored::Env(n) => env(n)
             .filter(|v| !v.is_empty())
             .with_context(|| format!("{n} is not set in the server's environment")),
         Stored::Sealed(c) => key

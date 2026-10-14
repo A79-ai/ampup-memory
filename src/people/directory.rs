@@ -276,7 +276,7 @@ pub struct Provider {
     pub client_ids: Vec<String>,
     /// The CLI client's secret, for providers that give installed-app clients one (Google): handed to
     /// those who sign in, but never kept in the directory, which anyone who can read the bucket reads. It
-    /// is stored as `env:NAME` or `sealed:…` (see [`crate::auth::secret`]); events written before that
+    /// is stored as `env:MEMSTORE_IDP_SECRET_<NAME>` or `sealed:…` (see [`crate::auth::secret`]); events written before that
     /// may hold it in plain text, which still works and `memstore identity check` flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
@@ -1038,7 +1038,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 && crate::auth::secret::stored(s) == crate::auth::secret::Stored::Plain
             {
                 refuse!(
-                    "the client secret goes into the directory sealed or as env:NAME, never in plain text"
+                    "the client secret goes into the directory sealed or as env:MEMSTORE_IDP_SECRET_<NAME>, never in plain text"
                 );
             }
             // A client is one org's: sharing it would let one org's sign-ins count in another.

@@ -75,6 +75,18 @@ struct State {
     providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
     /// Seals orgs' provider client secrets for the directory, and opens them (`MEMSTORE_SECRET_KEY`).
     secret_key: Option<auth::secret::SecretKey>,
+    /// Where `env:` client secrets are looked up: the process environment unless the embedder gave one.
+    secret_env: Option<HashMap<String, String>>,
+}
+
+impl State {
+    /// An `env:` client secret's variable, as this server sees it.
+    fn secret_var(&self, name: &str) -> Option<String> {
+        match &self.secret_env {
+            Some(m) => m.get(name).cloned(),
+            None => auth::secret::process_env(name),
+        }
+    }
 }
 
 /// What the directory says about signing in: orgs' identity providers and their service keys.
@@ -135,6 +147,8 @@ pub struct Options {
     pub identity: Option<String>,
     /// The key orgs' provider client secrets are sealed with (`MEMSTORE_SECRET_KEY` otherwise).
     pub secret_key: Option<auth::secret::SecretKey>,
+    /// The environment `env:MEMSTORE_IDP_SECRET_…` client secrets are read from (the process's otherwise).
+    pub secret_env: Option<HashMap<String, String>>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -216,6 +230,7 @@ pub async fn serve_with(
         served: Default::default(),
         providers: Default::default(),
         secret_key,
+        secret_env: options.secret_env,
     });
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
@@ -737,7 +752,11 @@ async fn secrets_check() -> Vec<Check> {
         Err(e) => Err(e),
     };
     match dir {
-        Ok(d) => out.extend(directory_secrets_check(&d, key.ok().flatten().as_ref())),
+        Ok(d) => out.extend(directory_secrets_check(
+            &d,
+            key.ok().flatten().as_ref(),
+            &auth::secret::process_env,
+        )),
         Err(e) => out.push(Check {
             what: "directory".into(),
             ok: false,
@@ -748,12 +767,13 @@ async fn secrets_check() -> Vec<Check> {
 }
 
 /// One check per org whose provider has a client secret: it is a reference this server resolves (a
-/// sealed secret that opens with `key`, or an `env:NAME` set here), never plain text in the directory.
+/// sealed secret that opens with `key`, or an `env:MEMSTORE_IDP_SECRET_…` set here), never plain text in the directory.
 pub fn directory_secrets_check(
     dir: &crate::people::directory::Directory,
     key: Option<&auth::secret::SecretKey>,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<Check> {
-    use auth::secret::{KEY_ENV, Stored, resolve, stored};
+    use auth::secret::{ENV_PREFIX, KEY_ENV, Stored, resolve, stored};
     let mut out = Vec::new();
     for (org, o) in &dir.orgs {
         let Some(s) = o.provider.as_ref().and_then(|p| p.client_secret.as_deref()) else {
@@ -763,11 +783,16 @@ pub fn directory_secrets_check(
             Stored::Plain => Err(anyhow::anyhow!(
                 "stored in plain text in the directory, where anyone who can read the bucket reads it: \
                  run `memstore auth setup --org {org} ...` again with the secret (sealed with {KEY_ENV}) \
-                 or --client-secret env:NAME"
+                 or --client-secret env:{ENV_PREFIX}<NAME>"
             )),
-            Stored::Env(n) => resolve(org, s, None).map(|_| format!("env:{n}, set here")),
+            // A name outside the prefix is refused here as it is when signing in: rerun `auth setup`.
+            Stored::Env(n) => resolve(org, s, None, env)
+                .map(|_| format!("env:{n}, set here"))
+                .map_err(|e| {
+                    anyhow::anyhow!("{e:#}: run `memstore auth setup --org {org} ...` again")
+                }),
             Stored::Sealed(_) => {
-                resolve(org, s, key).map(|_| format!("sealed; opens with {KEY_ENV}"))
+                resolve(org, s, key, env).map(|_| format!("sealed; opens with {KEY_ENV}"))
             }
         };
         out.push(Check {
@@ -1527,11 +1552,13 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {
                 if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
-                    // The directory holds a reference (env:NAME) or the sealed secret, never the secret.
+                    // The directory holds a reference (env:MEMSTORE_IDP_SECRET_…) or the sealed secret, never the secret.
                     let secret = p.client_secret.as_deref().and_then(|s| {
-                        auth::secret::resolve(o, s, state.secret_key.as_ref())
-                            .map_err(|e| eprintln!("org {o}'s client secret: {e:#}"))
-                            .ok()
+                        auth::secret::resolve(o, s, state.secret_key.as_ref(), &|n| {
+                            state.secret_var(n)
+                        })
+                        .map_err(|e| eprintln!("org {o}'s client secret: {e:#}"))
+                        .ok()
                     });
                     return Some(meta(
                         &p.issuer,
@@ -1664,7 +1691,7 @@ async fn directory_change(
     if let Change::SetProvider { provider, .. } = &change
         && let Some(auth::secret::Stored::Env(n)) =
             provider.client_secret.as_deref().map(auth::secret::stored)
-        && std::env::var(n).map_or(true, |v| v.is_empty())
+        && state.secret_var(n).is_none_or(|v| v.is_empty())
     {
         let msg = format!("the client secret is env:{n}, but {n} is not set on this server");
         return Err(Refused(msg).into());

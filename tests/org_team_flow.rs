@@ -219,11 +219,16 @@ struct Env {
 /// A store on a local catalog with org `acme` (alice its admin), served with sign-in through `idp`.
 /// `directory_only`: every caller must select an org or team they belong to.
 async fn start(directory_only: bool) -> Env {
-    start_with(directory_only, None).await
+    start_with(directory_only, None, &[]).await
 }
 
-/// [`start`], the server sealing orgs' client secrets with `secret_key`.
-async fn start_with(directory_only: bool, secret_key: Option<&str>) -> Env {
+/// [`start`], the server sealing orgs' client secrets with `secret_key`, its environment (as `env:`
+/// client secrets see it) `secret_env`.
+async fn start_with(
+    directory_only: bool,
+    secret_key: Option<&str>,
+    secret_env: &[(&str, &str)],
+) -> Env {
     let idp = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
@@ -241,7 +246,7 @@ async fn start_with(directory_only: bool, secret_key: Option<&str>) -> Env {
         admin: Some("Alice@acme.com".into()),
     };
     directory::apply(&store, &owner, &create).await.unwrap();
-    let server = serve_catalog(&catalog, &idp, directory_only, secret_key).await;
+    let server = serve_catalog(&catalog, &idp, directory_only, secret_key, secret_env).await;
     Env {
         server,
         idp,
@@ -257,6 +262,7 @@ async fn serve_catalog(
     idp: &Idp,
     directory_only: bool,
     secret_key: Option<&str>,
+    secret_env: &[(&str, &str)],
 ) -> String {
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
                        "user": "svc:platform", "admin": true}]);
@@ -278,6 +284,12 @@ async fn serve_catalog(
             token_auth: Some(auth),
             directory_only,
             secret_key: secret_key.map(|k| auth::secret::SecretKey::parse(k).unwrap()),
+            secret_env: (!secret_env.is_empty()).then(|| {
+                secret_env
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            }),
             ..Default::default()
         },
     ));
@@ -1201,11 +1213,20 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     // 32 bytes, base64.
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     const SECRET: &str = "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";
-    let env = start_with(true, Some(KEY)).await;
+    // The server's environment: its own key and a cloud credential, which no org may read, and the
+    // variable the operator set aside for initech's secret.
+    const CLOUD: &str = "cloud-credential-for-the-server-only";
+    const FROM_ENV: &str = "initech-secret-from-the-environment";
+    let server_env = [
+        ("MEMSTORE_SECRET_KEY", KEY),
+        ("CLOUD_SECRET_ACCESS_KEY", CLOUD),
+        ("MEMSTORE_IDP_SECRET_INITECH", FROM_ENV),
+    ];
+    let env = start_with(true, Some(KEY), &server_env).await;
     let okta = start_idp_for("initech-cli").await;
     let s = env.server.as_str();
     // Another server on the same catalog, with no MEMSTORE_SECRET_KEY.
-    let keyless = serve_catalog(&env.catalog, &env.idp, true, None).await;
+    let keyless = serve_catalog(&env.catalog, &env.idp, true, None, &[]).await;
     let (ops, peter, keyless_ops) = (Person::new(), Person::new(), Person::new());
     ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
         .await;
@@ -1265,7 +1286,7 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
         .await;
     let out = keyless_ops.refused(&setup(SECRET)).await;
     assert!(
-        out.contains("MEMSTORE_SECRET_KEY") && out.contains("env:NAME"),
+        out.contains("MEMSTORE_SECRET_KEY") && out.contains("env:MEMSTORE_IDP_SECRET_<NAME>"),
         "{out}"
     );
 
@@ -1374,7 +1395,7 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     rows_with("legacy-plain-secret").await;
     let dir = directory::Directory::load(&env.store).await.unwrap();
     let key = auth::secret::SecretKey::parse(KEY).unwrap();
-    let checks = memstore::server::directory_secrets_check(&dir, Some(&key));
+    let checks = memstore::server::directory_secrets_check(&dir, Some(&key), &|_| None);
     let text: String = checks
         .iter()
         .map(|c| {
@@ -1395,7 +1416,7 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     assert!(!text.contains("legacy-plain-secret"), "{text}");
     // A server with another key can't open initech's.
     let other = auth::secret::SecretKey::parse(&"ab".repeat(32)).unwrap();
-    let checks = memstore::server::directory_secrets_check(&dir, Some(&other));
+    let checks = memstore::server::directory_secrets_check(&dir, Some(&other), &|_| None);
     assert!(
         checks
             .iter()
@@ -1404,15 +1425,94 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
         checks.len()
     );
 
-    // Or the secret stays in the server's environment, and the directory names the variable.
-    let out = peter.refused(&setup("env:MEMSTORE_NO_SUCH_SECRET")).await;
+    // An org's admin can't point the secret at the server's other variables: what it resolves to is
+    // served to anyone who asks how to sign in, so that would hand out the server's key or its cloud
+    // credentials. Only a MEMSTORE_IDP_SECRET_ variable the operator set aside can be named.
+    for name in [
+        "env:MEMSTORE_SECRET_KEY",
+        "env:CLOUD_SECRET_ACCESS_KEY",
+        "env:MEMSTORE_IDP_SECRETX",
+    ] {
+        let out = peter.refused(&setup(name)).await;
+        assert!(
+            out.contains("not allowed") && out.contains("MEMSTORE_IDP_SECRET_"),
+            "{out}"
+        );
+        let m = meta("initech").await.to_string();
+        assert!(!m.contains(KEY) && !m.contains(CLOUD), "{m}");
+    }
+    let out = peter
+        .refused(&setup("env:MEMSTORE_IDP_SECRET_NOT_SET"))
+        .await;
     assert!(out.contains("not set on this server"), "{out}");
-    let from_env = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    peter.ok(&setup("env:CARGO_MANIFEST_DIR")).await;
+
+    // Or the secret stays in the server's environment, and the directory names the variable.
+    peter.ok(&setup("env:MEMSTORE_IDP_SECRET_INITECH")).await;
     let m = meta("initech").await;
-    assert_eq!(m["memstore_cli_client_secret"], from_env.as_str(), "{m}");
-    assert!(show("initech").await.contains("env:CARGO_MANIFEST_DIR"));
-    assert!(!rows_with("env:CARGO_MANIFEST_DIR").await.contains(SECRET));
+    assert_eq!(m["memstore_cli_client_secret"], FROM_ENV, "{m}");
+    assert!(
+        show("initech")
+            .await
+            .contains("env:MEMSTORE_IDP_SECRET_INITECH")
+    );
+    let raw = rows_with("env:MEMSTORE_IDP_SECRET_INITECH").await;
+    assert!(!raw.contains(SECRET) && !raw.contains(FROM_ENV), "{raw}");
+
+    // A row that names another variable (written before names were checked, or by hand) is never read.
+    ops.ok(&["create-org", "sneaky", "--admin", "sam@sneaky.com"])
+        .await;
+    let sneaky = json!({"kind": "oidc", "issuer": u, "client_ids": ["sneaky-cli"],
+                        "client_secret": "env:MEMSTORE_SECRET_KEY", "groups_claim": "groups", "required": false});
+    env.store
+        .append_directory(&[directory::Event {
+            at: 0,
+            actor: "owner".into(),
+            op: "auth.provider".into(),
+            org: "sneaky".into(),
+            team: None,
+            user: None,
+            role: None,
+            detail: Some(sneaky.to_string()),
+        }])
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let m = loop {
+        let m = meta("sneaky").await;
+        if m["memstore_org"] == "sneaky" || t.elapsed() > Duration::from_secs(15) {
+            break m;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(m["memstore_org"], "sneaky", "{m}");
+    assert!(m["memstore_cli_client_secret"].is_null(), "{m}");
+    assert!(!m.to_string().contains(KEY), "{m}");
+    // And the directory check flags it.
+    rows_with("sneaky-cli").await;
+    let dir = directory::Directory::load(&env.store).await.unwrap();
+    let lookup = |n: &str| {
+        server_env
+            .iter()
+            .find(|(k, _)| *k == n)
+            .map(|(_, v)| v.to_string())
+    };
+    let checks = memstore::server::directory_secrets_check(&dir, Some(&key), &lookup);
+    let flagged = checks
+        .iter()
+        .find(|c| c.what == "sneaky client secret")
+        .expect("sneaky's secret is checked");
+    assert!(
+        !flagged.ok && flagged.detail.contains("not allowed"),
+        "{}",
+        flagged.detail
+    );
+    assert!(!flagged.detail.contains(KEY));
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.what == "initech client secret" && c.ok),
+        "initech's env: secret resolves"
+    );
 }
 
 /// The key `apikey create` printed, once.
