@@ -7,6 +7,10 @@
 //! memstore invite --email bob@acme.com --team sales   # or --file people.csv
 //! memstore join https://memory.acme.com --org acme --team sales   # what bob runs
 //! memstore use acme/sales                             # switch context, like kubectl
+//!
+//! memstore auth setup --provider okta --issuer https://acme.okta.com --client-id 0oa1 --require
+//! memstore auth domain add acme.com --team everyone     # verified acme.com emails join on their own
+//! memstore auth map-group Sales --team sales            # the provider's groups decide teams
 //! ```
 //!
 //! Signed in to a server (a context with a server and credentials for it), these go to the server as you;
@@ -258,6 +262,94 @@ pub enum AuthCmd {
     Status,
     /// Print a current bearer token (renewed if needed), for curl or an MCP client's header
     PrintToken,
+    /// Connect the org's own identity provider (org admins), and/or try signing in through it (--test)
+    Setup(SetupArgs),
+    /// Go back to signing in through the server's identity provider
+    RemoveProvider {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Email domains whose verified addresses join the org without an invite
+    #[command(subcommand)]
+    Domain(DomainCmd),
+    /// People the org's provider puts in <group> are members of --team, for as long as it does
+    MapGroup {
+        group: String,
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    UnmapGroup {
+        group: String,
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct SetupArgs {
+    #[arg(long)]
+    pub org: Option<String>,
+    /// google, okta, entra or oidc (any OpenID Connect provider)
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// The provider's issuer URL (okta: https://<you>.okta.com; oidc: any; entra: or --tenant)
+    #[arg(long)]
+    pub issuer: Option<String>,
+    /// Entra ID: the directory (tenant) id
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// The client people sign in with (repeat for more: Claude's, Cursor's, ...); the first is the CLI's
+    #[arg(long = "client-id")]
+    pub client_ids: Vec<String>,
+    /// The CLI client's secret, for providers that give installed apps one (Google)
+    #[arg(long)]
+    pub client_secret: Option<String>,
+    /// The ID-token claim that lists groups
+    #[arg(long, default_value = "groups")]
+    pub groups_claim: String,
+    /// Members must sign in through this provider
+    #[arg(long)]
+    pub require: bool,
+    /// Sign in through the org's provider and show what it says about you
+    #[arg(long)]
+    pub test: bool,
+    #[arg(long)]
+    pub no_browser: bool,
+}
+
+#[derive(Subcommand)]
+pub enum DomainCmd {
+    /// Verified emails at <domain> join the org (and --team); org admins can add their own email's domain
+    Add {
+        domain: String,
+        #[arg(long)]
+        team: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Remove {
+        domain: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+impl AuthCmd {
+    /// Changes the directory (rather than this machine's sign-in).
+    fn changes_directory(&self) -> bool {
+        match self {
+            AuthCmd::Setup(a) => a.provider.is_some(),
+            AuthCmd::RemoveProvider { .. }
+            | AuthCmd::Domain(_)
+            | AuthCmd::MapGroup { .. }
+            | AuthCmd::UnmapGroup { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -331,7 +423,7 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
                     | TeamCmd::Remove { .. }
             )
             | PeopleCmd::Member(_)
-    );
+    ) || matches!(cmd, PeopleCmd::Auth(a) if a.changes_directory());
     Ok(directory && (direct || !signed_in()?))
 }
 
@@ -520,7 +612,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             };
             to.change(change, false).await?;
         }
-        PeopleCmd::Auth(a) => auth(a).await?,
+        PeopleCmd::Auth(a) => auth(&to, a).await?,
         PeopleCmd::Team(t @ (TeamCmd::Check { .. } | TeamCmd::Keys { .. } | TeamCmd::Load { .. })) => {
             pilot(t).await?
         }
@@ -638,6 +730,7 @@ fn owner() -> Actor {
             std::env::var("USER").unwrap_or_else(|_| "owner".into())
         ),
         superuser: true,
+        ..Default::default()
     }
 }
 
@@ -701,6 +794,7 @@ async fn join(server: &str, org: Option<&str>, team: Option<&str>, no_browser: b
     let server = server.trim_end_matches('/');
     let opts = client::LoginOptions {
         no_browser,
+        org: org.map(String::from),
         ..Default::default()
     };
     let creds = client::login(Some(server), &opts).await?;
@@ -912,7 +1006,7 @@ async fn init(to: &Target<'_>, a: &InitArgs) -> Result<()> {
     Ok(())
 }
 
-async fn auth(a: &AuthCmd) -> Result<()> {
+async fn auth(to: &Target<'_>, a: &AuthCmd) -> Result<()> {
     match a {
         AuthCmd::Login {
             server,
@@ -939,9 +1033,13 @@ async fn auth(a: &AuthCmd) -> Result<()> {
                 client_id: client_id.clone(),
                 client_secret: client_secret.clone(),
                 no_browser: *no_browser,
+                org: config.get("org"),
             };
             let creds = client::login(server.as_deref(), &opts).await?;
             println!("Signed in as {} ({})", creds.user, creds.issuer);
+            if let Some(o) = creds.org() {
+                println!("Through {o}'s own identity provider: this sign-in counts in {o} only");
+            }
             if config.get("org").is_none() {
                 println!("Choose your memory: memstore use <org> (or <org>/<team>)");
             }
@@ -977,7 +1075,119 @@ async fn auth(a: &AuthCmd) -> Result<()> {
                 Credentials::load(None)?.context("not signed in: run `memstore auth login`")?;
             println!("{}", c.bearer().await?);
         }
+        AuthCmd::Setup(s) => setup(to, s).await?,
+        AuthCmd::RemoveProvider { org } => {
+            to.change(Change::RemoveProvider { org: org_of(org)? }, false)
+                .await?;
+        }
+        AuthCmd::Domain(DomainCmd::Add { domain, team, org }) => {
+            let change = Change::AddDomain {
+                org: org_of(org)?,
+                domain: domain.clone(),
+                team: team.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        AuthCmd::Domain(DomainCmd::Remove { domain, org }) => {
+            let change = Change::RemoveDomain {
+                org: org_of(org)?,
+                domain: domain.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        AuthCmd::MapGroup { group, team, org } => {
+            let change = Change::MapGroup {
+                org: org_of(org)?,
+                group: group.clone(),
+                team: team.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        AuthCmd::UnmapGroup { group, team, org } => {
+            let change = Change::UnmapGroup {
+                org: org_of(org)?,
+                group: group.clone(),
+                team: team.clone(),
+            };
+            to.change(change, false).await?;
+        }
     }
+    Ok(())
+}
+
+/// `memstore auth setup`: connect the org's provider, then (with --test) sign in through it and show what
+/// it says about you and what that gets you.
+async fn setup(to: &Target<'_>, a: &SetupArgs) -> Result<()> {
+    let org = org_of(&a.org)?;
+    if let Some(kind) = &a.provider {
+        let issuer = match (kind.as_str(), &a.issuer, &a.tenant) {
+            (_, Some(i), _) => i.clone(),
+            ("google", None, _) => "https://accounts.google.com".into(),
+            ("entra", None, Some(t)) => format!("https://login.microsoftonline.com/{t}/v2.0"),
+            ("entra", None, None) => anyhow::bail!("entra needs --tenant (or --issuer)"),
+            (_, None, _) => anyhow::bail!("{kind} needs --issuer"),
+        };
+        anyhow::ensure!(
+            !a.client_ids.is_empty(),
+            "--client-id: the client registered with {kind} for memstore"
+        );
+        let provider = directory::Provider {
+            kind: kind.clone(),
+            issuer,
+            client_ids: a.client_ids.clone(),
+            client_secret: a.client_secret.clone(),
+            groups_claim: a.groups_claim.clone(),
+            required: a.require,
+        };
+        to.change(
+            Change::SetProvider {
+                org: org.clone(),
+                provider,
+            },
+            false,
+        )
+        .await?;
+        if !a.test {
+            println!("Members sign in with: memstore auth login (with org {org} selected)");
+            println!("Try it first: memstore auth setup --org {org} --test");
+        }
+    }
+    if a.test {
+        let server = Config::load()?
+            .get("server")
+            .context("--test signs in to the server: memstore config set server <url>")?;
+        let opts = client::LoginOptions {
+            no_browser: a.no_browser,
+            org: Some(org.clone()),
+            ..Default::default()
+        };
+        let creds = client::login(Some(&server), &opts).await?;
+        println!("Signed in as {} ({})", creds.user, creds.issuer);
+        if creds.org().is_none() {
+            println!("{org} has no identity provider of its own: this was the server's");
+        }
+        let c = creds.claims();
+        let groups_claim = a.groups_claim.as_str();
+        println!("The provider says:");
+        for k in ["email", "email_verified", groups_claim, "iss", "aud"] {
+            println!("  {k}: {}", c.get(k).map_or("(not sent)".into(), |v| v.to_string()));
+        }
+        let me = client::call_on(&server, Some(&org), None, "GET", "/me", None).await?;
+        match me["memberships"].get(&org) {
+            Some(m) => println!("In {org}: {m}"),
+            None => println!(
+                "In {org}: nothing{}",
+                me["refused"]
+                    .as_str()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+    anyhow::ensure!(
+        a.provider.is_some() || a.test,
+        "connect a provider (--provider ...) or try the one there is (--test)"
+    );
     Ok(())
 }
 

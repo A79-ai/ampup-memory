@@ -8,6 +8,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+
+use crate::people::directory::SignIn;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response, StatusCode};
@@ -67,7 +69,13 @@ struct State {
     directory_only: bool,
     /// Scopes callers have selected, kept indexed alongside `scope`.
     served: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
+    /// Orgs' identity providers as last read from the directory, and when.
+    providers: std::sync::Mutex<Option<(std::time::Instant, Vec<auth::OrgProvider>)>>,
 }
+
+/// Orgs' providers are re-read from the directory at most this often (and after a change made here): a
+/// stream of tokens from unknown issuers doesn't turn into a stream of catalog reads.
+const PROVIDERS_TTL: Duration = Duration::from_secs(5);
 
 impl State {
     /// Audiences a signature-intact Google token may be minted for: `MEMSTORE_ID_AUDIENCE` plus this service's URLs.
@@ -189,6 +197,9 @@ pub async fn serve_with(
                 None => None,
             };
             let mut auth = auth::TokenAuth::new(keys.as_deref(), jwt)?;
+            if var("MEMSTORE_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1") {
+                auth = auth.allow_local_issuers();
+            }
             if let Some(issuer) = var("MEMSTORE_OIDC_ISSUER") {
                 let audiences = crate::split_list(&var("MEMSTORE_OIDC_AUDIENCE").unwrap_or_default());
                 auth = auth.with_oidc(auth::OidcConfig::discover(&issuer, audiences).await?);
@@ -255,6 +266,7 @@ pub async fn serve_with(
         directory_only: options.directory_only
             || std::env::var("MEMSTORE_DIRECTORY").is_ok_and(|v| v == "required"),
         served: Default::default(),
+        providers: Default::default(),
     });
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
@@ -308,15 +320,29 @@ async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Res
     }
 }
 
+/// Who made a request on the public port.
+struct Authed {
+    who: Principal,
+    /// How they signed in (a person, through which org's provider).
+    via: SignIn,
+    /// Holds an admin API key.
+    admin: bool,
+}
+
 /// The principal for a request on the public port.
 async fn request_principal(
     state: &State,
     caller_token: Option<&str>,
     session_user: Option<&str>,
-) -> Result<Principal> {
+) -> Result<Authed> {
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
+    let plain = |who| Authed {
+        who,
+        via: SignIn::default(),
+        admin: false,
+    };
     if matches!(state.identity, Identity::Fixed) {
-        return Ok(Principal::new(SERVICE_PRINCIPAL, &groups));
+        return Ok(plain(Principal::new(SERVICE_PRINCIPAL, &groups)));
     }
     // Fail closed: no token, or a lookup that fails, is no access.
     let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
@@ -336,7 +362,7 @@ async fn request_principal(
         && let Some((at, p)) = state.callers.lock().unwrap().get(&key)
         && at.elapsed() < CALLER_TTL
     {
-        return Ok(p.clone());
+        return Ok(plain(p.clone()));
     }
     let p = match &state.identity {
         Identity::Google { bigquery, .. } => {
@@ -369,15 +395,32 @@ async fn request_principal(
             p
         }
         Identity::Token(auth) => {
-            let c = auth.authenticate_any(token).await?;
+            // Orgs' own providers live in the directory: read it only for a token that may be theirs.
+            let providers = if auth.wants_org_providers(token) {
+                org_providers(state).await?
+            } else {
+                vec![]
+            };
+            let c = auth.authenticate_any(token, &providers).await?;
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
-            if is_person(state, Some(token)) {
-                // Anyone the identity provider knows can sign in: they hold nothing until the directory
+            let via = SignIn {
+                person: c.person,
+                orgs: c.orgs,
+                groups: c.idp_groups,
+                verified_email: c.email_verified,
+            };
+            let who = if c.person {
+                // Anyone an identity provider knows can sign in: they hold nothing until the directory
                 // says so, not even the deployment's groups.
                 Principal::from_parts(c.user.clone(), state.closures.apply(&c.user, vec![]))
             } else {
                 token_principal(state, c.user, c.groups)
-            }
+            };
+            return Ok(Authed {
+                who,
+                via,
+                admin: c.admin,
+            });
         }
         _ => {
             let store = state.store.read().unwrap().clone();
@@ -391,7 +434,32 @@ async fn request_principal(
         cache.retain(|_, (at, _)| at.elapsed() < CALLER_TTL);
         cache.insert(key, (std::time::Instant::now(), p.clone()));
     }
-    Ok(p)
+    Ok(plain(p))
+}
+
+/// The identity providers orgs connected (`memstore auth setup`).
+async fn org_providers(state: &State) -> Result<Vec<auth::OrgProvider>> {
+    if let Some((at, p)) = &*state.providers.lock().unwrap()
+        && at.elapsed() < PROVIDERS_TTL
+    {
+        return Ok(p.clone());
+    }
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store).await?;
+    let providers: Vec<auth::OrgProvider> = dir
+        .orgs
+        .iter()
+        .filter_map(|(org, o)| {
+            o.provider.as_ref().map(|p| auth::OrgProvider {
+                org: org.clone(),
+                issuer: p.issuer.clone(),
+                client_ids: p.client_ids.clone(),
+                groups_claim: p.groups_claim.clone(),
+            })
+        })
+        .collect();
+    *state.providers.lock().unwrap() = Some((std::time::Instant::now(), providers.clone()));
+    Ok(providers)
 }
 
 /// `/acl_roles` (internal port; rows `[row, secret]`): the roles named in committed ACLs, for the app's wrapper
@@ -678,19 +746,25 @@ async fn handle(
     let path = req.uri().path().to_string();
     let base = public_url(&req);
     // MCP authorization discovery (RFC 9728): where clients, `memstore auth login` among them, sign in.
+    let (sel_org, sel_team) = selection(&req);
     if path.starts_with("/.well-known/oauth-protected-resource") {
-        return Ok(match protected_resource(&state, &base) {
+        return Ok(match protected_resource(&state, &base, sel_org.as_deref()).await {
             Some(v) => reply(StatusCode::OK, v),
             None => reply(StatusCode::NOT_FOUND, json!({"error": "no sign-in configured"})),
         });
     }
-    let (sel_org, sel_team) = selection(&req);
-    // A refusal tells an MCP client where to sign in.
+    // A refusal tells an MCP client where to sign in: the selected org's provider, if it has one.
+    let sign_in_here = matches!(state.identity, Identity::Token(_));
     let unauthorized = |msg: &str| {
         let mut r = reply(StatusCode::UNAUTHORIZED, json!({"error": msg}));
-        if protected_resource(&state, &base).is_some() {
+        if sign_in_here {
+            let org = sel_org
+                .as_deref()
+                .filter(|o| crate::check_name("org", o).is_ok())
+                .map(|o| format!("?org={o}"))
+                .unwrap_or_default();
             let v = format!(
-                "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+                "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource{org}\""
             );
             r.headers_mut()
                 .insert(hyper::header::WWW_AUTHENTICATE, v.parse().unwrap());
@@ -884,23 +958,27 @@ async fn handle(
         });
     }
     // The public port's caller; the internal port names one per row.
-    let who = if internal {
+    let authed = if internal {
         None
     } else {
         let session_user = serde_json::from_slice::<Value>(&body)
             .ok()
             .and_then(|v| v["sessionUser"].as_str().map(String::from));
         match request_principal(&state, caller_token.as_deref(), session_user.as_deref()).await {
-            Ok(p) => Some(p),
+            Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
                 return Ok(unauthorized("unauthorized"));
             }
         }
     };
+    let (who, via, superuser) = match authed {
+        Some(a) => (Some(a.who), a.via, a.admin),
+        None => (None, SignIn::default(), false),
+    };
     if admin {
         let who = who.expect("public port");
-        return Ok(match directory_change(&state, &who, caller_token.as_deref(), &body).await {
+        return Ok(match directory_change(&state, &who, &via, superuser, &body).await {
             Ok(v) => reply(StatusCode::OK, v),
             Err(e) => {
                 eprintln!("directory change by {} refused: {e:#}", who.user());
@@ -917,10 +995,7 @@ async fn handle(
     // Which memory: the org or team the caller selected, if they belong to it.
     let scope = match &who {
         None => Ok(state.scope.clone()),
-        Some(w) => {
-            let person = is_person(&state, caller_token.as_deref());
-            select_scope(&state, w, person, sel_org.as_deref(), sel_team.as_deref()).await
-        }
+        Some(w) => select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await,
     };
     if me {
         let who = who.expect("public port");
@@ -929,7 +1004,9 @@ async fn handle(
         if let Err(e) = &dir {
             eprintln!("directory unavailable: {e:#}");
         }
-        let memberships = dir.as_ref().map_or(json!({}), |d| d.memberships(who.user()));
+        let memberships = dir
+            .as_ref()
+            .map_or(json!({}), |d| d.memberships(who.user(), &via));
         let profile = match (&dir, &scope) {
             (Ok(d), Ok(s)) => json!(s
                 .org_name()
@@ -944,7 +1021,8 @@ async fn handle(
         return Ok(reply(
             StatusCode::OK,
             json!({"user": who.user(), "groups": who.groups(), "scope": scope,
-                   "refused": refused, "memberships": memberships, "profile": profile}),
+                   "refused": refused, "memberships": memberships, "profile": profile,
+                   "signed_in_for": via.orgs, "provider_groups": via.groups}),
         ));
     }
     let scope = match scope {
@@ -1024,36 +1102,46 @@ fn selection(req: &Request<Incoming>) -> (Option<String>, Option<String>) {
 }
 
 /// OAuth protected-resource metadata (RFC 9728), as MCP clients read it: the identity provider callers
-/// sign in with, plus the client id `memstore auth login` uses there. None when no provider is set up.
-fn protected_resource(state: &State, base: &str) -> Option<Value> {
+/// sign in with, plus the client id `memstore auth login` uses there. For an org with its own provider
+/// (`?org=`), that one. None when there is nowhere to sign in.
+async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Option<Value> {
     let Identity::Token(auth) = &state.identity else {
         return None;
     };
+    let meta = |issuer: &str, client_id: Option<String>, secret: Option<String>, org: Option<&str>| {
+        json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [issuer],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": ["openid", "email", "offline_access"],
+            // Not in RFC 9728: identity providers such as Google don't register clients dynamically, so
+            // the server names the CLI's (a public client: its secret, if the provider issues one, isn't one).
+            "memstore_cli_client_id": client_id,
+            "memstore_cli_client_secret": secret,
+            // A sign-in through this provider counts in this org only.
+            "memstore_org": org,
+        })
+    };
+    if let Some(o) = org {
+        let store = state.store.read().unwrap().clone();
+        match crate::people::directory::Directory::load(&store).await {
+            Ok(dir) => {
+                if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
+                    return Some(meta(
+                        &p.issuer,
+                        p.client_ids.first().cloned(),
+                        p.client_secret.clone(),
+                        Some(o),
+                    ));
+                }
+            }
+            Err(e) => eprintln!("directory unavailable: {e:#}"),
+        }
+    }
     let oidc = auth.oidc()?;
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let client_id = var("MEMSTORE_OIDC_CLI_CLIENT_ID").or_else(|| oidc.audiences.first().cloned());
-    Some(json!({
-        "resource": format!("{base}/mcp"),
-        "authorization_servers": [oidc.issuer],
-        "bearer_methods_supported": ["header"],
-        "scopes_supported": ["openid", "email", "offline_access"],
-        // Not in RFC 9728: identity providers such as Google don't register clients dynamically, so
-        // the server names the CLI's (a public client: its secret, if the provider issues one, isn't one).
-        "memstore_cli_client_id": client_id,
-        "memstore_cli_client_secret": var("MEMSTORE_OIDC_CLI_CLIENT_SECRET"),
-    }))
-}
-
-/// Whether the caller signed in with the identity provider (a person), as opposed to an API key or an
-/// app-minted token. The same test `authenticate_any` uses to pick the provider's check, so a token that
-/// got this far through it was verified by it.
-fn is_person(state: &State, token: Option<&str>) -> bool {
-    match (&state.identity, token) {
-        (Identity::Token(auth), Some(t)) => {
-            !t.starts_with(auth::KEY_PREFIX) && auth.oidc().is_some_and(|o| o.claims_issuer(t))
-        }
-        _ => false,
-    }
+    Some(meta(&oidc.issuer, client_id, var("MEMSTORE_OIDC_CLI_CLIENT_SECRET"), None))
 }
 
 /// The memory a caller gets: the org or team they selected, checked against the directory. With no
@@ -1063,11 +1151,11 @@ fn is_person(state: &State, token: Option<&str>) -> bool {
 async fn select_scope(
     state: &State,
     who: &Principal,
-    person: bool,
+    via: &SignIn,
     org: Option<&str>,
     team: Option<&str>,
 ) -> Result<Scope> {
-    if org.is_none() && team.is_none() && !state.directory_only && !person {
+    if org.is_none() && team.is_none() && !state.directory_only && !via.person {
         return Ok(state.scope.clone());
     }
     anyhow::ensure!(
@@ -1077,7 +1165,7 @@ async fn select_scope(
     );
     let store = state.store.read().unwrap().clone();
     let dir = crate::people::directory::Directory::load(&store).await?;
-    let scope = dir.resolve(who.user(), org, team)?;
+    let scope = dir.resolve(who.user(), via, org, team)?;
     let new = !state.served.lock().unwrap().contains(&scope);
     if new {
         store.ensure_scope(&scope).await?;
@@ -1091,24 +1179,21 @@ async fn select_scope(
 async fn directory_change(
     state: &State,
     who: &Principal,
-    token: Option<&str>,
+    via: &SignIn,
+    superuser: bool,
     body: &[u8],
 ) -> Result<Value> {
     use crate::people::directory::{Actor, Change, Directory, Refused, apply, plan};
-    let superuser = match (&state.identity, token) {
-        (Identity::Token(auth), Some(t)) => auth.authenticate_any(t).await?.admin,
-        (Identity::Fixed, _) => {
-            return Err(Refused("this server doesn't identify callers".into()).into());
-        }
-        _ => false,
-    };
+    if matches!(state.identity, Identity::Fixed) {
+        return Err(Refused("this server doesn't identify callers".into()).into());
+    }
     let req: Value = serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
     let store = state.store.read().unwrap().clone();
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
         let org = req["org"].as_str().unwrap_or_default();
         let dir = Directory::load(&store).await?;
-        if !superuser && !dir.is_admin(who.user(), org) {
+        if !superuser && !dir.is_admin(who.user(), via, org) {
             return Err(Refused(format!("{} may not change org {org} (only its admins may)", who.user())).into());
         }
         let schema = match &req["schema"] {
@@ -1129,7 +1214,8 @@ async fn directory_change(
     if req["op"] == "show" {
         // An admin key sees every org; a person sees the orgs they belong to.
         let dir = Directory::load(&store).await?;
-        let mine = |o: &str| superuser || dir.memberships(who.user()).get(o).is_some();
+        let access = dir.access(who.user(), via);
+        let mine = |o: &str| superuser || access.contains_key(o);
         return Ok(match req["org"].as_str() {
             None => json!({"view": dir.orgs.keys().filter(|o| mine(o)).collect::<Vec<_>>()}),
             Some(o) if mine(o) => json!({"view": dir.orgs.get(o)}),
@@ -1141,14 +1227,34 @@ async fn directory_change(
     let actor = Actor {
         user: who.user().to_string(),
         superuser,
+        via: via.clone(),
     };
-    let events = if req["dry_run"] == true {
+    let dry_run = req["dry_run"] == true;
+    if let (Change::SetProvider { provider, .. }, Identity::Token(auth)) = (&change, &state.identity) {
+        // Checked before it's stored: a provider the server can't read would lock the org out.
+        plan(&Directory::load(&store).await?, &actor, &change)?;
+        let issuer = provider.issuer.trim_end_matches('/');
+        if let Some(o) = auth.oidc()
+            && o.issuer == issuer
+            && let Some(c) = provider.client_ids.iter().find(|c| o.audiences.contains(c))
+        {
+            let msg = format!("client {c} is the server's own sign-in: register a client for the org");
+            return Err(Refused(msg).into());
+        }
+        if let Err(e) = auth.check_issuer(issuer).await {
+            return Err(Refused(format!("can't use {issuer} as an identity provider: {e:#}")).into());
+        }
+    }
+    let events = if dry_run {
         plan(&Directory::load(&store).await?, &actor, &change)?
     } else {
         apply(&store, &actor, &change).await?
     };
+    if !dry_run {
+        *state.providers.lock().unwrap() = None;
+    }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
-    Ok(json!({"changes": changes, "dry_run": req["dry_run"] == true}))
+    Ok(json!({"changes": changes, "dry_run": dry_run}))
 }
 
 /// Row-at-a-time functions over HTTP. `/query` takes a query (see `query`) and returns its answer;

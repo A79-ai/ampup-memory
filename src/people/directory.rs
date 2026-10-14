@@ -11,6 +11,12 @@
 //!
 //! Who may change it: whoever reaches the catalog directly (`memstore org …` without a server) or holds an
 //! admin API key may do anything; an org's admins manage that org's teams and members.
+//!
+//! An org can also connect its own identity provider (`memstore auth setup`). People who sign in through it
+//! may act in that org only (a provider vouches for its own people, never for another org's), its groups can
+//! decide team membership (`memstore auth map-group`), and verified emails at the org's domains join it
+//! without an invite (`memstore auth domain add`). Who someone is a member of is therefore worked out per
+//! sign-in: [`Directory::access`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,13 +33,15 @@ pub struct Event {
     pub at: i64,
     pub actor: String,
     /// `org.create`, `org.delete`, `team.create`, `team.delete`, `member.add` (or a role change),
-    /// `member.remove`, `team.add` (a member joins a team), `team.remove`, `org.profile`.
+    /// `member.remove`, `team.add` (a member joins a team), `team.remove`, `org.profile`, `auth.provider`,
+    /// `domain.add`, `domain.remove`, `group.map`, `group.unmap`.
     pub op: String,
     pub org: String,
     pub team: Option<String>,
     pub user: Option<String>,
     pub role: Option<String>,
-    /// `org.profile`: the org's memory profile, JSON.
+    /// `org.profile`: the org's memory profile, JSON. `auth.provider`: its identity provider, JSON (none:
+    /// removed). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group.
     pub detail: Option<String>,
 }
 
@@ -62,6 +70,10 @@ impl Event {
         self.role = Some(role.as_str().into());
         self
     }
+    fn detail(mut self, detail: &str) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
 
     /// One line for people: what changed.
     pub fn describe(&self) -> String {
@@ -79,6 +91,40 @@ impl Event {
             "team.add" => format!("add {user} to {org}/{team}"),
             "team.remove" => format!("remove {user} from {org}/{team}"),
             "org.profile" => format!("set the memory profile of {org}"),
+            "auth.provider" => match self
+                .detail
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<Provider>(d).ok())
+            {
+                Some(p) => format!(
+                    "{org} signs in with {} ({}){}",
+                    p.kind,
+                    p.issuer,
+                    if p.required { ", required" } else { "" }
+                ),
+                None => format!("{org} signs in with the server's identity provider"),
+            },
+            "domain.add" => format!(
+                "verified emails at {} join {org}{}",
+                self.detail.as_deref().unwrap_or(""),
+                if team.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and {org}/{team}")
+                }
+            ),
+            "domain.remove" => format!(
+                "emails at {} no longer join {org}",
+                self.detail.as_deref().unwrap_or("")
+            ),
+            "group.map" => format!(
+                "group {} joins {org}/{team}",
+                self.detail.as_deref().unwrap_or("")
+            ),
+            "group.unmap" => format!(
+                "group {} no longer joins {org}/{team}",
+                self.detail.as_deref().unwrap_or("")
+            ),
             other => format!("{other} {org} {team} {user}"),
         }
     }
@@ -118,6 +164,89 @@ pub struct Org {
     /// What this org wants from memory (`memstore org init`), shown to agents that connect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
+    /// The org's own identity provider (`memstore auth setup`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    /// Email domains whose verified addresses join the org without an invite, each with the team they
+    /// join too (if any).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub domains: BTreeMap<String, Option<String>>,
+    /// The org provider's groups, each with the teams its members are in.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, BTreeSet<String>>,
+    /// People an admin removed: a domain or a group doesn't bring them back (an invite does).
+    #[serde(skip)]
+    removed: BTreeSet<String>,
+}
+
+/// An org's own identity provider.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Provider {
+    /// `google`, `okta`, `entra` or `oidc`.
+    pub kind: String,
+    pub issuer: String,
+    /// The client ids its ID tokens may be issued to; the first is the one `memstore auth login` uses.
+    pub client_ids: Vec<String>,
+    /// The CLI client's secret, for providers that give installed-app clients one (Google). Such a secret
+    /// is not confidential: it is handed to everyone who signs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// The ID-token claim that lists a person's groups.
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+    /// Members must sign in through this provider: a sign-in through the server's own is refused here.
+    #[serde(default)]
+    pub required: bool,
+}
+
+fn default_groups_claim() -> String {
+    "groups".into()
+}
+
+/// Provider kinds `memstore auth setup` knows.
+pub const PROVIDER_KINDS: [&str; 4] = ["google", "okta", "entra", "oidc"];
+
+/// Mail services anyone can sign up to: owning an address there says nothing about belonging to an org.
+const PUBLIC_MAIL: [&str; 12] = [
+    "gmail.com",
+    "googlemail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "msn.com",
+    "yahoo.com",
+    "icloud.com",
+    "me.com",
+    "aol.com",
+    "proton.me",
+    "protonmail.com",
+];
+
+/// How a caller proved who they are, as far as the directory cares.
+#[derive(Clone, Debug, Default)]
+pub struct SignIn {
+    /// Signed in through an identity provider (a person), not with an API key or an app's token.
+    pub person: bool,
+    /// Signed in through these orgs' own provider: they may act in these orgs only.
+    pub orgs: Option<BTreeSet<String>>,
+    /// The groups that provider says they are in.
+    pub groups: Vec<String>,
+    /// Their provider said their email is verified (what joining by domain rests on).
+    pub verified_email: bool,
+}
+
+/// What someone holds in one org.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Access {
+    pub role: Role,
+    pub teams: BTreeSet<String>,
+}
+
+/// The domain of an email address.
+fn domain_of(user: &str) -> Option<&str> {
+    user.rsplit_once('@')
+        .map(|(_, d)| d)
+        .filter(|d| !d.is_empty())
 }
 
 /// What an org told `memstore org init` it wants from memory.
@@ -203,10 +332,12 @@ impl Directory {
                 }
                 ("member.add", _, Some(u)) => {
                     let role = e.role.as_deref().and_then(|r| Role::parse(r).ok());
+                    org.removed.remove(&u);
                     org.members.insert(u, role.unwrap_or_default());
                 }
                 ("member.remove", _, Some(u)) => {
                     org.members.remove(&u);
+                    org.removed.insert(u.clone());
                     for m in org.teams.values_mut() {
                         m.remove(&u);
                     }
@@ -227,6 +358,37 @@ impl Directory {
                         .as_deref()
                         .and_then(|d| serde_json::from_str(d).ok());
                 }
+                ("auth.provider", _, _) => {
+                    org.provider = e
+                        .detail
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str(d).ok());
+                }
+                ("domain.add", _, _) => {
+                    if let Some(d) = &e.detail {
+                        org.domains.insert(d.clone(), e.team.clone());
+                    }
+                }
+                ("domain.remove", _, _) => {
+                    if let Some(d) = &e.detail {
+                        org.domains.remove(d);
+                    }
+                }
+                ("group.map", Some(t), _) => {
+                    if let Some(g) = &e.detail {
+                        org.groups.entry(g.clone()).or_default().insert(t.into());
+                    }
+                }
+                ("group.unmap", Some(t), _) => {
+                    if let Some(g) = &e.detail
+                        && let Some(teams) = org.groups.get_mut(g)
+                    {
+                        teams.remove(t);
+                        if teams.is_empty() {
+                            org.groups.remove(g);
+                        }
+                    }
+                }
                 _ => {} // a change from a newer engine: ignored
             }
         }
@@ -243,71 +405,122 @@ impl Directory {
             .ok_or_else(|| anyhow::anyhow!("no org {org}"))
     }
 
-    pub fn is_admin(&self, user: &str, org: &str) -> bool {
-        self.orgs
-            .get(org)
-            .and_then(|o| o.members.get(&user_id(user)))
-            == Some(&Role::Admin)
+    /// What `user`, signed in as `via` says, holds in each org: their own membership, plus what the org's
+    /// domains and (through its own provider) groups give them. Orgs their provider doesn't vouch for, and
+    /// orgs that require their own provider when they signed in through another, give them nothing.
+    pub fn access(&self, user: &str, via: &SignIn) -> BTreeMap<String, Access> {
+        let user = user_id(user);
+        let mut out = BTreeMap::new();
+        for (name, org) in &self.orgs {
+            if !self.vouched(name, via) {
+                continue;
+            }
+            let removed = org.removed.contains(&user);
+            // A domain admits a person whose provider said their email is verified (through another
+            // org's provider, they never got this far).
+            let by_domain = domain_of(&user)
+                .and_then(|d| org.domains.get(d))
+                .filter(|_| !removed && via.person && via.verified_email);
+            let by_group: BTreeSet<String> = match &via.orgs {
+                Some(_) if !removed => via
+                    .groups
+                    .iter()
+                    .filter_map(|g| org.groups.get(g))
+                    .flatten()
+                    .filter(|t| org.teams.contains_key(*t))
+                    .cloned()
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            let role = match org.members.get(&user) {
+                Some(r) => *r,
+                None if by_domain.is_some() || !by_group.is_empty() => Role::Member,
+                None => continue,
+            };
+            let mut teams: BTreeSet<String> = org
+                .teams
+                .iter()
+                .filter(|(_, m)| m.contains(&user))
+                .map(|(t, _)| t.clone())
+                .collect();
+            if let Some(Some(t)) = by_domain
+                && org.teams.contains_key(t)
+            {
+                teams.insert(t.clone());
+            }
+            teams.extend(by_group);
+            out.insert(name.clone(), Access { role, teams });
+        }
+        out
+    }
+
+    /// Whether a sign-in counts in `org`: an org's own provider vouches for that org only, and an org
+    /// that requires its provider takes no other sign-in from a person.
+    fn vouched(&self, org: &str, via: &SignIn) -> bool {
+        match &via.orgs {
+            Some(bound) => bound.contains(org),
+            None => {
+                !(via.person
+                    && self
+                        .orgs
+                        .get(org)
+                        .and_then(|o| o.provider.as_ref())
+                        .is_some_and(|p| p.required))
+            }
+        }
+    }
+
+    pub fn is_admin(&self, user: &str, via: &SignIn, org: &str) -> bool {
+        self.access(user, via).get(org).map(|a| a.role) == Some(Role::Admin)
     }
 
     /// The orgs `user` belongs to, with their role and teams there.
-    pub fn memberships(&self, user: &str) -> Value {
-        let user = user_id(user);
-        let mut out = serde_json::Map::new();
-        for (name, org) in &self.orgs {
-            if let Some(role) = org.members.get(&user) {
-                let teams: Vec<&String> = org
-                    .teams
-                    .iter()
-                    .filter(|(_, m)| m.contains(&user))
-                    .map(|(t, _)| t)
-                    .collect();
-                out.insert(name.clone(), json!({"role": role, "teams": teams}));
-            }
-        }
-        Value::Object(out)
+    pub fn memberships(&self, user: &str, via: &SignIn) -> Value {
+        json!(self.access(user, via))
     }
 
     /// The memory `user` gets for a selection: the team's scope when `team` is given, else the org's.
     /// With no org named, the one org they belong to (several: they must choose). Refused unless they
     /// are a member of that org and, for a team, of that team: org admins included, since a team is
     /// isolated from the rest of its org.
-    pub fn resolve(&self, user: &str, org: Option<&str>, team: Option<&str>) -> Result<Scope> {
+    pub fn resolve(
+        &self,
+        user: &str,
+        via: &SignIn,
+        org: Option<&str>,
+        team: Option<&str>,
+    ) -> Result<Scope> {
         let user = user_id(user);
+        let access = self.access(&user, via);
         let org = match org {
             Some(o) => o.to_string(),
-            None => {
-                let mine: Vec<&String> = self
-                    .orgs
-                    .iter()
-                    .filter(|(_, o)| o.members.contains_key(&user))
-                    .map(|(n, _)| n)
-                    .collect();
-                match mine.as_slice() {
-                    [one] => (*one).clone(),
-                    [] => anyhow::bail!("{user} belongs to no org"),
-                    many => anyhow::bail!(
-                        "{user} belongs to several orgs ({}): select one",
-                        many.iter()
-                            .map(|s| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                }
-            }
+            None => match access.keys().collect::<Vec<_>>().as_slice() {
+                [one] => (*one).clone(),
+                [] => anyhow::bail!("{user} belongs to no org"),
+                many => anyhow::bail!(
+                    "{user} belongs to several orgs ({}): select one",
+                    many.iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            },
         };
-        let o = self
-            .orgs
-            .get(&org)
-            .filter(|o| o.members.contains_key(&user))
-            .ok_or_else(|| anyhow::anyhow!("{user} is not a member of org {org}"))?;
+        let Some(a) = access.get(&org) else {
+            if self.orgs.contains_key(&org) && !self.vouched(&org, via) {
+                anyhow::bail!(
+                    "org {org} takes sign-ins through its own identity provider only: memstore auth login (with org {org} selected)"
+                );
+            }
+            anyhow::bail!("{user} is not a member of org {org}");
+        };
         match team {
             None => Scope::org(&org),
             Some(t) => {
-                o.teams
-                    .get(t)
-                    .filter(|m| m.contains(&user))
-                    .ok_or_else(|| anyhow::anyhow!("{user} is not a member of team {org}/{t}"))?;
+                anyhow::ensure!(
+                    a.teams.contains(t),
+                    "{user} is not a member of team {org}/{t}"
+                );
                 Scope::team(&org, t)
             }
         }
@@ -315,10 +528,12 @@ impl Directory {
 }
 
 /// Who asks for a change. `superuser`: reaches the catalog directly, or holds an admin API key.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Actor {
     pub user: String,
     pub superuser: bool,
+    /// How they signed in (an org admin signed in through another org's provider is no admin here).
+    pub via: SignIn,
 }
 
 /// One member of an org as an IdP export lists them.
@@ -391,6 +606,36 @@ pub enum Change {
         #[serde(default)]
         keep_absent: bool,
     },
+    /// Connect the org's own identity provider (replacing the one it had).
+    SetProvider {
+        org: String,
+        provider: Provider,
+    },
+    /// Go back to the server's identity provider.
+    RemoveProvider {
+        org: String,
+    },
+    /// Verified emails at `domain` join the org (and `team`) without an invite.
+    AddDomain {
+        org: String,
+        domain: String,
+        team: Option<String>,
+    },
+    RemoveDomain {
+        org: String,
+        domain: String,
+    },
+    /// People the org's provider puts in `group` are members of `team`, for as long as it does.
+    MapGroup {
+        org: String,
+        group: String,
+        team: String,
+    },
+    UnmapGroup {
+        org: String,
+        group: String,
+        team: String,
+    },
 }
 
 impl Change {
@@ -406,7 +651,13 @@ impl Change {
             | Change::RemoveFromTeam { org, .. }
             | Change::Invite { org, .. }
             | Change::SetProfile { org, .. }
-            | Change::Sync { org, .. } => org,
+            | Change::Sync { org, .. }
+            | Change::SetProvider { org, .. }
+            | Change::RemoveProvider { org }
+            | Change::AddDomain { org, .. }
+            | Change::RemoveDomain { org, .. }
+            | Change::MapGroup { org, .. }
+            | Change::UnmapGroup { org, .. } => org,
         }
     }
 }
@@ -438,7 +689,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
     let me = actor.user.as_str();
     // Creating and deleting orgs is the catalog owner's; the rest is the org's admins'.
     let owner_only = matches!(change, Change::CreateOrg { .. } | Change::DeleteOrg { .. });
-    if !actor.superuser && (owner_only || !dir.is_admin(me, org_name)) {
+    if !actor.superuser && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
         refuse!(
             "{me} may not change org {org_name}{}",
             if owner_only {
@@ -509,7 +760,10 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         }
         Change::RemoveMember { user, .. } => {
             let u = user_id(user);
-            if !org.members.contains_key(&u) {
+            // Someone a domain or a group brings in is removed too: neither brings them back.
+            let joins = domain_of(&u).is_some_and(|d| org.domains.contains_key(d))
+                || !org.groups.is_empty();
+            if !org.members.contains_key(&u) && !joins {
                 refuse!("{u} is not a member of {org_name}");
             }
             keeps_me(u == user_id(me))?;
@@ -564,6 +818,113 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             e.detail = Some(serde_json::to_string(profile)?);
             vec![e]
         }
+        Change::SetProvider { provider: p, .. } => {
+            if !PROVIDER_KINDS.contains(&p.kind.as_str()) {
+                refuse!(
+                    "provider is one of {}, got {:?}",
+                    PROVIDER_KINDS.join(", "),
+                    p.kind
+                );
+            }
+            let issuer = p.issuer.trim_end_matches('/');
+            if !secure_issuer(issuer) {
+                refuse!("the issuer must be an https:// URL, got {issuer:?}");
+            }
+            if p.client_ids.is_empty() || p.client_ids.iter().any(|c| c.trim().is_empty()) {
+                refuse!("the provider needs its client id (--client-id)");
+            }
+            if p.groups_claim.trim().is_empty() {
+                refuse!("the groups claim can't be empty");
+            }
+            // A client is one org's: sharing it would let one org's sign-ins count in another.
+            for (other, o) in &dir.orgs {
+                if let Some(q) = o.provider.as_ref().filter(|_| other != org_name)
+                    && q.issuer.trim_end_matches('/') == issuer
+                    && let Some(c) = p.client_ids.iter().find(|c| q.client_ids.contains(c))
+                {
+                    refuse!("client {c} of {issuer} already signs people in to org {other}");
+                }
+            }
+            let mut p = p.clone();
+            p.issuer = issuer.to_string();
+            vec![ev("auth.provider").detail(&serde_json::to_string(&p)?)]
+        }
+        Change::RemoveProvider { .. } => {
+            if org.provider.is_none() {
+                refuse!("org {org_name} has no identity provider of its own");
+            }
+            vec![ev("auth.provider")]
+        }
+        Change::AddDomain { domain, team, .. } => {
+            let d = domain.trim().trim_start_matches('@').to_lowercase();
+            let valid = d.contains('.')
+                && !d.starts_with('.')
+                && !d.ends_with('.')
+                && d.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if !valid {
+                refuse!("{domain:?} is not a domain name");
+            }
+            if PUBLIC_MAIL.contains(&d.as_str()) {
+                refuse!("{d} is a public mail service: anyone can have an address there");
+            }
+            // An admin can claim their own domain only, proven by the server's provider (an org's own
+            // provider is run by its admins, so it proves nothing here); the catalog owner or an admin key
+            // can claim any.
+            let proven = actor.via.person && actor.via.verified_email && actor.via.orgs.is_none();
+            if !actor.superuser && (!proven || domain_of(&user_id(me)) != Some(d.as_str())) {
+                refuse!(
+                    "{me} can only add their own email's domain, signed in through the server's identity provider (an admin key can add any)"
+                );
+            }
+            if let Some((other, _)) = dir
+                .orgs
+                .iter()
+                .find(|(n, o)| *n != org_name && o.domains.contains_key(&d))
+            {
+                refuse!("{d} already joins people to org {other}");
+            }
+            if let Some(t) = team {
+                has_team(t)?;
+            }
+            let mut e = ev("domain.add").detail(&d);
+            e.team = team.clone();
+            vec![e]
+        }
+        Change::RemoveDomain { domain, .. } => {
+            let d = domain.trim().trim_start_matches('@').to_lowercase();
+            if !org.domains.contains_key(&d) {
+                refuse!("{d} doesn't join people to {org_name}");
+            }
+            vec![ev("domain.remove").detail(&d)]
+        }
+        Change::MapGroup { group, team, .. } => {
+            let Some(p) = &org.provider else {
+                refuse!(
+                    "groups come from the org's own identity provider: connect one first (memstore auth setup)"
+                );
+            };
+            if p.kind == "google" {
+                refuse!(
+                    "Google sign-in doesn't say which groups people are in; use teams or domains"
+                );
+            }
+            if group.trim().is_empty() {
+                refuse!("which group?");
+            }
+            has_team(team)?;
+            vec![ev("group.map").team(team).detail(group.trim())]
+        }
+        Change::UnmapGroup { group, team, .. } => {
+            if !org
+                .groups
+                .get(group.trim())
+                .is_some_and(|t| t.contains(team))
+            {
+                refuse!("group {group} isn't mapped to {org_name}/{team}");
+            }
+            vec![ev("group.unmap").team(team).detail(group.trim())]
+        }
         Change::Sync {
             members,
             keep_absent,
@@ -617,6 +978,19 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             out
         }
     })
+}
+
+/// An issuer people may be sent to and keys may be read from: https, or http on this machine (a provider
+/// running locally).
+pub fn secure_issuer(issuer: &str) -> bool {
+    match reqwest::Url::parse(issuer) {
+        Ok(u) => {
+            u.scheme() == "https"
+                || (u.scheme() == "http"
+                    && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+        }
+        Err(_) => false,
+    }
 }
 
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
