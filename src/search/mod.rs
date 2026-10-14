@@ -41,6 +41,53 @@ pub(crate) fn dims() -> i32 {
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
 pub(crate) const RRF_K: f32 = 60.0;
+/// A hit's keyword and vector scores are scaled by `max(1 / (1 + age in years), RECENCY_FLOOR)`
+/// before ranking (see [`Rank`]): recency reorders near-ties and never outranks a clearly better match.
+pub const RECENCY_FLOOR: f32 = 0.75;
+/// A passage page spreads over kinds of source: each hit from a kind already on the page scores
+/// this much less than it would (see [`Rank::diverse`]).
+pub const DIVERSITY_DECAY: f32 = 0.9;
+
+/// How hits are ordered beyond how well they match.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rank {
+    /// Date recency against this time (µs since the epoch): newer facts (by `valid_from`) and
+    /// passages (by when their episode occurred) rank a little higher, by [`recency_bias`].
+    /// None ranks by match alone.
+    pub as_of: Option<i64>,
+    /// Spread a page of passages over kinds of source (`email`, `slack`, `meeting`): once a kind
+    /// is on the page, its next hit counts [`DIVERSITY_DECAY`] times as much, and so on. Facts
+    /// ignore it.
+    pub diverse: bool,
+}
+
+impl Rank {
+    /// Recency against now, no diversity: the default for fact search.
+    pub fn now() -> Rank {
+        Rank {
+            as_of: Some(crate::now_micros()),
+            diverse: false,
+        }
+    }
+    /// Match alone.
+    pub fn plain() -> Rank {
+        Rank {
+            as_of: None,
+            diverse: false,
+        }
+    }
+}
+
+/// The recency scale of something from `at`, read as of `as_of`: 1 when it is new, unknown
+/// (`at <= 0`) or there is no `as_of`; down to [`RECENCY_FLOOR`] (reached at four months) as it ages.
+pub fn recency_bias(at: i64, as_of: Option<i64>) -> f32 {
+    let Some(as_of) = as_of else { return 1.0 };
+    if at <= 0 || at >= as_of {
+        return 1.0;
+    }
+    let years = (as_of - at) as f64 / (365.25 * 86_400.0 * 1e6);
+    (1.0 / (1.0 + years)).max(RECENCY_FLOOR as f64) as f32
+}
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
 pub(crate) const VEC_INDEX_ROWS: usize = 20_000;
 /// IVF partitions probed per vector search: all of them (a part has ~sqrt(rows) partitions,
@@ -892,6 +939,8 @@ pub struct Hit {
     pub distance: Option<f32>,
     /// Reciprocal-rank fusion of the keyword and vector rankings; hits are ordered by it.
     pub score: f32,
+    /// The scale recency gave the fact's scores before ranking (see [`recency_bias`]).
+    pub recency: f32,
     pub from_tail: bool,
 }
 
@@ -915,7 +964,7 @@ pub(crate) fn informative(t: &str) -> bool {
 }
 
 /// Top-`k` facts matching `query` that the principal may see on `branch`, valid at `valid_at`
-/// (None = any time).
+/// (None = any time). Newer facts rank a little higher, as of `valid_at` when it is a time, else now.
 pub async fn search(
     store: &Store,
     scope: &Scope,
@@ -926,7 +975,15 @@ pub async fn search(
     valid_at: Option<i64>,
 ) -> Result<Vec<Hit>> {
     let session = store.pin(scope, branch).await?;
-    session.search(store, who, query, k, valid_at).await
+    let rank = Rank {
+        as_of: Some(
+            valid_at
+                .filter(|&t| t < i64::MAX)
+                .unwrap_or_else(crate::now_micros),
+        ),
+        diverse: false,
+    };
+    session.search(store, who, query, k, valid_at, rank).await
 }
 
 /// Index rows fetched per search part start at this multiple of `k`, and grow by 4x while too
@@ -936,7 +993,7 @@ pub(crate) const FETCH_MULTIPLE: usize = 20;
 pub(crate) const MAX_FETCH: usize = 20_000;
 
 /// [`search`] against an already-pinned visibility state, optionally restricted by `filter`
-/// (applied before ranking).
+/// (applied before ranking), ordered by `rank`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_with(
     store: &Store,
@@ -947,6 +1004,7 @@ pub(crate) async fn search_with(
     k: usize,
     valid_at: Option<i64>,
     filter: Option<&Filter>,
+    rank: Rank,
 ) -> Result<Vec<Hit>> {
     let q_terms: HashSet<String> = terms(query)
         .into_iter()
@@ -984,6 +1042,7 @@ pub(crate) async fn search_with(
                 bm25: 0.0,
                 distance: None,
                 score: 0.0,
+                recency: 1.0,
                 from_tail,
             });
             if let Some(b) = bm25 {
@@ -1212,27 +1271,34 @@ pub(crate) async fn search_with(
     for h in out.iter_mut().filter(|h| h.from_tail) {
         h.bm25 = top * h.terms_matched as f32 / n_terms;
     }
-    // Fuse the keyword and vector rankings by reciprocal rank.
+    // Fuse the keyword and vector rankings by reciprocal rank. Each ranking is of the scores
+    // scaled by recency: a fact's BM25, and its cosine similarity (1 - d/2 for unit vectors at
+    // squared L2 distance d).
+    for h in out.iter_mut() {
+        h.recency = recency_bias(h.fact.valid_from, rank.as_of);
+    }
+    let kw = |h: &Hit| h.bm25 * h.recency;
+    let sem = |h: &Hit| {
+        h.distance
+            .map_or(f32::NEG_INFINITY, |d| (1.0 - d / 2.0).max(0.0) * h.recency)
+    };
     let tiebreak = |a: &Hit, b: &Hit| {
         b.terms_matched
             .cmp(&a.terms_matched)
             .then(a.fact.fact_id.cmp(&b.fact.fact_id))
     };
-    out.sort_by(|a, b| b.bm25.total_cmp(&a.bm25).then(tiebreak(a, b)));
+    out.sort_by(|a, b| kw(b).total_cmp(&kw(a)).then(tiebreak(a, b)));
     for (r, h) in out.iter_mut().filter(|h| h.bm25 > 0.0).enumerate() {
         h.score += 1.0 / (RRF_K + r as f32);
     }
-    out.sort_by(|a, b| {
-        let d = |h: &Hit| h.distance.unwrap_or(f32::INFINITY);
-        d(a).total_cmp(&d(b)).then(tiebreak(a, b))
-    });
+    out.sort_by(|a, b| sem(b).total_cmp(&sem(a)).then(tiebreak(a, b)));
     for (r, h) in out.iter_mut().filter(|h| h.distance.is_some()).enumerate() {
         h.score += 1.0 / (RRF_K + r as f32);
     }
     out.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
-            .then(b.bm25.total_cmp(&a.bm25))
+            .then(kw(b).total_cmp(&kw(a)))
             .then(tiebreak(a, b))
     });
     out.truncate(k);

@@ -49,12 +49,13 @@ const CALL: &str = "Call with Acme, Aug 20.";
 
 async fn seed(store: &Store, scope: &Scope) {
     // A CRM record's JSON isn't prose: stored and cited, but left out of passage search.
-    let crm = Episode::new(
+    let mut crm = Episode::new(
         "crm:hubspot",
         br#"{"record": "crm sync", "marker": "zanzibar"}"#,
         &["group:sales"],
     )
     .without_text_index();
+    crm.occurred_at = at("2026-09-01");
     let f = |e: &str, p: &str, v: &str| Fact::new(e, p, v).from_episodes(&[&crm]);
     let facts = vec![
         f("account:7", "_name", "Acme Insurance"),
@@ -68,6 +69,10 @@ async fn seed(store: &Store, scope: &Scope) {
         f("competitor:zocks", "_name", "Zocks"),
         f("competitor:zocks", "_alias", "Zox"),
         f("competitor:zocks", "_alias", "Zocks AI"),
+        f("account:9", "_name", "Initech"),
+        f("account:9", "industry", "software"),
+        f("deal:44", "_name", "Initech expansion"),
+        f("deal:44", "account", "account:9"),
     ];
     // A long call summary: several chunks, the budget line deep in a later one.
     let filler =
@@ -110,6 +115,61 @@ async fn seed(store: &Store, scope: &Scope) {
             &["deal:42"],
             "2026-10-05",
         ),
+        // Recency: the old note is the closer match to "renewal quote volume", the new one says
+        // the same thing a year later with more words.
+        episode(
+            "note:initech-2025",
+            "Initech renewal quote volume pricing.",
+            &["group:sales"],
+            &["deal:44"],
+            "2025-06-01",
+        ),
+        episode(
+            "note:initech",
+            "Initech asked again for a renewal quote at volume, and for a discount.",
+            &["group:sales"],
+            &["deal:44"],
+            "2026-10-02",
+        ),
+        // Diversity: three Slack messages match "discount pricing" better than the one call.
+        episode(
+            "slack:deals",
+            "Discount: Initech wants a 15% discount on pricing.",
+            &["group:sales"],
+            &["deal:44"],
+            "2026-10-03",
+        ),
+        episode(
+            "slack:deals",
+            "Discount pricing for Initech: legal says 15% is the floor.",
+            &["group:sales"],
+            &["deal:44"],
+            "2026-10-04",
+        ),
+        episode(
+            "slack:deals",
+            "Pricing discount for Initech approved at 15%.",
+            &["group:sales"],
+            &["deal:44"],
+            "2026-10-06",
+        ),
+        episode(
+            "call:2026-10-07",
+            "Initech's CFO walked through the board calendar, the audit timeline and her travel, \
+             and said a discount on pricing might come up with procurement later.",
+            &["group:sales"],
+            &["deal:44"],
+            "2026-10-07",
+        ),
+        // Freshness: a meeting booked for later is dated when it will be held.
+        episode(
+            "calendar:initech-qbr",
+            r#"{"meeting": "Initech QBR", "status": "scheduled"}"#,
+            &["group:sales"],
+            &["deal:44"],
+            "2099-01-15",
+        )
+        .without_text_index(),
     ];
     store
         .commit(scope, "seed", &episodes, &facts)
@@ -197,6 +257,65 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     )
     .await;
     assert_eq!(sources(&r), ["note:globex-tools", "note:globex"], "{r}");
+
+    // Recency: a newer source outranks an older one that matches a little better; recency: false
+    // ranks by match alone. The answer says how far the reader's memory reaches.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:44", "text": "renewal quote volume",
+        "limit": 2, "diverse": false}),
+    )
+    .await;
+    assert_eq!(sources(&r), ["note:initech", "note:initech-2025"], "{r}");
+    assert!(
+        r["as_of"].as_str().unwrap().starts_with("2026-"),
+        "ranked as of now: {r}"
+    );
+    // The meeting booked for 2099 isn't how far memory reaches.
+    assert_eq!(r["newest_source"], "2026-10-07T00:00:00Z", "{r}");
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:44", "text": "renewal quote volume",
+        "limit": 2, "recency": false, "diverse": false}),
+    )
+    .await;
+    assert_eq!(sources(&r), ["note:initech-2025", "note:initech"], "{r}");
+    // As of a date, recency is judged against that date (the answer's as_of).
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:44", "text": "renewal quote volume",
+        "limit": 2, "time": {"as_of": "2025-07-01"}, "diverse": false}),
+    )
+    .await;
+    assert_eq!(r["as_of"], "2025-07-01T00:00:00Z", "{r}");
+    assert_eq!(r["newest_source"], "2025-06-01T00:00:00Z", "{r}");
+    // Without text, passages come newest first and say how far memory reaches too.
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:44", "limit": 1}),
+    )
+    .await;
+    assert_eq!(sources(&r), ["call:2026-10-07"], "{r}");
+    assert_eq!(r["newest_source"], "2026-10-07T00:00:00Z", "{r}");
+    // A reader who may see nothing learns nothing about when anything happened.
+    let cy = Principal::new("cy", &["ops"]);
+    let r = q(
+        store,
+        scope,
+        &cy,
+        json!({"find": "passages", "about": "deal:44", "limit": 1}),
+    )
+    .await;
+    assert_eq!(r["total"], 0, "{r}");
+    assert!(r.get("newest_source").is_none(), "{r}");
 
     // An episode written without a text index never surfaces as a passage, though its facts do.
     let r = q(
@@ -441,6 +560,54 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     }
 }
 
+/// Diversity over source kinds, and the flags' validation.
+async fn diversity_holds(store: &Store, scope: &Scope) {
+    let bo = Principal::new("bo", &["sales"]);
+    // Diversity: the three Slack messages match best, but a page spreads over kinds of source,
+    // so the call is on it by the second place; diverse: false keeps pure rank order. (Checked
+    // against the index: before it, keyword scores of unindexed passages are estimates that tie.)
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:44", "text": "discount pricing", "limit": 3}),
+    )
+    .await;
+    let got = sources(&r);
+    assert_eq!(got.len(), 3, "{r}");
+    assert!(got[0].starts_with("slack:"), "{r}");
+    assert_eq!(got[1], "call:2026-10-07", "{r}");
+    assert!(
+        got.iter().filter(|s| s.starts_with("slack:")).count() < 3,
+        "{r}"
+    );
+    let r = q(
+        store,
+        scope,
+        &bo,
+        json!({"find": "passages", "about": "deal:44", "text": "discount pricing", "limit": 3,
+        "diverse": false}),
+    )
+    .await;
+    assert!(sources(&r).iter().all(|s| s.starts_with("slack:")), "{r}");
+    for (bad, says) in [
+        (
+            json!({"find": "passages", "text": "x", "recency": "yes"}),
+            "true or false",
+        ),
+        (
+            json!({"find": "passages", "text": "x", "diverse": 1}),
+            "true or false",
+        ),
+    ] {
+        let session = store.pin(scope, MAIN).await.unwrap();
+        let e = query::run_json(store, &session, &bo, &bad)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(says), "{bad}: {e}");
+    }
+}
+
 #[tokio::test]
 async fn passages_search_by_text_about_and_evidence() {
     Box::pin(run()).await
@@ -473,4 +640,5 @@ async fn run() {
     let again = Box::pin(passages::update(&store, &scope)).await.unwrap();
     assert_eq!(again, (0, 0), "nothing left to index");
     Box::pin(passages_hold(&store, &scope)).await;
+    Box::pin(diversity_holds(&store, &scope)).await;
 }
