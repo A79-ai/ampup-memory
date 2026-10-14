@@ -563,7 +563,7 @@ pub async fn google_caller(
         }
         _ => {
             let resp = reqwest::Client::new()
-                .post("https://oauth2.googleapis.com/tokeninfo")
+                .post(google_api("oauth2.googleapis.com", "/tokeninfo"))
                 .form(&[("id_token", id_token)])
                 .send()
                 .await?;
@@ -663,6 +663,23 @@ pub async fn gemini(model: &str, prompt: &str) -> Result<String> {
         .collect())
 }
 
+/// `https://<host><path>`, or a stand-in's in tests: `MEMSTORE_GOOGLE_API` is its base URL (tokeninfo and
+/// Cloud Identity both), and [`google_api_token`] its bearer.
+fn google_api(host: &str, path: &str) -> String {
+    match std::env::var("MEMSTORE_GOOGLE_API") {
+        Ok(base) => format!("{}{path}", base.trim_end_matches('/')),
+        Err(_) => format!("https://{host}{path}"),
+    }
+}
+
+/// The service account's token for Google's APIs (`GCP_ACCESS_TOKEN` against a stand-in).
+fn google_api_token() -> Result<String> {
+    match std::env::var("MEMSTORE_GOOGLE_API") {
+        Ok(_) => gcp_token(),
+        Err(_) => metadata_token(),
+    }
+}
+
 /// Google: the groups (direct and nested) a user belongs to, by group email (matched by `group:<email>` ACL entries). Needs the
 /// Cloud Identity API and, in the Workspace admin console, the Groups Reader role for the engine's service
 /// account; without it the lookup fails and the caller gets no groups (fewer rights, never more).
@@ -673,7 +690,10 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
         "unexpected character in email"
     );
     let resp = reqwest::Client::new()
-        .get("https://cloudidentity.googleapis.com/v1/groups/-/memberships:searchTransitiveGroups")
+        .get(google_api(
+            "cloudidentity.googleapis.com",
+            "/v1/groups/-/memberships:searchTransitiveGroups",
+        ))
         .query(&[
             (
                 "query",
@@ -683,7 +703,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
             ),
             ("pageSize", "500".into()),
         ])
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(google_api_token()?)
         .send()
         .await?;
     let status = resp.status();

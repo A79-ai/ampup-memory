@@ -39,6 +39,7 @@ rand = "0.8"
 prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+p256 = { version = "0.13", features = ["jwk", "pem"] }
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3.27.0"
