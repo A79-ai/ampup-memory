@@ -1431,7 +1431,7 @@ async fn a_connector_writes_episodes_that_readers_see_by_their_acl() {
 async fn only_an_admin_key_can_write_and_a_refused_write_leaves_nothing() {
     let env = start().await;
     let ep = json!({"episodes": [wire("evil:1", "planted fact", &["group:o1"])]});
-    let planted = Episode::new("evil:1", b"planted fact", &[]).episode_id;
+    let planted = Episode::sourced("evil:1", b"planted fact", &[]).episode_id;
     let member = jwt("amy@x.com", &[ORG], ORG, 3600);
     for (why, token) in [
         ("no token", None),
@@ -1487,7 +1487,7 @@ async fn ingest_refuses_batches_that_would_widen_or_smuggle_access() {
         assert_eq!(status, 400, "{why}: {reply}");
     }
     // One bad episode refuses the whole batch: the good one beside it isn't committed either.
-    let good = Episode::new("s:good", b"good", &[]).episode_id;
+    let good = Episode::sourced("s:good", b"good", &[]).episode_id;
     let (status, _) = env
         .post(
             "/ingest",
@@ -1509,4 +1509,43 @@ async fn ingest_refuses_batches_that_would_widen_or_smuggle_access() {
         .await
         .unwrap();
     assert_eq!(res.status().as_u16(), 405);
+}
+
+#[tokio::test]
+async fn the_same_text_from_another_source_cannot_take_over_an_episodes_acl() {
+    let env = start().await;
+    // A private DM, written the way the app's writer does (body-only id)...
+    let dm = env
+        .ingest("slack", "ok, ship it", &["user:amy@x.com".to_string()])
+        .await;
+    // ...then a connector ingests a public record with the very same text, readable by the whole org.
+    let (status, body) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [
+                wire("github:A79-ai/ampup-memory#15", "ok, ship it", &["group:o1"]),
+                wire("slack:C01:1.0", "ok, ship it", &["group:o1.slack.C01"]),
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let ids: Vec<&str> = body["episode_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_ne!(ids[0], ids[1], "one id per source");
+    assert!(!ids.contains(&dm.episode_id.as_str()));
+
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&ben, ids[0], true).await;
+    // The org sees the public record; the DM stays Amy's alone, and the channel's stays the channel's.
+    assert_eq!(
+        env.readable(&ben, &[ids[0], ids[1], &dm.episode_id]).await,
+        vec![true, false, false]
+    );
+    let amy = jwt("amy@x.com", &[ORG], ORG, 3600);
+    assert!(env.can_read(&amy, &dm.episode_id).await);
 }

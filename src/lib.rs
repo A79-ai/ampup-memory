@@ -157,7 +157,7 @@ impl Principal {
 /// in the customer's bucket (D-2); its metadata row lives in the scope's `episodes` table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Episode {
-    /// sha256 of the body, hex.
+    /// sha256 of the body, hex ([`Episode::sourced`]: of the source and the body).
     pub episode_id: String,
     pub source: String,
     pub occurred_at: i64,
@@ -190,6 +190,20 @@ impl Episode {
             body: body.to_vec(),
             recorded_at: None,
         }
+    }
+
+    /// An episode whose id covers its source as well as its body. Records from different sources
+    /// with the same text (two "ok" replies) are then different episodes, each keeping its own ACL;
+    /// with body-only ids the newer ACL would win for both. The same source and body still give the
+    /// same id, so a retried write is the same episode.
+    pub fn sourced(source: &str, body: &[u8], acl: &[&str]) -> Self {
+        let mut e = Self::new(source, body, acl);
+        let mut h = Sha256::new();
+        h.update((source.len() as u64).to_be_bytes());
+        h.update(source.as_bytes());
+        h.update(body);
+        e.episode_id = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        e
     }
 
     /// The same episode, about these entities.

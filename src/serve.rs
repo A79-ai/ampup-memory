@@ -512,8 +512,9 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 
 /// `/ingest` (public port, an admin API key): a connector writes source records as episodes. Body:
 /// `{"episodes": [{"source", "occurred_at" (micros), "acl": [...], "about"?: [...], "index_text"?, "body"}]}`,
-/// at most 500. All of them commit together, to the served scope, or none do. Episode ids are content
-/// hashes, so a retried batch commits the same episodes again and readers see each once. Answers
+/// at most 500. All of them commit together, to the served scope, or none do. Episode ids hash the source
+/// and the body ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see
+/// each once, while the same text from two sources stays two episodes with their own ACLs. Answers
 /// `{"committed": n, "episode_ids": [...]}` in request order.
 async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
     let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
@@ -560,7 +561,8 @@ async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Valu
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
         }
-        let mut ep = Episode::new(source, text.as_bytes(), &[]);
+        // Ids cover the source: one source's record can never take over another's ACL.
+        let mut ep = Episode::sourced(source, text.as_bytes(), &[]);
         ep.occurred_at = occurred_at;
         ep.acl = acl;
         ep.about = strings(&e["about"], "about", i)?;
