@@ -185,7 +185,7 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 12] = [
+const ROUTES: [&str; 13] = [
     "/search",
     "/query",
     "/episode",
@@ -198,6 +198,7 @@ const ROUTES: [&str; 12] = [
     "/acl_roles",
     "/whoami",
     "/metrics",
+    "/browse",
 ];
 
 /// A request path as it may be stored: one of the server's routes, never the caller's own text.

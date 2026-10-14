@@ -5,6 +5,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod browse;
 pub mod extract;
 pub mod harness;
 pub mod metrics;

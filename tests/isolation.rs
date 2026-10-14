@@ -613,6 +613,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     &mine_memory,
                 ),
                 ("/episode", json!({"calls": all_ids}), &mine_memory),
+                // The memory UI's tree: every scope's facts are on entities `deal:<tag>`.
+                (
+                    "/browse",
+                    json!({"op": "ls", "path": ["entities", "deal"]}),
+                    &mine_facts,
+                ),
             ];
             for (path, body, want) in http {
                 let (status, answer) = post(&format!("{s}{path}{sel}"), &c.bearer, &body).await;
@@ -624,6 +630,24 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 assert_clean(&what(path), &answer, &foreign, &asked);
                 assert_eq!(status, want_status, "{}: {answer}", what(path));
                 assert_sees(&what(path), &answer, want);
+                checked += 1;
+            }
+            // `/browse` reads each episode by id: its own scope's, and 404 for every other (403 when refused).
+            for (id, home, tag) in &tags.episodes {
+                let own = reads.is_some_and(|s| &s.to_string() == home);
+                let req = json!({"op": "episode", "id": id});
+                let (status, answer) = post(&format!("{s}/browse{sel}"), &c.bearer, &req).await;
+                let w = what("/browse episode");
+                assert_clean(&w, &answer, &foreign, &[]);
+                let want = match (reads.is_some(), own) {
+                    (false, _) => 403,
+                    (true, true) => 200,
+                    (true, false) => 404,
+                };
+                assert_eq!(status, want, "{w} {id}: {answer}");
+                if own {
+                    assert_sees(&w, &answer, std::slice::from_ref(tag));
+                }
                 checked += 1;
             }
 
