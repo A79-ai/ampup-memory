@@ -18,9 +18,11 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::auth;
 use crate::people::team;
 use crate::{Episode, MAIN, Principal, Scope, Store, platform, query, search};
+use crate::{audit, auth, metrics};
+
+pub mod ratelimit;
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -79,6 +81,122 @@ struct State {
     served: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
     /// Orgs' identity providers and service keys as last read from the directory, and when.
     providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
+    /// Seals orgs' provider client secrets for the directory, and opens them (`MEMSTORE_SECRET_KEY`).
+    secret_key: Option<auth::secret::SecretKey>,
+    /// Where `env:` client secrets are looked up: the process environment unless the embedder gave one.
+    secret_env: Option<HashMap<String, String>>,
+    /// Sign-ins, refusals and key use, buffered until they are written (`crate::audit`).
+    audit: Arc<audit::Recorder>,
+    /// Service keys' last use as this server saw it, by sha256. Written to the catalog's usage table by
+    /// [`flush_key_uses`], at most once per key per [`KEY_USE_FLUSH`]: never one write per request.
+    key_uses: std::sync::Mutex<HashMap<String, KeyUse>>,
+    /// Wakes [`flush_key_uses`]: a key has a use that is due to be written.
+    key_use_due: tokio::sync::Notify,
+    /// `/metrics` (`crate::metrics`).
+    metrics: Arc<metrics::Metrics>,
+    /// Per-key and per-person token buckets (`MEMSTORE_RATE_LIMIT`), this replica's own.
+    limiter: ratelimit::Limiter,
+    /// When the last index update that brought every served scope up to date started.
+    index_ok: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    started: std::time::Instant,
+}
+
+/// A service key's last use, as one server saw it.
+struct KeyUse {
+    org: String,
+    name: String,
+    /// µs since the epoch.
+    seen: i64,
+    /// The last `seen` written to the usage table, and when.
+    flushed: Option<(i64, std::time::Instant)>,
+}
+
+/// A key's use is written at most this often: `apikey list` says when a key was last used to within
+/// this (exactly, when it asks the server that saw it).
+const KEY_USE_FLUSH: Duration = Duration::from_secs(3600);
+
+impl KeyUse {
+    fn due(&self) -> bool {
+        match self.flushed {
+            None => true,
+            Some((at, when)) => self.seen > at && when.elapsed() >= KEY_USE_FLUSH,
+        }
+    }
+}
+
+impl State {
+    /// A service key authenticated: note it, and wake the flusher if its use is due to be written.
+    fn key_used(&self, k: &auth::OrgKey) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        let mut uses = self.key_uses.lock().unwrap();
+        let u = uses.entry(k.sha256.clone()).or_insert_with(|| KeyUse {
+            org: k.org.clone(),
+            name: k.name.clone(),
+            seen: 0,
+            flushed: None,
+        });
+        u.seen = u.seen.max(now);
+        if u.due() {
+            self.key_use_due.notify_one();
+        }
+    }
+
+    /// When each key was last used: the usage table, overlaid with what this server saw since.
+    async fn key_usage(&self, store: &Store) -> HashMap<String, i64> {
+        let mut usage = store.key_usage().await.unwrap_or_else(|e| {
+            eprintln!("key usage unavailable: {e:#}");
+            HashMap::new()
+        });
+        for (sha, u) in self.key_uses.lock().unwrap().iter() {
+            let e = usage.entry(sha.clone()).or_default();
+            *e = (*e).max(u.seen);
+        }
+        usage
+    }
+}
+
+/// Write keys' due uses to the usage table, all of them in one append, whenever [`State::key_used`] says
+/// one is due. A failed write is retried a minute later.
+async fn flush_key_uses(state: Arc<State>) {
+    loop {
+        state.key_use_due.notified().await;
+        let due: Vec<(String, String, String, i64)> = {
+            let mut uses = state.key_uses.lock().unwrap();
+            uses.iter_mut()
+                .filter(|(_, u)| u.due())
+                .map(|(sha, u)| {
+                    u.flushed = Some((u.seen, std::time::Instant::now()));
+                    (sha.clone(), u.org.clone(), u.name.clone(), u.seen)
+                })
+                .collect()
+        };
+        let store = state.store.read().unwrap().clone();
+        if let Err(e) = store.append_key_usage(&due).await {
+            eprintln!("key usage not recorded (retrying in a minute): {e:#}");
+            {
+                let mut uses = state.key_uses.lock().unwrap();
+                for (sha, ..) in &due {
+                    if let Some(u) = uses.get_mut(sha) {
+                        u.flushed = None;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            state.key_use_due.notify_one();
+        }
+    }
+}
+
+impl State {
+    /// An `env:` client secret's variable, as this server sees it.
+    fn secret_var(&self, name: &str) -> Option<String> {
+        match &self.secret_env {
+            Some(m) => m.get(name).cloned(),
+            None => auth::secret::process_env(name),
+        }
+    }
 }
 
 /// What the directory says about signing in: orgs' identity providers and their service keys.
@@ -86,6 +204,8 @@ struct State {
 struct DirectoryAuth {
     providers: Vec<auth::OrgProvider>,
     keys: Vec<auth::OrgKey>,
+    /// sha256 of keys revoked from the directory: a file key among them stays refused.
+    retired: std::collections::BTreeSet<String>,
 }
 
 /// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
@@ -105,6 +225,7 @@ impl State {
     }
 }
 
+// A handful per server, built once at start: the size gap between variants costs nothing.
 #[allow(clippy::large_enum_variant)]
 enum Identity {
     Fixed,
@@ -138,6 +259,21 @@ pub struct Options {
     pub team_csv: Option<std::path::PathBuf>,
     /// The caller-identity sources, as `MEMSTORE_CALLER_IDENTITY` names them (that variable otherwise).
     pub identity: Option<String>,
+    /// The key orgs' provider client secrets are sealed with (`MEMSTORE_SECRET_KEY` otherwise).
+    pub secret_key: Option<auth::secret::SecretKey>,
+    /// The environment `env:MEMSTORE_IDP_SECRET_…` client secrets are read from (the process's otherwise).
+    pub secret_env: Option<HashMap<String, String>>,
+    /// How often buffered audit events are written (`MEMSTORE_AUDIT_FLUSH_SECS` otherwise).
+    pub audit_flush: Option<Duration>,
+    /// Stop serving when notified (as on SIGTERM or Ctrl-C otherwise), writing buffered audit events first.
+    pub shutdown: Option<Arc<tokio::sync::Notify>>,
+    /// The port `/metrics` is served on to anyone who reaches it (`MEMSTORE_METRICS_PORT` otherwise;
+    /// neither: `/metrics` is on the public port, to the operator's admin key only).
+    pub metrics_port: Option<u16>,
+    /// The per-key and per-person rate limit (`MEMSTORE_RATE_LIMIT` otherwise), e.g. `60/min:120`.
+    pub rate_limit: Option<String>,
+    /// Ingest keys' rate limit (`MEMSTORE_INGEST_RATE_LIMIT` otherwise).
+    pub ingest_rate_limit: Option<String>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -151,6 +287,10 @@ pub async fn serve_with(
     options: Options,
 ) -> Result<()> {
     let catalog = options.catalog;
+    let secret_key = match options.secret_key {
+        Some(k) => Some(k),
+        None => auth::secret::SecretKey::from_env()?,
+    };
     let store = Store::new(match &catalog {
         Some(c) => c.clone(),
         None => platform::catalog_from_env().await?,
@@ -197,6 +337,21 @@ pub async fn serve_with(
         !snowflake_callers || std::env::var("MEMSTORE_FN_PORT").is_err() || fn_secret.is_some(),
         "MEMSTORE_FN_PORT needs MEMSTORE_FN_SECRET (16+ chars)"
     );
+    let limiter = ratelimit::Limiter::configured(options.rate_limit, options.ingest_rate_limit)?;
+    let metrics = Arc::new(metrics::Metrics::new());
+    metrics.register_dir(store.directory_metrics());
+    let recorder = audit::Recorder::new();
+    metrics.register_audit(recorder.metrics());
+    let metrics_port = match options.metrics_port {
+        Some(p) => Some(p),
+        None => match std::env::var("MEMSTORE_METRICS_PORT") {
+            Ok(p) => Some(
+                p.parse()
+                    .context("MEMSTORE_METRICS_PORT is a port number")?,
+            ),
+            Err(_) => None,
+        },
+    };
     let state = Arc::new(State {
         store: RwLock::new(Arc::new(store)),
         scope,
@@ -215,7 +370,32 @@ pub async fn serve_with(
             || std::env::var("MEMSTORE_DIRECTORY").is_ok_and(|v| v == "required"),
         served: Default::default(),
         providers: Default::default(),
+        secret_key,
+        secret_env: options.secret_env,
+        audit: recorder,
+        key_uses: Default::default(),
+        key_use_due: Default::default(),
+        metrics,
+        limiter,
+        index_ok: Default::default(),
+        started: std::time::Instant::now(),
     });
+    // Audit events are written in batches, never per request.
+    let writer = state.clone();
+    tokio::spawn(state.audit.clone().flush_every(
+        options.audit_flush.unwrap_or_else(audit::flush_interval),
+        move || writer.store.read().unwrap().clone(),
+    ));
+    if let Some(auth) = state.token_auth() {
+        let (keys, admins) = auth.key_counts();
+        if keys > admins {
+            eprintln!(
+                "deprecated: {} API keys come from a keys file (MEMSTORE_API_KEYS); move them into the directory with `memstore apikey import --org <org> --from <file>` (admin keys stay in the file)",
+                keys - admins
+            );
+        }
+    }
+    tokio::spawn(flush_key_uses(state.clone()));
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -231,6 +411,39 @@ pub async fn serve_with(
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
     // Snowflake's service-function ingress (a non-public SPCS endpoint sets MEMSTORE_SERVE_BIND).
     let bind = std::env::var("MEMSTORE_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    if let Some(port) = metrics_port {
+        // Only `/metrics`, to whoever reaches the port: keep it off the public network (a pod port the
+        // scraper reaches, not the load balancer's). Bound like the public port (`MEMSTORE_SERVE_BIND`).
+        let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
+        eprintln!("metrics on {bind}:{port}/metrics");
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((conn, _)) = listener.accept().await else {
+                    continue;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let state = state.clone();
+                        async move {
+                            Ok::<_, hyper::Error>(if req.uri().path() == "/metrics" {
+                                metrics_reply(&state)
+                            } else {
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()
+                            })
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(conn), svc)
+                        .await;
+                });
+            }
+        });
+    }
     if let Some(fn_port) = std::env::var("MEMSTORE_FN_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -242,7 +455,48 @@ pub async fn serve_with(
             }
         });
     }
-    listen(state, &bind, port, false).await
+    let stop = async {
+        match options.shutdown {
+            Some(n) => n.notified().await,
+            None => shutdown_signal().await,
+        }
+    };
+    tokio::select! {
+        r = listen(state.clone(), &bind, port, false) => r?,
+        _ = stop => eprintln!("shutting down"),
+    }
+    let store = state.store.read().unwrap().clone();
+    // Bounded: a catalog that doesn't answer doesn't keep the process from stopping.
+    match tokio::time::timeout(Duration::from_secs(10), state.audit.flush(&store)).await {
+        Ok(Ok(n)) => eprintln!("audit: wrote {n} buffered events"),
+        Ok(Err(e)) => eprintln!("audit: buffered events lost at shutdown: {e:#}"),
+        Err(_) => eprintln!("audit: buffered events lost at shutdown: the catalog took over 10s"),
+    }
+    Ok(())
+}
+
+/// SIGTERM (how Cloud Run and Kubernetes stop a container) or Ctrl-C.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => return std::future::pending().await,
+            };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c().await
+}
+
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await
+    }
 }
 
 async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Result<()> {
@@ -260,7 +514,22 @@ async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Res
         let (conn, _) = listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
-            let svc = hyper::service::service_fn(move |req| handle(state.clone(), req, internal));
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let state = state.clone();
+                async move {
+                    // Counted by route template and status: never the caller's own path.
+                    let route = audit::route(req.uri().path());
+                    let r = handle(state.clone(), req, internal).await;
+                    if let Ok(r) = &r {
+                        state
+                            .metrics
+                            .requests
+                            .with_label_values(&[route, r.status().as_str()])
+                            .inc();
+                    }
+                    r
+                }
+            });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(conn), svc)
                 .await;
@@ -346,8 +615,43 @@ async fn request_principal(
         Identity::Token(auth) => {
             // Orgs' own providers and keys live in the directory: read it only for a token that may be
             // theirs. A key the deployment's own keys don't know may be an org's.
-            let c = if token.starts_with(auth::KEY_PREFIX) && auth.key_caller(token).is_none() {
-                auth::org_key_caller(token, &directory_auth(state).await?.keys)?
+            // The directory is where keys live. A file key it imported, checked against the file key
+            // itself, is the directory's key from then on, even where a keys file still lists it, and
+            // once revoked there stays revoked. No other directory key ever takes a file key's place,
+            // whatever hash it was given; an admin file key is the file's alone.
+            let file_key = match token.starts_with(auth::KEY_PREFIX) {
+                true => Some(auth.key_caller(token)),
+                false => None,
+            };
+            // Set when the request runs as a (non-admin) file key: the sha256 it proves holding.
+            let mut as_file_key = None;
+            let c = if let Some(file_key) = file_key
+                && file_key.as_ref().is_none_or(|k| !k.admin)
+            {
+                let d = directory_auth(state).await?;
+                match file_key {
+                    Some(f) => {
+                        let mine: Vec<auth::OrgKey> = d
+                            .keys
+                            .iter()
+                            .filter(|k| k.replaces_file_key && k.sha256 == f.sha256)
+                            .cloned()
+                            .collect();
+                        if mine.is_empty() {
+                            anyhow::ensure!(
+                                !d.retired.contains(&f.sha256),
+                                "api key {} was revoked from the directory",
+                                f.id
+                            );
+                            as_file_key = Some(f.sha256.clone());
+                            auth.authenticate(token).await?
+                        } else {
+                            // Expired or not, the imported key decides: never its file twin.
+                            auth::org_key_caller(token, &mine)?
+                        }
+                    }
+                    None => auth::org_key_caller(token, &d.keys)?,
+                }
             } else {
                 let providers = if auth.wants_org_providers(token) {
                     directory_auth(state).await?.providers
@@ -357,12 +661,16 @@ async fn request_principal(
                 auth.authenticate_any(token, &providers).await?
             };
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+            if let Some(k) = &c.key {
+                state.key_used(k);
+            }
             let via = SignIn {
                 person: c.person,
                 orgs: c.orgs,
                 groups: c.idp_groups,
                 verified_email: c.email_verified,
                 key: c.key,
+                file_key: as_file_key,
             };
             let who = if c.person || via.key.is_some() {
                 // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
@@ -400,8 +708,12 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
     {
         return Ok(d.clone());
     }
+    // Read now (with any request already reading it): what this server's fold says right now, so a key
+    // revoked through another server stops working here within the TTL, not the TTL and the fold's age.
+    let asked = std::time::Instant::now();
     let store = state.store.read().unwrap().clone();
-    let dir = crate::people::directory::Directory::load(&store).await?;
+    let folded = store.directory_loaded_after(Some(asked)).await?;
+    let dir = &folded.dir;
     let keys = dir
         .orgs
         .iter()
@@ -410,9 +722,10 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
                 org: org.clone(),
                 name: name.clone(),
                 team: k.team.clone(),
-                writer: k.role == crate::people::directory::KeyRole::Writer,
+                role: k.role,
                 expires_at: k.expires_at,
                 sha256: k.sha256.clone(),
+                replaces_file_key: k.verified_import,
             })
         })
         .collect();
@@ -428,7 +741,11 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
             })
         })
         .collect();
-    let d = DirectoryAuth { providers, keys };
+    let d = DirectoryAuth {
+        providers,
+        keys,
+        retired: dir.retired_keys.clone(),
+    };
     *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
     Ok(d)
 }
@@ -558,6 +875,8 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
 pub struct Check {
     pub what: String,
     pub ok: bool,
+    /// Works, but should change (it doesn't fail the check).
+    pub warn: bool,
     pub detail: String,
 }
 
@@ -566,10 +885,13 @@ pub struct Check {
 /// user is refused.
 pub async fn identity_check() -> Vec<Check> {
     let mut out = Vec::new();
+    // Non-admin keys in a keys file: they belong in the directory now.
+    let mut file_keys: Option<String> = None;
     let mut check = |what: &str, r: Result<String>| {
         out.push(Check {
             what: what.to_string(),
             ok: r.is_ok(),
+            warn: false,
             detail: r.unwrap_or_else(|e| format!("{e:#}")),
         });
     };
@@ -653,6 +975,12 @@ pub async fn identity_check() -> Vec<Check> {
                 Err(e) => check("token auth", Err(e)),
                 Ok(auth) => {
                     let (keys, admins) = auth.key_counts();
+                    if let Some(p) = var("MEMSTORE_API_KEYS").filter(|_| keys > admins) {
+                        file_keys = Some(format!(
+                            "{p} holds {} non-admin keys: keys files are deprecated, move them into the directory with `memstore apikey import --org <org> --from {p}`",
+                            keys - admins
+                        ));
+                    }
                     check(
                         "MEMSTORE_API_KEYS",
                         match var("MEMSTORE_API_KEYS") {
@@ -707,6 +1035,123 @@ pub async fn identity_check() -> Vec<Check> {
             Err(anyhow::anyhow!("unknown MEMSTORE_CALLER_IDENTITY {other}")),
         ),
     }
+    }
+    if let Some(detail) = file_keys {
+        out.push(Check {
+            what: "file keys".into(),
+            ok: true,
+            warn: true,
+            detail,
+        });
+    }
+    out.extend(secrets_check().await);
+    out
+}
+
+/// Orgs' provider client secrets as the directory keeps them: each must open (or be in the environment)
+/// here, and none may be in plain text. Only with a catalog configured (`MEMSTORE_PLATFORM`).
+async fn secrets_check() -> Vec<Check> {
+    use auth::secret::{KEY_ENV, SecretKey};
+    let mut out = Vec::new();
+    let key = SecretKey::from_env();
+    if std::env::var(KEY_ENV).is_ok_and(|v| !v.is_empty()) || key.is_err() {
+        out.push(Check {
+            what: KEY_ENV.into(),
+            ok: key.is_ok(),
+            warn: false,
+            detail: match &key {
+                Ok(_) => "set: orgs' client secrets are sealed with it".into(),
+                Err(e) => format!("{e:#}"),
+            },
+        });
+    }
+    if std::env::var("MEMSTORE_PLATFORM").is_err() {
+        return out;
+    }
+    let dir = match platform::catalog_from_env().await {
+        Ok(c) => crate::people::directory::Directory::load(&Store::new(c)).await,
+        Err(e) => Err(e),
+    };
+    match platform::catalog_from_env().await {
+        Ok(c) => out.push(match Store::new(c).check_directory().await {
+            Ok(r) => Check {
+                what: "directory snapshot".into(),
+                ok: r.problems.is_empty(),
+                warn: false,
+                detail: match (&r.snapshot, r.problems.is_empty()) {
+                    (None, _) => format!("none yet: loading replays the log's {} changes", r.events),
+                    (Some((n, _)), true) => format!(
+                        "covers {n} of the log's {} changes, and loads to what replaying the log does",
+                        r.events
+                    ),
+                    (Some(_), false) => r.problems.join("; "),
+                },
+            },
+            Err(e) => Check {
+                what: "directory snapshot".into(),
+                ok: false,
+                warn: false,
+                detail: format!("{e:#}"),
+            },
+        }),
+        Err(e) => out.push(Check {
+            what: "directory snapshot".into(),
+            ok: false,
+            warn: false,
+            detail: format!("{e:#}"),
+        }),
+    }
+    match dir {
+        Ok(d) => out.extend(directory_secrets_check(
+            &d,
+            key.ok().flatten().as_ref(),
+            &auth::secret::process_env,
+        )),
+        Err(e) => out.push(Check {
+            what: "directory".into(),
+            ok: false,
+            warn: false,
+            detail: format!("{e:#}"),
+        }),
+    }
+    out
+}
+
+/// One check per org whose provider has a client secret: it is a reference this server resolves (a
+/// sealed secret that opens with `key`, or an `env:MEMSTORE_IDP_SECRET_…` set here), never plain text in the directory.
+pub fn directory_secrets_check(
+    dir: &crate::people::directory::Directory,
+    key: Option<&auth::secret::SecretKey>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Check> {
+    use auth::secret::{ENV_PREFIX, KEY_ENV, Stored, resolve, stored};
+    let mut out = Vec::new();
+    for (org, o) in &dir.orgs {
+        let Some(s) = o.provider.as_ref().and_then(|p| p.client_secret.as_deref()) else {
+            continue;
+        };
+        let r = match stored(s) {
+            Stored::Plain => Err(anyhow::anyhow!(
+                "stored in plain text in the directory, where anyone who can read the bucket reads it: \
+                 run `memstore auth setup --org {org} ...` again with the secret (sealed with {KEY_ENV}) \
+                 or --client-secret env:{ENV_PREFIX}<NAME>"
+            )),
+            // A name outside the prefix is refused here as it is when signing in: rerun `auth setup`.
+            Stored::Env(n) => resolve(org, s, None, env)
+                .map(|_| format!("env:{n}, set here"))
+                .map_err(|e| {
+                    anyhow::anyhow!("{e:#}: run `memstore auth setup --org {org} ...` again")
+                }),
+            Stored::Sealed(_) => {
+                resolve(org, s, key, env).map(|_| format!("sealed; opens with {KEY_ENV}"))
+            }
+        };
+        out.push(Check {
+            what: format!("{org} client secret"),
+            ok: r.is_ok(),
+            warn: false,
+            detail: r.unwrap_or_else(|e| format!("{e:#}")),
+        });
     }
     out
 }
@@ -1087,17 +1532,24 @@ async fn refresh(state: &State) -> Result<()> {
     // A fresh catalog (and with it fresh catalog and storage tokens, which expire after about an
     // hour) goes in at once, every refresh. The index update follows in the background, one at a
     // time: a long first build must not hold back the credentials.
-    let store = Arc::new(Store::new(match &state.catalog {
-        Some(c) => c.clone(),
-        None => platform::catalog_from_env().await?,
-    }));
+    let previous = state.store.read().unwrap().clone();
+    let store = Arc::new(
+        Store::new(match &state.catalog {
+            Some(c) => c.clone(),
+            None => platform::catalog_from_env().await?,
+        })
+        .sharing_directory(&previous),
+    );
     *state.store.write().unwrap() = store.clone();
     static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let mut scopes = vec![state.scope.clone()];
         scopes.extend(state.served.lock().unwrap().iter().cloned());
         scopes.dedup();
+        let (index_ok, metrics) = (state.index_ok.clone(), state.metrics.clone());
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut all = true;
             for scope in scopes {
                 let r = async {
                     search::update(&store, &scope).await?;
@@ -1105,10 +1557,15 @@ async fn refresh(state: &State) -> Result<()> {
                 }
                 .await;
                 if let Err(e) = r {
+                    all = false;
+                    metrics.index_failures.inc();
                     eprintln!(
                         "index update of {scope} failed (search keeps the previous index): {e:#}"
                     );
                 }
+            }
+            if all {
+                *index_ok.lock().unwrap() = Some(started);
             }
             INDEXING.store(false, std::sync::atomic::Ordering::Release);
         });
@@ -1161,6 +1618,17 @@ async fn handle(
         }
         r
     };
+    // Every 401 and 403 goes to the audit log: the caller (`-`: no credential proved who), the route (never
+    // the caller's text), the status and a reason code. An org's only when the caller belongs to it.
+    let route = audit::route(&path);
+    let refused = |org: Option<&str>, actor: &str, status: u16, why: audit::Reason| {
+        state
+            .metrics
+            .refusals
+            .with_label_values(&[why.code()])
+            .inc();
+        state.audit.refusal(org, actor, route, status, why)
+    };
     // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
     // don't. Refuse any Origin that isn't explicitly allowed.
     if let Some(origin) = req
@@ -1173,6 +1641,7 @@ async fn handle(
             .split(',')
             .any(|a| !a.is_empty() && a.trim() == origin)
         {
+            refused(None, "-", 403, audit::Reason::Origin);
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": "origin not allowed"}),
@@ -1229,6 +1698,21 @@ async fn handle(
             }
             Err(e) => {
                 eprintln!("whoami refused: {e:#}");
+                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+            }
+        });
+    }
+    if !internal && path == "/metrics" {
+        let (_, token) = state.pick(req.headers());
+        return Ok(match require_admin(&state, token.as_deref()).await {
+            Ok(_) => metrics_reply(&state),
+            Err(e) => {
+                eprintln!("metrics refused: {e:#}");
+                let why = match token {
+                    None => audit::Reason::NoCredential,
+                    Some(_) => audit::Reason::of_401(&e.to_string()),
+                };
+                refused(None, "-", 401, why);
                 reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
             }
         });
@@ -1318,6 +1802,7 @@ async fn handle(
     if acl_feed {
         if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
+            refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
             return Ok(reply(
                 StatusCode::UNAUTHORIZED,
                 json!({"error": "unauthorized"}),
@@ -1343,6 +1828,7 @@ async fn handle(
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
                     None => {
                         eprintln!("team csv refused: {e:#}");
+                        refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                         reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                     }
                 },
@@ -1355,6 +1841,7 @@ async fn handle(
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => {
                     eprintln!("closure refused: {e:#}");
+                    refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                     reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                 }
             },
@@ -1378,6 +1865,7 @@ async fn handle(
             .and_then(|v| v["sessionUser"].as_str().map(String::from));
         let Some(source) = source else {
             eprintln!("refused {path} (header user {user}): no caller credential");
+            refused(None, "-", 401, audit::Reason::NoCredential);
             return Ok(unauthorized("unauthorized"));
         };
         match request_principal(
@@ -1391,6 +1879,7 @@ async fn handle(
             Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
+                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                 return Ok(unauthorized("unauthorized"));
             }
         }
@@ -1399,15 +1888,70 @@ async fn handle(
         Some(a) => (Some(a.who), a.via, a.admin),
         None => (None, SignIn::default(), false),
     };
+    // Each key and each person has a bucket, keyed by what authenticated them (a key's hash, the
+    // verified identity), never by anything the request merely says.
+    if let Some(w) = &who
+        && let Some((class, id)) = limit_key(&state, w, &via, superuser)
+        && let Err(wait) = state.limiter.take(class, &id)
+    {
+        let org = via.key.as_ref().map(|k| k.org.clone());
+        let org = match org {
+            Some(o) => Some(o),
+            None => member_org(&state, Some(w), &via, sel_org.as_deref()).await,
+        };
+        refused(org.as_deref(), w.user(), 429, audit::Reason::RateLimited);
+        state
+            .metrics
+            .rate_limited
+            .with_label_values(&[class.as_str()])
+            .inc();
+        let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+        let mut r = reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": "rate limited", "retry_after_secs": secs}),
+        );
+        r.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            secs.to_string().parse().unwrap(),
+        );
+        return Ok(r);
+    }
     if admin {
         let who = who.expect("public port");
+        // An `/admin` request is about the org it names (else the one selected): the audit's only if the
+        // caller belongs to it.
+        let req = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        let named = req["org"].as_str().map(String::from);
+        let org = named.as_deref().or(sel_org.as_deref());
         return Ok(
             match directory_change(&state, &who, &via, superuser, &body).await {
-                Ok(v) => reply(StatusCode::OK, v),
+                Ok(v) => {
+                    if via.person
+                        && let Some(o) = member_org(&state, Some(&who), &via, org).await
+                    {
+                        state.audit.signin(Some(&o), who.user(), provider_of(&via));
+                    }
+                    reply(StatusCode::OK, v)
+                }
                 Err(e) => {
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
-                        Some(r) => reply(StatusCode::FORBIDDEN, json!({"error": r.0})),
+                        Some(r) => {
+                            let why = if via.key.is_some()
+                                || (via.file_key.is_some() && req["op"] == "audit")
+                            {
+                                audit::Reason::ServiceKeyAdmin
+                            } else if req["op"] == "audit" && req["operator"] == true {
+                                audit::Reason::OperatorOnly
+                            } else if req["op"] == "audit" {
+                                audit::Reason::AuditDenied
+                            } else {
+                                audit::Reason::AdminDenied
+                            };
+                            let mine = member_org(&state, Some(&who), &via, org).await;
+                            refused(mine.as_deref(), who.user(), 403, why);
+                            reply(StatusCode::FORBIDDEN, json!({"error": r.0}))
+                        }
                         None => reply(
                             StatusCode::BAD_REQUEST,
                             json!({"error": "bad request or change failed"}),
@@ -1422,6 +1966,14 @@ async fn handle(
         None => Ok(state.scope.clone()),
         Some(w) => select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await,
     };
+    // The directory resolved the scope, so a person is a member of its org.
+    if let (Some(w), Ok(s)) = (&who, &scope)
+        && via.person
+    {
+        state
+            .audit
+            .signin(s.org_name(), w.user(), provider_of(&via));
+    }
     if me {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -1429,11 +1981,15 @@ async fn handle(
         if let Err(e) = &dir {
             eprintln!("directory unavailable: {e:#}");
         }
+        // An ingest key learns who it is and where it writes, nothing about the org.
+        let reads = via.may_read();
         let memberships = dir
             .as_ref()
+            .ok()
+            .filter(|_| reads)
             .map_or(json!({}), |d| d.memberships(who.user(), &via));
         let profile = match (&dir, &scope) {
-            (Ok(d), Ok(s)) => json!(
+            (Ok(d), Ok(s)) if reads => json!(
                 s.org_name()
                     .and_then(|o| d.orgs.get(o))
                     .and_then(|o| o.profile.as_ref())
@@ -1455,6 +2011,14 @@ async fn handle(
         Ok(s) => s,
         Err(e) => {
             eprintln!("refused {path} for {user}: {e:#}");
+            let why = if e.to_string().contains("own identity provider") {
+                audit::Reason::ProviderRequired
+            } else {
+                audit::Reason::NotMember
+            };
+            let mine = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
+            let who = who.as_ref().map_or("-", |w| w.user());
+            refused(mine.as_deref(), who, 403, why);
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": e.to_string()}),
@@ -1477,11 +2041,38 @@ async fn handle(
         } else {
             Writes::No
         };
-        let writes = (writes, via.may_write());
-        return Ok(match mcp(&state, &scope, &who, writes, &body).await {
-            Some(v) => reply(StatusCode::OK, v),
-            None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
-        });
+        if let Some((org, key)) = key_caller(&state, &via, &scope)
+            && let Some((path, write)) = tool_call(&body)
+            && ((write && via.may_write() && writes != Writes::No) || (!write && via.may_read()))
+        {
+            state
+                .audit
+                .key_use(&org, &key, &scope.to_string(), path, write);
+            count_key_use(&state, &via, &org).await;
+        }
+        return Ok(
+            match mcp(&state, &scope, &who, (writes, &via), &body).await {
+                Some(v) => reply(StatusCode::OK, v),
+                None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
+            },
+        );
+    }
+    // `/search`, `/query` and `/episode` all read: an ingest key gets none of them.
+    if !via.may_read() {
+        let who = who.as_ref().map_or("-", |w| w.user());
+        eprintln!("refused {path} for {who}: an ingest key");
+        let mine = via.key.as_ref().map(|k| k.org.clone());
+        refused(mine.as_deref(), who, 403, audit::Reason::IngestRead);
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
+        ));
+    }
+    if let Some((org, key)) = key_caller(&state, &via, &scope) {
+        state
+            .audit
+            .key_use(&org, &key, &scope.to_string(), route, false);
+        count_key_use(&state, &via, &org).await;
     }
     let t0 = std::time::Instant::now();
     Ok(
@@ -1551,9 +2142,7 @@ fn selection(req: &Request<Incoming>) -> (Option<String>, Option<String>) {
 /// sign in with, plus the client id `memstore auth login` uses there. For an org with its own provider
 /// (`?org=`), that one. None when there is nowhere to sign in.
 async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Option<Value> {
-    let Some(auth) = state.token_auth() else {
-        return None;
-    };
+    let auth = state.token_auth()?;
     let meta =
         |issuer: &str, client_id: Option<String>, secret: Option<String>, org: Option<&str>| {
             json!({
@@ -1574,10 +2163,18 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {
                 if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
+                    // The directory holds a reference (env:MEMSTORE_IDP_SECRET_…) or the sealed secret, never the secret.
+                    let secret = p.client_secret.as_deref().and_then(|s| {
+                        auth::secret::resolve(o, s, state.secret_key.as_ref(), &|n| {
+                            state.secret_var(n)
+                        })
+                        .map_err(|e| eprintln!("org {o}'s client secret: {e:#}"))
+                        .ok()
+                    });
                     return Some(meta(
                         &p.issuer,
                         p.client_ids.first().cloned(),
-                        p.client_secret.clone(),
+                        secret,
                         Some(o),
                     ));
                 }
@@ -1594,6 +2191,59 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         var("MEMSTORE_OIDC_CLI_CLIENT_SECRET"),
         None,
     ))
+}
+
+/// How a person signed in, for the audit log.
+fn provider_of(via: &SignIn) -> audit::Provider {
+    match via.orgs {
+        Some(_) => audit::Provider::Org,
+        None => audit::Provider::Server,
+    }
+}
+
+/// The org a refusal (or an `/admin` sign-in) is recorded under: a key's own org; else `org`, if the
+/// caller is authenticated as belonging to it (a member, or signed in through its provider). Anyone
+/// else's goes under no org, so nobody writes into an org's audit from outside it.
+async fn member_org(
+    state: &State,
+    who: Option<&Principal>,
+    via: &SignIn,
+    org: Option<&str>,
+) -> Option<String> {
+    if let Some(k) = &via.key {
+        return Some(k.org.clone());
+    }
+    let (who, org) = (who?, org?);
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store)
+        .await
+        .ok()?;
+    dir.access(who.user(), via)
+        .contains_key(org)
+        .then(|| org.to_string())
+}
+
+/// A service key's org and audit id: a directory key (imported file keys included) is `key:<org>/<name>`
+/// in its org; a file key not in the directory is `file:<id>`, in the org of the memory it read.
+fn key_caller(state: &State, via: &SignIn, scope: &Scope) -> Option<(String, String)> {
+    if let Some(k) = &via.key {
+        return Some((k.org.clone(), k.user()));
+    }
+    let sha = via.file_key.as_deref()?;
+    let id = state.token_auth()?.file_key(sha)?.id;
+    Some((scope.org_name()?.to_string(), format!("file:{id}")))
+}
+
+/// The MCP tool call a request makes: the path it is recorded under (a tool the server doesn't offer is
+/// `/mcp other`, so the audit never holds a caller's text), and whether it writes.
+fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
+    let c: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    // Only a call with an id is answered (see `mcp`): a notification runs nothing.
+    if c["method"] != "tools/call" || c.get("id").is_none() {
+        return None;
+    }
+    let path = audit::mcp_path(c["params"]["name"].as_str().unwrap_or_default());
+    Some((path, path == "/mcp remember_memory"))
 }
 
 /// Whether a caller's memory is the directory's to decide (else they read the served scope).
@@ -1651,7 +2301,8 @@ async fn directory_change(
         );
         return Err(Refused(msg).into());
     }
-    let req: Value = serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
     let store = state.store.read().unwrap().clone();
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
@@ -1683,9 +2334,29 @@ async fn directory_change(
             json!({"changes": [format!("{org} memory uses schema {} v{}", schema.name, schema.version)]}),
         );
     }
+    if req["op"] == "snapshot" || req["op"] == "check_directory" {
+        // The whole directory: the operator's alone.
+        if !superuser {
+            let msg = format!(
+                "{} may not snapshot or check the directory (an admin key may)",
+                who.user()
+            );
+            return Err(Refused(msg).into());
+        }
+        if req["op"] == "snapshot" {
+            let snap = store.snapshot_directory(who.user()).await?;
+            return Ok(json!({"snapshot": {"events": snap.events, "at": snap.at}}));
+        }
+        let check = store.check_directory().await?;
+        let folded = store.directory().await?;
+        return Ok(json!({"check": check, "agrees": check.problems.is_empty(),
+                         "loaded": {"events": folded.events, "from_snapshot": folded.snapshot_events}}));
+    }
     if req["op"] == "show" {
         // An admin key sees every org; a person sees the orgs they belong to.
-        let dir = Directory::load(&store).await?;
+        let dir = Directory::load(&store)
+            .await?
+            .with_usage(&state.key_usage(&store).await);
         let access = dir.access(who.user(), via);
         let mine = |o: &str| superuser || access.contains_key(o);
         return Ok(match req["org"].as_str() {
@@ -1696,12 +2367,142 @@ async fn directory_change(
             }
         });
     }
-    let change: Change = serde_json::from_value(req.clone())
+    // A key's hash is computed here from the key, never taken from the client (see `Change::CreateKey`).
+    if req["op"] == "create_key" && req.get("sha256").is_some() {
+        let msg = "a new key's hash is computed by the server: send the key itself (`memstore apikey create`)";
+        return Err(Refused(msg.into()).into());
+    }
+    if req["op"] == "audit" && req["operator"] == true {
+        // The rows of no org (anonymous callers, outsiders): the operator's admin key alone. Not an org
+        // admin (these are other orgs' outsiders, and anyone's probes), not a key of any kind.
+        if !superuser || via.key.is_some() || via.file_key.is_some() || via.person {
+            return Err(Refused(format!(
+                "{} may not read the operator's audit (only the operator's admin key may)",
+                who.user()
+            ))
+            .into());
+        }
+        let (since, kind) = audit_window(&req)?;
+        if let Err(e) = state.audit.flush_for_read(&store).await {
+            eprintln!("audit: events not written yet (kept, retried): {e:#}");
+        }
+        let mut warnings = vec![];
+        if state.audit.failing() {
+            warnings
+                .push("this server's latest events aren't written yet (kept, retried)".to_string());
+        }
+        let (events, more) =
+            audit::collect_operator(&store, since, kind, state.audit.buffered()).await?;
+        warnings.extend(more);
+        let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
+        return Ok(json!({"org": null, "events": events, "warnings": warnings}));
+    }
+    if req["op"] == "audit" {
+        // An org's audit: its admins (signed in so they count there) and the operator, no one else. A file
+        // key is a service key too, whoever it acts as.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't read the org's audit",
+                who.user()
+            ))
+            .into());
+        }
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s audit (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let (since, kind) = audit_window(&req)?;
+        // This server writes its buffer (at most every few seconds); what is still buffered shows too.
+        let mut warnings = vec![];
+        if let Err(e) = state.audit.flush_for_read(&store).await {
+            eprintln!("audit: events not written yet (kept, retried): {e:#}");
+        }
+        if state.audit.failing() {
+            warnings
+                .push("this server's latest events aren't written yet (kept, retried)".to_string());
+        }
+        let buffered = state.audit.buffered();
+        let (events, more) = audit::collect(&store, org, since, kind, buffered).await?;
+        warnings.extend(more);
+        let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
+        return Ok(json!({"org": org, "events": events, "warnings": warnings}));
+    }
+    let mut change: Change = serde_json::from_value(req.clone())
         .map_err(|e| Refused(format!("not a directory change: {e}")))?;
+    // `apikey import --self`: the file key this request is made with, as this server holds it.
+    if let Change::ImportKeys {
+        keys,
+        self_import: true,
+        ..
+    } = &mut change
+    {
+        let held = via
+            .file_key
+            .as_deref()
+            .and_then(|sha| state.token_auth()?.file_key(sha));
+        let Some(h) = held else {
+            let msg = "--self imports the file key the request is made with: sign in with it (memstore auth login --api-key …)";
+            return Err(Refused(msg.into()).into());
+        };
+        *keys = vec![crate::people::directory::FileKey {
+            id: h.id,
+            sha256: h.sha256,
+            user: h.user,
+            groups: h.groups,
+            admin: h.admin,
+        }];
+    }
+    // A provider's client secret is sealed here, before anything is planned or stored: the directory
+    // never holds it in plain text.
+    crate::people::directory::seal_secrets(&mut change, state.secret_key.as_ref())?;
+    if let Change::SetProvider { provider, .. } = &change
+        && let Some(auth::secret::Stored::Env(n)) =
+            provider.client_secret.as_deref().map(auth::secret::stored)
+        && state.secret_var(n).is_none_or(|v| v.is_empty())
+    {
+        let msg = format!("the client secret is env:{n}, but {n} is not set on this server");
+        return Err(Refused(msg).into());
+    }
+    // An imported row must be the key this server holds under that sha256, if it holds one: nobody can
+    // pass off an operator's file key (an admin key above all) as a lesser one and so take it over.
+    let mut vouched = std::collections::BTreeSet::new();
+    // One key, one caller: a new key may not be one of this server's file keys.
+    if let (Change::CreateKey { key, .. }, Some(auth)) = (&change, state.token_auth())
+        && auth.file_key(&key.sha256()).is_some()
+    {
+        return Err(Refused("that key is already in use".into()).into());
+    }
+    if let (Change::ImportKeys { keys, .. }, Some(auth)) = (&change, state.token_auth()) {
+        use crate::people::directory::user_id;
+        for k in keys {
+            if let Some(held) = auth.file_key(&k.sha256) {
+                let same = held.id == k.id
+                    && user_id(&held.user) == user_id(&k.user)
+                    && held.groups == k.groups
+                    && held.admin == k.admin;
+                if !same {
+                    let msg = format!(
+                        "file key {} is not the key this server holds with that sha256 (that is {}, acting as {})",
+                        k.id, held.id, held.user
+                    );
+                    return Err(Refused(msg).into());
+                }
+                vouched.insert(k.sha256.to_ascii_lowercase());
+            }
+        }
+    }
     let actor = Actor {
         user: who.user().to_string(),
         superuser,
         via: via.clone(),
+        owner: false,
+        vouched_keys: vouched,
     };
     let dry_run = req["dry_run"] == true;
     if let (Change::SetProvider { provider, .. }, Some(auth)) = (&change, state.token_auth()) {
@@ -1732,6 +2533,91 @@ async fn directory_change(
     }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     Ok(json!({"changes": changes, "dry_run": dry_run}))
+}
+
+/// An audit read's window: since when (µs since the epoch; `since_secs` ago, a day by default) and
+/// which kind of event.
+fn audit_window(req: &Value) -> Result<(i64, Option<audit::Kind>)> {
+    use crate::people::directory::Refused;
+    let since_secs = match &req["since_secs"] {
+        Value::Null => 86_400,
+        v => v
+            .as_i64()
+            .filter(|s| *s >= 0)
+            .ok_or_else(|| Refused("since_secs is a number of seconds".into()))?,
+    };
+    let kind = match req["kind"].as_str() {
+        None => None,
+        Some(k) => Some(audit::Kind::parse(k).map_err(|e| Refused(e.to_string()))?),
+    };
+    let since = chrono::Utc::now().timestamp_micros() - since_secs.saturating_mul(1_000_000);
+    Ok((since, kind))
+}
+
+/// `/metrics` in the Prometheus text format.
+fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
+    let ok = *state.index_ok.lock().unwrap();
+    let since = ok.unwrap_or(state.started);
+    state.metrics.index_lag.set(since.elapsed().as_secs_f64());
+    Response::builder()
+        .header("content-type", "text/plain; version=0.0.4")
+        .body(Full::new(Bytes::from(state.metrics.render())))
+        .unwrap()
+}
+
+/// Whose bucket a request comes out of, and which limit holds it: a service key's own (by its hash), a
+/// file key's (by its hash), or a person's (by the identity verified). None: the operator's admin key
+/// (the deployment's own, which can change anything anyway), or a server that doesn't identify callers.
+fn limit_key(
+    state: &State,
+    who: &Principal,
+    via: &SignIn,
+    superuser: bool,
+) -> Option<(ratelimit::Class, String)> {
+    use crate::people::directory::KeyRole;
+    if state.fixed() || superuser {
+        return None;
+    }
+    if let Some(k) = &via.key {
+        let class = match k.role {
+            KeyRole::Ingest => ratelimit::Class::Ingest,
+            _ => ratelimit::Class::Default,
+        };
+        return Some((class, format!("key:{}", k.sha256)));
+    }
+    if let Some(sha) = &via.file_key {
+        return Some((ratelimit::Class::Default, format!("file:{sha}")));
+    }
+    // A person an org's own provider signed in is that provider's word only: its bucket is apart from
+    // the same name signed in elsewhere, so an org's provider can't drain someone else's bucket by
+    // minting tokens in their name. (Org names come from the directory.)
+    let via_org = via
+        .orgs
+        .as_ref()
+        .map(|o| format!(" via {}", o.iter().cloned().collect::<Vec<_>>().join(",")))
+        .unwrap_or_default();
+    Some((
+        ratelimit::Class::Default,
+        format!(
+            "user:{}{via_org}",
+            crate::people::directory::user_id(who.user())
+        ),
+    ))
+}
+
+/// A service key's use, counted by its org (only an org the directory holds; `-` otherwise) and role.
+async fn count_key_use(state: &State, via: &SignIn, org: &str) {
+    let role = via.key.as_ref().map_or("file", |k| k.role.as_str());
+    let store = state.store.read().unwrap().clone();
+    let known = match store.directory_loaded_after(None).await {
+        Ok(f) => f.dir.orgs.contains_key(org),
+        Err(_) => false,
+    };
+    state
+        .metrics
+        .key_uses
+        .with_label_values(&[if known { org } else { "-" }, role])
+        .inc();
 }
 
 /// Row-at-a-time functions over HTTP. `/query` takes a query (see `query`) and returns its answer;
@@ -1903,15 +2789,16 @@ enum Writes {
 }
 
 /// MCP over streamable HTTP, stateless: one JSON-RPC message in, one JSON response out (`None`
-/// for notifications). Same principal and limits as `/search`. `writes`: where `remember_memory` writes,
-/// and whether this caller may (a reader key may not).
+/// for notifications). Same principal and limits as `/search`. `writes`: where `remember_memory` writes;
+/// `via` says whether this caller may write (a reader key may not) and read (an ingest key may not).
 async fn mcp(
     state: &State,
     scope: &Scope,
     who: &Principal,
-    (writes, may_write): (Writes, bool),
+    (writes, via): (Writes, &SignIn),
     body: &[u8],
 ) -> Option<Value> {
+    let (may_read, may_write) = (via.may_read(), via.may_write());
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -1920,6 +2807,12 @@ async fn mcp(
     };
     let text = |t: String, is_error: bool| json!({"content": [{"type": "text", "text": t}], "isError": is_error});
     match req["method"].as_str().unwrap_or_default() {
+        "initialize" if !may_read => ok(json!({
+            "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "memstore", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Memory, write only: remember_memory adds text to it. This key reads nothing.",
+        })),
         "initialize" => {
             let mut instructions = "Memory: facts extracted from the organization's conversations, documents \
                 and systems, each citing its source episodes. query_memory filters typed entities (its \
@@ -1944,8 +2837,12 @@ async fn mcp(
         "ping" => ok(json!({})),
         "tools/list" => {
             let store = state.store.read().unwrap().clone();
-            let schema = store.schema(scope, MAIN).await.ok().flatten();
-            let mut tools = tools(schema.as_deref());
+            let mut tools = if may_read {
+                let schema = store.schema(scope, MAIN).await.ok().flatten();
+                tools(schema.as_deref())
+            } else {
+                json!([])
+            };
             if may_write && writes != Writes::No {
                 tools
                     .as_array_mut()
@@ -1957,7 +2854,18 @@ async fn mcp(
         "tools/call" => {
             let args = &req["params"]["arguments"];
             let store = state.store.read().unwrap().clone();
-            let result = match req["params"]["name"].as_str().unwrap_or_default() {
+            let name = req["params"]["name"].as_str().unwrap_or_default();
+            if !may_read && name != "remember_memory" {
+                eprintln!("mcp {name} refused for {}: an ingest key", who.user());
+                return ok(text(
+                    format!(
+                        "{} is an ingest key: it writes memory (remember_memory), it doesn't read it",
+                        who.user()
+                    ),
+                    true,
+                ));
+            }
+            let result = match name {
                 "search_memory" => {
                     let k = args["k"].as_u64().unwrap_or(10).min(50) as usize;
                     let query = args["query"].as_str().unwrap_or_default();
@@ -1984,7 +2892,7 @@ async fn mcp(
                     run_query(scope, &store, who, &ir).await
                 }
                 "remember_memory" if !may_write => Err(ToolError(format!(
-                    "{} only reads: it is a reader key (a writer key may write to {scope})",
+                    "{} only reads: it is a reader key (a writer or ingest key may write to {scope})",
                     who.user()
                 ))
                 .into()),
@@ -2220,6 +3128,16 @@ fn remember_tool(writes: Writes, scope: &Scope) -> Value {
     })
 }
 
+/// The source an agent's write is recorded under: the tool, its author (an email, or `key:<org>/<name>`
+/// for a service key), then the source the caller named. Who wrote it is part of the source, so nobody
+/// can file a memory as `slack:#exec`, and every reader of the episode sees who wrote it.
+fn provenance(who: &Principal, source: &str) -> String {
+    format!("{REMEMBER_SOURCE}:{}:{source}", who.user())
+}
+
+/// The tool every `remember_memory` episode's source starts with.
+const REMEMBER_SOURCE: &str = "mcp:remember_memory";
+
 /// `remember_memory`'s source and body, checked.
 fn remember_args(args: &Value) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
@@ -2249,12 +3167,7 @@ async fn remember_here(
         None => vec!["*".to_string()],
     };
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
-    // Who wrote it is part of the source, as in the inbox.
-    let ep = crate::Episode::new(
-        &format!("mcp:{}:{source}", who.user()),
-        body.as_bytes(),
-        &entries,
-    );
+    let ep = crate::Episode::new(&provenance(who, source), body.as_bytes(), &entries);
     let id = ep.episode_id.clone();
     store.commit(scope, who.user(), &[ep], &[]).await?;
     let readers = match entries.as_slice() {
@@ -2276,7 +3189,7 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
         &format!("INSERT `{table}` (source, body, occurred_at, acl) VALUES (@source, @body, CURRENT_TIMESTAMP(), @acl)"),
         &[
             // Who wrote it is part of the source, so nobody can file a memory as `slack:#exec`.
-            ("source", "STRING", json!(format!("mcp:{}:{source}", who.user()))),
+            ("source", "STRING", json!(provenance(who, source))),
             ("body", "STRING", json!(body)),
             ("acl", "ARRAY<STRING>", json!(acl)),
         ],

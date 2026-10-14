@@ -1,0 +1,784 @@
+//! Isolation across every read path, end to end. A real `memstore serve` over HTTP on a local catalog holds
+//! two orgs, `acme` (teams `a1`, `a2`) and `globex` (team `b1`), plus the served scope, each with memories
+//! carrying a tag no other scope has. Every caller (signed-in people, org and team service keys, an ingest
+//! key, another org's writer key, the operator's `MEMSTORE_API_KEYS` key) reads through every read path
+//! with every selection, and every answer must hold no tag from outside the scope the caller is entitled to
+//! for that selection, while an entitled caller does see their own.
+//!
+//! The rule (README, "Orgs, teams and signing in"; `Directory::resolve`): every org and every team is its
+//! own memory. Selecting an org gives its members the org's memory and never its teams'. Selecting a team
+//! gives that team's members the team's memory and never the org's, and an org admin who isn't in the team
+//! gets nothing there. A person who selects nothing gets their one org. A service key reads only its own
+//! scope (a team key never its org's), and an ingest key reads nothing. A key or a person never falls back
+//! to the served scope; the operator's key, which is in no org, reads only the served scope.
+//!
+//! Not covered: `ask_memory` needs an answer model (`MEMSTORE_ANSWER_MODEL`, Gemini on Vertex AI) and isn't
+//! offered without one; `/whoami` exists only behind Google sign-in; the internal port's service functions
+//! (`MEMSTORE_FN_PORT`) read the served scope as the app's wrapper names the caller, with no selection.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::server::{Options, serve_with};
+use memstore::{Episode, Fact, Scope, Store, platform};
+use serde_json::{Value, json};
+use sha2::Digest;
+
+const CLIENT_ID: &str = "memstore-cli";
+const ADMIN_KEY: &str = "msk_platform_admin_for_isolation";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A person's ID token from the stand-in identity provider (as `tests/org_team_flow.rs` mints them).
+fn id_token(issuer: &str, user: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    jsonwebtoken::encode(
+        &header,
+        &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
+                "email_verified": true, "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+    )
+    .unwrap()
+}
+
+/// The identity provider's public side: OpenID discovery and its signing key. People's tokens are minted
+/// with [`id_token`], as if they had signed in.
+async fn start_idp() -> String {
+    let port = free_port();
+    let issuer = format!("http://127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let iss = issuer.clone();
+    tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let iss = iss.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let iss = iss.clone();
+                        async move {
+                            let body = match req.uri().path() {
+                                "/.well-known/openid-configuration" => json!({
+                                    "issuer": iss, "authorization_endpoint": format!("{iss}/authorize"),
+                                    "token_endpoint": format!("{iss}/token"), "jwks_uri": format!("{iss}/jwks"),
+                                }),
+                                "/jwks" => {
+                                    json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+                                    "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                }
+                                _ => json!({"error": "unsupported"}),
+                            };
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    issuer
+}
+
+/// One client for every request (building one per request costs more than the request).
+static CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(reqwest::Client::new);
+
+/// A POST with `bearer`: the HTTP status and the raw answer.
+async fn post(url: &str, bearer: &str, body: &Value) -> (u16, String) {
+    let r = CLIENT
+        .post(url)
+        .bearer_auth(bearer)
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+/// A GET with `bearer`: the HTTP status and the raw answer.
+async fn get(url: &str, bearer: &str) -> (u16, String) {
+    let r = CLIENT.get(url).bearer_auth(bearer).send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+/// A directory change through `/admin` as the operator.
+async fn admin(server: &str, change: Value) {
+    let (status, body) = post(&format!("{server}/admin"), ADMIN_KEY, &change).await;
+    assert_eq!(status, 200, "{change}: {body}");
+}
+
+/// One MCP `tools/call`: the HTTP status and the JSON-RPC answer (raw).
+async fn mcp_call(server: &str, sel: &str, bearer: &str, tool: &str, args: Value) -> (u16, String) {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool, "arguments": args}});
+    post(&format!("{server}/mcp{sel}"), bearer, &call).await
+}
+
+/// The text a tool answered with, and whether it is an error.
+fn tool_text(raw: &str) -> (String, bool) {
+    let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let r = &v["result"];
+    (
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        r["isError"] == true,
+    )
+}
+
+/// A memory written straight to the catalog: an episode with `tag` in its body and a fact whose entity and
+/// value carry it. Returns the episode id.
+async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
+    store.ensure_scope(scope).await.unwrap();
+    let ep = Episode::new("note", format!("{tag} owner note").as_bytes(), &["*"]);
+    let id = ep.episode_id.clone();
+    let f = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&ep]);
+    store.commit(scope, "test", &[ep], &[f]).await.unwrap();
+    id
+}
+
+/// Who reads.
+#[derive(Clone)]
+enum Kind {
+    /// A person signed in through the identity provider: their orgs and their teams in each.
+    Person(Vec<(&'static str, Vec<&'static str>)>),
+    /// An org's service key, for its org or one team; `ingest` keys only write.
+    Key {
+        org: &'static str,
+        team: Option<&'static str>,
+        ingest: bool,
+    },
+    /// The platform operator's `MEMSTORE_API_KEYS` key: in no org.
+    Operator,
+}
+
+struct Caller {
+    name: &'static str,
+    bearer: String,
+    kind: Kind,
+}
+
+/// The memory a caller is entitled to for a selection (`Err`: refused), per the rule in this file's header.
+/// For an ingest key this is where its selection points; it reads nothing there.
+fn entitled(kind: &Kind, org: Option<&str>, team: Option<&str>) -> Result<Scope, ()> {
+    match kind {
+        Kind::Operator => match (org, team) {
+            (None, None) => Ok(Scope::Org),
+            _ => Err(()),
+        },
+        Kind::Key {
+            org: own,
+            team: own_team,
+            ..
+        } => {
+            let (org, team) = match (org, team) {
+                (None, None) => (Some(*own), *own_team),
+                sel => sel,
+            };
+            if org.unwrap_or(own) != *own {
+                return Err(());
+            }
+            match (team, own_team) {
+                (None, None) => Ok(Scope::org(own).unwrap()),
+                (Some(t), Some(mine)) if t == *mine => Ok(Scope::team(own, t).unwrap()),
+                _ => Err(()),
+            }
+        }
+        Kind::Person(orgs) => {
+            let org = match org {
+                Some(o) => o,
+                None if orgs.len() == 1 => orgs[0].0,
+                None => return Err(()),
+            };
+            let teams = &orgs.iter().find(|(o, _)| *o == org).ok_or(())?.1;
+            match team {
+                None => Ok(Scope::org(org).unwrap()),
+                Some(t) if teams.contains(&t) => Ok(Scope::team(org, t).unwrap()),
+                Some(_) => Err(()),
+            }
+        }
+    }
+}
+
+/// Every tag in the store, by the scope (or org profile) it belongs to.
+struct Tags {
+    /// Memory tags per scope: in facts and episodes, or episodes only (written by `remember_memory`).
+    memory: BTreeMap<String, Vec<String>>,
+    /// Tags written only as episodes (no fact), so `/search` and facts queries don't return them.
+    episode_only: Vec<String>,
+    /// Each org's memory profile tag.
+    profile: HashMap<&'static str, &'static str>,
+    /// Every episode: its id, the scope it belongs to and the tag it holds.
+    episodes: Vec<(String, String, String)>,
+}
+
+impl Tags {
+    /// The tags a reader of `scope` may see: the scope's memory and its org's profile.
+    fn of(&self, scope: &Scope) -> Vec<String> {
+        let mut out = self
+            .memory
+            .get(&scope.to_string())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(p) = scope.org_name().and_then(|o| self.profile.get(o)) {
+            out.push(p.to_string());
+        }
+        out
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.memory
+            .values()
+            .flatten()
+            .cloned()
+            .chain(self.profile.values().map(|p| p.to_string()))
+            .collect()
+    }
+
+    /// The tags `body` must not hold when read as `scope` (`None`: refused, so none at all).
+    fn foreign(&self, scope: Option<&Scope>) -> Vec<String> {
+        let mine = scope.map(|s| self.of(s)).unwrap_or_default();
+        self.all()
+            .into_iter()
+            .filter(|t| !mine.contains(t))
+            .collect()
+    }
+}
+
+/// Fails if `body` (one read path's whole answer) holds any of `foreign`. Entity ids the request itself
+/// named (`asked`) may be echoed back, so they are taken out first: the facts behind them, whose values
+/// carry the tag, must still not be there.
+fn assert_clean(what: &str, body: &str, foreign: &[String], asked: &[String]) {
+    let body = &asked
+        .iter()
+        .fold(body.to_string(), |b, a| b.replace(a.as_str(), "<asked>"));
+    let leaked: Vec<&String> = foreign
+        .iter()
+        .filter(|t| body.contains(t.as_str()))
+        .collect();
+    assert!(leaked.is_empty(), "LEAK {what}: {leaked:?} in {body}");
+}
+
+/// Fails unless `body` holds every one of `want`.
+fn assert_sees(what: &str, body: &str, want: &[String]) {
+    let missing: Vec<&String> = want.iter().filter(|t| !body.contains(t.as_str())).collect();
+    assert!(
+        missing.is_empty(),
+        "{what} should see its own {missing:?}: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    // Callers may select nothing (the operator then reads the served scope); people and keys never fall
+    // back to it.
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The operator sets up both orgs, their teams, members, profiles and keys through `/admin`.
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "create_team", "org": "acme", "team": "a2"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"},
+            {"user": "carol@acme.com", "teams": ["a1"]},
+            {"user": "dan@acme.com", "teams": ["a2"]}]}),
+        json!({"op": "set_profile", "org": "acme", "profile": {"description": "xprofalpha"}}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+        json!({"op": "create_team", "org": "globex", "team": "b1"}),
+        json!({"op": "invite", "org": "globex", "members": [{"user": "erin@globex.com", "teams": ["b1"]}]}),
+        json!({"op": "set_profile", "org": "globex", "profile": {"description": "xprofbeta"}}),
+    ] {
+        admin(s, change).await;
+    }
+    let key = |org: &str, name: &str, team: Option<&str>, role: &str| {
+        let k = format!("msk_{}{}", uuid::Uuid::new_v4().simple(), name);
+        let change = json!({"op": "create_key", "org": org, "name": name, "team": team, "role": role,
+                            "key": k});
+        (k, change)
+    };
+    let (a_reader, c1) = key("acme", "dash", None, "reader");
+    let (a1_reader, c2) = key("acme", "ci_a1", Some("a1"), "reader");
+    let (a_ingest, c3) = key("acme", "feed", None, "ingest");
+    let (b_writer, c4) = key("globex", "bot", None, "writer");
+    for c in [c1, c2, c3, c4] {
+        admin(s, c).await;
+    }
+
+    // Each scope's memory, with a tag of its own.
+    let scopes = [
+        (Scope::Org, "xserved"),
+        (Scope::org("acme").unwrap(), "xorgalpha"),
+        (Scope::team("acme", "a1").unwrap(), "xteamalpha1"),
+        (Scope::team("acme", "a2").unwrap(), "xteamalpha2"),
+        (Scope::org("globex").unwrap(), "xorgbeta"),
+        (Scope::team("globex", "b1").unwrap(), "xteambeta1"),
+    ];
+    let mut tags = Tags {
+        memory: BTreeMap::new(),
+        episode_only: vec![],
+        profile: HashMap::from([("acme", "xprofalpha"), ("globex", "xprofbeta")]),
+        episodes: vec![],
+    };
+    for (scope, tag) in &scopes {
+        let id = seed(&store, scope, tag).await;
+        tags.memory
+            .entry(scope.to_string())
+            .or_default()
+            .push(tag.to_string());
+        tags.episodes.push((id, scope.to_string(), tag.to_string()));
+    }
+    // And memories agents wrote over MCP: a team member into her team, the ingest key into its org, the other
+    // org's writer key into its org.
+    let carol = id_token(&issuer, "carol@acme.com");
+    for (bearer, sel, tag, scope) in [
+        (
+            carol.as_str(),
+            "?org=acme&team=a1",
+            "xnotealpha1",
+            "team:acme/a1",
+        ),
+        (a_ingest.as_str(), "", "xfeedalpha", "org:acme"),
+        (b_writer.as_str(), "", "xwritebeta", "org:globex"),
+    ] {
+        let note = json!({"source": "test", "body": format!("{tag} owner remembered")});
+        let (_, raw) = mcp_call(s, sel, bearer, "remember_memory", note).await;
+        let (text, failed) = tool_text(&raw);
+        assert!(
+            !failed && text.contains(&format!("remembered in {scope}")),
+            "{raw}"
+        );
+        let id = text
+            .split("episode ")
+            .nth(1)
+            .and_then(|t| t.split(',').next())
+            .unwrap()
+            .to_string();
+        tags.memory
+            .entry(scope.to_string())
+            .or_default()
+            .push(tag.into());
+        tags.episode_only.push(tag.into());
+        tags.episodes.push((id, scope.to_string(), tag.to_string()));
+    }
+    let person = |email: &str| id_token(&issuer, email);
+    let callers = [
+        Caller {
+            name: "acme admin",
+            bearer: person("alice@acme.com"),
+            kind: Kind::Person(vec![("acme", vec![])]),
+        },
+        Caller {
+            name: "acme member",
+            bearer: person("bob@acme.com"),
+            kind: Kind::Person(vec![("acme", vec![])]),
+        },
+        Caller {
+            name: "a1 member",
+            bearer: carol.clone(),
+            kind: Kind::Person(vec![("acme", vec!["a1"])]),
+        },
+        Caller {
+            name: "a2 member",
+            bearer: person("dan@acme.com"),
+            kind: Kind::Person(vec![("acme", vec!["a2"])]),
+        },
+        Caller {
+            name: "globex member",
+            bearer: person("erin@globex.com"),
+            kind: Kind::Person(vec![("globex", vec!["b1"])]),
+        },
+        Caller {
+            name: "outsider",
+            bearer: person("oscar@initech.com"),
+            kind: Kind::Person(vec![]),
+        },
+        Caller {
+            name: "acme reader key",
+            bearer: a_reader,
+            kind: Kind::Key {
+                org: "acme",
+                team: None,
+                ingest: false,
+            },
+        },
+        Caller {
+            name: "a1 reader key",
+            bearer: a1_reader,
+            kind: Kind::Key {
+                org: "acme",
+                team: Some("a1"),
+                ingest: false,
+            },
+        },
+        Caller {
+            name: "acme ingest key",
+            bearer: a_ingest.clone(),
+            kind: Kind::Key {
+                org: "acme",
+                team: None,
+                ingest: true,
+            },
+        },
+        Caller {
+            name: "globex writer key",
+            bearer: b_writer.clone(),
+            kind: Kind::Key {
+                org: "globex",
+                team: None,
+                ingest: false,
+            },
+        },
+        Caller {
+            name: "operator",
+            bearer: ADMIN_KEY.into(),
+            kind: Kind::Operator,
+        },
+    ];
+    let selections: [(Option<&str>, Option<&str>); 9] = [
+        (None, None),
+        (Some("acme"), None),
+        (Some("acme"), Some("a1")),
+        (Some("acme"), Some("a2")),
+        (None, Some("a1")),
+        (None, Some("a2")),
+        (Some("globex"), None),
+        (Some("globex"), Some("b1")),
+        (Some("default"), None),
+    ];
+
+    // The server reads a snapshot up to ~1 s old: wait until each scope's facts reach an entitled reader.
+    let readers = [
+        (ADMIN_KEY, "", "xserved"),
+        (callers[1].bearer.as_str(), "", "xorgalpha"),
+        (carol.as_str(), "?team=a1", "xteamalpha1"),
+        (callers[3].bearer.as_str(), "?team=a2", "xteamalpha2"),
+        (b_writer.as_str(), "", "xorgbeta"),
+        (callers[4].bearer.as_str(), "?team=b1", "xteambeta1"),
+    ];
+    for (bearer, sel, tag) in readers {
+        let t = Instant::now();
+        loop {
+            let (_, body) = post(
+                &format!("{s}/search{sel}"),
+                bearer,
+                &json!({"calls": [["owner", 50]]}),
+            )
+            .await;
+            if body.contains(tag) {
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "{tag} never showed: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    let all_ids: Vec<Value> = tags.episodes.iter().map(|(id, _, _)| json!([id])).collect();
+    let entity_ids: Vec<String> = scopes.iter().map(|(_, t)| format!("deal:{t}")).collect();
+    // Every caller with every selection, several at a time.
+    let runs = callers
+        .iter()
+        .flat_map(|c| selections.iter().map(move |&sel| (c, sel)));
+    let (tags, entity_ids, all_ids) = (&tags, &entity_ids, &all_ids);
+    let mut checked: usize = futures::stream::iter(runs)
+        .map(|(c, (org, team))| async move {
+            let mut checked = 0;
+            let ingest = matches!(c.kind, Kind::Key { ingest: true, .. });
+            let mut q: Vec<String> = vec![];
+            if let Some(o) = org {
+                q.push(format!("org={o}"));
+            }
+            if let Some(t) = team {
+                q.push(format!("team={t}"));
+            }
+            let sel = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            let scope = entitled(&c.kind, org, team).ok();
+            let reads = scope.as_ref().filter(|_| !ingest);
+            let foreign = tags.foreign(reads);
+            let mine: Vec<String> = reads.map(|s| tags.of(s)).unwrap_or_default();
+            let mine_facts: Vec<String> = mine
+                .iter()
+                .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
+                .cloned()
+                .collect();
+            let mine_memory: Vec<String> = mine
+                .iter()
+                .filter(|t| !t.starts_with("xprof"))
+                .cloned()
+                .collect();
+            // The selected org's profile, shown to those who read its memory.
+            let mine_profile: Vec<String> = mine
+                .iter()
+                .filter(|t| t.starts_with("xprof"))
+                .cloned()
+                .collect();
+            let what = |path: &str| format!("{} {path}{sel}", c.name);
+            // A refused selection, or an ingest key's read: the HTTP read paths answer 403.
+            let want_status = if reads.is_some() { 200 } else { 403 };
+
+            // HTTP: /search, /query (facts, entities with evidence, passages), /episode (every episode id).
+            let http = [
+                (
+                    "/search",
+                    json!({"calls": [["owner", 50, -1, 400]]}),
+                    &mine_facts,
+                ),
+                (
+                    "/query",
+                    json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
+                    &mine_facts,
+                ),
+                (
+                    "/query",
+                    json!({"calls": [[{"find": "entities", "include": ["evidence"], "limit": 500}]]}),
+                    &mine_facts,
+                ),
+                (
+                    "/query",
+                    json!({"calls": [[{"id": entity_ids, "include": ["evidence"]}]]}),
+                    &mine_facts,
+                ),
+                (
+                    "/query",
+                    json!({"calls": [[{"find": "passages", "text": "owner", "limit": 100}]]}),
+                    &mine_memory,
+                ),
+                ("/episode", json!({"calls": all_ids}), &mine_memory),
+            ];
+            for (path, body, want) in http {
+                let (status, answer) = post(&format!("{s}{path}{sel}"), &c.bearer, &body).await;
+                let asked = if body.to_string().contains("deal:") {
+                    entity_ids.clone()
+                } else {
+                    vec![]
+                };
+                assert_clean(&what(path), &answer, &foreign, &asked);
+                assert_eq!(status, want_status, "{}: {answer}", what(path));
+                assert_sees(&what(path), &answer, want);
+                checked += 1;
+            }
+
+            // `/me`: the caller's scope, memberships and the selected org's profile.
+            let (status, me) = get(&format!("{s}/me{sel}"), &c.bearer).await;
+            assert_clean(&what("/me"), &me, &foreign, &[]);
+            assert_eq!(status, 200, "{}: {me}", what("/me"));
+            assert_sees(&what("/me"), &me, &mine_profile);
+            let mev: Value = serde_json::from_str(&me).unwrap();
+            assert_eq!(
+                mev["scope"],
+                scope.as_ref().map_or(Value::Null, |s| json!(s.to_string())),
+                "{}: {me}",
+                what("/me")
+            );
+            // Memberships name only the caller's own orgs (none for an ingest key or the operator).
+            let orgs: Vec<&str> = match &c.kind {
+                Kind::Person(o) => o.iter().map(|(o, _)| *o).collect(),
+                Kind::Key { org, ingest, .. } if !ingest => vec![*org],
+                _ => vec![],
+            };
+            let held: Vec<&str> = mev["memberships"]
+                .as_object()
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(held, orgs, "{}: {me}", what("/me"));
+            checked += 1;
+
+            // MCP: initialize (the org's profile), tools/list, and every read tool.
+            let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            for (m, body, want) in [("initialize", init, &mine_profile), ("tools/list", list, &vec![])] {
+                let (status, answer) = post(&format!("{s}/mcp{sel}"), &c.bearer, &body).await;
+                let w = what(&format!("/mcp {m}"));
+                assert_clean(&w, &answer, &foreign, &[]);
+                assert_eq!(
+                    status,
+                    if scope.is_some() { 200 } else { 403 },
+                    "{w}: {answer}"
+                );
+                assert_sees(&w, &answer, want);
+                checked += 1;
+            }
+            let mut tools = vec![
+                (
+                    "search_memory",
+                    json!({"query": "owner", "k": 50}),
+                    mine_facts.clone(),
+                ),
+                (
+                    "query_memory",
+                    json!({"query": {"find": "facts", "time": "all", "limit": 500}}),
+                    mine_facts.clone(),
+                ),
+                (
+                    "query_memory",
+                    json!({"query": {"find": "passages", "text": "owner", "limit": 100}}),
+                    mine_memory.clone(),
+                ),
+            ];
+            for e in entity_ids {
+                let own = mine_facts.iter().any(|t| e == &format!("deal:{t}"));
+                let want = if own { vec![e.clone()] } else { vec![] };
+                tools.push(("get_entity", json!({"id": e}), want));
+            }
+            for (id, home, tag) in &tags.episodes {
+                let own = reads.is_some_and(|s| &s.to_string() == home);
+                let want = if own { vec![tag.clone()] } else { vec![] };
+                tools.push(("get_episode", json!({"episode_id": id}), want));
+            }
+            for (tool, args, want) in tools {
+                let (status, raw) = mcp_call(s, &sel, &c.bearer, tool, args.clone()).await;
+                let w = what(&format!("/mcp {tool}"));
+                let asked: Vec<String> =
+                    args["id"].as_str().map(String::from).into_iter().collect();
+                assert_clean(&w, &raw, &foreign, &asked);
+                match (&scope, ingest) {
+                    (None, _) => assert_eq!(status, 403, "{w}: {raw}"),
+                    (Some(_), true) => {
+                        let (text, failed) = tool_text(&raw);
+                        assert!(failed && text.contains("is an ingest key"), "{w}: {raw}");
+                    }
+                    (Some(_), false) => {
+                        assert_eq!(status, 200, "{w}: {raw}");
+                        let (text, _) = tool_text(&raw);
+                        assert_sees(&w, &text, &want);
+                    }
+                }
+                checked += 1;
+            }
+            checked
+        })
+        .buffer_unordered(8)
+        .collect::<Vec<usize>>()
+        .await
+        .into_iter()
+        .sum();
+
+    for c in &callers {
+        // `/admin` views: a person sees the orgs they belong to and no other; keys and the outsider see none.
+        let (status, all) = post(&format!("{s}/admin"), &c.bearer, &json!({"op": "show"})).await;
+        assert_clean(&format!("{} /admin show", c.name), &all, &tags.all(), &[]);
+        for org in ["acme", "globex", "default"] {
+            let (status_one, one) = post(
+                &format!("{s}/admin"),
+                &c.bearer,
+                &json!({"op": "show", "org": org}),
+            )
+            .await;
+            // An org's view holds its own profile, and no memory or other org's profile.
+            let foreign: Vec<String> = tags
+                .all()
+                .into_iter()
+                .filter(|t| tags.profile.get(org) != Some(&t.as_str()))
+                .collect();
+            assert_clean(
+                &format!("{} /admin show {org}", c.name),
+                &one,
+                &foreign,
+                &[],
+            );
+            let member = matches!(&c.kind, Kind::Person(o) if o.iter().any(|(m, _)| *m == org));
+            let expect = match &c.kind {
+                Kind::Operator => 200,
+                Kind::Person(_) if member => 200,
+                _ => 403,
+            };
+            assert_eq!(status_one, expect, "{} /admin show {org}: {one}", c.name);
+            if status_one == 200 && !matches!(c.kind, Kind::Operator) {
+                // An org's view names its own members, never another org's.
+                let other = if org == "acme" {
+                    "globex.com"
+                } else {
+                    "acme.com"
+                };
+                assert!(!one.contains(other), "{} /admin show {org}: {one}", c.name);
+            }
+            checked += 1;
+        }
+        match &c.kind {
+            Kind::Key { .. } => assert_eq!(status, 403, "{}: {all}", c.name),
+            Kind::Operator => assert_eq!(status, 200, "{all}"),
+            Kind::Person(orgs) => {
+                assert_eq!(status, 200, "{}: {all}", c.name);
+                let v: Value = serde_json::from_str(&all).unwrap();
+                let view: Vec<&str> = v["view"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let mine: Vec<&str> = orgs.iter().map(|(o, _)| *o).collect();
+                assert_eq!(view, mine, "{} /admin show: {all}", c.name);
+            }
+        }
+    }
+    eprintln!("checked {checked} responses");
+}

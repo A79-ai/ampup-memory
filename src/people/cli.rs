@@ -65,7 +65,7 @@ pub enum PeopleCmd {
     /// Which caller-identity source this environment configures, and whether each part works
     #[command(subcommand)]
     Identity(IdentityCmd),
-    /// API keys for `MEMSTORE_CALLER_IDENTITY=token` (the keys file)
+    /// Deprecated (admin keys aside): API keys in a keys file, read at server start. Use `apikey`
     #[command(subcommand)]
     Keys(KeysCmd),
     /// Disable or re-enable a user on a running server
@@ -95,6 +95,25 @@ pub enum PeopleCmd {
     /// The selected memory on the server, as you
     #[command(subcommand)]
     Remote(RemoteCmd),
+    /// An org's audit log: access changes, sign-ins, refusals and key use (org admins); with
+    /// --operator, the rows of no org: anonymous callers' and outsiders' refusals (the operator's admin
+    /// key only)
+    Audit {
+        #[arg(long, conflicts_with = "operator")]
+        org: Option<String>,
+        /// The operator's view: refusals of anonymous callers and of outsiders, which belong to no org
+        #[arg(long)]
+        operator: bool,
+        /// How far back: e.g. 24h, 7d, 30m
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// Only change, signin, refusal or key
+        #[arg(long)]
+        kind: Option<String>,
+        /// One JSON object per event, one per line
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -392,7 +411,8 @@ pub struct SetupArgs {
     /// The client people sign in with (repeat for more: Claude's, Cursor's, ...); the first is the CLI's
     #[arg(long = "client-id")]
     pub client_ids: Vec<String>,
-    /// The CLI client's secret, for providers that give installed apps one (Google)
+    /// The CLI client's secret, for providers that give installed apps one (Google): the secret (the
+    /// server seals it with its MEMSTORE_SECRET_KEY) or env:MEMSTORE_IDP_SECRET_<NAME> (that server variable)
     #[arg(long)]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists groups
@@ -436,7 +456,7 @@ pub enum ApikeyCmd {
         /// Read (and write) only this team's memory; otherwise the org's own
         #[arg(long)]
         team: Option<String>,
-        /// reader, or writer (may also add memory)
+        /// reader; writer (may also add memory); or ingest (only adds memory, reads nothing)
         #[arg(long, default_value = "reader")]
         role: String,
         /// How long it works: e.g. 90d, 12h, 30m, 45s (default: until revoked)
@@ -453,6 +473,36 @@ pub enum ApikeyCmd {
         name: String,
         #[arg(long)]
         org: Option<String>,
+    },
+    /// Move file keys (`MEMSTORE_API_KEYS`, `memstore keys new`) into the directory as the org's (or
+    /// --team's) keys: same key, same holder, no more rights. The operator imports from the keys file
+    /// (--from, through a server that has it, or --direct); a key's holder imports their own (--self,
+    /// signed in with it). Admin keys and keys holding groups are refused; only sha256s are read
+    Import {
+        #[arg(long)]
+        org: Option<String>,
+        /// Each key reads (and writes) only this team's memory; its user must be in the team
+        #[arg(long)]
+        team: Option<String>,
+        /// The keys file: JSON rows of {id, sha256, user, groups, admin} (the operator)
+        #[arg(
+            long,
+            required_unless_present = "self_import",
+            conflicts_with = "self_import"
+        )]
+        from: Option<PathBuf>,
+        /// The file key you are signed in with (its holder)
+        #[arg(long = "self")]
+        self_import: bool,
+        /// Only these rows (comma-separated ids)
+        #[arg(long, requires = "from")]
+        only: Option<String>,
+        /// writer (what a file key could do), or narrower: reader, ingest
+        #[arg(long, default_value = "writer")]
+        role: String,
+        /// Show what would be imported, and change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -559,6 +609,7 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
             )
             | PeopleCmd::Member(_)
             | PeopleCmd::Apikey(_)
+            | PeopleCmd::Audit { .. }
     ) || matches!(cmd, PeopleCmd::Auth(a) if a.changes_directory());
     Ok(directory && (direct || !signed_in()?))
 }
@@ -758,6 +809,19 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         PeopleCmd::Users(u) => users(u).await?,
         PeopleCmd::Acl(a) => acl(a).await?,
         PeopleCmd::Apikey(k) => apikey(&to, k).await?,
+        PeopleCmd::Audit {
+            org,
+            operator,
+            since,
+            kind,
+            json,
+        } => {
+            let org = match operator {
+                true => None,
+                false => Some(org_of(org)?),
+            };
+            audit(&to, org.as_deref(), since, kind.as_deref(), *json).await?
+        }
     }
     Ok(())
 }
@@ -791,14 +855,14 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            let sha256 = crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()));
+            // Sent once (over TLS to a server, which hashes it); the directory keeps only its sha256.
             let change = Change::CreateKey {
                 org: org.clone(),
                 name: name.clone(),
                 team: team.clone(),
                 role,
                 expires_at,
-                sha256,
+                key: directory::NewKey(key.clone()),
             };
             to.change(change, false).await?;
             let server = Config::load()?
@@ -806,7 +870,9 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 .unwrap_or_else(|| "<server url>".into());
             let query = format!(
                 "org={org}{}",
-                team.as_deref().map(|t| format!("&team={t}")).unwrap_or_default()
+                team.as_deref()
+                    .map(|t| format!("&team={t}"))
+                    .unwrap_or_default()
             );
             println!("\nThe key (shown once; keep it in your CI's secrets):\n  {key}");
             println!("\nUse it:");
@@ -824,12 +890,60 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             for (name, k) in &keys {
                 let s = |f: &str| k[f].as_str().unwrap_or("-").to_string();
                 println!(
-                    "{name}\t{}\t{}\texpires {}\tcreated by {} at {}",
+                    "{name}\t{}\t{}\texpires {}\tcreated by {} at {}\tlast used {}",
                     k["team"].as_str().unwrap_or("(org)"),
                     s("role"),
-                    k["expires_at"].as_i64().map_or("never".into(), |t| t.to_string()),
+                    k["expires_at"]
+                        .as_i64()
+                        .map_or("never".into(), |t| t.to_string()),
                     s("created_by"),
-                    k["created_at"].as_i64().unwrap_or_default()
+                    k["created_at"].as_i64().unwrap_or_default(),
+                    k["last_used_at"]
+                        .as_i64()
+                        .and_then(chrono::DateTime::from_timestamp_micros)
+                        .map_or("never".into(), |t| t
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                );
+            }
+        }
+        ApikeyCmd::Import {
+            org,
+            team,
+            from,
+            self_import,
+            only,
+            role,
+            dry_run,
+        } => {
+            let mut keys = vec![];
+            if let Some(from) = from {
+                let text = std::fs::read_to_string(from)
+                    .with_context(|| format!("--from {}", from.display()))?;
+                keys = directory::parse_file_keys(&text)
+                    .with_context(|| format!("{}: not a keys file", from.display()))?;
+                if let Some(only) = only {
+                    let ids = crate::split_list(only);
+                    if let Some(missing) = ids.iter().find(|i| !keys.iter().any(|k| &k.id == *i)) {
+                        anyhow::bail!("no key with id {missing} in {}", from.display());
+                    }
+                    keys.retain(|k| ids.contains(&k.id));
+                }
+            }
+            anyhow::ensure!(
+                !(*self_import && to.store.is_some()),
+                "--self goes to the server that has your key, signed in with it: memstore auth login --server <url> --api-key <key>"
+            );
+            let change = Change::ImportKeys {
+                org: org_of(org)?,
+                team: team.clone(),
+                role: directory::KeyRole::parse(role)?,
+                keys,
+                self_import: *self_import,
+            };
+            let done = to.change(change, *dry_run).await?;
+            if !dry_run && !done.is_empty() {
+                println!(
+                    "\nThe same keys work as before, now as the directory's: revoke them with `memstore apikey revoke`. Remove them from the keys file when the server next restarts."
                 );
             }
         }
@@ -844,13 +958,109 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
     Ok(())
 }
 
+/// `memstore audit`: through the server as you (an org admin), or straight from the catalog as its owner.
+/// No org: the operator's view, the rows of no org (through the server, with the admin key only).
+async fn audit(
+    to: &Target<'_>,
+    org: Option<&str>,
+    since: &str,
+    kind: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    let since_secs = parse_duration(since).map_err(|_| {
+        anyhow::anyhow!("--since {since:?}: a number and a unit, like 24h, 7d, 30m or 45s")
+    })?;
+    let parsed = kind.map(crate::audit::Kind::parse).transpose()?;
+    let (events, warnings): (Vec<Value>, Vec<String>) = match to.store {
+        Some(store) => {
+            let since = chrono::Utc::now().timestamp_micros() - since_secs * 1_000_000;
+            let (events, warnings) = match org {
+                Some(org) => {
+                    crate::check_name("org", org)?;
+                    crate::audit::collect(store, org, since, parsed, vec![]).await?
+                }
+                None => crate::audit::collect_operator(store, since, parsed, vec![]).await?,
+            };
+            (events.iter().map(|e| e.to_json()).collect(), warnings)
+        }
+        None => {
+            let server = Config::load()?
+                .context()
+                .get("server")
+                .context("no server: `memstore join <url>`, or `memstore config set server <url>`")?
+                .to_string();
+            // As the org's own sign-in, if there is one.
+            let body = match org {
+                Some(org) => {
+                    json!({"op": "audit", "org": org, "since_secs": since_secs, "kind": kind})
+                }
+                None => {
+                    json!({"op": "audit", "operator": true, "since_secs": since_secs, "kind": kind})
+                }
+            };
+            let v = client::call_on(&server, org, None, "POST", "/admin", Some(body)).await?;
+            (
+                v["events"].as_array().cloned().unwrap_or_default(),
+                strings(&v["warnings"]),
+            )
+        }
+    };
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    if as_json {
+        for e in &events {
+            println!("{e}");
+        }
+        return Ok(());
+    }
+    if events.is_empty() {
+        match org {
+            Some(org) => println!("no events in {org} in the last {since}"),
+            None => println!("no events outside the orgs in the last {since}"),
+        }
+    }
+    for e in &events {
+        // Every field escaped: a tab, newline or terminal escape in a name is shown, never acted on.
+        let s = |f: &str| crate::audit::escape(e[f].as_str().unwrap_or("-"));
+        let n = |f: &str| e[f].as_i64().unwrap_or_default();
+        let what = match s("kind").as_str() {
+            "refusal" => format!(
+                "{} {}: {}{}",
+                n("status"),
+                s("path"),
+                s("detail"),
+                if n("count") > 1 {
+                    format!(" (x{})", n("count"))
+                } else {
+                    String::new()
+                }
+            ),
+            "key" => format!(
+                "{} on {}: {} reads, {} writes in the hour",
+                s("path"),
+                s("scope"),
+                n("reads"),
+                n("writes")
+            ),
+            _ => s("detail"),
+        };
+        println!("{}  {:<7}  {}  {what}", s("at"), s("kind"), s("actor"));
+    }
+    Ok(())
+}
+
 async fn identity_check() -> Result<()> {
     let checks = crate::server::identity_check().await;
     let mut failed = 0;
     for c in &checks {
         println!(
             "{} {}: {}",
-            if c.ok { "ok  " } else { "FAIL" },
+            match (c.ok, c.warn) {
+                (false, _) => "FAIL",
+                (true, true) => "warn",
+                (true, false) => "ok  ",
+            },
             c.what,
             c.detail
         );
@@ -876,7 +1086,12 @@ fn write_keys(path: &PathBuf, rows: &[Value]) -> Result<()> {
     Ok(())
 }
 
+/// `memstore keys` writes a keys file, which servers read only when they start: deprecated for
+/// everything but admin keys, which no directory key can stand for.
+const KEYS_DEPRECATED: &str = "deprecated: keys files are read only when the server starts; use `memstore apikey create|revoke` (an org's or team's key, working from its next request), and `memstore apikey import` to move existing file keys. Only admin keys still belong here.";
+
 fn keys(cmd: &KeysCmd) -> Result<()> {
+    eprintln!("{KEYS_DEPRECATED}");
     match cmd {
         KeysCmd::New {
             keys_file,
@@ -996,9 +1211,12 @@ struct Target<'a> {
 
 impl Target<'_> {
     /// Make (or with `dry_run`, show) a change and print what changed.
-    async fn change(&self, change: Change, dry_run: bool) -> Result<Vec<String>> {
+    async fn change(&self, mut change: Change, dry_run: bool) -> Result<Vec<String>> {
         let changes: Vec<String> = match self.store {
             Some(store) => {
+                // Straight to the catalog: this machine seals a client secret, with the server's key.
+                let key = crate::auth::secret::SecretKey::from_env()?;
+                directory::seal_secrets(&mut change, key.as_ref())?;
                 let actor = owner();
                 let events = if dry_run {
                     directory::plan(&Directory::load(store).await?, &actor, &change)?
@@ -1026,7 +1244,9 @@ impl Target<'_> {
     async fn view(&self, org: Option<&str>) -> Result<Value> {
         match self.store {
             Some(store) => {
-                let dir = Directory::load(store).await?;
+                let dir = Directory::load(store)
+                    .await?
+                    .with_usage(&store.key_usage().await?);
                 Ok(match org {
                     None => json!(dir.orgs.keys().collect::<Vec<_>>()),
                     Some(o) => json!(dir.orgs.get(o).with_context(|| format!("no org {o}"))?),
@@ -1083,6 +1303,7 @@ fn owner() -> Actor {
             std::env::var("USER").unwrap_or_else(|_| "owner".into())
         ),
         superuser: true,
+        owner: true,
         ..Default::default()
     }
 }

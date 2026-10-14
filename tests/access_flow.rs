@@ -1256,7 +1256,9 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     assert_eq!(hits(), 1, "the keys are fetched once, then cached");
 
     // A key with the right id but the wrong private half, and a key id nobody published, never verify, and 20
-    // of them cost the issuer at most one more request.
+    // of them cost the issuer at most one more request per refetch interval (2 s here): a slow machine that
+    // spans more than one interval may make one more each time, never one per token.
+    let flood = Instant::now();
     for _ in 0..10 {
         assert_eq!(read(&rs256_token(&evil, "amy@x.com")).await, 401);
         assert_eq!(
@@ -1264,7 +1266,12 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
             401
         );
     }
-    assert!(hits() <= 2, "{} requests for 20 bad tokens", hits());
+    let intervals = (flood.elapsed().as_secs_f64() / 2.0).ceil() as usize;
+    assert!(
+        hits() <= 1 + intervals.max(1),
+        "{} requests for 20 bad tokens over {intervals} refetch intervals",
+        hits()
+    );
 
     // HS256 using the public modulus as the secret: the algorithm is pinned, so the token is refused.
     let forged = jsonwebtoken::encode(

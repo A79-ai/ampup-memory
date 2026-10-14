@@ -35,6 +35,8 @@ struct Idp {
     url: String,
     signs_in: Arc<Mutex<String>>,
     groups: Arc<Mutex<Vec<String>>>,
+    /// The client secrets code exchanges came with.
+    secrets: Arc<Mutex<Vec<String>>>,
 }
 
 /// code -> (user, PKCE challenge)
@@ -71,27 +73,35 @@ async fn start_idp_for(client_id: &'static str) -> Idp {
     let signs_in = Arc::new(Mutex::new(String::new()));
     let groups: Arc<Mutex<Vec<String>>> = Arc::default();
     let codes: Codes = Arc::default();
+    let secrets: Arc<Mutex<Vec<String>>> = Arc::default();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .unwrap();
-    let (issuer, who, in_groups) = (url.clone(), signs_in.clone(), groups.clone());
+    let (issuer, who, in_groups, seen) = (
+        url.clone(),
+        signs_in.clone(),
+        groups.clone(),
+        secrets.clone(),
+    );
     tokio::spawn(async move {
         loop {
             let (conn, _) = listener.accept().await.unwrap();
-            let (issuer, who, codes, in_groups) = (
+            let (issuer, who, codes, in_groups, seen) = (
                 issuer.clone(),
                 who.clone(),
                 codes.clone(),
                 in_groups.clone(),
+                seen.clone(),
             );
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(
                     move |req: hyper::Request<hyper::body::Incoming>| {
-                        let (issuer, who, codes, in_groups) = (
+                        let (issuer, who, codes, in_groups, seen) = (
                             issuer.clone(),
                             who.clone(),
                             codes.clone(),
                             in_groups.clone(),
+                            seen.clone(),
                         );
                         async move {
                             let path = req.uri().path().to_string();
@@ -143,6 +153,9 @@ async fn start_idp_for(client_id: &'static str) -> Idp {
                                         .unwrap()
                                 }
                                 "/token" if form["grant_type"] == "authorization_code" => {
+                                    if let Some(s) = form.get("client_secret") {
+                                        seen.lock().unwrap().push(s.clone());
+                                    }
                                     let Some((user, challenge)) =
                                         codes.lock().unwrap().remove(&form["code"])
                                     else {
@@ -183,6 +196,7 @@ async fn start_idp_for(client_id: &'static str) -> Idp {
         url,
         signs_in,
         groups,
+        secrets,
     }
 }
 
@@ -198,12 +212,23 @@ struct Env {
     server: String,
     idp: Idp,
     store: Store,
-    _dir: tempfile::TempDir,
+    catalog: Arc<dyn iceberg::Catalog>,
+    dir: tempfile::TempDir,
 }
 
 /// A store on a local catalog with org `acme` (alice its admin), served with sign-in through `idp`.
 /// `directory_only`: every caller must select an org or team they belong to.
 async fn start(directory_only: bool) -> Env {
+    start_with(directory_only, None, &[]).await
+}
+
+/// [`start`], the server sealing orgs' client secrets with `secret_key`, its environment (as `env:`
+/// client secrets see it) `secret_env`.
+async fn start_with(
+    directory_only: bool,
+    secret_key: Option<&str>,
+    secret_env: &[(&str, &str)],
+) -> Env {
     let idp = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
@@ -221,10 +246,42 @@ async fn start(directory_only: bool) -> Env {
         admin: Some("Alice@acme.com".into()),
     };
     directory::apply(&store, &owner, &create).await.unwrap();
+    let server = serve_catalog(&catalog, &idp, directory_only, secret_key, secret_env).await;
+    Env {
+        server,
+        idp,
+        store,
+        catalog,
+        dir,
+    }
+}
 
-    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
-                       "user": "svc:platform", "admin": true}]);
-    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+/// Serve `catalog` with sign-in through `idp` (and the platform admin's key); the server's URL.
+async fn serve_catalog(
+    catalog: &Arc<dyn iceberg::Catalog>,
+    idp: &Idp,
+    directory_only: bool,
+    secret_key: Option<&str>,
+    secret_env: &[(&str, &str)],
+) -> String {
+    serve_with_file_keys(catalog, idp, directory_only, secret_key, secret_env, vec![]).await
+}
+
+/// [`serve_catalog`], the server also holding `file_keys` (rows of a keys file, `MEMSTORE_API_KEYS`).
+async fn serve_with_file_keys(
+    catalog: &Arc<dyn iceberg::Catalog>,
+    idp: &Idp,
+    directory_only: bool,
+    secret_key: Option<&str>,
+    secret_env: &[(&str, &str)],
+    file_keys: Vec<Value>,
+) -> String {
+    let mut keys = vec![
+        json!({"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+               "user": "svc:platform", "admin": true}),
+    ];
+    keys.extend(file_keys);
+    let auth = TokenAuth::new(Some(&Value::from(keys).to_string()), None)
         .unwrap()
         .allow_local_issuers()
         .with_oidc(
@@ -238,9 +295,16 @@ async fn start(directory_only: bool) -> Env {
         Scope::Org,
         vec![],
         Options {
-            catalog: Some(catalog),
+            catalog: Some(catalog.clone()),
             token_auth: Some(auth),
             directory_only,
+            secret_key: secret_key.map(|k| auth::secret::SecretKey::parse(k).unwrap()),
+            secret_env: (!secret_env.is_empty()).then(|| {
+                secret_env
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            }),
             ..Default::default()
         },
     ));
@@ -253,12 +317,7 @@ async fn start(directory_only: bool) -> Env {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Env {
-        server,
-        idp,
-        store,
-        _dir: dir,
-    }
+    server
 }
 
 /// One person at a terminal: their own config directory.
@@ -1143,6 +1202,336 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     assert!(out.contains("not a member of org initech"), "{out}");
 }
 
+/// The files under `dir` whose bytes contain `needle`.
+fn files_containing(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_containing(&path, needle));
+        } else if std::fs::read(&path)
+            .unwrap()
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The directory is an Iceberg table anyone who can read the bucket reads: an org's provider client
+/// secret goes in sealed with the server's key (or as the name of the server's environment variable),
+/// never in plain text, and still reaches the provider when people sign in.
+#[tokio::test]
+async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_people_in() {
+    // 32 bytes, base64.
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const SECRET: &str = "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";
+    // The server's environment: its own key and a cloud credential, which no org may read, and the
+    // variable the operator set aside for initech's secret.
+    const CLOUD: &str = "cloud-credential-for-the-server-only";
+    const FROM_ENV: &str = "initech-secret-from-the-environment";
+    let server_env = [
+        ("MEMSTORE_SECRET_KEY", KEY),
+        ("CLOUD_SECRET_ACCESS_KEY", CLOUD),
+        ("MEMSTORE_IDP_SECRET_INITECH", FROM_ENV),
+    ];
+    let env = start_with(true, Some(KEY), &server_env).await;
+    let okta = start_idp_for("initech-cli").await;
+    let s = env.server.as_str();
+    // Another server on the same catalog, with no MEMSTORE_SECRET_KEY.
+    let keyless = serve_catalog(&env.catalog, &env.idp, true, None, &[]).await;
+    let (ops, peter, keyless_ops) = (Person::new(), Person::new(), Person::new());
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "initech", "--admin", "peter@initech.com"])
+        .await;
+    peter
+        .sign_in(
+            &env,
+            "peter@initech.com",
+            &["join", s, "--org", "initech", "--no-browser"],
+        )
+        .await;
+    let u = okta.url.as_str();
+    let setup = |secret: &'static str| {
+        [
+            "auth",
+            "setup",
+            "--org",
+            "initech",
+            "--provider",
+            "okta",
+            "--issuer",
+            u,
+            "--client-id",
+            "initech-cli",
+            "--client-secret",
+            secret,
+        ]
+    };
+    // The directory's raw rows, as anyone who can read the bucket reads them, once they include `want`
+    // (this reader's snapshot may be up to a second behind the server's write).
+    let rows_with = |want: &'static str| {
+        let store = &env.store;
+        async move {
+            let t = Instant::now();
+            loop {
+                let rows = format!("{:?}", store.directory_events().await.unwrap());
+                if rows.contains(want) || t.elapsed() > Duration::from_secs(15) {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+
+    // A server with no key to seal it with refuses a literal secret, even from the platform's admin, and
+    // says what to do; nothing is stored.
+    keyless_ops
+        .ok(&[
+            "auth",
+            "login",
+            "--server",
+            &keyless,
+            "--api-key",
+            ADMIN_KEY,
+        ])
+        .await;
+    let out = keyless_ops.refused(&setup(SECRET)).await;
+    assert!(
+        out.contains("MEMSTORE_SECRET_KEY") && out.contains("env:MEMSTORE_IDP_SECRET_<NAME>"),
+        "{out}"
+    );
+
+    // With the key, the server seals it: neither the directory's rows nor any file of the catalog holds it.
+    let out = peter.ok(&setup(SECRET)).await;
+    assert!(out.contains("initech signs in with okta"), "{out}");
+    let raw = rows_with("auth.provider").await;
+    // The keyless server stored nothing.
+    assert_eq!(raw.matches("auth.provider").count(), 1, "{raw}");
+    assert!(!raw.contains(SECRET), "{raw}");
+    assert!(raw.contains("sealed:"), "{raw}");
+    let leaked = files_containing(env.dir.path(), SECRET);
+    assert!(leaked.is_empty(), "the secret is in {leaked:?}");
+
+    // Signing in, the server opens it for the CLI, which hands it to the provider.
+    let http = reqwest::Client::new();
+    let meta = |org: &'static str| {
+        let http = http.clone();
+        let url = format!("{s}/.well-known/oauth-protected-resource?org={org}");
+        async move {
+            http.get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let m = meta("initech").await;
+    assert_eq!(m["memstore_cli_client_secret"], SECRET, "{m}");
+    let out = peter
+        .sign_in_at(
+            &okta,
+            "peter@initech.com",
+            &["auth", "login", "--no-browser"],
+        )
+        .await;
+    assert!(out.contains("counts in initech only"), "{out}");
+    assert_eq!(*okta.secrets.lock().unwrap(), vec![SECRET.to_string()]);
+    peter.ok(&["remote", "search", "anything"]).await;
+
+    // Views show that there is a secret, never it or its sealed form.
+    let show = |org: &'static str| {
+        let http = http.clone();
+        async move {
+            http.post(format!("{s}/admin"))
+                .bearer_auth(ADMIN_KEY)
+                .body(json!({"op": "show", "org": org}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+    let view = show("initech").await;
+    assert!(
+        !view.contains(SECRET) && !view.contains("sealed:"),
+        "{view}"
+    );
+    assert!(view.contains(r#""client_secret":"set""#), "{view}");
+    let out = peter.ok(&["org", "show"]).await;
+    assert!(!out.contains(SECRET) && !out.contains("sealed:"), "{out}");
+    let out = peter.ok(&["auth", "status"]).await;
+    assert!(!out.contains(SECRET) && !out.contains("sealed:"), "{out}");
+
+    // An org whose provider was connected before secrets were sealed still signs people in, and its
+    // view doesn't show the secret either.
+    ops.ok(&["create-org", "legacy", "--admin", "lee@legacy.com"])
+        .await;
+    let old = json!({"kind": "oidc", "issuer": u, "client_ids": ["legacy-cli"],
+                     "client_secret": "legacy-plain-secret", "groups_claim": "groups", "required": false});
+    env.store
+        .append_directory(&[directory::Event {
+            at: 0,
+            actor: "owner".into(),
+            op: "auth.provider".into(),
+            org: "legacy".into(),
+            team: None,
+            user: None,
+            role: None,
+            detail: Some(old.to_string()),
+            version: directory::EVENT_VERSION,
+        }])
+        .await
+        .unwrap();
+    // The server re-reads the directory at most every few seconds.
+    let t = Instant::now();
+    let m = loop {
+        let m = meta("legacy").await;
+        if m["memstore_org"] == "legacy" || t.elapsed() > Duration::from_secs(15) {
+            break m;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        m["memstore_cli_client_secret"], "legacy-plain-secret",
+        "{m}"
+    );
+    let view = show("legacy").await;
+    assert!(!view.contains("legacy-plain-secret"), "{view}");
+
+    // `identity check`'s look at the directory flags it, and says how to fix it; initech's sealed secret
+    // opens with the key. (In-process: the test's local catalog lives in this process's memory.)
+    rows_with("legacy-plain-secret").await;
+    let dir = directory::Directory::load(&env.store).await.unwrap();
+    let key = auth::secret::SecretKey::parse(KEY).unwrap();
+    let checks = memstore::server::directory_secrets_check(&dir, Some(&key), &|_| None);
+    let text: String = checks
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {}: {}\n",
+                if c.ok { "ok" } else { "FAIL" },
+                c.what,
+                c.detail
+            )
+        })
+        .collect();
+    assert!(
+        text.contains("FAIL legacy client secret: stored in plain text")
+            && text.contains("memstore auth setup --org legacy"),
+        "{text}"
+    );
+    assert!(text.contains("ok initech client secret: sealed"), "{text}");
+    assert!(!text.contains("legacy-plain-secret"), "{text}");
+    // A server with another key can't open initech's.
+    let other = auth::secret::SecretKey::parse(&"ab".repeat(32)).unwrap();
+    let checks = memstore::server::directory_secrets_check(&dir, Some(&other), &|_| None);
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.what == "initech client secret" && !c.ok),
+        "{}",
+        checks.len()
+    );
+
+    // An org's admin can't point the secret at the server's other variables: what it resolves to is
+    // served to anyone who asks how to sign in, so that would hand out the server's key or its cloud
+    // credentials. Only a MEMSTORE_IDP_SECRET_ variable the operator set aside can be named.
+    for name in [
+        "env:MEMSTORE_SECRET_KEY",
+        "env:CLOUD_SECRET_ACCESS_KEY",
+        "env:MEMSTORE_IDP_SECRETX",
+    ] {
+        let out = peter.refused(&setup(name)).await;
+        assert!(
+            out.contains("not allowed") && out.contains("MEMSTORE_IDP_SECRET_"),
+            "{out}"
+        );
+        let m = meta("initech").await.to_string();
+        assert!(!m.contains(KEY) && !m.contains(CLOUD), "{m}");
+    }
+    let out = peter
+        .refused(&setup("env:MEMSTORE_IDP_SECRET_NOT_SET"))
+        .await;
+    assert!(out.contains("not set on this server"), "{out}");
+
+    // Or the secret stays in the server's environment, and the directory names the variable.
+    peter.ok(&setup("env:MEMSTORE_IDP_SECRET_INITECH")).await;
+    let m = meta("initech").await;
+    assert_eq!(m["memstore_cli_client_secret"], FROM_ENV, "{m}");
+    assert!(
+        show("initech")
+            .await
+            .contains("env:MEMSTORE_IDP_SECRET_INITECH")
+    );
+    let raw = rows_with("env:MEMSTORE_IDP_SECRET_INITECH").await;
+    assert!(!raw.contains(SECRET) && !raw.contains(FROM_ENV), "{raw}");
+
+    // A row that names another variable (written before names were checked, or by hand) is never read.
+    ops.ok(&["create-org", "sneaky", "--admin", "sam@sneaky.com"])
+        .await;
+    let sneaky = json!({"kind": "oidc", "issuer": u, "client_ids": ["sneaky-cli"],
+                        "client_secret": "env:MEMSTORE_SECRET_KEY", "groups_claim": "groups", "required": false});
+    env.store
+        .append_directory(&[directory::Event {
+            at: 0,
+            actor: "owner".into(),
+            op: "auth.provider".into(),
+            org: "sneaky".into(),
+            team: None,
+            user: None,
+            role: None,
+            detail: Some(sneaky.to_string()),
+            version: directory::EVENT_VERSION,
+        }])
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let m = loop {
+        let m = meta("sneaky").await;
+        if m["memstore_org"] == "sneaky" || t.elapsed() > Duration::from_secs(15) {
+            break m;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(m["memstore_org"], "sneaky", "{m}");
+    assert!(m["memstore_cli_client_secret"].is_null(), "{m}");
+    assert!(!m.to_string().contains(KEY), "{m}");
+    // And the directory check flags it.
+    rows_with("sneaky-cli").await;
+    let dir = directory::Directory::load(&env.store).await.unwrap();
+    let lookup = |n: &str| {
+        server_env
+            .iter()
+            .find(|(k, _)| *k == n)
+            .map(|(_, v)| v.to_string())
+    };
+    let checks = memstore::server::directory_secrets_check(&dir, Some(&key), &lookup);
+    let flagged = checks
+        .iter()
+        .find(|c| c.what == "sneaky client secret")
+        .expect("sneaky's secret is checked");
+    assert!(
+        !flagged.ok && flagged.detail.contains("not allowed"),
+        "{}",
+        flagged.detail
+    );
+    assert!(!flagged.detail.contains(KEY));
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.what == "initech client secret" && c.ok),
+        "initech's env: secret resolves"
+    );
+}
+
 /// The key `apikey create` printed, once.
 fn printed_key(out: &str) -> String {
     out.lines()
@@ -1392,4 +1781,499 @@ async fn an_org_admin_creates_service_keys_that_read_only_their_scope_until_revo
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(me(short).await, 401);
     assert_eq!(me(writer).await, 200);
+}
+
+/// A POST to the public port with `bearer`: the HTTP status and the JSON answer.
+async fn post(server: &str, path: &str, bearer: &str, body: Value) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .post(format!("{server}{path}"))
+        .bearer_auth(bearer)
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+/// `GET /me` with `bearer`.
+async fn me_of(server: &str, bearer: &str) -> Value {
+    reqwest::Client::new()
+        .get(format!("{server}/me"))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// The episode id in `remember_memory`'s answer.
+fn remembered_episode(text: &str) -> String {
+    text.split("episode ")
+        .nth(1)
+        .and_then(|t| t.split(',').next())
+        .unwrap_or_else(|| panic!("no episode in: {text}"))
+        .to_string()
+}
+
+/// An episode's recorded source, as `query_memory` shows it to `bearer`; retried while the server's
+/// snapshot catches up.
+async fn source_of(server: &str, bearer: &str, episode: &str) -> String {
+    let q = json!({"query": {"find": "passages", "id": [episode]}});
+    let t = Instant::now();
+    loop {
+        let (text, _) = call_tool(server, bearer, "", "query_memory", q.clone()).await;
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if let Some(s) = v["results"][0]["source"].as_str() {
+            return s.to_string();
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "{text}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_ingest_key_only_writes_and_every_agent_write_is_bounded_and_signed() {
+    let env = start(false).await;
+    let s = env.server.as_str();
+    let (ops, gina, hal, nora) = (Person::new(), Person::new(), Person::new(), Person::new());
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "globex", "--admin", "gina@globex.com"])
+        .await;
+    ops.ok(&["invite", "--email", "hal@globex.com"]).await;
+    remember(&env.store, &Scope::org("globex").unwrap(), "deal:3", "lena").await;
+    gina.sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+        .await;
+    hal.sign_in(&env, "hal@globex.com", &["join", s, "--no-browser"])
+        .await;
+
+    // One key per connector: the Slack feed only writes, CI reads and writes, a dashboard only reads.
+    let out = gina
+        .ok(&[
+            "apikey",
+            "create",
+            "--name",
+            "slack_feed",
+            "--role",
+            "ingest",
+        ])
+        .await;
+    assert!(
+        out.contains("create ingest key slack_feed for globex"),
+        "{out}"
+    );
+    let ingest = printed_key(&out);
+    let writer = printed_key(
+        &gina
+            .ok(&["apikey", "create", "--name", "ci", "--role", "writer"])
+            .await,
+    );
+    let reader = printed_key(&gina.ok(&["apikey", "create", "--name", "dash"]).await);
+    let list = gina.ok(&["apikey", "list"]).await;
+    assert!(list.contains("slack_feed\t(org)\tingest"), "{list}");
+
+    // The ingest key writes, and lists only the tool that writes.
+    let note = json!({"source": "slack:#deals", "body": "the globex renewal closed at 40k"});
+    let (text, failed) = call_tool(s, &ingest, "", "remember_memory", note).await;
+    assert!(
+        !failed && text.contains("remembered in org:globex as episode"),
+        "{text}"
+    );
+    let fed = remembered_episode(&text);
+    let list_tools = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let (_, list) = post(s, "/mcp", &ingest, list_tools).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["remember_memory"], "{list}");
+
+    // It reads nothing back: not through a read tool, nor search, query or episode over HTTP, nor the
+    // directory's view of its org.
+    for (tool, args) in [
+        ("search_memory", json!({"query": "renewal"})),
+        ("get_episode", json!({"episode_id": fed})),
+        ("query_memory", json!({"query": {"find": "entities"}})),
+        ("get_entity", json!({"id": "deal:3"})),
+    ] {
+        let (text, failed) = call_tool(s, &ingest, "", tool, args).await;
+        assert!(
+            failed && text.contains("key:globex/slack_feed is an ingest key"),
+            "{tool}: {text}"
+        );
+    }
+    for (path, row) in [
+        ("/search", json!(["deal", 5])),
+        ("/query", json!({"find": "entities"})),
+        ("/episode", json!([fed])),
+    ] {
+        let (status, body) = post(s, path, &ingest, json!({"calls": [row]})).await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("is an ingest key"),
+            "{path}: {body}"
+        );
+    }
+    let show = json!({"op": "show", "org": "globex"});
+    let (status, body) = post(s, "/admin", &ingest, show).await;
+    assert_eq!(status, 403, "{body}");
+    // `/me` says who it is, not who else is in the org; a reader key's does name its org.
+    let me = me_of(s, &ingest).await;
+    assert_eq!(me["user"], "key:globex/slack_feed", "{me}");
+    assert_eq!(me["memberships"], json!({}), "{me}");
+    let me = me_of(s, &reader).await;
+    assert!(me["memberships"]["globex"].is_object(), "{me}");
+
+    // What it wrote is there for those who read, signed by the key that wrote it.
+    let source = source_of(s, &writer, &fed).await;
+    assert_eq!(
+        source,
+        "mcp:remember_memory:key:globex/slack_feed:slack:#deals"
+    );
+
+    // A reader key doesn't write.
+    let note = json!({"source": "dash", "body": "a dashboard's note"});
+    let (text, failed) = call_tool(s, &reader, "", "remember_memory", note).await;
+    assert!(
+        failed && text.contains("key:globex/dash only reads"),
+        "{text}"
+    );
+
+    // A writer key's episode carries its author.
+    let note = json!({"source": "ci:build-9", "body": "build 9 of the billing service shipped"});
+    let (text, failed) = call_tool(s, &writer, "", "remember_memory", note).await;
+    assert!(!failed, "{text}");
+    let source = source_of(s, &writer, &remembered_episode(&text)).await;
+    assert_eq!(source, "mcp:remember_memory:key:globex/ci:ci:build-9");
+
+    // A member remembers into their org, signed with their email.
+    let hal_token = hal.ok(&["auth", "print-token"]).await;
+    let note = json!({"source": "call:2026-10-14", "body": "hal heard the renewal is at risk"});
+    let (text, failed) = call_tool(
+        s,
+        hal_token.trim(),
+        "?org=globex",
+        "remember_memory",
+        note.clone(),
+    )
+    .await;
+    assert!(
+        !failed && text.contains("remembered in org:globex"),
+        "{text}"
+    );
+    let source = source_of(s, &writer, &remembered_episode(&text)).await;
+    assert_eq!(source, "mcp:remember_memory:hal@globex.com:call:2026-10-14");
+
+    // Someone who isn't a member of globex can't write there.
+    nora.login(&env, "nora@initech.com").await;
+    let nora_token = nora.ok(&["auth", "print-token"]).await;
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "remember_memory", "arguments": note}});
+    let (status, body) = post(s, "/mcp?org=globex", nora_token.trim(), call).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("nora@initech.com is not a member of org globex"),
+        "{body}"
+    );
+}
+
+/// The `apikey list` line for key `name`.
+fn key_line(list: &str, name: &str) -> String {
+    list.lines()
+        .find(|l| l.starts_with(&format!("{name}\t")))
+        .unwrap_or_else(|| panic!("no key {name} in: {list}"))
+        .to_string()
+}
+
+/// `args` as `&str`s, for [`Person::ok`] and [`Person::refused`].
+fn strs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+#[tokio::test]
+async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and_show_when_last_used()
+ {
+    let env = start(false).await;
+    let s = env.server.as_str();
+    let (ops, gina, hal, ci) = (Person::new(), Person::new(), Person::new(), Person::new());
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "globex", "--admin", "gina@globex.com"])
+        .await;
+    ops.ok(&["create-team", "sales"]).await;
+    ops.ok(&["create-team", "eng"]).await;
+    ops.ok(&["invite", "--email", "hal@globex.com", "--team", "sales"])
+        .await;
+    remember(
+        &env.store,
+        &Scope::team("globex", "sales").unwrap(),
+        "deal:1",
+        "priya",
+    )
+    .await;
+    remember(&env.store, &Scope::org("globex").unwrap(), "deal:3", "lena").await;
+
+    // The operator's keys file, as `memstore keys new` writes it: Hal's CI key, an admin key, a key that
+    // holds groups, and someone else's key. A second server reads it at start, as servers always have.
+    const HAL_KEY: &str = "msk_hal_ci_file_key_for_tests_0123456789";
+    const OPS_KEY: &str = "msk_ops_file_admin_key_for_tests_0123456789";
+    let hash = |k: &str| auth::hex(&sha2::Sha256::digest(k.as_bytes()));
+    let rows = vec![
+        json!({"id": "Hal-CI", "sha256": hash(HAL_KEY), "user": "hal@globex.com"}),
+        json!({"id": "ops", "sha256": hash(OPS_KEY), "user": "svc:ops", "admin": true}),
+        json!({"id": "sales_bot", "sha256": hash("msk_sales_bot"), "user": "hal@globex.com",
+               "groups": ["team.sales"]}),
+        json!({"id": "stranger", "sha256": hash("msk_stranger"), "user": "nina@initech.com"}),
+    ];
+    let file = env.dir.path().join("keys.json");
+    std::fs::write(&file, Value::from(rows.clone()).to_string()).unwrap();
+    let file = file.to_str().unwrap().to_string();
+    let s2 = serve_with_file_keys(&env.catalog, &env.idp, false, None, &[], rows).await;
+    let me = me_of(&s2, HAL_KEY).await;
+    assert_eq!(me["user"], "hal@globex.com", "{me}");
+    assert!(me["api_key"].is_null(), "{me}");
+    let import = |extra: &[&str]| {
+        let mut a = vec!["apikey", "import", "--org", "globex", "--from", &file];
+        a.extend_from_slice(extra);
+        a.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+
+    // A file key is imported by the operator or by its own holder, never by anyone else: an import makes
+    // the directory answer for the key, and revoking it stops the key. Hal, a member signed in as
+    // himself (not with the key), is refused; so is Gina, globex's admin, even through the server that
+    // holds the keys file. Nothing is written.
+    hal.sign_in(&env, "hal@globex.com", &["join", s, "--no-browser"])
+        .await;
+    let hal_ci = import(&["--only", "Hal-CI", "--team", "sales"]);
+    let out = hal.refused(&strs(&hal_ci)).await;
+    assert!(out.contains("may not import file keys"), "{out}");
+    gina.sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+        .await;
+    let gina2 = Person::new();
+    gina2
+        .sign_in(&env, "gina@globex.com", &["join", &s2, "--no-browser"])
+        .await;
+    let out = gina2.refused(&strs(&hal_ci)).await;
+    assert!(
+        out.contains("gina@globex.com may not import file keys"),
+        "{out}"
+    );
+    let out = gina
+        .refused(&[
+            "apikey", "import", "--org", "acme", "--from", &file, "--only", "Hal-CI",
+        ])
+        .await;
+    assert!(out.contains("may not import file keys"), "{out}");
+    let events = format!("{:?}", env.store.directory_events().await.unwrap());
+    assert!(!events.contains(&hash(HAL_KEY)), "{events}");
+
+    // The operator imports the whole file: refused, since some rows can't keep what they hold, and none
+    // goes in.
+    let ops2 = Person::new();
+    ops2.ok(&["auth", "login", "--server", &s2, "--api-key", ADMIN_KEY])
+        .await;
+    let out = ops2.refused(&strs(&import(&[]))).await;
+    assert!(out.contains("file key ops is an admin key"), "{out}");
+    assert!(gina.ok(&["apikey", "list"]).await.contains("no keys"));
+    for (extra, why) in [
+        (
+            vec!["--only", "sales_bot"],
+            "file key sales_bot holds groups (team.sales)",
+        ),
+        (
+            vec!["--only", "stranger"],
+            "acts as nina@initech.com, who is not a member of globex",
+        ),
+        // Hal isn't in eng: as an eng key it would read more than it does.
+        (
+            vec!["--only", "Hal-CI", "--team", "eng"],
+            "acts as hal@globex.com, who is not a member of globex/eng",
+        ),
+    ] {
+        let out = ops2.refused(&strs(&import(&extra))).await;
+        assert!(out.contains(why), "{out}");
+    }
+    // Through a server that doesn't hold the file key, even the operator's import can't be checked
+    // against the key: refused, so a hash read from a keys file never becomes a directory key (one that
+    // would answer the real key on such a server, its requests and writes landing in another org).
+    let out = ops.refused(&strs(&hal_ci)).await;
+    assert!(
+        out.contains("run the import against a server that has the keys file"),
+        "{out}"
+    );
+
+    // A row passed off as a lesser key than the one the server holds under that hash is refused: the
+    // admin key can't be taken over by importing it as Hal's.
+    let gina_token = gina.ok(&["auth", "print-token"]).await;
+    let forged = json!({"op": "import_keys", "org": "globex", "team": null, "role": "writer",
+                        "keys": [{"id": "ops", "sha256": hash(OPS_KEY), "user": "hal@globex.com"}]});
+    let (status, body) = post(&s2, "/admin", gina_token.trim(), forged).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not the key this server holds"),
+        "{body}"
+    );
+
+    // Nor can a key be created with a hash: the server hashes the key it is sent, so only a key's
+    // holder can register it. A hash passed off as the key is no key.
+    let steal = json!({"op": "create_key", "org": "globex", "name": "stolen", "team": null,
+                       "role": "writer", "expires_at": null, "sha256": hash(HAL_KEY)});
+    let (status, body) = post(s, "/admin", gina_token.trim(), steal).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("hash is computed by the server"),
+        "{body}"
+    );
+    let steal = json!({"op": "create_key", "org": "globex", "name": "stolen", "team": null,
+                       "role": "writer", "expires_at": null, "key": hash(HAL_KEY)});
+    let (status, body) = post(s, "/admin", gina_token.trim(), steal).await;
+    assert_eq!(status, 403, "{body}");
+    let events = format!("{:?}", env.store.directory_events().await.unwrap());
+    assert!(!events.contains(&hash(HAL_KEY)), "{events}");
+    // And a server's own file key (here the admin key) can't be made a directory key by its holder.
+    let reuse = json!({"op": "create_key", "org": "globex", "name": "stolen", "team": null,
+                       "role": "writer", "expires_at": null, "key": OPS_KEY});
+    let (status, body) = post(&s2, "/admin", gina_token.trim(), reuse).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("already in use"),
+        "{body}"
+    );
+
+    // Hal's CI job, holding the key, imports it itself, signed in with it, for sales, the team Hal is
+    // in (not eng, which he isn't). The directory holds its hash only.
+    ci.ok(&["auth", "login", "--server", &s2, "--api-key", HAL_KEY])
+        .await;
+    let out = ci
+        .refused(&[
+            "apikey", "import", "--self", "--org", "globex", "--team", "eng",
+        ])
+        .await;
+    assert!(out.contains("not a member of globex/eng"), "{out}");
+    let out = ci
+        .ok(&[
+            "apikey", "import", "--self", "--org", "globex", "--team", "sales",
+        ])
+        .await;
+    assert!(
+        out.contains(
+            "import file key Hal-CI (hal@globex.com) as writer key hal_ci for globex/sales"
+        ),
+        "{out}"
+    );
+    let events = format!("{:?}", env.store.directory_events().await.unwrap());
+    assert!(!events.contains(HAL_KEY), "{events}");
+    // From now on the key is the directory's: as a service key it manages nothing, not even this.
+    let out = ci
+        .refused(&[
+            "apikey", "import", "--self", "--org", "globex", "--team", "sales",
+        ])
+        .await;
+    assert!(out.contains("is a service key"), "{out}");
+    gina.ok(&["apikey", "create", "--name", "unused"]).await;
+
+    // The same key works on the server whose file still lists it, now as the directory's key: its team
+    // only, and nothing it couldn't do before.
+    let t = Instant::now();
+    let me = loop {
+        let me = me_of(&s2, HAL_KEY).await;
+        if me["user"] == "key:globex/hal_ci" || t.elapsed() > Duration::from_secs(15) {
+            break me;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(me["user"], "key:globex/hal_ci", "{me}");
+    assert_eq!(me["scope"], "team:globex/sales", "{me}");
+    assert_eq!(me["admin"], false, "{me}");
+    ci.ok(&["auth", "login", "--server", &s2, "--api-key", HAL_KEY])
+        .await;
+    let found = ci.search_until("deal owner", "priya").await;
+    assert!(
+        found.contains("priya") && !found.contains("lena"),
+        "{found}"
+    );
+    ci.ok(&["config", "set", "org", "globex"]).await;
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("reads team globex/sales only"), "{out}");
+    ci.ok(&["use", "acme"]).await;
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("not a member of org acme"), "{out}");
+    let out = ci.refused(&["create-team", "ci_team"]).await;
+    assert!(out.contains("is a service key"), "{out}");
+    // The admin file key stays the file's, and still an admin.
+    assert_eq!(me_of(&s2, OPS_KEY).await["admin"], true);
+
+    // Used, the key shows when; the key nobody used shows never. Gina asks the other server, which
+    // reads what the first one recorded.
+    let t = Instant::now();
+    let list = loop {
+        let list = gina.ok(&["apikey", "list"]).await;
+        if !key_line(&list, "hal_ci").contains("last used never")
+            || t.elapsed() > Duration::from_secs(15)
+        {
+            break list;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let year = chrono::Utc::now().format("%Y-").to_string();
+    assert!(
+        key_line(&list, "hal_ci").contains(&format!("last used {year}")),
+        "{list}"
+    );
+    assert!(
+        key_line(&list, "unused").ends_with("last used never"),
+        "{list}"
+    );
+
+    // Revoked in the directory, the key is refused, though the server's keys file still lists it.
+    gina.ok(&["apikey", "revoke", "hal_ci"]).await;
+    let t = Instant::now();
+    let status = loop {
+        let status = reqwest::Client::new()
+            .get(format!("{s2}/me"))
+            .bearer_auth(HAL_KEY)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        if status == 401 || t.elapsed() > Duration::from_secs(15) {
+            break status;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(status, 401);
+    // And it stays revoked: no server, not even one without the keys file, takes it as a new key, even
+    // from its holder, which would bring the file key back.
+    let revive = json!({"op": "create_key", "org": "globex", "name": "revived", "team": null,
+                        "role": "writer", "expires_at": null, "key": HAL_KEY});
+    let (status, body) = post(s, "/admin", gina_token.trim(), revive).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("was revoked"),
+        "{body}"
+    );
+    assert_eq!(
+        reqwest::Client::new()
+            .get(format!("{s2}/me"))
+            .bearer_auth(HAL_KEY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
 }

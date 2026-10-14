@@ -20,7 +20,14 @@
 //!
 //! Service accounts (`memstore apikey create`) are API keys an org's admins create for CI and other
 //! non-people. Only a key's sha256 is stored. A key reads its org's memory, or only its team's, never
-//! more, and writes there only if its role is `writer`.
+//! more, and writes there only if its role is `writer`. An `ingest` key only writes: it reads nothing, so
+//! a connector that feeds memory can't be used to read it back.
+//!
+//! Keys an operator kept in a keys file (`MEMSTORE_API_KEYS`, `memstore keys new`) move here with
+//! `memstore apikey import`: each file row becomes a directory key with the same sha256, so its holder
+//! keeps using the same key, and with no more than it had (an admin key, or one holding groups, is
+//! refused rather than narrowed in silence or widened). Once a file key is in the directory, the
+//! directory decides for it: revoking it there stops it, even while the file still lists it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,9 +53,20 @@ pub struct Event {
     pub role: Option<String>,
     /// `org.profile`: the org's memory profile, JSON. `auth.provider`: its identity provider, JSON (none:
     /// removed). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group. `key.create`:
-    /// the key, JSON ([`KeyDetail`]). `key.revoke`: the key's name.
+    /// the key, JSON ([`KeyDetail`]; an imported file key names the row it came from). `key.revoke`: the
+    /// key's name.
     pub detail: Option<String>,
+    /// The format of this change ([`EVENT_VERSION`] for every change this engine writes; a row from
+    /// before versions is 1). A change of a newer version is never folded: see [`Folded::apply`].
+    pub version: i64,
 }
+
+/// The newest directory change format this engine understands, and the one it writes. Bump it when a
+/// change's meaning changes in a way an older engine would get wrong (a new field it would ignore, a
+/// new op whose absence would widen access). Rolling deploys upgrade every reader before any writer
+/// writes the new version: an older reader that meets it stops folding there (it serves the directory
+/// as of the change before, refuses directory writes, and raises `memstore_directory_blocked`).
+pub const EVENT_VERSION: i64 = 1;
 
 impl Event {
     fn new(actor: &str, op: &str, org: &str) -> Self {
@@ -61,6 +79,7 @@ impl Event {
             user: None,
             role: None,
             detail: None,
+            version: EVENT_VERSION,
         }
     }
     fn team(mut self, team: &str) -> Self {
@@ -136,7 +155,12 @@ impl Event {
                 .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
             {
                 Some(k) => format!(
-                    "create {} key {} for {}{}",
+                    "{} {} key {} for {}{}",
+                    match (&k.imported_from, k.verified) {
+                        (Some(f), true) => format!("import file key {f} as"),
+                        (Some(f), false) => format!("import file key {f} (unverified) as"),
+                        (None, _) => "create".into(),
+                    },
                     k.role.as_str(),
                     k.name,
                     k.team
@@ -191,8 +215,11 @@ pub struct Org {
     /// What this org wants from memory (`memstore org init`), shown to agents that connect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
-    /// The org's own identity provider (`memstore auth setup`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The org's own identity provider (`memstore auth setup`). Shown without its client secret.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "provider_view"
+    )]
     pub provider: Option<Provider>,
     /// Email domains whose verified addresses join the org without an invite, each with the team they
     /// join too (if any).
@@ -217,6 +244,8 @@ pub enum KeyRole {
     Reader,
     /// Also writes (`remember_memory`).
     Writer,
+    /// Only writes: every read (search, query, episodes, the org's profile) is refused.
+    Ingest,
 }
 
 impl KeyRole {
@@ -224,6 +253,7 @@ impl KeyRole {
         match self {
             KeyRole::Reader => "reader",
             KeyRole::Writer => "writer",
+            KeyRole::Ingest => "ingest",
         }
     }
 
@@ -231,7 +261,8 @@ impl KeyRole {
         match s {
             "reader" => Ok(KeyRole::Reader),
             "writer" => Ok(KeyRole::Writer),
-            _ => anyhow::bail!("a key's role is reader or writer, got {s:?}"),
+            "ingest" => Ok(KeyRole::Ingest),
+            _ => anyhow::bail!("a key's role is reader, writer or ingest, got {s:?}"),
         }
     }
 }
@@ -250,6 +281,14 @@ pub struct ServiceKey {
     /// sha256 of the key, hex: what a bearer is matched against. Never shown.
     #[serde(skip)]
     pub sha256: String,
+    /// When it last authenticated, µs since the epoch: not part of the directory's log, filled in from
+    /// the servers' usage records ([`Directory::with_usage`]) for views. None: never (or not looked up).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    /// A verified import of a file key: it stands for that file key wherever a server still lists it.
+    /// No other directory key ever does, whatever its hash.
+    #[serde(skip)]
+    pub verified_import: bool,
 }
 
 /// A `key.create` event's detail.
@@ -261,6 +300,57 @@ pub struct KeyDetail {
     pub role: KeyRole,
     pub expires_at: Option<i64>,
     pub created_by: String,
+    /// Imported from a keys file: the row's id and the user it acted as (`ci (svc:ci)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
+    /// The import was checked against the file key itself: by a server holding a key with this sha256
+    /// (the row matched it), or by the catalog's owner. Only such a key takes the file key's place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+}
+
+/// One row of a keys file (`MEMSTORE_API_KEYS`, `memstore keys new`), as `memstore apikey import` reads
+/// it: only the key's sha256, never the key.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FileKey {
+    pub id: String,
+    pub sha256: String,
+    pub user: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub admin: bool,
+}
+
+/// A keys file's rows: a JSON list of `{id, sha256, user, groups, admin}` (the keys file and
+/// `MEMSTORE_API_KEYS` are the same format), or `{"keys": [...]}`.
+pub fn parse_file_keys(text: &str) -> Result<Vec<FileKey>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum File {
+        List(Vec<FileKey>),
+        Wrapped { keys: Vec<FileKey> },
+    }
+    Ok(match serde_json::from_str::<File>(text)? {
+        File::List(k) | File::Wrapped { keys: k } => k,
+    })
+}
+
+/// The directory name a file key's id becomes: lower-case letters, digits and single underscores
+/// (`Amy@Acme.com` is `amy_acme_com`). None if nothing is left.
+pub fn key_name_of(id: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in id.trim().to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let mut out = out.trim_end_matches('_').to_string();
+    out.truncate(48);
+    let out = out.trim_end_matches('_').to_string();
+    check_name("key", &out).ok().map(|_| out)
 }
 
 /// An org's own identity provider.
@@ -271,8 +361,10 @@ pub struct Provider {
     pub issuer: String,
     /// The client ids its ID tokens may be issued to; the first is the one `memstore auth login` uses.
     pub client_ids: Vec<String>,
-    /// The CLI client's secret, for providers that give installed-app clients one (Google). Such a secret
-    /// is not confidential: it is handed to everyone who signs in.
+    /// The CLI client's secret, for providers that give installed-app clients one (Google): handed to
+    /// those who sign in, but never kept in the directory, which anyone who can read the bucket reads. It
+    /// is stored as `env:MEMSTORE_IDP_SECRET_<NAME>` or `sealed:…` (see [`crate::auth::secret`]); events written before that
+    /// may hold it in plain text, which still works and `memstore identity check` flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists a person's groups.
@@ -281,6 +373,15 @@ pub struct Provider {
     /// Members must sign in through this provider: a sign-in through the server's own is refused here.
     #[serde(default)]
     pub required: bool,
+}
+
+/// An org's provider as views show it: never its client secret, sealed or not.
+fn provider_view<S: serde::Serializer>(p: &Option<Provider>, s: S) -> Result<S::Ok, S::Error> {
+    let shown = p.as_ref().map(|p| Provider {
+        client_secret: p.client_secret.as_deref().map(crate::auth::secret::shown),
+        ..p.clone()
+    });
+    shown.serialize(s)
 }
 
 fn default_groups_claim() -> String {
@@ -319,12 +420,19 @@ pub struct SignIn {
     pub verified_email: bool,
     /// Signed in with an org's service key: it holds its own scope and nothing else.
     pub key: Option<crate::auth::OrgKey>,
+    /// Signed in with a (non-admin) file key: its sha256. Making a request with it proves holding it.
+    pub file_key: Option<String>,
 }
 
 impl SignIn {
     /// Whether this caller may write memory: anyone but a reader key.
     pub fn may_write(&self) -> bool {
-        self.key.as_ref().is_none_or(|k| k.writer)
+        self.key.as_ref().is_none_or(|k| k.role != KeyRole::Reader)
+    }
+
+    /// Whether this caller may read memory: anyone but an ingest key.
+    pub fn may_read(&self) -> bool {
+        self.key.as_ref().is_none_or(|k| k.role != KeyRole::Ingest)
     }
 }
 
@@ -386,10 +494,225 @@ impl Profile {
     }
 }
 
+/// An org as a snapshot keeps it: every field the log folds to.
+#[derive(Serialize, Deserialize)]
+struct SnapOrg {
+    members: BTreeMap<String, Role>,
+    teams: BTreeMap<String, BTreeSet<String>>,
+    profile: Option<Profile>,
+    provider: Option<Provider>,
+    domains: BTreeMap<String, Option<String>>,
+    groups: BTreeMap<String, BTreeSet<String>>,
+    keys: BTreeMap<String, SnapKey>,
+    removed: BTreeSet<String>,
+}
+
+/// A service key as a snapshot keeps it: with its hash, never when it was last used (not the log's).
+#[derive(Serialize, Deserialize)]
+struct SnapKey {
+    team: Option<String>,
+    role: KeyRole,
+    expires_at: Option<i64>,
+    created_by: String,
+    created_at: i64,
+    sha256: String,
+    verified_import: bool,
+}
+
+/// The directory folded from its log, and how much of the log that is.
+#[derive(Clone, Debug)]
+pub struct Folded {
+    pub dir: Directory,
+    /// How many changes are folded in.
+    pub events: u64,
+    /// The time of the last of them (µs since the epoch; 0: none). Every later change is after it.
+    pub last_at: i64,
+    /// A hash chained over every change folded in, in order: equal digests, equal logs.
+    pub digest: String,
+    /// The changes the newest snapshot this fold knows of covers (0: none).
+    pub snapshot_events: u64,
+    /// The first change this engine can't fold (its version is newer than [`EVENT_VERSION`]): the
+    /// fold stops before it, and every change after it waits too, since changes apply in order. Its
+    /// version and time. None: every change was folded.
+    pub blocked: Option<(i64, i64)>,
+}
+
+impl Folded {
+    /// Before the first change.
+    pub fn empty() -> Self {
+        Folded {
+            dir: Directory::empty(),
+            events: 0,
+            last_at: 0,
+            digest: String::new(),
+            snapshot_events: 0,
+            blocked: None,
+        }
+    }
+
+    /// Fold in `events`: all after what is folded in already, in order. Fails closed on a change of a
+    /// version newer than this engine reads: it and everything after it are left out (never applied in
+    /// part, never skipped over), and [`Folded::blocked`] says so. The fold is then the directory as of
+    /// the change before: the last state this engine knows to be right.
+    pub fn apply(&mut self, events: &[Event]) {
+        self.blocked = None;
+        let known = events
+            .iter()
+            .position(|e| e.version > EVENT_VERSION)
+            .unwrap_or(events.len());
+        if let Some(e) = events.get(known) {
+            self.blocked = Some((e.version, e.at));
+        }
+        let events = &events[..known];
+        self.dir.apply_events(events);
+        for e in events {
+            self.digest = chain(&self.digest, e);
+            self.events += 1;
+            self.last_at = self.last_at.max(e.at);
+        }
+    }
+}
+
+/// The digest of a log: `prev`'s changes, then `e`.
+fn chain(prev: &str, e: &Event) -> String {
+    let mut row = json!([e.at, e.actor, e.op, e.org, e.team, e.user, e.role, e.detail]);
+    // Version 1 rows hash as they did before versions, so existing snapshots' digests still match.
+    if e.version != 1 {
+        row.as_array_mut().unwrap().push(json!(e.version));
+    }
+    let row = row.to_string();
+    crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(
+        format!("{prev}\n{row}").as_bytes(),
+    ))
+}
+
+/// What a snapshot's state means changes when the fold does: a snapshot of another format is never
+/// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
+pub const SNAPSHOT_FORMAT: i64 = 1;
+
+/// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
+/// first `events` changes, the last of them at `at`.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub at: i64,
+    pub events: u64,
+    /// The log's digest after those changes ([`Folded::digest`]).
+    pub digest: String,
+    pub format: i64,
+    /// [`Directory::snapshot_json`].
+    pub state: String,
+    /// µs since the epoch.
+    pub taken_at: i64,
+    pub actor: String,
+}
+
+impl Snapshot {
+    pub fn of(f: &Folded, actor: &str, now: i64) -> Self {
+        Snapshot {
+            at: f.last_at,
+            events: f.events,
+            digest: f.digest.clone(),
+            format: SNAPSHOT_FORMAT,
+            state: f.dir.snapshot_json(),
+            taken_at: now,
+            actor: actor.into(),
+        }
+    }
+
+    /// The fold this snapshot stands for.
+    pub fn folded(&self) -> Result<Folded> {
+        anyhow::ensure!(
+            self.format == SNAPSHOT_FORMAT,
+            "snapshot format {} (this engine reads {SNAPSHOT_FORMAT})",
+            self.format
+        );
+        Ok(Folded {
+            dir: Directory::from_snapshot_json(&self.state)?,
+            events: self.events,
+            last_at: self.at,
+            digest: self.digest.clone(),
+            snapshot_events: self.events,
+            blocked: None,
+        })
+    }
+}
+
+/// Whether the newest snapshot agrees with replaying the whole log (`memstore identity check`,
+/// `/admin {"op": "check_directory"}`).
+#[derive(Clone, Debug, Serialize)]
+pub struct SnapshotCheck {
+    /// Changes in the log.
+    pub events: u64,
+    /// The newest snapshot: the changes it covers and the time of the last; none: no snapshot yet.
+    pub snapshot: Option<(u64, i64)>,
+    /// What is wrong; empty: the snapshot is the log's first changes folded, and loading from it gives
+    /// what replaying the whole log gives.
+    pub problems: Vec<String>,
+}
+
+/// Check `snap` against the whole log, `events` (in order).
+pub fn check_snapshot(events: &[Event], snap: Option<&Snapshot>) -> SnapshotCheck {
+    let mut out = SnapshotCheck {
+        events: events.len() as u64,
+        snapshot: snap.map(|s| (s.events, s.at)),
+        problems: vec![],
+    };
+    if let Some(e) = events.iter().find(|e| e.version > EVENT_VERSION) {
+        out.problems.push(format!(
+            "the log has a change of version {} at {}, newer than this engine reads ({EVENT_VERSION}): it serves the directory as of the change before",
+            e.version, e.at
+        ));
+    }
+    let Some(snap) = snap else {
+        return out;
+    };
+    let from_snap = match snap.folded() {
+        Ok(f) => f,
+        Err(e) => {
+            out.problems
+                .push(format!("the snapshot can't be read: {e:#}"));
+            return out;
+        }
+    };
+    let covered = events.iter().take_while(|e| e.at <= snap.at).count();
+    if covered as u64 != snap.events || events[covered..].iter().any(|e| e.at <= snap.at) {
+        out.problems.push(format!(
+            "the snapshot folds {} changes up to {}, but the log has {covered} there (loading ignores it and replays the log)",
+            snap.events, snap.at
+        ));
+        return out;
+    }
+    let mut upto = Folded::empty();
+    upto.apply(&events[..covered]);
+    if upto.digest != snap.digest {
+        out.problems.push(
+            "the snapshot's digest is not the log's: it was folded from other changes".into(),
+        );
+    }
+    if upto.dir.snapshot_json() != snap.state {
+        out.problems
+            .push("the snapshot's state is not what the log's changes fold to".into());
+    }
+    let mut full = upto;
+    full.apply(&events[covered..]);
+    let mut loaded = from_snap;
+    loaded.apply(&events[covered..]);
+    if loaded.dir.snapshot_json() != full.dir.snapshot_json() {
+        out.problems.push(
+            "loading from the snapshot gives another directory than replaying the log".into(),
+        );
+    }
+    out
+}
+
 /// The directory as of its last change.
 #[derive(Clone, Debug, Serialize)]
 pub struct Directory {
     pub orgs: BTreeMap<String, Org>,
+    /// sha256 of every verified file-key import revoked (or gone with its team or org) and not imported
+    /// again: that file key stays refused, though a keys file may still list it.
+    #[serde(skip)]
+    pub retired_keys: BTreeSet<String>,
 }
 
 /// User ids are compared as the IdP's emails are: case-insensitively.
@@ -399,9 +722,25 @@ pub fn user_id(u: &str) -> String {
 
 impl Directory {
     /// The state after `events`. The default org always exists: it is the catalog's own memory.
+    /// Like [`Folded::apply`], it stops before a change of a newer version than this engine reads.
     pub fn fold(events: &[Event]) -> Self {
-        let mut orgs: BTreeMap<String, Org> = BTreeMap::new();
-        orgs.insert(DEFAULT_ORG.into(), Org::default());
+        let mut f = Folded::empty();
+        f.apply(events);
+        f.dir
+    }
+
+    /// The directory before its first change.
+    pub fn empty() -> Self {
+        Directory {
+            orgs: BTreeMap::from([(DEFAULT_ORG.into(), Org::default())]),
+            retired_keys: BTreeSet::new(),
+        }
+    }
+
+    /// Apply `events`, which come after every change already folded in, in order.
+    pub fn apply_events(&mut self, events: &[Event]) {
+        let orgs = &mut self.orgs;
+        let retired = &mut self.retired_keys;
         for e in events {
             let user = e.user.as_deref().map(user_id);
             let team = e.team.as_deref();
@@ -410,7 +749,14 @@ impl Directory {
                 continue;
             }
             if e.op == "org.delete" {
-                orgs.remove(&e.org);
+                if let Some(o) = orgs.remove(&e.org) {
+                    retired.extend(
+                        o.keys
+                            .into_values()
+                            .filter(|k| k.verified_import)
+                            .map(|k| k.sha256),
+                    );
+                }
                 continue;
             }
             let Some(org) = orgs.get_mut(&e.org) else {
@@ -423,7 +769,13 @@ impl Directory {
                 ("team.delete", Some(t), _) => {
                     org.teams.remove(t);
                     // A team made again later is a new team: its old keys don't come back with it.
-                    org.keys.retain(|_, k| k.team.as_deref() != Some(t));
+                    org.keys.retain(|_, k| {
+                        let gone = k.team.as_deref() == Some(t);
+                        if gone && k.verified_import {
+                            retired.insert(k.sha256.clone());
+                        }
+                        !gone
+                    });
                 }
                 ("member.add", _, Some(u)) => {
                     let role = e.role.as_deref().and_then(|r| Role::parse(r).ok());
@@ -490,6 +842,10 @@ impl Directory {
                         .as_deref()
                         .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
                     {
+                        let verified_import = k.imported_from.is_some() && k.verified;
+                        if verified_import {
+                            retired.remove(&k.sha256);
+                        }
                         org.keys.insert(
                             k.name,
                             ServiceKey {
@@ -499,23 +855,123 @@ impl Directory {
                                 created_by: k.created_by,
                                 created_at: e.at,
                                 sha256: k.sha256,
+                                last_used_at: None,
+                                verified_import,
                             },
                         );
                     }
                 }
                 ("key.revoke", _, _) => {
-                    if let Some(name) = &e.detail {
-                        org.keys.remove(name);
+                    if let Some(k) = e.detail.as_ref().and_then(|name| org.keys.remove(name))
+                        && k.verified_import
+                    {
+                        retired.insert(k.sha256);
                     }
                 }
                 _ => {} // a change from a newer engine: ignored
             }
         }
-        Directory { orgs }
     }
 
+    /// The directory as of its last change: the newest snapshot this server knows plus the changes
+    /// after it (see [`Store::directory`]), at most `MEMSTORE_MAX_STALENESS_MS` behind other servers.
     pub async fn load(store: &Store) -> Result<Self> {
-        Ok(Self::fold(&store.directory_events().await?))
+        Ok(store.directory().await?.dir.clone())
+    }
+
+    /// The whole state, as a snapshot keeps it: everything the log folds to, hashes and all (unlike the
+    /// views, which leave hashes out). Deterministic: equal directories give equal text.
+    pub fn snapshot_json(&self) -> String {
+        let orgs: BTreeMap<&String, SnapOrg> = self
+            .orgs
+            .iter()
+            .map(|(name, o)| {
+                let keys = o
+                    .keys
+                    .iter()
+                    .map(|(n, k)| {
+                        let key = SnapKey {
+                            team: k.team.clone(),
+                            role: k.role,
+                            expires_at: k.expires_at,
+                            created_by: k.created_by.clone(),
+                            created_at: k.created_at,
+                            sha256: k.sha256.clone(),
+                            verified_import: k.verified_import,
+                        };
+                        (n.clone(), key)
+                    })
+                    .collect();
+                let org = SnapOrg {
+                    members: o.members.clone(),
+                    teams: o.teams.clone(),
+                    profile: o.profile.clone(),
+                    provider: o.provider.clone(),
+                    domains: o.domains.clone(),
+                    groups: o.groups.clone(),
+                    keys,
+                    removed: o.removed.clone(),
+                };
+                (name, org)
+            })
+            .collect();
+        json!({"orgs": orgs, "retired_keys": self.retired_keys}).to_string()
+    }
+
+    /// A directory from [`Self::snapshot_json`].
+    pub fn from_snapshot_json(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Snap {
+            orgs: BTreeMap<String, SnapOrg>,
+            retired_keys: BTreeSet<String>,
+        }
+        let snap: Snap = serde_json::from_str(text)?;
+        let orgs = snap
+            .orgs
+            .into_iter()
+            .map(|(name, o)| {
+                let keys = o
+                    .keys
+                    .into_iter()
+                    .map(|(n, k)| {
+                        let key = ServiceKey {
+                            team: k.team,
+                            role: k.role,
+                            expires_at: k.expires_at,
+                            created_by: k.created_by,
+                            created_at: k.created_at,
+                            sha256: k.sha256,
+                            last_used_at: None,
+                            verified_import: k.verified_import,
+                        };
+                        (n, key)
+                    })
+                    .collect();
+                let org = Org {
+                    members: o.members,
+                    teams: o.teams,
+                    profile: o.profile,
+                    provider: o.provider,
+                    domains: o.domains,
+                    groups: o.groups,
+                    keys,
+                    removed: o.removed,
+                };
+                (name, org)
+            })
+            .collect();
+        Ok(Directory {
+            orgs,
+            retired_keys: snap.retired_keys,
+        })
+    }
+
+    /// Fill in when each key was last used, from `usage` (µs since the epoch, by sha256).
+    pub fn with_usage(mut self, usage: &std::collections::HashMap<String, i64>) -> Self {
+        for k in self.orgs.values_mut().flat_map(|o| o.keys.values_mut()) {
+            k.last_used_at = usage.get(&k.sha256).copied();
+        }
+        self
     }
 
     fn org(&self, org: &str) -> Result<&Org> {
@@ -684,6 +1140,11 @@ pub struct Actor {
     pub superuser: bool,
     /// How they signed in (an org admin signed in through another org's provider is no admin here).
     pub via: SignIn,
+    /// The catalog's owner, reaching it directly: their imports count as verified (they hold the keys
+    /// files as much as the catalog).
+    pub owner: bool,
+    /// sha256 of the file keys the server checked an import's rows against, and found them to be.
+    pub vouched_keys: BTreeSet<String>,
 }
 
 /// One member of an org as an IdP export lists them.
@@ -786,8 +1247,9 @@ pub enum Change {
         group: String,
         team: String,
     },
-    /// A service account's key (`memstore apikey create`). The CLI makes the key; only its sha256
-    /// comes here.
+    /// A service account's key (`memstore apikey create`). The CLI makes the key and sends it once;
+    /// it is hashed where it arrives, and only its sha256 is kept. A client never names a hash: it could
+    /// name one it doesn't hold the key for (a keys file's), and so capture that key's requests.
     CreateKey {
         org: String,
         name: String,
@@ -796,12 +1258,31 @@ pub enum Change {
         role: KeyRole,
         /// Seconds since the epoch.
         expires_at: Option<i64>,
-        sha256: String,
+        key: NewKey,
     },
     RevokeKey {
         org: String,
         name: String,
     },
+    /// Move a keys file's rows into the directory as the org's (or `team`'s) keys, each named after its
+    /// row's id, with `role`. Only rows that map to no more than they hold are taken; one that doesn't is
+    /// refused, and with it the whole import.
+    ImportKeys {
+        org: String,
+        team: Option<String>,
+        #[serde(default = "writer")]
+        role: KeyRole,
+        #[serde(default)]
+        keys: Vec<FileKey>,
+        /// The caller's own file key, the one the request is made with (`apikey import --self`): the
+        /// server fills `keys` with it.
+        #[serde(default, rename = "self")]
+        self_import: bool,
+    },
+}
+
+fn writer() -> KeyRole {
+    KeyRole::Writer
 }
 
 impl Change {
@@ -825,8 +1306,27 @@ impl Change {
             | Change::MapGroup { org, .. }
             | Change::UnmapGroup { org, .. }
             | Change::CreateKey { org, .. }
-            | Change::RevokeKey { org, .. } => org,
+            | Change::RevokeKey { org, .. }
+            | Change::ImportKeys { org, .. } => org,
         }
+    }
+}
+
+/// A new key, as the client made it: hashed where it arrives, never stored, logged or shown.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NewKey(pub String);
+
+impl std::fmt::Debug for NewKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NewKey(..)")
+    }
+}
+
+impl NewKey {
+    /// The sha256 the directory keeps, hex.
+    pub fn sha256(&self) -> String {
+        crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(self.0.as_bytes()))
     }
 }
 
@@ -846,6 +1346,20 @@ macro_rules! refuse {
     ($($t:tt)*) => { return Err(Refused(format!($($t)*)).into()) };
 }
 
+/// Ready `change` for the directory, where the server (or the catalog's owner) holds `key`: a provider's
+/// literal client secret is sealed with it, a sealed one must open with it; refused without a key.
+pub fn seal_secrets(
+    change: &mut Change,
+    key: Option<&crate::auth::secret::SecretKey>,
+) -> Result<()> {
+    if let Change::SetProvider { org, provider } = change
+        && let Some(s) = &provider.client_secret
+    {
+        provider.client_secret = Some(crate::auth::secret::protect(org, s, key).map_err(Refused)?);
+    }
+    Ok(())
+}
+
 /// The events that make `change`, checked against `dir` and what `actor` may do. Nothing is written.
 pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
     let org_name = change.org();
@@ -856,8 +1370,22 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
     }
     let me = actor.user.as_str();
     // Creating and deleting orgs is the catalog owner's; the rest is the org's admins'.
+    // A file key is the operator's or its holder's to import, never an org admin's: an import makes the
+    // directory answer for the key, and revoking it then stops the key.
+    if let Change::ImportKeys { keys, .. } = change {
+        let holder = !keys.is_empty()
+            && keys.iter().all(|k| {
+                actor.via.file_key.as_deref() == Some(k.sha256.to_ascii_lowercase().as_str())
+            });
+        if !actor.superuser && !holder {
+            refuse!(
+                "{me} may not import file keys: only the operator (an admin key, or the catalog's owner with --direct) or the key's own holder (`memstore apikey import --self`, signed in with that key) may"
+            );
+        }
+    }
     let owner_only = matches!(change, Change::CreateOrg { .. } | Change::DeleteOrg { .. });
-    if !actor.superuser && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
+    let imports = matches!(change, Change::ImportKeys { .. });
+    if !actor.superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
         refuse!(
             "{me} may not change org {org_name}{}",
             if owner_only {
@@ -1004,6 +1532,15 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             if p.groups_claim.trim().is_empty() {
                 refuse!("the groups claim can't be empty");
             }
+            // Anyone who can read the bucket reads the directory: a secret goes in sealed with the
+            // server's key, or as the name of the server's environment variable that holds it.
+            if let Some(s) = &p.client_secret
+                && crate::auth::secret::stored(s) == crate::auth::secret::Stored::Plain
+            {
+                refuse!(
+                    "the client secret goes into the directory sealed or as env:MEMSTORE_IDP_SECRET_<NAME>, never in plain text"
+                );
+            }
             // A client is one org's: sharing it would let one org's sign-ins count in another.
             for (other, o) in &dir.orgs {
                 if let Some(q) = o.provider.as_ref().filter(|_| other != org_name)
@@ -1098,7 +1635,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             team,
             role,
             expires_at,
-            sha256,
+            key,
             ..
         } => {
             if check_name("key", name).is_err() {
@@ -1112,10 +1649,13 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             if let Some(t) = team {
                 has_team(t)?;
             }
-            let sha256 = sha256.to_ascii_lowercase();
-            if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                refuse!("a key's sha256 is 64 hex characters");
+            let prefix = crate::auth::KEY_PREFIX;
+            if !key.0.starts_with(prefix) || key.0.len() < prefix.len() + 32 {
+                refuse!(
+                    "a key is {prefix} and 32 or more characters after it, as `memstore apikey create` makes it"
+                );
             }
+            let sha256 = key.sha256();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs() as i64;
@@ -1131,6 +1671,10 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             {
                 refuse!("that key is already in use");
             }
+            // A revoked file key's hash stays revoked: making it again would bring the file key back.
+            if dir.retired_keys.contains(&sha256) {
+                refuse!("that key was revoked; make a new one");
+            }
             let detail = KeyDetail {
                 name: name.clone(),
                 sha256,
@@ -1138,6 +1682,8 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 role: *role,
                 expires_at: *expires_at,
                 created_by: user_id(me),
+                imported_from: None,
+                verified: false,
             };
             let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
             e.team = team.clone();
@@ -1149,6 +1695,102 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 refuse!("org {org_name} has no key {name}");
             }
             vec![ev("key.revoke").detail(name)]
+        }
+        Change::ImportKeys {
+            team, role, keys, ..
+        } => {
+            if let Some(t) = team {
+                has_team(t)?;
+            }
+            if keys.is_empty() {
+                refuse!("no keys to import");
+            }
+            let scope = match team {
+                Some(t) => format!("{org_name}/{t}"),
+                None => org_name.to_string(),
+            };
+            let mut out = vec![];
+            let mut names = BTreeSet::new();
+            for k in keys {
+                let id = &k.id;
+                let sha256 = k.sha256.to_ascii_lowercase();
+                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    refuse!("file key {id}: its sha256 is not 64 hex characters");
+                }
+                // A directory key can't administer anything: an admin key would lose what it holds.
+                if k.admin {
+                    refuse!(
+                        "file key {id} is an admin key: directory keys can't administer, so it stays in the keys file (leave it out with --only)"
+                    );
+                }
+                // A directory key holds no groups: what it read through them it would read no more.
+                if !k.groups.is_empty() {
+                    refuse!(
+                        "file key {id} holds groups ({}): directory keys hold none, so it would lose what they let it read; give it a team instead, or leave it out with --only",
+                        k.groups.join(", ")
+                    );
+                }
+                // It may read only what its user could select with it already: no more.
+                let user = user_id(&k.user);
+                let held = dir.access(&user, &SignIn::default());
+                let reaches = held
+                    .get(org_name)
+                    .is_some_and(|a| team.as_ref().is_none_or(|t| a.teams.contains(t)));
+                if !reaches {
+                    refuse!(
+                        "file key {id} acts as {user}, who is not a member of {scope}: as a key of {scope} it would read more than it does"
+                    );
+                }
+                let Some(name) = key_name_of(id) else {
+                    refuse!(
+                        "file key {id}: its id makes no key name (lower-case letters, digits, single underscores)"
+                    );
+                };
+                if !names.insert(name.clone()) {
+                    refuse!("two file keys would both be named {name}");
+                }
+                let verified = actor.owner || actor.vouched_keys.contains(&sha256);
+                // Imported already (the same key under the same name): nothing to do, unless this
+                // import is verified and that one wasn't.
+                let again = org.keys.get(&name).filter(|s| s.sha256 == sha256);
+                if again.is_some_and(|s| s.verified_import || !verified) {
+                    continue;
+                }
+                if again.is_none() && org.keys.contains_key(&name) {
+                    refuse!("org {org_name} already has a key {name} (revoke it first)");
+                }
+                if again.is_none()
+                    && dir
+                        .orgs
+                        .values()
+                        .flat_map(|o| o.keys.values())
+                        .any(|s| s.sha256 == sha256)
+                {
+                    refuse!("file key {id} is already in the directory under another name");
+                }
+                // Only an import checked against the file key itself goes in: one that isn't could name
+                // any hash, a key it doesn't hold, and so capture that key's requests.
+                if !verified {
+                    refuse!(
+                        "file key {id} can't be checked against the key itself here: run the import against a server that has the keys file (or with --direct, as the catalog's owner)"
+                    );
+                }
+                let detail = KeyDetail {
+                    name,
+                    sha256,
+                    team: team.clone(),
+                    role: *role,
+                    expires_at: None,
+                    created_by: user_id(me),
+                    imported_from: Some(format!("{id} ({user})")),
+                    verified,
+                };
+                let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
+                e.team = team.clone();
+                e.role = Some(role.as_str().into());
+                out.push(e);
+            }
+            out
         }
         Change::Sync {
             members,
@@ -1221,9 +1863,11 @@ pub fn secure_issuer(issuer: &str) -> bool {
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
-    let dir = Directory::load(store).await?;
-    let events = plan(&dir, actor, change)?;
-    store.append_directory(&events).await?;
+    // Planned against the directory as it is when the change commits: if another writer commits first,
+    // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
+    let events = store
+        .append_directory_with(|dir| plan(dir, actor, change))
+        .await?;
     for e in &events {
         match (e.op.as_str(), &e.team) {
             ("org.create", _) => store.ensure_scope(&Scope::org(&e.org)?).await?,

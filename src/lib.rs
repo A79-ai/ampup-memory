@@ -3,8 +3,10 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+pub mod audit;
 pub mod auth;
 pub mod harness;
+pub mod metrics;
 pub mod people;
 pub mod platform;
 pub mod query;
@@ -20,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arrow_array::{
-    Array, ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, cast::AsArray,
-    types::TimestampMicrosecondType,
+    Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    cast::AsArray, types::TimestampMicrosecondType,
 };
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -59,6 +61,12 @@ const CLOSURES: &str = "fact_closures";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
 const DIRECTORY: &str = "directory";
+/// Folded snapshots of the directory (`directory_snapshot`): loading reads the newest plus the changes
+/// after it, not the whole log.
+const DIRECTORY_SNAPSHOT: &str = "directory_snapshot";
+/// When service keys were last used (`memory_system.key_usage`): one row per key per flush, written by
+/// servers at most once per key per hour, kept apart from the directory so its log stays small.
+const KEY_USAGE: &str = "key_usage";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
 ///
@@ -760,6 +768,41 @@ pub struct Store {
     clock_offset_us: i64,
     index_base: String,
     group: Mutex<Group>,
+    /// The directory as last folded, and its writes. Shared by the stores a server makes in turn
+    /// ([`Store::sharing_directory`]), so a new store neither re-reads the log nor races its own server.
+    dir: Arc<DirState>,
+}
+
+/// A server's directory fold: when it was loaded, the directory table snapshot it was folded from (none:
+/// not known), and the fold.
+type HeldFold = (Instant, Option<i64>, Arc<directory::Folded>);
+
+/// The directory as one server holds it.
+#[derive(Default)]
+struct DirState {
+    /// The fold, when it was loaded, and the directory table snapshot it was folded from (none: not
+    /// known). Held across a load, so concurrent loads are one load.
+    folded: tokio::sync::Mutex<Option<HeldFold>>,
+    /// One directory write at a time from this server; other servers are raced with a
+    /// compare-and-set on the table's snapshot ([`Store::append_directory_with`]).
+    writes: tokio::sync::Mutex<()>,
+    /// Changes covered by the newest snapshot this server knows of.
+    snapshot_events: std::sync::atomic::AtomicU64,
+    /// Load latency, commit retries, and whether the log holds a change this engine can't read.
+    metrics: metrics::DirMetrics,
+}
+
+/// A directory change is re-read, re-planned and tried again at most this many times when other
+/// servers keep committing first.
+const DIRECTORY_ATTEMPTS: u32 = 50;
+
+/// After this many changes past the newest snapshot, the server that writes the next change also writes
+/// a snapshot (`MEMSTORE_DIRECTORY_SNAPSHOT_EVERY`; 0: never on its own).
+fn snapshot_every() -> u64 {
+    std::env::var("MEMSTORE_DIRECTORY_SNAPSHOT_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500)
 }
 
 impl Store {
@@ -782,7 +825,15 @@ impl Store {
             clock_offset_us: 0,
             index_base: search::default_index_base(),
             group: Mutex::default(),
+            dir: Arc::default(),
         }
+    }
+
+    /// This store, holding the directory as `other` does (its fold, and its turn to write): for a store
+    /// that replaces `other` on the same catalog.
+    pub fn sharing_directory(mut self, other: &Store) -> Self {
+        self.dir = other.dir.clone();
+        self
     }
 
     /// Current rows of a table. Served from memory; once older than the staleness window a
@@ -1839,77 +1890,455 @@ impl Store {
     /// Every Snowflake role named in a committed episode's ACL (`role:<name>`), as written: the
     /// candidates to check a caller against.
     /// Every change ever made to the org and team directory (`memory_system.directory`), in the
-    /// order it was made. Empty before the first change.
+    /// order it was made, read from the catalog now (the whole log: [`Store::directory`] is what
+    /// serving reads). Empty before the first change.
     pub async fn directory_events(&self) -> Result<Vec<directory::Event>> {
-        let batches = self.side_rows(SYSTEM_NS, DIRECTORY).await?;
-        let mut events = vec![];
-        for b in batches.iter() {
-            let (at, actor, op, org) = (
-                timestamps(b, "at"),
-                strings(b, "actor"),
-                strings(b, "op"),
-                strings(b, "org"),
+        match self.directory_table().await? {
+            Some(t) => directory_rows(&t, None).await,
+            None => Ok(vec![]),
+        }
+    }
+
+    /// The directory table as it is now; none before the first change.
+    async fn directory_table(&self) -> Result<Option<Table>> {
+        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), DIRECTORY.into());
+        match with_retries(|| async { Ok(self.catalog.load_table(&ident).await?) }).await {
+            Ok(t) => Ok(Some(t)),
+            Err(_) if !self.catalog.table_exists(&ident).await? => Ok(None),
+            Err(e) => Err(e).context("load table memory_system.directory"),
+        }
+    }
+
+    /// The directory, folded: at most `MEMSTORE_MAX_STALENESS_MS` behind other servers, and never behind
+    /// this server's own changes. A server folds the log once: after that it reads, and folds, only
+    /// the changes after the last it folded (on its first load, those after the newest snapshot).
+    pub async fn directory(&self) -> Result<Arc<directory::Folded>> {
+        self.directory_loaded_after(Instant::now().checked_sub(self.max_staleness))
+            .await
+    }
+
+    /// The directory as loaded after `since` (none: any load will do), reading the catalog if this
+    /// server's fold is older. Concurrent callers share one read.
+    pub async fn directory_loaded_after(
+        &self,
+        since: Option<Instant>,
+    ) -> Result<Arc<directory::Folded>> {
+        let mut held = self.dir.folded.lock().await;
+        if let Some((at, _, f)) = &*held
+            && since.is_none_or(|s| *at >= s)
+        {
+            return Ok(f.clone());
+        }
+        let t0 = Instant::now();
+        let (table, f) = self.fold_directory(held.as_ref()).await?;
+        self.dir
+            .metrics
+            .refresh_seconds
+            .observe(t0.elapsed().as_secs_f64());
+        let sid = table
+            .as_ref()
+            .and_then(|t| t.metadata().current_snapshot())
+            .map(|s| s.snapshot_id());
+        *held = Some((Instant::now(), sid, f.clone()));
+        Ok(f)
+    }
+
+    /// The directory's metrics (load latency, commit retries, the version gate).
+    pub fn directory_metrics(&self) -> &metrics::DirMetrics {
+        &self.dir.metrics
+    }
+
+    /// The directory table now, and the directory folded from it: `held` (this server's last fold)
+    /// plus the changes after it, or on a first load the newest snapshot plus the changes after it.
+    /// What it starts from must account for exactly the log's changes up to its last one (the table's
+    /// row count says how many there are); if not (a snapshot that doesn't match the log, a change a
+    /// writer from before compare-and-set committed out of order), the whole log is replayed.
+    async fn fold_directory(
+        &self,
+        held: Option<&HeldFold>,
+    ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
+        let (table, f) = self.fold_directory_from(held).await?;
+        self.dir.metrics.loaded(f.blocked);
+        Ok((table, f))
+    }
+
+    async fn fold_directory_from(
+        &self,
+        held: Option<&HeldFold>,
+    ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
+        let Some(table) = self.directory_table().await? else {
+            return Ok((None, Arc::new(directory::Folded::empty())));
+        };
+        let sid = table.metadata().current_snapshot().map(|s| s.snapshot_id());
+        if let Some((_, Some(was), f)) = held
+            && Some(*was) == sid
+        {
+            return Ok((Some(table), f.clone()));
+        }
+        let base = match held {
+            Some((_, _, f)) => Some(f.clone()),
+            None => match self.directory_snapshot().await {
+                Ok(Some(s)) => match s.folded() {
+                    Ok(f) => {
+                        self.dir
+                            .snapshot_events
+                            .fetch_max(s.events, std::sync::atomic::Ordering::Relaxed);
+                        Some(Arc::new(f))
+                    }
+                    Err(e) => {
+                        eprintln!("directory snapshot unusable, replaying the log: {e:#}");
+                        None
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("directory snapshot unreadable, replaying the log: {e:#}");
+                    None
+                }
+            },
+        };
+        let total = live_rows(&table).await?;
+        if let Some(base) = base {
+            let tail = directory_rows(&table, Some(base.last_at)).await?;
+            if total == Some(base.events + tail.len() as u64) {
+                if tail.is_empty() && base.blocked.is_none() {
+                    return Ok((Some(table), base));
+                }
+                let mut f = (*base).clone();
+                f.apply(&tail);
+                return Ok((Some(table), Arc::new(f)));
+            }
+            eprintln!(
+                "directory: {} changes up to {} folded, {} after it, but the log has {}: replaying the log",
+                base.events,
+                base.last_at,
+                tail.len(),
+                total.map_or("an unknown number".into(), |n| n.to_string())
             );
-            let (team, user, role, detail) = (
-                optional_strings(b, "team"),
-                optional_strings(b, "user"),
-                optional_strings(b, "role"),
-                optional_strings(b, "detail"),
-            );
-            for i in 0..b.num_rows() {
-                events.push(directory::Event {
-                    at: at[i].unwrap_or_default(),
-                    actor: actor[i].clone(),
-                    op: op[i].clone(),
-                    org: org[i].clone(),
-                    team: team[i].clone(),
-                    user: user[i].clone(),
-                    role: role[i].clone(),
-                    detail: detail[i].clone(),
-                });
+        }
+        let mut f = directory::Folded::empty();
+        f.apply(&directory_rows(&table, None).await?);
+        Ok((Some(table), Arc::new(f)))
+    }
+
+    /// Make a directory change: `plan` it against the directory as it is now and commit its changes,
+    /// unless another writer committed first, in which case the directory is read again and the
+    /// change re-planned (so a change that no longer holds is refused by `plan`, not committed). Up to
+    /// [`DIRECTORY_ATTEMPTS`] times. Changes are stamped after the last one planned against, so they
+    /// apply in the order they were committed. Returns what was committed (empty: nothing to do).
+    pub async fn append_directory_with<F>(&self, plan: F) -> Result<Vec<directory::Event>>
+    where
+        F: Fn(&directory::Directory) -> Result<Vec<directory::Event>>,
+    {
+        let _turn = self.dir.writes.lock().await;
+        self.ensure_table(SYSTEM_NS, DIRECTORY, directory_schema()?)
+            .await?;
+        self.ensure_directory_cas().await?;
+        // The last attempt's changes and what they were planned against, until it is known whether
+        // they landed (a commit whose answer was lost may have).
+        let mut tried: Option<(i64, Vec<directory::Event>)> = None;
+        for attempt in 0..DIRECTORY_ATTEMPTS {
+            let (table, base) = {
+                let mut held = self.dir.folded.lock().await;
+                let (table, f) = self.fold_directory(held.as_ref()).await?;
+                let table = table.context("memory_system.directory is gone")?;
+                let sid = table.metadata().current_snapshot().map(|s| s.snapshot_id());
+                *held = Some((Instant::now(), sid, f.clone()));
+                (table, f)
+            };
+            if let Some((after, events)) = tried.take() {
+                let since = directory_rows(&table, Some(after)).await?;
+                if events.iter().all(|e| since.contains(e)) {
+                    return self.directory_written(base, events).await;
+                }
+            }
+            // Fail closed: a change planned against a directory that stops short of the log could
+            // undo or contradict what the newer change did.
+            if let Some((version, _)) = base.blocked {
+                anyhow::bail!(
+                    "the directory holds a change of version {version}, newer than this engine reads ({}): upgrade it before changing the directory",
+                    directory::EVENT_VERSION
+                );
+            }
+            let mut events = plan(&base.dir)?;
+            if events.is_empty() {
+                return Ok(events);
+            }
+            let start = self.now().max(base.last_at + 1);
+            for (i, e) in events.iter_mut().enumerate() {
+                e.at = start + i as i64;
+            }
+            match append(
+                &*self.catalog,
+                &table,
+                directory_columns(&events),
+                OnConflict::Fail,
+            )
+            .await
+            {
+                Ok(()) => {
+                    let mut after = (*base).clone();
+                    after.apply(&events);
+                    return self.directory_written(Arc::new(after), events).await;
+                }
+                Err(e) if is_commit_conflict(&e) => {
+                    self.dir.metrics.commit_retries.inc();
+                    tried = Some((base.last_at, events));
+                    let ms = 5
+                        + (uuid::Uuid::new_v4().as_u128() % 40) as u64
+                            * (attempt.min(8) as u64 + 1);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(e) => return Err(e),
             }
         }
-        // Data files come back in no particular order; each change carries its own time.
-        events.sort_by_key(|e| e.at);
+        anyhow::bail!(
+            "the directory kept changing under this change ({DIRECTORY_ATTEMPTS} tries): try again"
+        )
+    }
+
+    /// `events` landed and `after` is the directory with them: keep it (this server reads its own
+    /// changes at once), and write a snapshot if one is due.
+    async fn directory_written(
+        &self,
+        after: Arc<directory::Folded>,
+        events: Vec<directory::Event>,
+    ) -> Result<Vec<directory::Event>> {
+        self.invalidate(SYSTEM_NS, DIRECTORY);
+        {
+            let mut held = self.dir.folded.lock().await;
+            if held
+                .as_ref()
+                .is_none_or(|(_, _, f)| f.events <= after.events)
+            {
+                *held = Some((Instant::now(), None, after.clone()));
+            }
+        }
+        let every = snapshot_every();
+        let known = self
+            .dir
+            .snapshot_events
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if every > 0 && after.events >= known + every {
+            let snap = directory::Snapshot::of(&after, "memstore", self.now());
+            match self.append_directory_snapshot(&snap).await {
+                Ok(()) => {
+                    self.dir
+                        .snapshot_events
+                        .fetch_max(snap.events, std::sync::atomic::Ordering::Relaxed);
+                }
+                // The change is made; the snapshot is only a shortcut, tried again on the next change.
+                Err(e) => eprintln!("directory snapshot not written: {e:#}"),
+            }
+        }
         Ok(events)
     }
 
-    /// Append directory changes. Their `at` is set here, increasing, so they apply in order.
+    /// Append directory changes as they are, re-stamped after the last change there: for changes made
+    /// by an engine that plans them elsewhere. A directory change is [`directory::apply`].
     pub async fn append_directory(&self, events: &[directory::Event]) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        self.ensure_table(SYSTEM_NS, DIRECTORY, directory_schema()?)
-            .await?;
-        self.no_side_table
-            .lock()
-            .unwrap()
-            .remove(&format!("{SYSTEM_NS}.{DIRECTORY}"));
-        // After the newest change already there, even if this writer's clock is behind.
-        let last = self.directory_events().await?.last().map_or(0, |e| e.at);
-        let start = self.now().max(last + 1);
-        let n = events.len();
-        let col = |f: &dyn Fn(&directory::Event) -> Option<&str>| -> ArrayRef {
-            Arc::new(StringArray::from(events.iter().map(f).collect::<Vec<_>>()))
-        };
+        self.append_directory_with(|_| Ok(events.to_vec())).await?;
+        Ok(())
+    }
+
+    /// The directory table's appends are a compare-and-set on its snapshot (see
+    /// [`Store::ensure_ledger_cas`]): iceberg-rust's own retry would commit a change planned against
+    /// a directory that has since changed.
+    async fn ensure_directory_cas(&self) -> Result<()> {
         let table = self.table(SYSTEM_NS, DIRECTORY).await?;
+        let key = TableProperties::PROPERTY_COMMIT_NUM_RETRIES;
+        if table.metadata().properties().get(key).map(String::as_str) != Some("0") {
+            let tx = Transaction::new(&table);
+            let r = tx
+                .update_table_properties()
+                .set(key.into(), "0".into())
+                .apply(tx)?
+                .commit(&*self.catalog)
+                .await;
+            // Another server setting it at the same time is as good.
+            if let Err(e) = r {
+                let now = self.table(SYSTEM_NS, DIRECTORY).await?;
+                if now.metadata().properties().get(key).map(String::as_str) != Some("0") {
+                    return Err(e).context("turn off automatic commit retry on the directory");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a snapshot of the directory as it is now (`memory_system.directory_snapshot`): loading
+    /// then folds only the changes after it. Returns it.
+    pub async fn snapshot_directory(&self, actor: &str) -> Result<directory::Snapshot> {
+        let f = self.directory_loaded_after(Some(Instant::now())).await?;
+        if let Some((version, _)) = f.blocked {
+            anyhow::bail!(
+                "the directory holds a change of version {version}, newer than this engine reads: snapshot it with an engine that reads it"
+            );
+        }
+        let snap = directory::Snapshot::of(&f, actor, self.now());
+        self.append_directory_snapshot(&snap).await?;
+        self.dir
+            .snapshot_events
+            .fetch_max(snap.events, std::sync::atomic::Ordering::Relaxed);
+        Ok(snap)
+    }
+
+    /// Append `snap` to the snapshot table as it is. A snapshot is loaded only if it accounts for
+    /// exactly the log's changes up to its last (else the log is replayed), and
+    /// [`Store::check_directory`] says whether it agrees with the log; [`Store::snapshot_directory`]
+    /// is how one is made.
+    pub async fn append_directory_snapshot(&self, snap: &directory::Snapshot) -> Result<()> {
+        self.ensure_table(SYSTEM_NS, DIRECTORY_SNAPSHOT, directory_snapshot_schema()?)
+            .await?;
+        let table = self.table(SYSTEM_NS, DIRECTORY_SNAPSHOT).await?;
+        let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        let n = |v: i64| -> ArrayRef { Arc::new(Int64Array::from(vec![v])) };
         append(
             &*self.catalog,
             &table,
             vec![
-                ("at", ts((0..n).map(|i| Some(start + i as i64)))),
-                ("actor", col(&|e| Some(e.actor.as_str()))),
-                ("op", col(&|e| Some(e.op.as_str()))),
-                ("org", col(&|e| Some(e.org.as_str()))),
-                ("team", col(&|e| e.team.as_deref())),
-                ("user", col(&|e| e.user.as_deref())),
-                ("role", col(&|e| e.role.as_deref())),
-                ("detail", col(&|e| e.detail.as_deref())),
+                ("at", ts([Some(snap.at)])),
+                ("events", n(snap.events as i64)),
+                ("digest", s(&snap.digest)),
+                ("format", n(snap.format)),
+                ("state", s(&snap.state)),
+                ("taken_at", ts([Some(snap.taken_at)])),
+                ("actor", s(&snap.actor)),
+            ],
+            OnConflict::Recommit,
+        )
+        .await
+    }
+
+    /// The newest directory snapshot written, of the format this engine reads, if any. Only the rows'
+    /// small columns are read to find it; then that row.
+    pub async fn directory_snapshot(&self) -> Result<Option<directory::Snapshot>> {
+        let ident = TableIdent::new(
+            NamespaceIdent::new(SYSTEM_NS.into()),
+            DIRECTORY_SNAPSHOT.into(),
+        );
+        if !self.catalog.table_exists(&ident).await? {
+            return Ok(None);
+        }
+        let table = self.table(SYSTEM_NS, DIRECTORY_SNAPSHOT).await?;
+        if table.metadata().current_snapshot().is_none() {
+            return Ok(None);
+        }
+        // The newest written; never one from the future (a clock that far ahead, or a forged row).
+        let latest_ok = self.now() + 60_000_000;
+        let mut newest: Option<(i64, i64, i64)> = None;
+        let small = ["at", "events", "format", "taken_at"];
+        for b in scan_rows(&table, Some(&small), None).await? {
+            let (at, events, format, taken) = (
+                timestamps(&b, "at"),
+                longs(&b, "events"),
+                longs(&b, "format"),
+                timestamps(&b, "taken_at"),
+            );
+            for i in 0..b.num_rows() {
+                let (Some(at), Some(n), Some(t)) = (at[i], events[i], taken[i]) else {
+                    continue;
+                };
+                if format[i] == Some(directory::SNAPSHOT_FORMAT)
+                    && at <= latest_ok
+                    && t <= latest_ok
+                    && newest.is_none_or(|w| (t, at, n) > w)
+                {
+                    newest = Some((t, at, n));
+                }
+            }
+        }
+        let Some((t, at, n)) = newest else {
+            return Ok(None);
+        };
+        let filter = iceberg::expr::Reference::new("at")
+            .equal_to(iceberg::spec::Datum::timestamptz_micros(at));
+        for b in scan_rows(&table, None, Some(filter)).await? {
+            let (ats, events, format) = (
+                timestamps(&b, "at"),
+                longs(&b, "events"),
+                longs(&b, "format"),
+            );
+            let (digest, state, taken, actor) = (
+                strings(&b, "digest"),
+                strings(&b, "state"),
+                timestamps(&b, "taken_at"),
+                strings(&b, "actor"),
+            );
+            for i in 0..b.num_rows() {
+                if ats[i] == Some(at)
+                    && events[i] == Some(n)
+                    && taken[i] == Some(t)
+                    && format[i] == Some(directory::SNAPSHOT_FORMAT)
+                {
+                    return Ok(Some(directory::Snapshot {
+                        at,
+                        events: n as u64,
+                        digest: digest[i].clone(),
+                        format: directory::SNAPSHOT_FORMAT,
+                        state: state[i].clone(),
+                        taken_at: t,
+                        actor: actor[i].clone(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the newest snapshot agrees with replaying the whole log, read now.
+    pub async fn check_directory(&self) -> Result<directory::SnapshotCheck> {
+        let events = self.directory_events().await?;
+        let snap = self.directory_snapshot().await?;
+        Ok(directory::check_snapshot(&events, snap.as_ref()))
+    }
+
+    /// When each service key was last used, by its sha256: µs since the epoch, the latest of the
+    /// usage rows servers flushed. Empty before the first.
+    pub async fn key_usage(&self) -> Result<HashMap<String, i64>> {
+        let batches = self.side_rows(SYSTEM_NS, KEY_USAGE).await?;
+        let mut out: HashMap<String, i64> = HashMap::new();
+        for b in batches.iter() {
+            let (sha, at) = (strings(b, "sha256"), timestamps(b, "used_at"));
+            for i in 0..b.num_rows() {
+                let at = at[i].unwrap_or_default();
+                let e = out.entry(sha[i].clone()).or_default();
+                *e = (*e).max(at);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record that keys were used: `(sha256, org, name, µs since the epoch)`, one append for all.
+    pub async fn append_key_usage(&self, uses: &[KeyUse]) -> Result<()> {
+        if uses.is_empty() {
+            return Ok(());
+        }
+        self.ensure_table(SYSTEM_NS, KEY_USAGE, key_usage_schema()?)
+            .await?;
+        self.no_side_table
+            .lock()
+            .unwrap()
+            .remove(&format!("{SYSTEM_NS}.{KEY_USAGE}"));
+        let col = |f: &dyn Fn(&KeyUse) -> &str| -> ArrayRef {
+            Arc::new(StringArray::from(
+                uses.iter().map(|u| Some(f(u))).collect::<Vec<_>>(),
+            ))
+        };
+        let table = self.table(SYSTEM_NS, KEY_USAGE).await?;
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("sha256", col(&|u| u.0.as_str())),
+                ("org", col(&|u| u.1.as_str())),
+                ("name", col(&|u| u.2.as_str())),
+                ("used_at", ts(uses.iter().map(|u| Some(u.3)))),
             ],
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(SYSTEM_NS, DIRECTORY);
+        self.invalidate(SYSTEM_NS, KEY_USAGE);
         Ok(())
     }
 
@@ -2742,6 +3171,27 @@ fn closures_schema() -> Result<Schema> {
     ])
 }
 
+fn key_usage_schema() -> Result<Schema> {
+    schema(&[
+        ("sha256", true, PrimitiveType::String),
+        ("org", true, PrimitiveType::String),
+        ("name", true, PrimitiveType::String),
+        ("used_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn directory_snapshot_schema() -> Result<Schema> {
+    schema(&[
+        ("at", true, PrimitiveType::Timestamptz),
+        ("events", true, PrimitiveType::Long),
+        ("digest", true, PrimitiveType::String),
+        ("format", true, PrimitiveType::Long),
+        ("state", true, PrimitiveType::String),
+        ("taken_at", true, PrimitiveType::Timestamptz),
+        ("actor", true, PrimitiveType::String),
+    ])
+}
+
 fn directory_schema() -> Result<Schema> {
     schema(&[
         ("at", true, PrimitiveType::Timestamptz),
@@ -2752,6 +3202,8 @@ fn directory_schema() -> Result<Schema> {
         ("user", false, PrimitiveType::String),
         ("role", false, PrimitiveType::String),
         ("detail", false, PrimitiveType::String),
+        // The change's format (`directory::EVENT_VERSION`); rows from before versions have none: 1.
+        ("version", false, PrimitiveType::Long),
     ])
 }
 
@@ -3441,6 +3893,146 @@ fn now_micros() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }
 
+/// Rows of `table`'s current snapshot: `columns` only (none: all), of the data files `filter` may
+/// match (their column bounds decide, so files wholly outside it are never read).
+async fn scan_rows(
+    table: &Table,
+    columns: Option<&[&str]>,
+    filter: Option<iceberg::expr::Predicate>,
+) -> Result<Vec<RecordBatch>> {
+    if table.metadata().current_snapshot().is_none() {
+        return Ok(vec![]);
+    }
+    let mut scan = match columns {
+        Some(c) => table.scan().select(c.iter().copied()),
+        None => table.scan().select_all(),
+    };
+    if let Some(f) = filter {
+        scan = scan.with_filter(f);
+    }
+    let tasks: Vec<FileScanTask> = scan.build()?.plan_files().await?.try_collect().await?;
+    let reads = tasks.into_iter().map(|t| read_task(table, t));
+    Ok(futures::future::try_join_all(reads)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// The directory's changes after `after` (none: all of them), in the order they apply: by time, and
+/// changes that share one (only writers from before compare-and-set made such) by their content, so
+/// every server folds them alike.
+async fn directory_rows(table: &Table, after: Option<i64>) -> Result<Vec<directory::Event>> {
+    let filter = after.map(|a| {
+        iceberg::expr::Reference::new("at")
+            .greater_than(iceberg::spec::Datum::timestamptz_micros(a))
+    });
+    let mut events = vec![];
+    for b in scan_rows(table, None, filter).await? {
+        let (at, actor, op, org) = (
+            timestamps(&b, "at"),
+            strings(&b, "actor"),
+            strings(&b, "op"),
+            strings(&b, "org"),
+        );
+        let (team, user, role, detail) = (
+            optional_strings(&b, "team"),
+            optional_strings(&b, "user"),
+            optional_strings(&b, "role"),
+            optional_strings(&b, "detail"),
+        );
+        let version = match b.column_by_name("version") {
+            Some(_) => longs(&b, "version"),
+            None => vec![None; b.num_rows()],
+        };
+        for i in 0..b.num_rows() {
+            events.push(directory::Event {
+                version: version[i].unwrap_or(1),
+                at: at[i].unwrap_or_default(),
+                actor: actor[i].clone(),
+                op: op[i].clone(),
+                org: org[i].clone(),
+                team: team[i].clone(),
+                user: user[i].clone(),
+                role: role[i].clone(),
+                detail: detail[i].clone(),
+            });
+        }
+    }
+    if let Some(a) = after {
+        events.retain(|e| e.at > a);
+    }
+    events.sort_by(|a, b| {
+        type Key<'a> = (i64, &'a str, &'a str, [&'a Option<String>; 4], &'a str);
+        fn key(e: &directory::Event) -> Key<'_> {
+            let rest = [&e.team, &e.user, &e.role, &e.detail];
+            (e.at, &e.op, &e.org, rest, &e.actor)
+        }
+        key(a).cmp(&key(b))
+    });
+    Ok(events)
+}
+
+fn directory_columns(events: &[directory::Event]) -> Vec<(&'static str, ArrayRef)> {
+    let col = |f: &dyn Fn(&directory::Event) -> Option<&str>| -> ArrayRef {
+        Arc::new(StringArray::from(events.iter().map(f).collect::<Vec<_>>()))
+    };
+    vec![
+        ("at", ts(events.iter().map(|e| Some(e.at)))),
+        ("actor", col(&|e| Some(e.actor.as_str()))),
+        ("op", col(&|e| Some(e.op.as_str()))),
+        ("org", col(&|e| Some(e.org.as_str()))),
+        ("team", col(&|e| e.team.as_deref())),
+        ("user", col(&|e| e.user.as_deref())),
+        ("role", col(&|e| e.role.as_deref())),
+        ("detail", col(&|e| e.detail.as_deref())),
+        (
+            "version",
+            Arc::new(Int64Array::from(
+                events.iter().map(|e| Some(e.version)).collect::<Vec<_>>(),
+            )),
+        ),
+    ]
+}
+
+/// How many rows `table`'s current snapshot holds, from its metadata (the snapshot's summary, or the
+/// data files' record counts); none if it doesn't say.
+async fn live_rows(table: &Table) -> Result<Option<u64>> {
+    let Some(snap) = table.metadata().current_snapshot() else {
+        return Ok(Some(0));
+    };
+    if let Some(n) = snap
+        .summary()
+        .additional_properties
+        .get("total-records")
+        .and_then(|n| n.parse().ok())
+    {
+        return Ok(Some(n));
+    }
+    let tasks: Vec<FileScanTask> = table
+        .scan()
+        .select_all()
+        .build()?
+        .plan_files()
+        .await?
+        .try_collect()
+        .await?;
+    if tasks.iter().any(|t| !t.deletes.is_empty()) {
+        return Ok(None);
+    }
+    Ok(tasks.iter().map(|t| t.record_count).sum())
+}
+
+pub(crate) fn longs(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
+    let a = b
+        .column_by_name(col)
+        .expect(col)
+        .as_primitive::<arrow_array::types::Int64Type>();
+    (0..a.len())
+        .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3523,3 +4115,6 @@ mod principal_tests {
         assert!(!alice.can_see(&acl(&["role:", "user:", "bogus"])));
     }
 }
+
+/// A key use: `(sha256, org, name, µs since the epoch)`.
+pub type KeyUse = (String, String, String, i64);
