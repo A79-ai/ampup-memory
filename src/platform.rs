@@ -112,9 +112,15 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
         }
         other => bail!("unknown MEMSTORE_PLATFORM {other}"),
     };
+    rest(&platform, props).await
+}
+
+/// An Iceberg REST catalog from its props (`uri`, `warehouse`, auth, and storage props such as
+/// `s3.endpoint`), named `name`. Storage is resolved per table location (gs://, s3://, abfss://, file://).
+pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
     let catalog = RestCatalogBuilder::default()
         .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()))
-        .load(platform, props)
+        .load(name, props)
         .await?;
     Ok(Arc::new(catalog))
 }
@@ -211,6 +217,219 @@ pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
         )
         .await?;
     Ok(Arc::new(catalog))
+}
+
+/// A catalog for one machine that survives restarts (`memstore serve --local`). Tables live under
+/// `<dir>/warehouse` as for [`local`]; which tables exist and where each one's current metadata file is
+/// are kept in `<dir>/catalog.json`, rewritten after every change and read back on open. The in-memory
+/// catalog underneath still does the work, including the compare-and-set on commit, so one process
+/// owns a directory at a time.
+pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
+    std::fs::create_dir_all(dir.join("warehouse"))
+        .with_context(|| format!("create {}", dir.display()))?;
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("resolve {}", dir.display()))?;
+    let inner = local(&format!("file://{}", dir.join("warehouse").display())).await?;
+    let file = dir.join("catalog.json");
+    let saved: SavedCatalog = match std::fs::read(&file) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("read {}", file.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SavedCatalog::default(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    for (ns, props) in &saved.namespaces {
+        inner
+            .create_namespace(&iceberg::NamespaceIdent::from_strs(ns)?, props.clone())
+            .await?;
+    }
+    for t in &saved.tables {
+        let ident = iceberg::TableIdent::new(
+            iceberg::NamespaceIdent::from_strs(&t.namespace)?,
+            t.name.clone(),
+        );
+        inner
+            .register_table(&ident, t.metadata_location.clone())
+            .await
+            .with_context(|| format!("reopen table {}", t.name))?;
+    }
+    Ok(Arc::new(LocalDirCatalog {
+        inner,
+        file,
+        saved: std::sync::Mutex::new(saved),
+    }))
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SavedCatalog {
+    namespaces: Vec<(Vec<String>, HashMap<String, String>)>,
+    tables: Vec<SavedTable>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedTable {
+    namespace: Vec<String>,
+    name: String,
+    metadata_location: String,
+}
+
+#[derive(Debug)]
+struct LocalDirCatalog {
+    inner: Arc<dyn Catalog>,
+    file: std::path::PathBuf,
+    saved: std::sync::Mutex<SavedCatalog>,
+}
+
+impl std::fmt::Debug for SavedCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} tables", self.tables.len())
+    }
+}
+
+impl LocalDirCatalog {
+    /// Apply a change to what's saved and write it out (to a temporary file, then renamed, so a crash
+    /// leaves the old file or the new one).
+    fn save(&self, change: impl FnOnce(&mut SavedCatalog)) -> iceberg::Result<()> {
+        let mut saved = self.saved.lock().unwrap();
+        change(&mut saved);
+        let tmp = self.file.with_extension("json.tmp");
+        let io = |e: std::io::Error| {
+            iceberg::Error::new(iceberg::ErrorKind::Unexpected, "write catalog.json").with_source(e)
+        };
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&*saved).unwrap()).map_err(io)?;
+        std::fs::rename(&tmp, &self.file).map_err(io)
+    }
+
+    fn remember_table(&self, table: &iceberg::table::Table) -> iceberg::Result<()> {
+        let ident = table.identifier();
+        let namespace = ident.namespace().clone().inner();
+        let name = ident.name().to_string();
+        let metadata_location = table.metadata_location_result()?.to_string();
+        self.save(|s| {
+            s.tables
+                .retain(|t| !(t.namespace == namespace && t.name == name));
+            s.tables.push(SavedTable {
+                namespace,
+                name,
+                metadata_location,
+            });
+        })
+    }
+
+    fn forget_table(&self, ident: &iceberg::TableIdent) -> iceberg::Result<()> {
+        let namespace = ident.namespace().clone().inner();
+        self.save(|s| {
+            s.tables
+                .retain(|t| !(t.namespace == namespace && t.name == ident.name()))
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Catalog for LocalDirCatalog {
+    async fn list_namespaces(
+        &self,
+        parent: Option<&iceberg::NamespaceIdent>,
+    ) -> iceberg::Result<Vec<iceberg::NamespaceIdent>> {
+        self.inner.list_namespaces(parent).await
+    }
+    async fn create_namespace(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        let created = self.inner.create_namespace(ns, props.clone()).await?;
+        let key = ns.clone().inner();
+        self.save(|s| {
+            s.namespaces.retain(|(n, _)| *n != key);
+            s.namespaces.push((key, props));
+        })?;
+        Ok(created)
+    }
+    async fn get_namespace(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.inner.get_namespace(ns).await
+    }
+    async fn namespace_exists(&self, ns: &iceberg::NamespaceIdent) -> iceberg::Result<bool> {
+        self.inner.namespace_exists(ns).await
+    }
+    async fn update_namespace(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.inner.update_namespace(ns, props.clone()).await?;
+        let key = ns.clone().inner();
+        self.save(|s| {
+            s.namespaces.retain(|(n, _)| *n != key);
+            s.namespaces.push((key, props));
+        })
+    }
+    async fn drop_namespace(&self, ns: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
+        self.inner.drop_namespace(ns).await?;
+        let key = ns.clone().inner();
+        self.save(|s| s.namespaces.retain(|(n, _)| *n != key))
+    }
+    async fn list_tables(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+    ) -> iceberg::Result<Vec<iceberg::TableIdent>> {
+        self.inner.list_tables(ns).await
+    }
+    async fn create_table(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+        creation: iceberg::TableCreation,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        let t = self.inner.create_table(ns, creation).await?;
+        self.remember_table(&t)?;
+        Ok(t)
+    }
+    async fn load_table(
+        &self,
+        ident: &iceberg::TableIdent,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.inner.load_table(ident).await
+    }
+    async fn drop_table(&self, ident: &iceberg::TableIdent) -> iceberg::Result<()> {
+        self.inner.drop_table(ident).await?;
+        self.forget_table(ident)
+    }
+    async fn purge_table(&self, ident: &iceberg::TableIdent) -> iceberg::Result<()> {
+        self.inner.purge_table(ident).await?;
+        self.forget_table(ident)
+    }
+    async fn table_exists(&self, ident: &iceberg::TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(ident).await
+    }
+    async fn rename_table(
+        &self,
+        src: &iceberg::TableIdent,
+        dest: &iceberg::TableIdent,
+    ) -> iceberg::Result<()> {
+        self.inner.rename_table(src, dest).await?;
+        self.forget_table(src)?;
+        let t = self.inner.load_table(dest).await?;
+        self.remember_table(&t)
+    }
+    async fn register_table(
+        &self,
+        ident: &iceberg::TableIdent,
+        metadata_location: String,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        let t = self.inner.register_table(ident, metadata_location).await?;
+        self.remember_table(&t)?;
+        Ok(t)
+    }
+    async fn update_table(
+        &self,
+        commit: iceberg::TableCommit,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        let t = self.inner.update_table(commit).await?;
+        self.remember_table(&t)?;
+        Ok(t)
+    }
 }
 
 /// A Google access token for the caller (gcloud's application default credentials, or the
@@ -362,7 +581,7 @@ pub async fn google_caller(
         }
         _ => {
             let resp = reqwest::Client::new()
-                .post("https://oauth2.googleapis.com/tokeninfo")
+                .post(google_api("oauth2.googleapis.com", "/tokeninfo"))
                 .form(&[("id_token", id_token)])
                 .send()
                 .await?;
@@ -462,6 +681,23 @@ pub async fn gemini(model: &str, prompt: &str) -> Result<String> {
         .collect())
 }
 
+/// `https://<host><path>`, or a stand-in's in tests: `MEMSTORE_GOOGLE_API` is its base URL (tokeninfo and
+/// Cloud Identity both), and [`google_api_token`] its bearer.
+fn google_api(host: &str, path: &str) -> String {
+    match std::env::var("MEMSTORE_GOOGLE_API") {
+        Ok(base) => format!("{}{path}", base.trim_end_matches('/')),
+        Err(_) => format!("https://{host}{path}"),
+    }
+}
+
+/// The service account's token for Google's APIs (`GCP_ACCESS_TOKEN` against a stand-in).
+fn google_api_token() -> Result<String> {
+    match std::env::var("MEMSTORE_GOOGLE_API") {
+        Ok(_) => gcp_token(),
+        Err(_) => metadata_token(),
+    }
+}
+
 /// Google: the groups (direct and nested) a user belongs to, by group email (matched by `group:<email>` ACL entries). Needs the
 /// Cloud Identity API and, in the Workspace admin console, the Groups Reader role for the engine's service
 /// account; without it the lookup fails and the caller gets no groups (fewer rights, never more).
@@ -472,7 +708,10 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
         "unexpected character in email"
     );
     let resp = reqwest::Client::new()
-        .get("https://cloudidentity.googleapis.com/v1/groups/-/memberships:searchTransitiveGroups")
+        .get(google_api(
+            "cloudidentity.googleapis.com",
+            "/v1/groups/-/memberships:searchTransitiveGroups",
+        ))
         .query(&[
             (
                 "query",
@@ -482,7 +721,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
             ),
             ("pageSize", "500".into()),
         ])
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(google_api_token()?)
         .send()
         .await?;
     let status = resp.status();
