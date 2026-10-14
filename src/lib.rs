@@ -281,6 +281,10 @@ pub struct Closure {
     pub episode_id: String,
 }
 
+/// The ACL of a forgotten episode ([`Store::forget`]): an entry no one holds (`.invalid` is a reserved
+/// domain), so no one reads it.
+pub const FORGOTTEN: &str = "user:forgotten@memstore.invalid";
+
 /// [`Extraction::facts`] of a failed try.
 pub const FAILED_TRY: i64 = -1;
 /// Failed tries after which an extractor gives up on an episode.
@@ -3111,6 +3115,48 @@ impl Store {
             .read()
             .await?;
         Ok(Some(body.to_vec()))
+    }
+
+    /// Forget an episode its author wants gone: its ACL becomes [`FORGOTTEN`], an entry nobody holds, so
+    /// no one reads it or the facts that cite it from the next read on (as a source's ACL change does).
+    /// Nothing is deleted: the ledger keeps the change and an operator can restore the episode with
+    /// [`Store::change_acl`]. Only an episode whose source starts with `author` (the source records who
+    /// wrote it) is forgotten; any other, or none, is `false`, so a caller learns nothing of others'.
+    pub async fn forget(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episode_id: &str,
+        author: &str,
+    ) -> Result<bool> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, LEDGER);
+        self.invalidate(&ns, EPISODES);
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut source = None;
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id, src) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            for i in 0..b.num_rows() {
+                if id[i] == episode_id && vis.committed.contains(&commit[i]) {
+                    source = Some(src[i].clone());
+                }
+            }
+        }
+        if !source.is_some_and(|s| s.starts_with(author)) {
+            return Ok(false);
+        }
+        self.change_acl(
+            scope,
+            actor,
+            &AclTarget::Episode(episode_id.to_string()),
+            &[FORGOTTEN.to_string()],
+        )
+        .await?;
+        Ok(true)
     }
 
     /// The version of document `key` that `who` sees at `at` (microseconds since the epoch; `None` is

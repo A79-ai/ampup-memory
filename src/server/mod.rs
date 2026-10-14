@@ -1982,6 +1982,13 @@ async fn handle(
             json!({"error": "POST {source_prefix | source | episode_id} to /retract"}),
         ));
     }
+    let forget_route = !internal && path == "/forget";
+    if forget_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {episode_id} to /forget"}),
+        ));
+    }
     if ingest && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -2003,6 +2010,7 @@ async fn handle(
         && !remember_route
         && !browse
         && !retract_route
+        && !forget_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2316,7 +2324,7 @@ async fn handle(
             ));
         }
     };
-    if remember_route {
+    if remember_route || forget_route {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
@@ -2333,14 +2341,45 @@ async fn handle(
             } else {
                 format!("{} only reads: it is a reader key", who.user())
             };
-            eprintln!("refused /remember for {}: {why}", who.user());
+            eprintln!("refused {path} for {}: {why}", who.user());
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
         }
         if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), "/remember", true);
+            state.audit.key_use(
+                (&org, i),
+                &key,
+                &scope.to_string(),
+                if forget_route { "/forget" } else { "/remember" },
+                true,
+            );
             count_key_use(&state, &via, &org).await;
+        }
+        if forget_route {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let store = state.store.read().unwrap().clone();
+            let eid = args["episode_id"].as_str().unwrap_or_default();
+            return Ok(match writes {
+                Writes::Scope => match forget(&store, &scope, &who, eid).await {
+                    Ok(_) => reply(StatusCode::OK, json!({"forgotten": eid})),
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) if eid.trim().is_empty() => {
+                            reply(StatusCode::BAD_REQUEST, json!({"error": m.0}))
+                        }
+                        Some(m) => reply(StatusCode::NOT_FOUND, json!({"error": m.0})),
+                        None => {
+                            eprintln!("forget failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "forget failed"}),
+                            )
+                        }
+                    },
+                },
+                _ => reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory is written through a queue: nothing to forget here"}),
+                ),
+            });
         }
         let args: Value = match serde_json::from_slice(&body) {
             Ok(v @ Value::Object(_)) => v,
@@ -3448,6 +3487,17 @@ async fn mcp(
                     .unwrap()
                     .push(remember_tool(writes, scope));
             }
+            // An ingest key calls nothing but remember_memory.
+            if may_read && may_write && writes == Writes::Scope {
+                tools.as_array_mut().unwrap().push(json!({
+                    "name": "forget_memory",
+                    "description": "Forget something you remembered (remember_memory), by the episode id it \
+                        answered with: no one reads it or the facts drawn from it any more. Only its author may.",
+                    "inputSchema": {"type": "object", "properties": {
+                        "episode_id": {"type": "string"},
+                    }, "required": ["episode_id"]},
+                }));
+            }
             ok(json!({"tools": tools}))
         }
         "tools/call" => {
@@ -3501,6 +3551,15 @@ async fn mcp(
                 "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
                 "remember_memory" if writes == Writes::Scope => {
                     remember_here(state, &store, scope, who, args).await
+                }
+                "forget_memory" if !may_write => Err(ToolError(format!(
+                    "{} only reads: it is a reader key",
+                    who.user()
+                ))
+                .into()),
+                "forget_memory" if writes == Writes::Scope => {
+                    let eid = args["episode_id"].as_str().unwrap_or_default();
+                    forget(&store, scope, who, eid).await
                 }
                 "ask_memory" if answer_model().is_some() => ask(scope, &store, who, args).await,
                 _ => return err(-32602, "unknown tool"),
@@ -3806,6 +3865,24 @@ fn provenance(who: &Principal, source: &str) -> String {
 
 /// The tool every `remember_memory` episode's source starts with.
 pub(crate) const REMEMBER_SOURCE: &str = "mcp:remember_memory";
+
+/// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
+/// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories.
+async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str) -> Result<String> {
+    if episode_id.trim().is_empty() {
+        return Err(ToolError("episode_id is required".into()).into());
+    }
+    let author = provenance(who, "");
+    if store.forget(scope, who.user(), episode_id, &author).await? {
+        Ok(format!("forgot episode {episode_id}"))
+    } else {
+        Err(ToolError(format!(
+            "no episode {episode_id} remembered by {} in {scope}",
+            who.user()
+        ))
+        .into())
+    }
+}
 
 /// `remember_memory`'s source and body, checked.
 fn remember_args(args: &Value) -> Result<(&str, &str)> {
