@@ -184,8 +184,11 @@ pub struct Principal {
     /// The ACL entries this closure can match (`auth::tokens_of`), sorted.
     tokens: Arc<Vec<String>>,
     /// The episodes this closure may read, for the last visibility snapshot it was asked about.
-    seen: Arc<Mutex<Option<(u64, Arc<roaring::RoaringBitmap>)>>>,
+    seen: Arc<Mutex<Option<SeenAt>>>,
 }
+
+/// A visibility snapshot id and the episodes readable at it.
+type SeenAt = (u64, Arc<roaring::RoaringBitmap>);
 
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
@@ -1148,16 +1151,14 @@ impl Store {
         let ns_ident = NamespaceIdent::new(ns.into());
         // Two processes starting at once both see "missing" and both create: losing that race is
         // fine as long as the object exists afterwards.
-        if !self.catalog.namespace_exists(&ns_ident).await? {
-            if let Err(e) = self
+        if !self.catalog.namespace_exists(&ns_ident).await?
+            && let Err(e) = self
                 .catalog
                 .create_namespace(&ns_ident, HashMap::new())
                 .await
-            {
-                if !self.catalog.namespace_exists(&ns_ident).await? {
-                    return Err(e).with_context(|| format!("create namespace {ns}"));
-                }
-            }
+            && !self.catalog.namespace_exists(&ns_ident).await?
+        {
+            return Err(e).with_context(|| format!("create namespace {ns}"));
         }
         let ident = TableIdent::new(ns_ident.clone(), name.into());
         if !self.catalog.table_exists(&ident).await? {
@@ -1284,8 +1285,8 @@ impl Store {
     /// One batch of commits: rows grouped per scope into one append per table, then one ledger
     /// append whose rows are chained per (scope, branch).
     async fn commit_batch(&self, batch: &[PendingCommit], ids: &[String]) -> Result<()> {
-        let mut by_ns: BTreeMap<String, (Vec<(&str, &Episode)>, Vec<(&str, &Fact)>)> =
-            BTreeMap::new();
+        type Rows<'a> = (Vec<(&'a str, &'a Episode)>, Vec<(&'a str, &'a Fact)>);
+        let mut by_ns: BTreeMap<String, Rows> = BTreeMap::new();
         for (p, id) in batch.iter().zip(ids) {
             let e = by_ns.entry(p.scope.namespace()).or_default();
             e.0.extend(p.episodes.iter().map(|x| (id.as_str(), x)));

@@ -1867,7 +1867,7 @@ async fn pilot(cmd: &TeamCmd) -> Result<()> {
             rotate,
         } => {
             let team = Team::parse(&read(csv)?)?;
-            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(&keys_file) {
+            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(keys_file) {
                 Ok(t) => serde_json::from_str(&t)
                     .map_err(|e| anyhow::anyhow!("{}: {e}", keys_file.display()))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
@@ -1877,7 +1877,7 @@ async fn pilot(cmd: &TeamCmd) -> Result<()> {
             let (issued, rows) = issue_keys(&team, &existing, &only, *rotate)?;
             let tmp = keys_file.with_extension("tmp");
             std::fs::write(&tmp, serde_json::to_string_pretty(&rows)?)?;
-            std::fs::rename(&tmp, &keys_file)?;
+            std::fs::rename(&tmp, keys_file)?;
             for (email, key) in &issued {
                 println!("{email} {key}");
             }

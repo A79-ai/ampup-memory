@@ -210,6 +210,8 @@ impl State {
     }
 }
 
+// A handful per server, built once at start: the size gap between variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Identity {
     Fixed,
     Snowflake,
@@ -1875,9 +1877,7 @@ fn selection(req: &Request<Incoming>) -> (Option<String>, Option<String>) {
 /// sign in with, plus the client id `memstore auth login` uses there. For an org with its own provider
 /// (`?org=`), that one. None when there is nowhere to sign in.
 async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Option<Value> {
-    let Some(auth) = state.token_auth() else {
-        return None;
-    };
+    let auth = state.token_auth()?;
     let meta =
         |issuer: &str, client_id: Option<String>, secret: Option<String>, org: Option<&str>| {
             json!({
