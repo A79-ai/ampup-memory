@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use memstore::authz::{self, JwtConfig, TokenAuth, slack};
 use memstore::serve::{Options, serve_with};
-use memstore::{Episode, Fact, Principal, Scope, Store, platform};
+use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, passages, platform, query, search};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -303,4 +303,85 @@ async fn revoking_a_reader_at_the_source_removes_their_facts() {
         env.store.read(&Scope::Org, &bob, None).await.unwrap().is_empty(),
         "revoked reader still sees the fact"
     );
+}
+
+/// An IC searches a corpus mostly made of other people's accounts: the index is asked for the few episodes
+/// they may read, so every hit is theirs, they gain an account when their closure does, and lose a call the
+/// moment its source revokes them. Someone who may read nothing gets nothing.
+#[tokio::test]
+async fn an_ics_text_search_is_confined_to_what_they_may_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}/wh", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog).with_index_base(format!("{}/index", dir.path().display()));
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+
+    // 150 renewal calls across 30 accounts: 5 per account.
+    let calls: Vec<Episode> = (0..150)
+        .map(|n| {
+            Episode::new(
+                "call",
+                format!("renewal pricing call {n}: the champion on account {} wants a discount", n % 30).as_bytes(),
+                &[format!("group:o1.acct.a{}", n % 30).as_str()],
+            )
+        })
+        .collect();
+    store.commit(&scope, "writer", &calls, &[]).await.unwrap();
+    search::update(&store, &scope).await.unwrap();
+    passages::update(&store, &scope).await.unwrap();
+
+    let hits = |who: &Principal, limit: usize| {
+        let (store, scope) = (&store, &scope);
+        let who = who.clone();
+        async move {
+            let session = store.pin(scope, MAIN).await.unwrap();
+            let r = query::run_json(
+                store,
+                &session,
+                &who,
+                &json!({"find": "passages", "text": "renewal pricing discount", "limit": limit}),
+            )
+            .await
+            .unwrap();
+            r["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["snippet"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let on = |a: usize, got: &[String]| got.iter().all(|s| s.contains(&format!("account {a} ")));
+
+    let ic = Principal::new("ic@x.com", &["o1", "o1.acct.a3"]);
+    let got = hits(&ic, 20).await;
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert!(on(3, &got), "{got:?}");
+
+    // A second account joins their closure: ten episodes, both accounts, nothing else.
+    let ic = Principal::new("ic@x.com", &["o1", "o1.acct.a3", "o1.acct.a7"]);
+    let got = hits(&ic, 20).await;
+    assert_eq!(got.len(), 10, "{got:?}");
+    assert!(got.iter().all(|s| s.contains("account 3 ") || s.contains("account 7 ")), "{got:?}");
+
+    // Account 3's call 33 is re-ingested from its source readable by the execs only.
+    let revoked = Episode::new(
+        "call",
+        b"renewal pricing call 33: the champion on account 3 wants a discount",
+        &["group:o1.acct.a3-execs"],
+    );
+    assert_eq!(revoked.episode_id, calls[33].episode_id);
+    store.commit(&scope, "writer", &[revoked], &[]).await.unwrap();
+    search::update(&store, &scope).await.unwrap();
+    passages::update(&store, &scope).await.unwrap();
+    let got = hits(&ic, 20).await;
+    assert_eq!(got.len(), 9, "{got:?}");
+    assert!(!got.iter().any(|s| s.contains("call 33:")), "{got:?}");
+    let exec = Principal::new("eve@x.com", &["o1.acct.a3-execs"]);
+    assert_eq!(hits(&exec, 20).await.len(), 1);
+
+    // Nothing readable, nothing returned.
+    assert!(hits(&Principal::new("nobody", &[]), 20).await.is_empty());
 }

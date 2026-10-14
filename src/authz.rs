@@ -49,6 +49,8 @@ static NEXT_INDEX: AtomicU64 = AtomicU64::new(1);
 pub struct AclIndex {
     id: u64,
     ordinal: HashMap<String, u32>,
+    /// Episode ids by ordinal.
+    ids: Vec<String>,
     by_entry: HashMap<String, RoaringBitmap>,
     cache: Mutex<HashMap<Vec<String>, Arc<RoaringBitmap>>>,
 }
@@ -56,10 +58,12 @@ pub struct AclIndex {
 impl AclIndex {
     pub fn build(acls: &HashMap<String, Vec<String>>) -> Self {
         let mut ordinal = HashMap::with_capacity(acls.len());
+        let mut ids = Vec::with_capacity(acls.len());
         let mut by_entry: HashMap<String, RoaringBitmap> = HashMap::new();
         for (i, (episode, acl)) in acls.iter().enumerate() {
             let o = i as u32;
             ordinal.insert(episode.clone(), o);
+            ids.push(episode.clone());
             for entry in acl {
                 by_entry.entry(entry.clone()).or_default().insert(o);
             }
@@ -67,6 +71,7 @@ impl AclIndex {
         AclIndex {
             id: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
             ordinal,
+            ids,
             by_entry,
             cache: Mutex::default(),
         }
@@ -99,6 +104,13 @@ impl AclIndex {
         }
         cache.insert(tokens.to_vec(), seen.clone());
         seen
+    }
+
+    /// The ids of the episodes in `seen`, when there are at most `max` of them: a narrow reader's whole
+    /// visible set, small enough to hand to the search index as a prefilter. `None` for a wide one.
+    pub fn ids_if_narrow(&self, seen: &RoaringBitmap, max: usize) -> Option<Vec<String>> {
+        (seen.len() <= max as u64)
+            .then(|| seen.iter().map(|o| self.ids[o as usize].clone()).collect())
     }
 
     /// Episodes in the index.

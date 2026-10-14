@@ -377,6 +377,13 @@ impl Vis {
         b
     }
 
+    /// Every episode the reader may see, when there are at most `max`: a narrow reader's whole visible set,
+    /// which search hands to the index as a prefilter instead of ranking everyone's and filtering after.
+    /// `None` for a wide reader, who is filtered after ranking.
+    pub(crate) fn narrow_episodes(&self, who: &Principal, max: usize) -> Option<Vec<String>> {
+        self.index.ids_if_narrow(&self.seen(who), max)
+    }
+
     /// Whether the reader may see a committed episode.
     pub(crate) fn can_see_episode(&self, episode: &str, who: &Principal) -> bool {
         self.index
