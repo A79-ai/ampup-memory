@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod auth;
 pub mod harness;
+pub mod metrics;
 pub mod people;
 pub mod platform;
 pub mod query;
@@ -770,6 +771,8 @@ struct DirState {
     writes: tokio::sync::Mutex<()>,
     /// Changes covered by the newest snapshot this server knows of.
     snapshot_events: std::sync::atomic::AtomicU64,
+    /// Load latency, commit retries, and whether the log holds a change this engine can't read.
+    metrics: metrics::DirMetrics,
 }
 
 /// A directory change is re-read, re-planned and tried again at most this many times when other
@@ -1911,7 +1914,12 @@ impl Store {
         {
             return Ok(f.clone());
         }
+        let t0 = Instant::now();
         let (table, f) = self.fold_directory(held.as_ref()).await?;
+        self.dir
+            .metrics
+            .refresh_seconds
+            .observe(t0.elapsed().as_secs_f64());
         let sid = table
             .as_ref()
             .and_then(|t| t.metadata().current_snapshot())
@@ -1920,12 +1928,26 @@ impl Store {
         Ok(f)
     }
 
+    /// The directory's metrics (load latency, commit retries, the version gate).
+    pub fn directory_metrics(&self) -> &metrics::DirMetrics {
+        &self.dir.metrics
+    }
+
     /// The directory table now, and the directory folded from it: `held` (this server's last fold)
     /// plus the changes after it, or on a first load the newest snapshot plus the changes after it.
     /// What it starts from must account for exactly the log's changes up to its last one (the table's
     /// row count says how many there are); if not (a snapshot that doesn't match the log, a change a
     /// writer from before compare-and-set committed out of order), the whole log is replayed.
     async fn fold_directory(
+        &self,
+        held: Option<&HeldFold>,
+    ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
+        let (table, f) = self.fold_directory_from(held).await?;
+        self.dir.metrics.loaded(f.blocked);
+        Ok((table, f))
+    }
+
+    async fn fold_directory_from(
         &self,
         held: Option<&HeldFold>,
     ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
@@ -1964,7 +1986,7 @@ impl Store {
         if let Some(base) = base {
             let tail = directory_rows(&table, Some(base.last_at)).await?;
             if total == Some(base.events + tail.len() as u64) {
-                if tail.is_empty() {
+                if tail.is_empty() && base.blocked.is_none() {
                     return Ok((Some(table), base));
                 }
                 let mut f = (*base).clone();
@@ -2015,6 +2037,14 @@ impl Store {
                     return self.directory_written(base, events).await;
                 }
             }
+            // Fail closed: a change planned against a directory that stops short of the log could
+            // undo or contradict what the newer change did.
+            if let Some((version, _)) = base.blocked {
+                anyhow::bail!(
+                    "the directory holds a change of version {version}, newer than this engine reads ({}): upgrade it before changing the directory",
+                    directory::EVENT_VERSION
+                );
+            }
             let mut events = plan(&base.dir)?;
             if events.is_empty() {
                 return Ok(events);
@@ -2037,6 +2067,7 @@ impl Store {
                     return self.directory_written(Arc::new(after), events).await;
                 }
                 Err(e) if is_commit_conflict(&e) => {
+                    self.dir.metrics.commit_retries.inc();
                     tried = Some((base.last_at, events));
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 40) as u64
@@ -2124,6 +2155,11 @@ impl Store {
     /// then folds only the changes after it. Returns it.
     pub async fn snapshot_directory(&self, actor: &str) -> Result<directory::Snapshot> {
         let f = self.directory_loaded_after(Some(Instant::now())).await?;
+        if let Some((version, _)) = f.blocked {
+            anyhow::bail!(
+                "the directory holds a change of version {version}, newer than this engine reads: snapshot it with an engine that reads it"
+            );
+        }
         let snap = directory::Snapshot::of(&f, actor, self.now());
         self.append_directory_snapshot(&snap).await?;
         self.dir
@@ -3151,6 +3187,8 @@ fn directory_schema() -> Result<Schema> {
         ("user", false, PrimitiveType::String),
         ("role", false, PrimitiveType::String),
         ("detail", false, PrimitiveType::String),
+        // The change's format (`directory::EVENT_VERSION`); rows from before versions have none: 1.
+        ("version", false, PrimitiveType::Long),
     ])
 }
 
@@ -3888,8 +3926,13 @@ async fn directory_rows(table: &Table, after: Option<i64>) -> Result<Vec<directo
             optional_strings(&b, "role"),
             optional_strings(&b, "detail"),
         );
+        let version = match b.column_by_name("version") {
+            Some(_) => longs(&b, "version"),
+            None => vec![None; b.num_rows()],
+        };
         for i in 0..b.num_rows() {
             events.push(directory::Event {
+                version: version[i].unwrap_or(1),
                 at: at[i].unwrap_or_default(),
                 actor: actor[i].clone(),
                 op: op[i].clone(),
@@ -3928,6 +3971,12 @@ fn directory_columns(events: &[directory::Event]) -> Vec<(&'static str, ArrayRef
         ("user", col(&|e| e.user.as_deref())),
         ("role", col(&|e| e.role.as_deref())),
         ("detail", col(&|e| e.detail.as_deref())),
+        (
+            "version",
+            Arc::new(Int64Array::from(
+                events.iter().map(|e| Some(e.version)).collect::<Vec<_>>(),
+            )),
+        ),
     ]
 }
 
