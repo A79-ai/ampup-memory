@@ -304,9 +304,9 @@ async fn request_principal(
             p
         }
         Identity::Token(auth) => {
-            let (user, groups, _) = auth.authenticate(token)?;
-            anyhow::ensure!(!state.closures.is_disabled(&user), "user is disabled");
-            token_principal(state, user, groups)
+            let c = auth.authenticate(token)?;
+            anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+            token_principal(state, c.user, c.groups)
         }
         _ => {
             let store = state.store.read().unwrap().clone();
@@ -402,10 +402,10 @@ fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     let Identity::Token(auth) = &state.identity else {
         anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
     };
-    let (user, _, admin) = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
-    anyhow::ensure!(admin, "not an admin key");
-    anyhow::ensure!(!state.closures.is_disabled(&user), "user is disabled");
-    Ok(user)
+    let c = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    anyhow::ensure!(c.admin, "not an admin key");
+    anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+    Ok(c.user)
 }
 
 /// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel

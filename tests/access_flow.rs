@@ -640,3 +640,60 @@ async fn a_server_wont_start_with_an_unreadable_disabled_users_file() {
     .await;
     assert!(started.is_err(), "the server came up without its disabled users");
 }
+
+/// A person has more than one id in a token (their IdP's `sub` and their email), and a service key has an id
+/// of its own. Disabling any of them locks the caller out, whichever one the token happens to be keyed by.
+#[tokio::test]
+async fn disabling_any_of_a_callers_ids_locks_them_out() {
+    let env = start().await;
+    let general = env
+        .ingest("slack:C01:1.0", "#general: renewal is on track", &slack::episode_acl(ORG, "C01", false))
+        .await;
+    let token = |sub: &str, email: Option<&str>| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut claims = json!({"sub": sub, "org": ORG, "iss": "ampup", "aud": "memstore",
+                                "exp": now + 3600, "groups": [ORG]});
+        if let Some(e) = email {
+            claims["email"] = json!(e);
+        }
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    };
+    let with_email = token("00u1abc", Some("amy@x.com"));
+    let without_email = token("00u1abc", None);
+    env.eventually(&with_email, &general.episode_id, true).await;
+    let read = async |t: &str| {
+        env.post("/episode", Some(t), json!({"data": [[0, general.episode_id]]}))
+            .await
+            .0
+    };
+    let disable = async |user: &str, on: bool| {
+        env.post("/closure", Some(OPS_KEY), json!({"user": user, "disabled": on}))
+            .await
+            .0
+    };
+
+    // Disabled by the IdP's id: the token that carries her email too is refused, and so is one without it.
+    assert_eq!(disable("00u1abc", true).await, 200);
+    assert_eq!((read(&with_email).await, read(&without_email).await), (401, 401));
+    assert_eq!(disable("00u1abc", false).await, 200);
+    assert_eq!((read(&with_email).await, read(&without_email).await), (200, 200));
+
+    // Disabled by email: the token that carries it is refused.
+    assert_eq!(disable("AMY@x.com", true).await, 200);
+    assert_eq!(read(&with_email).await, 401);
+    assert_eq!(disable("amy@x.com", false).await, 200);
+
+    // A service key can be disabled by the id it was issued under, not just by the user it stands for.
+    assert_eq!(disable("key:app", true).await, 200);
+    assert_eq!(read(APP_KEY).await, 401);
+    assert_eq!(disable("key:app", false).await, 200);
+    assert_eq!(read(APP_KEY).await, 200);
+}
