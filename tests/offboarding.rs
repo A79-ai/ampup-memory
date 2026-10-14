@@ -29,6 +29,7 @@ use sha2::Digest;
 
 const CLIENT_ID: &str = "memstore-cli";
 const ADMIN_KEY: &str = "msk_platform_admin_for_offboarding";
+const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -287,8 +288,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .unwrap();
     let store = Store::new(catalog.clone());
     store.ensure_scope(&Scope::Org).await.unwrap();
+    // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
-                       "user": "svc:platform", "admin": true}]);
+                       "user": "svc:platform", "admin": true},
+                      {"id": "alicefile", "sha256": auth::hex(&sha2::Sha256::digest(ALICE_FILE_KEY.as_bytes())),
+                       "user": "alice@acme.com"}]);
     let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
         .unwrap()
         .allow_local_issuers()
@@ -360,6 +364,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let org_note = seed(&store, &acme, "xqorgalpha").await;
     let team_note = seed(&store, &a1, "xqteamalpha").await;
     let b_note = seed(&store, &globex, "xqorgbeta").await;
+    // An acme episode only Bob may read (its ACL names him alone), and a fact from it.
+    let secret = Episode::new("note", b"xqbobsecret owner note", &["user:bob@acme.com"]);
+    let secret_fact =
+        Fact::new("deal:xqbobsecret", "owner", "xqbobsecret").from_episodes(&[&secret]);
+    store
+        .commit(&acme, "test", &[secret], &[secret_fact])
+        .await
+        .unwrap();
     let carol_team = remember(s, "?org=acme&team=a1", &carol, "xqcarolteam owner note").await;
     let carol_org = remember(s, "?org=acme", &carol, "xqcarolorg owner note").await;
     let bob_org = remember(s, "?org=acme", &bob, "xqbobkeeps owner note").await;
@@ -370,7 +382,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     extract(&store, &acme, "xqmixedfact", &[&carol_org, &bob_org]).await;
     index(&store, &[acme.clone(), a1.clone(), globex.clone()]).await;
     let carol_tags = ["xqcarolteam", "xqcarolorg", "xqcarolfact", "xqmixedfact"];
-    let acme_tags = ["xqorgalpha", "xqteamalpha", "xqbobkeeps", "xqbobfact"];
+    let acme_tags = [
+        "xqorgalpha",
+        "xqteamalpha",
+        "xqbobkeeps",
+        "xqbobfact",
+        "xqbobsecret",
+    ];
     let globex_tags = ["xqorgbeta", "xqerinbeta"];
     // The file scan sees what is stored (else every "in no file" below would hold trivially).
     for t in carol_tags.iter().chain(&acme_tags).chain(&globex_tags) {
@@ -439,9 +457,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqorgalpha", "xqbobfact", "xqmixedfact"] {
         assert!(org_facts.contains(t), "{t} in {org_facts}");
     }
-    for t in ["xqorgalpha", "xqbobkeeps", "xqcarolorg"] {
+    for t in ["xqorgalpha", "xqbobkeeps", "xqcarolorg", "xqbobsecret"] {
         assert!(org_eps.contains(t), "{t} in {org_eps}");
     }
+    assert!(org_facts.contains("xqbobsecret"), "{org_facts}");
     assert!(team_facts.contains("xqteamalpha") && team_facts.contains("xqcarolfact"));
     assert!(team_eps.contains("xqteamalpha") && team_eps.contains("xqcarolteam"));
     assert!(entities.contains("deal:xqbobfact"), "{entities}");
@@ -457,10 +476,24 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !everything.contains(&a_key_sha) && !everything.contains("msk_"),
         "a key in the export"
     );
-    // Acme's admin exports it too.
+    // Acme's admin exports what she may read, as every read path gives it to her: the org's scope, not
+    // team a1 (she isn't in it: a team is isolated from its org's admins), not the episode only Bob may
+    // read nor the fact drawn from it.
     let (status, body) = admin_as(s, &alice, json!({"op": "export_org", "org": "acme"})).await;
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("xqcarolteam") && !body.contains("xqorgbeta"));
+    for t in ["xqorgalpha", "xqbobkeeps", "xqcarolorg", "xqbobfact"] {
+        assert!(body.contains(t), "{t} not in acme's admin's export: {body}");
+    }
+    for t in [
+        "xqorgbeta",
+        "xqteamalpha",
+        "xqcarolteam",
+        "xqcarolfact",
+        "xqbobsecret",
+        "team-a1",
+    ] {
+        assert!(!body.contains(t), "{t} in acme's admin's export: {body}");
+    }
 
     // Refused: acme's admin exporting globex, a service key exporting its own org, globex's admin
     // forgetting an acme member (naming acme, or naming no org), a plain member forgetting anyone,
@@ -468,6 +501,22 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let refusals = [
         (&alice, json!({"op": "export_org", "org": "globex"})),
         (&a_key, json!({"op": "export_org", "org": "acme"})),
+        (
+            &a_key,
+            json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"}),
+        ),
+        (
+            &a_key,
+            json!({"op": "delete_org", "org": "acme", "confirm": "acme"}),
+        ),
+        (
+            &ALICE_FILE_KEY.to_string(),
+            json!({"op": "export_org", "org": "acme"}),
+        ),
+        (
+            &ALICE_FILE_KEY.to_string(),
+            json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"}),
+        ),
         (
             &gary,
             json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"}),
@@ -515,6 +564,16 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("0 episodes"), "{body}");
+    // Acme's admin forgetting globex's admin touches acme only: Gary still runs globex.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "forget_user", "user": "gary@globex.com", "org": "acme"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = admin_as(s, &gary, json!({"op": "export_org", "org": "globex"})).await;
+    assert!(status == 200 && body.contains("xqorgbeta"), "{body}");
     // Nothing was refused into happening.
     until(
         s,
@@ -675,6 +734,26 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "{:?}",
         in_files("xqinitech")
     );
+    // A server whose directory lagged wrote to initech after the purge. Taking the name again purges
+    // that first: the new initech starts with nothing of the old one's.
+    let lagging = Store::new(catalog.clone());
+    seed(&lagging, &Scope::org("initech").unwrap(), "xqlatewrite").await;
+    assert!(!in_files("xqlatewrite").is_empty());
+    admin(
+        s,
+        json!({"op": "create_org", "org": "initech", "admin": "ivy@initech.com"}),
+    )
+    .await;
+    assert!(
+        in_files("xqlatewrite").is_empty(),
+        "{:?}",
+        in_files("xqlatewrite")
+    );
+    let ivy = id_token(&issuer, "ivy@initech.com");
+    until(s, "?org=initech", &ivy, &[], "a new initech", |r| {
+        r.as_ref().is_some_and(|r| !r.contains("xqlatewrite"))
+    })
+    .await;
 
     // Acme is deleted by the operator: only with its name repeated.
     let (ok, _, err) = memstore(&home, &["org", "delete", "acme"]);

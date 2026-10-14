@@ -2166,7 +2166,7 @@ async fn directory_change(
         let org = req["org"].as_str();
         if req["op"] == "export_org" {
             let org = org.ok_or_else(|| Refused("which org?".into()))?;
-            let files = crate::offboard::export_org(&store, &actor, org).await?;
+            let files = crate::offboard::export_org(&store, &actor, Some(who), org).await?;
             let files: serde_json::Map<String, Value> = files
                 .into_iter()
                 .map(|(p, rows)| (p, json!(rows)))

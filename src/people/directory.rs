@@ -714,6 +714,11 @@ pub struct Directory {
     /// it): nobody can create one of these names again until `memstore org delete` has finished it.
     #[serde(skip)]
     pub purging: BTreeSet<String>,
+    /// Orgs whose memory was purged and whose name hasn't been taken again since: a server still
+    /// serving the old org (its directory a few seconds behind) may have written to it after the purge,
+    /// so creating the name again purges whatever is there first.
+    #[serde(skip)]
+    pub purged: BTreeSet<String>,
 }
 
 /// User ids are compared as the IdP's emails are: case-insensitively.
@@ -735,6 +740,7 @@ impl Directory {
             orgs: BTreeMap::from([(DEFAULT_ORG.into(), Org::default())]),
             retired_keys: BTreeSet::new(),
             purging: BTreeSet::new(),
+            purged: BTreeSet::new(),
         }
     }
 
@@ -743,15 +749,18 @@ impl Directory {
         let orgs = &mut self.orgs;
         let retired = &mut self.retired_keys;
         let purging = &mut self.purging;
+        let purged = &mut self.purged;
         for e in events {
             let user = e.user.as_deref().map(user_id);
             let team = e.team.as_deref();
             if e.op == "org.create" {
                 orgs.entry(e.org.clone()).or_default();
+                purged.remove(&e.org);
                 continue;
             }
             if e.op == "org.purged" {
                 purging.remove(&e.org);
+                purged.insert(e.org.clone());
                 continue;
             }
             if e.op == "org.delete" {
@@ -922,8 +931,9 @@ impl Directory {
                 (name, org)
             })
             .collect();
-        json!({"orgs": orgs, "retired_keys": self.retired_keys, "purging": self.purging})
-            .to_string()
+        json!({"orgs": orgs, "retired_keys": self.retired_keys, "purging": self.purging,
+               "purged": self.purged})
+        .to_string()
     }
 
     /// A directory from [`Self::snapshot_json`].
@@ -934,6 +944,8 @@ impl Directory {
             retired_keys: BTreeSet<String>,
             #[serde(default)]
             purging: BTreeSet<String>,
+            #[serde(default)]
+            purged: BTreeSet<String>,
         }
         let snap: Snap = serde_json::from_str(text)?;
         let orgs = snap
@@ -974,6 +986,7 @@ impl Directory {
             orgs,
             retired_keys: snap.retired_keys,
             purging: snap.purging,
+            purged: snap.purged,
         })
     }
 
@@ -1893,6 +1906,14 @@ pub fn secure_issuer(issuer: &str) -> bool {
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
+    // A purged org's name taken again: whatever a lagging server wrote to the old org after its purge
+    // goes first, so the new org starts with nothing of the old one's. Only the operator creates orgs.
+    if let Change::CreateOrg { org, .. } = change
+        && actor.superuser
+        && Directory::load(store).await?.purged.contains(org)
+    {
+        crate::offboard::purge_memory(store, org).await?;
+    }
     // Planned against the directory as it is when the change commits: if another writer commits first,
     // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
     let mut events = store

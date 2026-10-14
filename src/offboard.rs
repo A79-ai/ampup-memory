@@ -388,16 +388,23 @@ async fn append_batches(
     crate::append(&*store.catalog, table, columns, crate::OnConflict::Recommit).await
 }
 
-/// `memstore org delete`, after the directory change: purge the org's namespaces and its search indexes,
-/// remove its rows from the audit table and the key usage table, and record the delete in the audit log
-/// under no org (the org is gone; only the operator sees it). Can be run again.
-pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
+/// Purge every namespace of `org` (its own and its teams') with its search indexes: (namespaces,
+/// tables) purged. Never the default org's.
+pub(crate) async fn purge_memory(store: &Store, org: &str) -> Result<(usize, usize)> {
     anyhow::ensure!(org != DEFAULT_ORG, "the default org can't be deleted");
     let mut tables = 0;
     let namespaces = store.org_namespaces(org).await?;
     for ns in &namespaces {
         tables += store.purge_namespace(ns).await?;
     }
+    Ok((namespaces.len(), tables))
+}
+
+/// `memstore org delete`, after the directory change: purge the org's namespaces and its search indexes,
+/// remove its rows from the audit table and the key usage table, and record the delete in the audit log
+/// under no org (the org is gone; only the operator sees it). Can be run again.
+pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
+    let (namespaces, tables) = purge_memory(store, org).await?;
     // The org's rows in the system tables: removed, not anonymised (an org's audit is the org's).
     let mut not_org = |b: &RecordBatch| -> Result<BooleanArray> {
         Ok(optional_strings(b, "org")
@@ -425,8 +432,7 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
         writes: 0,
     };
     e.detail = Some(format!(
-        "delete org {org}: {} namespaces and {tables} tables purged; {audit_rows} audit and {usage_rows} key usage rows removed",
-        namespaces.len()
+        "delete org {org}: {namespaces} namespaces and {tables} tables purged; {audit_rows} audit and {usage_rows} key usage rows removed"
     ));
     store.append_audit(&[e]).await?;
     Ok(tables)
@@ -515,10 +521,19 @@ pub async fn forget_user(
 /// One file of an export: its path under the export directory and its JSON lines.
 pub type ExportFile = (String, Vec<Value>);
 
-/// `memstore org export`: the org's memory (its own scope and each team's), as the org's admins or the
-/// operator may take it out: committed facts, the entities they describe, and the episodes with their
-/// text. Never a secret, a key or a key's hash: those live in the directory, which isn't exported.
-pub async fn export_org(store: &Store, actor: &Actor, org: &str) -> Result<Vec<ExportFile>> {
+/// `memstore org export`: the org's memory as committed facts, the entities they describe, and the
+/// episodes with their text. The operator (`reader` unused) takes all of it: the org's scope and every
+/// team's, whatever the episodes' ACLs. An org admin (`reader`: who they are signed in as) takes what
+/// they may read: the org's scope and the teams they are members of (a team is isolated from the rest of
+/// its org, admins included), and only the episodes their ACLs let them see and the facts all of whose
+/// sources they can see, as every read path gives it to them. Never a secret, a key or a key's hash:
+/// those live in the directory, which isn't exported.
+pub async fn export_org(
+    store: &Store,
+    actor: &Actor,
+    reader: Option<&crate::Principal>,
+    org: &str,
+) -> Result<Vec<ExportFile>> {
     if crate::check_name("org", org).is_err() {
         return Err(refused(format!("invalid org name {org:?}")));
     }
@@ -528,10 +543,23 @@ pub async fn export_org(store: &Store, actor: &Actor, org: &str) -> Result<Vec<E
     let Some(o) = dir.orgs.get(org) else {
         return Err(refused(format!("no org {org}")));
     };
-    // An org's admins manage its teams' membership, so a team's memory is no secret from them here.
+    // Fail closed: only the operator exports without a reader.
+    let reader = match (actor.superuser, reader) {
+        (true, _) => None,
+        (false, Some(r)) => Some(r),
+        (false, None) => return Err(refused(format!("{} may not export org {org}", actor.user))),
+    };
+    let teams: Vec<String> = match reader {
+        None => o.teams.keys().cloned().collect(),
+        Some(_) => dir
+            .access(&actor.user, &actor.via)
+            .get(org)
+            .map(|a| a.teams.iter().cloned().collect())
+            .unwrap_or_default(),
+    };
     let mut scopes = vec![("org".to_string(), Scope::org(org)?)];
-    for t in o.teams.keys() {
-        scopes.push((format!("team-{t}"), Scope::team(org, t)?));
+    for t in teams {
+        scopes.push((format!("team-{t}"), Scope::team(org, &t)?));
     }
     let mut out = vec![];
     for (name, scope) in scopes {
@@ -541,8 +569,8 @@ pub async fn export_org(store: &Store, actor: &Actor, org: &str) -> Result<Vec<E
             continue;
         }
         let vis = store.visibility(&scope, MAIN).await?;
-        let (facts, entities) = export_facts(store, &ns, &vis.committed).await?;
-        let episodes = export_episodes(store, &ns, &vis.committed).await?;
+        let (facts, entities) = export_facts(store, &ns, &vis, reader).await?;
+        let episodes = export_episodes(store, &ns, &vis, reader).await?;
         out.push((format!("{name}/facts.jsonl"), facts));
         out.push((format!("{name}/entities.jsonl"), entities));
         out.push((format!("{name}/episodes.jsonl"), episodes));
@@ -553,7 +581,8 @@ pub async fn export_org(store: &Store, actor: &Actor, org: &str) -> Result<Vec<E
 async fn export_facts(
     store: &Store,
     ns: &str,
-    committed: &HashSet<String>,
+    vis: &crate::Vis,
+    reader: Option<&crate::Principal>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let table = store.table(ns, FACTS).await?;
     let rows = read_files(&table, HashMap::new()).await?;
@@ -561,7 +590,11 @@ async fn export_facts(
     let mut entities: BTreeMap<String, (Option<String>, usize)> = BTreeMap::new();
     for b in rows.values().flat_map(|v| v.iter()) {
         for (commit, f) in crate::decode_facts(b, "source_episodes") {
-            if !committed.contains(&commit) {
+            let shown = match reader {
+                None => vis.committed.contains(&commit),
+                Some(who) => vis.allows(&commit, &f, who, None),
+            };
+            if !shown {
                 continue;
             }
             let e = entities.entry(f.entity.clone()).or_default();
@@ -588,7 +621,8 @@ async fn export_facts(
 async fn export_episodes(
     store: &Store,
     ns: &str,
-    committed: &HashSet<String>,
+    vis: &crate::Vis,
+    reader: Option<&crate::Principal>,
 ) -> Result<Vec<Value>> {
     let table = store.table(ns, EPISODES).await?;
     let rows = read_files(&table, HashMap::new()).await?;
@@ -603,7 +637,9 @@ async fn export_episodes(
         let (occurred, recorded) = (timestamps(b, "occurred_at"), timestamps(b, "recorded_at"));
         let (acl, about) = (strings(b, "acl"), optional_strings(b, "about"));
         for i in 0..b.num_rows() {
-            if !committed.contains(&commit[i]) {
+            if !vis.committed.contains(&commit[i])
+                || reader.is_some_and(|who| !vis.can_see_episode(&id[i], who))
+            {
                 continue;
             }
             let at = recorded[i].unwrap_or_default();
