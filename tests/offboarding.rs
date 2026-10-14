@@ -27,6 +27,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use iceberg::table::Table;
 use iceberg::{NamespaceIdent, TableIdent};
+use memstore::audit::{Entry, Kind};
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::people::directory::Event;
 use memstore::server::{Options, serve_with};
@@ -846,6 +847,75 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .is_some_and(|r| acme_tags.iter().chain(&carol_tags).all(|t| !r.contains(t)))
     })
     .await;
+    // A server whose directory still held the old acme flushes what it recorded for it after the purge
+    // and the new acme's creation: a sign-in, a refusal and a key's use, all this hour.
+    let old_acme = store
+        .directory_events()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.org == "acme" && e.op == "org.create")
+        .map(|e| e.at)
+        .min()
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_micros();
+    let late = |kind: Kind, actor: &str| Entry {
+        at: now,
+        kind,
+        org: Some("acme".into()),
+        actor: actor.into(),
+        scope: Some("acme".into()),
+        path: Some("/search".into()),
+        detail: None,
+        status: None,
+        count: 1,
+        reads: 1,
+        writes: 0,
+        incarnation: Some(old_acme),
+    };
+    let mut key_row = late(Kind::Key, "key:acme/dash");
+    key_row.at = now.div_euclid(3_600_000_000) * 3_600_000_000;
+    lagging
+        .append_audit(&[
+            late(Kind::Signin, "alice@acme.com"),
+            late(Kind::Refusal, "bob@acme.com"),
+            key_row,
+        ])
+        .await
+        .unwrap();
+    // Nor its audit: the new acme's admin sees the new org's history only, never who ran the old one,
+    // whom it forgot or which keys it had (the directory's log keeps the old org's changes forever),
+    // whenever a server wrote it.
+    let (status, body) = admin_as(
+        s,
+        &zed,
+        json!({"op": "audit", "org": "acme", "since_secs": 86_400}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let events: Value = serde_json::from_str(&body).unwrap();
+    let events = events["events"].as_array().unwrap();
+    // The new acme's own rows are there: its creation, and zed's sign-in this server recorded for it.
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "signin" && e["actor"] == "zed@acme.com"),
+        "{body}"
+    );
+    for old in ["alice@acme.com", "carol@acme.com", "bob@acme.com", "dash"] {
+        assert!(
+            !body.contains(old),
+            "the old acme's {old} in the new one's audit: {body}"
+        );
+    }
+    // And the old acme's admin reads nothing of the new one's.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "audit", "org": "acme", "since_secs": 86_400}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
 }
 
 /// What the stand-in catalog below can't do.
