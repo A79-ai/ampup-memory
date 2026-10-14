@@ -723,6 +723,7 @@ pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<
             at: chrono::Utc::now().timestamp_micros(),
             kind: crate::audit::Kind::Change,
             org: Some(org.to_string()),
+            incarnation: Some(dir.orgs.get(org).map_or(0, |o| o.created_at)),
             actor: crate::audit::clean(&actor.user),
             scope: None,
             path: None,
