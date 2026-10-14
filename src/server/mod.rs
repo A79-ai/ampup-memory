@@ -77,6 +77,99 @@ struct State {
     secret_key: Option<auth::secret::SecretKey>,
     /// Where `env:` client secrets are looked up: the process environment unless the embedder gave one.
     secret_env: Option<HashMap<String, String>>,
+    /// Service keys' last use as this server saw it, by sha256. Written to the catalog's usage table by
+    /// [`flush_key_uses`], at most once per key per [`KEY_USE_FLUSH`]: never one write per request.
+    key_uses: std::sync::Mutex<HashMap<String, KeyUse>>,
+    /// Wakes [`flush_key_uses`]: a key has a use that is due to be written.
+    key_use_due: tokio::sync::Notify,
+}
+
+/// A service key's last use, as one server saw it.
+struct KeyUse {
+    org: String,
+    name: String,
+    /// µs since the epoch.
+    seen: i64,
+    /// The last `seen` written to the usage table, and when.
+    flushed: Option<(i64, std::time::Instant)>,
+}
+
+/// A key's use is written at most this often: `apikey list` says when a key was last used to within
+/// this (exactly, when it asks the server that saw it).
+const KEY_USE_FLUSH: Duration = Duration::from_secs(3600);
+
+impl KeyUse {
+    fn due(&self) -> bool {
+        match self.flushed {
+            None => true,
+            Some((at, when)) => self.seen > at && when.elapsed() >= KEY_USE_FLUSH,
+        }
+    }
+}
+
+impl State {
+    /// A service key authenticated: note it, and wake the flusher if its use is due to be written.
+    fn key_used(&self, k: &auth::OrgKey) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        let mut uses = self.key_uses.lock().unwrap();
+        let u = uses.entry(k.sha256.clone()).or_insert_with(|| KeyUse {
+            org: k.org.clone(),
+            name: k.name.clone(),
+            seen: 0,
+            flushed: None,
+        });
+        u.seen = u.seen.max(now);
+        if u.due() {
+            self.key_use_due.notify_one();
+        }
+    }
+
+    /// When each key was last used: the usage table, overlaid with what this server saw since.
+    async fn key_usage(&self, store: &Store) -> HashMap<String, i64> {
+        let mut usage = store.key_usage().await.unwrap_or_else(|e| {
+            eprintln!("key usage unavailable: {e:#}");
+            HashMap::new()
+        });
+        for (sha, u) in self.key_uses.lock().unwrap().iter() {
+            let e = usage.entry(sha.clone()).or_default();
+            *e = (*e).max(u.seen);
+        }
+        usage
+    }
+}
+
+/// Write keys' due uses to the usage table, all of them in one append, whenever [`State::key_used`] says
+/// one is due. A failed write is retried a minute later.
+async fn flush_key_uses(state: Arc<State>) {
+    loop {
+        state.key_use_due.notified().await;
+        let due: Vec<(String, String, String, i64)> = {
+            let mut uses = state.key_uses.lock().unwrap();
+            uses.iter_mut()
+                .filter(|(_, u)| u.due())
+                .map(|(sha, u)| {
+                    u.flushed = Some((u.seen, std::time::Instant::now()));
+                    (sha.clone(), u.org.clone(), u.name.clone(), u.seen)
+                })
+                .collect()
+        };
+        let store = state.store.read().unwrap().clone();
+        if let Err(e) = store.append_key_usage(&due).await {
+            eprintln!("key usage not recorded (retrying in a minute): {e:#}");
+            {
+                let mut uses = state.key_uses.lock().unwrap();
+                for (sha, ..) in &due {
+                    if let Some(u) = uses.get_mut(sha) {
+                        u.flushed = None;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            state.key_use_due.notify_one();
+        }
+    }
 }
 
 impl State {
@@ -94,6 +187,8 @@ impl State {
 struct DirectoryAuth {
     providers: Vec<auth::OrgProvider>,
     keys: Vec<auth::OrgKey>,
+    /// sha256 of keys revoked from the directory: a file key among them stays refused.
+    retired: std::collections::BTreeSet<String>,
 }
 
 /// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
@@ -231,7 +326,19 @@ pub async fn serve_with(
         providers: Default::default(),
         secret_key,
         secret_env: options.secret_env,
+        key_uses: Default::default(),
+        key_use_due: Default::default(),
     });
+    if let Some(auth) = state.token_auth() {
+        let (keys, admins) = auth.key_counts();
+        if keys > admins {
+            eprintln!(
+                "deprecated: {} API keys come from a keys file (MEMSTORE_API_KEYS); move them into the directory with `memstore apikey import --org <org> --from <file>` (admin keys stay in the file)",
+                keys - admins
+            );
+        }
+    }
+    tokio::spawn(flush_key_uses(state.clone()));
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -362,8 +469,28 @@ async fn request_principal(
         Identity::Token(auth) => {
             // Orgs' own providers and keys live in the directory: read it only for a token that may be
             // theirs. A key the deployment's own keys don't know may be an org's.
-            let c = if token.starts_with(auth::KEY_PREFIX) && auth.key_caller(token).is_none() {
-                auth::org_key_caller(token, &directory_auth(state).await?.keys)?
+            // The directory is where keys live: a key it holds is its key, even if a keys file lists
+            // it too (it was imported), and one revoked there stays revoked. Only an admin file key,
+            // which no directory key can stand for, is the file's alone.
+            let file_key = match token.starts_with(auth::KEY_PREFIX) {
+                true => Some(auth.key_caller(token)),
+                false => None,
+            };
+            let c = if let Some(file_key) = file_key
+                && file_key.as_ref().is_none_or(|k| !k.admin)
+            {
+                let d = directory_auth(state).await?;
+                match file_key {
+                    Some(f) if !d.keys.iter().any(|k| k.sha256 == f.sha256) => {
+                        anyhow::ensure!(
+                            !d.retired.contains(&f.sha256),
+                            "api key {} was revoked from the directory",
+                            f.id
+                        );
+                        auth.authenticate(token).await?
+                    }
+                    _ => auth::org_key_caller(token, &d.keys)?,
+                }
             } else {
                 let providers = if auth.wants_org_providers(token) {
                     directory_auth(state).await?.providers
@@ -373,6 +500,9 @@ async fn request_principal(
                 auth.authenticate_any(token, &providers).await?
             };
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+            if let Some(k) = &c.key {
+                state.key_used(k);
+            }
             let via = SignIn {
                 person: c.person,
                 orgs: c.orgs,
@@ -444,7 +574,11 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
             })
         })
         .collect();
-    let d = DirectoryAuth { providers, keys };
+    let d = DirectoryAuth {
+        providers,
+        keys,
+        retired: dir.retired_keys,
+    };
     *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
     Ok(d)
 }
@@ -574,6 +708,8 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
 pub struct Check {
     pub what: String,
     pub ok: bool,
+    /// Works, but should change (it doesn't fail the check).
+    pub warn: bool,
     pub detail: String,
 }
 
@@ -582,10 +718,13 @@ pub struct Check {
 /// user is refused.
 pub async fn identity_check() -> Vec<Check> {
     let mut out = Vec::new();
+    // Non-admin keys in a keys file: they belong in the directory now.
+    let mut file_keys: Option<String> = None;
     let mut check = |what: &str, r: Result<String>| {
         out.push(Check {
             what: what.to_string(),
             ok: r.is_ok(),
+            warn: false,
             detail: r.unwrap_or_else(|e| format!("{e:#}")),
         });
     };
@@ -669,6 +808,12 @@ pub async fn identity_check() -> Vec<Check> {
                 Err(e) => check("token auth", Err(e)),
                 Ok(auth) => {
                     let (keys, admins) = auth.key_counts();
+                    if let Some(p) = var("MEMSTORE_API_KEYS").filter(|_| keys > admins) {
+                        file_keys = Some(format!(
+                            "{p} holds {} non-admin keys: keys files are deprecated, move them into the directory with `memstore apikey import --org <org> --from {p}`",
+                            keys - admins
+                        ));
+                    }
                     check(
                         "MEMSTORE_API_KEYS",
                         match var("MEMSTORE_API_KEYS") {
@@ -724,6 +869,14 @@ pub async fn identity_check() -> Vec<Check> {
         ),
     }
     }
+    if let Some(detail) = file_keys {
+        out.push(Check {
+            what: "file keys".into(),
+            ok: true,
+            warn: true,
+            detail,
+        });
+    }
     out.extend(secrets_check().await);
     out
 }
@@ -738,6 +891,7 @@ async fn secrets_check() -> Vec<Check> {
         out.push(Check {
             what: KEY_ENV.into(),
             ok: key.is_ok(),
+            warn: false,
             detail: match &key {
                 Ok(_) => "set: orgs' client secrets are sealed with it".into(),
                 Err(e) => format!("{e:#}"),
@@ -760,6 +914,7 @@ async fn secrets_check() -> Vec<Check> {
         Err(e) => out.push(Check {
             what: "directory".into(),
             ok: false,
+            warn: false,
             detail: format!("{e:#}"),
         }),
     }
@@ -798,6 +953,7 @@ pub fn directory_secrets_check(
         out.push(Check {
             what: format!("{org} client secret"),
             ok: r.is_ok(),
+            warn: false,
             detail: r.unwrap_or_else(|e| format!("{e:#}")),
         });
     }
@@ -1686,7 +1842,9 @@ async fn directory_change(
     }
     if req["op"] == "show" {
         // An admin key sees every org; a person sees the orgs they belong to.
-        let dir = Directory::load(&store).await?;
+        let dir = Directory::load(&store)
+            .await?
+            .with_usage(&state.key_usage(&store).await);
         let access = dir.access(who.user(), via);
         let mine = |o: &str| superuser || access.contains_key(o);
         return Ok(match req["org"].as_str() {
@@ -1709,6 +1867,26 @@ async fn directory_change(
     {
         let msg = format!("the client secret is env:{n}, but {n} is not set on this server");
         return Err(Refused(msg).into());
+    }
+    // An imported row must be the key this server holds under that sha256, if it holds one: nobody can
+    // pass off an operator's file key (an admin key above all) as a lesser one and so take it over.
+    if let (Change::ImportKeys { keys, .. }, Some(auth)) = (&change, state.token_auth()) {
+        use crate::people::directory::user_id;
+        for k in keys {
+            if let Some(held) = auth.file_key(&k.sha256) {
+                let same = held.id == k.id
+                    && user_id(&held.user) == user_id(&k.user)
+                    && held.groups == k.groups
+                    && held.admin == k.admin;
+                if !same {
+                    let msg = format!(
+                        "file key {} is not the key this server holds with that sha256 (that is {}, acting as {})",
+                        k.id, held.id, held.user
+                    );
+                    return Err(Refused(msg).into());
+                }
+            }
+        }
     }
     let actor = Actor {
         user: who.user().to_string(),

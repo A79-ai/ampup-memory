@@ -264,9 +264,24 @@ async fn serve_catalog(
     secret_key: Option<&str>,
     secret_env: &[(&str, &str)],
 ) -> String {
-    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
-                       "user": "svc:platform", "admin": true}]);
-    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+    serve_with_file_keys(catalog, idp, directory_only, secret_key, secret_env, vec![]).await
+}
+
+/// [`serve_catalog`], the server also holding `file_keys` (rows of a keys file, `MEMSTORE_API_KEYS`).
+async fn serve_with_file_keys(
+    catalog: &Arc<dyn iceberg::Catalog>,
+    idp: &Idp,
+    directory_only: bool,
+    secret_key: Option<&str>,
+    secret_env: &[(&str, &str)],
+    file_keys: Vec<Value>,
+) -> String {
+    let mut keys = vec![
+        json!({"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+               "user": "svc:platform", "admin": true}),
+    ];
+    keys.extend(file_keys);
+    let auth = TokenAuth::new(Some(&Value::from(keys).to_string()), None)
         .unwrap()
         .allow_local_issuers()
         .with_oidc(
@@ -1966,4 +1981,209 @@ async fn an_ingest_key_only_writes_and_every_agent_write_is_bounded_and_signed()
             .contains("nora@initech.com is not a member of org globex"),
         "{body}"
     );
+}
+
+/// The `apikey list` line for key `name`.
+fn key_line(list: &str, name: &str) -> String {
+    list.lines()
+        .find(|l| l.starts_with(&format!("{name}\t")))
+        .unwrap_or_else(|| panic!("no key {name} in: {list}"))
+        .to_string()
+}
+
+/// `args` as `&str`s, for [`Person::ok`] and [`Person::refused`].
+fn strs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+#[tokio::test]
+async fn an_operator_s_file_keys_move_into_the_directory_with_no_more_rights_and_show_when_last_used()
+ {
+    let env = start(false).await;
+    let s = env.server.as_str();
+    let (ops, gina, hal, ci) = (Person::new(), Person::new(), Person::new(), Person::new());
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "globex", "--admin", "gina@globex.com"])
+        .await;
+    ops.ok(&["create-team", "sales"]).await;
+    ops.ok(&["create-team", "eng"]).await;
+    ops.ok(&["invite", "--email", "hal@globex.com", "--team", "sales"])
+        .await;
+    remember(
+        &env.store,
+        &Scope::team("globex", "sales").unwrap(),
+        "deal:1",
+        "priya",
+    )
+    .await;
+    remember(&env.store, &Scope::org("globex").unwrap(), "deal:3", "lena").await;
+
+    // The operator's keys file, as `memstore keys new` writes it: Hal's CI key, an admin key, a key that
+    // holds groups, and someone else's key. A second server reads it at start, as servers always have.
+    const HAL_KEY: &str = "msk_hal_ci_file_key_for_tests";
+    const OPS_KEY: &str = "msk_ops_file_admin_key_for_tests";
+    let hash = |k: &str| auth::hex(&sha2::Sha256::digest(k.as_bytes()));
+    let rows = vec![
+        json!({"id": "Hal-CI", "sha256": hash(HAL_KEY), "user": "hal@globex.com"}),
+        json!({"id": "ops", "sha256": hash(OPS_KEY), "user": "svc:ops", "admin": true}),
+        json!({"id": "sales_bot", "sha256": hash("msk_sales_bot"), "user": "hal@globex.com",
+               "groups": ["team.sales"]}),
+        json!({"id": "stranger", "sha256": hash("msk_stranger"), "user": "nina@initech.com"}),
+    ];
+    let file = env.dir.path().join("keys.json");
+    std::fs::write(&file, Value::from(rows.clone()).to_string()).unwrap();
+    let file = file.to_str().unwrap().to_string();
+    let s2 = serve_with_file_keys(&env.catalog, &env.idp, false, None, &[], rows).await;
+    let me = me_of(&s2, HAL_KEY).await;
+    assert_eq!(me["user"], "hal@globex.com", "{me}");
+    assert!(me["api_key"].is_null(), "{me}");
+    let import = |extra: &[&str]| {
+        let mut a = vec!["apikey", "import", "--org", "globex", "--from", &file];
+        a.extend_from_slice(extra);
+        a.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+
+    // Only an org's admins import keys into it: Hal, a member, is refused, and nothing is written.
+    hal.sign_in(&env, "hal@globex.com", &["join", s, "--no-browser"])
+        .await;
+    let out = hal.refused(&strs(&import(&["--only", "Hal-CI"]))).await;
+    assert!(out.contains("may not change org globex"), "{out}");
+    let events = format!("{:?}", env.store.directory_events().await.unwrap());
+    assert!(!events.contains(&hash(HAL_KEY)), "{events}");
+
+    // Gina imports the whole file: refused, since some rows can't keep what they hold, and none goes in.
+    gina.sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+        .await;
+    let out = gina.refused(&strs(&import(&[]))).await;
+    assert!(out.contains("file key ops is an admin key"), "{out}");
+    assert!(gina.ok(&["apikey", "list"]).await.contains("no keys"));
+    for (extra, why) in [
+        (
+            vec!["--only", "sales_bot"],
+            "file key sales_bot holds groups (team.sales)",
+        ),
+        (
+            vec!["--only", "stranger"],
+            "acts as nina@initech.com, who is not a member of globex",
+        ),
+        // Hal isn't in eng: as an eng key it would read more than it does.
+        (
+            vec!["--only", "Hal-CI", "--team", "eng"],
+            "acts as hal@globex.com, who is not a member of globex/eng",
+        ),
+    ] {
+        let out = gina.refused(&strs(&import(&extra))).await;
+        assert!(out.contains(why), "{out}");
+    }
+
+    // A row passed off as a lesser key than the one the server holds under that hash is refused: the
+    // admin key can't be taken over by importing it as Hal's.
+    let gina_token = gina.ok(&["auth", "print-token"]).await;
+    let forged = json!({"op": "import_keys", "org": "globex", "team": null, "role": "writer",
+                        "keys": [{"id": "ops", "sha256": hash(OPS_KEY), "user": "hal@globex.com"}]});
+    let (status, body) = post(&s2, "/admin", gina_token.trim(), forged).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not the key this server holds"),
+        "{body}"
+    );
+
+    // Hal's CI key goes in for sales, the team he's in. The directory holds its hash, never the key.
+    let hal_ci = import(&["--only", "Hal-CI", "--team", "sales"]);
+    let out = gina.ok(&strs(&hal_ci)).await;
+    assert!(
+        out.contains(
+            "import file key Hal-CI (hal@globex.com) as writer key hal_ci for globex/sales"
+        ),
+        "{out}"
+    );
+    // (The test's own store reads a snapshot up to ~1 s old.)
+    let t = Instant::now();
+    let events = loop {
+        let events = format!("{:?}", env.store.directory_events().await.unwrap());
+        if events.contains(&hash(HAL_KEY)) || t.elapsed() > Duration::from_secs(15) {
+            break events;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(events.contains(&hash(HAL_KEY)) && !events.contains(HAL_KEY));
+    // Importing it again changes nothing.
+    let out = gina.ok(&strs(&hal_ci)).await;
+    assert!(out.contains("nothing to change"), "{out}");
+    gina.ok(&["apikey", "create", "--name", "unused"]).await;
+
+    // The same key works on the server whose file still lists it, now as the directory's key: its team
+    // only, and nothing it couldn't do before.
+    let t = Instant::now();
+    let me = loop {
+        let me = me_of(&s2, HAL_KEY).await;
+        if me["user"] == "key:globex/hal_ci" || t.elapsed() > Duration::from_secs(15) {
+            break me;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(me["user"], "key:globex/hal_ci", "{me}");
+    assert_eq!(me["scope"], "team:globex/sales", "{me}");
+    assert_eq!(me["admin"], false, "{me}");
+    ci.ok(&["auth", "login", "--server", &s2, "--api-key", HAL_KEY])
+        .await;
+    let found = ci.search_until("deal owner", "priya").await;
+    assert!(
+        found.contains("priya") && !found.contains("lena"),
+        "{found}"
+    );
+    ci.ok(&["config", "set", "org", "globex"]).await;
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("reads team globex/sales only"), "{out}");
+    ci.ok(&["use", "acme"]).await;
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("not a member of org acme"), "{out}");
+    let out = ci.refused(&["create-team", "ci_team"]).await;
+    assert!(out.contains("is a service key"), "{out}");
+    // The admin file key stays the file's, and still an admin.
+    assert_eq!(me_of(&s2, OPS_KEY).await["admin"], true);
+
+    // Used, the key shows when; the key nobody used shows never. Gina asks the other server, which
+    // reads what the first one recorded.
+    let t = Instant::now();
+    let list = loop {
+        let list = gina.ok(&["apikey", "list"]).await;
+        if !key_line(&list, "hal_ci").contains("last used never")
+            || t.elapsed() > Duration::from_secs(15)
+        {
+            break list;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let year = chrono::Utc::now().format("%Y-").to_string();
+    assert!(
+        key_line(&list, "hal_ci").contains(&format!("last used {year}")),
+        "{list}"
+    );
+    assert!(
+        key_line(&list, "unused").ends_with("last used never"),
+        "{list}"
+    );
+
+    // Revoked in the directory, the key is refused, though the server's keys file still lists it.
+    gina.ok(&["apikey", "revoke", "hal_ci"]).await;
+    let t = Instant::now();
+    let status = loop {
+        let status = reqwest::Client::new()
+            .get(format!("{s2}/me"))
+            .bearer_auth(HAL_KEY)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        if status == 401 || t.elapsed() > Duration::from_secs(15) {
+            break status;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(status, 401);
 }

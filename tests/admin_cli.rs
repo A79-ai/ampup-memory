@@ -149,12 +149,17 @@ async fn an_admin_sets_up_token_auth_from_the_cli_and_debugs_a_users_access() {
     );
 
     // Mint an admin key and a user's key; the check now passes but for the missing disabled file.
-    let (ok, ops, _) = memstore(
+    // Keys files are deprecated but for admin keys: `keys new` says where keys go now.
+    let (ok, ops, err) = memstore(
         &home,
         &["keys", "new", keys_s, "--user", "svc:ops", "--admin"],
         &[],
     );
     assert!(ok, "{ops}");
+    assert!(
+        err.contains("deprecated") && err.contains("memstore apikey create|revoke"),
+        "{err}"
+    );
     let ops = ops.trim();
     let (ok, amy, _) = memstore(
         &home,
@@ -183,6 +188,15 @@ async fn an_admin_sets_up_token_auth_from_the_cli_and_debugs_a_users_access() {
         "{out}"
     );
     assert!(out.contains("FAIL MEMSTORE_DISABLED_FILE"), "{out}");
+    // Amy's key is a file key: the check warns that it belongs in the directory (and doesn't fail on it).
+    assert!(
+        out.contains("warn file keys:")
+            && out.contains("1 non-admin keys")
+            && out.contains(&format!(
+                "memstore apikey import --org <org> --from {keys_s}"
+            )),
+        "{out}"
+    );
     let disabled = dir.path().join("disabled.json");
     let mut full_env = token_env.to_vec();
     full_env.push(("MEMSTORE_DISABLED_FILE", disabled.to_str().unwrap()));
@@ -275,8 +289,8 @@ async fn an_admin_sets_up_token_auth_from_the_cli_and_debugs_a_users_access() {
     assert!(!ok && err.contains("say which episodes"), "{err}");
 
     // Revoking her key: the next server start refuses it.
-    let (ok, _, _) = memstore(&home, &["keys", "revoke", keys_s, "amy@acme.com"], &[]);
-    assert!(ok);
+    let (ok, _, err) = memstore(&home, &["keys", "revoke", keys_s, "amy@acme.com"], &[]);
+    assert!(ok && err.contains("memstore apikey create|revoke"), "{err}");
     let server2 = start(dir.path(), &keys).await;
     assert_eq!(server2.can_read(amy, &call).await, None);
     assert_eq!(server2.can_read(ops, &call).await, Some(false));

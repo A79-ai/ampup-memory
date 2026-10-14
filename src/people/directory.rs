@@ -22,6 +22,12 @@
 //! non-people. Only a key's sha256 is stored. A key reads its org's memory, or only its team's, never
 //! more, and writes there only if its role is `writer`. An `ingest` key only writes: it reads nothing, so
 //! a connector that feeds memory can't be used to read it back.
+//!
+//! Keys an operator kept in a keys file (`MEMSTORE_API_KEYS`, `memstore keys new`) move here with
+//! `memstore apikey import`: each file row becomes a directory key with the same sha256, so its holder
+//! keeps using the same key, and with no more than it had (an admin key, or one holding groups, is
+//! refused rather than narrowed in silence or widened). Once a file key is in the directory, the
+//! directory decides for it: revoking it there stops it, even while the file still lists it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,7 +53,8 @@ pub struct Event {
     pub role: Option<String>,
     /// `org.profile`: the org's memory profile, JSON. `auth.provider`: its identity provider, JSON (none:
     /// removed). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group. `key.create`:
-    /// the key, JSON ([`KeyDetail`]). `key.revoke`: the key's name.
+    /// the key, JSON ([`KeyDetail`]; an imported file key names the row it came from). `key.revoke`: the
+    /// key's name.
     pub detail: Option<String>,
 }
 
@@ -137,7 +144,11 @@ impl Event {
                 .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
             {
                 Some(k) => format!(
-                    "create {} key {} for {}{}",
+                    "{} {} key {} for {}{}",
+                    match &k.imported_from {
+                        Some(f) => format!("import file key {f} as"),
+                        None => "create".into(),
+                    },
                     k.role.as_str(),
                     k.name,
                     k.team
@@ -258,6 +269,10 @@ pub struct ServiceKey {
     /// sha256 of the key, hex: what a bearer is matched against. Never shown.
     #[serde(skip)]
     pub sha256: String,
+    /// When it last authenticated, µs since the epoch: not part of the directory's log, filled in from
+    /// the servers' usage records ([`Directory::with_usage`]) for views. None: never (or not looked up).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
 }
 
 /// A `key.create` event's detail.
@@ -269,6 +284,53 @@ pub struct KeyDetail {
     pub role: KeyRole,
     pub expires_at: Option<i64>,
     pub created_by: String,
+    /// Imported from a keys file: the row's id and the user it acted as (`ci (svc:ci)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
+}
+
+/// One row of a keys file (`MEMSTORE_API_KEYS`, `memstore keys new`), as `memstore apikey import` reads
+/// it: only the key's sha256, never the key.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FileKey {
+    pub id: String,
+    pub sha256: String,
+    pub user: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub admin: bool,
+}
+
+/// A keys file's rows: a JSON list of `{id, sha256, user, groups, admin}` (the keys file and
+/// `MEMSTORE_API_KEYS` are the same format), or `{"keys": [...]}`.
+pub fn parse_file_keys(text: &str) -> Result<Vec<FileKey>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum File {
+        List(Vec<FileKey>),
+        Wrapped { keys: Vec<FileKey> },
+    }
+    Ok(match serde_json::from_str::<File>(text)? {
+        File::List(k) | File::Wrapped { keys: k } => k,
+    })
+}
+
+/// The directory name a file key's id becomes: lower-case letters, digits and single underscores
+/// (`Amy@Acme.com` is `amy_acme_com`). None if nothing is left.
+pub fn key_name_of(id: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in id.trim().to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let mut out = out.trim_end_matches('_').to_string();
+    out.truncate(48);
+    let out = out.trim_end_matches('_').to_string();
+    check_name("key", &out).ok().map(|_| out)
 }
 
 /// An org's own identity provider.
@@ -414,6 +476,10 @@ impl Profile {
 #[derive(Clone, Debug, Serialize)]
 pub struct Directory {
     pub orgs: BTreeMap<String, Org>,
+    /// sha256 of every key revoked (or gone with its team or org) and not made again: a file key
+    /// imported and then revoked stays refused, though the keys file may still list it.
+    #[serde(skip)]
+    pub retired_keys: BTreeSet<String>,
 }
 
 /// User ids are compared as the IdP's emails are: case-insensitively.
@@ -425,6 +491,7 @@ impl Directory {
     /// The state after `events`. The default org always exists: it is the catalog's own memory.
     pub fn fold(events: &[Event]) -> Self {
         let mut orgs: BTreeMap<String, Org> = BTreeMap::new();
+        let mut retired: BTreeSet<String> = BTreeSet::new();
         orgs.insert(DEFAULT_ORG.into(), Org::default());
         for e in events {
             let user = e.user.as_deref().map(user_id);
@@ -434,7 +501,9 @@ impl Directory {
                 continue;
             }
             if e.op == "org.delete" {
-                orgs.remove(&e.org);
+                if let Some(o) = orgs.remove(&e.org) {
+                    retired.extend(o.keys.into_values().map(|k| k.sha256));
+                }
                 continue;
             }
             let Some(org) = orgs.get_mut(&e.org) else {
@@ -447,7 +516,13 @@ impl Directory {
                 ("team.delete", Some(t), _) => {
                     org.teams.remove(t);
                     // A team made again later is a new team: its old keys don't come back with it.
-                    org.keys.retain(|_, k| k.team.as_deref() != Some(t));
+                    org.keys.retain(|_, k| {
+                        let gone = k.team.as_deref() == Some(t);
+                        if gone {
+                            retired.insert(k.sha256.clone());
+                        }
+                        !gone
+                    });
                 }
                 ("member.add", _, Some(u)) => {
                     let role = e.role.as_deref().and_then(|r| Role::parse(r).ok());
@@ -514,6 +589,7 @@ impl Directory {
                         .as_deref()
                         .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
                     {
+                        retired.remove(&k.sha256);
                         org.keys.insert(
                             k.name,
                             ServiceKey {
@@ -523,23 +599,35 @@ impl Directory {
                                 created_by: k.created_by,
                                 created_at: e.at,
                                 sha256: k.sha256,
+                                last_used_at: None,
                             },
                         );
                     }
                 }
                 ("key.revoke", _, _) => {
-                    if let Some(name) = &e.detail {
-                        org.keys.remove(name);
+                    if let Some(k) = e.detail.as_ref().and_then(|name| org.keys.remove(name)) {
+                        retired.insert(k.sha256);
                     }
                 }
                 _ => {} // a change from a newer engine: ignored
             }
         }
-        Directory { orgs }
+        Directory {
+            orgs,
+            retired_keys: retired,
+        }
     }
 
     pub async fn load(store: &Store) -> Result<Self> {
         Ok(Self::fold(&store.directory_events().await?))
+    }
+
+    /// Fill in when each key was last used, from `usage` (µs since the epoch, by sha256).
+    pub fn with_usage(mut self, usage: &std::collections::HashMap<String, i64>) -> Self {
+        for k in self.orgs.values_mut().flat_map(|o| o.keys.values_mut()) {
+            k.last_used_at = usage.get(&k.sha256).copied();
+        }
+        self
     }
 
     fn org(&self, org: &str) -> Result<&Org> {
@@ -826,6 +914,20 @@ pub enum Change {
         org: String,
         name: String,
     },
+    /// Move a keys file's rows into the directory as the org's (or `team`'s) keys, each named after its
+    /// row's id, with `role`. Only rows that map to no more than they hold are taken; one that doesn't is
+    /// refused, and with it the whole import.
+    ImportKeys {
+        org: String,
+        team: Option<String>,
+        #[serde(default = "writer")]
+        role: KeyRole,
+        keys: Vec<FileKey>,
+    },
+}
+
+fn writer() -> KeyRole {
+    KeyRole::Writer
 }
 
 impl Change {
@@ -849,7 +951,8 @@ impl Change {
             | Change::MapGroup { org, .. }
             | Change::UnmapGroup { org, .. }
             | Change::CreateKey { org, .. }
-            | Change::RevokeKey { org, .. } => org,
+            | Change::RevokeKey { org, .. }
+            | Change::ImportKeys { org, .. } => org,
         }
     }
 }
@@ -1185,6 +1288,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 role: *role,
                 expires_at: *expires_at,
                 created_by: user_id(me),
+                imported_from: None,
             };
             let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
             e.team = team.clone();
@@ -1196,6 +1300,90 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 refuse!("org {org_name} has no key {name}");
             }
             vec![ev("key.revoke").detail(name)]
+        }
+        Change::ImportKeys {
+            team, role, keys, ..
+        } => {
+            if let Some(t) = team {
+                has_team(t)?;
+            }
+            if keys.is_empty() {
+                refuse!("no keys to import");
+            }
+            let scope = match team {
+                Some(t) => format!("{org_name}/{t}"),
+                None => org_name.to_string(),
+            };
+            let mut out = vec![];
+            let mut names = BTreeSet::new();
+            for k in keys {
+                let id = &k.id;
+                let sha256 = k.sha256.to_ascii_lowercase();
+                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    refuse!("file key {id}: its sha256 is not 64 hex characters");
+                }
+                // A directory key can't administer anything: an admin key would lose what it holds.
+                if k.admin {
+                    refuse!(
+                        "file key {id} is an admin key: directory keys can't administer, so it stays in the keys file (leave it out with --only)"
+                    );
+                }
+                // A directory key holds no groups: what it read through them it would read no more.
+                if !k.groups.is_empty() {
+                    refuse!(
+                        "file key {id} holds groups ({}): directory keys hold none, so it would lose what they let it read; give it a team instead, or leave it out with --only",
+                        k.groups.join(", ")
+                    );
+                }
+                // It may read only what its user could select with it already: no more.
+                let user = user_id(&k.user);
+                let held = dir.access(&user, &SignIn::default());
+                let reaches = held
+                    .get(org_name)
+                    .is_some_and(|a| team.as_ref().is_none_or(|t| a.teams.contains(t)));
+                if !reaches {
+                    refuse!(
+                        "file key {id} acts as {user}, who is not a member of {scope}: as a key of {scope} it would read more than it does"
+                    );
+                }
+                let Some(name) = key_name_of(id) else {
+                    refuse!(
+                        "file key {id}: its id makes no key name (lower-case letters, digits, single underscores)"
+                    );
+                };
+                if !names.insert(name.clone()) {
+                    refuse!("two file keys would both be named {name}");
+                }
+                // Imported already (the same key under the same name): nothing to do.
+                if org.keys.get(&name).is_some_and(|s| s.sha256 == sha256) {
+                    continue;
+                }
+                if org.keys.contains_key(&name) {
+                    refuse!("org {org_name} already has a key {name} (revoke it first)");
+                }
+                if dir
+                    .orgs
+                    .values()
+                    .flat_map(|o| o.keys.values())
+                    .any(|s| s.sha256 == sha256)
+                {
+                    refuse!("file key {id} is already in the directory under another name");
+                }
+                let detail = KeyDetail {
+                    name,
+                    sha256,
+                    team: team.clone(),
+                    role: *role,
+                    expires_at: None,
+                    created_by: user_id(me),
+                    imported_from: Some(format!("{id} ({user})")),
+                };
+                let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
+                e.team = team.clone();
+                e.role = Some(role.as_str().into());
+                out.push(e);
+            }
+            out
         }
         Change::Sync {
             members,
