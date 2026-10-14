@@ -787,8 +787,17 @@ pub async fn collect(
     let wants = |k: Kind| kind.is_none_or(|w| w == k);
     let mut out = vec![];
     let mut warnings = vec![];
+    let changes = store.directory_events().await?;
+    // A name taken again is a new org: nothing from before its creation is its audit, neither the
+    // changes of the org deleted under that name nor rows a server wrote for that one after its purge.
+    let born = changes
+        .iter()
+        .filter(|e| e.org == org && e.op == "org.create")
+        .map(|e| e.at)
+        .max();
+    let since = born.map_or(since, |b| since.max(b));
     if wants(Kind::Change) {
-        for e in store.directory_events().await? {
+        for e in changes {
             if e.org != org || e.at < since {
                 continue;
             }

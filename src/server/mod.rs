@@ -1954,9 +1954,7 @@ async fn handle(
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
                         Some(r) => {
-                            let why = if via.key.is_some()
-                                || (via.file_key.is_some() && req["op"] == "audit")
-                            {
+                            let why = if via.key.is_some() || via.file_key.is_some() {
                                 audit::Reason::ServiceKeyAdmin
                             } else if req["op"] == "audit" && req["operator"] == true {
                                 audit::Reason::OperatorOnly
@@ -2320,6 +2318,28 @@ async fn directory_change(
     }
     let req: Value =
         serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
+    // A file key is a service key too, whatever user the keys file names: it manages nothing. Its holder
+    // may import it (`apikey import --self`) and see the view; the ops below with refusals of their own keep them.
+    if via.file_key.is_some()
+        && !matches!(
+            req["op"].as_str(),
+            Some(
+                "show"
+                    | "import_keys"
+                    | "audit"
+                    | "forget_user"
+                    | "export_org"
+                    | "snapshot"
+                    | "check_directory"
+            )
+        )
+    {
+        let msg = format!(
+            "{} signed in with a file key, a service key: it doesn't manage the org (sign in as a person)",
+            who.user()
+        );
+        return Err(Refused(msg).into());
+    }
     let store = state.store.read().unwrap().clone();
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
@@ -3239,7 +3259,10 @@ async fn remember_here(
         None => vec!["*".to_string()],
     };
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
-    let ep = crate::Episode::new(&provenance(who, source), body.as_bytes(), &entries);
+    // The id covers the source, and with it the author: the same text from someone else is another
+    // episode, so nobody can re-ACL (hide or widen) or take over an episode another author wrote by
+    // writing its body again. The newest ACL row of an id wins (`Store::episode_acls`).
+    let ep = crate::Episode::sourced(&provenance(who, source), body.as_bytes(), &entries);
     let id = ep.episode_id.clone();
     store.commit(scope, who.user(), &[ep], &[]).await?;
     let readers = match entries.as_slice() {

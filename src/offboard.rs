@@ -289,8 +289,8 @@ impl Store {
         if theirs.is_empty() {
             return Ok(out);
         }
-        // An episode id is the hash of its body: the same text written by someone else is theirs too, and
-        // stays (with its body); only the rows this person wrote go.
+        // An id another source shares (an episode written before `remember_memory` ids covered their
+        // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
         let gone: HashSet<String> = theirs.difference(&others).cloned().collect();
         out.episodes = theirs.len();
         // Facts first, the episodes last: run again after stopping halfway, the same episodes are found.

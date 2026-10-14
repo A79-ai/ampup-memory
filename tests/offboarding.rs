@@ -839,4 +839,28 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .is_some_and(|r| acme_tags.iter().chain(&carol_tags).all(|t| !r.contains(t)))
     })
     .await;
+    // Nor its audit: the new acme's admin sees the new org's history only, never who ran the old one,
+    // whom it forgot or which keys it had (the directory's log keeps the old org's changes forever).
+    let (status, body) = admin_as(
+        s,
+        &zed,
+        json!({"op": "audit", "org": "acme", "since_secs": 86_400}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("zed@acme.com"), "{body}");
+    for old in ["alice@acme.com", "carol@acme.com", "bob@acme.com", "dash"] {
+        assert!(
+            !body.contains(old),
+            "the old acme's {old} in the new one's audit: {body}"
+        );
+    }
+    // And the old acme's admin reads nothing of the new one's.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "audit", "org": "acme", "since_secs": 86_400}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
 }

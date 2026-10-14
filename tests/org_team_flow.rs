@@ -1464,7 +1464,7 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
         assert!(!m.contains(KEY) && !m.contains(CLOUD), "{m}");
     }
     let out = peter
-        .refused(&setup("env:MEMSTORE_IDP_SECRET_NOT_SET"))
+        .refused(&setup("env:MEMSTORE_IDP_SECRET_INITECH__NOT_SET"))
         .await;
     assert!(out.contains("not set on this server"), "{out}");
 
