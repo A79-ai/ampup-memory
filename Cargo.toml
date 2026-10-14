@@ -35,6 +35,8 @@ roaring = "0.11.5"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 
 [dev-dependencies]
+rand = "0.8"
+rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3.27.0"
 
 [profile.dev]

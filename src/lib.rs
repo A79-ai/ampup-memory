@@ -132,12 +132,12 @@ impl Principal {
     pub fn can_see(&self, acl: &[String]) -> bool {
         acl.iter().any(|a| match a.split_once(':') {
             _ if a == "*" => true,
-            Some(("user", u)) => u == self.user,
+            Some(("user", u)) => authz::norm_id(u) == authz::norm_id(&self.user),
             // held roles share `groups` as `role:<NAME>`; a group entry never matches one
             Some(("group", g)) => self
                 .groups
                 .iter()
-                .any(|mine| mine == g && !mine.starts_with("role:")),
+                .any(|mine| authz::norm_id(mine) == authz::norm_id(g) && !mine.starts_with("role:")),
             Some(("role", r)) => self
                 .groups
                 .iter()
@@ -2063,7 +2063,7 @@ impl Store {
         self.invalidate(&ns, LEDGER);
         self.invalidate(&ns, EPISODES);
         let vis = self.visibility(scope, MAIN).await?;
-        let want: BTreeSet<&str> = acl.iter().map(String::as_str).collect();
+        let want: BTreeSet<String> = acl.iter().map(|a| authz::norm_entry(a)).collect();
         // Each episode's newest committed row (its current source, time, subjects and ACL), whatever the
         // target: an older row that matches must not stand in for a newer one that doesn't.
         let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
@@ -2111,7 +2111,7 @@ impl Store {
             .into_values()
             .map(|(_, e)| e)
             .filter(|e| target.matches(&e.episode_id, &e.source))
-            .filter(|e| e.acl.iter().map(String::as_str).collect::<BTreeSet<_>>() != want)
+            .filter(|e| e.acl.iter().map(|a| authz::norm_entry(a)).collect::<BTreeSet<_>>() != want)
             .map(|e| Episode {
                 acl: acl.to_vec(),
                 // Rank past the row this replaces even if its writer's clock ran ahead of ours: a change
@@ -3217,12 +3217,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
 fn validate_acl_entry(a: &str) -> Result<()> {
-    let ok_id = |id: &str| {
-        !id.is_empty()
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
-    };
+    let ok_id = authz::is_acl_id;
     let ok = a == "*"
         || match a.split_once(':') {
             Some(("user" | "group" | "role", id)) => ok_id(id),

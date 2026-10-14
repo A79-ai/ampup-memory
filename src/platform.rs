@@ -484,7 +484,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
         .into_iter()
         .flatten()
         .filter_map(|m| m["groupKey"]["id"].as_str())
-        .map(|g| g.to_lowercase())
+        .map(|g| g.to_ascii_lowercase())
         .collect())
 }
 
