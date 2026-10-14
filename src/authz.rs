@@ -162,8 +162,10 @@ impl ClosureStore {
         })
     }
 
-    pub fn is_disabled(&self, user: &str) -> bool {
-        self.disabled.lock().unwrap().contains(&user.to_lowercase())
+    /// Whether any of a caller's ids is disabled.
+    pub fn any_disabled(&self, ids: &[String]) -> bool {
+        let set = self.disabled.lock().unwrap();
+        ids.iter().any(|id| set.contains(&id.to_lowercase()))
     }
 
     /// Refuse (or let back in) every request made as `user`. Kept on disk first when there is a file: a
@@ -314,16 +316,22 @@ impl JwtConfig {
         })
     }
 
-    /// The caller a valid token names: (user, groups). Expired, mis-issued, other-org and
-    /// unsigned tokens are refused.
-    pub fn verify(&self, token: &str) -> Result<(String, Vec<String>)> {
+    /// The caller a valid token names. Expired, mis-issued, other-org and unsigned tokens are refused.
+    pub fn verify(&self, token: &str) -> Result<Caller> {
         let c = jsonwebtoken::decode::<Claims>(token, &self.key, &self.validation)
             .context("invalid token")?
             .claims;
         anyhow::ensure!(c.org.as_deref() == Some(&self.org), "token is for another org");
-        let user = c.email.filter(|e| !e.is_empty()).unwrap_or(c.sub);
+        let user = c.email.clone().filter(|e| !e.is_empty()).unwrap_or(c.sub.clone());
         anyhow::ensure!(!user.is_empty(), "token names no user");
-        Ok((user, c.groups))
+        // Everything the token calls this person: disabling any of them locks them out.
+        let aliases = [Some(c.sub), c.email].into_iter().flatten().filter(|a| !a.is_empty()).collect();
+        Ok(Caller {
+            user,
+            groups: c.groups,
+            admin: false,
+            aliases,
+        })
     }
 }
 
@@ -429,6 +437,16 @@ impl OidcConfig {
     }
 }
 
+/// Who a token or key proves the caller is.
+pub struct Caller {
+    /// The id requests run as.
+    pub user: String,
+    pub groups: Vec<String>,
+    pub admin: bool,
+    /// Every id the credential names them by (a JWT's `sub` and email, `key:<id>` for an API key).
+    pub aliases: Vec<String>,
+}
+
 /// API keys and signed tokens: how a caller proves who they are.
 pub struct TokenAuth {
     keys: Vec<ApiKeyRow>,
@@ -495,30 +513,40 @@ impl TokenAuth {
         found
     }
 
-    /// The caller a bearer token proves: (user, groups, admin).
-    pub fn authenticate(&self, token: &str) -> Result<(String, Vec<String>, bool)> {
+    /// The caller a bearer token proves.
+    pub fn authenticate(&self, token: &str) -> Result<Caller> {
         if token.starts_with(KEY_PREFIX) {
             let k = self
                 .key_caller(token)
                 .ok_or_else(|| anyhow::anyhow!("unknown api key"))?;
-            return Ok((k.user, k.groups, k.admin));
+            return Ok(Caller {
+                aliases: vec![k.user.clone(), format!("key:{}", k.id)],
+                user: k.user,
+                groups: k.groups,
+                admin: k.admin,
+            });
         }
         let jwt = self
             .jwt
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("signed tokens aren't accepted here"))?;
-        let (user, groups) = jwt.verify(token)?;
-        Ok((user, groups, false))
+        jwt.verify(token)
     }
 
     /// [`Self::authenticate`], also accepting an identity provider's ID tokens (their callers hold no
     /// groups of their own: what they may read comes from the scope they select).
-    pub async fn authenticate_any(&self, token: &str) -> Result<(String, Vec<String>, bool)> {
+    pub async fn authenticate_any(&self, token: &str) -> Result<Caller> {
         if let Some(o) = &self.oidc
             && !token.starts_with(KEY_PREFIX)
             && o.claims_issuer(token)
         {
-            return Ok((o.verify(token).await?, vec![], false));
+            let user = o.verify(token).await?;
+            return Ok(Caller {
+                aliases: vec![user.clone()],
+                user,
+                groups: vec![],
+                admin: false,
+            });
         }
         self.authenticate(token)
     }

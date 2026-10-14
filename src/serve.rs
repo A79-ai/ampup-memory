@@ -323,14 +323,14 @@ async fn request_principal(
             p
         }
         Identity::Token(auth) => {
-            let (user, groups, _) = auth.authenticate_any(token).await?;
-            anyhow::ensure!(!state.closures.is_disabled(&user), "user is disabled");
+            let c = auth.authenticate_any(token).await?;
+            anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
             if is_person(state, Some(token)) {
                 // Anyone the identity provider knows can sign in: they hold nothing until the directory
                 // says so, not even the deployment's groups.
-                Principal::from_parts(user.clone(), state.closures.apply(&user, vec![]))
+                Principal::from_parts(c.user.clone(), state.closures.apply(&c.user, vec![]))
             } else {
-                token_principal(state, user, groups)
+                token_principal(state, c.user, c.groups)
             }
         }
         _ => {
@@ -427,10 +427,10 @@ fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     let Identity::Token(auth) = &state.identity else {
         anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
     };
-    let (user, _, admin) = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
-    anyhow::ensure!(admin, "not an admin key");
-    anyhow::ensure!(!state.closures.is_disabled(&user), "user is disabled");
-    Ok(user)
+    let c = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    anyhow::ensure!(c.admin, "not an admin key");
+    anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+    Ok(c.user)
 }
 
 /// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
@@ -1010,7 +1010,7 @@ async fn directory_change(
 ) -> Result<Value> {
     use crate::directory::{Actor, Change, Directory, Refused, apply, plan};
     let superuser = match (&state.identity, token) {
-        (Identity::Token(auth), Some(t)) => auth.authenticate_any(t).await?.2,
+        (Identity::Token(auth), Some(t)) => auth.authenticate_any(t).await?.admin,
         (Identity::Fixed, _) => {
             return Err(Refused("this server doesn't identify callers".into()).into());
         }
