@@ -356,7 +356,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let key = |org: &str, name: &str, team: Option<&str>, role: &str| {
         let k = format!("msk_{}{}", uuid::Uuid::new_v4().simple(), name);
         let change = json!({"op": "create_key", "org": org, "name": name, "team": team, "role": role,
-                            "sha256": auth::hex(&sha2::Sha256::digest(k.as_bytes()))});
+                            "key": k});
         (k, change)
     };
     let (a_reader, c1) = key("acme", "dash", None, "reader");
