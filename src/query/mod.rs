@@ -1,6 +1,6 @@
 //! The query language: one JSON shape for HTTP (`/query`), MCP (`query_memory`) and the CLI.
 //! It knows no domain. Types, predicates, value types and cardinality all come from the scope's
-//! schema (`crate::schema`), so the same engine answers a sales scope, an engineering scope or
+//! schema (`crate::query::schema`), so the same engine answers a sales scope, an engineering scope or
 //! the test corpus.
 //!
 //! ```json
@@ -22,15 +22,17 @@
 //! Under `now` and `as_of`, a newer value of a one-valued predicate hides the older ones.
 //! The caller's identity is never a clause: every fact is filtered by what they may see.
 
+pub mod schema;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Card, Schema, ValueType};
 use crate::search::{Col, Filter, Lit, Op};
 use crate::{Fact, Principal, Session, Store};
+use schema::{Card, Schema, ValueType};
 
 /// Rel and rel_from sub-queries nest at most this deep.
 const MAX_DEPTH: usize = 2;
@@ -1581,7 +1583,7 @@ impl Exec<'_> {
             None => BTreeMap::new(),
         };
         let extra: Vec<String> = variants.values().flatten().cloned().collect();
-        let filter = crate::passages::PassageFilter {
+        let filter = crate::search::passages::PassageFilter {
             about,
             source_kinds: q.evidence_filter.sources.clone(),
             occurred_from: q.evidence_filter.from,
@@ -1595,7 +1597,7 @@ impl Exec<'_> {
             // one more than the page, to tell whether there is a next one
             (None, false) => want + 1,
         };
-        let mut hits = crate::passages::search(
+        let mut hits = crate::search::passages::search(
             self.store,
             self.session.scope(),
             self.session.vis(),
@@ -1609,7 +1611,7 @@ impl Exec<'_> {
         if by_time {
             hits.sort_by_key(|h| std::cmp::Reverse(h.passage.occurred_at));
         }
-        let terms = crate::passages::query_terms(q.text.as_deref().unwrap_or(""), &extra);
+        let terms = crate::search::passages::query_terms(q.text.as_deref().unwrap_or(""), &extra);
         let mut out = match group {
             Some(ty) => self.group_passages(q, &ty, &hits, &terms).await?,
             None => {
@@ -1617,7 +1619,14 @@ impl Exec<'_> {
                 let titles = self.titles(page.iter().map(|h| &h.passage)).await?;
                 let results: Vec<Value> = page
                     .iter()
-                    .map(|h| hit_json(&h.passage, &titles, &terms, crate::passages::SNIPPET_BYTES))
+                    .map(|h| {
+                        hit_json(
+                            &h.passage,
+                            &titles,
+                            &terms,
+                            crate::search::passages::SNIPPET_BYTES,
+                        )
+                    })
                     .collect();
                 json!({"find": "passages", "total": results.len(), "results": results, "cursor": next})
             }
@@ -1631,10 +1640,10 @@ impl Exec<'_> {
     /// Titles of these passages' episodes.
     async fn titles<'p>(
         &self,
-        ps: impl Iterator<Item = &'p crate::passages::Passage>,
+        ps: impl Iterator<Item = &'p crate::search::passages::Passage>,
     ) -> Result<HashMap<String, String>> {
         let ids: Vec<String> = ps.map(|p| p.episode_id.clone()).collect();
-        crate::passages::titles(self.store, self.session.scope(), &ids).await
+        crate::search::passages::titles(self.store, self.session.scope(), &ids).await
     }
 
     /// `find: passages` with `id`: the text of those passages' episodes.
@@ -1656,19 +1665,20 @@ impl Exec<'_> {
                 ),
                 None => (id.as_str(), None),
             };
-            match crate::passages::resolve(self.session.vis(), self.who, episode)
+            match crate::search::passages::resolve(self.session.vis(), self.who, episode)
                 .map_err(QueryError)?
             {
                 Some(e) => wanted.push((e, chunk)),
                 None => missing.push(id.clone()),
             }
         }
-        let reads = crate::passages::read(self.store, self.session.scope(), &wanted).await?;
+        let reads =
+            crate::search::passages::read(self.store, self.session.scope(), &wanted).await?;
         let results: Vec<Value> = reads
             .into_iter()
             .map(|r| {
                 let mut v = json!({
-                    "id": crate::passages::short_id(&r.episode_id, r.shown.0 as i32),
+                    "id": crate::search::passages::short_id(&r.episode_id, r.shown.0 as i32),
                     "source": r.source, "occurred_at": schema::format_instant(r.occurred_at),
                     "about": r.about, "text": r.text,
                 });
@@ -1695,7 +1705,7 @@ impl Exec<'_> {
         &self,
         q: &Query,
         ty: &str,
-        hits: &[crate::passages::PassageHit],
+        hits: &[crate::search::passages::PassageHit],
         terms: &std::collections::HashSet<String>,
     ) -> Result<Value> {
         let about: BTreeSet<String> = hits
@@ -1704,7 +1714,7 @@ impl Exec<'_> {
             .collect();
         let up = self.roll_up(&about, ty, q.time).await?;
         // groups in order of their best hit: (entity, hits)
-        let mut groups: Vec<(String, Vec<&crate::passages::Passage>)> = vec![];
+        let mut groups: Vec<(String, Vec<&crate::search::passages::Passage>)> = vec![];
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut ungrouped = 0;
         for h in hits {
@@ -2240,20 +2250,24 @@ impl Exec<'_> {
 /// A passage search hit: its id, where and when it's from, what it's about, its episode's
 /// title and the part of it that best matches the query.
 fn hit_json(
-    p: &crate::passages::Passage,
+    p: &crate::search::passages::Passage,
     titles: &HashMap<String, String>,
     terms: &std::collections::HashSet<String>,
     snippet_bytes: usize,
 ) -> Value {
     let mut v = json!({
-        "id": crate::passages::short_id(&p.episode_id, p.chunk),
+        "id": crate::search::passages::short_id(&p.episode_id, p.chunk),
         "source": p.source, "occurred_at": schema::format_instant(p.occurred_at),
         "about": p.about,
     });
     if let Some(t) = titles.get(&p.episode_id).filter(|t| !t.is_empty()) {
         v["title"] = json!(t);
     }
-    v["snippet"] = json!(crate::passages::snippet(&p.text, terms, snippet_bytes));
+    v["snippet"] = json!(crate::search::passages::snippet(
+        &p.text,
+        terms,
+        snippet_bytes
+    ));
     v
 }
 

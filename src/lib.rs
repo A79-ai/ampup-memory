@@ -3,18 +3,16 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
-pub mod authz;
-pub mod checks;
-pub mod corpus;
-pub mod dataset;
-pub mod embed;
-pub mod passages;
+pub mod auth;
+pub mod harness;
+pub mod people;
 pub mod platform;
 pub mod query;
-pub mod schema;
 pub mod search;
-pub mod serve;
-pub mod team;
+pub mod server;
+
+use people::directory;
+use query::schema;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -58,32 +56,116 @@ const SCHEMAS: &str = "schemas";
 /// champion left, a role was removed). Append-only, committed through the ledger like quotes; each
 /// row cites the episode that shows the end, and applies only to readers who can see it.
 const CLOSURES: &str = "fact_closures";
+/// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
+/// namespace, folded into the current state on read.
+const DIRECTORY: &str = "directory";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// One catalog can hold several orgs. The deployment's own org is `default`: its scopes keep the
+/// namespaces they always had (`memory_org`, `memory_team_<id>`). Another org's are
+/// `memory_org_<org>` and `memory_org_<org>__team_<team>`; such a team's id is `<org>/<team>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {
+    /// The default org.
     Org,
+    /// A team: `<id>` in the default org, `<org>/<team>` in another.
     Team(String),
     User(String),
+    /// An org other than the default one.
+    NamedOrg(String),
 }
+
+/// The org a catalog's existing scopes belong to.
+pub const DEFAULT_ORG: &str = "default";
 
 impl Scope {
     pub fn namespace(&self) -> String {
         match self {
             Scope::Org => "memory_org".into(),
-            Scope::Team(id) => format!("memory_team_{id}"),
+            Scope::NamedOrg(org) => format!("memory_org_{org}"),
+            Scope::Team(id) => match id.split_once('/') {
+                Some((org, team)) => format!("memory_org_{org}__team_{team}"),
+                None => format!("memory_team_{id}"),
+            },
             Scope::User(id) => format!("memory_user_{id}"),
         }
     }
 
+    /// `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`.
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.split_once(':') {
             None if s == "org" => Scope::Org,
-            Some(("team", id)) => Scope::Team(id.into()),
+            Some(("org", org)) => Scope::org(org)?,
+            Some(("team", id)) => match id.split_once('/') {
+                Some((org, team)) => Scope::team(org, team)?,
+                None => Scope::Team(id.into()),
+            },
             Some(("user", id)) => Scope::User(id.into()),
-            _ => anyhow::bail!("scope must be org, team:<id> or user:<id>, got {s}"),
+            _ => anyhow::bail!(
+                "scope must be org, org:<org>, team:<id>, team:<org>/<team> or user:<id>, got {s}"
+            ),
         })
     }
+
+    /// An org's own scope.
+    pub fn org(org: &str) -> Result<Self> {
+        check_name("org", org)?;
+        Ok(match org {
+            DEFAULT_ORG => Scope::Org,
+            _ => Scope::NamedOrg(org.into()),
+        })
+    }
+
+    /// The org a scope belongs to (None for a user's own scope).
+    pub fn org_name(&self) -> Option<&str> {
+        match self {
+            Scope::Org => Some(DEFAULT_ORG),
+            Scope::NamedOrg(o) => Some(o),
+            Scope::Team(id) => Some(id.split_once('/').map_or(DEFAULT_ORG, |(o, _)| o)),
+            Scope::User(_) => None,
+        }
+    }
+
+    /// A team's scope in an org.
+    pub fn team(org: &str, team: &str) -> Result<Self> {
+        check_name("org", org)?;
+        check_name("team", team)?;
+        Ok(Scope::Team(match org {
+            DEFAULT_ORG => team.into(),
+            _ => format!("{org}/{team}"),
+        }))
+    }
+}
+
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Scope::Org => f.write_str("org"),
+            Scope::NamedOrg(org) => write!(f, "org:{org}"),
+            Scope::Team(id) => write!(f, "team:{id}"),
+            Scope::User(id) => write!(f, "user:{id}"),
+        }
+    }
+}
+
+/// Org and team names become part of a namespace, which every catalog (BigQuery datasets, Snowflake
+/// schemas) must accept: lower-case letters, digits and single underscores, at most 48 characters.
+/// `__` is the separator between an org and its team, so no name holds one.
+pub fn check_name(kind: &str, name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !name.starts_with('_')
+        && !name.ends_with('_')
+        && !name.contains("__");
+    anyhow::ensure!(
+        ok,
+        "invalid {kind} name {name:?}: use lower-case letters, digits and single underscores (at most 48)"
+    );
+    Ok(())
 }
 
 /// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none. They are the
@@ -92,7 +174,7 @@ impl Scope {
 pub struct Principal {
     user: String,
     groups: Vec<String>,
-    /// The ACL entries this closure can match (`authz::tokens_of`), sorted.
+    /// The ACL entries this closure can match (`auth::tokens_of`), sorted.
     tokens: Arc<Vec<String>>,
     /// The episodes this closure may read, for the last visibility snapshot it was asked about.
     seen: Arc<Mutex<Option<SeenAt>>>,
@@ -108,7 +190,7 @@ impl Principal {
 
     pub fn from_parts(user: String, groups: Vec<String>) -> Self {
         Principal {
-            tokens: Arc::new(authz::tokens_of(&user, &groups)),
+            tokens: Arc::new(auth::tokens_of(&user, &groups)),
             user,
             groups,
             seen: Default::default(),
@@ -139,11 +221,12 @@ impl Principal {
     pub fn can_see(&self, acl: &[String]) -> bool {
         acl.iter().any(|a| match a.split_once(':') {
             _ if a == "*" => true,
-            Some(("user", u)) => authz::norm_id(u) == authz::norm_id(&self.user),
+            Some(("user", u)) => auth::norm_id(u) == auth::norm_id(&self.user),
             // held roles share `groups` as `role:<NAME>`; a group entry never matches one
-            Some(("group", g)) => self.groups.iter().any(|mine| {
-                authz::norm_id(mine) == authz::norm_id(g) && !mine.starts_with("role:")
-            }),
+            Some(("group", g)) => self
+                .groups
+                .iter()
+                .any(|mine| auth::norm_id(mine) == auth::norm_id(g) && !mine.starts_with("role:")),
             Some(("role", r)) => self
                 .groups
                 .iter()
@@ -384,7 +467,7 @@ pub(crate) struct Vis {
     committed: HashSet<String>,
     acls: HashMap<String, Vec<String>>,
     /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
-    index: authz::AclIndex,
+    index: auth::AclIndex,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
     quotes: HashMap<String, String>,
     /// The branch's schema: the latest committed one, if any.
@@ -1741,6 +1824,81 @@ impl Store {
     /// episodes table's cached rows change.
     /// Every Snowflake role named in a committed episode's ACL (`role:<name>`), as written: the
     /// candidates to check a caller against.
+    /// Every change ever made to the org and team directory (`memory_system.directory`), in the
+    /// order it was made. Empty before the first change.
+    pub async fn directory_events(&self) -> Result<Vec<directory::Event>> {
+        let batches = self.side_rows(SYSTEM_NS, DIRECTORY).await?;
+        let mut events = vec![];
+        for b in batches.iter() {
+            let (at, actor, op, org) = (
+                timestamps(b, "at"),
+                strings(b, "actor"),
+                strings(b, "op"),
+                strings(b, "org"),
+            );
+            let (team, user, role, detail) = (
+                optional_strings(b, "team"),
+                optional_strings(b, "user"),
+                optional_strings(b, "role"),
+                optional_strings(b, "detail"),
+            );
+            for i in 0..b.num_rows() {
+                events.push(directory::Event {
+                    at: at[i].unwrap_or_default(),
+                    actor: actor[i].clone(),
+                    op: op[i].clone(),
+                    org: org[i].clone(),
+                    team: team[i].clone(),
+                    user: user[i].clone(),
+                    role: role[i].clone(),
+                    detail: detail[i].clone(),
+                });
+            }
+        }
+        // Data files come back in no particular order; each change carries its own time.
+        events.sort_by_key(|e| e.at);
+        Ok(events)
+    }
+
+    /// Append directory changes. Their `at` is set here, increasing, so they apply in order.
+    pub async fn append_directory(&self, events: &[directory::Event]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.ensure_table(SYSTEM_NS, DIRECTORY, directory_schema()?)
+            .await?;
+        self.no_side_table
+            .lock()
+            .unwrap()
+            .remove(&format!("{SYSTEM_NS}.{DIRECTORY}"));
+        // After the newest change already there, even if this writer's clock is behind.
+        let last = self.directory_events().await?.last().map_or(0, |e| e.at);
+        let start = self.now().max(last + 1);
+        let n = events.len();
+        let col = |f: &dyn Fn(&directory::Event) -> Option<&str>| -> ArrayRef {
+            Arc::new(StringArray::from(events.iter().map(f).collect::<Vec<_>>()))
+        };
+        let table = self.table(SYSTEM_NS, DIRECTORY).await?;
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("at", ts((0..n).map(|i| Some(start + i as i64)))),
+                ("actor", col(&|e| Some(e.actor.as_str()))),
+                ("op", col(&|e| Some(e.op.as_str()))),
+                ("org", col(&|e| Some(e.org.as_str()))),
+                ("team", col(&|e| e.team.as_deref())),
+                ("user", col(&|e| e.user.as_deref())),
+                ("role", col(&|e| e.role.as_deref())),
+                ("detail", col(&|e| e.detail.as_deref())),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(SYSTEM_NS, DIRECTORY);
+        Ok(())
+    }
+
     pub async fn acl_roles(&self, scope: &Scope) -> Result<Vec<String>> {
         let vis = self.visibility(scope, MAIN).await?;
         let roles: BTreeSet<String> = vis
@@ -1845,7 +2003,7 @@ impl Store {
                 .collect();
             Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
-                index: authz::AclIndex::build(&acls),
+                index: auth::AclIndex::build(&acls),
                 acls,
                 quotes: quote_of,
                 schema,
@@ -2067,7 +2225,7 @@ impl Store {
         self.invalidate(&ns, LEDGER);
         self.invalidate(&ns, EPISODES);
         let vis = self.visibility(scope, MAIN).await?;
-        let want: BTreeSet<String> = acl.iter().map(|a| authz::norm_entry(a)).collect();
+        let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
         // Each episode's newest committed row (its current source, time, subjects and ACL), whatever the
         // target: an older row that matches must not stand in for a newer one that doesn't.
         let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
@@ -2121,7 +2279,7 @@ impl Store {
             .filter(|e| {
                 e.acl
                     .iter()
-                    .map(|a| authz::norm_entry(a))
+                    .map(|a| auth::norm_entry(a))
                     .collect::<BTreeSet<_>>()
                     != want
             })
@@ -2567,6 +2725,19 @@ fn closures_schema() -> Result<Schema> {
         ("valid_to", true, PrimitiveType::Timestamptz),
         ("episode_id", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn directory_schema() -> Result<Schema> {
+    schema(&[
+        ("at", true, PrimitiveType::Timestamptz),
+        ("actor", true, PrimitiveType::String),
+        ("op", true, PrimitiveType::String),
+        ("org", true, PrimitiveType::String),
+        ("team", false, PrimitiveType::String),
+        ("user", false, PrimitiveType::String),
+        ("role", false, PrimitiveType::String),
+        ("detail", false, PrimitiveType::String),
     ])
 }
 
@@ -3232,7 +3403,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
 fn validate_acl_entry(a: &str) -> Result<()> {
-    let ok_id = authz::is_acl_id;
+    let ok_id = auth::is_acl_id;
     let ok = a == "*"
         || match a.split_once(':') {
             Some(("user" | "group" | "role", id)) => ok_id(id),

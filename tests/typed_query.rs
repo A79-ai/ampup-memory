@@ -4,7 +4,7 @@
 //! agree. The sales schema is one schema among several: a branch tries another, and a scope
 //! without one stays untyped.
 
-use memstore::schema::{self, Schema};
+use memstore::query::schema::{self, Schema};
 use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

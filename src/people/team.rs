@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::authz::{self, is_acl_id, norm_id};
+use crate::auth::{self, is_acl_id, norm_id};
 
 /// One row of the CSV. Emails are compared as [`norm_id`] compares them.
 #[derive(Debug, Clone, PartialEq)]
@@ -196,7 +196,7 @@ pub fn new_key() -> String {
     use rand::RngCore;
     let mut b = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut b);
-    format!("{}{}", authz::KEY_PREFIX, authz::hex(&b))
+    format!("{}{}", auth::KEY_PREFIX, auth::hex(&b))
 }
 
 /// Newly issued (email, key) pairs, and every key row to write.
@@ -235,7 +235,7 @@ pub fn issue_keys(
         rows.retain(|r| r["id"].as_str().map(norm_id).as_deref() != Some(&p.email));
         rows.push(json!({
             "id": p.email,
-            "sha256": authz::hex(&<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes())),
+            "sha256": auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes())),
             "user": p.email,
             "groups": [],
             "admin": false,
