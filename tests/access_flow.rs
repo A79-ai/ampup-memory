@@ -277,12 +277,12 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
         .ingest("report", "pipeline report", &["role:SALES".to_string()])
         .await;
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    env.eventually(&jwt("vp@x.com", &["role:SALES"], ORG, 60), &role_ep.episode_id, true)
-        .await; // the server has caught up with the writes
+    // Roles aren't something an IdP group can be: an admin grants the VP theirs.
+    assert_eq!(env.push_closure(OPS_KEY, "vp@x.com", &["role:SALES"], &[]).await, 200);
+    env.eventually(&jwt("vp@x.com", &[], ORG, 60), &role_ep.episode_id, true).await; // the server has caught up
 
     let book: Vec<String> = (0..40).map(|a| format!("o1.acct.a{a}")).collect();
     let mut vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
-    vp_groups.push("role:SALES");
     let vp = jwt("vp@x.com", &vp_groups, ORG, 3600);
     let ic = jwt("ic@x.com", &["o1.acct.a3", "o1.acct.a45"], ORG, 3600);
 
@@ -947,4 +947,44 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     let t_new = rs256_token(&new, "amy@x.com");
     assert_eq!(read(&t_new).await, 200);
     assert_eq!(read(&t_old).await, 401, "the retired key no longer verifies");
+}
+
+/// What an IdP can put in a token can't be used to become someone else: an email that only lower-cases to
+/// the victim's (a Kelvin sign for K, a dotted capital I) is a different person, and a group an IdP admin
+/// names `role:SALES`, or one that smuggles in a comma, grants nothing, while the ordinary groups still work.
+#[tokio::test]
+async fn lookalike_emails_and_odd_group_names_from_an_idp_grant_nothing() {
+    let env = start().await;
+    let victim = env.ingest("note", "kent's private note", &["user:kent@x.com".to_string()]).await;
+    let role = env.ingest("report", "pipeline report", &["role:SALES".to_string()]).await;
+    let eng = env.ingest("doc", "engineering plan", &["group:eng".to_string()]).await;
+    let real = jwt("KENT@x.com", &[ORG], ORG, 3600);
+    env.eventually(&real, &victim.episode_id, true).await;
+
+    // U+212A KELVIN SIGN lower-cases to a plain k; U+0130 lower-cases to i + a combining dot.
+    for spoof in ["\u{212A}ent@x.com", "kent@x.com\u{0307}", "k\u{0307}ent@x.com"] {
+        let t = jwt(spoof, &[ORG], ORG, 3600);
+        assert!(!env.can_read(&t, &victim.episode_id).await, "{spoof:?} read kent's note");
+    }
+    // Disabling Kent doesn't disable the lookalike, and doesn't leave Kent in.
+    let kelvin = jwt("\u{212A}ent@x.com", &[ORG], ORG, 3600);
+    assert_eq!(
+        env.post("/closure", Some(OPS_KEY), json!({"user": "kent@x.com", "disabled": true})).await.0,
+        200
+    );
+    assert_eq!(
+        env.post("/episode", Some(&real), json!({"data": [[0, victim.episode_id]]})).await.0,
+        401
+    );
+    assert_eq!(
+        env.post("/episode", Some(&kelvin), json!({"data": [[0, victim.episode_id]]})).await.0,
+        200,
+        "a different account isn't disabled by Kent's"
+    );
+
+    // Groups: a plain one works; one named like a role, or with a comma, a colon or a space, matches nothing.
+    let odd = jwt("amy@x.com", &[ORG, "eng", "role:SALES", "a,b", "group:eng", "x y"], ORG, 3600);
+    assert_eq!(env.readable(&odd, &[&eng.episode_id, &role.episode_id]).await, [true, false]);
+    let only_role = jwt("amy@x.com", &[ORG, "role:SALES"], ORG, 3600);
+    assert!(!env.can_read(&only_role, &role.episode_id).await, "an IdP group can't be a held role");
 }

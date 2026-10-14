@@ -22,11 +22,21 @@ use roaring::RoaringBitmap;
 use serde::Deserialize;
 use sha2::Digest;
 
+/// What an ACL id may be made of. Group names from an IdP that don't fit (a space, a colon, a comma) can never
+/// match an ACL entry, and a colon would let a group pose as another kind of entry (`role:`), so they are dropped.
+pub fn is_acl_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
+}
+
 /// An id as compared. Emails (anything with an `@`) are case-insensitive, so an IdP's `Amy@X.com` and a
-/// writer's `amy@x.com` are one person; every other id (a Snowflake user, a role) stays exact.
+/// writer's `amy@x.com` are one person; every other id (a Snowflake user, a role) stays exact. Only ASCII
+/// letters fold: a Unicode lower-casing would make a Kelvin sign (`K`) in someone else's address equal to `k`.
 pub fn norm_id(id: &str) -> String {
     if id.contains('@') {
-        id.to_lowercase()
+        id.to_ascii_lowercase()
     } else {
         id.to_string()
     }
@@ -169,7 +179,7 @@ impl ClosureStore {
             Ok(text) => serde_json::from_str::<Vec<String>>(&text)
                 .with_context(|| format!("disabled users file {}", path.display()))?
                 .into_iter()
-                .map(|u| u.to_lowercase())
+                .map(|u| u.to_ascii_lowercase())
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
@@ -184,7 +194,7 @@ impl ClosureStore {
     /// Whether any of a caller's ids is disabled.
     pub fn any_disabled(&self, ids: &[String]) -> bool {
         let set = self.disabled.lock().unwrap();
-        ids.iter().any(|id| set.contains(&id.to_lowercase()))
+        ids.iter().any(|id| set.contains(&id.to_ascii_lowercase()))
     }
 
     /// Refuse (or let back in) every request made as `user`. Kept on disk first when there is a file: a
@@ -193,9 +203,9 @@ impl ClosureStore {
         let mut set = self.disabled.lock().unwrap();
         let mut next = set.clone();
         if disabled {
-            next.insert(user.to_lowercase());
+            next.insert(user.to_ascii_lowercase());
         } else {
-            next.remove(&user.to_lowercase());
+            next.remove(&user.to_ascii_lowercase());
         }
         if let Some(path) = &self.disabled_file {
             let tmp = path.with_extension("tmp");
@@ -497,7 +507,7 @@ impl JwtConfig {
         aliases.extend(text("email"));
         aliases.sort();
         aliases.dedup();
-        let groups = match &claims[self.opts.groups_claim.as_str()] {
+        let groups: Vec<String> = match &claims[self.opts.groups_claim.as_str()] {
             serde_json::Value::Array(a) => a.iter().filter_map(|g| g.as_str().map(String::from)).collect(),
             serde_json::Value::String(s) => s
                 .split(|c: char| c == ',' || c.is_whitespace())
@@ -508,6 +518,8 @@ impl JwtConfig {
             // fewer rights, never more.
             _ => vec![],
         };
+        // Only groups an ACL entry can name: an IdP admin's group called `role:SALES` is not the role.
+        let groups = groups.into_iter().filter(|g| is_acl_id(g)).collect();
         Ok(Caller {
             user,
             groups,

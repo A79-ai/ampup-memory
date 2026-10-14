@@ -3217,12 +3217,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
 fn validate_acl_entry(a: &str) -> Result<()> {
-    let ok_id = |id: &str| {
-        !id.is_empty()
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
-    };
+    let ok_id = authz::is_acl_id;
     let ok = a == "*"
         || match a.split_once(':') {
             Some(("user" | "group" | "role", id)) => ok_id(id),
