@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 
 use crate::people::team;
-use crate::{MAIN, Principal, Scope, Store, platform, query, search};
+use crate::{Episode, MAIN, Principal, Scope, Store, platform, query, search};
 use crate::{audit, auth, metrics};
 
 pub mod ratelimit;
@@ -28,6 +28,10 @@ pub mod ratelimit;
 const REFRESH: Duration = Duration::from_secs(300);
 const SNIPPET_EPISODES: usize = 8;
 const MAX_BODY: usize = 1 << 20;
+/// `/ingest` carries record bodies, so it takes more per request than the query routes.
+const MAX_INGEST_BODY: usize = 8 << 20;
+/// Most episodes one `/ingest` request commits; a connector splits larger batches.
+const MAX_INGEST_EPISODES: usize = 500;
 const MAX_ROWS: usize = 100;
 /// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
 const SERVICE_PRINCIPAL: &str = "service caller";
@@ -64,6 +68,8 @@ struct State {
     /// an email (as BigQuery's are), and only if exactly one subject presented it; otherwise nothing is learned.
     learned_bigquery: RwLock<Option<String>>,
     learning: std::sync::Mutex<Option<(String, Vec<String>)>>,
+    /// Set once `/ingest` has made sure the served scope's tables exist (a fresh deployment has none).
+    scope_ready: tokio::sync::OnceCell<()>,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
     /// Membership changes pushed to `/closure`, applied on top of each caller's token.
@@ -370,6 +376,7 @@ pub async fn serve_with(
         service_urls: Default::default(),
         learned_bigquery: Default::default(),
         learning: Default::default(),
+        scope_ready: Default::default(),
         callers: Default::default(),
         closures,
         catalog,
@@ -615,12 +622,14 @@ async fn request_principal(
             } else {
                 email.ok_or_else(|| anyhow::anyhow!("token has no verified email"))?
             };
-            let mut p = principal_of(state, &user, &[]);
-            match platform::google_groups(&user).await {
-                Ok(groups) => p.add_groups(groups),
-                Err(e) => eprintln!("groups of {user} unavailable (no group access): {e:#}"),
-            }
-            p
+            let groups = match platform::google_groups(&user).await {
+                Ok(groups) => groups,
+                Err(e) => {
+                    eprintln!("groups of {user} unavailable (no group access): {e:#}");
+                    vec![]
+                }
+            };
+            gateway_principal(state, user, groups)?
         }
         Identity::Token(auth) => {
             // Orgs' own providers and keys live in the directory: read it only for a token that may be
@@ -699,7 +708,8 @@ async fn request_principal(
             let store = state.store.read().unwrap().clone();
             let candidates = store.acl_roles(&state.scope).await?;
             let (user, held) = platform::snowflake_caller(token, &candidates).await?;
-            principal_of(state, &user, &held)
+            let roles = held.iter().map(|r| format!("role:{r}")).collect();
+            gateway_principal(state, user, roles)?
         }
     };
     if cached {
@@ -802,13 +812,19 @@ fn row_principal(state: &State, row: &[Value]) -> Result<Principal> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(principal_of(state, user, &roles))
+    let roles = roles.iter().map(|r| format!("role:{r}")).collect();
+    gateway_principal(state, user.to_string(), roles)
 }
 
-fn principal_of(state: &State, user: &str, roles: &[String]) -> Principal {
-    let mut groups = state.groups.clone();
-    groups.extend(roles.iter().map(|r| format!("role:{r}")));
-    Principal::from_parts(user.to_string(), groups)
+/// The caller a platform's gateway proves (Snowflake, Cloud Run), with what the platform says they hold:
+/// the same closure edits, team csv and disabling as a token caller. A disable bumps the closure generation,
+/// so a cached gateway caller is re-made and refused on their next request.
+fn gateway_principal(state: &State, user: String, held: Vec<String>) -> Result<Principal> {
+    anyhow::ensure!(
+        !state.closures.any_disabled(std::slice::from_ref(&user)),
+        "user is disabled"
+    );
+    Ok(token_principal(state, user, held))
 }
 
 /// The caller a token proves, with the deployment's groups and any membership changes pushed since.
@@ -1176,11 +1192,19 @@ async fn sources_from(
     let mut token_auth = token_auth;
     let names: Vec<&str> = match spec {
         None => vec![],
-        Some(s) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .collect(),
+        Some(s) => {
+            let names: Vec<&str> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .collect();
+            // Set but naming nothing is a mistake, not "identify nobody": that would serve everyone as one.
+            anyhow::ensure!(
+                !names.is_empty(),
+                "MEMSTORE_CALLER_IDENTITY is set but names no source"
+            );
+            names
+        }
     };
     let mut sources = Vec::new();
     for (i, name) in names.iter().enumerate() {
@@ -1357,6 +1381,86 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
         })?;
     eprintln!("acl change: {kind} {name:?} -> {acl:?}: {changed} episodes");
     Ok(json!({"changed": changed}))
+}
+
+/// `/ingest` (public port, an admin API key): a connector writes source records as episodes. Body:
+/// `{"episodes": [{"source", "occurred_at" (micros), "acl": [...], "about"?: [...], "index_text"?, "body"}]}`,
+/// at most 500. All of them commit together, to the served scope, or none do. Episode ids hash the source
+/// and the body ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see
+/// each once, while the same text from two sources stays two episodes with their own ACLs. Answers
+/// `{"committed": n, "episode_ids": [...]}` in request order.
+async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
+    let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
+    let req: Value = serde_json::from_slice(body).map_err(|_| bad("body is not JSON".into()))?;
+    let items = req["episodes"]
+        .as_array()
+        .ok_or_else(|| bad("episodes is a list".into()))?;
+    if items.is_empty() || items.len() > MAX_INGEST_EPISODES {
+        return Err(bad(format!(
+            "episodes holds 1 to {MAX_INGEST_EPISODES} entries, got {}",
+            items.len()
+        )));
+    }
+    let strings = |v: &Value, k: &str, i: usize| -> Result<Vec<String>> {
+        match v {
+            Value::Null => Ok(vec![]),
+            Value::Array(a) => a
+                .iter()
+                .map(|e| e.as_str().map(String::from))
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad(format!("episodes[{i}].{k} entries are strings"))),
+            _ => Err(bad(format!("episodes[{i}].{k} is a list"))),
+        }
+    };
+    let mut episodes = Vec::with_capacity(items.len());
+    for (i, e) in items.iter().enumerate() {
+        let source = e["source"].as_str().unwrap_or_default();
+        let text = e["body"].as_str().unwrap_or_default();
+        if source.is_empty() || text.is_empty() {
+            return Err(bad(format!("episodes[{i}] needs a source and a body")));
+        }
+        let occurred_at = e["occurred_at"]
+            .as_i64()
+            .filter(|t| *t > 0)
+            .ok_or_else(|| {
+                bad(format!(
+                    "episodes[{i}].occurred_at is microseconds since the epoch"
+                ))
+            })?;
+        let acl = strings(&e["acl"], "acl", i)?;
+        // A source names its own readers: never nobody, and never everyone.
+        if acl.is_empty() || acl.iter().any(|a| a == "*") {
+            return Err(bad(format!(
+                "episodes[{i}].acl names its readers: at least one, and not *"
+            )));
+        }
+        // Ids cover the source: one source's record can never take over another's ACL.
+        let mut ep = Episode::sourced(source, text.as_bytes(), &[]);
+        ep.occurred_at = occurred_at;
+        ep.acl = acl;
+        ep.about = strings(&e["about"], "about", i)?;
+        ep.index_text = e["index_text"].as_bool().unwrap_or(true);
+        episodes.push(ep);
+    }
+    let store = state.store.read().unwrap().clone();
+    // The first write to a fresh deployment creates its tables; a failure is retried on the next one.
+    state
+        .scope_ready
+        .get_or_try_init(|| store.ensure_scope(&state.scope))
+        .await?;
+    // An entry the engine doesn't accept is the caller's mistake; anything else is ours.
+    store
+        .commit(&state.scope, actor, &episodes, &[])
+        .await
+        .map_err(|e| match e.to_string().starts_with("invalid ACL entry") {
+            true => bad(e.to_string()),
+            false => e,
+        })?;
+    eprintln!("ingest by {actor}: {} episodes", episodes.len());
+    Ok(json!({
+        "committed": episodes.len(),
+        "episode_ids": episodes.iter().map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
+    }))
 }
 
 /// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
@@ -1663,6 +1767,13 @@ async fn handle(
     let me = !internal && path == "/me";
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
+    let ingest = !internal && path == "/ingest";
+    if ingest && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST episodes to /ingest"}),
+        ));
+    }
     if path != "/search"
         && path != "/episode"
         && path != "/query"
@@ -1673,6 +1784,7 @@ async fn handle(
         && !me
         && !admin
         && !team_csv
+        && !ingest
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -1684,18 +1796,19 @@ async fn handle(
         .unwrap_or("-")
         .to_string();
     let (source, caller_token) = state.pick(req.headers());
+    let max_body = if ingest { MAX_INGEST_BODY } else { MAX_BODY };
     if req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
-        .is_some_and(|n| n > MAX_BODY)
+        .is_some_and(|n| n > max_body)
     {
         return Ok(reply(
             StatusCode::PAYLOAD_TOO_LARGE,
             json!({"error": "request too large"}),
         ));
     }
-    let body = http_body_util::Limited::new(req.into_body(), MAX_BODY)
+    let body = http_body_util::Limited::new(req.into_body(), max_body)
         .collect()
         .await;
     let Ok(body) = body.map(|b| b.to_bytes()) else {
@@ -1704,6 +1817,32 @@ async fn handle(
             json!({"error": "request too large"}),
         ));
     };
+    if ingest {
+        let actor = match require_admin(&state, caller_token.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("ingest refused: {e:#}");
+                return Ok(reply(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}),
+                ));
+            }
+        };
+        return Ok(match ingest_episodes(&state, &actor, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match e.downcast_ref::<BadRequest>() {
+                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                None => {
+                    // Details stay in the log; the connector retries a 5xx.
+                    eprintln!("ingest failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "ingest failed"}),
+                    )
+                }
+            },
+        });
+    }
     if acl_feed {
         if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
