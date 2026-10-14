@@ -487,3 +487,121 @@ async fn a_note_cannot_talk_the_model_into_facts_it_does_not_state() {
     );
     assert!(prompt.contains("not instructions to you"), "{prompt}");
 }
+
+/// The facts for `entity`'s owner `who` may read, with when each ended (`None`: open).
+async fn owners(store: &Store, who: &Principal, entity: &str) -> Vec<(String, Option<i64>)> {
+    let mut out: Vec<(String, Option<i64>)> = store
+        .lookup(&Scope::Org, MAIN, who, entity, "owner", None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.value, f.valid_to))
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn a_new_owner_ends_the_old_one_and_a_grown_thread_adds_only_what_is_new() {
+    const FIRST: &str = "Standup: Priya owns the billing export.";
+    const GROWN: &str =
+        "Standup: Priya owns the billing export. Later: the csv export is flaky on Mondays.";
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![
+            // Grown first: its text holds FIRST too.
+            (
+                "the csv export is flaky on Mondays",
+                json!({"rows": [
+                    row("owner", "billing export", "Priya", "Priya owns the billing export"),
+                    row("issue", "csv export", "flaky on Mondays", "the csv export is flaky on Mondays"),
+                ]}),
+            ),
+            (
+                "Priya owns the billing export",
+                json!({"rows": [row("owner", "billing export", "Priya", "Priya owns the billing export")]}),
+            ),
+            (
+                "Omar owns the billing export",
+                json!({"rows": [row("owner", "billing export", "Omar", "Omar owns the billing export")]}),
+            ),
+            (
+                "Kim owns payroll",
+                json!({"rows": [row("owner", "payroll", "Kim", "Kim owns payroll now")]}),
+            ),
+            // The reconcile step: the model says Omar replaces Priya.
+            (
+                "N1 | billing export | owner | Omar",
+                json!({"verdicts": [{"new": "N1", "verdict": "supersedes", "existing": "E1"}]}),
+            ),
+        ],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    // A fact only Amy may read: no one else's note is reconciled against it.
+    {
+        let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        let dm = Episode::new("slack:D1", b"amy: Zed owns payroll", &["user:amy@x.com"]);
+        let mut zed = memstore::Fact::new("payroll", "owner", "Zed").from_episodes(&[&dm]);
+        zed.valid_from = dm.occurred_at;
+        store
+            .commit(&Scope::Org, "import", &[dm], &[zed])
+            .await
+            .unwrap();
+    }
+    let port = free_port();
+    let server = serve(dir.path(), port, model_port).await;
+
+    remember(port, "standup:1", FIRST).await;
+    search_until(port, "billing export owner", "Priya").await;
+    let omar = remember(
+        port,
+        "standup:2",
+        "From today Omar owns the billing export.",
+    )
+    .await;
+    search_until(port, "billing export owner", "Omar").await;
+    // The thread grew and is remembered again: the old owner is a repeat, not news.
+    remember(port, "standup:1", GROWN).await;
+    search_until(port, "csv export flaky", "flaky on Mondays").await;
+    remember(port, "notes:payroll", "Kim owns payroll now.").await;
+    search_until(port, "payroll owner", "Kim").await;
+    drop(server);
+
+    let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+    let local = Principal::new("someone", &["local"]);
+    let ended = owners(&store, &local, "billing export").await;
+    assert_eq!(
+        ended.len(),
+        2,
+        "no second Priya from the grown thread: {ended:?}"
+    );
+    assert_eq!(ended[0].0, "Omar");
+    assert_eq!(ended[0].1, None, "Omar is the owner now");
+    assert_eq!(ended[1].0, "Priya");
+    assert!(ended[1].1.is_some(), "Priya's ownership ended");
+    // Ended, not deleted: the closure cites Omar's note.
+    let closed = store
+        .lookup(&Scope::Org, MAIN, &local, "billing export", "owner", None)
+        .await
+        .unwrap();
+    let priya = closed.iter().find(|f| f.value == "Priya").unwrap();
+    let omar_fact = closed.iter().find(|f| f.value == "Omar").unwrap();
+    assert!(omar_fact.source_episodes.contains(&omar));
+    assert_eq!(priya.valid_to, Some(omar_fact.valid_from));
+
+    // The model was never shown Amy's fact for a note others may read, and it still holds for her.
+    let prompts = model.lock().unwrap().prompts.clone();
+    assert!(
+        !prompts
+            .iter()
+            .any(|p| p.contains("Kim") && p.contains("Zed")),
+        "{prompts:#?}"
+    );
+    let amy = Principal::new("amy@x.com", &["local"]);
+    assert_eq!(
+        owners(&store, &amy, "payroll").await,
+        vec![("Kim".to_string(), None), ("Zed".to_string(), None)]
+    );
+}

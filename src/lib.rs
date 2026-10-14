@@ -259,6 +259,15 @@ pub struct Extraction {
     pub facts: i64,
 }
 
+/// `fact_id` stopped being true at `valid_to`, as committed episode `episode_id` shows: a closure
+/// committed with other writes by [`Store::commit_extracted`] (see [`Store::close_facts`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Closure {
+    pub fact_id: String,
+    pub valid_to: i64,
+    pub episode_id: String,
+}
+
 /// [`Extraction::facts`] of a failed try.
 pub const FAILED_TRY: i64 = -1;
 /// Failed tries after which an extractor gives up on an episode.
@@ -748,6 +757,7 @@ struct PendingCommit {
     episodes: Vec<Episode>,
     facts: Vec<Fact>,
     extractions: Vec<Extraction>,
+    closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
 }
 
@@ -1064,10 +1074,46 @@ impl Store {
         self.ensure_scope(scope).await?;
         self.check_about(scope, branch, &episodes).await?;
         let ns = scope.namespace();
-        // Each closure must end a fact the branch has, after it began.
+        let ends: Vec<(&str, i64)> = closures.iter().map(|(f, t, _)| (*f, *t)).collect();
+        self.check_closures(scope, branch, &ends, &[]).await?;
+        let commit_id = uuid::Uuid::new_v4().to_string();
+        let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
+        self.write_episodes(&ns, &eps).await?;
+        let rows: Vec<Closure> = closures
+            .iter()
+            .map(|(f, t, e)| Closure {
+                fact_id: f.to_string(),
+                valid_to: *t,
+                episode_id: e.episode_id.clone(),
+            })
+            .collect();
+        let rows: Vec<(&str, &Closure)> = rows.iter().map(|c| (commit_id.as_str(), c)).collect();
+        self.write_closure_rows(&ns, &rows).await?;
+        Ok(commit_id)
+    }
+
+    /// Each closure must end a fact the branch has, after it began, and cite an episode the branch has
+    /// or one committed with it.
+    async fn check_closures(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        ends: &[(&str, i64)],
+        cited: &[(&str, &[Episode])],
+    ) -> Result<()> {
+        if ends.is_empty() {
+            return Ok(());
+        }
+        let ns = scope.namespace();
         self.invalidate(&ns, FACTS);
         let (vis, facts) = tokio::try_join!(self.visibility(scope, branch), self.rows(&ns, FACTS))?;
-        let wanted: HashMap<&str, i64> = closures.iter().map(|(f, t, _)| (*f, *t)).collect();
+        for (ep, with) in cited {
+            anyhow::ensure!(
+                vis.acls.contains_key(*ep) || with.iter().any(|e| e.episode_id == *ep),
+                "closure cites episode {ep}, which {ns} doesn't have"
+            );
+        }
+        let wanted: HashMap<&str, i64> = ends.iter().copied().collect();
         let mut began: HashMap<String, i64> = HashMap::new();
         for b in facts.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
@@ -1085,33 +1131,39 @@ impl Store {
                 "closure of {fact} must end after the fact began ({end} <= {from})"
             );
         }
-        let commit_id = uuid::Uuid::new_v4().to_string();
-        let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
-        self.write_episodes(&ns, &eps).await?;
-        let table = self.write_target(&ns, CLOSURES).await?;
-        let n = closures.len();
+        Ok(())
+    }
+
+    async fn write_closure_rows(&self, ns: &str, rows: &[(&str, &Closure)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let table = self.write_target(ns, CLOSURES).await?;
         let strs = |v: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(v)) };
         append(
             &*self.catalog,
             &table,
             vec![
-                ("commit_id", strs(vec![commit_id.as_str(); n])),
-                ("fact_id", strs(closures.iter().map(|c| c.0).collect())),
-                ("valid_to", ts(closures.iter().map(|c| Some(c.1)))),
+                ("commit_id", strs(rows.iter().map(|r| r.0).collect())),
+                (
+                    "fact_id",
+                    strs(rows.iter().map(|r| r.1.fact_id.as_str()).collect()),
+                ),
+                ("valid_to", ts(rows.iter().map(|r| Some(r.1.valid_to)))),
                 (
                     "episode_id",
-                    strs(closures.iter().map(|c| c.2.episode_id.as_str()).collect()),
+                    strs(rows.iter().map(|r| r.1.episode_id.as_str()).collect()),
                 ),
                 (
                     "recorded_at",
-                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                    ts(std::iter::repeat_n(Some(now_micros()), rows.len())),
                 ),
             ],
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(&ns, CLOSURES);
-        Ok(commit_id)
+        self.invalidate(ns, CLOSURES);
+        Ok(())
     }
 
     /// The scope's schema on `branch`, if it has one.
@@ -1268,7 +1320,7 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
-        self.commit_full(scope, branch, actor, episodes, facts, &[])
+        self.commit_full(scope, branch, actor, episodes, facts, &[], &[])
             .await
     }
 
@@ -1280,9 +1332,10 @@ impl Store {
         actor: &str,
         facts: &[Fact],
         extractions: &[Extraction],
+        closures: &[Closure],
     ) -> Result<String> {
         anyhow::ensure!(!extractions.is_empty(), "nothing extracted");
-        self.commit_full(scope, MAIN, actor, &[], facts, extractions)
+        self.commit_full(scope, MAIN, actor, &[], facts, extractions, closures)
             .await
     }
 
@@ -1395,6 +1448,7 @@ impl Store {
         Ok((read, unreadable))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_full(
         &self,
         scope: &Scope,
@@ -1403,8 +1457,18 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
         extractions: &[Extraction],
+        closures: &[Closure],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        let ends: Vec<(&str, i64)> = closures
+            .iter()
+            .map(|c| (c.fact_id.as_str(), c.valid_to))
+            .collect();
+        let cited: Vec<(&str, &[Episode])> = closures
+            .iter()
+            .map(|c| (c.episode_id.as_str(), episodes))
+            .collect();
+        self.check_closures(scope, branch, &ends, &cited).await?;
         let facts = &self.typed(scope, branch, facts).await?;
         self.check_about(scope, branch, episodes).await?;
         // Main always exists; only a named branch needs a ledger read to check.
@@ -1429,6 +1493,7 @@ impl Store {
                 episodes: episodes.to_vec(),
                 facts: facts.to_vec(),
                 extractions: extractions.to_vec(),
+                closures: closures.to_vec(),
                 done,
             });
             !std::mem::replace(&mut g.leading, true)
@@ -1469,6 +1534,7 @@ impl Store {
             Vec<(&'a str, &'a Episode)>,
             Vec<(&'a str, &'a Fact)>,
             Vec<(&'a str, &'a Extraction)>,
+            Vec<(&'a str, &'a Closure)>,
         );
         let mut by_ns: BTreeMap<String, Rows> = BTreeMap::new();
         for (p, id) in batch.iter().zip(ids) {
@@ -1476,12 +1542,14 @@ impl Store {
             e.0.extend(p.episodes.iter().map(|x| (id.as_str(), x)));
             e.1.extend(p.facts.iter().map(|x| (id.as_str(), x)));
             e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
+            e.3.extend(p.closures.iter().map(|x| (id.as_str(), x)));
         }
-        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs))| async move {
+        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| async move {
             tokio::try_join!(
                 self.write_episodes(ns, eps),
                 self.write_facts(ns, fs),
-                self.write_extractions(ns, xs)
+                self.write_extractions(ns, xs),
+                self.write_closure_rows(ns, cs)
             )
         }))
         .await?;
