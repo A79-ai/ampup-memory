@@ -248,12 +248,10 @@ impl Principal {
     }
 }
 
-/// A raw source record (chat, call, CRM row...). Its body is stored once, content-addressed,
-/// in the customer's bucket (D-2); its metadata row lives in the scope's `episodes` table.
-///
-/// See also [`Extraction`], the record that an extractor has read one.
 /// That `extractor` (a model and prompt, see `extract::Extractor::id`) read `episode_id` and found `facts`
-/// facts in it. Committed with those facts by [`Store::commit_extracted`].
+/// facts in it, committed with those facts by [`Store::commit_extracted`]. `facts` is [`FAILED_TRY`] for a
+/// try that failed on the episode itself (the model refused it, its body can't be read): after
+/// [`EXTRACT_TRIES`] of those the episode is given up on rather than paid for on every run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Extraction {
     pub episode_id: String,
@@ -261,6 +259,15 @@ pub struct Extraction {
     pub facts: i64,
 }
 
+/// [`Extraction::facts`] of a failed try.
+pub const FAILED_TRY: i64 = -1;
+/// Failed tries after which an extractor gives up on an episode.
+pub const EXTRACT_TRIES: usize = 3;
+
+/// A raw source record (chat, call, CRM row...). Its body is stored once, content-addressed,
+/// in the customer's bucket (D-2); its metadata row lives in the scope's `episodes` table.
+///
+/// See also [`Extraction`], the record that an extractor has read one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Episode {
     /// sha256 of the body, hex ([`Episode::sourced`]: of the source and the body).
@@ -1279,7 +1286,7 @@ impl Store {
             .await
     }
 
-    /// The episodes `extractor` has already read on main.
+    /// The episodes `extractor` has already read on main, or given up on.
     pub async fn extracted(&self, scope: &Scope, extractor: &str) -> Result<HashSet<String>> {
         let ns = scope.namespace();
         let (vis, rows) = tokio::try_join!(
@@ -1287,30 +1294,44 @@ impl Store {
             self.side_rows(&ns, EXTRACTIONS)
         )?;
         let mut done = HashSet::new();
+        let mut failed: HashMap<String, usize> = HashMap::new();
         for b in rows.iter() {
-            let (commit, ep, by) = (
+            let (commit, ep, by, facts) = (
                 strings(b, "commit_id"),
                 strings(b, "episode_id"),
                 strings(b, "extractor"),
+                longs(b, "facts"),
             );
             for i in 0..b.num_rows() {
-                if by[i] == extractor && vis.committed.contains(&commit[i]) {
+                if by[i] != extractor || !vis.committed.contains(&commit[i]) {
+                    continue;
+                }
+                if facts[i] == Some(FAILED_TRY) {
+                    *failed.entry(ep[i].clone()).or_default() += 1;
+                } else {
                     done.insert(ep[i].clone());
                 }
             }
         }
+        done.extend(
+            failed
+                .into_iter()
+                .filter(|(_, n)| *n >= EXTRACT_TRIES)
+                .map(|(ep, _)| ep),
+        );
         Ok(done)
     }
 
     /// Committed episodes on main that `extractor` hasn't read, oldest first, at most `limit`, with their
-    /// bodies. For the engine's own extraction, which reads every episode whatever
-    /// its ACL; the facts it writes cite them, so readers still see only what the episodes allow.
+    /// bodies, and apart the ids of those whose body couldn't be read. For the engine's own extraction,
+    /// which reads every episode whatever its ACL; the facts it writes cite them, so readers still see only
+    /// what the episodes allow.
     pub async fn to_extract(
         &self,
         scope: &Scope,
         extractor: &str,
         limit: usize,
-    ) -> Result<Vec<Episode>> {
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
         let ns = scope.namespace();
         let done = self.extracted(scope, extractor).await?;
         let vis = self.visibility(scope, MAIN).await?;
@@ -1349,16 +1370,29 @@ impl Store {
             async move {
                 let body =
                     with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) }).await;
-                body.map(|b| Episode {
-                    body: b.to_vec(),
-                    ..e
-                })
+                match body {
+                    Ok(b) => Ok(Episode {
+                        body: b.to_vec(),
+                        ..e
+                    }),
+                    Err(err) => {
+                        eprintln!("episode {}: body unreadable: {err:#}", e.episode_id);
+                        Err(e.episode_id)
+                    }
+                }
             }
         });
-        futures::stream::iter(reads)
-            .buffer_unordered(32)
-            .try_collect()
-            .await
+        // One unreadable body mustn't hold up the rest: it comes back apart, as a failed try.
+        let (mut read, mut unreadable) = (vec![], vec![]);
+        let mut results = futures::stream::iter(reads).buffer_unordered(32);
+        while let Some(r) = results.next().await {
+            match r {
+                Ok(e) => read.push(e),
+                Err(id) => unreadable.push(id),
+            }
+        }
+        read.sort_by_key(|e: &Episode| e.occurred_at);
+        Ok((read, unreadable))
     }
 
     async fn commit_full(

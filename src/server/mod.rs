@@ -431,22 +431,36 @@ pub async fn serve_with(
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!("extracting facts with {}", ex.id());
         tokio::spawn(async move {
+            // While the API is down (every call this round failed for want of it), wait twice as long
+            // each round, up to five minutes, rather than asking it about every episode every few seconds.
+            let mut wait = every;
             loop {
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(wait).await;
                 let mut scopes = vec![st.scope.clone()];
                 scopes.extend(st.served.lock().unwrap().iter().cloned());
                 scopes.dedup();
                 let store = st.store.read().unwrap().clone();
+                let (mut read, mut down) = (0, 0);
                 for scope in scopes {
                     match crate::extract::run(&store, &scope, &ex, 200).await {
-                        Ok(r) if r.episodes + r.failed > 0 => eprintln!(
-                            "extracted {scope}: {} episodes, {} facts, {} to retry",
-                            r.episodes, r.facts, r.failed
-                        ),
-                        Ok(_) => {}
+                        Ok(r) => {
+                            if r.episodes + r.failed > 0 {
+                                eprintln!(
+                                    "extracted {scope}: {} episodes, {} facts ({} refused by the schema), {} failed ({} with the API down)",
+                                    r.episodes, r.facts, r.refused, r.failed, r.unavailable
+                                );
+                            }
+                            read += r.episodes;
+                            down += r.unavailable;
+                        }
                         Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
                     }
                 }
+                wait = if down > 0 && read == 0 {
+                    (wait * 2).min(Duration::from_secs(300).max(every))
+                } else {
+                    every
+                };
             }
         });
     }
