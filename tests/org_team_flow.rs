@@ -1007,3 +1007,254 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     let out = hank.refused(&["remote", "search", "bug owner"]).await;
     assert!(out.contains("not a member of org initech"), "{out}");
 }
+
+/// The key `apikey create` printed, once.
+fn printed_key(out: &str) -> String {
+    out.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("msk_"))
+        .unwrap_or_else(|| panic!("no key in: {out}"))
+        .to_string()
+}
+
+/// One MCP `tools/call` with `key` as the bearer (selecting `query`, e.g. `?org=globex`): the tool's text,
+/// and whether it is an error.
+async fn call_tool(
+    server: &str,
+    key: &str,
+    query: &str,
+    tool: &str,
+    args: Value,
+) -> (String, bool) {
+    let r: Value = reqwest::Client::new()
+        .post(format!("{server}/mcp{query}"))
+        .bearer_auth(key)
+        .body(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": tool, "arguments": args}})
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let result = &r["result"];
+    (
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        result["isError"] == true,
+    )
+}
+
+#[tokio::test]
+async fn an_org_admin_creates_service_keys_that_read_only_their_scope_until_revoked_or_expired() {
+    // Callers may select nothing here (they read the served scope), but a key never falls back to it.
+    let env = start(false).await;
+    let s = env.server.as_str();
+    let (ops, gina, hal, alice, ci, deploy) = (
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+    );
+    remember(&env.store, &Scope::Org, "deal:0", "served").await;
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "globex", "--admin", "gina@globex.com"])
+        .await;
+    ops.ok(&["create-team", "sales"]).await;
+    ops.ok(&["create-team", "eng"]).await;
+    ops.ok(&["invite", "--email", "hal@globex.com"]).await;
+    remember(
+        &env.store,
+        &Scope::team("globex", "sales").unwrap(),
+        "deal:1",
+        "priya",
+    )
+    .await;
+    remember(
+        &env.store,
+        &Scope::team("globex", "eng").unwrap(),
+        "deal:2",
+        "marco",
+    )
+    .await;
+    remember(&env.store, &Scope::org("globex").unwrap(), "deal:3", "lena").await;
+    gina.sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+        .await;
+    hal.sign_in(&env, "hal@globex.com", &["join", s, "--no-browser"])
+        .await;
+
+    // Only an org's admins make its keys: Hal, a member, is refused.
+    let out = hal
+        .refused(&["apikey", "create", "--name", "ci_sales", "--team", "sales"])
+        .await;
+    assert!(out.contains("may not change org globex"), "{out}");
+
+    // Gina makes a reader key for sales, shown once with how to use it, and an org-wide writer key.
+    let out = gina
+        .ok(&["apikey", "create", "--name", "ci_sales", "--team", "sales"])
+        .await;
+    assert!(
+        out.contains("create reader key ci_sales for globex/sales"),
+        "{out}"
+    );
+    let reader = printed_key(&out);
+    assert!(
+        out.contains(&format!(
+            "memstore auth login --server {s} --api-key {reader}"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "'{s}/mcp?org=globex&team=sales' --header 'Authorization: Bearer {reader}'"
+        )),
+        "{out}"
+    );
+    let out = gina
+        .refused(&["apikey", "create", "--name", "ci_sales"])
+        .await;
+    assert!(out.contains("already has a key ci_sales"), "{out}");
+    let out = gina
+        .refused(&["apikey", "create", "--name", "ci_x", "--team", "nosuch"])
+        .await;
+    assert!(out.contains("no team globex/nosuch"), "{out}");
+    let out = gina
+        .ok(&["apikey", "create", "--name", "deploy", "--role", "writer"])
+        .await;
+    let writer = printed_key(&out);
+
+    // The directory holds each key's hash, never the key; the list shows neither.
+    let hash = |k: &str| auth::hex(&sha2::Sha256::digest(k.as_bytes()));
+    let rows = format!("{:?}", env.store.directory_events().await.unwrap());
+    assert!(rows.contains(&hash(&reader)) && rows.contains(&hash(&writer)));
+    assert!(!rows.contains(&reader) && !rows.contains(&writer), "{rows}");
+    let list = gina.ok(&["apikey", "list"]).await;
+    assert!(
+        list.contains("ci_sales\tsales\treader\texpires never\tcreated by gina@globex.com"),
+        "{list}"
+    );
+    assert!(list.contains("deploy\t(org)\twriter"), "{list}");
+    assert!(
+        !list.contains(&hash(&reader)) && !list.contains(&reader),
+        "{list}"
+    );
+
+    // CI signs in with the sales key. Selecting nothing, it reads its team, and only that.
+    let out = ci
+        .ok(&["auth", "login", "--server", s, "--api-key", &reader])
+        .await;
+    assert!(out.contains("key:globex/ci_sales"), "{out}");
+    let me = ci.ok(&["whoami"]).await;
+    assert!(me.contains("\"scope\": \"team:globex/sales\""), "{me}");
+    let found = ci.search_until("deal owner", "priya").await;
+    assert!(found.contains("priya"), "{found}");
+    assert!(
+        !found.contains("marco") && !found.contains("lena") && !found.contains("served"),
+        "{found}"
+    );
+
+    // Refused: its org's own memory, another team, another org.
+    ci.ok(&["config", "set", "org", "globex"]).await;
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(
+        out.contains("key:globex/ci_sales reads team globex/sales only"),
+        "{out}"
+    );
+    ci.ok(&["config", "set", "team", "eng"]).await;
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("not a member of team globex/eng"), "{out}");
+    ci.ok(&["use", "acme"]).await;
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("not a member of org acme"), "{out}");
+    ci.ok(&["use", "globex/sales"]).await;
+
+    // A reader key doesn't write, and no key manages its org.
+    let sales = "?org=globex&team=sales";
+    let note = json!({"source": "ci:build-7", "body": "build 7 of the pricing service shipped"});
+    let (text, failed) = call_tool(s, &reader, sales, "remember_memory", note.clone()).await;
+    assert!(
+        failed && text.contains("key:globex/ci_sales only reads"),
+        "{text}"
+    );
+    let out = ci.refused(&["create-team", "ci_team"]).await;
+    assert!(out.contains("is a service key"), "{out}");
+
+    // The writer key writes to the org's memory and reads it back. Members read it too; the sales key,
+    // in its team's memory, doesn't.
+    let (text, failed) = call_tool(s, &writer, "", "remember_memory", note).await;
+    assert!(
+        !failed && text.contains("remembered in org:globex as episode"),
+        "{text}"
+    );
+    let episode = text
+        .split("episode ")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap();
+    let get = json!({"episode_id": episode});
+    let t = Instant::now();
+    let read_back = loop {
+        let (body, _) = call_tool(s, &writer, "", "get_episode", get.clone()).await;
+        if body.contains("pricing service") || t.elapsed() > Duration::from_secs(15) {
+            break body;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        read_back.contains("build 7 of the pricing service shipped"),
+        "{read_back}"
+    );
+    let token = hal.ok(&["auth", "print-token"]).await;
+    let (body, _) = call_tool(s, token.trim(), "?org=globex", "get_episode", get.clone()).await;
+    assert!(body.contains("pricing service"), "{body}");
+    let (body, _) = call_tool(s, &reader, sales, "get_episode", get).await;
+    assert!(body.contains("no such episode"), "{body}");
+    deploy
+        .ok(&["auth", "login", "--server", s, "--api-key", &writer])
+        .await;
+    let me = deploy.ok(&["whoami"]).await;
+    assert!(me.contains("\"scope\": \"org:globex\""), "{me}");
+
+    // An admin of another org can't revoke globex's keys.
+    alice.login(&env, "alice@acme.com").await;
+    let out = alice
+        .refused(&["apikey", "revoke", "ci_sales", "--org", "globex"])
+        .await;
+    assert!(out.contains("may not change org globex"), "{out}");
+
+    // Revoked, the key is refused on its very next request.
+    let out = gina.ok(&["apikey", "revoke", "ci_sales"]).await;
+    assert!(out.contains("revoke key ci_sales of globex"), "{out}");
+    let out = ci.refused(&["remote", "search", "deal"]).await;
+    assert!(out.contains("401"), "{out}");
+    assert!(!gina.ok(&["apikey", "list"]).await.contains("ci_sales"));
+
+    // A key that expires works until then, and not after.
+    let out = gina
+        .ok(&["apikey", "create", "--name", "short", "--expires", "4s"])
+        .await;
+    let short = printed_key(&out);
+    let me = |key: String| async move {
+        reqwest::Client::new()
+            .get(format!("{s}/me"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(me(short.clone()).await, 200);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(me(short).await, 401);
+    assert_eq!(me(writer).await, 200);
+}

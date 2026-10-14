@@ -69,12 +69,20 @@ struct State {
     directory_only: bool,
     /// Scopes callers have selected, kept indexed alongside `scope`.
     served: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
-    /// Orgs' identity providers as last read from the directory, and when.
-    providers: std::sync::Mutex<Option<(std::time::Instant, Vec<auth::OrgProvider>)>>,
+    /// Orgs' identity providers and service keys as last read from the directory, and when.
+    providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
 }
 
-/// Orgs' providers are re-read from the directory at most this often (and after a change made here): a
-/// stream of tokens from unknown issuers doesn't turn into a stream of catalog reads.
+/// What the directory says about signing in: orgs' identity providers and their service keys.
+#[derive(Clone, Default)]
+struct DirectoryAuth {
+    providers: Vec<auth::OrgProvider>,
+    keys: Vec<auth::OrgKey>,
+}
+
+/// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
+/// here): a stream of tokens from unknown issuers, or of unknown keys, doesn't turn into a stream of
+/// catalog reads. So a key revoked through another server stops working here within this long.
 const PROVIDERS_TTL: Duration = Duration::from_secs(5);
 
 impl State {
@@ -395,23 +403,29 @@ async fn request_principal(
             p
         }
         Identity::Token(auth) => {
-            // Orgs' own providers live in the directory: read it only for a token that may be theirs.
-            let providers = if auth.wants_org_providers(token) {
-                org_providers(state).await?
+            // Orgs' own providers and keys live in the directory: read it only for a token that may be
+            // theirs. A key the deployment's own keys don't know may be an org's.
+            let c = if token.starts_with(auth::KEY_PREFIX) && auth.key_caller(token).is_none() {
+                auth::org_key_caller(token, &directory_auth(state).await?.keys)?
             } else {
-                vec![]
+                let providers = if auth.wants_org_providers(token) {
+                    directory_auth(state).await?.providers
+                } else {
+                    vec![]
+                };
+                auth.authenticate_any(token, &providers).await?
             };
-            let c = auth.authenticate_any(token, &providers).await?;
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
             let via = SignIn {
                 person: c.person,
                 orgs: c.orgs,
                 groups: c.idp_groups,
                 verified_email: c.email_verified,
+                key: c.key,
             };
-            let who = if c.person {
-                // Anyone an identity provider knows can sign in: they hold nothing until the directory
-                // says so, not even the deployment's groups.
+            let who = if c.person || via.key.is_some() {
+                // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
+                // they hold nothing until the directory says so, not even the deployment's groups.
                 Principal::from_parts(c.user.clone(), state.closures.apply(&c.user, vec![]))
             } else {
                 token_principal(state, c.user, c.groups)
@@ -437,15 +451,30 @@ async fn request_principal(
     Ok(plain(p))
 }
 
-/// The identity providers orgs connected (`memstore auth setup`).
-async fn org_providers(state: &State) -> Result<Vec<auth::OrgProvider>> {
-    if let Some((at, p)) = &*state.providers.lock().unwrap()
+/// The identity providers orgs connected (`memstore auth setup`) and their service keys (`memstore
+/// apikey create`).
+async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
+    if let Some((at, d)) = &*state.providers.lock().unwrap()
         && at.elapsed() < PROVIDERS_TTL
     {
-        return Ok(p.clone());
+        return Ok(d.clone());
     }
     let store = state.store.read().unwrap().clone();
     let dir = crate::people::directory::Directory::load(&store).await?;
+    let keys = dir
+        .orgs
+        .iter()
+        .flat_map(|(org, o)| {
+            o.keys.iter().map(|(name, k)| auth::OrgKey {
+                org: org.clone(),
+                name: name.clone(),
+                team: k.team.clone(),
+                writer: k.role == crate::people::directory::KeyRole::Writer,
+                expires_at: k.expires_at,
+                sha256: k.sha256.clone(),
+            })
+        })
+        .collect();
     let providers: Vec<auth::OrgProvider> = dir
         .orgs
         .iter()
@@ -458,8 +487,9 @@ async fn org_providers(state: &State) -> Result<Vec<auth::OrgProvider>> {
             })
         })
         .collect();
-    *state.providers.lock().unwrap() = Some((std::time::Instant::now(), providers.clone()));
-    Ok(providers)
+    let d = DirectoryAuth { providers, keys };
+    *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
+    Ok(d)
 }
 
 /// `/acl_roles` (internal port; rows `[row, secret]`): the roles named in committed ACLs, for the app's wrapper
@@ -1022,7 +1052,7 @@ async fn handle(
             StatusCode::OK,
             json!({"user": who.user(), "groups": who.groups(), "scope": scope,
                    "refused": refused, "memberships": memberships, "profile": profile,
-                   "signed_in_for": via.orgs, "provider_groups": via.groups}),
+                   "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key}),
         ));
     }
     let scope = match scope {
@@ -1036,7 +1066,20 @@ async fn handle(
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
-        return Ok(match mcp(&state, &scope, &who, &body).await {
+        // Writes go to the inbox where there is one; otherwise straight into an org's or team's memory the
+        // directory gave the caller. The default org is the catalog's existing memory, whose episodes
+        // carry their sources' ACLs: it is written through ingest only.
+        let writes = if inbox_table().is_some() {
+            Writes::Inbox
+        } else if through_directory(&state, &via, sel_org.as_deref(), sel_team.as_deref())
+            && scope.org_name().is_some_and(|o| o != crate::DEFAULT_ORG)
+        {
+            Writes::Scope
+        } else {
+            Writes::No
+        };
+        let writes = (writes, via.may_write());
+        return Ok(match mcp(&state, &scope, &who, writes, &body).await {
             Some(v) => reply(StatusCode::OK, v),
             None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
         });
@@ -1144,10 +1187,15 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
     Some(meta(&oidc.issuer, client_id, var("MEMSTORE_OIDC_CLI_CLIENT_SECRET"), None))
 }
 
+/// Whether a caller's memory is the directory's to decide (else they read the served scope).
+fn through_directory(state: &State, via: &SignIn, org: Option<&str>, team: Option<&str>) -> bool {
+    org.is_some() || team.is_some() || state.directory_only || via.person || via.key.is_some()
+}
+
 /// The memory a caller gets: the org or team they selected, checked against the directory. With no
 /// selection, the served scope, unless every caller must select one. A person signed in through the
 /// identity provider always goes through the directory: the provider vouches for who they are, not for
-/// what they may read.
+/// what they may read. So does an org's service key: it reads its own scope, never the served one.
 async fn select_scope(
     state: &State,
     who: &Principal,
@@ -1155,7 +1203,7 @@ async fn select_scope(
     org: Option<&str>,
     team: Option<&str>,
 ) -> Result<Scope> {
-    if org.is_none() && team.is_none() && !state.directory_only && !via.person {
+    if !through_directory(state, via, org, team) {
         return Ok(state.scope.clone());
     }
     anyhow::ensure!(
@@ -1186,6 +1234,13 @@ async fn directory_change(
     use crate::people::directory::{Actor, Change, Directory, Refused, apply, plan};
     if matches!(state.identity, Identity::Fixed) {
         return Err(Refused("this server doesn't identify callers".into()).into());
+    }
+    if let Some(k) = &via.key {
+        let msg = format!(
+            "{} is a service key: it reads (or writes) memory, it doesn't manage the org",
+            k.user()
+        );
+        return Err(Refused(msg).into());
     }
     let req: Value = serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
     let store = state.store.read().unwrap().clone();
@@ -1414,9 +1469,27 @@ pub fn best_window(body: &str, query: &str, n: usize) -> String {
     chars[at..at + n].iter().collect()
 }
 
+/// Where `remember_memory` puts what it is given.
+#[derive(Clone, Copy, PartialEq)]
+enum Writes {
+    /// Nowhere: the tool isn't offered.
+    No,
+    /// The BigQuery inbox (`MEMSTORE_INBOX_TABLE`); facts are extracted at the next ingest.
+    Inbox,
+    /// The selected org's or team's memory, as a source episode.
+    Scope,
+}
+
 /// MCP over streamable HTTP, stateless: one JSON-RPC message in, one JSON response out (`None`
-/// for notifications). Same principal and limits as `/search`.
-async fn mcp(state: &State, scope: &Scope, who: &Principal, body: &[u8]) -> Option<Value> {
+/// for notifications). Same principal and limits as `/search`. `writes`: where `remember_memory` writes,
+/// and whether this caller may (a reader key may not).
+async fn mcp(
+    state: &State,
+    scope: &Scope,
+    who: &Principal,
+    (writes, may_write): (Writes, bool),
+    body: &[u8],
+) -> Option<Value> {
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -1450,7 +1523,14 @@ async fn mcp(state: &State, scope: &Scope, who: &Principal, body: &[u8]) -> Opti
         "tools/list" => {
             let store = state.store.read().unwrap().clone();
             let schema = store.schema(scope, MAIN).await.ok().flatten();
-            ok(json!({"tools": tools(schema.as_deref())}))
+            let mut tools = tools(schema.as_deref());
+            if may_write && writes != Writes::No {
+                tools
+                    .as_array_mut()
+                    .unwrap()
+                    .push(remember_tool(writes, scope));
+            }
+            ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let args = &req["params"]["arguments"];
@@ -1484,7 +1564,15 @@ async fn mcp(state: &State, scope: &Scope, who: &Principal, body: &[u8]) -> Opti
                     }
                     run_query(scope, &store, who, &ir).await
                 }
-                "remember_memory" if inbox_table().is_some() => remember(state, who, args).await,
+                "remember_memory" if !may_write => Err(ToolError(format!(
+                    "{} only reads: it is a reader key (a writer key may write to {scope})",
+                    who.user()
+                ))
+                .into()),
+                "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
+                "remember_memory" if writes == Writes::Scope => {
+                    remember_here(state, &store, scope, who, args).await
+                }
                 "ask_memory" if answer_model().is_some() => ask(scope, &store, who, args).await,
                 _ => return err(-32602, "unknown tool"),
             };
@@ -1673,20 +1761,6 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                 }, "required": ["episode_id"]},
         }),
     ];
-    if inbox_table().is_some() {
-        tools.push(json!({
-            "name": "remember_memory",
-            "description": "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
-                extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
-                the whole team; `acl` narrows it to entries you hold: \"user:<your email>\" or \
-                \"group:<a group you're in>\".",
-            "inputSchema": {"type": "object", "properties": {
-                "source": {"type": "string", "description": "Where it came from, e.g. slack:#eng or call:2026-10-11"},
-                "body": {"type": "string", "description": "The text to remember"},
-                "acl": {"type": "array", "items": {"type": "string"}, "description": "Who may see it"},
-            }, "required": ["source", "body"]},
-        }));
-    }
     if answer_model().is_some() {
         tools.push(json!({
             "name": "ask_memory",
@@ -1702,9 +1776,33 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     json!(tools)
 }
 
-/// `remember_memory`: one row into the BigQuery inbox, readable by `acl` (default: the deployment's audience).
-/// A caller may only name entries they hold, so nobody can plant memories in someone else's view.
-async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String> {
+/// The `remember_memory` tool, as offered where it writes.
+fn remember_tool(writes: Writes, scope: &Scope) -> Value {
+    let description = match writes {
+        Writes::Scope => format!(
+            "Add text (a decision, a meeting note, a build result) to this memory ({scope}) as a source \
+             episode: get_episode and passage search read it. By default everyone who reads {scope} sees \
+             it; `acl` narrows it to entries you hold."
+        ),
+        _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
+              extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
+              the whole team; `acl` narrows it to entries you hold: \"user:<your email>\" or \
+              \"group:<a group you're in>\"."
+            .to_string(),
+    };
+    json!({
+        "name": "remember_memory",
+        "description": description,
+        "inputSchema": {"type": "object", "properties": {
+            "source": {"type": "string", "description": "Where it came from, e.g. slack:#eng or call:2026-10-11"},
+            "body": {"type": "string", "description": "The text to remember"},
+            "acl": {"type": "array", "items": {"type": "string"}, "description": "Who may see it"},
+        }, "required": ["source", "body"]},
+    })
+}
+
+/// `remember_memory`'s source and body, checked.
+fn remember_args(args: &Value) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
     let body = args["body"].as_str().unwrap_or_default();
     if source.is_empty() || body.trim().is_empty() {
@@ -1713,6 +1811,46 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
     if body.len() > MAX_BODY / 2 {
         return Err(ToolError("body is too long".into()).into());
     }
+    Ok((source, body))
+}
+
+/// `remember_memory` with no inbox: one episode into the selected org's or team's memory. The directory
+/// decides who reads that memory, so by default everyone who does sees it; `acl` narrows it to entries
+/// the caller holds.
+async fn remember_here(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<String> {
+    let (source, body) = remember_args(args)?;
+    let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
+        Some(a) => remember_acl(&state.groups, who, Some(a))?,
+        None => vec!["*".to_string()],
+    };
+    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
+    // Who wrote it is part of the source, as in the inbox.
+    let ep = crate::Episode::new(
+        &format!("mcp:{}:{source}", who.user()),
+        body.as_bytes(),
+        &entries,
+    );
+    let id = ep.episode_id.clone();
+    store.commit(scope, who.user(), &[ep], &[]).await?;
+    let readers = match entries.as_slice() {
+        ["*"] => format!("everyone who reads {scope}"),
+        _ => acl.join(", "),
+    };
+    Ok(format!(
+        "remembered in {scope} as episode {id}, visible to {readers}"
+    ))
+}
+
+/// `remember_memory`: one row into the BigQuery inbox, readable by `acl` (default: the deployment's audience).
+/// A caller may only name entries they hold, so nobody can plant memories in someone else's view.
+async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String> {
+    let (source, body) = remember_args(args)?;
     let acl = remember_acl(&state.groups, who, args["acl"].as_array())?;
     let table = inbox_table().ok_or_else(|| anyhow::anyhow!("no inbox"))?;
     platform::bigquery_dml(
