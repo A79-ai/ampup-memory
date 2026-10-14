@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::auth;
 use crate::people::team;
 use crate::{MAIN, Principal, Scope, Store, platform, query, search};
+use crate::{audit, auth};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -77,6 +77,8 @@ struct State {
     secret_key: Option<auth::secret::SecretKey>,
     /// Where `env:` client secrets are looked up: the process environment unless the embedder gave one.
     secret_env: Option<HashMap<String, String>>,
+    /// Sign-ins, refusals and key use, buffered until they are written (`crate::audit`).
+    audit: Arc<audit::Recorder>,
     /// Service keys' last use as this server saw it, by sha256. Written to the catalog's usage table by
     /// [`flush_key_uses`], at most once per key per [`KEY_USE_FLUSH`]: never one write per request.
     key_uses: std::sync::Mutex<HashMap<String, KeyUse>>,
@@ -244,6 +246,10 @@ pub struct Options {
     pub secret_key: Option<auth::secret::SecretKey>,
     /// The environment `env:MEMSTORE_IDP_SECRET_…` client secrets are read from (the process's otherwise).
     pub secret_env: Option<HashMap<String, String>>,
+    /// How often buffered audit events are written (`MEMSTORE_AUDIT_FLUSH_SECS` otherwise).
+    pub audit_flush: Option<Duration>,
+    /// Stop serving when notified (as on SIGTERM or Ctrl-C otherwise), writing buffered audit events first.
+    pub shutdown: Option<Arc<tokio::sync::Notify>>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -326,9 +332,16 @@ pub async fn serve_with(
         providers: Default::default(),
         secret_key,
         secret_env: options.secret_env,
+        audit: audit::Recorder::new(),
         key_uses: Default::default(),
         key_use_due: Default::default(),
     });
+    // Audit events are written in batches, never per request.
+    let writer = state.clone();
+    tokio::spawn(state.audit.clone().flush_every(
+        options.audit_flush.unwrap_or_else(audit::flush_interval),
+        move || writer.store.read().unwrap().clone(),
+    ));
     if let Some(auth) = state.token_auth() {
         let (keys, admins) = auth.key_counts();
         if keys > admins {
@@ -365,7 +378,48 @@ pub async fn serve_with(
             }
         });
     }
-    listen(state, &bind, port, false).await
+    let stop = async {
+        match options.shutdown {
+            Some(n) => n.notified().await,
+            None => shutdown_signal().await,
+        }
+    };
+    tokio::select! {
+        r = listen(state.clone(), &bind, port, false) => r?,
+        _ = stop => eprintln!("shutting down"),
+    }
+    let store = state.store.read().unwrap().clone();
+    // Bounded: a catalog that doesn't answer doesn't keep the process from stopping.
+    match tokio::time::timeout(Duration::from_secs(10), state.audit.flush(&store)).await {
+        Ok(Ok(n)) => eprintln!("audit: wrote {n} buffered events"),
+        Ok(Err(e)) => eprintln!("audit: buffered events lost at shutdown: {e:#}"),
+        Err(_) => eprintln!("audit: buffered events lost at shutdown: the catalog took over 10s"),
+    }
+    Ok(())
+}
+
+/// SIGTERM (how Cloud Run and Kubernetes stop a container) or Ctrl-C.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => return std::future::pending().await,
+            };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c().await
+}
+
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await
+    }
 }
 
 async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Result<()> {
@@ -1384,6 +1438,12 @@ async fn handle(
         }
         r
     };
+    // Every 401 and 403 goes to the audit log: the caller (`-`: no credential proved who), the route (never
+    // the caller's text), the status and a reason code. An org's only when the caller belongs to it.
+    let route = audit::route(&path);
+    let refused = |org: Option<&str>, actor: &str, status: u16, why: audit::Reason| {
+        state.audit.refusal(org, actor, route, status, why)
+    };
     // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
     // don't. Refuse any Origin that isn't explicitly allowed.
     if let Some(origin) = req
@@ -1396,6 +1456,7 @@ async fn handle(
             .split(',')
             .any(|a| !a.is_empty() && a.trim() == origin)
         {
+            refused(None, "-", 403, audit::Reason::Origin);
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": "origin not allowed"}),
@@ -1506,6 +1567,7 @@ async fn handle(
     if acl_feed {
         if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
+            refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
             return Ok(reply(
                 StatusCode::UNAUTHORIZED,
                 json!({"error": "unauthorized"}),
@@ -1531,6 +1593,7 @@ async fn handle(
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
                     None => {
                         eprintln!("team csv refused: {e:#}");
+                        refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                         reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                     }
                 },
@@ -1543,6 +1606,7 @@ async fn handle(
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => {
                     eprintln!("closure refused: {e:#}");
+                    refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                     reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                 }
             },
@@ -1566,6 +1630,7 @@ async fn handle(
             .and_then(|v| v["sessionUser"].as_str().map(String::from));
         let Some(source) = source else {
             eprintln!("refused {path} (header user {user}): no caller credential");
+            refused(None, "-", 401, audit::Reason::NoCredential);
             return Ok(unauthorized("unauthorized"));
         };
         match request_principal(
@@ -1579,6 +1644,7 @@ async fn handle(
             Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
+                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                 return Ok(unauthorized("unauthorized"));
             }
         }
@@ -1589,13 +1655,38 @@ async fn handle(
     };
     if admin {
         let who = who.expect("public port");
+        // An `/admin` request is about the org it names (else the one selected): the audit's only if the
+        // caller belongs to it.
+        let req = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        let named = req["org"].as_str().map(String::from);
+        let org = named.as_deref().or(sel_org.as_deref());
         return Ok(
             match directory_change(&state, &who, &via, superuser, &body).await {
-                Ok(v) => reply(StatusCode::OK, v),
+                Ok(v) => {
+                    if via.person
+                        && let Some(o) = member_org(&state, Some(&who), &via, org).await
+                    {
+                        state.audit.signin(Some(&o), who.user(), provider_of(&via));
+                    }
+                    reply(StatusCode::OK, v)
+                }
                 Err(e) => {
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
-                        Some(r) => reply(StatusCode::FORBIDDEN, json!({"error": r.0})),
+                        Some(r) => {
+                            let why = if via.key.is_some()
+                                || (via.file_key.is_some() && req["op"] == "audit")
+                            {
+                                audit::Reason::ServiceKeyAdmin
+                            } else if req["op"] == "audit" {
+                                audit::Reason::AuditDenied
+                            } else {
+                                audit::Reason::AdminDenied
+                            };
+                            let mine = member_org(&state, Some(&who), &via, org).await;
+                            refused(mine.as_deref(), who.user(), 403, why);
+                            reply(StatusCode::FORBIDDEN, json!({"error": r.0}))
+                        }
                         None => reply(
                             StatusCode::BAD_REQUEST,
                             json!({"error": "bad request or change failed"}),
@@ -1610,6 +1701,14 @@ async fn handle(
         None => Ok(state.scope.clone()),
         Some(w) => select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await,
     };
+    // The directory resolved the scope, so a person is a member of its org.
+    if let (Some(w), Ok(s)) = (&who, &scope)
+        && via.person
+    {
+        state
+            .audit
+            .signin(s.org_name(), w.user(), provider_of(&via));
+    }
     if me {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -1647,6 +1746,14 @@ async fn handle(
         Ok(s) => s,
         Err(e) => {
             eprintln!("refused {path} for {user}: {e:#}");
+            let why = if e.to_string().contains("own identity provider") {
+                audit::Reason::ProviderRequired
+            } else {
+                audit::Reason::NotMember
+            };
+            let mine = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
+            let who = who.as_ref().map_or("-", |w| w.user());
+            refused(mine.as_deref(), who, 403, why);
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": e.to_string()}),
@@ -1669,6 +1776,14 @@ async fn handle(
         } else {
             Writes::No
         };
+        if let Some((org, key)) = key_caller(&state, &via, &scope)
+            && let Some((path, write)) = tool_call(&body)
+            && ((write && via.may_write() && writes != Writes::No) || (!write && via.may_read()))
+        {
+            state
+                .audit
+                .key_use(&org, &key, &scope.to_string(), path, write);
+        }
         return Ok(
             match mcp(&state, &scope, &who, (writes, &via), &body).await {
                 Some(v) => reply(StatusCode::OK, v),
@@ -1680,10 +1795,17 @@ async fn handle(
     if !via.may_read() {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key");
+        let mine = via.key.as_ref().map(|k| k.org.clone());
+        refused(mine.as_deref(), who, 403, audit::Reason::IngestRead);
         return Ok(reply(
             StatusCode::FORBIDDEN,
             json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
         ));
+    }
+    if let Some((org, key)) = key_caller(&state, &via, &scope) {
+        state
+            .audit
+            .key_use(&org, &key, &scope.to_string(), route, false);
     }
     let t0 = std::time::Instant::now();
     Ok(
@@ -1804,6 +1926,59 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         var("MEMSTORE_OIDC_CLI_CLIENT_SECRET"),
         None,
     ))
+}
+
+/// How a person signed in, for the audit log.
+fn provider_of(via: &SignIn) -> audit::Provider {
+    match via.orgs {
+        Some(_) => audit::Provider::Org,
+        None => audit::Provider::Server,
+    }
+}
+
+/// The org a refusal (or an `/admin` sign-in) is recorded under: a key's own org; else `org`, if the
+/// caller is authenticated as belonging to it (a member, or signed in through its provider). Anyone
+/// else's goes under no org, so nobody writes into an org's audit from outside it.
+async fn member_org(
+    state: &State,
+    who: Option<&Principal>,
+    via: &SignIn,
+    org: Option<&str>,
+) -> Option<String> {
+    if let Some(k) = &via.key {
+        return Some(k.org.clone());
+    }
+    let (who, org) = (who?, org?);
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store)
+        .await
+        .ok()?;
+    dir.access(who.user(), via)
+        .contains_key(org)
+        .then(|| org.to_string())
+}
+
+/// A service key's org and audit id: a directory key (imported file keys included) is `key:<org>/<name>`
+/// in its org; a file key not in the directory is `file:<id>`, in the org of the memory it read.
+fn key_caller(state: &State, via: &SignIn, scope: &Scope) -> Option<(String, String)> {
+    if let Some(k) = &via.key {
+        return Some((k.org.clone(), k.user()));
+    }
+    let sha = via.file_key.as_deref()?;
+    let id = state.token_auth()?.file_key(sha)?.id;
+    Some((scope.org_name()?.to_string(), format!("file:{id}")))
+}
+
+/// The MCP tool call a request makes: the path it is recorded under (a tool the server doesn't offer is
+/// `/mcp other`, so the audit never holds a caller's text), and whether it writes.
+fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
+    let c: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    // Only a call with an id is answered (see `mcp`): a notification runs nothing.
+    if c["method"] != "tools/call" || c.get("id").is_none() {
+        return None;
+    }
+    let path = audit::mcp_path(c["params"]["name"].as_str().unwrap_or_default());
+    Some((path, path == "/mcp remember_memory"))
 }
 
 /// Whether a caller's memory is the directory's to decide (else they read the served scope).
@@ -1931,6 +2106,53 @@ async fn directory_change(
     if req["op"] == "create_key" && req.get("sha256").is_some() {
         let msg = "a new key's hash is computed by the server: send the key itself (`memstore apikey create`)";
         return Err(Refused(msg.into()).into());
+    }
+    if req["op"] == "audit" {
+        // An org's audit: its admins (signed in so they count there) and the operator, no one else. A file
+        // key is a service key too, whoever it acts as.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't read the org's audit",
+                who.user()
+            ))
+            .into());
+        }
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s audit (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let since_secs = match &req["since_secs"] {
+            Value::Null => 86_400,
+            v => v
+                .as_i64()
+                .filter(|s| *s >= 0)
+                .ok_or_else(|| Refused("since_secs is a number of seconds".into()))?,
+        };
+        let kind = match req["kind"].as_str() {
+            None => None,
+            Some(k) => Some(audit::Kind::parse(k).map_err(|e| Refused(e.to_string()))?),
+        };
+        // This server writes its buffer (at most every few seconds); what is still buffered shows too.
+        let mut warnings = vec![];
+        if let Err(e) = state.audit.flush_for_read(&store).await {
+            eprintln!("audit: events not written yet (kept, retried): {e:#}");
+        }
+        if state.audit.failing() {
+            warnings
+                .push("this server's latest events aren't written yet (kept, retried)".to_string());
+        }
+        let since = chrono::Utc::now().timestamp_micros() - since_secs.saturating_mul(1_000_000);
+        let buffered = state.audit.buffered();
+        let (events, more) = audit::collect(&store, org, since, kind, buffered).await?;
+        warnings.extend(more);
+        let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
+        return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
     let mut change: Change = serde_json::from_value(req.clone())
         .map_err(|e| Refused(format!("not a directory change: {e}")))?;

@@ -95,6 +95,20 @@ pub enum PeopleCmd {
     /// The selected memory on the server, as you
     #[command(subcommand)]
     Remote(RemoteCmd),
+    /// An org's audit log: access changes, sign-ins, refusals and key use (org admins)
+    Audit {
+        #[arg(long)]
+        org: Option<String>,
+        /// How far back: e.g. 24h, 7d, 30m
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// Only change, signin, refusal or key
+        #[arg(long)]
+        kind: Option<String>,
+        /// One JSON object per event, one per line
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -590,6 +604,7 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
             )
             | PeopleCmd::Member(_)
             | PeopleCmd::Apikey(_)
+            | PeopleCmd::Audit { .. }
     ) || matches!(cmd, PeopleCmd::Auth(a) if a.changes_directory());
     Ok(directory && (direct || !signed_in()?))
 }
@@ -789,6 +804,12 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         PeopleCmd::Users(u) => users(u).await?,
         PeopleCmd::Acl(a) => acl(a).await?,
         PeopleCmd::Apikey(k) => apikey(&to, k).await?,
+        PeopleCmd::Audit {
+            org,
+            since,
+            kind,
+            json,
+        } => audit(&to, &org_of(org)?, since, kind.as_deref(), *json).await?,
     }
     Ok(())
 }
@@ -921,6 +942,90 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             };
             to.change(change, false).await?;
         }
+    }
+    Ok(())
+}
+
+/// `memstore audit`: through the server as you (an org admin), or straight from the catalog as its owner.
+async fn audit(
+    to: &Target<'_>,
+    org: &str,
+    since: &str,
+    kind: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    let since_secs = parse_duration(since).map_err(|_| {
+        anyhow::anyhow!("--since {since:?}: a number and a unit, like 24h, 7d, 30m or 45s")
+    })?;
+    let parsed = kind.map(crate::audit::Kind::parse).transpose()?;
+    let (events, warnings): (Vec<Value>, Vec<String>) = match to.store {
+        Some(store) => {
+            crate::check_name("org", org)?;
+            let since = chrono::Utc::now().timestamp_micros() - since_secs * 1_000_000;
+            let (events, warnings) =
+                crate::audit::collect(store, org, since, parsed, vec![]).await?;
+            (events.iter().map(|e| e.to_json()).collect(), warnings)
+        }
+        None => {
+            let server = Config::load()?
+                .context()
+                .get("server")
+                .context("no server: `memstore join <url>`, or `memstore config set server <url>`")?
+                .to_string();
+            // As the org's own sign-in, if there is one.
+            let v = client::call_on(
+                &server,
+                Some(org),
+                None,
+                "POST",
+                "/admin",
+                Some(json!({"op": "audit", "org": org, "since_secs": since_secs, "kind": kind})),
+            )
+            .await?;
+            (
+                v["events"].as_array().cloned().unwrap_or_default(),
+                strings(&v["warnings"]),
+            )
+        }
+    };
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    if as_json {
+        for e in &events {
+            println!("{e}");
+        }
+        return Ok(());
+    }
+    if events.is_empty() {
+        println!("no events in {org} in the last {since}");
+    }
+    for e in &events {
+        // Every field escaped: a tab, newline or terminal escape in a name is shown, never acted on.
+        let s = |f: &str| crate::audit::escape(e[f].as_str().unwrap_or("-"));
+        let n = |f: &str| e[f].as_i64().unwrap_or_default();
+        let what = match s("kind").as_str() {
+            "refusal" => format!(
+                "{} {}: {}{}",
+                n("status"),
+                s("path"),
+                s("detail"),
+                if n("count") > 1 {
+                    format!(" (x{})", n("count"))
+                } else {
+                    String::new()
+                }
+            ),
+            "key" => format!(
+                "{} on {}: {} reads, {} writes in the hour",
+                s("path"),
+                s("scope"),
+                n("reads"),
+                n("writes")
+            ),
+            _ => s("detail"),
+        };
+        println!("{}  {:<7}  {}  {what}", s("at"), s("kind"), s("actor"));
     }
     Ok(())
 }
