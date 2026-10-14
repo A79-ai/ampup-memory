@@ -192,8 +192,11 @@ pub struct Org {
     /// What this org wants from memory (`memstore org init`), shown to agents that connect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
-    /// The org's own identity provider (`memstore auth setup`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The org's own identity provider (`memstore auth setup`). Shown without its client secret.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "provider_view"
+    )]
     pub provider: Option<Provider>,
     /// Email domains whose verified addresses join the org without an invite, each with the team they
     /// join too (if any).
@@ -276,8 +279,10 @@ pub struct Provider {
     pub issuer: String,
     /// The client ids its ID tokens may be issued to; the first is the one `memstore auth login` uses.
     pub client_ids: Vec<String>,
-    /// The CLI client's secret, for providers that give installed-app clients one (Google). Such a secret
-    /// is not confidential: it is handed to everyone who signs in.
+    /// The CLI client's secret, for providers that give installed-app clients one (Google): handed to
+    /// those who sign in, but never kept in the directory, which anyone who can read the bucket reads. It
+    /// is stored as `env:MEMSTORE_IDP_SECRET_<NAME>` or `sealed:…` (see [`crate::auth::secret`]); events written before that
+    /// may hold it in plain text, which still works and `memstore identity check` flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists a person's groups.
@@ -286,6 +291,15 @@ pub struct Provider {
     /// Members must sign in through this provider: a sign-in through the server's own is refused here.
     #[serde(default)]
     pub required: bool,
+}
+
+/// An org's provider as views show it: never its client secret, sealed or not.
+fn provider_view<S: serde::Serializer>(p: &Option<Provider>, s: S) -> Result<S::Ok, S::Error> {
+    let shown = p.as_ref().map(|p| Provider {
+        client_secret: p.client_secret.as_deref().map(crate::auth::secret::shown),
+        ..p.clone()
+    });
+    shown.serialize(s)
 }
 
 fn default_groups_claim() -> String {
@@ -856,6 +870,20 @@ macro_rules! refuse {
     ($($t:tt)*) => { return Err(Refused(format!($($t)*)).into()) };
 }
 
+/// Ready `change` for the directory, where the server (or the catalog's owner) holds `key`: a provider's
+/// literal client secret is sealed with it, a sealed one must open with it; refused without a key.
+pub fn seal_secrets(
+    change: &mut Change,
+    key: Option<&crate::auth::secret::SecretKey>,
+) -> Result<()> {
+    if let Change::SetProvider { org, provider } = change
+        && let Some(s) = &provider.client_secret
+    {
+        provider.client_secret = Some(crate::auth::secret::protect(org, s, key).map_err(Refused)?);
+    }
+    Ok(())
+}
+
 /// The events that make `change`, checked against `dir` and what `actor` may do. Nothing is written.
 pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
     let org_name = change.org();
@@ -1013,6 +1041,15 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if p.groups_claim.trim().is_empty() {
                 refuse!("the groups claim can't be empty");
+            }
+            // Anyone who can read the bucket reads the directory: a secret goes in sealed with the
+            // server's key, or as the name of the server's environment variable that holds it.
+            if let Some(s) = &p.client_secret
+                && crate::auth::secret::stored(s) == crate::auth::secret::Stored::Plain
+            {
+                refuse!(
+                    "the client secret goes into the directory sealed or as env:MEMSTORE_IDP_SECRET_<NAME>, never in plain text"
+                );
             }
             // A client is one org's: sharing it would let one org's sign-ins count in another.
             for (other, o) in &dir.orgs {

@@ -392,7 +392,8 @@ pub struct SetupArgs {
     /// The client people sign in with (repeat for more: Claude's, Cursor's, ...); the first is the CLI's
     #[arg(long = "client-id")]
     pub client_ids: Vec<String>,
-    /// The CLI client's secret, for providers that give installed apps one (Google)
+    /// The CLI client's secret, for providers that give installed apps one (Google): the secret (the
+    /// server seals it with its MEMSTORE_SECRET_KEY) or env:MEMSTORE_IDP_SECRET_<NAME> (that server variable)
     #[arg(long)]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists groups
@@ -1000,9 +1001,12 @@ struct Target<'a> {
 
 impl Target<'_> {
     /// Make (or with `dry_run`, show) a change and print what changed.
-    async fn change(&self, change: Change, dry_run: bool) -> Result<Vec<String>> {
+    async fn change(&self, mut change: Change, dry_run: bool) -> Result<Vec<String>> {
         let changes: Vec<String> = match self.store {
             Some(store) => {
+                // Straight to the catalog: this machine seals a client secret, with the server's key.
+                let key = crate::auth::secret::SecretKey::from_env()?;
+                directory::seal_secrets(&mut change, key.as_ref())?;
                 let actor = owner();
                 let events = if dry_run {
                     directory::plan(&Directory::load(store).await?, &actor, &change)?
