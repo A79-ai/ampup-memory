@@ -860,7 +860,8 @@ impl Exec<'_> {
         if latest.is_empty() {
             return Ok(out);
         }
-        let keys = latest.keys().cloned().collect();
+        let keys: BTreeSet<(String, String)> = latest.keys().cloned().collect();
+        let ty = self.one_type(keys.iter().map(|(e, _)| e));
         let newest = crate::search::newest_versions(
             self.store,
             self.session.scope(),
@@ -868,6 +869,7 @@ impl Exec<'_> {
             self.who,
             &keys,
             t,
+            ty.as_deref(),
         )
         .await?;
         out.extend(latest.into_iter().filter_map(|(key, f)| {
@@ -1272,6 +1274,21 @@ impl Exec<'_> {
             .collect())
     }
 
+    /// The schema type every one of `ids` is of, if they share one.
+    fn one_type<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Option<String> {
+        let schema = self.schema.as_ref()?;
+        let mut ty = None;
+        for id in ids {
+            let t = schema.entity_type(id)?;
+            match ty {
+                None => ty = Some(t),
+                Some(u) if u != t => return None,
+                Some(_) => {}
+            }
+        }
+        ty.map(str::to_string)
+    }
+
     /// The facts of `ids` (only `preds` when given), visible and current under `time`.
     async fn facts_of(
         &self,
@@ -1286,7 +1303,19 @@ impl Exec<'_> {
                 p.iter().map(|s| Lit::Str(s.clone())).collect(),
             ));
         }
-        let facts = self.visible_in(&base, Col::Entity, ids, time).await?;
+        // Many ids of one type: one scan of that type's values of `preds`, kept to `ids` here, is
+        // much cheaper than a scan per chunk of ids.
+        let facts = match self.one_type(ids) {
+            Some(ty) if preds.is_some() && ids.len() > CHUNK => {
+                base.push(crate::search::of_type(&ty));
+                self.visible(&Filter::and(base), time)
+                    .await?
+                    .into_iter()
+                    .filter(|f| ids.contains(&f.entity))
+                    .collect()
+            }
+            _ => self.visible_in(&base, Col::Entity, ids, time).await?,
+        };
         self.current(facts, time).await
     }
 

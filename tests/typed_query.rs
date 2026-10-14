@@ -974,3 +974,88 @@ async fn schema_example_queries_run() {
     })
     .await
 }
+
+#[tokio::test]
+async fn counts_over_many_entities_match_each_reader() {
+    Box::pin(many_entities()).await
+}
+
+/// More entities of one type than fit in one id chunk: their grouped values and newer versions
+/// are read in one scan of the type, and each reader's counts must still be what they can see,
+/// before indexing and after.
+async fn many_entities() {
+    let (_dir, store) = store().await;
+    let scope = Scope::Team("sales".into());
+    store.ensure_scope(&scope).await.unwrap();
+    store
+        .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap(), false)
+        .await
+        .unwrap();
+    let crm = Episode::new("crm:a", b"crm sync", &["group:sales"]);
+    let later = Episode::new("crm:b", b"crm sync, later", &["group:sales"]);
+    let private = Episode::new("note:ana", b"ana's own notes", &["user:ana"]);
+    let n = 1200;
+    let mut facts = vec![];
+    for i in 0..n {
+        let d = format!("deal:{i}");
+        facts.push(fact(&d, "_name", &format!("Deal {i}"), "2026-01-01", &crm));
+        if i < n - 20 {
+            facts.push(fact(
+                &d,
+                "stage",
+                &format!("S{}", i % 3),
+                "2026-01-01",
+                &crm,
+            ));
+        }
+        if i < 300 {
+            facts.push(fact(&d, "stage", "Won", "2026-02-01", &later));
+        } else if i < 400 {
+            facts.push(fact(&d, "stage", "Lost", "2026-02-01", &private));
+        }
+    }
+    store
+        .commit(&scope, "test", &[crm, later, private], &facts)
+        .await
+        .unwrap();
+    let expected = |ana: bool| -> BTreeMap<String, u64> {
+        let mut m = BTreeMap::new();
+        for i in 0..n {
+            let stage = match i {
+                _ if i >= n - 20 => "(none)".to_string(),
+                _ if i < 300 => "Won".to_string(),
+                _ if i < 400 && ana => "Lost".to_string(),
+                _ => format!("S{}", i % 3),
+            };
+            *m.entry(stage).or_default() += 1;
+        }
+        m
+    };
+    let hold = async |store: &Store| {
+        for (name, ana) in [("dana", false), ("ana", true)] {
+            let r = q(
+                store,
+                &scope,
+                &Principal::new(name, &["sales"]),
+                json!({"find": "count", "type": "deal", "group_by": "stage"}),
+            )
+            .await;
+            let got: BTreeMap<String, u64> = r["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| {
+                    (
+                        g["stage"].as_str().unwrap().to_string(),
+                        g["count"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(r["total"], json!(n), "{r}");
+            assert_eq!(got, expected(ana), "as {name}");
+        }
+    };
+    hold(&store).await;
+    Box::pin(search::update(&store, &scope)).await.unwrap();
+    hold(&store).await;
+}
