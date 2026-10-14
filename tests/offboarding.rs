@@ -646,7 +646,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(body.contains(r#""episodes":0"#), "{body}");
     // A late retry of the purged message is still retracted.
     store
-        .commit(&acme, "test", &[deleted.clone()], &[deleted_fact])
+        .commit(
+            &acme,
+            "test",
+            std::slice::from_ref(&deleted),
+            &[deleted_fact],
+        )
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
