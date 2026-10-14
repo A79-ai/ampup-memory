@@ -1386,6 +1386,7 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
             user: None,
             role: None,
             detail: Some(old.to_string()),
+            version: directory::EVENT_VERSION,
         }])
         .await
         .unwrap();
@@ -1488,6 +1489,7 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
             user: None,
             role: None,
             detail: Some(sneaky.to_string()),
+            version: directory::EVENT_VERSION,
         }])
         .await
         .unwrap();

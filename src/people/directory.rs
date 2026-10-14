@@ -56,7 +56,17 @@ pub struct Event {
     /// the key, JSON ([`KeyDetail`]; an imported file key names the row it came from). `key.revoke`: the
     /// key's name.
     pub detail: Option<String>,
+    /// The format of this change ([`EVENT_VERSION`] for every change this engine writes; a row from
+    /// before versions is 1). A change of a newer version is never folded: see [`Folded::apply`].
+    pub version: i64,
 }
+
+/// The newest directory change format this engine understands, and the one it writes. Bump it when a
+/// change's meaning changes in a way an older engine would get wrong (a new field it would ignore, a
+/// new op whose absence would widen access). Rolling deploys upgrade every reader before any writer
+/// writes the new version: an older reader that meets it stops folding there (it serves the directory
+/// as of the change before, refuses directory writes, and raises `memstore_directory_blocked`).
+pub const EVENT_VERSION: i64 = 1;
 
 impl Event {
     fn new(actor: &str, op: &str, org: &str) -> Self {
@@ -69,6 +79,7 @@ impl Event {
             user: None,
             role: None,
             detail: None,
+            version: EVENT_VERSION,
         }
     }
     fn team(mut self, team: &str) -> Self {
@@ -520,6 +531,10 @@ pub struct Folded {
     pub digest: String,
     /// The changes the newest snapshot this fold knows of covers (0: none).
     pub snapshot_events: u64,
+    /// The first change this engine can't fold (its version is newer than [`EVENT_VERSION`]): the
+    /// fold stops before it, and every change after it waits too, since changes apply in order. Its
+    /// version and time. None: every change was folded.
+    pub blocked: Option<(i64, i64)>,
 }
 
 impl Folded {
@@ -531,11 +546,24 @@ impl Folded {
             last_at: 0,
             digest: String::new(),
             snapshot_events: 0,
+            blocked: None,
         }
     }
 
-    /// Fold in `events`: all after what is folded in already, in order.
+    /// Fold in `events`: all after what is folded in already, in order. Fails closed on a change of a
+    /// version newer than this engine reads: it and everything after it are left out (never applied in
+    /// part, never skipped over), and [`Folded::blocked`] says so. The fold is then the directory as of
+    /// the change before: the last state this engine knows to be right.
     pub fn apply(&mut self, events: &[Event]) {
+        self.blocked = None;
+        let known = events
+            .iter()
+            .position(|e| e.version > EVENT_VERSION)
+            .unwrap_or(events.len());
+        if let Some(e) = events.get(known) {
+            self.blocked = Some((e.version, e.at));
+        }
+        let events = &events[..known];
         self.dir.apply_events(events);
         for e in events {
             self.digest = chain(&self.digest, e);
@@ -547,7 +575,12 @@ impl Folded {
 
 /// The digest of a log: `prev`'s changes, then `e`.
 fn chain(prev: &str, e: &Event) -> String {
-    let row = json!([e.at, e.actor, e.op, e.org, e.team, e.user, e.role, e.detail]).to_string();
+    let mut row = json!([e.at, e.actor, e.op, e.org, e.team, e.user, e.role, e.detail]);
+    // Version 1 rows hash as they did before versions, so existing snapshots' digests still match.
+    if e.version != 1 {
+        row.as_array_mut().unwrap().push(json!(e.version));
+    }
+    let row = row.to_string();
     crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(
         format!("{prev}\n{row}").as_bytes(),
     ))
@@ -599,6 +632,7 @@ impl Snapshot {
             last_at: self.at,
             digest: self.digest.clone(),
             snapshot_events: self.events,
+            blocked: None,
         })
     }
 }
@@ -623,6 +657,12 @@ pub fn check_snapshot(events: &[Event], snap: Option<&Snapshot>) -> SnapshotChec
         snapshot: snap.map(|s| (s.events, s.at)),
         problems: vec![],
     };
+    if let Some(e) = events.iter().find(|e| e.version > EVENT_VERSION) {
+        out.problems.push(format!(
+            "the log has a change of version {} at {}, newer than this engine reads ({EVENT_VERSION}): it serves the directory as of the change before",
+            e.version, e.at
+        ));
+    }
     let Some(snap) = snap else {
         return out;
     };
@@ -682,10 +722,11 @@ pub fn user_id(u: &str) -> String {
 
 impl Directory {
     /// The state after `events`. The default org always exists: it is the catalog's own memory.
+    /// Like [`Folded::apply`], it stops before a change of a newer version than this engine reads.
     pub fn fold(events: &[Event]) -> Self {
-        let mut dir = Directory::empty();
-        dir.apply_events(events);
-        dir
+        let mut f = Folded::empty();
+        f.apply(events);
+        f.dir
     }
 
     /// The directory before its first change.

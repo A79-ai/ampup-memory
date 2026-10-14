@@ -36,6 +36,7 @@ lance-linalg = "13"
 roaring = "0.11.5"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 rand = "0.8"
+prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 rand = "0.8"

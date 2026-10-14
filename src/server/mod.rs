@@ -20,7 +20,9 @@ use sha2::Digest;
 
 use crate::people::team;
 use crate::{MAIN, Principal, Scope, Store, platform, query, search};
-use crate::{audit, auth};
+use crate::{audit, auth, metrics};
+
+pub mod ratelimit;
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -84,6 +86,13 @@ struct State {
     key_uses: std::sync::Mutex<HashMap<String, KeyUse>>,
     /// Wakes [`flush_key_uses`]: a key has a use that is due to be written.
     key_use_due: tokio::sync::Notify,
+    /// `/metrics` (`crate::metrics`).
+    metrics: Arc<metrics::Metrics>,
+    /// Per-key and per-person token buckets (`MEMSTORE_RATE_LIMIT`), this replica's own.
+    limiter: ratelimit::Limiter,
+    /// When the last index update that brought every served scope up to date started.
+    index_ok: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    started: std::time::Instant,
 }
 
 /// A service key's last use, as one server saw it.
@@ -252,6 +261,13 @@ pub struct Options {
     pub audit_flush: Option<Duration>,
     /// Stop serving when notified (as on SIGTERM or Ctrl-C otherwise), writing buffered audit events first.
     pub shutdown: Option<Arc<tokio::sync::Notify>>,
+    /// The port `/metrics` is served on to anyone who reaches it (`MEMSTORE_METRICS_PORT` otherwise;
+    /// neither: `/metrics` is on the public port, to the operator's admin key only).
+    pub metrics_port: Option<u16>,
+    /// The per-key and per-person rate limit (`MEMSTORE_RATE_LIMIT` otherwise), e.g. `60/min:120`.
+    pub rate_limit: Option<String>,
+    /// Ingest keys' rate limit (`MEMSTORE_INGEST_RATE_LIMIT` otherwise).
+    pub ingest_rate_limit: Option<String>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -315,6 +331,21 @@ pub async fn serve_with(
         !snowflake_callers || std::env::var("MEMSTORE_FN_PORT").is_err() || fn_secret.is_some(),
         "MEMSTORE_FN_PORT needs MEMSTORE_FN_SECRET (16+ chars)"
     );
+    let limiter = ratelimit::Limiter::configured(options.rate_limit, options.ingest_rate_limit)?;
+    let metrics = Arc::new(metrics::Metrics::new());
+    metrics.register_dir(store.directory_metrics());
+    let recorder = audit::Recorder::new();
+    metrics.register_audit(recorder.metrics());
+    let metrics_port = match options.metrics_port {
+        Some(p) => Some(p),
+        None => match std::env::var("MEMSTORE_METRICS_PORT") {
+            Ok(p) => Some(
+                p.parse()
+                    .context("MEMSTORE_METRICS_PORT is a port number")?,
+            ),
+            Err(_) => None,
+        },
+    };
     let state = Arc::new(State {
         store: RwLock::new(Arc::new(store)),
         scope,
@@ -334,9 +365,13 @@ pub async fn serve_with(
         providers: Default::default(),
         secret_key,
         secret_env: options.secret_env,
-        audit: audit::Recorder::new(),
+        audit: recorder,
         key_uses: Default::default(),
         key_use_due: Default::default(),
+        metrics,
+        limiter,
+        index_ok: Default::default(),
+        started: std::time::Instant::now(),
     });
     // Audit events are written in batches, never per request.
     let writer = state.clone();
@@ -369,6 +404,39 @@ pub async fn serve_with(
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
     // Snowflake's service-function ingress (a non-public SPCS endpoint sets MEMSTORE_SERVE_BIND).
     let bind = std::env::var("MEMSTORE_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    if let Some(port) = metrics_port {
+        // Only `/metrics`, to whoever reaches the port: keep it off the public network (a pod port the
+        // scraper reaches, not the load balancer's). Bound like the public port (`MEMSTORE_SERVE_BIND`).
+        let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
+        eprintln!("metrics on {bind}:{port}/metrics");
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((conn, _)) = listener.accept().await else {
+                    continue;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let state = state.clone();
+                        async move {
+                            Ok::<_, hyper::Error>(if req.uri().path() == "/metrics" {
+                                metrics_reply(&state)
+                            } else {
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()
+                            })
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(conn), svc)
+                        .await;
+                });
+            }
+        });
+    }
     if let Some(fn_port) = std::env::var("MEMSTORE_FN_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -439,7 +507,22 @@ async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Res
         let (conn, _) = listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
-            let svc = hyper::service::service_fn(move |req| handle(state.clone(), req, internal));
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let state = state.clone();
+                async move {
+                    // Counted by route template and status: never the caller's own path.
+                    let route = audit::route(req.uri().path());
+                    let r = handle(state.clone(), req, internal).await;
+                    if let Ok(r) = &r {
+                        state
+                            .metrics
+                            .requests
+                            .with_label_values(&[route, r.status().as_str()])
+                            .inc();
+                    }
+                    r
+                }
+            });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(conn), svc)
                 .await;
@@ -1376,7 +1459,10 @@ async fn refresh(state: &State) -> Result<()> {
         let mut scopes = vec![state.scope.clone()];
         scopes.extend(state.served.lock().unwrap().iter().cloned());
         scopes.dedup();
+        let (index_ok, metrics) = (state.index_ok.clone(), state.metrics.clone());
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut all = true;
             for scope in scopes {
                 let r = async {
                     search::update(&store, &scope).await?;
@@ -1384,10 +1470,15 @@ async fn refresh(state: &State) -> Result<()> {
                 }
                 .await;
                 if let Err(e) = r {
+                    all = false;
+                    metrics.index_failures.inc();
                     eprintln!(
                         "index update of {scope} failed (search keeps the previous index): {e:#}"
                     );
                 }
+            }
+            if all {
+                *index_ok.lock().unwrap() = Some(started);
             }
             INDEXING.store(false, std::sync::atomic::Ordering::Release);
         });
@@ -1444,6 +1535,11 @@ async fn handle(
     // the caller's text), the status and a reason code. An org's only when the caller belongs to it.
     let route = audit::route(&path);
     let refused = |org: Option<&str>, actor: &str, status: u16, why: audit::Reason| {
+        state
+            .metrics
+            .refusals
+            .with_label_values(&[why.code()])
+            .inc();
         state.audit.refusal(org, actor, route, status, why)
     };
     // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
@@ -1515,6 +1611,21 @@ async fn handle(
             }
             Err(e) => {
                 eprintln!("whoami refused: {e:#}");
+                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+            }
+        });
+    }
+    if !internal && path == "/metrics" {
+        let (_, token) = state.pick(req.headers());
+        return Ok(match require_admin(&state, token.as_deref()).await {
+            Ok(_) => metrics_reply(&state),
+            Err(e) => {
+                eprintln!("metrics refused: {e:#}");
+                let why = match token {
+                    None => audit::Reason::NoCredential,
+                    Some(_) => audit::Reason::of_401(&e.to_string()),
+                };
+                refused(None, "-", 401, why);
                 reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
             }
         });
@@ -1655,6 +1766,34 @@ async fn handle(
         Some(a) => (Some(a.who), a.via, a.admin),
         None => (None, SignIn::default(), false),
     };
+    // Each key and each person has a bucket, keyed by what authenticated them (a key's hash, the
+    // verified identity), never by anything the request merely says.
+    if let Some(w) = &who
+        && let Some((class, id)) = limit_key(&state, w, &via, superuser)
+        && let Err(wait) = state.limiter.take(class, &id)
+    {
+        let org = via.key.as_ref().map(|k| k.org.clone());
+        let org = match org {
+            Some(o) => Some(o),
+            None => member_org(&state, Some(w), &via, sel_org.as_deref()).await,
+        };
+        refused(org.as_deref(), w.user(), 429, audit::Reason::RateLimited);
+        state
+            .metrics
+            .rate_limited
+            .with_label_values(&[class.as_str()])
+            .inc();
+        let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+        let mut r = reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": "rate limited", "retry_after_secs": secs}),
+        );
+        r.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            secs.to_string().parse().unwrap(),
+        );
+        return Ok(r);
+    }
     if admin {
         let who = who.expect("public port");
         // An `/admin` request is about the org it names (else the one selected): the audit's only if the
@@ -1680,6 +1819,8 @@ async fn handle(
                                 || (via.file_key.is_some() && req["op"] == "audit")
                             {
                                 audit::Reason::ServiceKeyAdmin
+                            } else if req["op"] == "audit" && req["operator"] == true {
+                                audit::Reason::OperatorOnly
                             } else if req["op"] == "audit" {
                                 audit::Reason::AuditDenied
                             } else {
@@ -1785,6 +1926,7 @@ async fn handle(
             state
                 .audit
                 .key_use(&org, &key, &scope.to_string(), path, write);
+            count_key_use(&state, &via, &org).await;
         }
         return Ok(
             match mcp(&state, &scope, &who, (writes, &via), &body).await {
@@ -1808,6 +1950,7 @@ async fn handle(
         state
             .audit
             .key_use(&org, &key, &scope.to_string(), route, false);
+        count_key_use(&state, &via, &org).await;
     }
     let t0 = std::time::Instant::now();
     Ok(
@@ -2107,6 +2250,31 @@ async fn directory_change(
         let msg = "a new key's hash is computed by the server: send the key itself (`memstore apikey create`)";
         return Err(Refused(msg.into()).into());
     }
+    if req["op"] == "audit" && req["operator"] == true {
+        // The rows of no org (anonymous callers, outsiders): the operator's admin key alone. Not an org
+        // admin (these are other orgs' outsiders, and anyone's probes), not a key of any kind.
+        if !superuser || via.key.is_some() || via.file_key.is_some() || via.person {
+            return Err(Refused(format!(
+                "{} may not read the operator's audit (only the operator's admin key may)",
+                who.user()
+            ))
+            .into());
+        }
+        let (since, kind) = audit_window(&req)?;
+        if let Err(e) = state.audit.flush_for_read(&store).await {
+            eprintln!("audit: events not written yet (kept, retried): {e:#}");
+        }
+        let mut warnings = vec![];
+        if state.audit.failing() {
+            warnings
+                .push("this server's latest events aren't written yet (kept, retried)".to_string());
+        }
+        let (events, more) =
+            audit::collect_operator(&store, since, kind, state.audit.buffered()).await?;
+        warnings.extend(more);
+        let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
+        return Ok(json!({"org": null, "events": events, "warnings": warnings}));
+    }
     if req["op"] == "audit" {
         // An org's audit: its admins (signed in so they count there) and the operator, no one else. A file
         // key is a service key too, whoever it acts as.
@@ -2127,17 +2295,7 @@ async fn directory_change(
             ))
             .into());
         }
-        let since_secs = match &req["since_secs"] {
-            Value::Null => 86_400,
-            v => v
-                .as_i64()
-                .filter(|s| *s >= 0)
-                .ok_or_else(|| Refused("since_secs is a number of seconds".into()))?,
-        };
-        let kind = match req["kind"].as_str() {
-            None => None,
-            Some(k) => Some(audit::Kind::parse(k).map_err(|e| Refused(e.to_string()))?),
-        };
+        let (since, kind) = audit_window(&req)?;
         // This server writes its buffer (at most every few seconds); what is still buffered shows too.
         let mut warnings = vec![];
         if let Err(e) = state.audit.flush_for_read(&store).await {
@@ -2147,7 +2305,6 @@ async fn directory_change(
             warnings
                 .push("this server's latest events aren't written yet (kept, retried)".to_string());
         }
-        let since = chrono::Utc::now().timestamp_micros() - since_secs.saturating_mul(1_000_000);
         let buffered = state.audit.buffered();
         let (events, more) = audit::collect(&store, org, since, kind, buffered).await?;
         warnings.extend(more);
@@ -2254,6 +2411,91 @@ async fn directory_change(
     }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     Ok(json!({"changes": changes, "dry_run": dry_run}))
+}
+
+/// An audit read's window: since when (µs since the epoch; `since_secs` ago, a day by default) and
+/// which kind of event.
+fn audit_window(req: &Value) -> Result<(i64, Option<audit::Kind>)> {
+    use crate::people::directory::Refused;
+    let since_secs = match &req["since_secs"] {
+        Value::Null => 86_400,
+        v => v
+            .as_i64()
+            .filter(|s| *s >= 0)
+            .ok_or_else(|| Refused("since_secs is a number of seconds".into()))?,
+    };
+    let kind = match req["kind"].as_str() {
+        None => None,
+        Some(k) => Some(audit::Kind::parse(k).map_err(|e| Refused(e.to_string()))?),
+    };
+    let since = chrono::Utc::now().timestamp_micros() - since_secs.saturating_mul(1_000_000);
+    Ok((since, kind))
+}
+
+/// `/metrics` in the Prometheus text format.
+fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
+    let ok = *state.index_ok.lock().unwrap();
+    let since = ok.unwrap_or(state.started);
+    state.metrics.index_lag.set(since.elapsed().as_secs_f64());
+    Response::builder()
+        .header("content-type", "text/plain; version=0.0.4")
+        .body(Full::new(Bytes::from(state.metrics.render())))
+        .unwrap()
+}
+
+/// Whose bucket a request comes out of, and which limit holds it: a service key's own (by its hash), a
+/// file key's (by its hash), or a person's (by the identity verified). None: the operator's admin key
+/// (the deployment's own, which can change anything anyway), or a server that doesn't identify callers.
+fn limit_key(
+    state: &State,
+    who: &Principal,
+    via: &SignIn,
+    superuser: bool,
+) -> Option<(ratelimit::Class, String)> {
+    use crate::people::directory::KeyRole;
+    if state.fixed() || superuser {
+        return None;
+    }
+    if let Some(k) = &via.key {
+        let class = match k.role {
+            KeyRole::Ingest => ratelimit::Class::Ingest,
+            _ => ratelimit::Class::Default,
+        };
+        return Some((class, format!("key:{}", k.sha256)));
+    }
+    if let Some(sha) = &via.file_key {
+        return Some((ratelimit::Class::Default, format!("file:{sha}")));
+    }
+    // A person an org's own provider signed in is that provider's word only: its bucket is apart from
+    // the same name signed in elsewhere, so an org's provider can't drain someone else's bucket by
+    // minting tokens in their name. (Org names come from the directory.)
+    let via_org = via
+        .orgs
+        .as_ref()
+        .map(|o| format!(" via {}", o.iter().cloned().collect::<Vec<_>>().join(",")))
+        .unwrap_or_default();
+    Some((
+        ratelimit::Class::Default,
+        format!(
+            "user:{}{via_org}",
+            crate::people::directory::user_id(who.user())
+        ),
+    ))
+}
+
+/// A service key's use, counted by its org (only an org the directory holds; `-` otherwise) and role.
+async fn count_key_use(state: &State, via: &SignIn, org: &str) {
+    let role = via.key.as_ref().map_or("file", |k| k.role.as_str());
+    let store = state.store.read().unwrap().clone();
+    let known = match store.directory_loaded_after(None).await {
+        Ok(f) => f.dir.orgs.contains_key(org),
+        Err(_) => false,
+    };
+    state
+        .metrics
+        .key_uses
+        .with_label_values(&[if known { org } else { "-" }, role])
+        .inc();
 }
 
 /// Row-at-a-time functions over HTTP. `/query` takes a query (see `query`) and returns its answer;
