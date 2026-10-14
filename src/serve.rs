@@ -367,15 +367,55 @@ fn token_principal(state: &State, user: String, token_groups: Vec<String>) -> Pr
     Principal::from_parts(user, groups)
 }
 
+/// The caller must hold an admin API key (token identity only).
+fn require_admin(state: &State, token: Option<&str>) -> Result<()> {
+    let Identity::Token(auth) = &state.identity else {
+        anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
+    };
+    let (_, _, admin) = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    anyhow::ensure!(admin, "not an admin key");
+    Ok(())
+}
+
+/// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
+/// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
+/// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
+/// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
+async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
+    let req: Value = serde_json::from_slice(body)?;
+    let named: Vec<(&str, &str)> = ["episode_id", "source", "source_prefix"]
+        .into_iter()
+        .filter_map(|k| Some((k, req[k].as_str()?)))
+        .collect();
+    let [(kind, name)] = named.as_slice() else {
+        anyhow::bail!("name exactly one of episode_id, source, source_prefix");
+    };
+    anyhow::ensure!(!name.is_empty(), "{kind} is empty");
+    let target = match *kind {
+        "episode_id" => crate::AclTarget::Episode(name.to_string()),
+        "source" => crate::AclTarget::Source(name.to_string()),
+        _ => crate::AclTarget::SourcePrefix(name.to_string()),
+    };
+    let acl: Vec<String> = req["acl"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("acl is a list of entries"))?
+        .iter()
+        .map(|e| e.as_str().map(String::from))
+        .collect::<Option<_>>()
+        .ok_or_else(|| anyhow::anyhow!("acl entries are strings"))?;
+    let store = state.store.read().unwrap().clone();
+    let changed = store
+        .change_acl(&state.scope, "acl-feed", &target, &acl)
+        .await?;
+    eprintln!("acl change: {kind} {name:?} -> {acl:?}: {changed} episodes");
+    Ok(json!({"changed": changed}))
+}
+
 /// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
 /// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
 /// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
 fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
-    let Identity::Token(auth) = &state.identity else {
-        anyhow::bail!("closure changes need MEMSTORE_CALLER_IDENTITY=token");
-    };
-    let (_, _, admin) = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
-    anyhow::ensure!(admin, "not an admin key");
+    require_admin(state, token)?;
     let req: Value = serde_json::from_slice(body)?;
     let user = req["user"].as_str().unwrap_or_default();
     anyhow::ensure!(!user.is_empty(), "user is required");
@@ -551,12 +591,14 @@ async fn handle(
     }
     let acl_roles = internal && path == "/acl_roles";
     let closure = !internal && path == "/closure";
+    let acl_feed = !internal && path == "/acl";
     if path != "/search"
         && path != "/episode"
         && path != "/query"
         && path != "/mcp"
         && !acl_roles
         && !closure
+        && !acl_feed
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -601,6 +643,22 @@ async fn handle(
             json!({"error": "request too large"}),
         ));
     };
+    if acl_feed {
+        if let Err(e) = require_admin(&state, caller_token.as_deref()) {
+            eprintln!("acl change refused: {e:#}");
+            return Ok(reply(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "unauthorized"}),
+            ));
+        }
+        return Ok(match change_acl(&state, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                eprintln!("acl change failed: {e:#}");
+                reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")}))
+            }
+        });
+    }
     if closure {
         return Ok(match set_closure(&state, caller_token.as_deref(), &body) {
             Ok(v) => reply(StatusCode::OK, v),

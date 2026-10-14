@@ -194,6 +194,27 @@ impl Episode {
     }
 }
 
+/// Which committed episodes a source's ACL change applies to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AclTarget {
+    /// One episode, by id.
+    Episode(String),
+    /// Every episode from this source (`slack:C09:1712.345`).
+    Source(String),
+    /// Every episode whose source starts with this (`slack:C09:`, a whole channel).
+    SourcePrefix(String),
+}
+
+impl AclTarget {
+    fn matches(&self, episode_id: &str, source: &str) -> bool {
+        match self {
+            AclTarget::Episode(id) => id == episode_id,
+            AclTarget::Source(s) => s == source,
+            AclTarget::SourcePrefix(p) => source.starts_with(p.as_str()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
     pub fact_id: String,
@@ -2015,6 +2036,99 @@ impl Store {
             .read()
             .await?;
         Ok(Some(body.to_vec()))
+    }
+
+    /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
+    /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
+    /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
+    /// episodes (and the facts that cite them) on their next read. Returns how many episodes changed;
+    /// episodes already carrying exactly this ACL are left alone, so replaying a feed is harmless.
+    pub async fn change_acl(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        target: &AclTarget,
+        acl: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
+        let ns = scope.namespace();
+        self.invalidate(&ns, EPISODES);
+        let vis = self.visibility(scope, MAIN).await?;
+        let want: BTreeSet<&str> = acl.iter().map(String::as_str).collect();
+        // The newest committed row per episode: what to carry over.
+        let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id, source) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
+            let (about, indexed) = (optional_strings(b, "about"), optional_bools(b, "index_text"));
+            for i in 0..b.num_rows() {
+                let at = at[i].unwrap_or(i64::MIN);
+                if !vis.committed.contains(&commit[i])
+                    || !target.matches(&id[i], &source[i])
+                    || newest.get(&id[i]).is_some_and(|(seen, _)| *seen > at)
+                {
+                    continue;
+                }
+                newest.insert(
+                    id[i].clone(),
+                    (
+                        at,
+                        Episode {
+                            episode_id: id[i].clone(),
+                            source: source[i].clone(),
+                            occurred_at: occurred[i].unwrap_or_default(),
+                            acl: acl.to_vec(),
+                            about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                            index_text: indexed[i].unwrap_or(true),
+                            body: vec![],
+                        },
+                    ),
+                );
+            }
+        }
+        let mut todo: Vec<Episode> = newest
+            .into_values()
+            .map(|(_, e)| e)
+            .filter(|e| {
+                let have: BTreeSet<&str> = vis
+                    .acls
+                    .get(&e.episode_id)
+                    .map(|a| a.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                have != want
+            })
+            .collect();
+        todo.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
+        let table = self.rows(&ns, EPISODES).await?.table;
+        let mut changed = 0;
+        for chunk in todo.chunks(500) {
+            // Owned inputs per future, as in `write_episodes`: keeps the future `Send` for every lifetime.
+            let reads: Vec<_> = chunk
+                .iter()
+                .map(|e| {
+                    let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
+                    async move { Ok::<_, anyhow::Error>(io.new_input(path)?.read().await?.to_vec()) }
+                })
+                .collect();
+            let bodies: Vec<Result<Vec<u8>>> = futures::stream::iter(reads)
+                .buffered(32)
+                .collect()
+                .await;
+            let mut eps = Vec::with_capacity(chunk.len());
+            for (e, body) in chunk.iter().zip(bodies) {
+                eps.push(Episode {
+                    body: body.with_context(|| format!("read body of episode {}", e.episode_id))?,
+                    ..e.clone()
+                });
+            }
+            self.commit_on(scope, MAIN, actor, &eps, &[]).await?;
+            changed += eps.len();
+        }
+        Ok(changed)
     }
 
     /// Attach a supporting quote to every committed fact that has none: the sentence of a source

@@ -385,3 +385,90 @@ async fn an_ics_text_search_is_confined_to_what_they_may_read() {
     // Nothing readable, nothing returned.
     assert!(hits(&Principal::new("nobody", &[]), 20).await.is_empty());
 }
+
+/// A Slack channel goes private: the source's change feed tells the engine, and everyone who isn't a member
+/// loses the channel's whole history (and the facts it supports) on their next read, while other channels
+/// are untouched. Only an admin key can send the feed, and replaying it changes nothing.
+#[tokio::test]
+async fn a_channel_going_private_removes_its_history_from_non_members() {
+    let env = start().await;
+    let public = slack::episode_acl(ORG, "C05", false);
+    let history: Vec<Episode> = channel_history(&env, &public).await;
+    let other = env.ingest("slack:C06:9.9", "#c06: lunch is at noon", &public).await;
+    let amy = jwt("amy@x.com", &[ORG, &slack::closure_entry(ORG, "C05")], ORG, 3600);
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    for e in &history {
+        env.eventually(&ben, &e.episode_id, true).await;
+    }
+
+    let private = slack::episode_acl(ORG, "C05", true);
+    let feed = async |token: Option<&str>, body: Value| env.post("/acl", token, body).await;
+    let change = json!({"source_prefix": "slack:C05:", "acl": private});
+
+    // Only an admin key may send the feed; everything else is refused and changes nothing.
+    for token in [None, Some(APP_KEY), Some(ben.as_str())] {
+        assert_eq!(feed(token, change.clone()).await.0, 401, "{token:?}");
+    }
+    assert!(env.can_read(&ben, &history[0].episode_id).await);
+    // A malformed change is rejected whole.
+    for bad in [
+        json!({"acl": private}),
+        json!({"source_prefix": "slack:C05:", "source": "slack:C05:1.1", "acl": private}),
+        json!({"source_prefix": "", "acl": private}),
+        json!({"source_prefix": "slack:C05:", "acl": []}),
+        json!({"source_prefix": "slack:C05:", "acl": ["bogus"]}),
+        json!({"source_prefix": "slack:C05:"}),
+    ] {
+        assert_eq!(feed(Some(OPS_KEY), bad.clone()).await.0, 400, "{bad}");
+    }
+    assert!(env.can_read(&ben, &history[0].episode_id).await);
+
+    // The channel goes private: its three messages change, nothing else does.
+    let (status, body) = feed(Some(OPS_KEY), change.clone()).await;
+    assert_eq!((status, body["changed"].as_u64()), (200, Some(3)), "{body}");
+    for e in &history {
+        env.eventually(&ben, &e.episode_id, false).await;
+        assert!(env.can_read(&amy, &e.episode_id).await, "a member keeps their channel");
+    }
+    assert!(env.can_read(&ben, &other.episode_id).await, "another channel is untouched");
+    let ben_facts = env
+        .store
+        .read(&Scope::Org, &Principal::new("ben@x.com", &[ORG]), None)
+        .await
+        .unwrap();
+    assert_eq!(ben_facts.len(), 1, "only the other channel's fact is left for a non-member");
+
+    // Replaying the feed changes nothing; the text and sources survive the change.
+    let (_, body) = feed(Some(OPS_KEY), change).await;
+    assert_eq!(body["changed"].as_u64(), Some(0), "{body}");
+    let (_, one) = env
+        .post("/episode", Some(&amy), json!({"data": [[0, history[1].episode_id]]}))
+        .await;
+    assert!(one["data"][0][1].as_str().unwrap().contains("renewal"), "{one}");
+
+    // One episode can be named by id: it goes to a single user, and the member loses it.
+    let (_, body) = feed(
+        Some(OPS_KEY),
+        json!({"episode_id": history[2].episode_id, "acl": ["user:ben@x.com"]}),
+    )
+    .await;
+    assert_eq!(body["changed"].as_u64(), Some(1), "{body}");
+    env.eventually(&amy, &history[2].episode_id, false).await;
+    assert!(env.can_read(&ben, &history[2].episode_id).await);
+}
+
+/// The channel's three messages, one source each, readable by `acl`.
+async fn channel_history(env: &Env, acl: &[String]) -> Vec<Episode> {
+    let mut out = vec![];
+    for (i, text) in [
+        "#c05: renewal moved to june",
+        "#c05: legal wants a discount on the renewal",
+        "#c05: champion is leaving acme",
+    ]
+    .iter()
+    .enumerate()
+    {
+        out.push(env.ingest(&format!("slack:C05:1.{i}"), text, acl).await);
+    }
+    out
+}
