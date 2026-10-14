@@ -718,7 +718,10 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
         .await
         .unwrap();
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
-    let dir = directory::Directory::load(&env.store).await.unwrap();
+    // A fresh store: `env.store` may still hold the directory from before the server wrote it.
+    let dir = directory::Directory::load(&Store::new(env.catalog.clone()))
+        .await
+        .unwrap();
     assert!(dir.is_admin("gina@globex.com", &Default::default(), "globex"));
 }
 
@@ -1409,7 +1412,10 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     // `identity check`'s look at the directory flags it, and says how to fix it; initech's sealed secret
     // opens with the key. (In-process: the test's local catalog lives in this process's memory.)
     rows_with("legacy-plain-secret").await;
-    let dir = directory::Directory::load(&env.store).await.unwrap();
+    // A fresh store: `env.store` may still hold the directory from before the server wrote it.
+    let dir = directory::Directory::load(&Store::new(env.catalog.clone()))
+        .await
+        .unwrap();
     let key = auth::secret::SecretKey::parse(KEY).unwrap();
     let checks = memstore::server::directory_secrets_check(&dir, Some(&key), &|_| None);
     let text: String = checks
@@ -1506,7 +1512,10 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     assert!(!m.to_string().contains(KEY), "{m}");
     // And the directory check flags it.
     rows_with("sneaky-cli").await;
-    let dir = directory::Directory::load(&env.store).await.unwrap();
+    // A fresh store: `env.store` may still hold the directory from before the server wrote it.
+    let dir = directory::Directory::load(&Store::new(env.catalog.clone()))
+        .await
+        .unwrap();
     let lookup = |n: &str| {
         server_env
             .iter()
