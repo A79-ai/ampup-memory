@@ -58,6 +58,8 @@ struct State {
     /// an email (as BigQuery's are), and only if exactly one subject presented it; otherwise nothing is learned.
     learned_bigquery: RwLock<Option<String>>,
     learning: std::sync::Mutex<Option<(String, Vec<String>)>>,
+    /// Set once `/ingest` has made sure the served scope's tables exist (a fresh deployment has none).
+    scope_ready: tokio::sync::OnceCell<()>,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
     /// Membership changes pushed to `/closure`, applied on top of each caller's token.
@@ -235,6 +237,7 @@ pub async fn serve_with(
         service_urls: Default::default(),
         learned_bigquery: Default::default(),
         learning: Default::default(),
+        scope_ready: Default::default(),
         callers: Default::default(),
         closures,
         catalog,
@@ -570,6 +573,11 @@ async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Valu
         episodes.push(ep);
     }
     let store = state.store.read().unwrap().clone();
+    // The first write to a fresh deployment creates its tables; a failure is retried on the next one.
+    state
+        .scope_ready
+        .get_or_try_init(|| store.ensure_scope(&state.scope))
+        .await?;
     // An entry the engine doesn't accept is the caller's mistake; anything else is ours.
     store
         .commit(&state.scope, actor, &episodes, &[])

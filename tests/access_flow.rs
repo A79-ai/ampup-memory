@@ -1549,3 +1549,54 @@ async fn the_same_text_from_another_source_cannot_take_over_an_episodes_acl() {
     let amy = jwt("amy@x.com", &[ORG], ORG, 3600);
     assert!(env.can_read(&amy, &dm.episode_id).await);
 }
+
+#[tokio::test]
+async fn the_first_ingest_into_a_fresh_deployment_creates_its_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    // Nothing has created the scope: the deployment is brand new.
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth()),
+            ..Default::default()
+        },
+    ));
+    let env = Env {
+        port,
+        store: Store::new(catalog),
+        http: reqwest::Client::new(),
+        _dir: dir,
+    };
+    let up = Instant::now();
+    while env
+        .http
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .is_err()
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, body) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [wire("hubspot:deal:1", "first record", &["group:o1"])]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let id = body["episode_ids"][0].as_str().unwrap().to_string();
+    env.eventually(&jwt("amy@x.com", &[ORG], ORG, 3600), &id, true)
+        .await;
+}
