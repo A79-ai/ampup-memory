@@ -1,0 +1,642 @@
+//! Who can read what, end to end: a real `memstore serve` over HTTP, callers authenticating with API keys and
+//! signed JWTs, episodes written through the store the way the app's writer would, membership pushed to
+//! `/closure` the way Slack join/leave events would be.
+
+use std::time::{Duration, Instant};
+
+use memstore::authz::{self, JwtConfig, TokenAuth, slack};
+use memstore::serve::{Options, serve_with};
+use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, passages, platform, query, search};
+use serde_json::{Value, json};
+use sha2::Digest;
+
+const ORG: &str = "o1";
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
+const APP_KEY: &str = "msk_app_key_for_tests";
+const OPS_KEY: &str = "msk_ops_admin_key_for_tests";
+
+struct Env {
+    port: u16,
+    store: Store,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+fn token_auth() -> TokenAuth {
+    let key_row = |id: &str, key: &str, groups: &[&str], admin: bool| {
+        json!({"id": id, "sha256": authz::hex(&sha2::Sha256::digest(key.as_bytes())),
+               "user": format!("svc:{id}"), "groups": groups, "admin": admin})
+    };
+    let keys = json!([
+        key_row("app", APP_KEY, &[ORG], false),
+        key_row("ops", OPS_KEY, &[], true)
+    ]);
+    let jwt = JwtConfig::new(Some(SECRET), None, "ampup", "memstore", ORG).unwrap();
+    TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A store on a local catalog, served over HTTP with token auth. The server shares the store's catalog.
+async fn start() -> Env {
+    start_with(None).await
+}
+
+/// The same, keeping disabled users in `disabled_file`.
+async fn start_with(disabled_file: Option<std::path::PathBuf>) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog),
+            token_auth: Some(token_auth()),
+            disabled_file,
+        },
+    ));
+    let http = reqwest::Client::new();
+    let up = Instant::now();
+    while http
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .is_err()
+    {
+        assert!(up.elapsed() < Duration::from_secs(30), "server never came up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Env {
+        port,
+        store,
+        http,
+        _dir: dir,
+    }
+}
+
+/// A token the app's auth would mint for a user, with their flattened groups.
+fn jwt(user: &str, groups: &[&str], org: &str, valid_for: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({"sub": user, "email": user, "org": org, "iss": "ampup", "aud": "memstore",
+                "exp": now + valid_for, "groups": groups}),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap()
+}
+
+impl Env {
+    /// POST to the server; the status and JSON body.
+    async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
+        let mut req = self
+            .http
+            .post(format!("http://127.0.0.1:{}{path}", self.port))
+            .body(body.to_string());
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let res = req.send().await.unwrap();
+        let status = res.status().as_u16();
+        (status, res.json().await.unwrap_or(Value::Null))
+    }
+
+    /// The episodes a caller can read, out of `ids`: what a user sees when they open cited sources.
+    async fn readable(&self, token: &str, ids: &[&str]) -> Vec<bool> {
+        let rows: Vec<Value> = ids.iter().enumerate().map(|(i, id)| json!([i, id])).collect();
+        let (status, body) = self.post("/episode", Some(token), json!({"data": rows})).await;
+        assert_eq!(status, 200, "{body}");
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| !r[1].is_null())
+            .collect()
+    }
+
+    async fn can_read(&self, token: &str, id: &str) -> bool {
+        self.readable(token, &[id]).await[0]
+    }
+
+    /// The same, once the server's view has caught up with a write (its snapshot cache is ~1 s stale).
+    async fn eventually(&self, token: &str, id: &str, want: bool) {
+        let t = Instant::now();
+        while self.can_read(token, id).await != want {
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "{id}: still not readable={want}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn push_closure(&self, token: &str, user: &str, add: &[&str], remove: &[&str]) -> u16 {
+        self.post(
+            "/closure",
+            Some(token),
+            json!({"user": user, "add": add, "remove": remove}),
+        )
+        .await
+        .0
+    }
+
+    /// Writes an episode (with a fact it supports) the way the writer would.
+    async fn ingest(&self, source: &str, text: &str, acl: &[String]) -> Episode {
+        let acl: Vec<&str> = acl.iter().map(String::as_str).collect();
+        let ep = Episode::new(source, text.as_bytes(), &acl);
+        let fact = Fact::new("acme", "note", text).from_episodes(&[&ep]);
+        self.store
+            .commit(&Scope::Org, "writer", std::slice::from_ref(&ep), &[fact])
+            .await
+            .unwrap();
+        ep
+    }
+}
+
+/// A rep's week: they're refused until they authenticate, see only what their teams and accounts allow, gain
+/// a private Slack channel when they join it and lose it when they leave, and lose a call when its source
+/// revokes them.
+#[tokio::test]
+async fn a_users_access_follows_their_token_their_slack_channels_and_their_sources() {
+    let env = start().await;
+    let general = env
+        .ingest("slack", "#general: renewal is on track", &slack::episode_acl(ORG, "C01", false))
+        .await;
+    let deal_room = env
+        .ingest("slack", "#deal-room: legal wants a discount", &slack::episode_acl(ORG, "C09", true))
+        .await;
+    let acme_call = env
+        .ingest("call", "acme call: champion is leaving", &["group:o1.acct.acme".to_string()])
+        .await;
+
+    let org_wide = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&org_wide, &general.episode_id, true).await; // the server has caught up with the writes
+
+    // Nobody gets in without proving who they are.
+    for token in [None, Some("msk_not_a_real_key"), Some("garbage")] {
+        let (status, _) = env
+            .post("/episode", token, json!({"data": [[0, general.episode_id]]}))
+            .await;
+        assert_eq!(status, 401, "{token:?}");
+    }
+    for (why, token) in [
+        ("expired", jwt("amy@x.com", &[ORG], ORG, -600)),
+        ("another org", jwt("amy@x.com", &[ORG], "o2", 60)),
+    ] {
+        let (status, _) = env
+            .post("/episode", Some(&token), json!({"data": [[0, general.episode_id]]}))
+            .await;
+        assert_eq!(status, 401, "{why}");
+    }
+
+    // Amy is in the org and on the Acme account team; Ben is only in the org.
+    let amy = jwt("amy@x.com", &[ORG, "o1.acct.acme"], ORG, 3600);
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    assert_eq!(
+        env.readable(&amy, &[&general.episode_id, &deal_room.episode_id, &acme_call.episode_id])
+            .await,
+        [true, false, true]
+    );
+    assert_eq!(
+        env.readable(&ben, &[&general.episode_id, &deal_room.episode_id, &acme_call.episode_id])
+            .await,
+        [true, false, false]
+    );
+
+    // Amy joins the private channel: Slack's event is pushed, and her same token now reads its history.
+    let join = slack::closure_entry(ORG, "C09");
+    assert_eq!(env.push_closure(OPS_KEY, "amy@x.com", &[&join], &[]).await, 200);
+    assert!(env.can_read(&amy, &deal_room.episode_id).await);
+    assert!(!env.can_read(&ben, &deal_room.episode_id).await, "a push to Amy reaches only Amy");
+
+    // A service key, or a user's token, can't push membership: Ben's attempt changes nothing.
+    assert_eq!(env.push_closure(APP_KEY, "ben@x.com", &[&join], &[]).await, 401);
+    assert_eq!(env.push_closure(&ben, "ben@x.com", &[&join], &[]).await, 401);
+    assert!(!env.can_read(&ben, &deal_room.episode_id).await);
+
+    // She leaves it: access goes at once, no re-minting, no re-indexing.
+    assert_eq!(env.push_closure(OPS_KEY, "amy@x.com", &[], &[&join]).await, 200);
+    assert!(!env.can_read(&amy, &deal_room.episode_id).await);
+    assert!(env.can_read(&amy, &general.episode_id).await);
+
+    // Acme's call arrives again from its source with Amy's team revoked: the newest ACL wins.
+    assert!(env.can_read(&amy, &acme_call.episode_id).await);
+    let revoked = Episode::new("call", b"acme call: champion is leaving", &["group:o1.acct.acme-execs"]);
+    assert_eq!(revoked.episode_id, acme_call.episode_id);
+    env.store.commit(&Scope::Org, "writer", &[revoked], &[]).await.unwrap();
+    env.eventually(&amy, &acme_call.episode_id, false).await;
+    let exec = jwt("eve@x.com", &[ORG, "o1.acct.acme-execs"], ORG, 3600);
+    assert!(env.can_read(&exec, &acme_call.episode_id).await);
+
+    // The service key reads as its own groups: the org, nothing private.
+    assert_eq!(
+        env.readable(APP_KEY, &[&general.episode_id, &deal_room.episode_id]).await,
+        [true, false]
+    );
+}
+
+/// An enterprise hierarchy: a VP's token carries 40 accounts, an IC's carries 2. Each reads exactly their
+/// own, and a Snowflake-style role grants only to someone who holds that role, not a group with its name.
+#[tokio::test]
+async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
+    let env = start().await;
+    let mut ids = vec![];
+    for a in 0..60 {
+        let ep = env
+            .ingest("call", &format!("account {a} call"), &[format!("group:o1.acct.a{a}")])
+            .await;
+        ids.push(ep.episode_id);
+    }
+    let role_ep = env
+        .ingest("report", "pipeline report", &["role:SALES".to_string()])
+        .await;
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    env.eventually(&jwt("vp@x.com", &["role:SALES"], ORG, 60), &role_ep.episode_id, true)
+        .await; // the server has caught up with the writes
+
+    let book: Vec<String> = (0..40).map(|a| format!("o1.acct.a{a}")).collect();
+    let mut vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
+    vp_groups.push("role:SALES");
+    let vp = jwt("vp@x.com", &vp_groups, ORG, 3600);
+    let ic = jwt("ic@x.com", &["o1.acct.a3", "o1.acct.a45"], ORG, 3600);
+
+    let seen = env.readable(&vp, &ids).await;
+    assert!(seen.iter().enumerate().all(|(a, s)| *s == (a < 40)), "{seen:?}");
+    let seen = env.readable(&ic, &ids).await;
+    assert!(seen.iter().enumerate().all(|(a, s)| *s == (a == 3 || a == 45)), "{seen:?}");
+
+    assert!(env.can_read(&vp, &role_ep.episode_id).await, "holds role:SALES");
+    let lookalike = jwt("mal@x.com", &["SALES"], ORG, 3600);
+    assert!(
+        !env.can_read(&lookalike, &role_ep.episode_id).await,
+        "a group named SALES is not the role"
+    );
+    // The same facts, read directly: the engine agrees with what the server showed.
+    let direct = env
+        .store
+        .read(&Scope::Org, &Principal::new("ic@x.com", &["o1.acct.a3", "o1.acct.a45"]), None)
+        .await
+        .unwrap();
+    assert_eq!(direct.len(), 2);
+}
+
+/// Source permissions are re-checked against the newest ACL: the engine, with no server, shows the same revocation.
+#[tokio::test]
+async fn revoking_a_reader_at_the_source_removes_their_facts() {
+    let env = start().await;
+    let (alice, bob) = (Principal::new("alice", &[]), Principal::new("bob", &[]));
+    let shared = env
+        .ingest("slack", "renewal moved to june", &["user:alice".into(), "user:bob".into()])
+        .await;
+    assert_eq!(env.store.read(&Scope::Org, &alice, None).await.unwrap().len(), 1);
+    assert_eq!(env.store.read(&Scope::Org, &bob, None).await.unwrap().len(), 1);
+
+    let revoked = Episode::new("slack", b"renewal moved to june", &["user:alice"]);
+    assert_eq!(revoked.episode_id, shared.episode_id);
+    env.store.commit(&Scope::Org, "writer", &[revoked], &[]).await.unwrap();
+    assert_eq!(env.store.read(&Scope::Org, &alice, None).await.unwrap().len(), 1);
+    assert!(
+        env.store.read(&Scope::Org, &bob, None).await.unwrap().is_empty(),
+        "revoked reader still sees the fact"
+    );
+}
+
+/// An IC searches a corpus mostly made of other people's accounts: the index is asked for the few episodes
+/// they may read, so every hit is theirs, they gain an account when their closure does, and lose a call the
+/// moment its source revokes them. Someone who may read nothing gets nothing.
+#[tokio::test]
+async fn an_ics_text_search_is_confined_to_what_they_may_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}/wh", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog).with_index_base(format!("{}/index", dir.path().display()));
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+
+    // 150 renewal calls across 30 accounts: 5 per account.
+    let calls: Vec<Episode> = (0..150)
+        .map(|n| {
+            Episode::new(
+                "call",
+                format!("renewal pricing call {n}: the champion on account {} wants a discount", n % 30).as_bytes(),
+                &[format!("group:o1.acct.a{}", n % 30).as_str()],
+            )
+        })
+        .collect();
+    store.commit(&scope, "writer", &calls, &[]).await.unwrap();
+    search::update(&store, &scope).await.unwrap();
+    passages::update(&store, &scope).await.unwrap();
+
+    let hits = |who: &Principal, limit: usize| {
+        let (store, scope) = (&store, &scope);
+        let who = who.clone();
+        async move {
+            let session = store.pin(scope, MAIN).await.unwrap();
+            let r = query::run_json(
+                store,
+                &session,
+                &who,
+                &json!({"find": "passages", "text": "renewal pricing discount", "limit": limit}),
+            )
+            .await
+            .unwrap();
+            r["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["snippet"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let on = |a: usize, got: &[String]| got.iter().all(|s| s.contains(&format!("account {a} ")));
+
+    let ic = Principal::new("ic@x.com", &["o1", "o1.acct.a3"]);
+    let got = hits(&ic, 20).await;
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert!(on(3, &got), "{got:?}");
+
+    // A second account joins their closure: ten episodes, both accounts, nothing else.
+    let ic = Principal::new("ic@x.com", &["o1", "o1.acct.a3", "o1.acct.a7"]);
+    let got = hits(&ic, 20).await;
+    assert_eq!(got.len(), 10, "{got:?}");
+    assert!(got.iter().all(|s| s.contains("account 3 ") || s.contains("account 7 ")), "{got:?}");
+
+    // Account 3's call 33 is re-ingested from its source readable by the execs only.
+    let revoked = Episode::new(
+        "call",
+        b"renewal pricing call 33: the champion on account 3 wants a discount",
+        &["group:o1.acct.a3-execs"],
+    );
+    assert_eq!(revoked.episode_id, calls[33].episode_id);
+    store.commit(&scope, "writer", &[revoked], &[]).await.unwrap();
+    search::update(&store, &scope).await.unwrap();
+    passages::update(&store, &scope).await.unwrap();
+    let got = hits(&ic, 20).await;
+    assert_eq!(got.len(), 9, "{got:?}");
+    assert!(!got.iter().any(|s| s.contains("call 33:")), "{got:?}");
+    let exec = Principal::new("eve@x.com", &["o1.acct.a3-execs"]);
+    assert_eq!(hits(&exec, 20).await.len(), 1);
+
+    // Nothing readable, nothing returned.
+    assert!(hits(&Principal::new("nobody", &[]), 20).await.is_empty());
+}
+
+/// A Slack channel goes private: the source's change feed tells the engine, and everyone who isn't a member
+/// loses the channel's whole history (and the facts it supports) on their next read, while other channels
+/// are untouched. Only an admin key can send the feed, and replaying it changes nothing.
+#[tokio::test]
+async fn a_channel_going_private_removes_its_history_from_non_members() {
+    let env = start().await;
+    let public = slack::episode_acl(ORG, "C05", false);
+    let history: Vec<Episode> = channel_history(&env, &public).await;
+    let other = env.ingest("slack:C06:9.9", "#c06: lunch is at noon", &public).await;
+    let amy = jwt("amy@x.com", &[ORG, &slack::closure_entry(ORG, "C05")], ORG, 3600);
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    for e in &history {
+        env.eventually(&ben, &e.episode_id, true).await;
+    }
+
+    let private = slack::episode_acl(ORG, "C05", true);
+    let feed = async |token: Option<&str>, body: Value| env.post("/acl", token, body).await;
+    let change = json!({"source_prefix": "slack:C05:", "acl": private});
+
+    // Only an admin key may send the feed; everything else is refused and changes nothing.
+    for token in [None, Some(APP_KEY), Some(ben.as_str())] {
+        assert_eq!(feed(token, change.clone()).await.0, 401, "{token:?}");
+    }
+    assert!(env.can_read(&ben, &history[0].episode_id).await);
+    // A malformed change is rejected whole.
+    for bad in [
+        json!({"acl": private}),
+        json!({"source_prefix": "slack:C05:", "source": "slack:C05:1.1", "acl": private}),
+        json!({"source_prefix": "", "acl": private}),
+        json!({"source_prefix": "slack:C05:", "acl": []}),
+        json!({"source_prefix": "slack:C05:", "acl": ["bogus"]}),
+        json!({"source_prefix": "slack:C05:"}),
+    ] {
+        assert_eq!(feed(Some(OPS_KEY), bad.clone()).await.0, 400, "{bad}");
+    }
+    assert!(env.can_read(&ben, &history[0].episode_id).await);
+
+    // The channel goes private: its three messages change, nothing else does.
+    let (status, body) = feed(Some(OPS_KEY), change.clone()).await;
+    assert_eq!((status, body["changed"].as_u64()), (200, Some(3)), "{body}");
+    for e in &history {
+        env.eventually(&ben, &e.episode_id, false).await;
+        assert!(env.can_read(&amy, &e.episode_id).await, "a member keeps their channel");
+    }
+    assert!(env.can_read(&ben, &other.episode_id).await, "another channel is untouched");
+    let ben_facts = env
+        .store
+        .read(&Scope::Org, &Principal::new("ben@x.com", &[ORG]), None)
+        .await
+        .unwrap();
+    assert_eq!(ben_facts.len(), 1, "only the other channel's fact is left for a non-member");
+
+    // Replaying the feed changes nothing; the text and sources survive the change.
+    let (_, body) = feed(Some(OPS_KEY), change).await;
+    assert_eq!(body["changed"].as_u64(), Some(0), "{body}");
+    let (_, one) = env
+        .post("/episode", Some(&amy), json!({"data": [[0, history[1].episode_id]]}))
+        .await;
+    assert!(one["data"][0][1].as_str().unwrap().contains("renewal"), "{one}");
+
+    // One episode can be named by id: it goes to a single user, and the member loses it.
+    let (_, body) = feed(
+        Some(OPS_KEY),
+        json!({"episode_id": history[2].episode_id, "acl": ["user:ben@x.com"]}),
+    )
+    .await;
+    assert_eq!(body["changed"].as_u64(), Some(1), "{body}");
+    env.eventually(&amy, &history[2].episode_id, false).await;
+    assert!(env.can_read(&ben, &history[2].episode_id).await);
+}
+
+/// The channel's three messages, one source each, readable by `acl`.
+async fn channel_history(env: &Env, acl: &[String]) -> Vec<Episode> {
+    let mut out = vec![];
+    for (i, text) in [
+        "#c05: renewal moved to june",
+        "#c05: legal wants a discount on the renewal",
+        "#c05: champion is leaving acme",
+    ]
+    .iter()
+    .enumerate()
+    {
+        out.push(env.ingest(&format!("slack:C05:1.{i}"), text, acl).await);
+    }
+    out
+}
+
+/// The feed acts on what is true now: changes sent back to back each see the last one (so a channel made
+/// private, then public, then private again ends private), an episode now sourced from another channel
+/// isn't swept up by its old channel's change, and the feed refuses the grants that would expose everything.
+#[tokio::test]
+async fn the_change_feed_acts_on_current_state_and_refuses_over_broad_grants() {
+    let env = start().await;
+    let public = slack::episode_acl(ORG, "C05", false);
+    let private = slack::episode_acl(ORG, "C05", true);
+    let msg = env.ingest("slack:C05:1.0", "#c05: renewal moved to june", &public).await;
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&ben, &msg.episode_id, true).await;
+
+    // private, public, private again, with no pause for the server to catch up in between.
+    for (acl, changed, readable) in [(&private, 1, false), (&public, 1, true), (&private, 1, false)] {
+        let (status, body) = env
+            .post("/acl", Some(OPS_KEY), json!({"source_prefix": "slack:C05:", "acl": acl}))
+            .await;
+        assert_eq!((status, body["changed"].as_u64()), (200, Some(changed)), "{body}");
+        env.eventually(&ben, &msg.episode_id, readable).await;
+    }
+
+    // The same text arrives again from channel C07 (a cross-post): that is now its source. C05's change
+    // doesn't touch it, and doesn't bring back C05 as its source.
+    let cross = Episode::new("slack:C07:2.0", b"#c05: renewal moved to june", &["group:o1"]);
+    assert_eq!(cross.episode_id, msg.episode_id);
+    env.store.commit(&Scope::Org, "writer", &[cross], &[]).await.unwrap();
+    env.eventually(&ben, &msg.episode_id, true).await;
+    let (_, body) = env
+        .post("/acl", Some(OPS_KEY), json!({"source_prefix": "slack:C05:", "acl": private}))
+        .await;
+    assert_eq!(body["changed"].as_u64(), Some(0), "{body}");
+    assert!(env.can_read(&ben, &msg.episode_id).await);
+
+    // Grants that would expose everything, or sweep up whole sources by accident, are refused.
+    for bad in [
+        json!({"source_prefix": "slack:C07:", "acl": ["*"]}),
+        json!({"source_prefix": "s", "acl": private}),
+    ] {
+        assert_eq!(env.post("/acl", Some(OPS_KEY), bad.clone()).await.0, 400, "{bad}");
+    }
+}
+
+/// A writer whose clock runs an hour ahead recorded the episode as public. The source then narrows it
+/// through the change feed: the narrowing still wins, though the public row looks newer than "now".
+#[tokio::test]
+async fn a_change_feed_narrowing_wins_over_a_writer_with_a_fast_clock() {
+    let env = start().await;
+    let hour = 3_600_000_000_i64;
+    let now = chrono::Utc::now().timestamp_micros();
+    let mut e = Episode::new("slack:C05:1.0", b"#c05: acme is leaving", &["group:o1"]);
+    e.recorded_at = Some(now + hour);
+    env.store
+        .commit(&Scope::Org, "fast-writer", std::slice::from_ref(&e), &[])
+        .await
+        .unwrap();
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&ben, &e.episode_id, true).await;
+
+    let (_, body) = env
+        .post(
+            "/acl",
+            Some(OPS_KEY),
+            json!({"source_prefix": "slack:C05:", "acl": slack::episode_acl(ORG, "C05", true)}),
+        )
+        .await;
+    assert_eq!(body["changed"].as_u64(), Some(1), "{body}");
+    env.eventually(&ben, &e.episode_id, false).await;
+}
+
+/// An account is deprovisioned: every request as that user is refused at once, whatever the casing the IdP
+/// uses, their group edits survive a re-enable, other users carry on, only an admin key can do it, an admin
+/// can't lock out their own key, and a restart doesn't let them back in.
+#[tokio::test]
+async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_restart() {
+    let file_dir = tempfile::tempdir().unwrap();
+    let file = file_dir.path().join("disabled.json");
+    let env = start_with(Some(file.clone())).await;
+    let general = env
+        .ingest("slack:C01:1.0", "#general: renewal is on track", &slack::episode_acl(ORG, "C01", false))
+        .await;
+    let private = env
+        .ingest("slack:C09:1.0", "#deal-room: legal wants a discount", &slack::episode_acl(ORG, "C09", true))
+        .await;
+    let (amy, amy_upper) = (jwt("amy@x.com", &[ORG], ORG, 3600), jwt("Amy@X.com", &[ORG], ORG, 3600));
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&amy, &general.episode_id, true).await;
+    let read = async |token: &str, id: &str| {
+        env.post("/episode", Some(token), json!({"data": [[0, id]]})).await
+    };
+    let join = slack::closure_entry(ORG, "C09");
+    assert_eq!(env.push_closure(OPS_KEY, "amy@x.com", &[&join], &[]).await, 200);
+    assert!(env.can_read(&amy, &private.episode_id).await);
+
+    // Nobody but an admin key can disable anyone.
+    let disable = async |token: &str, user: &str, on: bool| {
+        env.post("/closure", Some(token), json!({"user": user, "disabled": on})).await
+    };
+    for token in [APP_KEY, ben.as_str()] {
+        assert_eq!(disable(token, "amy@x.com", true).await.0, 401);
+    }
+    assert_eq!(read(&amy, &general.episode_id).await.0, 200);
+
+    // Disabled: her still-valid token, and the same address in another case, are refused straight away.
+    assert_eq!(disable(OPS_KEY, "amy@x.com", true).await.0, 200);
+    for token in [&amy, &amy_upper] {
+        assert_eq!(read(token, &general.episode_id).await.0, 401);
+    }
+    assert_eq!(read(&ben, &general.episode_id).await.0, 200, "others carry on");
+    // A service key's user can be disabled too; an admin can't lock out their own key.
+    assert_eq!(disable(OPS_KEY, "svc:app", true).await.0, 200);
+    assert_eq!(read(APP_KEY, &general.episode_id).await.0, 401);
+    assert_eq!(disable(OPS_KEY, "svc:ops", true).await.0, 401);
+    assert_eq!(disable(OPS_KEY, "svc:app", false).await.0, 200);
+    assert_eq!(read(APP_KEY, &general.episode_id).await.0, 200);
+
+    // A restart on the same file keeps her out without anyone telling it.
+    let again = start_with(Some(file.clone())).await;
+    let (status, _) = again
+        .post("/episode", Some(&amy), json!({"data": [[0, general.episode_id]]}))
+        .await;
+    assert_eq!(status, 401, "disabled users stay disabled across a restart");
+    let (status, _) = again
+        .post("/episode", Some(&ben), json!({"data": [[0, general.episode_id]]}))
+        .await;
+    assert_eq!(status, 200);
+
+    // Re-enabled, she is back with the channel she had joined: disabling didn't wipe her group edits.
+    assert_eq!(disable(OPS_KEY, "amy@x.com", false).await.0, 200);
+    assert!(env.can_read(&amy, &general.episode_id).await);
+    assert!(env.can_read(&amy, &private.episode_id).await);
+}
+
+/// A disabled-users file that can't be read stops the server starting: coming up without it would let
+/// disabled users back in.
+#[tokio::test]
+async fn a_server_wont_start_with_an_unreadable_disabled_users_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disabled.json");
+    std::fs::write(&file, "not json").unwrap();
+    let catalog = platform::local(&format!("file://{}/wh", dir.path().display()))
+        .await
+        .unwrap();
+    let started = serve_with(
+        free_port(),
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog),
+            token_auth: Some(token_auth()),
+            disabled_file: Some(file),
+        },
+    )
+    .await;
+    assert!(started.is_err(), "the server came up without its disabled users");
+}
