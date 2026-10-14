@@ -1492,13 +1492,9 @@ async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     Ok(c.user)
 }
 
-/// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
-/// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
-/// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
-/// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
-async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
-    let req: Value =
-        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+/// The episodes a source change names: exactly one of `episode_id`, `source` or `source_prefix`. Also
+/// returns which one and its value, for the log.
+fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)> {
     let named: Vec<(&str, &str)> = ["episode_id", "source", "source_prefix"]
         .into_iter()
         .filter_map(|k| Some((k, req[k].as_str()?)))
@@ -1520,6 +1516,35 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
         "source" => crate::AclTarget::Source(name.to_string()),
         _ => crate::AclTarget::SourcePrefix(name.to_string()),
     };
+    Ok((target, kind, name))
+}
+
+/// `/retract` (public port, an admin API key): the source deleted some records (a Slack message, a CRM
+/// record). Body: `{"source_prefix" | "source" | "episode_id": "..."}`. Every episode named is retracted,
+/// with every fact citing it, for every reader and at every time, from their next read; the same episode
+/// arriving again later (a late retry) stays retracted. Answers `{"retracted": n, "episode_ids": [...]}`;
+/// replaying a delete retracts nothing.
+async fn retract(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let (target, kind, name) = episode_target(&req)?;
+    let store = state.store.read().unwrap().clone();
+    let ids = store.retract_episodes(&state.scope, actor, &target).await?;
+    eprintln!(
+        "retract by {actor}: {kind} {name:?}: {} episodes",
+        ids.len()
+    );
+    Ok(json!({"retracted": ids.len(), "episode_ids": ids}))
+}
+
+/// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
+/// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
+/// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
+/// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
+async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let (target, kind, name) = episode_target(&req)?;
     let acl: Vec<String> = req["acl"]
         .as_array()
         .ok_or_else(|| BadRequest("acl is a list of entries".into()))?
@@ -1944,10 +1969,17 @@ async fn handle(
             json!({"error": "POST {op, path} to /browse"}),
         ));
     }
+    let retract_route = !internal && path == "/retract";
     if remember_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
             json!({"error": "POST {source, body, acl?} to /remember"}),
+        ));
+    }
+    if retract_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {source_prefix | source | episode_id} to /retract"}),
         ));
     }
     if ingest && req.method() != hyper::Method::POST {
@@ -1970,6 +2002,7 @@ async fn handle(
         && !ingest
         && !remember_route
         && !browse
+        && !retract_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2023,6 +2056,33 @@ async fn handle(
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "ingest failed"}),
+                    )
+                }
+            },
+        });
+    }
+    if retract_route {
+        let actor = match require_admin(&state, caller_token.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("retract refused: {e:#}");
+                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
+                return Ok(reply(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}),
+                ));
+            }
+        };
+        return Ok(match retract(&state, &actor, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match e.downcast_ref::<BadRequest>() {
+                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                None => {
+                    // Details stay in the log; the connector retries a 5xx.
+                    eprintln!("retract failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "retract failed"}),
                     )
                 }
             },

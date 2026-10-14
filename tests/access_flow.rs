@@ -634,6 +634,165 @@ async fn a_channel_going_private_removes_its_history_from_non_members() {
     assert!(env.can_read(&ben, &history[2].episode_id).await);
 }
 
+/// Every read path a member has over HTTP, as one string: fact search, facts at every time, passages and the
+/// episodes `ids` name.
+async fn everything_readable(env: &Env, token: &str, text: &str, ids: &[&str]) -> String {
+    let mut out = String::new();
+    for (path, body) in [
+        ("/search", json!({"calls": [[text, 50, -1, 400]]})),
+        (
+            "/query",
+            json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
+        ),
+        (
+            "/query",
+            json!({"calls": [[{"find": "passages", "text": text, "limit": 100}]]}),
+        ),
+        ("/episode", json!({"calls": ids})),
+    ] {
+        let (status, answer) = env.post(path, Some(token), body).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        out.push_str(&answer.to_string());
+    }
+    out
+}
+
+/// A Slack message is deleted at its source: the connector sends the delete, and the message and the fact it
+/// supports are gone for every reader, now and as of any earlier time, on every read path. A late retry of
+/// the message and a later ACL change don't bring it back, replaying the delete does nothing, a whole channel
+/// can go at once, and other channels are untouched. Only an admin key can send it.
+#[tokio::test]
+async fn a_message_deleted_at_its_source_is_gone_for_everyone_and_stays_gone() {
+    let env = start().await;
+    let public = slack::episode_acl(ORG, "C05", false);
+    let history = channel_history(&env, &public).await;
+    let other = env
+        .ingest("slack:C06:9.9", "#c06: lunch is at noon", &public)
+        .await;
+    let ids: Vec<&str> = history
+        .iter()
+        .chain([&other])
+        .map(|e| e.episode_id.as_str())
+        .collect();
+    let deleted = &history[1];
+    let text = "legal wants a discount on the renewal";
+    let amy = jwt(
+        "amy@x.com",
+        &[ORG, &slack::closure_entry(ORG, "C05")],
+        ORG,
+        3600,
+    );
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&ben, &other.episode_id, true).await;
+    for who in [&amy, &ben] {
+        assert!(
+            everything_readable(&env, who, text, &ids)
+                .await
+                .contains(text)
+        );
+    }
+    let before_delete = chrono::Utc::now().timestamp_micros();
+    let retract = async |token: Option<&str>, body: Value| env.post("/retract", token, body).await;
+    let one = json!({"source": deleted.source});
+
+    // Only an admin key may send it; everything else is refused and changes nothing.
+    for token in [None, Some(APP_KEY), Some(ben.as_str()), Some(amy.as_str())] {
+        assert_eq!(retract(token, one.clone()).await.0, 401, "{token:?}");
+    }
+    // A malformed delete is rejected whole.
+    for bad in [
+        json!({}),
+        json!({"source": "slack:C05:1.1", "episode_id": deleted.episode_id}),
+        json!({"source_prefix": "s"}),
+        json!({"source": ""}),
+    ] {
+        assert_eq!(retract(Some(OPS_KEY), bad.clone()).await.0, 400, "{bad}");
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(env.can_read(&ben, &deleted.episode_id).await);
+
+    // The message is deleted: it goes for everyone, member or not, on every read path.
+    let (status, body) = retract(Some(OPS_KEY), one.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["episode_ids"], json!([deleted.episode_id]), "{body}");
+    for who in [&amy, &ben] {
+        env.eventually(who, &deleted.episode_id, false).await;
+        let seen = everything_readable(&env, who, text, &ids).await;
+        assert!(!seen.contains(text), "{seen}");
+        assert!(
+            seen.contains("lunch is at noon"),
+            "other channels stay: {seen}"
+        );
+        assert!(
+            seen.contains("renewal moved to june"),
+            "the rest of the channel stays: {seen}"
+        );
+    }
+    // Gone at every time, not just now: the fact it supported was never true.
+    let reader = Principal::new("ben@x.com", &[ORG]);
+    for at in [None, Some(before_delete)] {
+        let facts = facts_once_caught_up(&env, &reader, at, 3).await;
+        assert!(facts.iter().all(|f| !f.value.contains(text)), "{facts:?}");
+    }
+
+    // Replaying the delete retracts nothing.
+    let (_, body) = retract(Some(OPS_KEY), one).await;
+    assert_eq!(body["retracted"].as_u64(), Some(0), "{body}");
+    // A late retry of the message, and the channel's next ACL change, don't bring it back.
+    env.ingest(
+        &deleted.source,
+        "#c05: legal wants a discount on the renewal",
+        &public,
+    )
+    .await;
+    let (_, body) = env
+        .post(
+            "/acl",
+            Some(OPS_KEY),
+            json!({"source_prefix": "slack:C05:", "acl": slack::episode_acl(ORG, "C05", true)}),
+        )
+        .await;
+    assert_eq!(
+        body["changed"].as_u64(),
+        Some(2),
+        "only the live messages change: {body}"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!env.can_read(&amy, &deleted.episode_id).await);
+    assert!(
+        !everything_readable(&env, &amy, text, &ids)
+            .await
+            .contains(text)
+    );
+
+    // The whole channel is deleted; the other channel stays.
+    let (_, body) = retract(Some(OPS_KEY), json!({"source_prefix": "slack:C05:"})).await;
+    assert_eq!(body["retracted"].as_u64(), Some(2), "{body}");
+    for e in &history {
+        env.eventually(&amy, &e.episode_id, false).await;
+    }
+    assert!(env.can_read(&ben, &other.episode_id).await);
+    let facts = facts_once_caught_up(&env, &reader, None, 1).await;
+    assert_eq!(facts[0].value, "#c06: lunch is at noon");
+}
+
+/// The facts `who` reads as of `at`, once this test's store has caught up to `n` of them (its snapshot cache
+/// is ~1 s stale after the server's writes).
+async fn facts_once_caught_up(env: &Env, who: &Principal, at: Option<i64>, n: usize) -> Vec<Fact> {
+    let t = Instant::now();
+    loop {
+        let facts = env.store.read(&Scope::Org, who, at).await.unwrap();
+        if facts.len() == n {
+            return facts;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "as of {at:?}: {facts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// The channel's three messages, one source each, readable by `acl`.
 async fn channel_history(env: &Env, acl: &[String]) -> Vec<Episode> {
     let mut out = vec![];

@@ -719,7 +719,10 @@ async fn export_facts(
     for b in rows.values().flat_map(|v| v.iter()) {
         for (commit, f) in crate::decode_facts(b, "source_episodes") {
             let shown = match reader {
-                None => vis.committed.contains(&commit),
+                None => {
+                    vis.committed.contains(&commit)
+                        && !f.source_episodes.iter().any(|e| vis.is_retracted(e))
+                }
                 Some(who) => vis.allows(&commit, &f, who, None),
             };
             if !shown {
@@ -766,6 +769,7 @@ async fn export_episodes(
         let (acl, about) = (strings(b, "acl"), optional_strings(b, "about"));
         for i in 0..b.num_rows() {
             if !vis.committed.contains(&commit[i])
+                || vis.is_retracted(&id[i])
                 || reader.is_some_and(|who| !vis.can_see_episode(&id[i], who))
             {
                 continue;

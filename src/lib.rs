@@ -65,6 +65,10 @@ const CLOSURES: &str = "fact_closures";
 /// Which episodes an extractor has read: one row per (episode, extractor), committed with the facts it
 /// produced, so an episode is extracted once per extractor and a crash can't leave facts without their row.
 const EXTRACTIONS: &str = "extractions";
+/// Episodes deleted at their source (a Slack message deleted, a record removed): one row per episode,
+/// committed through the ledger. A retracted episode is gone for every reader, at every time, with the
+/// facts that cite it; the rows stay until a purge rewrites the tables.
+const RETRACTIONS: &str = "episode_retractions";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
 const DIRECTORY: &str = "directory";
@@ -545,6 +549,8 @@ pub(crate) struct Vis {
     closures: HashMap<String, Vec<(i64, String)>>,
     /// Which committed episodes are versions of a document.
     documents: Documents,
+    /// Committed retracted episodes. They are left out of `acls` and `index`, so no reader sees them.
+    retracted: HashSet<String>,
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -591,6 +597,11 @@ impl Documents {
 }
 
 impl Vis {
+    /// Whether a committed retraction removed this episode.
+    pub(crate) fn is_retracted(&self, episode: &str) -> bool {
+        self.retracted.contains(episode)
+    }
+
     /// The version of `document` this reader sees at `at` (microseconds since the epoch; `None` is
     /// now): the newest they may read that occurred by then, as (occurred_at, episode id).
     pub(crate) fn version_at(
@@ -733,7 +744,7 @@ impl Vis {
 
 type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
-type CachedVis = ([Arc<Vec<RecordBatch>>; 5], Arc<Vis>);
+type CachedVis = ([Arc<Vec<RecordBatch>>; 6], Arc<Vis>);
 
 /// A read session pinned to one ledger state (spec D-9): every read through it sees exactly
 /// the commits (and episode ACLs) that were visible on its branch when it was pinned, however
@@ -1056,11 +1067,14 @@ impl Store {
         self.ensure_table(&ns, CLOSURES, closures_schema()?).await?;
         self.ensure_table(&ns, EXTRACTIONS, extractions_schema()?)
             .await?;
+        self.ensure_table(&ns, RETRACTIONS, retractions_schema()?)
+            .await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
             absent.remove(&format!("{ns}.{CLOSURES}"));
             absent.remove(&format!("{ns}.{EXTRACTIONS}"));
+            absent.remove(&format!("{ns}.{RETRACTIONS}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -1515,7 +1529,10 @@ impl Store {
             );
             let at = timestamps(b, "occurred_at");
             for i in 0..b.num_rows() {
-                if !vis.committed.contains(&commit[i]) || done.contains(&id[i]) {
+                if !vis.committed.contains(&commit[i])
+                    || done.contains(&id[i])
+                    || vis.is_retracted(&id[i])
+                {
                     continue;
                 }
                 let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
@@ -2760,12 +2777,13 @@ impl Store {
 
     pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
-        let (ledger, episodes, quotes, schemas, closures) = tokio::try_join!(
+        let (ledger, episodes, quotes, schemas, closures, retractions) = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
             self.rows(&ns, EPISODES),
             self.rows(&ns, QUOTES),
             self.side_rows(&ns, SCHEMAS),
-            self.side_rows(&ns, CLOSURES)
+            self.side_rows(&ns, CLOSURES),
+            self.side_rows(&ns, RETRACTIONS)
         )?;
         let stamp = [
             ledger.rows.clone(),
@@ -2773,6 +2791,7 @@ impl Store {
             quotes.rows.clone(),
             schemas.clone(),
             closures.clone(),
+            retractions.clone(),
         ];
         let key = (ns.clone(), branch.to_string());
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
@@ -2783,7 +2802,9 @@ impl Store {
         let branch = branch.to_string();
         let vis = tokio::task::spawn_blocking(move || {
             let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
-            let acls = Self::episode_acls(&episodes.rows, &committed);
+            let retracted = Self::retracted(&retractions, &committed);
+            let mut acls = Self::episode_acls(&episodes.rows, &committed);
+            acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
@@ -2857,6 +2878,7 @@ impl Store {
                 schema,
                 closures,
                 documents,
+                retracted,
             }))
         })
         .await??;
@@ -3090,28 +3112,16 @@ impl Store {
             .documents_under(prefix, who, at))
     }
 
-    /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
-    /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
-    /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
-    /// episodes (and the facts that cite them) on their next read. Returns how many episodes changed;
-    /// episodes already carrying exactly this ACL are left alone, so replaying a feed is harmless.
-    pub async fn change_acl(
-        &self,
-        scope: &Scope,
-        actor: &str,
-        target: &AclTarget,
-        acl: &[String],
-    ) -> Result<usize> {
-        anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
+    /// Each committed, unretracted episode's newest row on main (its current source, time, subjects and
+    /// ACL; no body), read fresh: a change sent right after another must see it, or it could skip an
+    /// episode that needs it. An older row that matches a target must not stand in for a newer one
+    /// that doesn't, so targets are matched against these.
+    async fn current_episodes(&self, scope: &Scope) -> Result<HashMap<String, Episode>> {
         let ns = scope.namespace();
-        // What is true now, not what a cached snapshot last saw: a change sent right after another must
-        // see it, or it could skip an episode that needs narrowing.
         self.invalidate(&ns, LEDGER);
         self.invalidate(&ns, EPISODES);
+        self.invalidate(&ns, RETRACTIONS);
         let vis = self.visibility(scope, MAIN).await?;
-        let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
-        // Each episode's newest committed row (its current source, time, subjects and ACL), whatever the
-        // target: an older row that matches must not stand in for a newer one that doesn't.
         let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id, source, have) = (
@@ -3128,7 +3138,8 @@ impl Store {
             );
             for i in 0..b.num_rows() {
                 let at = at[i].unwrap_or(i64::MIN);
-                if !vis.committed.contains(&commit[i]) {
+                // A retracted episode is gone: no ACL change brings it back.
+                if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
                     continue;
                 }
                 let row = Episode {
@@ -3158,9 +3169,27 @@ impl Store {
                 }
             }
         }
+        Ok(newest.into_iter().map(|(id, (_, e))| (id, e)).collect())
+    }
+
+    /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
+    /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
+    /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
+    /// episodes (and the facts that cite them) on their next read. Returns how many episodes changed;
+    /// episodes already carrying exactly this ACL are left alone, so replaying a feed is harmless.
+    pub async fn change_acl(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        target: &AclTarget,
+        acl: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
+        let ns = scope.namespace();
+        let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
+        let newest = self.current_episodes(scope).await?;
         let mut todo: Vec<Episode> = newest
             .into_values()
-            .map(|(_, e)| e)
             .filter(|e| target.matches(&e.episode_id, &e.source))
             .filter(|e| {
                 e.acl
@@ -3202,6 +3231,65 @@ impl Store {
             changed += eps.len();
         }
         Ok(changed)
+    }
+
+    /// The source deleted some records (a Slack message, a CRM record): retract every committed episode
+    /// `target` names, on main. A retracted episode is gone for every reader and at every time, and so is
+    /// every fact citing it (a fact is readable only if all its episodes are). It stays retracted: an
+    /// episode id names its source and text, so the same id arriving again is a late retry of what was
+    /// deleted, not new content. Returns the ids retracted, sorted; episodes already retracted are left
+    /// alone, so replaying a delete is harmless. The rows stay in the tables until a purge rewrites them.
+    pub async fn retract_episodes(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        target: &AclTarget,
+    ) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = self
+            .current_episodes(scope)
+            .await?
+            .into_values()
+            .filter(|e| target.matches(&e.episode_id, &e.source))
+            .map(|e| e.episode_id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        ids.sort();
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let commit_id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, RETRACTIONS).await?;
+        let n = ids.len();
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                (
+                    "commit_id",
+                    Arc::new(StringArray::from(vec![commit_id.as_str(); n])) as ArrayRef,
+                ),
+                (
+                    "episode_id",
+                    Arc::new(StringArray::from(
+                        ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                ),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, RETRACTIONS);
+        self.append_ledger(&commit_id, scope, MAIN, actor, &|l: &Ledger| {
+            Ok(l.heads(MAIN))
+        })
+        .await?;
+        self.visibility(scope, MAIN).await?;
+        Ok(ids)
     }
 
     /// Attach a supporting quote to every committed fact that has none: the sentence of a source
@@ -3354,6 +3442,20 @@ impl Store {
             }
         }
         latest_acls(rows)
+    }
+
+    /// The episodes a committed retraction names.
+    fn retracted(batches: &[RecordBatch], committed: &HashSet<String>) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for b in batches {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            for i in 0..b.num_rows() {
+                if committed.contains(&commit[i]) {
+                    out.insert(id[i].clone());
+                }
+            }
+        }
+        out
     }
 
     async fn table(&self, ns: &str, name: &str) -> Result<Table> {
@@ -3611,6 +3713,14 @@ fn closures_schema() -> Result<Schema> {
         ("commit_id", true, PrimitiveType::String),
         ("fact_id", true, PrimitiveType::String),
         ("valid_to", true, PrimitiveType::Timestamptz),
+        ("episode_id", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn retractions_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
         ("episode_id", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])

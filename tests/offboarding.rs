@@ -31,7 +31,7 @@ use memstore::audit::{Entry, Kind};
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::people::directory::Event;
 use memstore::server::{Options, serve_with};
-use memstore::{Episode, Fact, Scope, Store, platform};
+use memstore::{AclTarget, Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -381,6 +381,17 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .commit(&acme, "test", &[secret], &[secret_fact])
         .await
         .unwrap();
+    // An acme message, and a fact from it, that its source then deleted: in no export.
+    let deleted = Episode::new("slack:C9:1.0", b"xqdeleted owner note", &["group:acme"]);
+    let deleted_fact = Fact::new("deal:xqdeleted", "owner", "xqdeleted").from_episodes(&[&deleted]);
+    store
+        .commit(&acme, "test", &[deleted], &[deleted_fact])
+        .await
+        .unwrap();
+    store
+        .retract_episodes(&acme, "test", &AclTarget::Source("slack:C9:1.0".into()))
+        .await
+        .unwrap();
     let carol_team = remember(s, "?org=acme&team=a1", &carol, "xqcarolteam owner note").await;
     let carol_org = remember(s, "?org=acme", &carol, "xqcarolorg owner note").await;
     let bob_org = remember(s, "?org=acme", &bob, "xqbobkeeps owner note").await;
@@ -481,6 +492,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in globex_tags {
         assert!(!everything.contains(t), "globex's {t} exported with acme");
     }
+    assert!(
+        !everything.contains("xqdeleted"),
+        "a deleted message exported"
+    );
     assert!(
         !everything.contains(&a_key_sha) && !everything.contains("msk_"),
         "a key in the export"
