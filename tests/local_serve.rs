@@ -221,3 +221,72 @@ async fn a_search_during_the_first_index_build_reads_the_facts_directly() {
     let hits = search(port, "billing export owner").await;
     assert!(hits.contains("priya"), "mid-build search: {hits}");
 }
+
+/// An MCP `tools/call`'s text and whether it failed.
+async fn tool(port: u16, name: &str, args: Value) -> (String, bool) {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}});
+    let v: Value = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .json(&call)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r = &v["result"];
+    (
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        r["isError"].as_bool().unwrap_or(false),
+    )
+}
+
+#[tokio::test]
+async fn an_agent_remembers_on_a_laptop_and_reads_it_back_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let server = serve_local(dir.path(), port).await;
+
+    // Over MCP, as Claude Code calls it.
+    let (text, failed) = tool(
+        port,
+        "remember_memory",
+        json!({"source": "session:memstore", "body": "we chose closures over deletes for supersession"}),
+    )
+    .await;
+    assert!(
+        !failed && text.contains("remembered in org as episode"),
+        "{text}"
+    );
+    let by_mcp = text
+        .split("episode ")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Over plain HTTP, as a hook or a script does.
+    let res = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/remember"))
+        .json(&json!({"source": "hook:stop", "body": "session ended: G4 shipped"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let body: Value = res.json().await.unwrap();
+    let by_http = body["episode_id"].as_str().unwrap().to_string();
+
+    drop(server);
+    let port = free_port();
+    let _server = serve_local(dir.path(), port).await;
+    for (id, text) in [(&by_mcp, "closures over deletes"), (&by_http, "G4 shipped")] {
+        let (got, failed) = tool(port, "get_episode", json!({"episode_id": id})).await;
+        assert!(!failed && got.contains(text), "{id}: {got}");
+    }
+}

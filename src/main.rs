@@ -816,6 +816,7 @@ async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) ->
             index_base: Some(dir.join("index").display().to_string()),
             bind: Some("127.0.0.1".into()),
             loopback_only: true,
+            writes_here: true,
             ..Default::default()
         },
     )

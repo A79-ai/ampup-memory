@@ -39,6 +39,8 @@ const SERVICE_PRINCIPAL: &str = "service caller";
 struct State {
     /// See [`Options::loopback_only`].
     loopback_only: bool,
+    /// See [`Options::writes_here`].
+    writes_here: bool,
     store: RwLock<Arc<Store>>,
     scope: Scope,
     /// Every caller gets these groups (e.g. the app's audience); with Snowflake caller identity, also the
@@ -284,6 +286,10 @@ pub struct Options {
     /// localhost or [::1]), so a web page that rebinds its own domain to 127.0.0.1 can't reach a server
     /// that has no sign-in.
     pub loopback_only: bool,
+    /// `remember_memory` and `/remember` commit straight into the served scope, whatever it is (a single
+    /// person's own store: `serve --local`). Otherwise only an org's or team's memory the directory gave the
+    /// caller is written this way.
+    pub writes_here: bool,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -367,6 +373,7 @@ pub async fn serve_with(
     };
     let state = Arc::new(State {
         loopback_only: options.loopback_only,
+        writes_here: options.writes_here,
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
@@ -1768,6 +1775,13 @@ async fn handle(
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
     let ingest = !internal && path == "/ingest";
+    let remember_route = !internal && path == "/remember";
+    if remember_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {source, body, acl?} to /remember"}),
+        ));
+    }
     if ingest && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -1785,6 +1799,7 @@ async fn handle(
         && !admin
         && !team_csv
         && !ingest
+        && !remember_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2069,22 +2084,77 @@ async fn handle(
             ));
         }
     };
+    if remember_route {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_write() || writes == Writes::No {
+            let why = if via.may_write() {
+                format!("{scope} isn't written here: its memory comes from ingest")
+            } else {
+                format!("{} only reads: it is a reader key", who.user())
+            };
+            eprintln!("refused /remember for {}: {why}", who.user());
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if let Some((org, key)) = key_caller(&state, &via, &scope) {
+            state
+                .audit
+                .key_use(&org, &key, &scope.to_string(), "/remember", true);
+            count_key_use(&state, &via, &org).await;
+        }
+        let args: Value = match serde_json::from_slice(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "body is a JSON object: {source, body, acl?}"}),
+                ));
+            }
+        };
+        let store = state.store.read().unwrap().clone();
+        let done = match writes {
+            Writes::Inbox => remember(&state, &who, &args)
+                .await
+                .map(|m| json!({"queued": true, "message": m})),
+            _ => commit_remembered(&state, &store, &scope, &who, &args)
+                .await
+                .map(|(id, readers)| {
+                    json!({"episode_id": id, "scope": scope.to_string(), "readers": readers})
+                }),
+        };
+        return Ok(match done {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match e.downcast_ref::<ToolError>() {
+                Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                None => {
+                    eprintln!("remember failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "remember failed"}),
+                    )
+                }
+            },
+        });
+    }
     if path == "/mcp" {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
-        // Writes go to the inbox where there is one; otherwise straight into an org's or team's memory the
-        // directory gave the caller. The default org is the catalog's existing memory, whose episodes
-        // carry their sources' ACLs: it is written through ingest only.
-        let writes = if inbox_table().is_some() {
-            Writes::Inbox
-        } else if through_directory(&state, &via, sel_org.as_deref(), sel_team.as_deref())
-            && scope.org_name().is_some_and(|o| o != crate::DEFAULT_ORG)
-        {
-            Writes::Scope
-        } else {
-            Writes::No
-        };
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
         if let Some((org, key)) = key_caller(&state, &via, &scope)
             && let Some((path, write)) = tool_call(&body)
             && ((write && via.may_write() && writes != Writes::No) || (!write && via.may_read()))
@@ -3227,6 +3297,20 @@ async fn remember_here(
     who: &Principal,
     args: &Value,
 ) -> Result<String> {
+    let (id, readers) = commit_remembered(state, store, scope, who, args).await?;
+    Ok(format!(
+        "remembered in {scope} as episode {id}, visible to {readers}"
+    ))
+}
+
+/// Commit one remembered text into `scope` as an episode: its id, and who may read it.
+async fn commit_remembered(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<(String, String)> {
     let (source, body) = remember_args(args)?;
     let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
         Some(a) => remember_acl(&state.groups, who, Some(a))?,
@@ -3240,9 +3324,30 @@ async fn remember_here(
         ["*"] => format!("everyone who reads {scope}"),
         _ => acl.join(", "),
     };
-    Ok(format!(
-        "remembered in {scope} as episode {id}, visible to {readers}"
-    ))
+    Ok((id, readers))
+}
+
+/// Where `remember_memory` and `/remember` write for this caller. The inbox where there is one; else the served
+/// scope on a single person's store ([`Options::writes_here`]); else an org's or team's memory the directory gave
+/// the caller. The default org is the catalog's existing memory, whose episodes carry their sources' ACLs: it is
+/// written through ingest only.
+fn writes_for(
+    state: &State,
+    via: &SignIn,
+    scope: &Scope,
+    sel_org: Option<&str>,
+    sel_team: Option<&str>,
+) -> Writes {
+    if inbox_table().is_some() {
+        Writes::Inbox
+    } else if state.writes_here
+        || (through_directory(state, via, sel_org, sel_team)
+            && scope.org_name().is_some_and(|o| o != crate::DEFAULT_ORG))
+    {
+        Writes::Scope
+    } else {
+        Writes::No
+    }
 }
 
 /// `remember_memory`: one row into the BigQuery inbox, readable by `acl` (default: the deployment's audience).
