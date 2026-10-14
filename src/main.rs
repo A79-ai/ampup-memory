@@ -8,10 +8,21 @@ use memstore::{Episode, Fact, Principal, Scope, Store, corpus, platform, smoke};
 /// ledger.
 ///
 /// The catalog comes from MEMSTORE_PLATFORM (local | rest | gcp | snowflake | databricks; see the
-/// README). A scope is `org`, `team:<id>` or `user:<id>`. A reader is `user` or `user:group,...`.
+/// README). A scope is `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`. A reader
+/// is `user` or `user:group,...`.
+///
+/// People and orgs: `create-org`, `org init`, `create-team`, `invite`, `join`, `use`. Signed in to a
+/// server they go to it as you; otherwise (or with --direct) they reach the catalog as its owner.
+/// Contexts (server, org, team) live in ~/.memstore, like kubectl's.
 #[derive(Parser)]
 #[command(name = "memstore", version, propagate_version = true)]
 struct Cli {
+    /// Directory commands go to the catalog (as its owner) even when signed in to a server
+    #[arg(long, global = true)]
+    direct: bool,
+    /// Use this context for one command (also MEMSTORE_CONTEXT)
+    #[arg(long, global = true)]
+    context: Option<String>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -139,6 +150,8 @@ enum Cmd {
     /// Engine checks (spec M7)
     #[command(subcommand)]
     Check(CheckCmd),
+    #[command(flatten)]
+    People(memstore::cli::PeopleCmd),
 }
 
 #[derive(Subcommand)]
@@ -245,13 +258,16 @@ enum CheckCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(c) = &cli.context {
+        memstore::client::override_context(c);
+    }
     // Debug builds poll deep futures (nested query sub-queries over Lance scans) with large
     // frames; tokio's default 2 MiB worker stacks are too small for them.
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 << 20)
         .build()?
-        .block_on(Box::pin(run(cli.command)))
+        .block_on(Box::pin(run(cli.command, cli.direct)))
 }
 
 /// `user` or `user:group1,group2`.
@@ -261,9 +277,12 @@ fn principal(user: &str) -> Principal {
     Principal::new(user, &groups)
 }
 
-async fn run(cmd: Cmd) -> Result<()> {
+async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     // Commands that need no catalog.
     match &cmd {
+        Cmd::People(p) if !memstore::cli::needs_catalog(p, direct)? => {
+            return memstore::cli::run(p, None).await;
+        }
         Cmd::VerifyCorpus { dir } => {
             println!("{}", corpus::verify(dir)?);
             return Ok(());
@@ -490,6 +509,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             anyhow::ensure!(wrong == 0, "{wrong} gold questions answered wrong");
         }
         Cmd::Check(c) => println!("{}", check(c, catalog, &store).await?),
+        Cmd::People(p) => memstore::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }

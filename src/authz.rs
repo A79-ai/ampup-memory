@@ -327,10 +327,113 @@ impl JwtConfig {
     }
 }
 
+/// An identity provider's ID tokens (OpenID Connect): what people sign in with, through
+/// `memstore auth login` or an MCP client's OAuth flow. The provider's signing keys come from its
+/// discovery document and are re-read when a token names a key not seen yet (keys rotate).
+pub struct OidcConfig {
+    pub issuer: String,
+    /// The client ids tokens may be issued to (the CLI's, Claude's, ...).
+    pub audiences: Vec<String>,
+    jwks_uri: String,
+    keys: tokio::sync::RwLock<(Option<std::time::Instant>, jsonwebtoken::jwk::JwkSet)>,
+}
+
+/// The keys of an issuer are re-read at most this often, so unknown-key tokens can't hammer it.
+const JWKS_MIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl OidcConfig {
+    /// Reads `<issuer>/.well-known/openid-configuration`.
+    pub async fn discover(issuer: &str, audiences: Vec<String>) -> Result<Self> {
+        let issuer = issuer.trim_end_matches('/').to_string();
+        anyhow::ensure!(!audiences.is_empty(), "an OIDC issuer needs its client ids (MEMSTORE_OIDC_AUDIENCE)");
+        let doc: serde_json::Value = reqwest::Client::new()
+            .get(format!("{issuer}/.well-known/openid-configuration"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .context("OIDC discovery document")?;
+        let jwks_uri = doc["jwks_uri"]
+            .as_str()
+            .context("discovery document has no jwks_uri")?
+            .to_string();
+        Ok(OidcConfig {
+            issuer,
+            audiences,
+            jwks_uri,
+            keys: tokio::sync::RwLock::new((None, jsonwebtoken::jwk::JwkSet { keys: vec![] })),
+        })
+    }
+
+    /// Whether `token` claims to come from this issuer (unverified: picks the checker, nothing more).
+    pub fn claims_issuer(&self, token: &str) -> bool {
+        jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+            .ok()
+            .and_then(|t| t.claims["iss"].as_str().map(|i| i.trim_end_matches('/') == self.issuer))
+            .unwrap_or(false)
+    }
+
+    async fn key(&self, kid: &str) -> Result<jsonwebtoken::DecodingKey> {
+        {
+            let k = self.keys.read().await;
+            if let Some(j) = k.1.find(kid) {
+                return Ok(jsonwebtoken::DecodingKey::from_jwk(j)?);
+            }
+            if k.0.is_some_and(|at| at.elapsed() < JWKS_MIN_REFRESH) {
+                anyhow::bail!("unknown signing key {kid}");
+            }
+        }
+        let set: jsonwebtoken::jwk::JwkSet = reqwest::Client::new()
+            .get(&self.jwks_uri)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .context("issuer's signing keys")?;
+        let mut k = self.keys.write().await;
+        *k = (Some(std::time::Instant::now()), set);
+        let j = k.1.find(kid).with_context(|| format!("unknown signing key {kid}"))?;
+        Ok(jsonwebtoken::DecodingKey::from_jwk(j)?)
+    }
+
+    /// The user an ID token proves: its verified email (or its subject, when it carries no email).
+    /// Signature, issuer, audience and expiry are checked; only asymmetric algorithms are accepted.
+    pub async fn verify(&self, token: &str) -> Result<String> {
+        use jsonwebtoken::Algorithm::*;
+        let header = jsonwebtoken::decode_header(token).context("invalid token")?;
+        anyhow::ensure!(
+            matches!(header.alg, RS256 | RS384 | RS512 | ES256 | ES384 | PS256 | EdDSA),
+            "token signed with {:?}, not an identity provider's key",
+            header.alg
+        );
+        let key = self.key(header.kid.as_deref().unwrap_or_default()).await?;
+        let mut v = jsonwebtoken::Validation::new(header.alg);
+        v.set_issuer(&[&self.issuer, &format!("{}/", self.issuer)]);
+        v.set_audience(&self.audiences);
+        v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        let c = jsonwebtoken::decode::<serde_json::Value>(token, &key, &v)
+            .context("invalid token")?
+            .claims;
+        match c["email"].as_str().filter(|e| !e.is_empty()) {
+            Some(email) => {
+                anyhow::ensure!(
+                    c["email_verified"] != false && c["email_verified"] != "false",
+                    "the token's email is not verified"
+                );
+                Ok(email.to_lowercase())
+            }
+            None => Ok(c["sub"].as_str().unwrap_or_default().to_string()),
+        }
+    }
+}
+
 /// API keys and signed tokens: how a caller proves who they are.
 pub struct TokenAuth {
     keys: Vec<ApiKeyRow>,
     jwt: Option<JwtConfig>,
+    oidc: Option<OidcConfig>,
 }
 
 /// API keys start with this, so a bearer is told from a JWT without trying both.
@@ -342,10 +445,6 @@ impl TokenAuth {
             Some(j) => serde_json::from_str(j).context("MEMSTORE_API_KEYS")?,
             None => vec![],
         };
-        anyhow::ensure!(
-            !keys.is_empty() || jwt.is_some(),
-            "token auth needs MEMSTORE_API_KEYS or a JWT key"
-        );
         let mut seen = HashSet::new();
         for k in &keys {
             anyhow::ensure!(
@@ -355,7 +454,27 @@ impl TokenAuth {
             );
             anyhow::ensure!(seen.insert(&k.id), "duplicate api key id {}", k.id);
         }
-        Ok(TokenAuth { keys, jwt })
+        Ok(TokenAuth {
+            keys,
+            jwt,
+            oidc: None,
+        })
+    }
+
+    /// Also accept people's ID tokens from an identity provider.
+    pub fn with_oidc(mut self, oidc: OidcConfig) -> Self {
+        self.oidc = Some(oidc);
+        self
+    }
+
+    /// Whether any caller could authenticate.
+    pub fn has_credentials(&self) -> bool {
+        !self.keys.is_empty() || self.jwt.is_some() || self.oidc.is_some()
+    }
+
+    /// The identity provider people sign in with, if any.
+    pub fn oidc(&self) -> Option<&OidcConfig> {
+        self.oidc.as_ref()
     }
 
     /// A key's caller, if `token` is one of ours.
@@ -390,6 +509,18 @@ impl TokenAuth {
             .ok_or_else(|| anyhow::anyhow!("signed tokens aren't accepted here"))?;
         let (user, groups) = jwt.verify(token)?;
         Ok((user, groups, false))
+    }
+
+    /// [`Self::authenticate`], also accepting an identity provider's ID tokens (their callers hold no
+    /// groups of their own: what they may read comes from the scope they select).
+    pub async fn authenticate_any(&self, token: &str) -> Result<(String, Vec<String>, bool)> {
+        if let Some(o) = &self.oidc
+            && !token.starts_with(KEY_PREFIX)
+            && o.claims_issuer(token)
+        {
+            return Ok((o.verify(token).await?, vec![], false));
+        }
+        self.authenticate(token)
     }
 }
 

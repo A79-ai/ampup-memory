@@ -66,6 +66,7 @@ async fn start_with(disabled_file: Option<std::path::PathBuf>) -> Env {
             catalog: Some(catalog),
             token_auth: Some(token_auth()),
             disabled_file,
+            directory_only: false,
         },
     ));
     let http = reqwest::Client::new();
@@ -635,6 +636,7 @@ async fn a_server_wont_start_with_an_unreadable_disabled_users_file() {
             catalog: Some(catalog),
             token_auth: Some(token_auth()),
             disabled_file: Some(file),
+            directory_only: false,
         },
     )
     .await;
