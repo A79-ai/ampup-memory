@@ -1386,3 +1386,225 @@ async fn lookalike_emails_and_odd_group_names_from_an_idp_grant_nothing() {
         "an IdP group can't be a held role"
     );
 }
+
+/// One episode as a connector sends it to `/ingest`.
+fn wire(source: &str, body: &str, acl: &[&str]) -> Value {
+    json!({"source": source, "occurred_at": 1_760_000_000_000_000i64, "acl": acl,
+           "about": ["deal:42"], "index_text": true, "body": body})
+}
+
+#[tokio::test]
+async fn a_connector_writes_episodes_that_readers_see_by_their_acl() {
+    let env = start().await;
+    let (status, body) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [
+                wire("hubspot:deal:42", "Acme renewal: contract sent", &["group:o1.acct.acme"]),
+                wire("granola:note:1", "Amy's notes: Acme wants 3 years", &["user:amy@x.com"]),
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["committed"], 2);
+    let ids: Vec<String> = body["episode_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+
+    // Readers see exactly what the source's ACL lets them.
+    let amy = jwt("amy@x.com", &[ORG, "o1.acct.acme"], ORG, 3600);
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&amy, &ids[0], true).await;
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    assert_eq!(env.readable(&amy, &id_refs).await, vec![true, true]);
+    assert_eq!(env.readable(&ben, &id_refs).await, vec![false, false]);
+
+    // A retried batch commits the same episodes: same ids, nothing new for readers.
+    let (status, again) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [wire("hubspot:deal:42", "Acme renewal: contract sent", &["group:o1.acct.acme"])]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["episode_ids"][0], ids[0].as_str());
+}
+
+#[tokio::test]
+async fn only_an_admin_key_can_write_and_a_refused_write_leaves_nothing() {
+    let env = start().await;
+    let ep = json!({"episodes": [wire("evil:1", "planted fact", &["group:o1"])]});
+    let planted = Episode::sourced("evil:1", b"planted fact", &[]).episode_id;
+    let member = jwt("amy@x.com", &[ORG], ORG, 3600);
+    for (why, token) in [
+        ("no token", None),
+        ("unknown key", Some("msk_not_a_real_key")),
+        ("a non-admin service key", Some(APP_KEY)),
+        ("a user's token", Some(member.as_str())),
+    ] {
+        let (status, _) = env.post("/ingest", token, ep.clone()).await;
+        assert_eq!(status, 401, "{why}");
+    }
+    // A write that did land would be readable by the org within a few seconds.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!env.can_read(&member, &planted).await);
+}
+
+#[tokio::test]
+async fn ingest_refuses_batches_that_would_widen_or_smuggle_access() {
+    let env = start().await;
+    let refused = [
+        (
+            "readable by everyone",
+            json!({"episodes": [wire("s:1", "b", &["*"])]}),
+        ),
+        (
+            "readable by nobody",
+            json!({"episodes": [wire("s:1", "b", &[])]}),
+        ),
+        (
+            "a second entry smuggled in by a comma",
+            json!({"episodes": [wire("s:1", "b", &["group:o1,*"])]}),
+        ),
+        (
+            "an entry the engine doesn't know",
+            json!({"episodes": [wire("s:1", "b", &["team:o1"])]}),
+        ),
+        (
+            "no body",
+            json!({"episodes": [wire("s:1", "", &["group:o1"])]}),
+        ),
+        (
+            "no time",
+            json!({"episodes": [{"source": "s:1", "body": "b", "acl": ["group:o1"]}]}),
+        ),
+        ("empty", json!({"episodes": []})),
+        (
+            "too many",
+            json!({"episodes": vec![wire("s:1", "b", &["group:o1"]); 501]}),
+        ),
+        ("not a list", json!({"episodes": "nope"})),
+    ];
+    for (why, body) in refused {
+        let (status, reply) = env.post("/ingest", Some(OPS_KEY), body).await;
+        assert_eq!(status, 400, "{why}: {reply}");
+    }
+    // One bad episode refuses the whole batch: the good one beside it isn't committed either.
+    let good = Episode::sourced("s:good", b"good", &[]).episode_id;
+    let (status, _) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [wire("s:good", "good", &["group:o1"]), wire("s:bad", "bad", &["*"])]}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !env.can_read(&jwt("amy@x.com", &[ORG], ORG, 3600), &good)
+            .await
+    );
+
+    let res = env
+        .http
+        .get(format!("http://127.0.0.1:{}/ingest", env.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 405);
+}
+
+#[tokio::test]
+async fn the_same_text_from_another_source_cannot_take_over_an_episodes_acl() {
+    let env = start().await;
+    // A private DM, written the way the app's writer does (body-only id)...
+    let dm = env
+        .ingest("slack", "ok, ship it", &["user:amy@x.com".to_string()])
+        .await;
+    // ...then a connector ingests a public record with the very same text, readable by the whole org.
+    let (status, body) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [
+                wire("github:A79-ai/ampup-memory#15", "ok, ship it", &["group:o1"]),
+                wire("slack:C01:1.0", "ok, ship it", &["group:o1.slack.C01"]),
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let ids: Vec<&str> = body["episode_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_ne!(ids[0], ids[1], "one id per source");
+    assert!(!ids.contains(&dm.episode_id.as_str()));
+
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&ben, ids[0], true).await;
+    // The org sees the public record; the DM stays Amy's alone, and the channel's stays the channel's.
+    assert_eq!(
+        env.readable(&ben, &[ids[0], ids[1], &dm.episode_id]).await,
+        vec![true, false, false]
+    );
+    let amy = jwt("amy@x.com", &[ORG], ORG, 3600);
+    assert!(env.can_read(&amy, &dm.episode_id).await);
+}
+
+#[tokio::test]
+async fn the_first_ingest_into_a_fresh_deployment_creates_its_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    // Nothing has created the scope: the deployment is brand new.
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth()),
+            ..Default::default()
+        },
+    ));
+    let env = Env {
+        port,
+        store: Store::new(catalog),
+        http: reqwest::Client::new(),
+        _dir: dir,
+    };
+    let up = Instant::now();
+    while env
+        .http
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .is_err()
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, body) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [wire("hubspot:deal:1", "first record", &["group:o1"])]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let id = body["episode_ids"][0].as_str().unwrap().to_string();
+    env.eventually(&jwt("amy@x.com", &[ORG], ORG, 3600), &id, true)
+        .await;
+}

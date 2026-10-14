@@ -68,13 +68,13 @@ pub enum PeopleCmd {
     /// Deprecated (admin keys aside): API keys in a keys file, read at server start. Use `apikey`
     #[command(subcommand)]
     Keys(KeysCmd),
-    /// Disable or re-enable a user on a running server
+    /// Disable or re-enable a user on a running server; forget a user (delete what they wrote)
     #[command(subcommand)]
     Users(UsersCmd),
     /// Change episodes' ACLs on a running server
     #[command(subcommand)]
     Acl(AclCmd),
-    /// Orgs: init, list, show, delete, sync members from an IdP export
+    /// Orgs: init, list, show, delete, export, sync members from an IdP export
     #[command(subcommand)]
     Org(OrgCmd),
     /// Teams in an org (--org, else the context's org)
@@ -148,8 +148,23 @@ pub enum OrgCmd {
     List,
     /// An org's teams, members and memory profile
     Show { org: Option<String> },
-    /// Delete an org from the directory (its memory stays in the catalog)
-    Delete { org: String },
+    /// Delete an org and all its memory, for good (the operator only): its keys and identity provider
+    /// stop working, its members lose it, and its and its teams' tables, episode bodies and search
+    /// indexes are deleted from storage. Run it again to finish a delete that stopped halfway
+    Delete {
+        org: String,
+        /// The org's name again: there is no undo
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Write the org's memory (its own and each team's) to a directory: facts, entities and episodes
+    /// as JSON lines, one directory per scope (org admins, or the operator). No keys or secrets
+    Export {
+        org: String,
+        /// Where to write it (created if missing; files there with the same names are replaced)
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Make the org's members, roles and teams match an IdP export (JSON or CSV `user,role,team;team`)
     Sync {
         file: PathBuf,
@@ -316,6 +331,15 @@ pub enum UsersCmd {
         user: String,
         #[arg(long, env = "MEMSTORE_ADMIN_KEY", hide_env_values = true)]
         key: String,
+    },
+    /// Forget a person: remove them from the org and its teams, and delete what they wrote there
+    /// (their remember_memory episodes, with the facts citing them) from storage, leaving a tombstone in
+    /// the directory. An org's admins forget in their own org; the operator in any, or every org when
+    /// --org is left out
+    Forget {
+        user: String,
+        #[arg(long)]
+        org: Option<String>,
     },
 }
 
@@ -610,6 +634,7 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
             | PeopleCmd::Member(_)
             | PeopleCmd::Apikey(_)
             | PeopleCmd::Audit { .. }
+            | PeopleCmd::Users(UsersCmd::Forget { .. })
     ) || matches!(cmd, PeopleCmd::Auth(a) if a.changes_directory());
     Ok(directory && (direct || !signed_in()?))
 }
@@ -714,9 +739,27 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             )
             .await?;
         }
-        PeopleCmd::Org(OrgCmd::Delete { org }) => {
-            to.change(Change::DeleteOrg { org: org.clone() }, false)
-                .await?;
+        PeopleCmd::Org(OrgCmd::Delete { org, confirm }) => {
+            let change = Change::DeleteOrg {
+                org: org.clone(),
+                confirm: confirm.clone(),
+            };
+            to.change(change, false).await?;
+        }
+        PeopleCmd::Org(OrgCmd::Export { org, out }) => export(&to, org, out).await?,
+        PeopleCmd::Users(UsersCmd::Forget { user, org }) => {
+            let v = match to.store {
+                Some(store) => {
+                    crate::offboard::forget_user(store, &owner(), user, org.as_deref()).await?
+                }
+                None => {
+                    let body = json!({"op": "forget_user", "user": user, "org": org});
+                    client::call("POST", "/admin", Some(body)).await?
+                }
+            };
+            for c in strings(&v["changes"]) {
+                println!("{c}");
+            }
         }
         PeopleCmd::Org(OrgCmd::Sync {
             file,
@@ -1153,10 +1196,51 @@ async fn admin_post(url: &str, path: &str, key: &str, body: Value) -> Result<Str
     Ok(text)
 }
 
+/// `memstore org export`: the files the catalog (or the server) gives, written under `out`.
+async fn export(to: &Target<'_>, org: &str, out: &std::path::Path) -> Result<()> {
+    let files: Vec<(String, Vec<Value>)> = match to.store {
+        Some(store) => crate::offboard::export_org(store, &owner(), None, org).await?,
+        None => {
+            let body = json!({"op": "export_org", "org": org});
+            let v = client::call("POST", "/admin", Some(body)).await?;
+            v["files"]
+                .as_object()
+                .context("the server sent no files")?
+                .iter()
+                .map(|(p, rows)| (p.clone(), rows.as_array().cloned().unwrap_or_default()))
+                .collect()
+        }
+    };
+    for (path, rows) in &files {
+        // Paths come from the server: only plain relative ones, inside `out`.
+        let rel = std::path::Path::new(path);
+        let plain = rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        anyhow::ensure!(
+            plain,
+            "refusing to write {path:?}: not a plain relative path"
+        );
+        let dest = out.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut text = String::new();
+        for r in rows {
+            text.push_str(&serde_json::to_string(r)?);
+            text.push('\n');
+        }
+        std::fs::write(&dest, text).with_context(|| dest.display().to_string())?;
+        println!("{}\t{} rows", dest.display(), rows.len());
+    }
+    Ok(())
+}
+
 async fn users(cmd: &UsersCmd) -> Result<()> {
     let (url, user, key, disabled) = match cmd {
         UsersCmd::Disable { url, user, key } => (url, user, key, true),
         UsersCmd::Enable { url, user, key } => (url, user, key, false),
+        UsersCmd::Forget { .. } => unreachable!("forget goes to the directory"),
     };
     admin_post(
         url,

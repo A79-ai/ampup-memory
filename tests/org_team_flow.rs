@@ -718,7 +718,10 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
         .await
         .unwrap();
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
-    let dir = directory::Directory::load(&env.store).await.unwrap();
+    // A fresh store: `env.store` may still hold the directory from before the server wrote it.
+    let dir = directory::Directory::load(&Store::new(env.catalog.clone()))
+        .await
+        .unwrap();
     assert!(dir.is_admin("gina@globex.com", &Default::default(), "globex"));
 }
 
@@ -1409,7 +1412,10 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     // `identity check`'s look at the directory flags it, and says how to fix it; initech's sealed secret
     // opens with the key. (In-process: the test's local catalog lives in this process's memory.)
     rows_with("legacy-plain-secret").await;
-    let dir = directory::Directory::load(&env.store).await.unwrap();
+    // A fresh store: `env.store` may still hold the directory from before the server wrote it.
+    let dir = directory::Directory::load(&Store::new(env.catalog.clone()))
+        .await
+        .unwrap();
     let key = auth::secret::SecretKey::parse(KEY).unwrap();
     let checks = memstore::server::directory_secrets_check(&dir, Some(&key), &|_| None);
     let text: String = checks
@@ -1506,7 +1512,10 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     assert!(!m.to_string().contains(KEY), "{m}");
     // And the directory check flags it.
     rows_with("sneaky-cli").await;
-    let dir = directory::Directory::load(&env.store).await.unwrap();
+    // A fresh store: `env.store` may still hold the directory from before the server wrote it.
+    let dir = directory::Directory::load(&Store::new(env.catalog.clone()))
+        .await
+        .unwrap();
     let lookup = |n: &str| {
         server_env
             .iter()
@@ -1983,6 +1992,44 @@ async fn an_ingest_key_only_writes_and_every_agent_write_is_bounded_and_signed()
             .contains("nora@initech.com is not a member of org globex"),
         "{body}"
     );
+
+    // `POST /remember` is the same write without JSON-RPC (hooks, scripts), held to the same rules.
+    let note = json!({"source": "ci:build-10", "body": "build 10 of the billing service shipped"});
+    let (status, body) = post(s, "/remember", &writer, note.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["scope"], "org:globex", "{body}");
+    let id = body["episode_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        source_of(s, &writer, &id).await,
+        "mcp:remember_memory:key:globex/ci:ci:build-10"
+    );
+    let (status, body) = post(s, "/remember", &reader, note.clone()).await;
+    assert_eq!(status, 403, "a reader key: {body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("only reads"),
+        "{body}"
+    );
+    let (status, body) = post(s, "/remember?org=globex", nora_token.trim(), note.clone()).await;
+    assert_eq!(status, 403, "not a member: {body}");
+    let wider = json!({"source": "ci", "body": "b", "acl": ["group:globex.exec"]});
+    let (status, body) = post(s, "/remember", &writer, wider).await;
+    assert_eq!(status, 400, "sharing beyond what it holds: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("you can't share with"),
+        "{body}"
+    );
+    let (status, _) = post(s, "/remember", &writer, json!({"source": "ci"})).await;
+    assert_eq!(status, 400, "no body");
+    let res = reqwest::Client::new()
+        .get(format!("{s}/remember"))
+        .bearer_auth(&writer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 405);
 }
 
 /// The `apikey list` line for key `name`.

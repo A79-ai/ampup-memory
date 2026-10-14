@@ -305,6 +305,12 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         Some(f) => covered(f).await?,
         None => HashSet::new(),
     };
+    // `files` is written last, so without it the first build is still under way: `open` may exist with
+    // no full-text index yet. Nothing is trusted from the parts until it lands; the facts are read directly.
+    let (open, closed) = match files {
+        Some(_) => (open, closed),
+        None => (None, None),
+    };
     Ok(OpenIndex {
         checked: std::time::Instant::now(),
         files_version: files.as_ref().map(|f| f.version().version),
@@ -1282,4 +1288,37 @@ pub(crate) async fn key_lookup(
         }
     }
     Ok(out)
+}
+
+/// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every
+/// layout and embedding model), and forget this process's open handles and cached vectors. Indexes are
+/// derived data: the next `update` rebuilds them from the tables. Used when memory is deleted for good
+/// (`memstore org delete`, `memstore users forget`), since a Lance dataset keeps deleted rows in older
+/// versions until it is compacted and cleaned up.
+pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
+    anyhow::ensure!(
+        !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
+        "bad namespace {ns:?}"
+    );
+    let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
+    let prefix = format!("{dir}/");
+    OPEN.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
+    passages::forget_open(&prefix);
+    TAIL_CACHE.lock().unwrap().clear();
+    let local = dir.strip_prefix("file://").unwrap_or(&dir);
+    if !local.contains("://") {
+        return match std::fs::remove_dir_all(local) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("delete index {local}"))
+            }
+            _ => Ok(()),
+        };
+    }
+    let (os, path) = lance::io::ObjectStore::from_uri(&dir).await?;
+    match os.remove_dir_all(path).await {
+        Err(e) if !e.to_string().to_lowercase().contains("not found") => {
+            Err(e).with_context(|| format!("delete index {dir}"))
+        }
+        _ => Ok(()),
+    }
 }

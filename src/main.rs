@@ -121,17 +121,30 @@ enum Cmd {
     SearchBatch { input: PathBuf, output: PathBuf },
     /// Read service: POST /query, /search, /episode and /mcp
     Serve {
+        #[arg(default_value = "org")]
         scope: String,
         #[arg(default_value_t = 8080)]
         port: u16,
         /// Groups every caller reads as when the service does not identify callers
         groups: Option<String>,
+        /// Run on this machine with no cloud and no Docker: tables, index and catalog under DIR
+        /// (default ~/.memstore), one caller, MCP at /mcp, bound to 127.0.0.1
+        #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "~/.memstore")]
+        local: Option<String>,
     },
     /// Expire all but the last `keep` Iceberg snapshots of a scope's tables
     Maintain {
         scope: String,
         #[arg(default_value_t = 10)]
         keep: usize,
+    },
+    /// Read episodes no extractor run has read yet and commit the facts found (MEMSTORE_EXTRACT picks the model)
+    Extract {
+        #[arg(default_value = "org")]
+        scope: String,
+        /// Most episodes to read in this run
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
     },
     /// Fill missing fact quotes from their source episodes
     BackfillQuotes {
@@ -281,6 +294,16 @@ fn principal(user: &str) -> Principal {
 async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     // Commands that need no catalog.
     match &cmd {
+        // Brings its own: everything under one directory.
+        Cmd::Serve {
+            scope,
+            port,
+            groups,
+            local: Some(dir),
+        } => {
+            let groups = groups.as_deref().map_or(vec![], memstore::split_list);
+            return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
+        }
         Cmd::People(p) if !memstore::people::cli::needs_catalog(p, direct)? => {
             return memstore::people::cli::run(p, None).await;
         }
@@ -453,8 +476,13 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope,
             port,
             groups,
+            local,
         } => {
             let groups = groups.map_or(vec![], |g| memstore::split_list(&g));
+            anyhow::ensure!(
+                local.is_none(),
+                "--local is served before a catalog is opened"
+            );
             memstore::server::serve(port, Scope::parse(&scope)?, groups).await?;
         }
         Cmd::SearchBatch { input, output } => search_batch(&store, &input, &output).await?,
@@ -483,6 +511,21 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 );
             }
             println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
+        }
+        Cmd::Extract { scope, limit } => {
+            let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
+                anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)")
+            })?;
+            let scope = Scope::parse(&scope)?;
+            store.ensure_scope(&scope).await?;
+            let r = memstore::extract::run(&store, &scope, &ex, limit).await?;
+            println!(
+                "{}: read {} episodes, {} facts, {} failed (retried next run)",
+                ex.id(),
+                r.episodes,
+                r.facts,
+                r.failed
+            );
         }
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
@@ -757,4 +800,48 @@ async fn search_batch(
         )?;
     }
     Ok(())
+}
+
+/// `memstore serve --local [DIR]`: everything under one directory on this machine. The one caller reads as
+/// the groups given, else `local`; memories shared with `group:local` (or `*`) are theirs.
+async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
+    let dir = match dir.strip_prefix("~/") {
+        Some(rest) => std::path::PathBuf::from(std::env::var("HOME")?).join(rest),
+        None => std::path::PathBuf::from(dir),
+    };
+    // Every request reads as the one local caller, with no sign-in: never reachable from another machine.
+    // The bind is fixed below whatever the environment says; a different one asked for is a mistake to report.
+    if let Ok(bind) = std::env::var("MEMSTORE_SERVE_BIND") {
+        anyhow::ensure!(
+            bind == "127.0.0.1",
+            "--local serves without sign-in, so it binds to 127.0.0.1 only (MEMSTORE_SERVE_BIND={bind})"
+        );
+    }
+    let catalog = memstore::platform::local_dir(&dir).await?;
+    let groups = if groups.is_empty() {
+        vec!["local".to_string()]
+    } else {
+        groups
+    };
+    eprintln!(
+        "memstore: serving {} from {} on http://127.0.0.1:{port}/mcp (as group:{})",
+        scope.namespace(),
+        dir.display(),
+        groups.join(", group:")
+    );
+    memstore::server::serve_with(
+        port,
+        scope,
+        groups,
+        memstore::server::Options {
+            catalog: Some(catalog),
+            identity: Some("fixed".into()),
+            index_base: Some(dir.join("index").display().to_string()),
+            bind: Some("127.0.0.1".into()),
+            loopback_only: true,
+            writes_here: true,
+            ..Default::default()
+        },
+    )
+    .await
 }
