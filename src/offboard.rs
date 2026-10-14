@@ -461,10 +461,13 @@ pub async fn forget_user(
         None => return Err(refused("say which org: --org <org>".into())),
     };
     for o in &orgs {
-        if crate::check_name("org", o).is_err() || !dir.orgs.contains_key(o) {
-            return Err(refused(format!("no org {o}")));
+        if crate::check_name("org", o).is_err() {
+            return Err(refused(format!("invalid org name {o:?}")));
         }
         may_manage(&dir, actor, o, &format!("forget {user}"))?;
+        if !dir.orgs.contains_key(o) {
+            return Err(refused(format!("no org {o}")));
+        }
     }
     let me = actor.user.clone();
     let mut changes = vec![];
@@ -520,10 +523,11 @@ pub async fn export_org(store: &Store, actor: &Actor, org: &str) -> Result<Vec<E
         return Err(refused(format!("invalid org name {org:?}")));
     }
     let dir = Directory::load(store).await?;
+    // Rights first: whether an org exists is no business of someone who may not manage it.
+    may_manage(&dir, actor, org, "export memory")?;
     let Some(o) = dir.orgs.get(org) else {
         return Err(refused(format!("no org {org}")));
     };
-    may_manage(&dir, actor, org, "export memory")?;
     // An org's admins manage its teams' membership, so a team's memory is no secret from them here.
     let mut scopes = vec![("org".to_string(), Scope::org(org)?)];
     for t in o.teams.keys() {

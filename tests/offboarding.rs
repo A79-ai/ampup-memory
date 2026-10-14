@@ -494,6 +494,18 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert_eq!(status, 403, "{req} should be refused: {body}");
         assert!(!body.contains("xq"), "{body}");
     }
+    // An org that doesn't exist is refused the same way as another's: no probing for org names.
+    for req in [
+        json!({"op": "export_org", "org": "nosuchorg"}),
+        json!({"op": "forget_user", "user": "carol@acme.com", "org": "nosuchorg"}),
+    ] {
+        let (status, body) = admin_as(s, &alice, req.clone()).await;
+        assert_eq!(status, 403, "{req} should be refused: {body}");
+        assert!(
+            body.contains("only its admins may") && !body.contains("no org"),
+            "{req} tells whether the org exists: {body}"
+        );
+    }
     // Globex's admin forgetting in globex finds nothing of an acme member's there, and touches no acme memory.
     let (status, body) = admin_as(
         s,
