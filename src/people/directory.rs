@@ -17,6 +17,10 @@
 //! decide team membership (`memstore auth map-group`), and verified emails at the org's domains join it
 //! without an invite (`memstore auth domain add`). Who someone is a member of is therefore worked out per
 //! sign-in: [`Directory::access`].
+//!
+//! Service accounts (`memstore apikey create`) are API keys an org's admins create for CI and other
+//! non-people. Only a key's sha256 is stored. A key reads its org's memory, or only its team's, never
+//! more, and writes there only if its role is `writer`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,14 +38,15 @@ pub struct Event {
     pub actor: String,
     /// `org.create`, `org.delete`, `team.create`, `team.delete`, `member.add` (or a role change),
     /// `member.remove`, `team.add` (a member joins a team), `team.remove`, `org.profile`, `auth.provider`,
-    /// `domain.add`, `domain.remove`, `group.map`, `group.unmap`.
+    /// `domain.add`, `domain.remove`, `group.map`, `group.unmap`, `key.create`, `key.revoke`.
     pub op: String,
     pub org: String,
     pub team: Option<String>,
     pub user: Option<String>,
     pub role: Option<String>,
     /// `org.profile`: the org's memory profile, JSON. `auth.provider`: its identity provider, JSON (none:
-    /// removed). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group.
+    /// removed). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group. `key.create`:
+    /// the key, JSON ([`KeyDetail`]). `key.revoke`: the key's name.
     pub detail: Option<String>,
 }
 
@@ -125,6 +130,28 @@ impl Event {
                 "group {} no longer joins {org}/{team}",
                 self.detail.as_deref().unwrap_or("")
             ),
+            "key.create" => match self
+                .detail
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
+            {
+                Some(k) => format!(
+                    "create {} key {} for {}{}",
+                    k.role.as_str(),
+                    k.name,
+                    k.team
+                        .as_deref()
+                        .map_or(org.clone(), |t| format!("{org}/{t}")),
+                    k.expires_at
+                        .map(|t| format!(", expiring at {t} (seconds since epoch)"))
+                        .unwrap_or_default()
+                ),
+                None => format!("create a key for {org}"),
+            },
+            "key.revoke" => format!(
+                "revoke key {} of {org}",
+                self.detail.as_deref().unwrap_or("")
+            ),
             other => format!("{other} {org} {team} {user}"),
         }
     }
@@ -174,9 +201,66 @@ pub struct Org {
     /// The org provider's groups, each with the teams its members are in.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub groups: BTreeMap<String, BTreeSet<String>>,
+    /// Its service accounts' live keys, by name (revoked ones are gone).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, ServiceKey>,
     /// People an admin removed: a domain or a group doesn't bring them back (an invite does).
     #[serde(skip)]
     removed: BTreeSet<String>,
+}
+
+/// What a service key may do in its scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyRole {
+    #[default]
+    Reader,
+    /// Also writes (`remember_memory`).
+    Writer,
+}
+
+impl KeyRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyRole::Reader => "reader",
+            KeyRole::Writer => "writer",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "reader" => Ok(KeyRole::Reader),
+            "writer" => Ok(KeyRole::Writer),
+            _ => anyhow::bail!("a key's role is reader or writer, got {s:?}"),
+        }
+    }
+}
+
+/// A service account's key, as the directory holds it. Shown without its hash.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ServiceKey {
+    /// Reads (and writes) this team only; none: the org's own memory.
+    pub team: Option<String>,
+    pub role: KeyRole,
+    /// When it stops working, in seconds since the epoch.
+    pub expires_at: Option<i64>,
+    pub created_by: String,
+    /// µs since the epoch, like every event's time.
+    pub created_at: i64,
+    /// sha256 of the key, hex: what a bearer is matched against. Never shown.
+    #[serde(skip)]
+    pub sha256: String,
+}
+
+/// A `key.create` event's detail.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeyDetail {
+    pub name: String,
+    pub sha256: String,
+    pub team: Option<String>,
+    pub role: KeyRole,
+    pub expires_at: Option<i64>,
+    pub created_by: String,
 }
 
 /// An org's own identity provider.
@@ -233,6 +317,15 @@ pub struct SignIn {
     pub groups: Vec<String>,
     /// Their provider said their email is verified (what joining by domain rests on).
     pub verified_email: bool,
+    /// Signed in with an org's service key: it holds its own scope and nothing else.
+    pub key: Option<crate::auth::OrgKey>,
+}
+
+impl SignIn {
+    /// Whether this caller may write memory: anyone but a reader key.
+    pub fn may_write(&self) -> bool {
+        self.key.as_ref().is_none_or(|k| k.writer)
+    }
 }
 
 /// What someone holds in one org.
@@ -329,6 +422,8 @@ impl Directory {
                 }
                 ("team.delete", Some(t), _) => {
                     org.teams.remove(t);
+                    // A team made again later is a new team: its old keys don't come back with it.
+                    org.keys.retain(|_, k| k.team.as_deref() != Some(t));
                 }
                 ("member.add", _, Some(u)) => {
                     let role = e.role.as_deref().and_then(|r| Role::parse(r).ok());
@@ -389,6 +484,30 @@ impl Directory {
                         }
                     }
                 }
+                ("key.create", _, _) => {
+                    if let Some(k) = e
+                        .detail
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
+                    {
+                        org.keys.insert(
+                            k.name,
+                            ServiceKey {
+                                team: k.team,
+                                role: k.role,
+                                expires_at: k.expires_at,
+                                created_by: k.created_by,
+                                created_at: e.at,
+                                sha256: k.sha256,
+                            },
+                        );
+                    }
+                }
+                ("key.revoke", _, _) => {
+                    if let Some(name) = &e.detail {
+                        org.keys.remove(name);
+                    }
+                }
                 _ => {} // a change from a newer engine: ignored
             }
         }
@@ -411,6 +530,27 @@ impl Directory {
     pub fn access(&self, user: &str, via: &SignIn) -> BTreeMap<String, Access> {
         let user = user_id(user);
         let mut out = BTreeMap::new();
+        if let Some(k) = &via.key {
+            // A key holds its own scope only, and only while the directory still has it (a server's
+            // cache of keys may be a few seconds behind; this read is not).
+            let Some(org) = self.orgs.get(&k.org) else {
+                return out;
+            };
+            if org.keys.get(&k.name).is_none_or(|s| s.sha256 != k.sha256) {
+                return out;
+            }
+            let teams = match &k.team {
+                Some(t) if org.teams.contains_key(t) => BTreeSet::from([t.clone()]),
+                Some(_) => return out,
+                None => BTreeSet::new(),
+            };
+            let access = Access {
+                role: Role::Member,
+                teams,
+            };
+            out.insert(k.org.clone(), access);
+            return out;
+        }
         for (name, org) in &self.orgs {
             if !self.vouched(name, via) {
                 continue;
@@ -482,7 +622,8 @@ impl Directory {
     /// The memory `user` gets for a selection: the team's scope when `team` is given, else the org's.
     /// With no org named, the one org they belong to (several: they must choose). Refused unless they
     /// are a member of that org and, for a team, of that team: org admins included, since a team is
-    /// isolated from the rest of its org.
+    /// isolated from the rest of its org. A service key that selects nothing gets its own scope; a
+    /// team's key never gets its org's.
     pub fn resolve(
         &self,
         user: &str,
@@ -490,6 +631,10 @@ impl Directory {
         org: Option<&str>,
         team: Option<&str>,
     ) -> Result<Scope> {
+        let (org, team) = match &via.key {
+            Some(k) if org.is_none() && team.is_none() => (Some(k.org.as_str()), k.team.as_deref()),
+            _ => (org, team),
+        };
         let user = user_id(user);
         let access = self.access(&user, via);
         let org = match org {
@@ -507,7 +652,7 @@ impl Directory {
             },
         };
         let Some(a) = access.get(&org) else {
-            if self.orgs.contains_key(&org) && !self.vouched(&org, via) {
+            if self.orgs.contains_key(&org) && !self.vouched(&org, via) && via.key.is_none() {
                 anyhow::bail!(
                     "org {org} takes sign-ins through its own identity provider only: memstore auth login (with org {org} selected)"
                 );
@@ -515,7 +660,12 @@ impl Directory {
             anyhow::bail!("{user} is not a member of org {org}");
         };
         match team {
-            None => Scope::org(&org),
+            None => {
+                if let Some(t) = via.key.as_ref().and_then(|k| k.team.as_ref()) {
+                    anyhow::bail!("{user} reads team {org}/{t} only");
+                }
+                Scope::org(&org)
+            }
             Some(t) => {
                 anyhow::ensure!(
                     a.teams.contains(t),
@@ -636,6 +786,22 @@ pub enum Change {
         group: String,
         team: String,
     },
+    /// A service account's key (`memstore apikey create`). The CLI makes the key; only its sha256
+    /// comes here.
+    CreateKey {
+        org: String,
+        name: String,
+        team: Option<String>,
+        #[serde(default)]
+        role: KeyRole,
+        /// Seconds since the epoch.
+        expires_at: Option<i64>,
+        sha256: String,
+    },
+    RevokeKey {
+        org: String,
+        name: String,
+    },
 }
 
 impl Change {
@@ -657,7 +823,9 @@ impl Change {
             | Change::AddDomain { org, .. }
             | Change::RemoveDomain { org, .. }
             | Change::MapGroup { org, .. }
-            | Change::UnmapGroup { org, .. } => org,
+            | Change::UnmapGroup { org, .. }
+            | Change::CreateKey { org, .. }
+            | Change::RevokeKey { org, .. } => org,
         }
     }
 }
@@ -924,6 +1092,63 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 refuse!("group {group} isn't mapped to {org_name}/{team}");
             }
             vec![ev("group.unmap").team(team).detail(group.trim())]
+        }
+        Change::CreateKey {
+            name,
+            team,
+            role,
+            expires_at,
+            sha256,
+            ..
+        } => {
+            if check_name("key", name).is_err() {
+                refuse!(
+                    "invalid key name {name:?}: use lower-case letters, digits and single underscores"
+                );
+            }
+            if org.keys.contains_key(name) {
+                refuse!("org {org_name} already has a key {name} (revoke it first)");
+            }
+            if let Some(t) = team {
+                has_team(t)?;
+            }
+            let sha256 = sha256.to_ascii_lowercase();
+            if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                refuse!("a key's sha256 is 64 hex characters");
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs() as i64;
+            if expires_at.is_some_and(|t| t <= now) {
+                refuse!("the key would already have expired");
+            }
+            // One key, one service account: a bearer must name exactly one.
+            if dir
+                .orgs
+                .values()
+                .flat_map(|o| o.keys.values())
+                .any(|k| k.sha256 == sha256)
+            {
+                refuse!("that key is already in use");
+            }
+            let detail = KeyDetail {
+                name: name.clone(),
+                sha256,
+                team: team.clone(),
+                role: *role,
+                expires_at: *expires_at,
+                created_by: user_id(me),
+            };
+            let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
+            e.team = team.clone();
+            e.role = Some(role.as_str().into());
+            vec![e]
+        }
+        Change::RevokeKey { name, .. } => {
+            if !org.keys.contains_key(name) {
+                refuse!("org {org_name} has no key {name}");
+            }
+            vec![ev("key.revoke").detail(name)]
         }
         Change::Sync {
             members,
