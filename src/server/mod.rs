@@ -49,7 +49,9 @@ struct State {
     /// connection's service account (`MEMSTORE_BIGQUERY_CALLER`) instead runs as the request's `sessionUser`, the
     /// user whose query called the remote function.
     /// Unset: one fixed principal with `groups`, as before.
-    identity: Identity,
+    /// Several, comma-separated (`snowflake,token`): the first whose credential a request carries decides,
+    /// and a credential that source refuses is refused, never tried on the next.
+    sources: Vec<Identity>,
     fn_secret: Option<String>,
     /// Google identity: whether Cloud Run IAM was last confirmed to verify callers (checked at start and on each
     /// refresh); until it is, signature-stripped tokens are refused.
@@ -75,19 +77,27 @@ struct State {
     directory_only: bool,
     /// Scopes callers have selected, kept indexed alongside `scope`.
     served: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
-    /// Orgs' identity providers as last read from the directory, and when.
-    providers: std::sync::Mutex<Option<(std::time::Instant, Vec<auth::OrgProvider>)>>,
+    /// Orgs' identity providers and service keys as last read from the directory, and when.
+    providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
 }
 
-/// Orgs' providers are re-read from the directory at most this often (and after a change made here): a
-/// stream of tokens from unknown issuers doesn't turn into a stream of catalog reads.
+/// What the directory says about signing in: orgs' identity providers and their service keys.
+#[derive(Clone, Default)]
+struct DirectoryAuth {
+    providers: Vec<auth::OrgProvider>,
+    keys: Vec<auth::OrgKey>,
+}
+
+/// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
+/// here): a stream of tokens from unknown issuers, or of unknown keys, doesn't turn into a stream of
+/// catalog reads. So a key revoked through another server stops working here within this long.
 const PROVIDERS_TTL: Duration = Duration::from_secs(5);
 
 impl State {
     /// Audiences a signature-intact Google token may be minted for: `MEMSTORE_ID_AUDIENCE` plus this service's URLs.
     fn audiences(&self) -> Vec<String> {
-        let mut a = match &self.identity {
-            Identity::Google { audiences, .. } => audiences.clone(),
+        let mut a = match self.google() {
+            Some(Identity::Google { audiences, .. }) => audiences.clone(),
             _ => vec![],
         };
         a.extend(self.service_urls.read().unwrap().iter().cloned());
@@ -95,6 +105,7 @@ impl State {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Identity {
     Fixed,
     Snowflake,
@@ -103,7 +114,7 @@ enum Identity {
     /// rows of `{id, sha256, user, groups, admin}`); JWTs are checked with `MEMSTORE_JWT_SECRET` (HS256)
     /// or `MEMSTORE_JWT_PUBLIC_KEY` (RS256) against `MEMSTORE_JWT_ISSUER`, `MEMSTORE_JWT_AUDIENCE` and
     /// the deployment's `MEMSTORE_ORG`.
-    Token(Box<auth::TokenAuth>),
+    Token(auth::TokenAuth),
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
@@ -125,6 +136,8 @@ pub struct Options {
     pub directory_only: bool,
     /// A pilot team's csv (`MEMSTORE_TEAM_CSV` otherwise): each person's closure comes from it.
     pub team_csv: Option<std::path::PathBuf>,
+    /// The caller-identity sources, as `MEMSTORE_CALLER_IDENTITY` names them (that variable otherwise).
+    pub identity: Option<String>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -143,30 +156,17 @@ pub async fn serve_with(
         None => platform::catalog_from_env().await?,
     });
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
-    let identity = match std::env::var("MEMSTORE_CALLER_IDENTITY").as_deref() {
-        _ if options.token_auth.is_some() => Identity::Token(Box::new(options.token_auth.unwrap())),
-        Ok("snowflake") => Identity::Snowflake,
-        Ok("google") => Identity::Google {
-            bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
-            // This service's URLs, comma-separated: intact tokens must be minted for one of them.
-            audiences: std::env::var("MEMSTORE_ID_AUDIENCE")
-                .unwrap_or_default()
-                .split(',')
-                .map(|a| a.trim().trim_end_matches('/').to_string())
-                .filter(|a| !a.is_empty())
-                .collect(),
-        },
-        Ok("token") => Identity::Token(Box::new(token_auth_from_env().await?)),
-        Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
-        Err(_) => Identity::Fixed,
-    };
+    let spec = options
+        .identity
+        .or_else(|| std::env::var("MEMSTORE_CALLER_IDENTITY").ok());
+    let sources = sources_from(spec.as_deref(), options.token_auth).await?;
     let disabled_file = options
         .disabled_file
         .or_else(|| std::env::var("MEMSTORE_DISABLED_FILE").ok().map(Into::into));
     let closures = match disabled_file {
         Some(path) => auth::ClosureStore::with_disabled_file(path)?,
         None => {
-            if matches!(identity, Identity::Token(_)) {
+            if sources.iter().any(|i| matches!(i, Identity::Token(_))) {
                 eprintln!(
                     "MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart"
                 );
@@ -189,7 +189,7 @@ pub async fn serve_with(
         );
         closures.set_team(team.closures().into_iter().collect());
     }
-    let snowflake_callers = matches!(identity, Identity::Snowflake);
+    let snowflake_callers = sources.iter().any(|i| matches!(i, Identity::Snowflake));
     let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
         .ok()
         .filter(|s| s.len() >= 16);
@@ -201,7 +201,7 @@ pub async fn serve_with(
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
-        identity,
+        sources,
         fn_secret,
         cloud_run_verifies: Default::default(),
         service_urls: Default::default(),
@@ -280,6 +280,7 @@ struct Authed {
 /// The principal for a request on the public port.
 async fn request_principal(
     state: &State,
+    source: &Identity,
     caller_token: Option<&str>,
     session_user: Option<&str>,
 ) -> Result<Authed> {
@@ -289,7 +290,7 @@ async fn request_principal(
         via: SignIn::default(),
         admin: false,
     };
-    if matches!(state.identity, Identity::Fixed) {
+    if matches!(source, Identity::Fixed) {
         return Ok(plain(Principal::new(SERVICE_PRINCIPAL, &groups)));
     }
     // Fail closed: no token, or a lookup that fails, is no access.
@@ -305,14 +306,14 @@ async fn request_principal(
     .collect();
     // Token identity is checked on every request (a signature check is cheap), so a JWT never outlives
     // its `exp` and a pushed closure change lands at once.
-    let cached = !matches!(state.identity, Identity::Token(_));
+    let cached = !matches!(source, Identity::Token(_));
     if cached
         && let Some((at, p)) = state.callers.lock().unwrap().get(&key)
         && at.elapsed() < CALLER_TTL
     {
         return Ok(plain(p.clone()));
     }
-    let p = match &state.identity {
+    let p = match source {
         Identity::Google { bigquery, .. } => {
             let (email, sub) = platform::google_caller(
                 token,
@@ -343,23 +344,29 @@ async fn request_principal(
             p
         }
         Identity::Token(auth) => {
-            // Orgs' own providers live in the directory: read it only for a token that may be theirs.
-            let providers = if auth.wants_org_providers(token) {
-                org_providers(state).await?
+            // Orgs' own providers and keys live in the directory: read it only for a token that may be
+            // theirs. A key the deployment's own keys don't know may be an org's.
+            let c = if token.starts_with(auth::KEY_PREFIX) && auth.key_caller(token).is_none() {
+                auth::org_key_caller(token, &directory_auth(state).await?.keys)?
             } else {
-                vec![]
+                let providers = if auth.wants_org_providers(token) {
+                    directory_auth(state).await?.providers
+                } else {
+                    vec![]
+                };
+                auth.authenticate_any(token, &providers).await?
             };
-            let c = auth.authenticate_any(token, &providers).await?;
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
             let via = SignIn {
                 person: c.person,
                 orgs: c.orgs,
                 groups: c.idp_groups,
                 verified_email: c.email_verified,
+                key: c.key,
             };
-            let who = if c.person {
-                // Anyone an identity provider knows can sign in: they hold nothing until the directory
-                // says so, not even the deployment's groups.
+            let who = if c.person || via.key.is_some() {
+                // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
+                // they hold nothing until the directory says so, not even the deployment's groups.
                 Principal::from_parts(c.user.clone(), state.closures.apply(&c.user, vec![]))
             } else {
                 token_principal(state, c.user, c.groups)
@@ -385,15 +392,30 @@ async fn request_principal(
     Ok(plain(p))
 }
 
-/// The identity providers orgs connected (`memstore auth setup`).
-async fn org_providers(state: &State) -> Result<Vec<auth::OrgProvider>> {
-    if let Some((at, p)) = &*state.providers.lock().unwrap()
+/// The identity providers orgs connected (`memstore auth setup`) and their service keys (`memstore
+/// apikey create`).
+async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
+    if let Some((at, d)) = &*state.providers.lock().unwrap()
         && at.elapsed() < PROVIDERS_TTL
     {
-        return Ok(p.clone());
+        return Ok(d.clone());
     }
     let store = state.store.read().unwrap().clone();
     let dir = crate::people::directory::Directory::load(&store).await?;
+    let keys = dir
+        .orgs
+        .iter()
+        .flat_map(|(org, o)| {
+            o.keys.iter().map(|(name, k)| auth::OrgKey {
+                org: org.clone(),
+                name: name.clone(),
+                team: k.team.clone(),
+                writer: k.role == crate::people::directory::KeyRole::Writer,
+                expires_at: k.expires_at,
+                sha256: k.sha256.clone(),
+            })
+        })
+        .collect();
     let providers: Vec<auth::OrgProvider> = dir
         .orgs
         .iter()
@@ -406,8 +428,9 @@ async fn org_providers(state: &State) -> Result<Vec<auth::OrgProvider>> {
             })
         })
         .collect();
-    *state.providers.lock().unwrap() = Some((std::time::Instant::now(), providers.clone()));
-    Ok(providers)
+    let d = DirectoryAuth { providers, keys };
+    *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
+    Ok(d)
 }
 
 /// `/acl_roles` (internal port; rows `[row, secret]`): the roles named in committed ACLs, for the app's wrapper
@@ -551,8 +574,27 @@ pub async fn identity_check() -> Vec<Check> {
         });
     };
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let mode = std::env::var("MEMSTORE_CALLER_IDENTITY").ok();
-    match mode.as_deref() {
+    let spec = std::env::var("MEMSTORE_CALLER_IDENTITY").ok();
+    let names: Vec<Option<&str>> = match spec.as_deref() {
+        None => vec![None],
+        Some(s) => s.split(',').map(str::trim).map(Some).collect(),
+    };
+    if names.len() > 1 {
+        check(
+            "order",
+            Ok(format!(
+                "{}: the first source whose credential a request carries decides",
+                names
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", then ")
+            )),
+        );
+    }
+    for mode in names {
+        match mode {
         None => check(
             "identity",
             Ok("fixed: MEMSTORE_CALLER_IDENTITY is unset, so every caller is one principal with the \
@@ -665,7 +707,119 @@ pub async fn identity_check() -> Vec<Check> {
             Err(anyhow::anyhow!("unknown MEMSTORE_CALLER_IDENTITY {other}")),
         ),
     }
+    }
     out
+}
+
+/// `MEMSTORE_CALLER_IDENTITY`: one source, or several comma-separated in the order they are tried (the
+/// platform's gateway for people, then `token` for service callers: `snowflake,token`, `google,token`).
+/// `token_auth` stands in for the `token` source's environment when given (tests, an embedder).
+async fn sources_from(
+    spec: Option<&str>,
+    token_auth: Option<auth::TokenAuth>,
+) -> Result<Vec<Identity>> {
+    let mut token_auth = token_auth;
+    let names: Vec<&str> = match spec {
+        None => vec![],
+        Some(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect(),
+    };
+    let mut sources = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        anyhow::ensure!(
+            !names[..i].contains(name),
+            "MEMSTORE_CALLER_IDENTITY names {name} twice"
+        );
+        sources.push(match *name {
+            "snowflake" => Identity::Snowflake,
+            "google" => Identity::Google {
+                bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
+                // This service's URLs, comma-separated: intact tokens must be minted for one of them.
+                audiences: std::env::var("MEMSTORE_ID_AUDIENCE")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|a| a.trim().trim_end_matches('/').to_string())
+                    .filter(|a| !a.is_empty())
+                    .collect(),
+            },
+            "token" => Identity::Token(match token_auth.take() {
+                Some(a) => a,
+                None => token_auth_from_env().await?,
+            }),
+            other => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
+        });
+    }
+    if let Some(a) = token_auth {
+        // Handed a token auth but not named: it is the token source, after any gateway named.
+        sources.push(Identity::Token(a));
+    }
+    if sources.is_empty() {
+        sources.push(Identity::Fixed);
+    }
+    Ok(sources)
+}
+
+impl State {
+    /// The source a request is identified by, with its credential: the first whose credential it carries.
+    /// A bearer goes to `token` when it is an API key or a JWT from one of `token`'s own issuers, else to
+    /// `google` when there is one; a request with no credential has no source and is refused.
+    fn pick(&self, headers: &hyper::HeaderMap) -> (Option<&Identity>, Option<String>) {
+        let bearer = headers
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()?.split_once(' '))
+            // Cloud Run lower-cases the scheme ("bearer").
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, t)| t.trim().to_string());
+        let snowflake = headers
+            .get("sf-context-current-user-token")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let google_too = self.google().is_some();
+        for src in &self.sources {
+            match src {
+                Identity::Fixed => return (Some(src), None),
+                Identity::Snowflake => {
+                    if snowflake.is_some() {
+                        return (Some(src), snowflake);
+                    }
+                }
+                Identity::Token(auth) => {
+                    if let Some(t) = &bearer
+                        && (!google_too || auth.issues(t))
+                    {
+                        return (Some(src), bearer);
+                    }
+                }
+                Identity::Google { .. } => {
+                    if bearer.is_some() {
+                        return (Some(src), bearer);
+                    }
+                }
+            }
+        }
+        (None, None)
+    }
+
+    fn token_auth(&self) -> Option<&auth::TokenAuth> {
+        self.sources.iter().find_map(|i| match i {
+            Identity::Token(a) => Some(a),
+            _ => None,
+        })
+    }
+
+    fn google(&self) -> Option<&Identity> {
+        self.sources
+            .iter()
+            .find(|i| matches!(i, Identity::Google { .. }))
+    }
+
+    /// No source identifies callers: every request is the one fixed principal.
+    fn fixed(&self) -> bool {
+        matches!(self.sources.as_slice(), [Identity::Fixed])
+    }
 }
 
 /// A request the caller can fix; its message goes back to them. Other failures are logged only.
@@ -685,7 +839,7 @@ const MIN_PREFIX: usize = 4;
 
 /// The caller must hold an admin API key (token identity only).
 async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
-    let Identity::Token(auth) = &state.identity else {
+    let Some(auth) = state.token_auth() else {
         anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
     };
     let c = auth
@@ -889,7 +1043,7 @@ async fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<
 }
 
 async fn refresh(state: &State) -> Result<()> {
-    if matches!(state.identity, Identity::Google { .. }) {
+    if state.google().is_some() {
         let (ok, urls) = platform::cloud_run_verifies_callers()
             .await
             .unwrap_or_else(|e| {
@@ -904,8 +1058,10 @@ async fn refresh(state: &State) -> Result<()> {
         state
             .cloud_run_verifies
             .store(ok, std::sync::atomic::Ordering::Relaxed);
-        let unknown = matches!(&state.identity, Identity::Google { bigquery: None, .. })
-            && state.learned_bigquery.read().unwrap().is_none();
+        let unknown = matches!(
+            state.google(),
+            Some(Identity::Google { bigquery: None, .. })
+        ) && state.learned_bigquery.read().unwrap().is_none();
         if let (true, true, Some(f)) = (ok, unknown, whoami_function()) {
             // BigQuery calls /whoami as its service agent, with the nonce; the handler collects who presented it.
             let nonce = uuid::Uuid::new_v4().to_string();
@@ -988,7 +1144,7 @@ async fn handle(
         );
     }
     // A refusal tells an MCP client where to sign in: the selected org's provider, if it has one.
-    let sign_in_here = matches!(state.identity, Identity::Token(_));
+    let sign_in_here = state.token_auth().is_some();
     let unauthorized = |msg: &str| {
         let mut r = reply(StatusCode::UNAUTHORIZED, json!({"error": msg}));
         if sign_in_here {
@@ -1032,7 +1188,7 @@ async fn handle(
     }
     // Setup asks this once, through a BigQuery remote function, to learn the subject id of BigQuery's service
     // agent (MEMSTORE_BIGQUERY_CALLER). It only tells a caller who it is.
-    if path == "/whoami" && matches!(state.identity, Identity::Google { .. }) {
+    if path == "/whoami" && state.google().is_some() {
         let token = req
             .headers()
             .get(hyper::header::AUTHORIZATION)
@@ -1111,20 +1267,7 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
-    let caller_token = match state.identity {
-        Identity::Google { .. } | Identity::Token(_) => req
-            .headers()
-            .get(hyper::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()?.split_once(' '))
-            // Cloud Run lower-cases the scheme ("bearer").
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, t)| t.trim().to_string()),
-        _ => req
-            .headers()
-            .get("sf-context-current-user-token")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from),
-    };
+    let (source, caller_token) = state.pick(req.headers());
     let max_body = if ingest { MAX_INGEST_BODY } else { MAX_BODY };
     if req
         .headers()
@@ -1233,7 +1376,18 @@ async fn handle(
         let session_user = serde_json::from_slice::<Value>(&body)
             .ok()
             .and_then(|v| v["sessionUser"].as_str().map(String::from));
-        match request_principal(&state, caller_token.as_deref(), session_user.as_deref()).await {
+        let Some(source) = source else {
+            eprintln!("refused {path} (header user {user}): no caller credential");
+            return Ok(unauthorized("unauthorized"));
+        };
+        match request_principal(
+            &state,
+            source,
+            caller_token.as_deref(),
+            session_user.as_deref(),
+        )
+        .await
+        {
             Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
@@ -1294,7 +1448,7 @@ async fn handle(
             StatusCode::OK,
             json!({"user": who.user(), "groups": who.groups(), "admin": superuser, "scope": scope,
                    "refused": refused, "memberships": memberships, "profile": profile,
-                   "signed_in_for": via.orgs, "provider_groups": via.groups}),
+                   "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key}),
         ));
     }
     let scope = match scope {
@@ -1311,7 +1465,20 @@ async fn handle(
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
-        return Ok(match mcp(&state, &scope, &who, &body).await {
+        // Writes go to the inbox where there is one; otherwise straight into an org's or team's memory the
+        // directory gave the caller. The default org is the catalog's existing memory, whose episodes
+        // carry their sources' ACLs: it is written through ingest only.
+        let writes = if inbox_table().is_some() {
+            Writes::Inbox
+        } else if through_directory(&state, &via, sel_org.as_deref(), sel_team.as_deref())
+            && scope.org_name().is_some_and(|o| o != crate::DEFAULT_ORG)
+        {
+            Writes::Scope
+        } else {
+            Writes::No
+        };
+        let writes = (writes, via.may_write());
+        return Ok(match mcp(&state, &scope, &who, writes, &body).await {
             Some(v) => reply(StatusCode::OK, v),
             None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
         });
@@ -1384,7 +1551,7 @@ fn selection(req: &Request<Incoming>) -> (Option<String>, Option<String>) {
 /// sign in with, plus the client id `memstore auth login` uses there. For an org with its own provider
 /// (`?org=`), that one. None when there is nowhere to sign in.
 async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Option<Value> {
-    let Identity::Token(auth) = &state.identity else {
+    let Some(auth) = state.token_auth() else {
         return None;
     };
     let meta =
@@ -1429,10 +1596,15 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
     ))
 }
 
+/// Whether a caller's memory is the directory's to decide (else they read the served scope).
+fn through_directory(state: &State, via: &SignIn, org: Option<&str>, team: Option<&str>) -> bool {
+    org.is_some() || team.is_some() || state.directory_only || via.person || via.key.is_some()
+}
+
 /// The memory a caller gets: the org or team they selected, checked against the directory. With no
 /// selection, the served scope, unless every caller must select one. A person signed in through the
 /// identity provider always goes through the directory: the provider vouches for who they are, not for
-/// what they may read.
+/// what they may read. So does an org's service key: it reads its own scope, never the served one.
 async fn select_scope(
     state: &State,
     who: &Principal,
@@ -1440,11 +1612,11 @@ async fn select_scope(
     org: Option<&str>,
     team: Option<&str>,
 ) -> Result<Scope> {
-    if org.is_none() && team.is_none() && !state.directory_only && !via.person {
+    if !through_directory(state, via, org, team) {
         return Ok(state.scope.clone());
     }
     anyhow::ensure!(
-        !matches!(state.identity, Identity::Fixed),
+        !state.fixed(),
         "this server doesn't identify callers, so it serves {} only",
         state.scope
     );
@@ -1469,11 +1641,17 @@ async fn directory_change(
     body: &[u8],
 ) -> Result<Value> {
     use crate::people::directory::{Actor, Change, Directory, Refused, apply, plan};
-    if matches!(state.identity, Identity::Fixed) {
+    if state.fixed() {
         return Err(Refused("this server doesn't identify callers".into()).into());
     }
-    let req: Value =
-        serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
+    if let Some(k) = &via.key {
+        let msg = format!(
+            "{} is a service key: it reads (or writes) memory, it doesn't manage the org",
+            k.user()
+        );
+        return Err(Refused(msg).into());
+    }
+    let req: Value = serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
     let store = state.store.read().unwrap().clone();
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
@@ -1526,9 +1704,7 @@ async fn directory_change(
         via: via.clone(),
     };
     let dry_run = req["dry_run"] == true;
-    if let (Change::SetProvider { provider, .. }, Identity::Token(auth)) =
-        (&change, &state.identity)
-    {
+    if let (Change::SetProvider { provider, .. }, Some(auth)) = (&change, state.token_auth()) {
         // Checked before it's stored: a provider the server can't read would lock the org out.
         plan(&Directory::load(&store).await?, &actor, &change)?;
         let issuer = provider.issuer.trim_end_matches('/');
@@ -1715,9 +1891,27 @@ pub fn best_window(body: &str, query: &str, n: usize) -> String {
     chars[at..at + n].iter().collect()
 }
 
+/// Where `remember_memory` puts what it is given.
+#[derive(Clone, Copy, PartialEq)]
+enum Writes {
+    /// Nowhere: the tool isn't offered.
+    No,
+    /// The BigQuery inbox (`MEMSTORE_INBOX_TABLE`); facts are extracted at the next ingest.
+    Inbox,
+    /// The selected org's or team's memory, as a source episode.
+    Scope,
+}
+
 /// MCP over streamable HTTP, stateless: one JSON-RPC message in, one JSON response out (`None`
-/// for notifications). Same principal and limits as `/search`.
-async fn mcp(state: &State, scope: &Scope, who: &Principal, body: &[u8]) -> Option<Value> {
+/// for notifications). Same principal and limits as `/search`. `writes`: where `remember_memory` writes,
+/// and whether this caller may (a reader key may not).
+async fn mcp(
+    state: &State,
+    scope: &Scope,
+    who: &Principal,
+    (writes, may_write): (Writes, bool),
+    body: &[u8],
+) -> Option<Value> {
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -1751,7 +1945,14 @@ async fn mcp(state: &State, scope: &Scope, who: &Principal, body: &[u8]) -> Opti
         "tools/list" => {
             let store = state.store.read().unwrap().clone();
             let schema = store.schema(scope, MAIN).await.ok().flatten();
-            ok(json!({"tools": tools(schema.as_deref())}))
+            let mut tools = tools(schema.as_deref());
+            if may_write && writes != Writes::No {
+                tools
+                    .as_array_mut()
+                    .unwrap()
+                    .push(remember_tool(writes, scope));
+            }
+            ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let args = &req["params"]["arguments"];
@@ -1782,7 +1983,15 @@ async fn mcp(state: &State, scope: &Scope, who: &Principal, body: &[u8]) -> Opti
                     }
                     run_query(scope, &store, who, &ir).await
                 }
-                "remember_memory" if inbox_table().is_some() => remember(state, who, args).await,
+                "remember_memory" if !may_write => Err(ToolError(format!(
+                    "{} only reads: it is a reader key (a writer key may write to {scope})",
+                    who.user()
+                ))
+                .into()),
+                "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
+                "remember_memory" if writes == Writes::Scope => {
+                    remember_here(state, &store, scope, who, args).await
+                }
                 "ask_memory" if answer_model().is_some() => ask(scope, &store, who, args).await,
                 _ => return err(-32602, "unknown tool"),
             };
@@ -1971,20 +2180,6 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                 }, "required": ["episode_id"]},
         }),
     ];
-    if inbox_table().is_some() {
-        tools.push(json!({
-            "name": "remember_memory",
-            "description": "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
-                extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
-                the whole team; `acl` narrows it to entries you hold: \"user:<your email>\" or \
-                \"group:<a group you're in>\".",
-            "inputSchema": {"type": "object", "properties": {
-                "source": {"type": "string", "description": "Where it came from, e.g. slack:#eng or call:2026-10-11"},
-                "body": {"type": "string", "description": "The text to remember"},
-                "acl": {"type": "array", "items": {"type": "string"}, "description": "Who may see it"},
-            }, "required": ["source", "body"]},
-        }));
-    }
     if answer_model().is_some() {
         tools.push(json!({
             "name": "ask_memory",
@@ -2000,9 +2195,33 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     json!(tools)
 }
 
-/// `remember_memory`: one row into the BigQuery inbox, readable by `acl` (default: the deployment's audience).
-/// A caller may only name entries they hold, so nobody can plant memories in someone else's view.
-async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String> {
+/// The `remember_memory` tool, as offered where it writes.
+fn remember_tool(writes: Writes, scope: &Scope) -> Value {
+    let description = match writes {
+        Writes::Scope => format!(
+            "Add text (a decision, a meeting note, a build result) to this memory ({scope}) as a source \
+             episode: get_episode and passage search read it. By default everyone who reads {scope} sees \
+             it; `acl` narrows it to entries you hold."
+        ),
+        _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
+              extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
+              the whole team; `acl` narrows it to entries you hold: \"user:<your email>\" or \
+              \"group:<a group you're in>\"."
+            .to_string(),
+    };
+    json!({
+        "name": "remember_memory",
+        "description": description,
+        "inputSchema": {"type": "object", "properties": {
+            "source": {"type": "string", "description": "Where it came from, e.g. slack:#eng or call:2026-10-11"},
+            "body": {"type": "string", "description": "The text to remember"},
+            "acl": {"type": "array", "items": {"type": "string"}, "description": "Who may see it"},
+        }, "required": ["source", "body"]},
+    })
+}
+
+/// `remember_memory`'s source and body, checked.
+fn remember_args(args: &Value) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
     let body = args["body"].as_str().unwrap_or_default();
     if source.is_empty() || body.trim().is_empty() {
@@ -2011,6 +2230,46 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
     if body.len() > MAX_BODY / 2 {
         return Err(ToolError("body is too long".into()).into());
     }
+    Ok((source, body))
+}
+
+/// `remember_memory` with no inbox: one episode into the selected org's or team's memory. The directory
+/// decides who reads that memory, so by default everyone who does sees it; `acl` narrows it to entries
+/// the caller holds.
+async fn remember_here(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<String> {
+    let (source, body) = remember_args(args)?;
+    let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
+        Some(a) => remember_acl(&state.groups, who, Some(a))?,
+        None => vec!["*".to_string()],
+    };
+    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
+    // Who wrote it is part of the source, as in the inbox.
+    let ep = crate::Episode::new(
+        &format!("mcp:{}:{source}", who.user()),
+        body.as_bytes(),
+        &entries,
+    );
+    let id = ep.episode_id.clone();
+    store.commit(scope, who.user(), &[ep], &[]).await?;
+    let readers = match entries.as_slice() {
+        ["*"] => format!("everyone who reads {scope}"),
+        _ => acl.join(", "),
+    };
+    Ok(format!(
+        "remembered in {scope} as episode {id}, visible to {readers}"
+    ))
+}
+
+/// `remember_memory`: one row into the BigQuery inbox, readable by `acl` (default: the deployment's audience).
+/// A caller may only name entries they hold, so nobody can plant memories in someone else's view.
+async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String> {
+    let (source, body) = remember_args(args)?;
     let acl = remember_acl(&state.groups, who, args["acl"].as_array())?;
     let table = inbox_table().ok_or_else(|| anyhow::anyhow!("no inbox"))?;
     platform::bigquery_dml(

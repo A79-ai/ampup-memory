@@ -508,10 +508,16 @@ pub async fn snowflake_caller(user_token: &str, roles: &[String]) -> Result<(Str
         .iter()
         .map(|r| format!(", IS_ROLE_IN_SESSION('{r}')"))
         .collect();
-    let service_token = std::fs::read_to_string(SPCS_TOKEN).context("SPCS session token")?;
-    let host = env("SNOWFLAKE_HOST")?;
+    // A stand-in SQL API (tests): `MEMSTORE_SNOWFLAKE_API` is its base URL, `MEMSTORE_SPCS_TOKEN_FILE` its token.
+    let token_file =
+        std::env::var("MEMSTORE_SPCS_TOKEN_FILE").unwrap_or_else(|_| SPCS_TOKEN.into());
+    let service_token = std::fs::read_to_string(&token_file).context("SPCS session token")?;
+    let api = match std::env::var("MEMSTORE_SNOWFLAKE_API") {
+        Ok(base) => base,
+        Err(_) => format!("https://{}", env("SNOWFLAKE_HOST")?),
+    };
     let resp = reqwest::Client::new()
-        .post(format!("https://{host}/api/v2/statements"))
+        .post(format!("{api}/api/v2/statements"))
         .bearer_auth(format!("{}.{}", service_token.trim(), user_token.trim()))
         .header("X-Snowflake-Authorization-Token-Type", "OAUTH")
         .header("User-Agent", concat!("memstore/", env!("CARGO_PKG_VERSION"))) // the SQL API requires one

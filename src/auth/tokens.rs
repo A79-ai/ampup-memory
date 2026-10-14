@@ -331,6 +331,58 @@ pub struct Caller {
     /// The provider said, in so many words, that the email is verified (some leave it out, and some
     /// let people set an email they don't own).
     pub email_verified: bool,
+    /// An org's service key (`memstore apikey create`): bound to that org, and to its team if it has one.
+    pub key: Option<OrgKey>,
+}
+
+/// A service account's key as the server matches bearers against it, read from the directory.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OrgKey {
+    pub org: String,
+    pub name: String,
+    pub team: Option<String>,
+    /// May write to its scope (role `writer`); otherwise it only reads.
+    pub writer: bool,
+    /// Seconds since the epoch.
+    pub expires_at: Option<i64>,
+    #[serde(skip)]
+    pub sha256: String,
+}
+
+impl OrgKey {
+    /// The id requests made with this key run as.
+    pub fn user(&self) -> String {
+        format!("key:{}/{}", self.org, self.name)
+    }
+}
+
+/// The caller an org's service key proves: one of `keys` (compared in constant time, every one), and
+/// not expired.
+pub fn org_key_caller(token: &str, keys: &[OrgKey]) -> Result<Caller> {
+    let digest = hex(&sha2::Sha256::digest(token.as_bytes()));
+    let mut found = None;
+    for k in keys {
+        if constant_eq(k.sha256.as_bytes(), digest.as_bytes()) {
+            found = Some(k);
+        }
+    }
+    let k = found.ok_or_else(|| anyhow::anyhow!("unknown api key"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    anyhow::ensure!(
+        k.expires_at.is_none_or(|t| now < t),
+        "api key {} expired",
+        k.user()
+    );
+    let user = k.user();
+    Ok(Caller {
+        aliases: vec![user.clone()],
+        user,
+        orgs: Some([k.org.clone()].into()),
+        key: Some(k.clone()),
+        ..Default::default()
+    })
 }
 
 fn says_verified(claims: &serde_json::Value) -> bool {
@@ -426,6 +478,24 @@ impl TokenAuth {
             self.keys.len(),
             self.keys.iter().filter(|k| k.admin).count(),
         )
+    }
+
+    /// Whether a bearer is one this source takes: an API key, or a JWT from its JWT or OIDC issuer. Used to
+    /// tell its tokens from a platform's (Google's) when both are accepted.
+    pub fn issues(&self, token: &str) -> bool {
+        if token.starts_with(KEY_PREFIX) {
+            return true;
+        }
+        match token_issuer(token) {
+            Some(iss) => {
+                self.oidc.as_ref().is_some_and(|o| o.issuer == iss)
+                    || self
+                        .jwt
+                        .as_ref()
+                        .is_some_and(|j| j.opts.issuer.trim_end_matches('/') == iss)
+            }
+            None => false,
+        }
     }
 
     pub fn jwt(&self) -> Option<&JwtConfig> {
