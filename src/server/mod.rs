@@ -562,8 +562,12 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
     {
         return Ok(d.clone());
     }
+    // Read now (with any request already reading it): what this server's fold says right now, so a key
+    // revoked through another server stops working here within the TTL, not the TTL and the fold's age.
+    let asked = std::time::Instant::now();
     let store = state.store.read().unwrap().clone();
-    let dir = crate::people::directory::Directory::load(&store).await?;
+    let folded = store.directory_loaded_after(Some(asked)).await?;
+    let dir = &folded.dir;
     let keys = dir
         .orgs
         .iter()
@@ -594,7 +598,7 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
     let d = DirectoryAuth {
         providers,
         keys,
-        retired: dir.retired_keys,
+        retired: dir.retired_keys.clone(),
     };
     *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
     Ok(d)
@@ -922,6 +926,35 @@ async fn secrets_check() -> Vec<Check> {
         Ok(c) => crate::people::directory::Directory::load(&Store::new(c)).await,
         Err(e) => Err(e),
     };
+    match platform::catalog_from_env().await {
+        Ok(c) => out.push(match Store::new(c).check_directory().await {
+            Ok(r) => Check {
+                what: "directory snapshot".into(),
+                ok: r.problems.is_empty(),
+                warn: false,
+                detail: match (&r.snapshot, r.problems.is_empty()) {
+                    (None, _) => format!("none yet: loading replays the log's {} changes", r.events),
+                    (Some((n, _)), true) => format!(
+                        "covers {n} of the log's {} changes, and loads to what replaying the log does",
+                        r.events
+                    ),
+                    (Some(_), false) => r.problems.join("; "),
+                },
+            },
+            Err(e) => Check {
+                what: "directory snapshot".into(),
+                ok: false,
+                warn: false,
+                detail: format!("{e:#}"),
+            },
+        }),
+        Err(e) => out.push(Check {
+            what: "directory snapshot".into(),
+            ok: false,
+            warn: false,
+            detail: format!("{e:#}"),
+        }),
+    }
     match dir {
         Ok(d) => out.extend(directory_secrets_check(
             &d,
@@ -1273,10 +1306,14 @@ async fn refresh(state: &State) -> Result<()> {
     // A fresh catalog (and with it fresh catalog and storage tokens, which expire after about an
     // hour) goes in at once, every refresh. The index update follows in the background, one at a
     // time: a long first build must not hold back the credentials.
-    let store = Arc::new(Store::new(match &state.catalog {
-        Some(c) => c.clone(),
-        None => platform::catalog_from_env().await?,
-    }));
+    let previous = state.store.read().unwrap().clone();
+    let store = Arc::new(
+        Store::new(match &state.catalog {
+            Some(c) => c.clone(),
+            None => platform::catalog_from_env().await?,
+        })
+        .sharing_directory(&previous),
+    );
     *state.store.write().unwrap() = store.clone();
     static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -1856,6 +1893,24 @@ async fn directory_change(
         return Ok(
             json!({"changes": [format!("{org} memory uses schema {} v{}", schema.name, schema.version)]}),
         );
+    }
+    if req["op"] == "snapshot" || req["op"] == "check_directory" {
+        // The whole directory: the operator's alone.
+        if !superuser {
+            let msg = format!(
+                "{} may not snapshot or check the directory (an admin key may)",
+                who.user()
+            );
+            return Err(Refused(msg).into());
+        }
+        if req["op"] == "snapshot" {
+            let snap = store.snapshot_directory(who.user()).await?;
+            return Ok(json!({"snapshot": {"events": snap.events, "at": snap.at}}));
+        }
+        let check = store.check_directory().await?;
+        let folded = store.directory().await?;
+        return Ok(json!({"check": check, "agrees": check.problems.is_empty(),
+                         "loaded": {"events": folded.events, "from_snapshot": folded.snapshot_events}}));
     }
     if req["op"] == "show" {
         // An admin key sees every org; a person sees the orgs they belong to.
