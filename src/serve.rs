@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response, StatusCode};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::{MAIN, Principal, Scope, Store, authz, platform, query, search};
+use crate::{MAIN, Principal, Scope, Store, authz, platform, query, search, team};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -100,6 +100,8 @@ pub struct Options {
     pub token_auth: Option<authz::TokenAuth>,
     /// Where disabled users are kept across restarts (`MEMSTORE_DISABLED_FILE` otherwise).
     pub disabled_file: Option<std::path::PathBuf>,
+    /// A pilot team's csv (`MEMSTORE_TEAM_CSV` otherwise): each person's closure comes from it.
+    pub team_csv: Option<std::path::PathBuf>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -171,9 +173,10 @@ pub async fn serve_with(
                 }
             };
             let keys = match var("MEMSTORE_API_KEYS") {
-                Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
-                    anyhow::anyhow!("MEMSTORE_API_KEYS {path}: {e}")
-                })?),
+                Some(path) => Some(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| anyhow::anyhow!("MEMSTORE_API_KEYS {path}: {e}"))?,
+                ),
                 None => None,
             };
             Identity::Token(authz::TokenAuth::new(keys.as_deref(), jwt)?)
@@ -188,11 +191,28 @@ pub async fn serve_with(
         Some(path) => authz::ClosureStore::with_disabled_file(path)?,
         None => {
             if matches!(identity, Identity::Token(_)) {
-                eprintln!("MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart");
+                eprintln!(
+                    "MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart"
+                );
             }
             Default::default()
         }
     };
+    if let Some(path) = options
+        .team_csv
+        .or_else(|| std::env::var("MEMSTORE_TEAM_CSV").ok().map(Into::into))
+    {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("MEMSTORE_TEAM_CSV {}", path.display()))?;
+        let team =
+            team::Team::parse(&text).with_context(|| format!("team csv {}", path.display()))?;
+        eprintln!(
+            "team csv: {} people from {}",
+            team.people().len(),
+            path.display()
+        );
+        closures.set_team(team.closures().into_iter().collect());
+    }
     let snowflake_callers = matches!(identity, Identity::Snowflake);
     let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
         .ok()
@@ -439,17 +459,23 @@ async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
 /// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
 /// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
 async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
-    let req: Value = serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
     let named: Vec<(&str, &str)> = ["episode_id", "source", "source_prefix"]
         .into_iter()
         .filter_map(|k| Some((k, req[k].as_str()?)))
         .collect();
     let [(kind, name)] = named.as_slice() else {
-        return Err(BadRequest("name exactly one of episode_id, source, source_prefix".into()).into());
+        return Err(
+            BadRequest("name exactly one of episode_id, source, source_prefix".into()).into(),
+        );
     };
     // A short prefix sweeps up whole sources by accident.
     if name.is_empty() || (*kind == "source_prefix" && name.len() < MIN_PREFIX) {
-        return Err(BadRequest(format!("{kind} is too short (at least {MIN_PREFIX} characters)")).into());
+        return Err(BadRequest(format!(
+            "{kind} is too short (at least {MIN_PREFIX} characters)"
+        ))
+        .into());
     }
     let target = match *kind {
         "episode_id" => crate::AclTarget::Episode(name.to_string()),
@@ -483,6 +509,20 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 /// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
 /// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
 /// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
+/// `/team` (admin API key): the pilot team csv, replacing the one loaded. Body: the csv text. Every
+/// person's closure follows on their next request. Answers `{"people": n}`; a csv that doesn't parse
+/// changes nothing and says why.
+async fn set_team(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
+    require_admin(state, token).await?;
+    let text = std::str::from_utf8(body).map_err(|_| BadRequest("the csv must be utf-8".into()))?;
+    let team = team::Team::parse(text).map_err(|e| BadRequest(format!("{e:#}")))?;
+    let n = team.people().len();
+    state
+        .closures
+        .set_team(team.closures().into_iter().collect());
+    Ok(json!({"people": n}))
+}
+
 async fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
     let admin = require_admin(state, token).await?;
     let req: Value = serde_json::from_slice(body)?;
@@ -680,6 +720,7 @@ async fn handle(
     let acl_roles = internal && path == "/acl_roles";
     let closure = !internal && path == "/closure";
     let acl_feed = !internal && path == "/acl";
+    let team_csv = !internal && path == "/team";
     if path != "/search"
         && path != "/episode"
         && path != "/query"
@@ -687,6 +728,7 @@ async fn handle(
         && !acl_roles
         && !closure
         && !acl_feed
+        && !team_csv
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -751,14 +793,30 @@ async fn handle(
             }
         });
     }
+    if team_csv {
+        return Ok(
+            match set_team(&state, caller_token.as_deref(), &body).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<BadRequest>() {
+                    Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                    None => {
+                        eprintln!("team csv refused: {e:#}");
+                        reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+                    }
+                },
+            },
+        );
+    }
     if closure {
-        return Ok(match set_closure(&state, caller_token.as_deref(), &body).await {
-            Ok(v) => reply(StatusCode::OK, v),
-            Err(e) => {
-                eprintln!("closure refused: {e:#}");
-                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
-            }
-        });
+        return Ok(
+            match set_closure(&state, caller_token.as_deref(), &body).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => {
+                    eprintln!("closure refused: {e:#}");
+                    reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+                }
+            },
+        );
     }
     if acl_roles {
         return Ok(match acl_role_rows(&state, &body).await {

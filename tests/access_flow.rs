@@ -76,6 +76,7 @@ async fn start_auth(auth: TokenAuth, disabled_file: Option<std::path::PathBuf>) 
             catalog: Some(catalog),
             token_auth: Some(auth),
             disabled_file,
+            ..Default::default()
         },
     ));
     let http = reqwest::Client::new();
@@ -86,7 +87,10 @@ async fn start_auth(auth: TokenAuth, disabled_file: Option<std::path::PathBuf>) 
         .await
         .is_err()
     {
-        assert!(up.elapsed() < Duration::from_secs(30), "server never came up");
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Env {
@@ -129,8 +133,14 @@ impl Env {
 
     /// The episodes a caller can read, out of `ids`: what a user sees when they open cited sources.
     async fn readable(&self, token: &str, ids: &[&str]) -> Vec<bool> {
-        let rows: Vec<Value> = ids.iter().enumerate().map(|(i, id)| json!([i, id])).collect();
-        let (status, body) = self.post("/episode", Some(token), json!({"data": rows})).await;
+        let rows: Vec<Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| json!([i, id]))
+            .collect();
+        let (status, body) = self
+            .post("/episode", Some(token), json!({"data": rows}))
+            .await;
         assert_eq!(status, 200, "{body}");
         body["data"]
             .as_array()
@@ -186,13 +196,25 @@ impl Env {
 async fn a_users_access_follows_their_token_their_slack_channels_and_their_sources() {
     let env = start().await;
     let general = env
-        .ingest("slack", "#general: renewal is on track", &slack::episode_acl(ORG, "C01", false))
+        .ingest(
+            "slack",
+            "#general: renewal is on track",
+            &slack::episode_acl(ORG, "C01", false),
+        )
         .await;
     let deal_room = env
-        .ingest("slack", "#deal-room: legal wants a discount", &slack::episode_acl(ORG, "C09", true))
+        .ingest(
+            "slack",
+            "#deal-room: legal wants a discount",
+            &slack::episode_acl(ORG, "C09", true),
+        )
         .await;
     let acme_call = env
-        .ingest("call", "acme call: champion is leaving", &["group:o1.acct.acme".to_string()])
+        .ingest(
+            "call",
+            "acme call: champion is leaving",
+            &["group:o1.acct.acme".to_string()],
+        )
         .await;
 
     let org_wide = jwt("ben@x.com", &[ORG], ORG, 3600);
@@ -201,7 +223,11 @@ async fn a_users_access_follows_their_token_their_slack_channels_and_their_sourc
     // Nobody gets in without proving who they are.
     for token in [None, Some("msk_not_a_real_key"), Some("garbage")] {
         let (status, _) = env
-            .post("/episode", token, json!({"data": [[0, general.episode_id]]}))
+            .post(
+                "/episode",
+                token,
+                json!({"data": [[0, general.episode_id]]}),
+            )
             .await;
         assert_eq!(status, 401, "{token:?}");
     }
@@ -210,7 +236,11 @@ async fn a_users_access_follows_their_token_their_slack_channels_and_their_sourc
         ("another org", jwt("amy@x.com", &[ORG], "o2", 60)),
     ] {
         let (status, _) = env
-            .post("/episode", Some(&token), json!({"data": [[0, general.episode_id]]}))
+            .post(
+                "/episode",
+                Some(&token),
+                json!({"data": [[0, general.episode_id]]}),
+            )
             .await;
         assert_eq!(status, 401, "{why}");
     }
@@ -219,44 +249,81 @@ async fn a_users_access_follows_their_token_their_slack_channels_and_their_sourc
     let amy = jwt("amy@x.com", &[ORG, "o1.acct.acme"], ORG, 3600);
     let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
     assert_eq!(
-        env.readable(&amy, &[&general.episode_id, &deal_room.episode_id, &acme_call.episode_id])
-            .await,
+        env.readable(
+            &amy,
+            &[
+                &general.episode_id,
+                &deal_room.episode_id,
+                &acme_call.episode_id
+            ]
+        )
+        .await,
         [true, false, true]
     );
     assert_eq!(
-        env.readable(&ben, &[&general.episode_id, &deal_room.episode_id, &acme_call.episode_id])
-            .await,
+        env.readable(
+            &ben,
+            &[
+                &general.episode_id,
+                &deal_room.episode_id,
+                &acme_call.episode_id
+            ]
+        )
+        .await,
         [true, false, false]
     );
 
     // Amy joins the private channel: Slack's event is pushed, and her same token now reads its history.
     let join = slack::closure_entry(ORG, "C09");
-    assert_eq!(env.push_closure(OPS_KEY, "amy@x.com", &[&join], &[]).await, 200);
+    assert_eq!(
+        env.push_closure(OPS_KEY, "amy@x.com", &[&join], &[]).await,
+        200
+    );
     assert!(env.can_read(&amy, &deal_room.episode_id).await);
-    assert!(!env.can_read(&ben, &deal_room.episode_id).await, "a push to Amy reaches only Amy");
+    assert!(
+        !env.can_read(&ben, &deal_room.episode_id).await,
+        "a push to Amy reaches only Amy"
+    );
 
     // A service key, or a user's token, can't push membership: Ben's attempt changes nothing.
-    assert_eq!(env.push_closure(APP_KEY, "ben@x.com", &[&join], &[]).await, 401);
-    assert_eq!(env.push_closure(&ben, "ben@x.com", &[&join], &[]).await, 401);
+    assert_eq!(
+        env.push_closure(APP_KEY, "ben@x.com", &[&join], &[]).await,
+        401
+    );
+    assert_eq!(
+        env.push_closure(&ben, "ben@x.com", &[&join], &[]).await,
+        401
+    );
     assert!(!env.can_read(&ben, &deal_room.episode_id).await);
 
     // She leaves it: access goes at once, no re-minting, no re-indexing.
-    assert_eq!(env.push_closure(OPS_KEY, "amy@x.com", &[], &[&join]).await, 200);
+    assert_eq!(
+        env.push_closure(OPS_KEY, "amy@x.com", &[], &[&join]).await,
+        200
+    );
     assert!(!env.can_read(&amy, &deal_room.episode_id).await);
     assert!(env.can_read(&amy, &general.episode_id).await);
 
     // Acme's call arrives again from its source with Amy's team revoked: the newest ACL wins.
     assert!(env.can_read(&amy, &acme_call.episode_id).await);
-    let revoked = Episode::new("call", b"acme call: champion is leaving", &["group:o1.acct.acme-execs"]);
+    let revoked = Episode::new(
+        "call",
+        b"acme call: champion is leaving",
+        &["group:o1.acct.acme-execs"],
+    );
     assert_eq!(revoked.episode_id, acme_call.episode_id);
-    env.store.commit(&Scope::Org, "writer", &[revoked], &[]).await.unwrap();
+    env.store
+        .commit(&Scope::Org, "writer", &[revoked], &[])
+        .await
+        .unwrap();
     env.eventually(&amy, &acme_call.episode_id, false).await;
     let exec = jwt("eve@x.com", &[ORG, "o1.acct.acme-execs"], ORG, 3600);
     assert!(env.can_read(&exec, &acme_call.episode_id).await);
 
     // The service key reads as its own groups: the org, nothing private.
     assert_eq!(
-        env.readable(APP_KEY, &[&general.episode_id, &deal_room.episode_id]).await,
+        env.readable(APP_KEY, &[&general.episode_id, &deal_room.episode_id])
+            .await,
         [true, false]
     );
 }
@@ -269,7 +336,11 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
     let mut ids = vec![];
     for a in 0..60 {
         let ep = env
-            .ingest("call", &format!("account {a} call"), &[format!("group:o1.acct.a{a}")])
+            .ingest(
+                "call",
+                &format!("account {a} call"),
+                &[format!("group:o1.acct.a{a}")],
+            )
             .await;
         ids.push(ep.episode_id);
     }
@@ -278,8 +349,13 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
         .await;
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     // Roles aren't something an IdP group can be: an admin grants the VP theirs.
-    assert_eq!(env.push_closure(OPS_KEY, "vp@x.com", &["role:SALES"], &[]).await, 200);
-    env.eventually(&jwt("vp@x.com", &[], ORG, 60), &role_ep.episode_id, true).await; // the server has caught up
+    assert_eq!(
+        env.push_closure(OPS_KEY, "vp@x.com", &["role:SALES"], &[])
+            .await,
+        200
+    );
+    env.eventually(&jwt("vp@x.com", &[], ORG, 60), &role_ep.episode_id, true)
+        .await; // the server has caught up
 
     let book: Vec<String> = (0..40).map(|a| format!("o1.acct.a{a}")).collect();
     let mut vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
@@ -287,11 +363,22 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
     let ic = jwt("ic@x.com", &["o1.acct.a3", "o1.acct.a45"], ORG, 3600);
 
     let seen = env.readable(&vp, &ids).await;
-    assert!(seen.iter().enumerate().all(|(a, s)| *s == (a < 40)), "{seen:?}");
+    assert!(
+        seen.iter().enumerate().all(|(a, s)| *s == (a < 40)),
+        "{seen:?}"
+    );
     let seen = env.readable(&ic, &ids).await;
-    assert!(seen.iter().enumerate().all(|(a, s)| *s == (a == 3 || a == 45)), "{seen:?}");
+    assert!(
+        seen.iter()
+            .enumerate()
+            .all(|(a, s)| *s == (a == 3 || a == 45)),
+        "{seen:?}"
+    );
 
-    assert!(env.can_read(&vp, &role_ep.episode_id).await, "holds role:SALES");
+    assert!(
+        env.can_read(&vp, &role_ep.episode_id).await,
+        "holds role:SALES"
+    );
     let lookalike = jwt("mal@x.com", &["SALES"], ORG, 3600);
     assert!(
         !env.can_read(&lookalike, &role_ep.episode_id).await,
@@ -300,7 +387,11 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
     // The same facts, read directly: the engine agrees with what the server showed.
     let direct = env
         .store
-        .read(&Scope::Org, &Principal::new("ic@x.com", &["o1.acct.a3", "o1.acct.a45"]), None)
+        .read(
+            &Scope::Org,
+            &Principal::new("ic@x.com", &["o1.acct.a3", "o1.acct.a45"]),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(direct.len(), 2);
@@ -312,17 +403,45 @@ async fn revoking_a_reader_at_the_source_removes_their_facts() {
     let env = start().await;
     let (alice, bob) = (Principal::new("alice", &[]), Principal::new("bob", &[]));
     let shared = env
-        .ingest("slack", "renewal moved to june", &["user:alice".into(), "user:bob".into()])
+        .ingest(
+            "slack",
+            "renewal moved to june",
+            &["user:alice".into(), "user:bob".into()],
+        )
         .await;
-    assert_eq!(env.store.read(&Scope::Org, &alice, None).await.unwrap().len(), 1);
-    assert_eq!(env.store.read(&Scope::Org, &bob, None).await.unwrap().len(), 1);
+    assert_eq!(
+        env.store
+            .read(&Scope::Org, &alice, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        env.store.read(&Scope::Org, &bob, None).await.unwrap().len(),
+        1
+    );
 
     let revoked = Episode::new("slack", b"renewal moved to june", &["user:alice"]);
     assert_eq!(revoked.episode_id, shared.episode_id);
-    env.store.commit(&Scope::Org, "writer", &[revoked], &[]).await.unwrap();
-    assert_eq!(env.store.read(&Scope::Org, &alice, None).await.unwrap().len(), 1);
+    env.store
+        .commit(&Scope::Org, "writer", &[revoked], &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        env.store
+            .read(&Scope::Org, &alice, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
-        env.store.read(&Scope::Org, &bob, None).await.unwrap().is_empty(),
+        env.store
+            .read(&Scope::Org, &bob, None)
+            .await
+            .unwrap()
+            .is_empty(),
         "revoked reader still sees the fact"
     );
 }
@@ -345,7 +464,11 @@ async fn an_ics_text_search_is_confined_to_what_they_may_read() {
         .map(|n| {
             Episode::new(
                 "call",
-                format!("renewal pricing call {n}: the champion on account {} wants a discount", n % 30).as_bytes(),
+                format!(
+                    "renewal pricing call {n}: the champion on account {} wants a discount",
+                    n % 30
+                )
+                .as_bytes(),
                 &[format!("group:o1.acct.a{}", n % 30).as_str()],
             )
         })
@@ -386,7 +509,11 @@ async fn an_ics_text_search_is_confined_to_what_they_may_read() {
     let ic = Principal::new("ic@x.com", &["o1", "o1.acct.a3", "o1.acct.a7"]);
     let got = hits(&ic, 20).await;
     assert_eq!(got.len(), 10, "{got:?}");
-    assert!(got.iter().all(|s| s.contains("account 3 ") || s.contains("account 7 ")), "{got:?}");
+    assert!(
+        got.iter()
+            .all(|s| s.contains("account 3 ") || s.contains("account 7 ")),
+        "{got:?}"
+    );
 
     // Account 3's call 33 is re-ingested from its source readable by the execs only.
     let revoked = Episode::new(
@@ -395,7 +522,10 @@ async fn an_ics_text_search_is_confined_to_what_they_may_read() {
         &["group:o1.acct.a3-execs"],
     );
     assert_eq!(revoked.episode_id, calls[33].episode_id);
-    store.commit(&scope, "writer", &[revoked], &[]).await.unwrap();
+    store
+        .commit(&scope, "writer", &[revoked], &[])
+        .await
+        .unwrap();
     search::update(&store, &scope).await.unwrap();
     passages::update(&store, &scope).await.unwrap();
     let got = hits(&ic, 20).await;
@@ -416,8 +546,15 @@ async fn a_channel_going_private_removes_its_history_from_non_members() {
     let env = start().await;
     let public = slack::episode_acl(ORG, "C05", false);
     let history: Vec<Episode> = channel_history(&env, &public).await;
-    let other = env.ingest("slack:C06:9.9", "#c06: lunch is at noon", &public).await;
-    let amy = jwt("amy@x.com", &[ORG, &slack::closure_entry(ORG, "C05")], ORG, 3600);
+    let other = env
+        .ingest("slack:C06:9.9", "#c06: lunch is at noon", &public)
+        .await;
+    let amy = jwt(
+        "amy@x.com",
+        &[ORG, &slack::closure_entry(ORG, "C05")],
+        ORG,
+        3600,
+    );
     let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
     for e in &history {
         env.eventually(&ben, &e.episode_id, true).await;
@@ -450,23 +587,40 @@ async fn a_channel_going_private_removes_its_history_from_non_members() {
     assert_eq!((status, body["changed"].as_u64()), (200, Some(3)), "{body}");
     for e in &history {
         env.eventually(&ben, &e.episode_id, false).await;
-        assert!(env.can_read(&amy, &e.episode_id).await, "a member keeps their channel");
+        assert!(
+            env.can_read(&amy, &e.episode_id).await,
+            "a member keeps their channel"
+        );
     }
-    assert!(env.can_read(&ben, &other.episode_id).await, "another channel is untouched");
+    assert!(
+        env.can_read(&ben, &other.episode_id).await,
+        "another channel is untouched"
+    );
     let ben_facts = env
         .store
         .read(&Scope::Org, &Principal::new("ben@x.com", &[ORG]), None)
         .await
         .unwrap();
-    assert_eq!(ben_facts.len(), 1, "only the other channel's fact is left for a non-member");
+    assert_eq!(
+        ben_facts.len(),
+        1,
+        "only the other channel's fact is left for a non-member"
+    );
 
     // Replaying the feed changes nothing; the text and sources survive the change.
     let (_, body) = feed(Some(OPS_KEY), change).await;
     assert_eq!(body["changed"].as_u64(), Some(0), "{body}");
     let (_, one) = env
-        .post("/episode", Some(&amy), json!({"data": [[0, history[1].episode_id]]}))
+        .post(
+            "/episode",
+            Some(&amy),
+            json!({"data": [[0, history[1].episode_id]]}),
+        )
         .await;
-    assert!(one["data"][0][1].as_str().unwrap().contains("renewal"), "{one}");
+    assert!(
+        one["data"][0][1].as_str().unwrap().contains("renewal"),
+        "{one}"
+    );
 
     // One episode can be named by id: it goes to a single user, and the member loses it.
     let (_, body) = feed(
@@ -503,27 +657,52 @@ async fn the_change_feed_acts_on_current_state_and_refuses_over_broad_grants() {
     let env = start().await;
     let public = slack::episode_acl(ORG, "C05", false);
     let private = slack::episode_acl(ORG, "C05", true);
-    let msg = env.ingest("slack:C05:1.0", "#c05: renewal moved to june", &public).await;
+    let msg = env
+        .ingest("slack:C05:1.0", "#c05: renewal moved to june", &public)
+        .await;
     let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
     env.eventually(&ben, &msg.episode_id, true).await;
 
     // private, public, private again, with no pause for the server to catch up in between.
-    for (acl, changed, readable) in [(&private, 1, false), (&public, 1, true), (&private, 1, false)] {
+    for (acl, changed, readable) in [
+        (&private, 1, false),
+        (&public, 1, true),
+        (&private, 1, false),
+    ] {
         let (status, body) = env
-            .post("/acl", Some(OPS_KEY), json!({"source_prefix": "slack:C05:", "acl": acl}))
+            .post(
+                "/acl",
+                Some(OPS_KEY),
+                json!({"source_prefix": "slack:C05:", "acl": acl}),
+            )
             .await;
-        assert_eq!((status, body["changed"].as_u64()), (200, Some(changed)), "{body}");
+        assert_eq!(
+            (status, body["changed"].as_u64()),
+            (200, Some(changed)),
+            "{body}"
+        );
         env.eventually(&ben, &msg.episode_id, readable).await;
     }
 
     // The same text arrives again from channel C07 (a cross-post): that is now its source. C05's change
     // doesn't touch it, and doesn't bring back C05 as its source.
-    let cross = Episode::new("slack:C07:2.0", b"#c05: renewal moved to june", &["group:o1"]);
+    let cross = Episode::new(
+        "slack:C07:2.0",
+        b"#c05: renewal moved to june",
+        &["group:o1"],
+    );
     assert_eq!(cross.episode_id, msg.episode_id);
-    env.store.commit(&Scope::Org, "writer", &[cross], &[]).await.unwrap();
+    env.store
+        .commit(&Scope::Org, "writer", &[cross], &[])
+        .await
+        .unwrap();
     env.eventually(&ben, &msg.episode_id, true).await;
     let (_, body) = env
-        .post("/acl", Some(OPS_KEY), json!({"source_prefix": "slack:C05:", "acl": private}))
+        .post(
+            "/acl",
+            Some(OPS_KEY),
+            json!({"source_prefix": "slack:C05:", "acl": private}),
+        )
         .await;
     assert_eq!(body["changed"].as_u64(), Some(0), "{body}");
     assert!(env.can_read(&ben, &msg.episode_id).await);
@@ -533,7 +712,11 @@ async fn the_change_feed_acts_on_current_state_and_refuses_over_broad_grants() {
         json!({"source_prefix": "slack:C07:", "acl": ["*"]}),
         json!({"source_prefix": "s", "acl": private}),
     ] {
-        assert_eq!(env.post("/acl", Some(OPS_KEY), bad.clone()).await.0, 400, "{bad}");
+        assert_eq!(
+            env.post("/acl", Some(OPS_KEY), bad.clone()).await.0,
+            400,
+            "{bad}"
+        );
     }
 }
 
@@ -573,24 +756,44 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
     let file = file_dir.path().join("disabled.json");
     let env = start_with(Some(file.clone())).await;
     let general = env
-        .ingest("slack:C01:1.0", "#general: renewal is on track", &slack::episode_acl(ORG, "C01", false))
+        .ingest(
+            "slack:C01:1.0",
+            "#general: renewal is on track",
+            &slack::episode_acl(ORG, "C01", false),
+        )
         .await;
     let private = env
-        .ingest("slack:C09:1.0", "#deal-room: legal wants a discount", &slack::episode_acl(ORG, "C09", true))
+        .ingest(
+            "slack:C09:1.0",
+            "#deal-room: legal wants a discount",
+            &slack::episode_acl(ORG, "C09", true),
+        )
         .await;
-    let (amy, amy_upper) = (jwt("amy@x.com", &[ORG], ORG, 3600), jwt("Amy@X.com", &[ORG], ORG, 3600));
+    let (amy, amy_upper) = (
+        jwt("amy@x.com", &[ORG], ORG, 3600),
+        jwt("Amy@X.com", &[ORG], ORG, 3600),
+    );
     let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
     env.eventually(&amy, &general.episode_id, true).await;
     let read = async |token: &str, id: &str| {
-        env.post("/episode", Some(token), json!({"data": [[0, id]]})).await
+        env.post("/episode", Some(token), json!({"data": [[0, id]]}))
+            .await
     };
     let join = slack::closure_entry(ORG, "C09");
-    assert_eq!(env.push_closure(OPS_KEY, "amy@x.com", &[&join], &[]).await, 200);
+    assert_eq!(
+        env.push_closure(OPS_KEY, "amy@x.com", &[&join], &[]).await,
+        200
+    );
     assert!(env.can_read(&amy, &private.episode_id).await);
 
     // Nobody but an admin key can disable anyone.
     let disable = async |token: &str, user: &str, on: bool| {
-        env.post("/closure", Some(token), json!({"user": user, "disabled": on})).await
+        env.post(
+            "/closure",
+            Some(token),
+            json!({"user": user, "disabled": on}),
+        )
+        .await
     };
     for token in [APP_KEY, ben.as_str()] {
         assert_eq!(disable(token, "amy@x.com", true).await.0, 401);
@@ -602,7 +805,11 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
     for token in [&amy, &amy_upper] {
         assert_eq!(read(token, &general.episode_id).await.0, 401);
     }
-    assert_eq!(read(&ben, &general.episode_id).await.0, 200, "others carry on");
+    assert_eq!(
+        read(&ben, &general.episode_id).await.0,
+        200,
+        "others carry on"
+    );
     // A service key's user can be disabled too; an admin can't lock out their own key.
     assert_eq!(disable(OPS_KEY, "svc:app", true).await.0, 200);
     assert_eq!(read(APP_KEY, &general.episode_id).await.0, 401);
@@ -613,11 +820,19 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
     // A restart on the same file keeps her out without anyone telling it.
     let again = start_with(Some(file.clone())).await;
     let (status, _) = again
-        .post("/episode", Some(&amy), json!({"data": [[0, general.episode_id]]}))
+        .post(
+            "/episode",
+            Some(&amy),
+            json!({"data": [[0, general.episode_id]]}),
+        )
         .await;
     assert_eq!(status, 401, "disabled users stay disabled across a restart");
     let (status, _) = again
-        .post("/episode", Some(&ben), json!({"data": [[0, general.episode_id]]}))
+        .post(
+            "/episode",
+            Some(&ben),
+            json!({"data": [[0, general.episode_id]]}),
+        )
         .await;
     assert_eq!(status, 200);
 
@@ -645,10 +860,14 @@ async fn a_server_wont_start_with_an_unreadable_disabled_users_file() {
             catalog: Some(catalog),
             token_auth: Some(token_auth()),
             disabled_file: Some(file),
+            ..Default::default()
         },
     )
     .await;
-    assert!(started.is_err(), "the server came up without its disabled users");
+    assert!(
+        started.is_err(),
+        "the server came up without its disabled users"
+    );
 }
 
 /// A person has more than one id in a token (their IdP's `sub` and their email), and a service key has an id
@@ -657,7 +876,11 @@ async fn a_server_wont_start_with_an_unreadable_disabled_users_file() {
 async fn disabling_any_of_a_callers_ids_locks_them_out() {
     let env = start().await;
     let general = env
-        .ingest("slack:C01:1.0", "#general: renewal is on track", &slack::episode_acl(ORG, "C01", false))
+        .ingest(
+            "slack:C01:1.0",
+            "#general: renewal is on track",
+            &slack::episode_acl(ORG, "C01", false),
+        )
         .await;
     let token = |sub: &str, email: Option<&str>| {
         let now = std::time::SystemTime::now()
@@ -680,21 +903,35 @@ async fn disabling_any_of_a_callers_ids_locks_them_out() {
     let without_email = token("00u1abc", None);
     env.eventually(&with_email, &general.episode_id, true).await;
     let read = async |t: &str| {
-        env.post("/episode", Some(t), json!({"data": [[0, general.episode_id]]}))
-            .await
-            .0
+        env.post(
+            "/episode",
+            Some(t),
+            json!({"data": [[0, general.episode_id]]}),
+        )
+        .await
+        .0
     };
     let disable = async |user: &str, on: bool| {
-        env.post("/closure", Some(OPS_KEY), json!({"user": user, "disabled": on}))
-            .await
-            .0
+        env.post(
+            "/closure",
+            Some(OPS_KEY),
+            json!({"user": user, "disabled": on}),
+        )
+        .await
+        .0
     };
 
     // Disabled by the IdP's id: the token that carries her email too is refused, and so is one without it.
     assert_eq!(disable("00u1abc", true).await, 200);
-    assert_eq!((read(&with_email).await, read(&without_email).await), (401, 401));
+    assert_eq!(
+        (read(&with_email).await, read(&without_email).await),
+        (401, 401)
+    );
     assert_eq!(disable("00u1abc", false).await, 200);
-    assert_eq!((read(&with_email).await, read(&without_email).await), (200, 200));
+    assert_eq!(
+        (read(&with_email).await, read(&without_email).await),
+        (200, 200)
+    );
 
     // Disabled by email: the token that carries it is refused.
     assert_eq!(disable("AMY@x.com", true).await, 200);
@@ -714,27 +951,66 @@ async fn disabling_any_of_a_callers_ids_locks_them_out() {
 #[tokio::test]
 async fn email_casing_from_an_idp_never_locks_a_user_out() {
     let env = start().await;
-    let mine = env.ingest("note", "amy's private note", &["user:amy@x.com".to_string()]).await;
-    let theirs = env.ingest("note", "ben's private note", &["user:ben@x.com".to_string()]).await;
-    let team = env.ingest("doc", "sales team plan", &["group:sales@x.com".to_string()]).await;
-    let snow = env.ingest("note", "snowflake user note", &["user:ALICE".to_string()]).await;
+    let mine = env
+        .ingest(
+            "note",
+            "amy's private note",
+            &["user:amy@x.com".to_string()],
+        )
+        .await;
+    let theirs = env
+        .ingest(
+            "note",
+            "ben's private note",
+            &["user:ben@x.com".to_string()],
+        )
+        .await;
+    let team = env
+        .ingest("doc", "sales team plan", &["group:sales@x.com".to_string()])
+        .await;
+    let snow = env
+        .ingest("note", "snowflake user note", &["user:ALICE".to_string()])
+        .await;
     let amy = jwt("Amy@X.com", &[ORG, "Sales@X.com"], ORG, 3600);
     env.eventually(&amy, &mine.episode_id, true).await;
     assert_eq!(
-        env.readable(&amy, &[&mine.episode_id, &theirs.episode_id, &team.episode_id]).await,
+        env.readable(
+            &amy,
+            &[&mine.episode_id, &theirs.episode_id, &team.episode_id]
+        )
+        .await,
         [true, false, true]
     );
     // Written in capitals, read in lower case.
-    let shouty = env.ingest("note", "shouted note", &["user:AMY@X.COM".to_string()]).await;
-    env.eventually(&jwt("amy@x.com", &[ORG], ORG, 3600), &shouty.episode_id, true).await;
+    let shouty = env
+        .ingest("note", "shouted note", &["user:AMY@X.COM".to_string()])
+        .await;
+    env.eventually(
+        &jwt("amy@x.com", &[ORG], ORG, 3600),
+        &shouty.episode_id,
+        true,
+    )
+    .await;
     // A closure push in another case reaches her.
     let join = slack::closure_entry(ORG, "C09");
     let private = env
-        .ingest("slack:C09:1.0", "#deal-room: legal wants a discount", &slack::episode_acl(ORG, "C09", true))
+        .ingest(
+            "slack:C09:1.0",
+            "#deal-room: legal wants a discount",
+            &slack::episode_acl(ORG, "C09", true),
+        )
         .await;
-    env.eventually(&jwt("ben@x.com", &[ORG, &join], ORG, 3600), &private.episode_id, true).await;
+    env.eventually(
+        &jwt("ben@x.com", &[ORG, &join], ORG, 3600),
+        &private.episode_id,
+        true,
+    )
+    .await;
     assert!(!env.can_read(&amy, &private.episode_id).await);
-    assert_eq!(env.push_closure(OPS_KEY, "AMY@x.com", &[&join], &[]).await, 200);
+    assert_eq!(
+        env.push_closure(OPS_KEY, "AMY@x.com", &[&join], &[]).await,
+        200
+    );
     assert!(env.can_read(&amy, &private.episode_id).await);
     // Names that aren't emails stay exact.
     let alice = jwt("ALICE", &[ORG], ORG, 3600);
@@ -758,7 +1034,9 @@ fn okta_token(claims: Value) -> String {
         .unwrap()
         .as_secs() as i64;
     let mut c = json!({"iss": "https://acme.okta.com", "aud": "api://memstore", "exp": now + 3600});
-    c.as_object_mut().unwrap().extend(claims.as_object().unwrap().clone());
+    c.as_object_mut()
+        .unwrap()
+        .extend(claims.as_object().unwrap().clone());
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &c,
@@ -777,34 +1055,81 @@ async fn tokens_from_okta_style_issuers_work_with_their_own_claim_names() {
         o.user_claims = vec!["preferred_username".into(), "sub".into()];
     });
     let env = start_auth(auth, None).await;
-    let eng = env.ingest("doc", "engineering roadmap", &["group:00g1eng".to_string()]).await;
-    let sales = env.ingest("doc", "sales plan", &["group:00g2sales".to_string()]).await;
+    let eng = env
+        .ingest("doc", "engineering roadmap", &["group:00g1eng".to_string()])
+        .await;
+    let sales = env
+        .ingest("doc", "sales plan", &["group:00g2sales".to_string()])
+        .await;
     let list = okta_token(json!({"sub": "00u1", "preferred_username": "amy@x.com",
         "https://acme.example/groups": ["00g1eng"]}));
     let spaced = okta_token(json!({"sub": "00u2", "preferred_username": "ben@x.com",
         "https://acme.example/groups": "00g1eng 00g2sales"}));
     let none = okta_token(json!({"sub": "00u3", "preferred_username": "cy@x.com"}));
-    let wrong_name = okta_token(json!({"sub": "00u4", "preferred_username": "di@x.com", "groups": ["00g1eng"]}));
+    let wrong_name =
+        okta_token(json!({"sub": "00u4", "preferred_username": "di@x.com", "groups": ["00g1eng"]}));
     env.eventually(&list, &eng.episode_id, true).await;
     let both = [eng.episode_id.as_str(), sales.episode_id.as_str()];
     assert_eq!(env.readable(&list, &both).await, [true, false]);
     assert_eq!(env.readable(&spaced, &both).await, [true, true]);
-    assert_eq!(env.readable(&none, &both).await, [false, false], "no groups claim, no groups");
-    assert_eq!(env.readable(&wrong_name, &both).await, [false, false], "only the configured claim counts");
+    assert_eq!(
+        env.readable(&none, &both).await,
+        [false, false],
+        "no groups claim, no groups"
+    );
+    assert_eq!(
+        env.readable(&wrong_name, &both).await,
+        [false, false],
+        "only the configured claim counts"
+    );
 
     // An email the IdP says is unverified is refused; a token for another audience or issuer is too.
     let unverified = okta_token(json!({"sub": "00u5", "preferred_username": "eve@x.com",
         "email_verified": false, "https://acme.example/groups": ["00g1eng"]}));
-    assert_eq!(env.post("/episode", Some(&unverified), json!({"data": [[0, eng.episode_id]]})).await.0, 401);
-    let other_aud = okta_token(json!({"aud": "api://other", "sub": "00u6", "preferred_username": "x@x.com"}));
-    assert_eq!(env.post("/episode", Some(&other_aud), json!({"data": [[0, eng.episode_id]]})).await.0, 401);
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&unverified),
+            json!({"data": [[0, eng.episode_id]]})
+        )
+        .await
+        .0,
+        401
+    );
+    let other_aud =
+        okta_token(json!({"aud": "api://other", "sub": "00u6", "preferred_username": "x@x.com"}));
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&other_aud),
+            json!({"data": [[0, eng.episode_id]]})
+        )
+        .await
+        .0,
+        401
+    );
     // Disabling by the IdP's `sub` locks out a token keyed by the username.
     assert_eq!(env.push_closure(OPS_KEY, "00u1", &[], &[]).await, 200);
     assert_eq!(
-        env.post("/closure", Some(OPS_KEY), json!({"user": "00u1", "disabled": true})).await.0,
+        env.post(
+            "/closure",
+            Some(OPS_KEY),
+            json!({"user": "00u1", "disabled": true})
+        )
+        .await
+        .0,
         200
     );
-    assert_eq!(env.post("/episode", Some(&list), json!({"data": [[0, eng.episode_id]]})).await.0, 401);
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&list),
+            json!({"data": [[0, eng.episode_id]]})
+        )
+        .await
+        .0,
+        401
+    );
 }
 
 /// An issuer's signing key: its private half signs tokens, its public half is published in the JWKS.
@@ -902,10 +1227,18 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     drop(auth);
     let keys = json!([{"id": "ops", "sha256": authz::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
                        "user": "svc:ops", "groups": [], "admin": true}]);
-    let env = start_auth(TokenAuth::new(Some(&keys.to_string()), Some(jwt_cfg)).unwrap(), None).await;
-    let doc = env.ingest("doc", "org-wide plan", &[format!("group:{ORG}")]).await;
+    let env = start_auth(
+        TokenAuth::new(Some(&keys.to_string()), Some(jwt_cfg)).unwrap(),
+        None,
+    )
+    .await;
+    let doc = env
+        .ingest("doc", "org-wide plan", &[format!("group:{ORG}")])
+        .await;
     let read = async |t: &str| {
-        env.post("/episode", Some(t), json!({"data": [[0, doc.episode_id]]})).await.0
+        env.post("/episode", Some(t), json!({"data": [[0, doc.episode_id]]}))
+            .await
+            .0
     };
     let hits = || jwks.hits.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -913,7 +1246,10 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     let mut tries = 0;
     while read(&t_old).await != 200 {
         tries += 1;
-        assert!(tries < 100, "a valid token from the published key is refused");
+        assert!(
+            tries < 100,
+            "a valid token from the published key is refused"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await; // the server's snapshot catching up
     }
     assert_eq!(hits(), 1, "the keys are fetched once, then cached");
@@ -922,7 +1258,10 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     // of them cost the issuer at most one more request.
     for _ in 0..10 {
         assert_eq!(read(&rs256_token(&evil, "amy@x.com")).await, 401);
-        assert_eq!(read(&rs256_token(&signing_key("unpublished"), "amy@x.com")).await, 401);
+        assert_eq!(
+            read(&rs256_token(&signing_key("unpublished"), "amy@x.com")).await,
+            401
+        );
     }
     assert!(hits() <= 2, "{} requests for 20 bad tokens", hits());
 
@@ -946,7 +1285,11 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     tokio::time::sleep(Duration::from_millis(2200)).await;
     let t_new = rs256_token(&new, "amy@x.com");
     assert_eq!(read(&t_new).await, 200);
-    assert_eq!(read(&t_old).await, 401, "the retired key no longer verifies");
+    assert_eq!(
+        read(&t_old).await,
+        401,
+        "the retired key no longer verifies"
+    );
 }
 
 /// What an IdP can put in a token can't be used to become someone else: an email that only lower-cases to
@@ -955,36 +1298,83 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
 #[tokio::test]
 async fn lookalike_emails_and_odd_group_names_from_an_idp_grant_nothing() {
     let env = start().await;
-    let victim = env.ingest("note", "kent's private note", &["user:kent@x.com".to_string()]).await;
-    let role = env.ingest("report", "pipeline report", &["role:SALES".to_string()]).await;
-    let eng = env.ingest("doc", "engineering plan", &["group:eng".to_string()]).await;
+    let victim = env
+        .ingest(
+            "note",
+            "kent's private note",
+            &["user:kent@x.com".to_string()],
+        )
+        .await;
+    let role = env
+        .ingest("report", "pipeline report", &["role:SALES".to_string()])
+        .await;
+    let eng = env
+        .ingest("doc", "engineering plan", &["group:eng".to_string()])
+        .await;
     let real = jwt("KENT@x.com", &[ORG], ORG, 3600);
     env.eventually(&real, &victim.episode_id, true).await;
 
     // U+212A KELVIN SIGN lower-cases to a plain k; U+0130 lower-cases to i + a combining dot.
-    for spoof in ["\u{212A}ent@x.com", "kent@x.com\u{0307}", "k\u{0307}ent@x.com"] {
+    for spoof in [
+        "\u{212A}ent@x.com",
+        "kent@x.com\u{0307}",
+        "k\u{0307}ent@x.com",
+    ] {
         let t = jwt(spoof, &[ORG], ORG, 3600);
-        assert!(!env.can_read(&t, &victim.episode_id).await, "{spoof:?} read kent's note");
+        assert!(
+            !env.can_read(&t, &victim.episode_id).await,
+            "{spoof:?} read kent's note"
+        );
     }
     // Disabling Kent doesn't disable the lookalike, and doesn't leave Kent in.
     let kelvin = jwt("\u{212A}ent@x.com", &[ORG], ORG, 3600);
     assert_eq!(
-        env.post("/closure", Some(OPS_KEY), json!({"user": "kent@x.com", "disabled": true})).await.0,
+        env.post(
+            "/closure",
+            Some(OPS_KEY),
+            json!({"user": "kent@x.com", "disabled": true})
+        )
+        .await
+        .0,
         200
     );
     assert_eq!(
-        env.post("/episode", Some(&real), json!({"data": [[0, victim.episode_id]]})).await.0,
+        env.post(
+            "/episode",
+            Some(&real),
+            json!({"data": [[0, victim.episode_id]]})
+        )
+        .await
+        .0,
         401
     );
     assert_eq!(
-        env.post("/episode", Some(&kelvin), json!({"data": [[0, victim.episode_id]]})).await.0,
+        env.post(
+            "/episode",
+            Some(&kelvin),
+            json!({"data": [[0, victim.episode_id]]})
+        )
+        .await
+        .0,
         200,
         "a different account isn't disabled by Kent's"
     );
 
     // Groups: a plain one works; one named like a role, or with a comma, a colon or a space, matches nothing.
-    let odd = jwt("amy@x.com", &[ORG, "eng", "role:SALES", "a,b", "group:eng", "x y"], ORG, 3600);
-    assert_eq!(env.readable(&odd, &[&eng.episode_id, &role.episode_id]).await, [true, false]);
+    let odd = jwt(
+        "amy@x.com",
+        &[ORG, "eng", "role:SALES", "a,b", "group:eng", "x y"],
+        ORG,
+        3600,
+    );
+    assert_eq!(
+        env.readable(&odd, &[&eng.episode_id, &role.episode_id])
+            .await,
+        [true, false]
+    );
     let only_role = jwt("amy@x.com", &[ORG, "role:SALES"], ORG, 3600);
-    assert!(!env.can_read(&only_role, &role.episode_id).await, "an IdP group can't be a held role");
+    assert!(
+        !env.can_read(&only_role, &role.episode_id).await,
+        "an IdP group can't be a held role"
+    );
 }
