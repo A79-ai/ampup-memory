@@ -97,7 +97,7 @@ enum Identity {
     /// rows of `{id, sha256, user, groups, admin}`); JWTs are checked with `MEMSTORE_JWT_SECRET` (HS256)
     /// or `MEMSTORE_JWT_PUBLIC_KEY` (RS256) against `MEMSTORE_JWT_ISSUER`, `MEMSTORE_JWT_AUDIENCE` and
     /// the deployment's `MEMSTORE_ORG`.
-    Token(auth::TokenAuth),
+    Token(Box<auth::TokenAuth>),
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
@@ -138,7 +138,7 @@ pub async fn serve_with(
     });
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
     let identity = match std::env::var("MEMSTORE_CALLER_IDENTITY").as_deref() {
-        _ if options.token_auth.is_some() => Identity::Token(options.token_auth.unwrap()),
+        _ if options.token_auth.is_some() => Identity::Token(Box::new(options.token_auth.unwrap())),
         Ok("snowflake") => Identity::Snowflake,
         Ok("google") => Identity::Google {
             bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
@@ -150,7 +150,7 @@ pub async fn serve_with(
                 .filter(|a| !a.is_empty())
                 .collect(),
         },
-        Ok("token") => Identity::Token(token_auth_from_env().await?),
+        Ok("token") => Identity::Token(Box::new(token_auth_from_env().await?)),
         Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
         Err(_) => Identity::Fixed,
     };
