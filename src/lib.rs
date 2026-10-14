@@ -691,6 +691,8 @@ impl Session {
             .await
     }
 
+    /// Top-`k` facts matching `query` the reader may see, valid at `valid_at` (None = any time),
+    /// ordered by `rank` (see [`search::Rank`]).
     pub async fn search(
         &self,
         store: &Store,
@@ -698,11 +700,16 @@ impl Session {
         query: &str,
         k: usize,
         valid_at: Option<i64>,
+        rank: search::Rank,
     ) -> Result<Vec<search::Hit>> {
-        search::search_with(store, &self.scope, &self.vis, who, query, k, valid_at, None).await
+        search::search_with(
+            store, &self.scope, &self.vis, who, query, k, valid_at, None, rank,
+        )
+        .await
     }
 
     /// [`Session::search`] restricted to facts matching `filter`, applied before ranking.
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_filtered(
         &self,
         store: &Store,
@@ -711,6 +718,7 @@ impl Session {
         k: usize,
         valid_at: Option<i64>,
         filter: &search::Filter,
+        rank: search::Rank,
     ) -> Result<Vec<search::Hit>> {
         search::search_with(
             store,
@@ -721,6 +729,7 @@ impl Session {
             k,
             valid_at,
             Some(filter),
+            rank,
         )
         .await
     }
@@ -4102,7 +4111,7 @@ pub fn split_list(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn now_micros() -> i64 {
+pub(crate) fn now_micros() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }
 

@@ -613,8 +613,9 @@ pub fn query_terms(text: &str, extra: &[String]) -> HashSet<String> {
 }
 
 /// Passages the principal may see that match `filter`: ranked by keyword and meaning when there
-/// is `text` (`extra` adds keyword terms), newest first otherwise. At most `k`, one hit per
-/// episode: its best chunk, or its first without text.
+/// is `text` (`extra` adds keyword terms), ordered by `rank` (recency, diversity over source
+/// kinds), newest first otherwise. At most `k`, one hit per episode: its best chunk, or its first
+/// without text.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search(
     store: &Store,
@@ -625,6 +626,7 @@ pub(crate) async fn search(
     extra: &[String],
     filter: &PassageFilter,
     k: usize,
+    rank: search::Rank,
 ) -> Result<Vec<PassageHit>> {
     let index = open_cached(store, scope).await?;
     let files = store.episode_files(scope).await?;
@@ -768,14 +770,16 @@ pub(crate) async fn search(
             .or_insert((p, bm25, d));
     }
 
-    Ok(fuse(hits.into_values().collect(), k))
+    Ok(fuse(hits.into_values().collect(), k, rank))
 }
 
 /// Reciprocal-rank fusion of the keyword and vector rankings, as for facts, over episodes: each
 /// ranks by its best chunk in each, so one long episode can't fill a ranking with its chunks.
-/// Each episode shows its best keyword chunk, else its nearest. Ties go to the stronger keyword
-/// match, then the nearer. At most `k`.
-fn fuse(chunks: Vec<Ranked>, k: usize) -> Vec<PassageHit> {
+/// Each episode shows its best keyword chunk, else its nearest. Both rankings are of the scores
+/// scaled by the episode's recency (`rank.as_of`). Ties go to the stronger keyword match, then
+/// the nearer. With `rank.diverse`, the page is then picked greedily with each source kind
+/// already on it counting [`search::DIVERSITY_DECAY`] less per hit it has. At most `k`.
+fn fuse(chunks: Vec<Ranked>, k: usize, rank: search::Rank) -> Vec<PassageHit> {
     // per episode: the chunk to show, its best keyword score and its nearest distance
     let mut eps: HashMap<String, (Passage, Option<f32>, Option<f32>)> = HashMap::new();
     for (p, bm25, d) in chunks {
@@ -800,8 +804,16 @@ fn fuse(chunks: Vec<Ranked>, k: usize) -> Vec<PassageHit> {
             (a, b) => a.or(b),
         };
     }
-    let mut out: Vec<(Passage, Option<f32>, Option<f32>, f32)> =
-        eps.into_values().map(|(p, b, d)| (p, b, d, 0.0)).collect();
+    // (passage, recency-scaled keyword score, recency-scaled similarity, fused score)
+    let mut out: Vec<(Passage, Option<f32>, Option<f32>, f32)> = eps
+        .into_values()
+        .map(|(p, b, d)| {
+            let bias = search::recency_bias(p.occurred_at, rank.as_of);
+            let kw = b.map(|b| b * bias);
+            let sem = d.map(|d| (1.0 - d / 2.0).max(0.0) * bias);
+            (p, kw, sem, 0.0)
+        })
+        .collect();
     let by_id = |a: &Passage, b: &Passage| a.episode_id.cmp(&b.episode_id);
     out.sort_by(|a, b| {
         b.1.unwrap_or(0.0)
@@ -812,8 +824,8 @@ fn fuse(chunks: Vec<Ranked>, k: usize) -> Vec<PassageHit> {
         h.3 += 1.0 / (search::RRF_K + r as f32);
     }
     out.sort_by(|a, b| {
-        a.2.unwrap_or(f32::INFINITY)
-            .total_cmp(&b.2.unwrap_or(f32::INFINITY))
+        b.2.unwrap_or(f32::NEG_INFINITY)
+            .total_cmp(&a.2.unwrap_or(f32::NEG_INFINITY))
             .then(by_id(&a.0, &b.0))
     });
     for (r, h) in out.iter_mut().filter(|h| h.2.is_some()).enumerate() {
@@ -823,15 +835,93 @@ fn fuse(chunks: Vec<Ranked>, k: usize) -> Vec<PassageHit> {
         b.3.total_cmp(&a.3)
             .then(b.1.unwrap_or(0.0).total_cmp(&a.1.unwrap_or(0.0)))
             .then(
-                a.2.unwrap_or(f32::INFINITY)
-                    .total_cmp(&b.2.unwrap_or(f32::INFINITY)),
+                b.2.unwrap_or(f32::NEG_INFINITY)
+                    .total_cmp(&a.2.unwrap_or(f32::NEG_INFINITY)),
             )
             .then(by_id(&a.0, &b.0))
     });
+    if rank.diverse {
+        out = diversify(out, k);
+    }
     out.truncate(k);
     out.into_iter()
         .map(|(passage, _, _, score)| PassageHit { passage, score })
         .collect()
+}
+
+/// The first `k` of `ranked` (best first) picked greedily, each pick the hit with the highest
+/// fused score times [`search::DIVERSITY_DECAY`] to the number of hits of its source kind already
+/// picked; equal picks keep their rank order. One kind can still fill a page when nothing else
+/// comes close.
+fn diversify(
+    mut ranked: Vec<(Passage, Option<f32>, Option<f32>, f32)>,
+    k: usize,
+) -> Vec<(Passage, Option<f32>, Option<f32>, f32)> {
+    let mut picked = Vec::with_capacity(k.min(ranked.len()));
+    let mut seen: HashMap<String, i32> = HashMap::new();
+    while picked.len() < k && !ranked.is_empty() {
+        let mut best = (0, f32::NEG_INFINITY);
+        for (i, h) in ranked.iter().enumerate() {
+            let n = seen.get(&h.0.source_kind).copied().unwrap_or(0);
+            let s = h.3 * search::DIVERSITY_DECAY.powi(n);
+            if s > best.1 {
+                best = (i, s);
+            }
+        }
+        let h = ranked.remove(best.0);
+        *seen.entry(h.0.source_kind.clone()).or_insert(0) += 1;
+        picked.push(h);
+    }
+    picked
+}
+
+/// When the newest episode the reader may see occurred, over the whole scope (passages or not),
+/// so an answer can say how far its memory reaches. None when they may see nothing.
+pub(crate) async fn newest_visible(
+    store: &Store,
+    scope: &Scope,
+    vis: &Vis,
+    who: &Principal,
+) -> Result<Option<i64>> {
+    static NEWEST: std::sync::LazyLock<Mutex<HashMap<String, (String, Arc<Vec<(i64, String)>>)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let files = store.episode_files(scope).await?;
+    let ns = scope.namespace();
+    let mut key: Vec<&String> = files.keys().collect();
+    key.sort_unstable();
+    let key = key.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
+    let cached = NEWEST
+        .lock()
+        .unwrap()
+        .get(&ns)
+        .filter(|(k, _)| *k == key)
+        .map(|(_, v)| v.clone());
+    let by_time = match cached {
+        Some(v) => v,
+        None => {
+            // every episode, newest first
+            let mut rows: Vec<(i64, String)> = files
+                .values()
+                .flat_map(|bs| {
+                    bs.iter().flat_map(|b| {
+                        let at = crate::timestamps(b, "occurred_at");
+                        crate::strings(b, "episode_id")
+                            .into_iter()
+                            .zip(at)
+                            .map(|(id, t)| (t.unwrap_or_default(), id))
+                    })
+                })
+                .collect();
+            rows.sort_unstable_by(|a, b| b.cmp(a));
+            let v = Arc::new(rows);
+            NEWEST.lock().unwrap().insert(ns, (key, v.clone()));
+            v
+        }
+    };
+    Ok(by_time
+        .iter()
+        .find(|(_, id)| vis.can_see_episode(id, who))
+        .map(|(t, _)| *t))
 }
 
 /// A passage's id: the start of its episode id, then `#` and the chunk.

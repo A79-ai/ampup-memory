@@ -3294,6 +3294,9 @@ so try other spellings when a name finds little. An empty result means nothing y
 that it doesn't exist. Under now and as_of, a newer value of a one-valued attribute replaces the older one, and a value \
 can also end with no replacement (it is then absent under now; find changes reports it as \"ended\", and \
 as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} (a date as to includes that whole day) or \"all\". \
+Text searches rank newer sources and facts a little higher as of the query's time (recency: false ranks by match \
+alone), and a page of passages spreads over kinds of source (diverse: false keeps pure rank order). A passage answer \
+says newest_source (when the newest source you may see occurred): nothing in memory is newer than that. \
 Which to use: records, their history, relations and counts come from entities, facts, count and changes; what \
 someone said or wrote (opinions, promises, concerns, exact wording) comes from find passages. A question \
 about a named entity often needs both: find the record, then passages about it. Example: @EXAMPLE@.";
@@ -3370,9 +3373,9 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }),
         json!({
                 "name": "search_memory",
-                "description": "Full-text search over the team memory's facts. Returns the best \
-                    matches with entity, predicate, value, valid_from (microseconds since epoch) \
-                    and the ids of the episodes each fact cites.",
+                "description": "Full-text search over the team memory's facts, newer facts ranking \
+                    a little higher. Returns the best matches with entity, predicate, value, \
+                    valid_from (microseconds since epoch) and the ids of the episodes each fact cites.",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "k": {"type": "integer", "description": "How many facts (default 10, at most 50)"},

@@ -159,7 +159,7 @@ pub async fn snapshot_pinning(store: &Store, scope: &Scope, writes: usize) -> Re
     let read0 = snapshot(session.read(store, &who, now).await?);
     let look0 = snapshot(session.lookup(store, &who, &entity, "status", now).await?);
     let hits0: BTreeSet<String> = session
-        .search(store, &who, &entity, 10, now)
+        .search(store, &who, &entity, 10, now, crate::search::Rank::now())
         .await?
         .into_iter()
         .map(|h| h.fact.fact_id)
@@ -173,7 +173,7 @@ pub async fn snapshot_pinning(store: &Store, scope: &Scope, writes: usize) -> Re
     let read1 = snapshot(session.read(store, &who, now).await?);
     let look1 = snapshot(session.lookup(store, &who, &entity, "status", now).await?);
     let hits1: BTreeSet<String> = session
-        .search(store, &who, &entity, 10, now)
+        .search(store, &who, &entity, 10, now, crate::search::Rank::now())
         .await?
         .into_iter()
         .map(|h| h.fact.fact_id)
