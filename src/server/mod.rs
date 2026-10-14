@@ -421,6 +421,35 @@ pub async fn serve_with(
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
+    // Engine extraction (`MEMSTORE_EXTRACT`): what's remembered or ingested turns into facts within a few
+    // seconds, read by the model once per episode.
+    if let Some(ex) = crate::extract::Extractor::from_env()? {
+        let st = state.clone();
+        let every = std::env::var("MEMSTORE_EXTRACT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::from_secs(5), Duration::from_secs);
+        eprintln!("extracting facts with {}", ex.id());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let mut scopes = vec![st.scope.clone()];
+                scopes.extend(st.served.lock().unwrap().iter().cloned());
+                scopes.dedup();
+                let store = st.store.read().unwrap().clone();
+                for scope in scopes {
+                    match crate::extract::run(&store, &scope, &ex, 200).await {
+                        Ok(r) if r.episodes + r.failed > 0 => eprintln!(
+                            "extracted {scope}: {} episodes, {} facts, {} to retry",
+                            r.episodes, r.facts, r.failed
+                        ),
+                        Ok(_) => {}
+                        Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
+                    }
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         loop {
             if let Err(e) = refresh(&bg).await {

@@ -5,6 +5,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod extract;
 pub mod harness;
 pub mod metrics;
 pub mod people;
@@ -58,6 +59,9 @@ const SCHEMAS: &str = "schemas";
 /// champion left, a role was removed). Append-only, committed through the ledger like quotes; each
 /// row cites the episode that shows the end, and applies only to readers who can see it.
 const CLOSURES: &str = "fact_closures";
+/// Which episodes an extractor has read: one row per (episode, extractor), committed with the facts it
+/// produced, so an episode is extracted once per extractor and a crash can't leave facts without their row.
+const EXTRACTIONS: &str = "extractions";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
 const DIRECTORY: &str = "directory";
@@ -246,6 +250,17 @@ impl Principal {
 
 /// A raw source record (chat, call, CRM row...). Its body is stored once, content-addressed,
 /// in the customer's bucket (D-2); its metadata row lives in the scope's `episodes` table.
+///
+/// See also [`Extraction`], the record that an extractor has read one.
+/// That `extractor` (a model and prompt, see `extract::Extractor::id`) read `episode_id` and found `facts`
+/// facts in it. Committed with those facts by [`Store::commit_extracted`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Extraction {
+    pub episode_id: String,
+    pub extractor: String,
+    pub facts: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Episode {
     /// sha256 of the body, hex ([`Episode::sourced`]: of the source and the body).
@@ -725,6 +740,7 @@ struct PendingCommit {
     actor: String,
     episodes: Vec<Episode>,
     facts: Vec<Fact>,
+    extractions: Vec<Extraction>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
 }
 
@@ -904,10 +920,13 @@ impl Store {
         self.ensure_table(&ns, QUOTES, quotes_schema()?).await?;
         self.ensure_table(&ns, SCHEMAS, schemas_schema()?).await?;
         self.ensure_table(&ns, CLOSURES, closures_schema()?).await?;
+        self.ensure_table(&ns, EXTRACTIONS, extractions_schema()?)
+            .await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
             absent.remove(&format!("{ns}.{CLOSURES}"));
+            absent.remove(&format!("{ns}.{EXTRACTIONS}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -1242,6 +1261,115 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
+        self.commit_full(scope, branch, actor, episodes, facts, &[])
+            .await
+    }
+
+    /// Commit the facts an extractor read from committed episodes, with one [`Extraction`] row per episode
+    /// it read (also those it found nothing in), on main. Both land in one commit or neither does.
+    pub async fn commit_extracted(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        facts: &[Fact],
+        extractions: &[Extraction],
+    ) -> Result<String> {
+        anyhow::ensure!(!extractions.is_empty(), "nothing extracted");
+        self.commit_full(scope, MAIN, actor, &[], facts, extractions)
+            .await
+    }
+
+    /// The episodes `extractor` has already read on main.
+    pub async fn extracted(&self, scope: &Scope, extractor: &str) -> Result<HashSet<String>> {
+        let ns = scope.namespace();
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.side_rows(&ns, EXTRACTIONS)
+        )?;
+        let mut done = HashSet::new();
+        for b in rows.iter() {
+            let (commit, ep, by) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "extractor"),
+            );
+            for i in 0..b.num_rows() {
+                if by[i] == extractor && vis.committed.contains(&commit[i]) {
+                    done.insert(ep[i].clone());
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Committed episodes on main that `extractor` hasn't read, oldest first, at most `limit`, with their
+    /// bodies. For the engine's own extraction, which reads every episode whatever
+    /// its ACL; the facts it writes cite them, so readers still see only what the episodes allow.
+    pub async fn to_extract(
+        &self,
+        scope: &Scope,
+        extractor: &str,
+        limit: usize,
+    ) -> Result<Vec<Episode>> {
+        let ns = scope.namespace();
+        let done = self.extracted(scope, extractor).await?;
+        let vis = self.visibility(scope, MAIN).await?;
+        let snap = self.rows(&ns, EPISODES).await?;
+        let mut todo: BTreeMap<String, Episode> = BTreeMap::new();
+        for b in snap.rows.iter() {
+            let (commit, id, source) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            let at = timestamps(b, "occurred_at");
+            for i in 0..b.num_rows() {
+                if !vis.committed.contains(&commit[i]) || done.contains(&id[i]) {
+                    continue;
+                }
+                let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
+                todo.entry(id[i].clone()).or_insert_with(|| Episode {
+                    episode_id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: at[i].unwrap_or_default(),
+                    acl,
+                    about: vec![],
+                    index_text: true,
+                    body: vec![],
+                    recorded_at: None,
+                });
+            }
+        }
+        let mut todo: Vec<Episode> = todo.into_values().collect();
+        todo.sort_by_key(|e| e.occurred_at);
+        todo.truncate(limit);
+        let table = snap.table.clone();
+        let reads = todo.into_iter().map(|e| {
+            let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
+            async move {
+                let body =
+                    with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) }).await;
+                body.map(|b| Episode {
+                    body: b.to_vec(),
+                    ..e
+                })
+            }
+        });
+        futures::stream::iter(reads)
+            .buffer_unordered(32)
+            .try_collect()
+            .await
+    }
+
+    async fn commit_full(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        episodes: &[Episode],
+        facts: &[Fact],
+        extractions: &[Extraction],
+    ) -> Result<String> {
         validate_write(episodes, facts)?;
         let facts = &self.typed(scope, branch, facts).await?;
         self.check_about(scope, branch, episodes).await?;
@@ -1266,6 +1394,7 @@ impl Store {
                 actor: actor.to_string(),
                 episodes: episodes.to_vec(),
                 facts: facts.to_vec(),
+                extractions: extractions.to_vec(),
                 done,
             });
             !std::mem::replace(&mut g.leading, true)
@@ -1302,15 +1431,24 @@ impl Store {
     /// One batch of commits: rows grouped per scope into one append per table, then one ledger
     /// append whose rows are chained per (scope, branch).
     async fn commit_batch(&self, batch: &[PendingCommit], ids: &[String]) -> Result<()> {
-        type Rows<'a> = (Vec<(&'a str, &'a Episode)>, Vec<(&'a str, &'a Fact)>);
+        type Rows<'a> = (
+            Vec<(&'a str, &'a Episode)>,
+            Vec<(&'a str, &'a Fact)>,
+            Vec<(&'a str, &'a Extraction)>,
+        );
         let mut by_ns: BTreeMap<String, Rows> = BTreeMap::new();
         for (p, id) in batch.iter().zip(ids) {
             let e = by_ns.entry(p.scope.namespace()).or_default();
             e.0.extend(p.episodes.iter().map(|x| (id.as_str(), x)));
             e.1.extend(p.facts.iter().map(|x| (id.as_str(), x)));
+            e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
         }
-        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs))| async move {
-            tokio::try_join!(self.write_episodes(ns, eps), self.write_facts(ns, fs))
+        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs))| async move {
+            tokio::try_join!(
+                self.write_episodes(ns, eps),
+                self.write_facts(ns, fs),
+                self.write_extractions(ns, xs)
+            )
         }))
         .await?;
         let entries: Vec<(&str, String, &str, &str)> = batch
@@ -1611,6 +1749,36 @@ impl Store {
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, EPISODES);
         }
+        Ok(())
+    }
+
+    async fn write_extractions(&self, ns: &str, rows: &[(&str, &Extraction)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let table = self.write_target(ns, EXTRACTIONS).await?;
+        let s = |v: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(v)) };
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("commit_id", s(rows.iter().map(|r| r.0).collect())),
+            (
+                "episode_id",
+                s(rows.iter().map(|r| r.1.episode_id.as_str()).collect()),
+            ),
+            (
+                "extractor",
+                s(rows.iter().map(|r| r.1.extractor.as_str()).collect()),
+            ),
+            (
+                "facts",
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1.facts))),
+            ),
+            (
+                "recorded_at",
+                ts(std::iter::repeat_n(Some(now_micros()), rows.len())),
+            ),
+        ];
+        append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
+        self.invalidate(ns, EXTRACTIONS);
         Ok(())
     }
 
@@ -3213,6 +3381,16 @@ fn schemas_schema() -> Result<Schema> {
         ("name", true, PrimitiveType::String),
         ("version", true, PrimitiveType::String),
         ("body", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn extractions_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("episode_id", true, PrimitiveType::String),
+        ("extractor", true, PrimitiveType::String),
+        ("facts", true, PrimitiveType::Long),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }

@@ -138,6 +138,14 @@ enum Cmd {
         #[arg(default_value_t = 10)]
         keep: usize,
     },
+    /// Read episodes no extractor run has read yet and commit the facts found (MEMSTORE_EXTRACT picks the model)
+    Extract {
+        #[arg(default_value = "org")]
+        scope: String,
+        /// Most episodes to read in this run
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+    },
     /// Fill missing fact quotes from their source episodes
     BackfillQuotes {
         scope: String,
@@ -503,6 +511,21 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 );
             }
             println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
+        }
+        Cmd::Extract { scope, limit } => {
+            let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
+                anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)")
+            })?;
+            let scope = Scope::parse(&scope)?;
+            store.ensure_scope(&scope).await?;
+            let r = memstore::extract::run(&store, &scope, &ex, limit).await?;
+            println!(
+                "{}: read {} episodes, {} facts, {} failed (retried next run)",
+                ex.id(),
+                r.episodes,
+                r.facts,
+                r.failed
+            );
         }
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
