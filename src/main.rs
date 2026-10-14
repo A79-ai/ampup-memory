@@ -17,6 +17,33 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum TeamCmd {
+    /// Parse the csv and print each person's closure (what `group:` entries they can read)
+    Check { csv: PathBuf },
+    /// Issue one API key per person into the keys file (`MEMSTORE_API_KEYS`), printing each once
+    Keys {
+        csv: PathBuf,
+        /// JSON rows; created if missing
+        keys_file: PathBuf,
+        /// Only these people (comma-separated emails); otherwise everyone without a key
+        #[arg(long)]
+        only: Option<String>,
+        /// Re-issue for everyone (old keys stop working)
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Replace a running server's team: POST the csv to its `/team` with an admin key
+    Load {
+        csv: PathBuf,
+        /// The server, e.g. http://127.0.0.1:8080
+        url: String,
+        /// An admin API key (or MEMSTORE_ADMIN_KEY)
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY")]
+        key: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Write and read back a small fixture, checking visibility, as-of reads and branches
     Smoke { scope: String },
@@ -127,6 +154,11 @@ enum Cmd {
         /// Recompute quotes that are already there
         #[arg(long, env = "MEMSTORE_BACKFILL_REDO")]
         redo: bool,
+    },
+    /// A team pilot from a csv (`email,name,manager,role,team`): check it, issue keys, load it
+    Team {
+        #[command(subcommand)]
+        cmd: TeamCmd,
     },
     /// Load the embedding model and embed some text (checks an image's baked-in model)
     Embed {
@@ -264,6 +296,12 @@ fn principal(user: &str) -> Principal {
 async fn run(cmd: Cmd) -> Result<()> {
     // Commands that need no catalog.
     match &cmd {
+        Cmd::Team { .. } => {
+            let Cmd::Team { cmd } = cmd else {
+                unreachable!()
+            };
+            return team_cmd(cmd).await;
+        }
         Cmd::VerifyCorpus { dir } => {
             println!("{}", corpus::verify(dir)?);
             return Ok(());
@@ -434,6 +472,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             let groups = groups.map_or(vec![], |g| memstore::split_list(&g));
             memstore::serve::serve(port, Scope::parse(&scope)?, groups).await?;
         }
+        Cmd::Team { .. } => unreachable!("handled above"),
         Cmd::SearchBatch { input, output } => search_batch(&store, &input, &output).await?,
         Cmd::Search { scope, user, text } => {
             let t = std::time::Instant::now();
@@ -731,6 +770,71 @@ async fn search_batch(
             serde_json::json!({"id": r["id"], "hits": hits, "snippets": snippets,
                 "search_ms": search_ms, "total_ms": t.elapsed().as_secs_f64() * 1e3})
         )?;
+    }
+    Ok(())
+}
+
+async fn team_cmd(cmd: TeamCmd) -> Result<()> {
+    use memstore::team::{Team, issue_keys};
+    let read = |p: &PathBuf| {
+        std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+    };
+    match cmd {
+        TeamCmd::Check { csv } => {
+            let team = Team::parse(&read(&csv)?)?;
+            for (email, closure) in team.closures() {
+                let p = team.get(&email).unwrap();
+                println!(
+                    "{email} ({}; manager {}): {}",
+                    p.name,
+                    p.manager.as_deref().unwrap_or("-"),
+                    closure.join(" ")
+                );
+            }
+            println!("{} people, ok", team.people().len());
+        }
+        TeamCmd::Keys {
+            csv,
+            keys_file,
+            only,
+            rotate,
+        } => {
+            let team = Team::parse(&read(&csv)?)?;
+            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(&keys_file) {
+                Ok(t) => serde_json::from_str(&t)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", keys_file.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) => anyhow::bail!("{}: {e}", keys_file.display()),
+            };
+            let only = only.map_or(vec![], |o| memstore::split_list(&o));
+            let (issued, rows) = issue_keys(&team, &existing, &only, rotate)?;
+            let tmp = keys_file.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(&rows)?)?;
+            std::fs::rename(&tmp, &keys_file)?;
+            for (email, key) in &issued {
+                println!("{email} {key}");
+            }
+            eprintln!(
+                "{} keys issued, {} rows in {} (restart the server to pick them up)",
+                issued.len(),
+                rows.len(),
+                keys_file.display()
+            );
+        }
+        TeamCmd::Load { csv, url, key } => {
+            let text = read(&csv)?;
+            Team::parse(&text)?; // say what's wrong here, not through the server
+            let res = reqwest::Client::new()
+                .post(format!("{}/team", url.trim_end_matches('/')))
+                .bearer_auth(key)
+                .body(text)
+                .send()
+                .await?;
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            anyhow::ensure!(status.is_success(), "{url}/team: {status} {body}");
+            println!("{body}");
+        }
     }
     Ok(())
 }

@@ -14,6 +14,7 @@ pub mod query;
 pub mod schema;
 pub mod search;
 pub mod serve;
+pub mod team;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -122,7 +123,10 @@ impl Principal {
     /// Adds groups to the closure.
     pub fn add_groups(&mut self, more: impl IntoIterator<Item = String>) {
         self.groups.extend(more);
-        *self = Self::from_parts(std::mem::take(&mut self.user), std::mem::take(&mut self.groups));
+        *self = Self::from_parts(
+            std::mem::take(&mut self.user),
+            std::mem::take(&mut self.groups),
+        );
     }
 
     /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
@@ -134,10 +138,9 @@ impl Principal {
             _ if a == "*" => true,
             Some(("user", u)) => authz::norm_id(u) == authz::norm_id(&self.user),
             // held roles share `groups` as `role:<NAME>`; a group entry never matches one
-            Some(("group", g)) => self
-                .groups
-                .iter()
-                .any(|mine| authz::norm_id(mine) == authz::norm_id(g) && !mine.starts_with("role:")),
+            Some(("group", g)) => self.groups.iter().any(|mine| {
+                authz::norm_id(mine) == authz::norm_id(g) && !mine.starts_with("role:")
+            }),
             Some(("role", r)) => self
                 .groups
                 .iter()
@@ -2075,7 +2078,10 @@ impl Store {
                 strings(b, "acl"),
             );
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed) = (optional_strings(b, "about"), optional_bools(b, "index_text"));
+            let (about, indexed) = (
+                optional_strings(b, "about"),
+                optional_bools(b, "index_text"),
+            );
             for i in 0..b.num_rows() {
                 let at = at[i].unwrap_or(i64::MIN);
                 if !vis.committed.contains(&commit[i]) {
@@ -2111,7 +2117,13 @@ impl Store {
             .into_values()
             .map(|(_, e)| e)
             .filter(|e| target.matches(&e.episode_id, &e.source))
-            .filter(|e| e.acl.iter().map(|a| authz::norm_entry(a)).collect::<BTreeSet<_>>() != want)
+            .filter(|e| {
+                e.acl
+                    .iter()
+                    .map(|a| authz::norm_entry(a))
+                    .collect::<BTreeSet<_>>()
+                    != want
+            })
             .map(|e| Episode {
                 acl: acl.to_vec(),
                 // Rank past the row this replaces even if its writer's clock ran ahead of ours: a change
@@ -2132,10 +2144,8 @@ impl Store {
                     async move { Ok::<_, anyhow::Error>(io.new_input(path)?.read().await?.to_vec()) }
                 })
                 .collect();
-            let bodies: Vec<Result<Vec<u8>>> = futures::stream::iter(reads)
-                .buffered(32)
-                .collect()
-                .await;
+            let bodies: Vec<Result<Vec<u8>>> =
+                futures::stream::iter(reads).buffered(32).collect().await;
             let mut eps = Vec::with_capacity(chunk.len());
             for (e, body) in chunk.iter().zip(bodies) {
                 eps.push(Episode {
@@ -2290,7 +2300,11 @@ impl Store {
             let at = timestamps(b, "recorded_at");
             for i in 0..b.num_rows() {
                 if committed.contains(&commit[i]) {
-                    rows.push((id[i].clone(), at[i].unwrap_or(i64::MIN), split_list(&acl[i])));
+                    rows.push((
+                        id[i].clone(),
+                        at[i].unwrap_or(i64::MIN),
+                        split_list(&acl[i]),
+                    ));
                 }
             }
         }

@@ -5251,6 +5251,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "csv",
  "fastembed",
  "futures",
  "http-body-util",

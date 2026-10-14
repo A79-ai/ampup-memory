@@ -157,6 +157,9 @@ impl AclIndex {
 /// caller's next request: no token re-minting, no re-indexing.
 #[derive(Default)]
 pub struct ClosureStore {
+    /// The pilot team csv's closures by email (`crate::team`), under every caller's token groups and
+    /// the edits; replaced whole when the csv is reloaded.
+    team: Mutex<HashMap<String, Vec<String>>>,
     edits: Mutex<HashMap<String, Edit>>,
     generation: AtomicU64,
     /// Users refused outright (lower-cased: an IdP's casing of an email must not slip past), and the file
@@ -229,13 +232,26 @@ impl ClosureStore {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
+    /// Replace the team csv's closures (emails already normalized).
+    pub fn set_team(&self, closures: HashMap<String, Vec<String>>) {
+        *self.team.lock().unwrap() = closures;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
     /// Bumps whenever any caller's closure was edited; a cached principal is only good for the
     /// generation it was made in.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub fn apply(&self, user: &str, groups: Vec<String>) -> Vec<String> {
+    pub fn apply(&self, user: &str, mut groups: Vec<String>) -> Vec<String> {
+        if let Some(team) = self.team.lock().unwrap().get(&norm_id(user)) {
+            for g in team {
+                if !groups.contains(g) {
+                    groups.push(g.clone());
+                }
+            }
+        }
         let edits = self.edits.lock().unwrap();
         match edits.get(&norm_id(user)) {
             None => groups,
@@ -430,14 +446,22 @@ impl JwtConfig {
         let (keys, alg) = match keys {
             KeySource::Secret(s) => {
                 anyhow::ensure!(s.len() >= 32, "MEMSTORE_JWT_SECRET needs 32+ chars");
-                (Keys::Fixed(DecodingKey::from_secret(s.as_bytes())), Algorithm::HS256)
+                (
+                    Keys::Fixed(DecodingKey::from_secret(s.as_bytes())),
+                    Algorithm::HS256,
+                )
             }
             KeySource::Pem(p) => (
-                Keys::Fixed(DecodingKey::from_rsa_pem(p.as_bytes()).context("MEMSTORE_JWT_PUBLIC_KEY")?),
+                Keys::Fixed(
+                    DecodingKey::from_rsa_pem(p.as_bytes()).context("MEMSTORE_JWT_PUBLIC_KEY")?,
+                ),
                 Algorithm::RS256,
             ),
             KeySource::Jwks(url) => {
-                anyhow::ensure!(url.starts_with("https://") || url.starts_with("http://"), "jwks url");
+                anyhow::ensure!(
+                    url.starts_with("https://") || url.starts_with("http://"),
+                    "jwks url"
+                );
                 (
                     Keys::Jwks(Jwks {
                         url,
@@ -477,7 +501,8 @@ impl JwtConfig {
                     j.refresh(true).await;
                     key = j.keys.read().unwrap().get(&kid).cloned();
                 }
-                let key = key.ok_or_else(|| anyhow::anyhow!("token is signed by an unknown key"))?;
+                let key =
+                    key.ok_or_else(|| anyhow::anyhow!("token is signed by an unknown key"))?;
                 jsonwebtoken::decode::<serde_json::Value>(token, &key, &self.validation)
             }
         }
@@ -487,12 +512,21 @@ impl JwtConfig {
     }
 
     fn caller(&self, claims: &serde_json::Value) -> Result<Caller> {
-        let text = |k: &str| claims[k].as_str().filter(|v| !v.is_empty()).map(String::from);
+        let text = |k: &str| {
+            claims[k]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        };
         if let Some((claim, org)) = &self.opts.org {
-            anyhow::ensure!(text(claim).as_deref() == Some(org.as_str()), "token is for another org");
+            anyhow::ensure!(
+                text(claim).as_deref() == Some(org.as_str()),
+                "token is for another org"
+            );
         }
         anyhow::ensure!(
-            !(self.opts.require_verified_email && claims["email_verified"] == serde_json::Value::Bool(false)),
+            !(self.opts.require_verified_email
+                && claims["email_verified"] == serde_json::Value::Bool(false)),
             "token's email is not verified"
         );
         let user = self
@@ -502,13 +536,21 @@ impl JwtConfig {
             .find_map(|c| text(c))
             .ok_or_else(|| anyhow::anyhow!("token names no user"))?;
         // Everything the token calls this person: disabling any of them locks them out.
-        let mut aliases: Vec<String> = self.opts.user_claims.iter().filter_map(|c| text(c)).collect();
+        let mut aliases: Vec<String> = self
+            .opts
+            .user_claims
+            .iter()
+            .filter_map(|c| text(c))
+            .collect();
         aliases.extend(text("sub"));
         aliases.extend(text("email"));
         aliases.sort();
         aliases.dedup();
         let groups: Vec<String> = match &claims[self.opts.groups_claim.as_str()] {
-            serde_json::Value::Array(a) => a.iter().filter_map(|g| g.as_str().map(String::from)).collect(),
+            serde_json::Value::Array(a) => a
+                .iter()
+                .filter_map(|g| g.as_str().map(String::from))
+                .collect(),
             serde_json::Value::String(s) => s
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|g| !g.is_empty())
