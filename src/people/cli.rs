@@ -1162,6 +1162,7 @@ fn owner() -> Actor {
             std::env::var("USER").unwrap_or_else(|_| "owner".into())
         ),
         superuser: true,
+        owner: true,
         ..Default::default()
     }
 }

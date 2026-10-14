@@ -145,9 +145,10 @@ impl Event {
             {
                 Some(k) => format!(
                     "{} {} key {} for {}{}",
-                    match &k.imported_from {
-                        Some(f) => format!("import file key {f} as"),
-                        None => "create".into(),
+                    match (&k.imported_from, k.verified) {
+                        (Some(f), true) => format!("import file key {f} as"),
+                        (Some(f), false) => format!("import file key {f} (unverified) as"),
+                        (None, _) => "create".into(),
                     },
                     k.role.as_str(),
                     k.name,
@@ -273,6 +274,10 @@ pub struct ServiceKey {
     /// the servers' usage records ([`Directory::with_usage`]) for views. None: never (or not looked up).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<i64>,
+    /// A verified import of a file key: it stands for that file key wherever a server still lists it.
+    /// No other directory key ever does, whatever its hash.
+    #[serde(skip)]
+    pub verified_import: bool,
 }
 
 /// A `key.create` event's detail.
@@ -287,6 +292,10 @@ pub struct KeyDetail {
     /// Imported from a keys file: the row's id and the user it acted as (`ci (svc:ci)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// The import was checked against the file key itself: by a server holding a key with this sha256
+    /// (the row matched it), or by the catalog's owner. Only such a key takes the file key's place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
 }
 
 /// One row of a keys file (`MEMSTORE_API_KEYS`, `memstore keys new`), as `memstore apikey import` reads
@@ -476,8 +485,8 @@ impl Profile {
 #[derive(Clone, Debug, Serialize)]
 pub struct Directory {
     pub orgs: BTreeMap<String, Org>,
-    /// sha256 of every key revoked (or gone with its team or org) and not made again: a file key
-    /// imported and then revoked stays refused, though the keys file may still list it.
+    /// sha256 of every verified file-key import revoked (or gone with its team or org) and not imported
+    /// again: that file key stays refused, though a keys file may still list it.
     #[serde(skip)]
     pub retired_keys: BTreeSet<String>,
 }
@@ -502,7 +511,12 @@ impl Directory {
             }
             if e.op == "org.delete" {
                 if let Some(o) = orgs.remove(&e.org) {
-                    retired.extend(o.keys.into_values().map(|k| k.sha256));
+                    retired.extend(
+                        o.keys
+                            .into_values()
+                            .filter(|k| k.verified_import)
+                            .map(|k| k.sha256),
+                    );
                 }
                 continue;
             }
@@ -518,7 +532,7 @@ impl Directory {
                     // A team made again later is a new team: its old keys don't come back with it.
                     org.keys.retain(|_, k| {
                         let gone = k.team.as_deref() == Some(t);
-                        if gone {
+                        if gone && k.verified_import {
                             retired.insert(k.sha256.clone());
                         }
                         !gone
@@ -589,7 +603,10 @@ impl Directory {
                         .as_deref()
                         .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
                     {
-                        retired.remove(&k.sha256);
+                        let verified_import = k.imported_from.is_some() && k.verified;
+                        if verified_import {
+                            retired.remove(&k.sha256);
+                        }
                         org.keys.insert(
                             k.name,
                             ServiceKey {
@@ -600,12 +617,15 @@ impl Directory {
                                 created_at: e.at,
                                 sha256: k.sha256,
                                 last_used_at: None,
+                                verified_import,
                             },
                         );
                     }
                 }
                 ("key.revoke", _, _) => {
-                    if let Some(k) = e.detail.as_ref().and_then(|name| org.keys.remove(name)) {
+                    if let Some(k) = e.detail.as_ref().and_then(|name| org.keys.remove(name))
+                        && k.verified_import
+                    {
                         retired.insert(k.sha256);
                     }
                 }
@@ -796,6 +816,11 @@ pub struct Actor {
     pub superuser: bool,
     /// How they signed in (an org admin signed in through another org's provider is no admin here).
     pub via: SignIn,
+    /// The catalog's owner, reaching it directly: their imports count as verified (they hold the keys
+    /// files as much as the catalog).
+    pub owner: bool,
+    /// sha256 of the file keys the server checked an import's rows against, and found them to be.
+    pub vouched_keys: BTreeSet<String>,
 }
 
 /// One member of an org as an IdP export lists them.
@@ -1281,6 +1306,10 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             {
                 refuse!("that key is already in use");
             }
+            // A revoked file key's hash stays revoked: making it again would bring the file key back.
+            if dir.retired_keys.contains(&sha256) {
+                refuse!("that key was revoked; make a new one");
+            }
             let detail = KeyDetail {
                 name: name.clone(),
                 sha256,
@@ -1289,6 +1318,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 expires_at: *expires_at,
                 created_by: user_id(me),
                 imported_from: None,
+                verified: false,
             };
             let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
             e.team = team.clone();
@@ -1354,20 +1384,28 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 if !names.insert(name.clone()) {
                     refuse!("two file keys would both be named {name}");
                 }
-                // Imported already (the same key under the same name): nothing to do.
-                if org.keys.get(&name).is_some_and(|s| s.sha256 == sha256) {
+                let verified = actor.owner || actor.vouched_keys.contains(&sha256);
+                // Imported already (the same key under the same name): nothing to do, unless this
+                // import is verified and that one wasn't.
+                let again = org.keys.get(&name).filter(|s| s.sha256 == sha256);
+                if again.is_some_and(|s| s.verified_import || !verified) {
                     continue;
                 }
-                if org.keys.contains_key(&name) {
+                if again.is_none() && org.keys.contains_key(&name) {
                     refuse!("org {org_name} already has a key {name} (revoke it first)");
                 }
-                if dir
-                    .orgs
-                    .values()
-                    .flat_map(|o| o.keys.values())
-                    .any(|s| s.sha256 == sha256)
+                if again.is_none()
+                    && dir
+                        .orgs
+                        .values()
+                        .flat_map(|o| o.keys.values())
+                        .any(|s| s.sha256 == sha256)
                 {
                     refuse!("file key {id} is already in the directory under another name");
+                }
+                // A revoked import stays revoked unless the file key itself is checked again.
+                if dir.retired_keys.contains(&sha256) && !verified {
+                    refuse!("file key {id} was revoked from the directory");
                 }
                 let detail = KeyDetail {
                     name,
@@ -1377,6 +1415,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                     expires_at: None,
                     created_by: user_id(me),
                     imported_from: Some(format!("{id} ({user})")),
+                    verified,
                 };
                 let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
                 e.team = team.clone();

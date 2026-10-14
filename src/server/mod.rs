@@ -469,9 +469,10 @@ async fn request_principal(
         Identity::Token(auth) => {
             // Orgs' own providers and keys live in the directory: read it only for a token that may be
             // theirs. A key the deployment's own keys don't know may be an org's.
-            // The directory is where keys live: a key it holds is its key, even if a keys file lists
-            // it too (it was imported), and one revoked there stays revoked. Only an admin file key,
-            // which no directory key can stand for, is the file's alone.
+            // The directory is where keys live. A file key it imported, checked against the file key
+            // itself, is the directory's key from then on, even where a keys file still lists it, and
+            // once revoked there stays revoked. No other directory key ever takes a file key's place,
+            // whatever hash it was given; an admin file key is the file's alone.
             let file_key = match token.starts_with(auth::KEY_PREFIX) {
                 true => Some(auth.key_caller(token)),
                 false => None,
@@ -481,15 +482,26 @@ async fn request_principal(
             {
                 let d = directory_auth(state).await?;
                 match file_key {
-                    Some(f) if !d.keys.iter().any(|k| k.sha256 == f.sha256) => {
-                        anyhow::ensure!(
-                            !d.retired.contains(&f.sha256),
-                            "api key {} was revoked from the directory",
-                            f.id
-                        );
-                        auth.authenticate(token).await?
+                    Some(f) => {
+                        let mine: Vec<auth::OrgKey> = d
+                            .keys
+                            .iter()
+                            .filter(|k| k.replaces_file_key && k.sha256 == f.sha256)
+                            .cloned()
+                            .collect();
+                        if mine.is_empty() {
+                            anyhow::ensure!(
+                                !d.retired.contains(&f.sha256),
+                                "api key {} was revoked from the directory",
+                                f.id
+                            );
+                            auth.authenticate(token).await?
+                        } else {
+                            // Expired or not, the imported key decides: never its file twin.
+                            auth::org_key_caller(token, &mine)?
+                        }
                     }
-                    _ => auth::org_key_caller(token, &d.keys)?,
+                    None => auth::org_key_caller(token, &d.keys)?,
                 }
             } else {
                 let providers = if auth.wants_org_providers(token) {
@@ -559,6 +571,7 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
                 role: k.role,
                 expires_at: k.expires_at,
                 sha256: k.sha256.clone(),
+                replaces_file_key: k.verified_import,
             })
         })
         .collect();
@@ -1870,6 +1883,14 @@ async fn directory_change(
     }
     // An imported row must be the key this server holds under that sha256, if it holds one: nobody can
     // pass off an operator's file key (an admin key above all) as a lesser one and so take it over.
+    let mut vouched = std::collections::BTreeSet::new();
+    // A new key's hash is the client's to choose: never one of this server's file keys, which the
+    // client may have read from the keys file without holding the key.
+    if let (Change::CreateKey { sha256, .. }, Some(auth)) = (&change, state.token_auth())
+        && auth.file_key(sha256).is_some()
+    {
+        return Err(Refused("that key is already in use".into()).into());
+    }
     if let (Change::ImportKeys { keys, .. }, Some(auth)) = (&change, state.token_auth()) {
         use crate::people::directory::user_id;
         for k in keys {
@@ -1885,6 +1906,7 @@ async fn directory_change(
                     );
                     return Err(Refused(msg).into());
                 }
+                vouched.insert(k.sha256.to_ascii_lowercase());
             }
         }
     }
@@ -1892,6 +1914,8 @@ async fn directory_change(
         user: who.user().to_string(),
         superuser,
         via: via.clone(),
+        owner: false,
+        vouched_keys: vouched,
     };
     let dry_run = req["dry_run"] == true;
     if let (Change::SetProvider { provider, .. }, Some(auth)) = (&change, state.token_auth()) {

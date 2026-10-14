@@ -349,6 +349,9 @@ pub struct OrgKey {
     pub expires_at: Option<i64>,
     #[serde(skip)]
     pub sha256: String,
+    /// A verified import of a file key: it, and only it, takes that file key's place.
+    #[serde(skip)]
+    pub replaces_file_key: bool,
 }
 
 impl OrgKey {
