@@ -2170,12 +2170,19 @@ impl Store {
         }
     }
 
+    /// Whether a table exists: not when its namespace doesn't (a fresh catalog has none of the
+    /// system tables, nor their namespace, and some catalogs answer that with an error).
+    async fn has_table(&self, ident: &TableIdent) -> Result<bool> {
+        Ok(self.catalog.namespace_exists(ident.namespace()).await?
+            && self.catalog.table_exists(ident).await?)
+    }
+
     /// The directory table as it is now; none before the first change.
     async fn directory_table(&self) -> Result<Option<Table>> {
         let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), DIRECTORY.into());
         match with_retries(|| async { Ok(self.catalog.load_table(&ident).await?) }).await {
             Ok(t) => Ok(Some(t)),
-            Err(_) if !self.catalog.table_exists(&ident).await? => Ok(None),
+            Err(_) if !self.has_table(&ident).await? => Ok(None),
             Err(e) => Err(e).context("load table memory_system.directory"),
         }
     }
@@ -2488,7 +2495,7 @@ impl Store {
             NamespaceIdent::new(SYSTEM_NS.into()),
             DIRECTORY_SNAPSHOT.into(),
         );
-        if !self.catalog.table_exists(&ident).await? {
+        if !self.has_table(&ident).await? {
             return Ok(None);
         }
         let table = self.table(SYSTEM_NS, DIRECTORY_SNAPSHOT).await?;
@@ -2742,7 +2749,7 @@ impl Store {
             if checked.is_some_and(|at| at.elapsed() < self.max_staleness) {
                 return Ok(NONE.clone());
             }
-            if !self.catalog.table_exists(&ident).await? {
+            if !self.has_table(&ident).await? {
                 self.no_side_table
                     .lock()
                     .unwrap()

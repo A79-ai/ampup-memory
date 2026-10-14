@@ -1199,6 +1199,15 @@ async fn secrets_check() -> Vec<Check> {
     };
     match platform::catalog_from_env().await {
         Ok(c) => out.push(match Store::new(c).check_directory().await {
+            // A fresh catalog: nothing set up an org yet. Keys files' keys serve as they are.
+            Ok(r) if r.snapshot.is_none() && r.events == 0 => Check {
+                what: "directory".into(),
+                ok: true,
+                warn: true,
+                detail: "none yet: no orgs, so no org keys, retired keys or identity providers \
+                         (keys files' keys serve as they are)"
+                    .into(),
+            },
             Ok(r) => Check {
                 what: "directory snapshot".into(),
                 ok: r.problems.is_empty(),
