@@ -1,0 +1,12 @@
+{
+  "name": "memstore",
+  "description": "Team memory for coding agents",
+  "owner": { "name": "A79" },
+  "plugins": [
+    {
+      "name": "memstore",
+      "source": "./plugins/claude-code",
+      "description": "Remember Claude Code sessions in memstore and recall what the team knows into new ones"
+    }
+  ]
+}
