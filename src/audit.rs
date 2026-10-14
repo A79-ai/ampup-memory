@@ -1,0 +1,578 @@
+//! The audit log: who changed access, who signed in, who was refused, and which key read or wrote what.
+//!
+//! Four kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
+//!
+//! - `change`: a directory change (`memory_system.directory`, already an append-only log with each
+//!   change's time, actor and org). It is read from there, not copied.
+//! - `signin`: a person's identity-provider token, first seen by a server in an hour for an org.
+//! - `refusal`: a 401 or 403, with the caller (`-` when no credential proved who they are), the path and
+//!   the reason. Attributed to the org the caller selected (for `/admin`, the org the request names).
+//! - `key`: a service key's use, per key, path and hour: how many reads and writes.
+//!
+//! The last three are frequent, so a server buffers them in memory ([`Recorder`]) and appends them to
+//! their own table (`memory_system.audit`) in one write every so often (`MEMSTORE_AUDIT_FLUSH_SECS`,
+//! default 60), when an audit is read through it, and on shutdown. Recording never waits on the catalog
+//! and never fails a request: a write that fails is logged and retried with the next one, and past
+//! [`MAX_PENDING`] buffered rows new events are dropped (and counted in the log) rather than held. Refusals,
+//! which anyone can cause, get half of that and sign-ins and key use the other half, so a flood of
+//! refusals can't push out the record of who signed in or what a key did.
+//!
+//! Events hold ids, counts and reasons only: never a token, a key or its hash, a client secret, or memory.
+//! Every stored string is cleaned first ([`clean`]): control characters go, anything shaped like a key
+//! (`msk_…`) or a JWT (`eyJ…`) is redacted, and it is cut to a bounded length.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use arrow_array::{Array, ArrayRef, Int64Array, StringArray, cast::AsArray, types::Int64Type};
+use iceberg::spec::{PrimitiveType, Schema};
+use serde_json::{Value, json};
+
+use crate::{OnConflict, SYSTEM_NS, Store, append, optional_strings, schema, timestamps, ts};
+
+/// The high-volume events' table (`memory_system.audit`).
+pub const AUDIT: &str = "audit";
+/// Buffered rows a server holds at most; beyond this, new events are dropped (and logged) until a write
+/// lands, so a flood of refusals can't grow memory without bound.
+pub const MAX_PENDING: usize = 10_000;
+/// How often a server writes its buffered events, unless `MEMSTORE_AUDIT_FLUSH_SECS` says otherwise.
+pub const DEFAULT_FLUSH: Duration = Duration::from_secs(60);
+const HOUR_US: i64 = 3_600_000_000;
+/// Longest stored string (characters).
+const MAX_TEXT: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Change,
+    Signin,
+    Refusal,
+    Key,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Change => "change",
+            Kind::Signin => "signin",
+            Kind::Refusal => "refusal",
+            Kind::Key => "key",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "change" => Kind::Change,
+            "signin" => Kind::Signin,
+            "refusal" => Kind::Refusal,
+            "key" => Kind::Key,
+            _ => anyhow::bail!("an audit kind is change, signin, refusal or key, got {s:?}"),
+        })
+    }
+}
+
+/// One audit event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    /// µs since the epoch: when it happened (`key`: the start of its hour).
+    pub at: i64,
+    pub kind: Kind,
+    pub org: Option<String>,
+    /// Who: a person's id, `key:<org>/<name>`, an operator's key's user, or `-` (no credential proved it).
+    pub actor: String,
+    /// `key`: the memory it used (`org:acme`, `team:acme/sales`).
+    pub scope: Option<String>,
+    /// `refusal`, `key`: the request's path (`/search`; `/mcp search_memory` for a tool call).
+    pub path: Option<String>,
+    /// `change`: what changed. `signin`: through which provider. `refusal`: why.
+    pub detail: Option<String>,
+    /// `refusal`: the HTTP status.
+    pub status: Option<i64>,
+    /// `refusal`: how many identical refusals this row stands for; otherwise 1.
+    pub count: i64,
+    /// `key`: reads and writes in the hour.
+    pub reads: i64,
+    pub writes: i64,
+}
+
+impl Entry {
+    fn new(at: i64, kind: Kind, org: Option<String>, actor: String) -> Self {
+        Entry {
+            at,
+            kind,
+            org,
+            actor,
+            scope: None,
+            path: None,
+            detail: None,
+            status: None,
+            count: 1,
+            reads: 0,
+            writes: 0,
+        }
+    }
+
+    /// As the audit view shows it.
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "at": rfc3339(self.at),
+            "kind": self.kind.as_str(),
+            "org": self.org,
+            "actor": self.actor,
+        });
+        let o = v.as_object_mut().unwrap();
+        for (k, s) in [
+            ("scope", &self.scope),
+            ("path", &self.path),
+            ("detail", &self.detail),
+        ] {
+            if let Some(s) = s {
+                o.insert(k.into(), json!(s));
+            }
+        }
+        if let Some(s) = self.status {
+            o.insert("status".into(), json!(s));
+        }
+        match self.kind {
+            Kind::Refusal => {
+                o.insert("count".into(), json!(self.count));
+            }
+            Kind::Key => {
+                o.insert("reads".into(), json!(self.reads));
+                o.insert("writes".into(), json!(self.writes));
+            }
+            _ => {}
+        }
+        v
+    }
+}
+
+/// `2026-10-14T09:12:03Z`.
+pub fn rfc3339(us: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(us)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
+fn now_us() -> i64 {
+    chrono::Utc::now().timestamp_micros()
+}
+
+/// A string as it may be stored: no control characters, nothing shaped like a key or a token, bounded.
+pub fn clean(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out = String::with_capacity(s.len().min(MAX_TEXT));
+    let mut rest = s.as_str();
+    while !rest.is_empty() {
+        let next = ["msk_", "eyJ"].iter().filter_map(|p| rest.find(p)).min();
+        match next {
+            None => {
+                out.push_str(rest);
+                break;
+            }
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                let tail = &rest[i..];
+                let end = tail
+                    .find(|c: char| {
+                        !(c.is_ascii_alphanumeric()
+                            || matches!(c, '_' | '-' | '.' | '+' | '/' | '='))
+                    })
+                    .unwrap_or(tail.len());
+                out.push_str("[redacted]");
+                rest = &tail[end..];
+            }
+        }
+    }
+    out.chars().take(MAX_TEXT).collect()
+}
+
+/// An org name as it may be stored: a valid one, else none (so a refusal can't land in an org by a
+/// name that only looks like it).
+fn org_name(org: Option<&str>) -> Option<String> {
+    org.filter(|o| crate::check_name("org", o).is_ok())
+        .map(String::from)
+}
+
+/// Refusals buffered: (org, actor, path, status, reason) -> (first at, count).
+type RefusalKey = (Option<String>, String, String, i64, String);
+/// Key uses buffered: (org, key, scope, path, hour) -> (reads, writes).
+type KeyUseKey = (String, String, String, String, i64);
+
+#[derive(Default)]
+struct Pending {
+    refusals: HashMap<RefusalKey, (i64, i64)>,
+    signins: Vec<Entry>,
+    /// (user, org) first seen in `seen_hour`.
+    seen: std::collections::HashSet<(String, Option<String>)>,
+    seen_hour: i64,
+    keys: HashMap<KeyUseKey, (i64, i64)>,
+    /// Rows a failed write handed back, written with the next: refusals, and the rest.
+    retry_refusals: Vec<Entry>,
+    retry: Vec<Entry>,
+    /// Events dropped because the buffer was full, since the last log line about it.
+    dropped: u64,
+}
+
+impl Pending {
+    /// Buffered rows: refusals, and the rest.
+    fn rows(&self) -> (usize, usize) {
+        (
+            self.refusals.len() + self.retry_refusals.len(),
+            self.signins.len() + self.keys.len() + self.retry.len(),
+        )
+    }
+
+    /// Room for one more row (a refusal, or another kind); if not, count it as dropped.
+    fn room(&mut self, refusal: bool) -> bool {
+        let (r, other) = self.rows();
+        let ok = if refusal { r } else { other } < MAX_PENDING / 2;
+        if !ok {
+            self.dropped += 1;
+        }
+        ok
+    }
+}
+
+/// A server's audit buffer: recording is a map update under a lock, never a catalog call.
+#[derive(Default)]
+pub struct Recorder {
+    pending: Mutex<Pending>,
+    /// One write at a time (the timer's, a reader's, shutdown's).
+    writing: tokio::sync::Mutex<()>,
+}
+
+impl Recorder {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// A 401 or 403. `actor` is `-` when no credential proved who the caller is.
+    pub fn refusal(&self, org: Option<&str>, actor: &str, path: &str, status: u16, reason: &str) {
+        let key = (
+            org_name(org),
+            clean(actor),
+            clean(path),
+            status as i64,
+            clean(reason),
+        );
+        let mut p = self.pending.lock().unwrap();
+        if let Some((_, n)) = p.refusals.get_mut(&key) {
+            *n += 1;
+        } else if p.room(true) {
+            p.refusals.insert(key, (now_us(), 1));
+        }
+    }
+
+    /// A person's identity-provider token was accepted; recorded the first time this server sees them in
+    /// an hour for `org`.
+    pub fn signin(&self, org: Option<&str>, user: &str, detail: &str) {
+        let at = now_us();
+        let hour = at.div_euclid(HOUR_US);
+        let (org, user) = (org_name(org), clean(user));
+        let mut p = self.pending.lock().unwrap();
+        if p.seen_hour != hour {
+            p.seen.clear();
+            p.seen_hour = hour;
+        }
+        if p.seen.contains(&(user.clone(), org.clone())) || !p.room(false) {
+            return;
+        }
+        p.seen.insert((user.clone(), org.clone()));
+        let mut e = Entry::new(at, Kind::Signin, org, user);
+        e.detail = Some(clean(detail));
+        p.signins.push(e);
+    }
+
+    /// A service key read (or wrote) through `path`.
+    pub fn key_use(&self, org: &str, key: &str, scope: &str, path: &str, write: bool) {
+        let Some(org) = org_name(Some(org)) else {
+            return;
+        };
+        let hour = now_us().div_euclid(HOUR_US) * HOUR_US;
+        let k = (org, clean(key), clean(scope), clean(path), hour);
+        let mut p = self.pending.lock().unwrap();
+        if !p.keys.contains_key(&k) && !p.room(false) {
+            return;
+        }
+        let (r, w) = p.keys.entry(k).or_default();
+        if write {
+            *w += 1;
+        } else {
+            *r += 1;
+        }
+    }
+
+    /// Everything buffered, as rows; the buffer is left empty (sign-ins already seen stay seen).
+    fn take(&self) -> (Vec<Entry>, u64) {
+        let mut p = self.pending.lock().unwrap();
+        let mut rows = std::mem::take(&mut p.retry);
+        rows.append(&mut p.retry_refusals);
+        rows.append(&mut p.signins);
+        for ((org, actor, path, status, reason), (at, n)) in p.refusals.drain() {
+            let mut e = Entry::new(at, Kind::Refusal, org, actor);
+            e.path = Some(path);
+            e.status = Some(status);
+            e.detail = Some(reason);
+            e.count = n;
+            rows.push(e);
+        }
+        for ((org, key, scope, path, hour), (r, w)) in p.keys.drain() {
+            let mut e = Entry::new(hour, Kind::Key, Some(org), key);
+            e.scope = Some(scope);
+            e.path = Some(path);
+            e.reads = r;
+            e.writes = w;
+            rows.push(e);
+        }
+        (rows, std::mem::take(&mut p.dropped))
+    }
+
+    /// Write what is buffered, in one append. On failure the rows go back to be written next time (as many
+    /// as fit), and the error is returned for the caller to log: nothing a request waits on.
+    pub async fn flush(&self, store: &Store) -> Result<usize> {
+        let _one = self.writing.lock().await;
+        let (rows, dropped) = self.take();
+        if dropped > 0 {
+            eprintln!(
+                "audit: {dropped} events dropped: the buffer held {MAX_PENDING} rows the catalog hadn't taken"
+            );
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let n = rows.len();
+        match store.append_audit(&rows).await {
+            Ok(()) => Ok(n),
+            Err(e) => {
+                let mut guard = self.pending.lock().unwrap();
+                let p = &mut *guard;
+                let (r, other) = p.rows();
+                let (mut room_r, mut room) = (
+                    (MAX_PENDING / 2).saturating_sub(r),
+                    (MAX_PENDING / 2).saturating_sub(other),
+                );
+                for row in rows {
+                    let (left, to) = if row.kind == Kind::Refusal {
+                        (&mut room_r, &mut p.retry_refusals)
+                    } else {
+                        (&mut room, &mut p.retry)
+                    };
+                    if *left > 0 {
+                        *left -= 1;
+                        to.push(row);
+                    } else {
+                        p.dropped += 1;
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Write every `every`, for as long as the server runs; a failure is a warning, retried next time.
+    pub async fn flush_every(self: Arc<Self>, every: Duration, store: impl Fn() -> Arc<Store>) {
+        loop {
+            tokio::time::sleep(every).await;
+            if let Err(e) = self.flush(&store()).await {
+                eprintln!("audit: events not written yet (kept, retried in {every:?}): {e:#}");
+            }
+        }
+    }
+}
+
+/// The flush interval: `MEMSTORE_AUDIT_FLUSH_SECS`, else [`DEFAULT_FLUSH`].
+pub fn flush_interval() -> Duration {
+    std::env::var("MEMSTORE_AUDIT_FLUSH_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map_or(DEFAULT_FLUSH, Duration::from_secs)
+}
+
+fn audit_schema() -> Result<Schema> {
+    schema(&[
+        ("at", true, PrimitiveType::Timestamptz),
+        ("kind", true, PrimitiveType::String),
+        ("org", false, PrimitiveType::String),
+        ("actor", true, PrimitiveType::String),
+        ("scope", false, PrimitiveType::String),
+        ("path", false, PrimitiveType::String),
+        ("detail", false, PrimitiveType::String),
+        ("status", false, PrimitiveType::Long),
+        ("count", false, PrimitiveType::Long),
+        ("reads", false, PrimitiveType::Long),
+        ("writes", false, PrimitiveType::Long),
+    ])
+}
+
+fn longs(b: &arrow_array::RecordBatch, col: &str) -> Vec<Option<i64>> {
+    match b.column_by_name(col) {
+        Some(a) if a.data_type() == &arrow_schema::DataType::Int64 => {
+            let a = a.as_primitive::<Int64Type>();
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+                .collect()
+        }
+        _ => vec![None; b.num_rows()],
+    }
+}
+
+impl Store {
+    /// Append audit rows (`memory_system.audit`), all in one write.
+    pub async fn append_audit(&self, rows: &[Entry]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.ensure_table(SYSTEM_NS, AUDIT, audit_schema()?).await?;
+        self.no_side_table
+            .lock()
+            .unwrap()
+            .remove(&format!("{SYSTEM_NS}.{AUDIT}"));
+        let text = |f: &dyn Fn(&Entry) -> Option<&str>| -> ArrayRef {
+            Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let long = |f: &dyn Fn(&Entry) -> Option<i64>| -> ArrayRef {
+            Arc::new(Int64Array::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let table = self.table(SYSTEM_NS, AUDIT).await?;
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("at", ts(rows.iter().map(|e| Some(e.at)))),
+                ("kind", text(&|e| Some(e.kind.as_str()))),
+                ("org", text(&|e| e.org.as_deref())),
+                ("actor", text(&|e| Some(e.actor.as_str()))),
+                ("scope", text(&|e| e.scope.as_deref())),
+                ("path", text(&|e| e.path.as_deref())),
+                ("detail", text(&|e| e.detail.as_deref())),
+                ("status", long(&|e| e.status)),
+                ("count", long(&|e| Some(e.count))),
+                ("reads", long(&|e| Some(e.reads))),
+                ("writes", long(&|e| Some(e.writes))),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(SYSTEM_NS, AUDIT);
+        Ok(())
+    }
+
+    /// Every row of `memory_system.audit` (none before the first write).
+    pub async fn audit_rows(&self) -> Result<Vec<Entry>> {
+        let batches = self.side_rows(SYSTEM_NS, AUDIT).await?;
+        let mut out = vec![];
+        for b in batches.iter() {
+            if b.column_by_name("at").is_none() {
+                continue;
+            }
+            let at = timestamps(b, "at");
+            let (kind, org, actor) = (
+                optional_strings(b, "kind"),
+                optional_strings(b, "org"),
+                optional_strings(b, "actor"),
+            );
+            let (scope, path, detail) = (
+                optional_strings(b, "scope"),
+                optional_strings(b, "path"),
+                optional_strings(b, "detail"),
+            );
+            let (status, count, reads, writes) = (
+                longs(b, "status"),
+                longs(b, "count"),
+                longs(b, "reads"),
+                longs(b, "writes"),
+            );
+            for i in 0..b.num_rows() {
+                let Some(kind) = kind[i].as_deref().and_then(|k| Kind::parse(k).ok()) else {
+                    continue;
+                };
+                out.push(Entry {
+                    at: at[i].unwrap_or_default(),
+                    kind,
+                    org: org[i].clone(),
+                    actor: actor[i].clone().unwrap_or_default(),
+                    scope: scope[i].clone(),
+                    path: path[i].clone(),
+                    detail: detail[i].clone(),
+                    status: status[i],
+                    count: count[i].unwrap_or(1),
+                    reads: reads[i].unwrap_or_default(),
+                    writes: writes[i].unwrap_or_default(),
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// An org's audit since `since` (µs since the epoch), oldest first, optionally of one kind: its
+/// directory changes and the events servers wrote. A key's uses in one hour, written in several rows
+/// (one per write, per server), come back as one. The second value lists what couldn't be read.
+pub async fn collect(
+    store: &Store,
+    org: &str,
+    since: i64,
+    kind: Option<Kind>,
+) -> Result<(Vec<Entry>, Vec<String>)> {
+    let wants = |k: Kind| kind.is_none_or(|w| w == k);
+    let mut out = vec![];
+    let mut warnings = vec![];
+    if wants(Kind::Change) {
+        for e in store.directory_events().await? {
+            if e.org != org || e.at < since {
+                continue;
+            }
+            // What changed, in words: never the event's raw detail, which holds a key's hash or a
+            // provider's (sealed) client secret.
+            let mut a = Entry::new(e.at, Kind::Change, Some(e.org.clone()), clean(&e.actor));
+            a.detail = Some(clean(&e.describe()));
+            out.push(a);
+        }
+    }
+    if [Kind::Signin, Kind::Refusal, Kind::Key]
+        .into_iter()
+        .any(wants)
+    {
+        match store.audit_rows().await {
+            Ok(rows) => {
+                let mut keys: Vec<Entry> = vec![];
+                for e in rows {
+                    if e.org.as_deref() != Some(org) || !wants(e.kind) {
+                        continue;
+                    }
+                    if e.kind == Kind::Key {
+                        // An hour that ends after `since` had uses after it.
+                        if e.at + HOUR_US <= since {
+                            continue;
+                        }
+                        match keys.iter_mut().find(|k| {
+                            (k.at, &k.actor, &k.scope, &k.path)
+                                == (e.at, &e.actor, &e.scope, &e.path)
+                        }) {
+                            Some(k) => {
+                                k.reads += e.reads;
+                                k.writes += e.writes;
+                            }
+                            None => keys.push(e),
+                        }
+                    } else if e.at >= since {
+                        out.push(e);
+                    }
+                }
+                out.extend(keys);
+            }
+            Err(e) => warnings.push(format!(
+                "sign-ins, refusals and key use are unavailable: {}",
+                clean(&format!("{e:#}"))
+            )),
+        }
+    }
+    out.sort_by(|a, b| a.at.cmp(&b.at).then(a.kind.as_str().cmp(b.kind.as_str())));
+    Ok((out, warnings))
+}

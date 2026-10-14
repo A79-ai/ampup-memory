@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::auth;
 use crate::people::team;
 use crate::{MAIN, Principal, Scope, Store, platform, query, search};
+use crate::{audit, auth};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -77,6 +77,8 @@ struct State {
     secret_key: Option<auth::secret::SecretKey>,
     /// Where `env:` client secrets are looked up: the process environment unless the embedder gave one.
     secret_env: Option<HashMap<String, String>>,
+    /// Sign-ins, refusals and key use, buffered until they are written (`crate::audit`).
+    audit: Arc<audit::Recorder>,
 }
 
 impl State {
@@ -149,6 +151,10 @@ pub struct Options {
     pub secret_key: Option<auth::secret::SecretKey>,
     /// The environment `env:MEMSTORE_IDP_SECRET_…` client secrets are read from (the process's otherwise).
     pub secret_env: Option<HashMap<String, String>>,
+    /// How often buffered audit events are written (`MEMSTORE_AUDIT_FLUSH_SECS` otherwise).
+    pub audit_flush: Option<Duration>,
+    /// Stop serving when notified (as on SIGTERM or Ctrl-C otherwise), writing buffered audit events first.
+    pub shutdown: Option<Arc<tokio::sync::Notify>>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -231,7 +237,14 @@ pub async fn serve_with(
         providers: Default::default(),
         secret_key,
         secret_env: options.secret_env,
+        audit: audit::Recorder::new(),
     });
+    // Audit events are written in batches, never per request.
+    let writer = state.clone();
+    tokio::spawn(state.audit.clone().flush_every(
+        options.audit_flush.unwrap_or_else(audit::flush_interval),
+        move || writer.store.read().unwrap().clone(),
+    ));
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -258,7 +271,48 @@ pub async fn serve_with(
             }
         });
     }
-    listen(state, &bind, port, false).await
+    let stop = async {
+        match options.shutdown {
+            Some(n) => n.notified().await,
+            None => shutdown_signal().await,
+        }
+    };
+    tokio::select! {
+        r = listen(state.clone(), &bind, port, false) => r?,
+        _ = stop => eprintln!("shutting down"),
+    }
+    let store = state.store.read().unwrap().clone();
+    // Bounded: a catalog that doesn't answer doesn't keep the process from stopping.
+    match tokio::time::timeout(Duration::from_secs(10), state.audit.flush(&store)).await {
+        Ok(Ok(n)) => eprintln!("audit: wrote {n} buffered events"),
+        Ok(Err(e)) => eprintln!("audit: buffered events lost at shutdown: {e:#}"),
+        Err(_) => eprintln!("audit: buffered events lost at shutdown: the catalog took over 10s"),
+    }
+    Ok(())
+}
+
+/// SIGTERM (how Cloud Run and Kubernetes stop a container) or Ctrl-C.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => return std::future::pending().await,
+            };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c().await
+}
+
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await
+    }
 }
 
 async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Result<()> {
@@ -1174,6 +1228,10 @@ async fn handle(
         }
         r
     };
+    // Every 401 and 403 goes to the audit log, with the caller (`-`: no credential proved who) and why.
+    let refused = |org: Option<&str>, actor: &str, status: u16, reason: &str| {
+        state.audit.refusal(org, actor, &path, status, reason)
+    };
     // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
     // don't. Refuse any Origin that isn't explicitly allowed.
     if let Some(origin) = req
@@ -1186,6 +1244,9 @@ async fn handle(
             .split(',')
             .any(|a| !a.is_empty() && a.trim() == origin)
         {
+            state
+                .audit
+                .refusal(sel_org.as_deref(), "-", &path, 403, "origin not allowed");
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": "origin not allowed"}),
@@ -1296,6 +1357,7 @@ async fn handle(
     if acl_feed {
         if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
+            refused(sel_org.as_deref(), "-", 401, &e.to_string());
             return Ok(reply(
                 StatusCode::UNAUTHORIZED,
                 json!({"error": "unauthorized"}),
@@ -1321,6 +1383,7 @@ async fn handle(
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
                     None => {
                         eprintln!("team csv refused: {e:#}");
+                        refused(sel_org.as_deref(), "-", 401, &e.to_string());
                         reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                     }
                 },
@@ -1333,6 +1396,7 @@ async fn handle(
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => {
                     eprintln!("closure refused: {e:#}");
+                    refused(sel_org.as_deref(), "-", 401, &e.to_string());
                     reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                 }
             },
@@ -1356,6 +1420,7 @@ async fn handle(
             .and_then(|v| v["sessionUser"].as_str().map(String::from));
         let Some(source) = source else {
             eprintln!("refused {path} (header user {user}): no caller credential");
+            refused(sel_org.as_deref(), "-", 401, "no caller credential");
             return Ok(unauthorized("unauthorized"));
         };
         match request_principal(
@@ -1369,6 +1434,7 @@ async fn handle(
             Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
+                refused(sel_org.as_deref(), "-", 401, &e.to_string());
                 return Ok(unauthorized("unauthorized"));
             }
         }
@@ -1379,13 +1445,26 @@ async fn handle(
     };
     if admin {
         let who = who.expect("public port");
+        // An `/admin` request is about the org it names (else the one selected).
+        let named = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v["org"].as_str().map(String::from));
+        let org = named.as_deref().or(sel_org.as_deref());
         return Ok(
             match directory_change(&state, &who, &via, superuser, &body).await {
-                Ok(v) => reply(StatusCode::OK, v),
+                Ok(v) => {
+                    if via.person {
+                        state.audit.signin(org, who.user(), &provider_of(&via));
+                    }
+                    reply(StatusCode::OK, v)
+                }
                 Err(e) => {
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
-                        Some(r) => reply(StatusCode::FORBIDDEN, json!({"error": r.0})),
+                        Some(r) => {
+                            refused(org, who.user(), 403, &r.0);
+                            reply(StatusCode::FORBIDDEN, json!({"error": r.0}))
+                        }
                         None => reply(
                             StatusCode::BAD_REQUEST,
                             json!({"error": "bad request or change failed"}),
@@ -1400,6 +1479,16 @@ async fn handle(
         None => Ok(state.scope.clone()),
         Some(w) => select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await,
     };
+    // A refusal here is the selected org's (else the key's own).
+    let key_org = via.key.as_ref().map(|k| k.org.clone());
+    let refused_org = sel_org.as_deref().or(key_org.as_deref());
+    if let (Some(w), Ok(s)) = (&who, &scope)
+        && via.person
+    {
+        state
+            .audit
+            .signin(s.org_name(), w.user(), &provider_of(&via));
+    }
     if me {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -1437,6 +1526,8 @@ async fn handle(
         Ok(s) => s,
         Err(e) => {
             eprintln!("refused {path} for {user}: {e:#}");
+            let who = who.as_ref().map_or("-", |w| w.user());
+            refused(refused_org, who, 403, &e.to_string());
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": e.to_string()}),
@@ -1459,6 +1550,17 @@ async fn handle(
         } else {
             Writes::No
         };
+        if let Some(k) = &via.key {
+            if let Some((tool, write)) = tool_call(&body) {
+                if (write && via.may_write() && writes != Writes::No) || (!write && via.may_read())
+                {
+                    let path = format!("/mcp {tool}");
+                    state
+                        .audit
+                        .key_use(&k.org, &k.user(), &scope.to_string(), &path, write);
+                }
+            }
+        }
         return Ok(
             match mcp(&state, &scope, &who, (writes, &via), &body).await {
                 Some(v) => reply(StatusCode::OK, v),
@@ -1470,10 +1572,21 @@ async fn handle(
     if !via.may_read() {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key");
+        refused(
+            refused_org,
+            who,
+            403,
+            "an ingest key: it writes memory, it doesn't read it",
+        );
         return Ok(reply(
             StatusCode::FORBIDDEN,
             json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
         ));
+    }
+    if let Some(k) = &via.key {
+        state
+            .audit
+            .key_use(&k.org, &k.user(), &scope.to_string(), &path, false);
     }
     let t0 = std::time::Instant::now();
     Ok(
@@ -1596,6 +1709,38 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
     ))
 }
 
+/// How a person signed in, for the audit log.
+fn provider_of(via: &SignIn) -> String {
+    match &via.orgs {
+        Some(orgs) => format!(
+            "through {}'s identity provider",
+            orgs.iter().cloned().collect::<Vec<_>>().join(", ")
+        ),
+        None => "through the server's identity provider".into(),
+    }
+}
+
+/// The MCP tool a request calls, and whether it writes. A tool this server doesn't offer is `other`, so
+/// the audit log never holds a caller's own text.
+fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
+    const TOOLS: [&str; 6] = [
+        "query_memory",
+        "get_entity",
+        "search_memory",
+        "get_episode",
+        "ask_memory",
+        "remember_memory",
+    ];
+    let c: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    // Only a call with an id is answered (see `mcp`): a notification runs nothing.
+    if c["method"] != "tools/call" || c.get("id").is_none() {
+        return None;
+    }
+    let name = c["params"]["name"].as_str().unwrap_or_default();
+    let tool = TOOLS.into_iter().find(|t| *t == name).unwrap_or("other");
+    Some((tool, tool == "remember_memory"))
+}
+
 /// Whether a caller's memory is the directory's to decide (else they read the served scope).
 fn through_directory(state: &State, via: &SignIn, org: Option<&str>, team: Option<&str>) -> bool {
     org.is_some() || team.is_some() || state.directory_only || via.person || via.key.is_some()
@@ -1696,6 +1841,42 @@ async fn directory_change(
                 return Err(Refused(format!("{} is not a member of org {o}", who.user())).into());
             }
         });
+    }
+    if req["op"] == "audit" {
+        // An org's audit: its admins (signed in so they count there) and the operator, no one else.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s audit (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let since_secs = match &req["since_secs"] {
+            Value::Null => 86_400,
+            v => v
+                .as_i64()
+                .filter(|s| *s >= 0)
+                .ok_or_else(|| Refused("since_secs is a number of seconds".into()))?,
+        };
+        let kind = match req["kind"].as_str() {
+            None => None,
+            Some(k) => Some(audit::Kind::parse(k).map_err(|e| Refused(e.to_string()))?),
+        };
+        // This server's own buffered events first, so the view is current here.
+        let mut warnings = vec![];
+        if let Err(e) = state.audit.flush(&store).await {
+            eprintln!("audit: events not written yet (kept, retried): {e:#}");
+            warnings
+                .push("this server's latest events aren't written yet (kept, retried)".to_string());
+        }
+        let since = chrono::Utc::now().timestamp_micros() - since_secs.saturating_mul(1_000_000);
+        let (events, more) = audit::collect(&store, org, since, kind).await?;
+        warnings.extend(more);
+        let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
+        return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
     let mut change: Change = serde_json::from_value(req.clone())
         .map_err(|e| Refused(format!("not a directory change: {e}")))?;
