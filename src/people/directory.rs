@@ -271,6 +271,11 @@ pub struct Org {
     /// People an admin removed: a domain or a group doesn't bring them back (an invite does).
     #[serde(skip)]
     removed: BTreeSet<String>,
+    /// Which org of this name it is: the time (µs) the directory's log stamped on its `org.create` (0: the
+    /// default org, or one created before the log). A name taken again after a delete is another org, with
+    /// another incarnation; audit rows carry the one they were recorded for ([`crate::audit`]).
+    #[serde(skip)]
+    pub created_at: i64,
 }
 
 /// What a service key may do in its scope.
@@ -542,6 +547,7 @@ struct SnapOrg {
     groups: BTreeMap<String, BTreeSet<String>>,
     keys: BTreeMap<String, SnapKey>,
     removed: BTreeSet<String>,
+    created_at: i64,
 }
 
 /// A service key as a snapshot keeps it: with its hash, never when it was last used (not the log's).
@@ -625,7 +631,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 2;
+pub const SNAPSHOT_FORMAT: i64 = 3;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -795,7 +801,10 @@ impl Directory {
             let user = e.user.as_deref().map(user_id);
             let team = e.team.as_deref();
             if e.op == "org.create" {
-                orgs.entry(e.org.clone()).or_default();
+                orgs.entry(e.org.clone()).or_insert_with(|| Org {
+                    created_at: e.at,
+                    ..Default::default()
+                });
                 purged.remove(&e.org);
                 continue;
             }
@@ -968,6 +977,7 @@ impl Directory {
                     groups: o.groups.clone(),
                     keys,
                     removed: o.removed.clone(),
+                    created_at: o.created_at,
                 };
                 (name, org)
             })
@@ -1019,6 +1029,7 @@ impl Directory {
                     groups: o.groups,
                     keys,
                     removed: o.removed,
+                    created_at: o.created_at,
                 };
                 (name, org)
             })

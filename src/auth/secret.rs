@@ -130,6 +130,16 @@ fn allowed_env_name(n: &str) -> bool {
     })
 }
 
+/// Whether `n` is one of `org`'s variables: `MEMSTORE_IDP_SECRET_<ORG>`, or that and `__<SUFFIX>` (org
+/// names hold single underscores only, so no org's name runs into another's).
+fn org_env_name(org: &str, n: &str) -> bool {
+    let own = format!("{ENV_PREFIX}{}", org.to_ascii_uppercase());
+    n == own
+        || n.strip_prefix(&own)
+            .and_then(|r| r.strip_prefix("__"))
+            .is_some_and(|r| !r.is_empty())
+}
+
 fn env_name_refused(n: &str) -> String {
     format!(
         "env:{n} is not allowed: a client secret's variable is named {ENV_PREFIX}<NAME> (capitals, digits \
@@ -142,8 +152,15 @@ fn env_name_refused(n: &str) -> String {
 /// literal is refused.
 pub fn protect(context: &str, secret: &str, key: Option<&SecretKey>) -> Result<String, String> {
     match stored(secret) {
-        Stored::Env(n) if allowed_env_name(n) => Ok(secret.to_string()),
-        Stored::Env(n) => Err(env_name_refused(n)),
+        Stored::Env(n) if !allowed_env_name(n) => Err(env_name_refused(n)),
+        // Bound to the org, as a sealed secret is: an org's admin names their org's variable, never
+        // another org's (whose secret the server would then hand out as theirs).
+        Stored::Env(n) if !org_env_name(context, n) => Err(format!(
+            "env:{n} is not org {context}'s: its client secret's variable is {ENV_PREFIX}{} (or {ENV_PREFIX}{}__<SUFFIX>)",
+            context.to_ascii_uppercase(),
+            context.to_ascii_uppercase()
+        )),
+        Stored::Env(_) => Ok(secret.to_string()),
         Stored::Sealed(c) => match key {
             Some(k) => k
                 .open(context, c)
