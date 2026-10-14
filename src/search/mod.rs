@@ -888,7 +888,9 @@ pub(crate) type VersionKey = (String, String);
 /// is superseded by it. Visibility is the reader's own: a newer version they can't see doesn't
 /// count, so it never hides the one they can. Whether the newer version is still valid at `t`
 /// doesn't matter: once a value is replaced, the old one doesn't come back when the new one
-/// ends. History is read (superseded rows live in the closed part), in chunks of keys.
+/// ends. History is read (superseded rows live in the closed part), in chunks of keys; when the
+/// keys of one predicate are more than a chunk and their entities are all of type `ty`, in one
+/// scan of that type's versions of the predicate instead.
 pub(crate) async fn newest_versions(
     store: &Store,
     scope: &Scope,
@@ -896,6 +898,7 @@ pub(crate) async fn newest_versions(
     who: &Principal,
     keys: &std::collections::BTreeSet<VersionKey>,
     t: i64,
+    ty: Option<&str>,
 ) -> Result<HashMap<VersionKey, (i64, String)>> {
     const CHUNK: usize = 500;
     let mut by_pred: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
@@ -904,16 +907,36 @@ pub(crate) async fn newest_versions(
     }
     let mut out: HashMap<VersionKey, (i64, String)> = HashMap::new();
     for (pred, entities) in by_pred {
-        for chunk in entities.chunks(CHUNK) {
-            let filter = Filter::And(vec![
-                Filter::Eq(Col::Predicate, Lit::Str(pred.to_string())),
-                Filter::In(
-                    Col::Entity,
-                    chunk.iter().map(|e| Lit::Str(e.to_string())).collect(),
-                ),
-            ]);
+        let p = Filter::Eq(Col::Predicate, Lit::Str(pred.to_string()));
+        let (filters, wanted): (Vec<Filter>, Option<HashSet<&str>>) = match ty {
+            Some(ty) if entities.len() > CHUNK => (
+                vec![Filter::And(vec![p, of_type(ty)])],
+                Some(entities.iter().copied().collect()),
+            ),
+            _ => (
+                entities
+                    .chunks(CHUNK)
+                    .map(|chunk| {
+                        Filter::And(vec![
+                            p.clone(),
+                            Filter::In(
+                                Col::Entity,
+                                chunk.iter().map(|e| Lit::Str(e.to_string())).collect(),
+                            ),
+                        ])
+                    })
+                    .collect(),
+                None,
+            ),
+        };
+        for filter in filters {
             for (commit, f) in scan(store, scope, &filter, true).await? {
-                if f.valid_from > t || !vis.allows(&commit, &f, who, None) {
+                if f.valid_from > t
+                    || wanted
+                        .as_ref()
+                        .is_some_and(|w| !w.contains(f.entity.as_str()))
+                    || !vis.allows(&commit, &f, who, None)
+                {
                     continue;
                 }
                 let v = (f.valid_from, f.fact_id);
@@ -925,6 +948,14 @@ pub(crate) async fn newest_versions(
         }
     }
     Ok(out)
+}
+
+/// Facts of entities of type `ty`, and of any written before their scope had a schema (no type).
+pub(crate) fn of_type(ty: &str) -> Filter {
+    Filter::Or(vec![
+        Filter::Eq(Col::EntityType, Lit::Str(ty.to_string())),
+        Filter::Null(Col::EntityType),
+    ])
 }
 
 #[derive(Debug, Clone)]
@@ -1112,7 +1143,7 @@ pub(crate) async fn search_with(
             .collect();
         if !todo.is_empty() {
             let t = valid_at.unwrap_or(i64::MAX);
-            newest.extend(newest_versions(store, scope, vis, who, &todo, t).await?);
+            newest.extend(newest_versions(store, scope, vis, who, &todo, t, None).await?);
             looked_up.extend(todo);
         }
         Ok(hits
