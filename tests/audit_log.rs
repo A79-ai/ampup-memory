@@ -332,6 +332,8 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
                "keys": [{"id": "Hal-CI", "sha256": sha(HAL_FILE_KEY), "user": "hal@acme.com"}]}),
     )
     .await;
+    // The operator snapshots the directory: the audit still shows every change, from the whole log.
+    admin(url, ADMIN_KEY, json!({"op": "snapshot"})).await;
     // A memory in acme, which the audit must never repeat.
     let ep = Episode::new("note", b"xsecretmemo owner note", &["*"]);
     let f = Fact::new("deal:xsecretmemo", "owner", "xsecretmemo").from_episodes(&[&ep]);
@@ -578,6 +580,21 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
     }
     let (status, _) = audit_http(url, BOGUS_KEY, ask.clone()).await;
     assert_eq!(status, 401);
+    // The whole directory's snapshot and check are the operator's: never an org admin's or a key's.
+    for op in ["snapshot", "check_directory"] {
+        for (who, bearer) in [
+            ("an org admin", alice.as_str()),
+            ("a key", dash.as_str()),
+            ("a file key acting as an admin", IVY_FILE_KEY),
+        ] {
+            let (status, body) =
+                post(&format!("{url}/admin"), Some(bearer), &json!({"op": op})).await;
+            assert_eq!(status, 403, "{who} ran {op}: {body}");
+        }
+        let (status, body) =
+            post(&format!("{url}/admin"), Some(ADMIN_KEY), &json!({"op": op})).await;
+        assert_eq!(status, 200, "{op}: {body}");
+    }
     let bob_home = signed_in(url, &issuer, "bob@acme.com", &bob);
     let (ok, out, err) = memstore(bob_home.path(), &["audit", "--org", "acme"]);
     assert!(!ok, "bob read the audit: {out}");
