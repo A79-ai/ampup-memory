@@ -22,15 +22,7 @@ struct Env {
     _dir: tempfile::TempDir,
 }
 
-/// A store on a local catalog, served over HTTP with token auth. The server shares the store's catalog.
-async fn start() -> Env {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = platform::local(&format!("file://{}", dir.path().display()))
-        .await
-        .unwrap();
-    let store = Store::new(catalog.clone());
-    store.ensure_scope(&Scope::Org).await.unwrap();
-
+fn token_auth() -> TokenAuth {
     let key_row = |id: &str, key: &str, groups: &[&str], admin: bool| {
         json!({"id": id, "sha256": authz::hex(&sha2::Sha256::digest(key.as_bytes())),
                "user": format!("svc:{id}"), "groups": groups, "admin": admin})
@@ -40,20 +32,40 @@ async fn start() -> Env {
         key_row("ops", OPS_KEY, &[], true)
     ]);
     let jwt = JwtConfig::new(Some(SECRET), None, "ampup", "memstore", ORG).unwrap();
-    let auth = TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap();
+    TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap()
+}
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
-        .port();
+        .port()
+}
+
+/// A store on a local catalog, served over HTTP with token auth. The server shares the store's catalog.
+async fn start() -> Env {
+    start_with(None).await
+}
+
+/// The same, keeping disabled users in `disabled_file`.
+async fn start_with(disabled_file: Option<std::path::PathBuf>) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+
+    let port = free_port();
     tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
         Options {
             catalog: Some(catalog),
-            token_auth: Some(auth),
+            token_auth: Some(token_auth()),
+            disabled_file,
         },
     ));
     let http = reqwest::Client::new();
@@ -540,4 +552,91 @@ async fn a_change_feed_narrowing_wins_over_a_writer_with_a_fast_clock() {
         .await;
     assert_eq!(body["changed"].as_u64(), Some(1), "{body}");
     env.eventually(&ben, &e.episode_id, false).await;
+}
+
+/// An account is deprovisioned: every request as that user is refused at once, whatever the casing the IdP
+/// uses, their group edits survive a re-enable, other users carry on, only an admin key can do it, an admin
+/// can't lock out their own key, and a restart doesn't let them back in.
+#[tokio::test]
+async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_restart() {
+    let file_dir = tempfile::tempdir().unwrap();
+    let file = file_dir.path().join("disabled.json");
+    let env = start_with(Some(file.clone())).await;
+    let general = env
+        .ingest("slack:C01:1.0", "#general: renewal is on track", &slack::episode_acl(ORG, "C01", false))
+        .await;
+    let private = env
+        .ingest("slack:C09:1.0", "#deal-room: legal wants a discount", &slack::episode_acl(ORG, "C09", true))
+        .await;
+    let (amy, amy_upper) = (jwt("amy@x.com", &[ORG], ORG, 3600), jwt("Amy@X.com", &[ORG], ORG, 3600));
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&amy, &general.episode_id, true).await;
+    let read = async |token: &str, id: &str| {
+        env.post("/episode", Some(token), json!({"data": [[0, id]]})).await
+    };
+    let join = slack::closure_entry(ORG, "C09");
+    assert_eq!(env.push_closure(OPS_KEY, "amy@x.com", &[&join], &[]).await, 200);
+    assert!(env.can_read(&amy, &private.episode_id).await);
+
+    // Nobody but an admin key can disable anyone.
+    let disable = async |token: &str, user: &str, on: bool| {
+        env.post("/closure", Some(token), json!({"user": user, "disabled": on})).await
+    };
+    for token in [APP_KEY, ben.as_str()] {
+        assert_eq!(disable(token, "amy@x.com", true).await.0, 401);
+    }
+    assert_eq!(read(&amy, &general.episode_id).await.0, 200);
+
+    // Disabled: her still-valid token, and the same address in another case, are refused straight away.
+    assert_eq!(disable(OPS_KEY, "amy@x.com", true).await.0, 200);
+    for token in [&amy, &amy_upper] {
+        assert_eq!(read(token, &general.episode_id).await.0, 401);
+    }
+    assert_eq!(read(&ben, &general.episode_id).await.0, 200, "others carry on");
+    // A service key's user can be disabled too; an admin can't lock out their own key.
+    assert_eq!(disable(OPS_KEY, "svc:app", true).await.0, 200);
+    assert_eq!(read(APP_KEY, &general.episode_id).await.0, 401);
+    assert_eq!(disable(OPS_KEY, "svc:ops", true).await.0, 401);
+    assert_eq!(disable(OPS_KEY, "svc:app", false).await.0, 200);
+    assert_eq!(read(APP_KEY, &general.episode_id).await.0, 200);
+
+    // A restart on the same file keeps her out without anyone telling it.
+    let again = start_with(Some(file.clone())).await;
+    let (status, _) = again
+        .post("/episode", Some(&amy), json!({"data": [[0, general.episode_id]]}))
+        .await;
+    assert_eq!(status, 401, "disabled users stay disabled across a restart");
+    let (status, _) = again
+        .post("/episode", Some(&ben), json!({"data": [[0, general.episode_id]]}))
+        .await;
+    assert_eq!(status, 200);
+
+    // Re-enabled, she is back with the channel she had joined: disabling didn't wipe her group edits.
+    assert_eq!(disable(OPS_KEY, "amy@x.com", false).await.0, 200);
+    assert!(env.can_read(&amy, &general.episode_id).await);
+    assert!(env.can_read(&amy, &private.episode_id).await);
+}
+
+/// A disabled-users file that can't be read stops the server starting: coming up without it would let
+/// disabled users back in.
+#[tokio::test]
+async fn a_server_wont_start_with_an_unreadable_disabled_users_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disabled.json");
+    std::fs::write(&file, "not json").unwrap();
+    let catalog = platform::local(&format!("file://{}/wh", dir.path().display()))
+        .await
+        .unwrap();
+    let started = serve_with(
+        free_port(),
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog),
+            token_auth: Some(token_auth()),
+            disabled_file: Some(file),
+        },
+    )
+    .await;
+    assert!(started.is_err(), "the server came up without its disabled users");
 }

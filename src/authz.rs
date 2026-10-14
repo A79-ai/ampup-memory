@@ -130,6 +130,10 @@ impl AclIndex {
 pub struct ClosureStore {
     edits: Mutex<HashMap<String, Edit>>,
     generation: AtomicU64,
+    /// Users refused outright (lower-cased: an IdP's casing of an email must not slip past), and the file
+    /// they are kept in so a restart doesn't let them back in.
+    disabled: Mutex<std::collections::BTreeSet<String>>,
+    disabled_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -139,6 +143,50 @@ struct Edit {
 }
 
 impl ClosureStore {
+    /// A store whose disabled users are kept in `path` (a JSON list), read now and rewritten on every
+    /// change. A file that exists but can't be read is an error: starting without it would let disabled users in.
+    pub fn with_disabled_file(path: std::path::PathBuf) -> Result<Self> {
+        let disabled = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<Vec<String>>(&text)
+                .with_context(|| format!("disabled users file {}", path.display()))?
+                .into_iter()
+                .map(|u| u.to_lowercase())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        Ok(ClosureStore {
+            disabled: Mutex::new(disabled),
+            disabled_file: Some(path),
+            ..Default::default()
+        })
+    }
+
+    pub fn is_disabled(&self, user: &str) -> bool {
+        self.disabled.lock().unwrap().contains(&user.to_lowercase())
+    }
+
+    /// Refuse (or let back in) every request made as `user`. Kept on disk first when there is a file: a
+    /// disable that couldn't be saved is an error, not a silent loss at the next restart.
+    pub fn set_disabled(&self, user: &str, disabled: bool) -> Result<()> {
+        let mut set = self.disabled.lock().unwrap();
+        let mut next = set.clone();
+        if disabled {
+            next.insert(user.to_lowercase());
+        } else {
+            next.remove(&user.to_lowercase());
+        }
+        if let Some(path) = &self.disabled_file {
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_string(&next)?)
+                .and_then(|_| std::fs::rename(&tmp, path))
+                .with_context(|| format!("save {}", path.display()))?;
+        }
+        *set = next;
+        self.generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
     /// Groups to add and remove for `user`; a later call replaces the earlier one.
     pub fn set(&self, user: &str, add: Vec<String>, remove: Vec<String>) {
         let mut e = self.edits.lock().unwrap();

@@ -98,6 +98,8 @@ const CALLER_TTL: Duration = Duration::from_secs(110);
 pub struct Options {
     pub catalog: Option<Arc<dyn iceberg::Catalog>>,
     pub token_auth: Option<authz::TokenAuth>,
+    /// Where disabled users are kept across restarts (`MEMSTORE_DISABLED_FILE` otherwise).
+    pub disabled_file: Option<std::path::PathBuf>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -155,6 +157,18 @@ pub async fn serve_with(
         Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
         Err(_) => Identity::Fixed,
     };
+    let disabled_file = options
+        .disabled_file
+        .or_else(|| std::env::var("MEMSTORE_DISABLED_FILE").ok().map(Into::into));
+    let closures = match disabled_file {
+        Some(path) => authz::ClosureStore::with_disabled_file(path)?,
+        None => {
+            if matches!(identity, Identity::Token(_)) {
+                eprintln!("MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart");
+            }
+            Default::default()
+        }
+    };
     let snowflake_callers = matches!(identity, Identity::Snowflake);
     let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
         .ok()
@@ -174,7 +188,7 @@ pub async fn serve_with(
         learned_bigquery: Default::default(),
         learning: Default::default(),
         callers: Default::default(),
-        closures: Default::default(),
+        closures,
         catalog,
     });
     let bg = state.clone();
@@ -291,6 +305,7 @@ async fn request_principal(
         }
         Identity::Token(auth) => {
             let (user, groups, _) = auth.authenticate(token)?;
+            anyhow::ensure!(!state.closures.is_disabled(&user), "user is disabled");
             token_principal(state, user, groups)
         }
         _ => {
@@ -383,13 +398,14 @@ impl std::error::Error for BadRequest {}
 const MIN_PREFIX: usize = 4;
 
 /// The caller must hold an admin API key (token identity only).
-fn require_admin(state: &State, token: Option<&str>) -> Result<()> {
+fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     let Identity::Token(auth) = &state.identity else {
         anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
     };
-    let (_, _, admin) = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    let (user, _, admin) = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
     anyhow::ensure!(admin, "not an admin key");
-    Ok(())
+    anyhow::ensure!(!state.closures.is_disabled(&user), "user is disabled");
+    Ok(user)
 }
 
 /// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
@@ -442,7 +458,7 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 /// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
 /// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
 fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
-    require_admin(state, token)?;
+    let admin = require_admin(state, token)?;
     let req: Value = serde_json::from_slice(body)?;
     let user = req["user"].as_str().unwrap_or_default();
     anyhow::ensure!(!user.is_empty(), "user is required");
@@ -461,7 +477,26 @@ fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value>
             })
             .unwrap_or_else(|| Ok(vec![]))
     };
-    state.closures.set(user, list("add")?, list("remove")?);
+    let (add, remove) = (list("add")?, list("remove")?);
+    // `"disabled": true` refuses every request as this user from now on (a deprovisioned account); `false`
+    // lets them back in. A request that only sets it leaves the user's group edits alone.
+    let disabled = match req.get("disabled") {
+        None => None,
+        Some(d) => Some(
+            d.as_bool()
+                .ok_or_else(|| anyhow::anyhow!("disabled is true or false"))?,
+        ),
+    };
+    if let Some(disabled) = disabled {
+        anyhow::ensure!(
+            !(disabled && admin.eq_ignore_ascii_case(user)),
+            "an admin key can't disable its own user"
+        );
+        state.closures.set_disabled(user, disabled)?;
+    }
+    if disabled.is_none() || req.get("add").is_some() || req.get("remove").is_some() {
+        state.closures.set(user, add, remove);
+    }
     Ok(json!({"ok": true}))
 }
 
