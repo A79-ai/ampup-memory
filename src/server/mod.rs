@@ -243,6 +243,8 @@ enum Identity {
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
+        /// IAP in front of the service (`MEMSTORE_IAP_AUDIENCE`): people arrive with its assertion header.
+        iap: Option<auth::Iap>,
     },
 }
 
@@ -618,6 +620,7 @@ async fn request_principal(
     state: &State,
     source: &Identity,
     caller_token: Option<&str>,
+    via_iap: bool,
     session_user: Option<&str>,
 ) -> Result<Authed> {
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
@@ -632,24 +635,53 @@ async fn request_principal(
     // Fail closed: no token, or a lookup that fails, is no access.
     let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
     // A pushed closure change bumps the generation, so cached callers are re-made on their next request.
-    let key: String = sha2::Sha256::digest(format!(
-        "{token}\0{}\0{}",
-        session_user.unwrap_or(""),
-        state.closures.generation()
-    ))
-    .iter()
-    .map(|b| format!("{b:02x}"))
-    .collect();
-    // Token identity is checked on every request (a signature check is cheap), so a JWT never outlives
-    // its `exp` and a pushed closure change lands at once.
+    let cache_key = |id: &str| -> String {
+        sha2::Sha256::digest(format!(
+            "{id}\0{}\0{}",
+            session_user.unwrap_or(""),
+            state.closures.generation()
+        ))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+    };
+    let from_cache = |key: &str| {
+        state
+            .callers
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < CALLER_TTL)
+            .map(|(_, p)| p.clone())
+    };
+    // Token identity and IAP's assertion are checked on every request (a signature check is cheap), so
+    // neither outlives its `exp` or its signing key, and a pushed closure change lands at once. What a
+    // platform answers about a caller (their Snowflake roles, their Google groups) is cached.
     let cached = !matches!(source, Identity::Token(_));
+    let mut key = cache_key(token);
     if cached
-        && let Some((at, p)) = state.callers.lock().unwrap().get(&key)
-        && at.elapsed() < CALLER_TTL
+        && !via_iap
+        && let Some(p) = from_cache(&key)
     {
-        return Ok(plain(p.clone()));
+        return Ok(plain(p));
     }
     let p = match source {
+        Identity::Google { iap: Some(iap), .. } if via_iap => {
+            let email = iap.verify(token).await?;
+            // Cached by person, not by assertion: the same groups whichever assertion IAP minted.
+            key = cache_key(&format!("iap\0{email}"));
+            if let Some(p) = from_cache(&key) {
+                return Ok(plain(p));
+            }
+            let groups = match platform::google_groups(&email).await {
+                Ok(groups) => groups,
+                Err(e) => {
+                    eprintln!("groups of {email} unavailable (no group access): {e:#}");
+                    vec![]
+                }
+            };
+            gateway_principal(state, email, groups)?
+        }
         Identity::Google { bigquery, .. } => {
             let (email, sub) = platform::google_caller(
                 token,
@@ -959,6 +991,12 @@ pub struct Check {
 /// What `serve` would make of this environment's caller identity, each part tried the way `serve` tries it
 /// (files read, JWKS fetched, the provider discovered, Cloud Run asked), so a wrong setting shows before a
 /// user is refused.
+const IAP_WITHOUT_GOOGLE: &str = "MEMSTORE_IAP_AUDIENCE is set but MEMSTORE_CALLER_IDENTITY has no `google`: the proxy's header would be ignored";
+
+fn iap_set() -> bool {
+    std::env::var("MEMSTORE_IAP_AUDIENCE").is_ok_and(|a| !a.is_empty())
+}
+
 pub async fn identity_check() -> Vec<Check> {
     let mut out = Vec::new();
     // Non-admin keys in a keys file: they belong in the directory now.
@@ -989,6 +1027,12 @@ pub async fn identity_check() -> Vec<Check> {
                     .collect::<Vec<_>>()
                     .join(", then ")
             )),
+        );
+    }
+    if iap_set() && !names.contains(&Some("google")) {
+        check(
+            "MEMSTORE_IAP_AUDIENCE",
+            Err(anyhow::anyhow!(IAP_WITHOUT_GOOGLE)),
         );
     }
     for mode in names {
@@ -1029,6 +1073,11 @@ pub async fn identity_check() -> Vec<Check> {
                     Some(a) => Ok(a),
                 },
             );
+            match auth::Iap::from_env() {
+                Ok(None) => {}
+                Ok(Some(iap)) => check("MEMSTORE_IAP_AUDIENCE", iap.probe().await),
+                Err(e) => check("MEMSTORE_IAP_AUDIENCE", Err(e)),
+            }
             check(
                 "Cloud Run IAM",
                 platform::cloud_run_verifies_callers()
@@ -1256,6 +1305,8 @@ async fn sources_from(
             names
         }
     };
+    // IAP's assertion is read only by `google`: without it the header would be ignored and people refused.
+    anyhow::ensure!(names.contains(&"google") || !iap_set(), IAP_WITHOUT_GOOGLE);
     let mut sources = Vec::new();
     for (i, name) in names.iter().enumerate() {
         anyhow::ensure!(
@@ -1267,6 +1318,7 @@ async fn sources_from(
             "fixed" => Identity::Fixed,
             "snowflake" => Identity::Snowflake,
             "google" => Identity::Google {
+                iap: auth::Iap::from_env()?,
                 bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
                 // This service's URLs, comma-separated: intact tokens must be minted for one of them.
                 audiences: std::env::var("MEMSTORE_ID_AUDIENCE")
@@ -1297,7 +1349,7 @@ impl State {
     /// The source a request is identified by, with its credential: the first whose credential it carries.
     /// A bearer goes to `token` when it is an API key or a JWT from one of `token`'s own issuers, else to
     /// `google` when there is one; a request with no credential has no source and is refused.
-    fn pick(&self, headers: &hyper::HeaderMap) -> (Option<&Identity>, Option<String>) {
+    fn pick(&self, headers: &hyper::HeaderMap) -> (Option<&Identity>, Option<String>, bool) {
         let bearer = headers
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok()?.split_once(' '))
@@ -1308,30 +1360,42 @@ impl State {
             .get("sf-context-current-user-token")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+        let iap = headers
+            .get(auth::iap::HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let google_too = self.google().is_some();
         for src in &self.sources {
             match src {
-                Identity::Fixed => return (Some(src), None),
+                Identity::Fixed => return (Some(src), None, false),
                 Identity::Snowflake => {
                     if snowflake.is_some() {
-                        return (Some(src), snowflake);
+                        return (Some(src), snowflake, false);
                     }
                 }
                 Identity::Token(auth) => {
                     if let Some(t) = &bearer
                         && (!google_too || auth.issues(t))
                     {
-                        return (Some(src), bearer);
+                        return (Some(src), bearer, false);
                     }
                 }
-                Identity::Google { .. } => {
-                    if bearer.is_some() {
-                        return (Some(src), bearer);
+                Identity::Google { iap: proxy, .. } => {
+                    // A person through IAP: the proxy's assertion, whatever bearer the client also sent.
+                    if proxy.is_some() && iap.is_some() {
+                        return (Some(src), iap, true);
+                    }
+                    // A bearer the token source issued (a key, its own JWT) is that source's, whatever
+                    // the order; anything else is a Google token.
+                    if let Some(t) = &bearer
+                        && !self.token_auth().is_some_and(|a| a.issues(t))
+                    {
+                        return (Some(src), bearer, false);
                     }
                 }
             }
         }
-        (None, None)
+        (None, None, false)
     }
 
     fn token_auth(&self) -> Option<&auth::TokenAuth> {
@@ -1797,7 +1861,7 @@ async fn handle(
         });
     }
     if !internal && path == "/metrics" {
-        let (_, token) = state.pick(req.headers());
+        let (_, token, _) = state.pick(req.headers());
         return Ok(match require_admin(&state, token.as_deref()).await {
             Ok(_) => metrics_reply(&state),
             Err(e) => {
@@ -1853,7 +1917,7 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
-    let (source, caller_token) = state.pick(req.headers());
+    let (source, caller_token, via_iap) = state.pick(req.headers());
     let max_body = if ingest { MAX_INGEST_BODY } else { MAX_BODY };
     if req
         .headers()
@@ -1974,6 +2038,7 @@ async fn handle(
             &state,
             source,
             caller_token.as_deref(),
+            via_iap,
             session_user.as_deref(),
         )
         .await
