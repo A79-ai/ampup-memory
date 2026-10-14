@@ -430,6 +430,7 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
         count: 1,
         reads: 0,
         writes: 0,
+        incarnation: None,
     };
     e.detail = Some(format!(
         "delete org {org}: {namespaces} namespaces and {tables} tables purged; {audit_rows} audit and {usage_rows} key usage rows removed"

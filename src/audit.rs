@@ -278,14 +278,27 @@ pub struct Entry {
     /// `key`: reads and writes in the hour.
     pub reads: i64,
     pub writes: i64,
+    /// Which org of that name: its incarnation ([`crate::people::directory::Org::created_at`]) in the
+    /// directory the server authorized the caller against when it recorded the row. An org deleted and
+    /// created again is another incarnation, and sees none of the old one's rows. None: no org, or a
+    /// row written before incarnations were recorded.
+    pub incarnation: Option<i64>,
 }
 
+/// An org a row is recorded under, and which incarnation of it.
+pub type OrgOf<'a> = Option<(&'a str, i64)>;
+
 impl Entry {
-    fn new(at: i64, kind: Kind, org: Option<String>, actor: String) -> Self {
+    fn new(at: i64, kind: Kind, org: Option<(String, i64)>, actor: String) -> Self {
+        let (org, incarnation) = match org {
+            Some((o, i)) => (Some(o), Some(i)),
+            None => (None, None),
+        };
         Entry {
             at,
             kind,
             org,
+            incarnation,
             actor,
             scope: None,
             path: None,
@@ -401,22 +414,22 @@ pub fn escape(s: &str) -> String {
 }
 
 /// An org name as it may be stored: a valid one, else none.
-fn org_name(org: Option<&str>) -> Option<String> {
-    org.filter(|o| crate::check_name("org", o).is_ok())
-        .map(String::from)
+fn org_name(org: OrgOf) -> Option<(String, i64)> {
+    org.filter(|(o, _)| crate::check_name("org", o).is_ok())
+        .map(|(o, i)| (o.to_string(), i))
 }
 
-/// Refusals buffered: (org, actor, route, status, reason) -> (first at, count).
-type RefusalKey = (Option<String>, String, &'static str, i64, Reason);
-/// Key uses buffered: (org, key, scope, route, hour) -> (reads, writes).
-type KeyUseKey = (String, String, String, &'static str, i64);
+/// Refusals buffered: (org and incarnation, actor, route, status, reason) -> (first at, count).
+type RefusalKey = (Option<(String, i64)>, String, &'static str, i64, Reason);
+/// Key uses buffered: (org and incarnation, key, scope, route, hour) -> (reads, writes).
+type KeyUseKey = ((String, i64), String, String, &'static str, i64);
 
 #[derive(Default)]
 struct Pending {
     refusals: HashMap<RefusalKey, (i64, i64)>,
     signins: Vec<Entry>,
     /// (user, org) first seen in `seen_hour`.
-    seen: std::collections::HashSet<(String, Option<String>)>,
+    seen: std::collections::HashSet<(String, Option<(String, i64)>)>,
     seen_hour: i64,
     keys: HashMap<KeyUseKey, (i64, i64)>,
     /// Rows a failed write handed back, written with the next: refusals, and the rest.
@@ -491,14 +504,7 @@ impl Recorder {
 
     /// A 401 or 403. `org`: the org the caller is authenticated as belonging to, if the refusal is about
     /// it (none otherwise). `actor` is `-` when no credential proved who the caller is.
-    pub fn refusal(
-        &self,
-        org: Option<&str>,
-        actor: &str,
-        route: &'static str,
-        status: u16,
-        why: Reason,
-    ) {
+    pub fn refusal(&self, org: OrgOf, actor: &str, route: &'static str, status: u16, why: Reason) {
         let org = if actor == "-" { None } else { org_name(org) };
         let key = (org, clean(actor), route, status as i64, why);
         let mut p = self.pending.lock().unwrap();
@@ -511,7 +517,7 @@ impl Recorder {
 
     /// A person's identity-provider token was accepted in `org` (one they belong to); recorded the first
     /// time this server sees them in an hour for it.
-    pub fn signin(&self, org: Option<&str>, user: &str, via: Provider) {
+    pub fn signin(&self, org: OrgOf, user: &str, via: Provider) {
         let at = now_us();
         let hour = at.div_euclid(HOUR_US);
         let (org, user) = (org_name(org), clean(user));
@@ -530,7 +536,14 @@ impl Recorder {
     }
 
     /// A service key of `org` read (or wrote) `scope` through `route`.
-    pub fn key_use(&self, org: &str, key: &str, scope: &str, route: &'static str, write: bool) {
+    pub fn key_use(
+        &self,
+        org: (&str, i64),
+        key: &str,
+        scope: &str,
+        route: &'static str,
+        write: bool,
+    ) {
         let Some(org) = org_name(Some(org)) else {
             return;
         };
@@ -669,6 +682,7 @@ fn audit_schema() -> Result<Schema> {
         ("count", false, PrimitiveType::Long),
         ("reads", false, PrimitiveType::Long),
         ("writes", false, PrimitiveType::Long),
+        ("org_created_at", false, PrimitiveType::Long),
     ])
 }
 
@@ -717,6 +731,7 @@ impl Store {
                 ("count", long(&|e| Some(e.count))),
                 ("reads", long(&|e| Some(e.reads))),
                 ("writes", long(&|e| Some(e.writes))),
+                ("org_created_at", long(&|e| e.incarnation)),
             ],
             OnConflict::Recommit,
         )
@@ -750,6 +765,7 @@ impl Store {
                 longs(b, "reads"),
                 longs(b, "writes"),
             );
+            let incarnation = longs(b, "org_created_at");
             for i in 0..b.num_rows() {
                 let Some(kind) = kind[i].as_deref().and_then(|k| Kind::parse(k).ok()) else {
                     continue;
@@ -766,6 +782,7 @@ impl Store {
                     count: count[i].unwrap_or(1),
                     reads: reads[i].unwrap_or_default(),
                     writes: writes[i].unwrap_or_default(),
+                    incarnation: incarnation[i],
                 });
             }
         }
@@ -788,22 +805,37 @@ pub async fn collect(
     let mut out = vec![];
     let mut warnings = vec![];
     let changes = store.directory_events().await?;
-    // A name taken again is a new org: nothing from before its creation is its audit, neither the
-    // changes of the org deleted under that name nor rows a server wrote for that one after its purge.
-    let born = changes
+    // A name taken again is another org, another incarnation: the time the log stamped on its latest
+    // `org.create` (0: the default org), as the directory fold has it ([`Org::created_at`]). The log's
+    // times only grow, so its changes before that are the deleted org's. Audit rows carry the
+    // incarnation they were recorded for, whenever and by whichever server they were written (a lagging
+    // replica's rows for the deleted org, written after its purge, are not this org's).
+    //
+    // [`Org::created_at`]: crate::people::directory::Org::created_at
+    let incarnation = changes
         .iter()
         .filter(|e| e.org == org && e.op == "org.create")
         .map(|e| e.at)
-        .max();
-    let since = born.map_or(since, |b| since.max(b));
+        .max()
+        .unwrap_or(0);
+    let ours = |e: &Entry| match e.incarnation {
+        Some(i) => i == incarnation,
+        // Written before rows carried one: only after this org's creation (a key row's whole hour).
+        None => e.at >= incarnation,
+    };
     if wants(Kind::Change) {
         for e in changes {
-            if e.org != org || e.at < since {
+            if e.org != org || e.at < since.max(incarnation) {
                 continue;
             }
             // What changed, in words: never the event's raw detail, which holds a key's hash or a
             // provider's (sealed) client secret.
-            let mut a = Entry::new(e.at, Kind::Change, Some(e.org.clone()), clean(&e.actor));
+            let mut a = Entry::new(
+                e.at,
+                Kind::Change,
+                Some((e.org.clone(), incarnation)),
+                clean(&e.actor),
+            );
             a.detail = Some(clean(&e.describe()));
             out.push(a);
         }
@@ -826,7 +858,7 @@ pub async fn collect(
         rows.extend(buffered);
         let mut keys: Vec<Entry> = vec![];
         for e in rows {
-            if e.org.as_deref() != Some(org) || !wants(e.kind) {
+            if e.org.as_deref() != Some(org) || !wants(e.kind) || !ours(&e) {
                 continue;
             }
             if e.kind == Kind::Key {

@@ -1715,12 +1715,13 @@ async fn handle(
     // Every 401 and 403 goes to the audit log: the caller (`-`: no credential proved who), the route (never
     // the caller's text), the status and a reason code. An org's only when the caller belongs to it.
     let route = audit::route(&path);
-    let refused = |org: Option<&str>, actor: &str, status: u16, why: audit::Reason| {
+    let refused = |org: Option<(String, i64)>, actor: &str, status: u16, why: audit::Reason| {
         state
             .metrics
             .refusals
             .with_label_values(&[why.code()])
             .inc();
+        let org = org.as_ref().map(|(o, i)| (o.as_str(), *i));
         state.audit.refusal(org, actor, route, status, why)
     };
     // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
@@ -1996,12 +1997,8 @@ async fn handle(
         && let Some((class, id)) = limit_key(&state, w, &via, superuser)
         && let Err(wait) = state.limiter.take(class, &id)
     {
-        let org = via.key.as_ref().map(|k| k.org.clone());
-        let org = match org {
-            Some(o) => Some(o),
-            None => member_org(&state, Some(w), &via, sel_org.as_deref()).await,
-        };
-        refused(org.as_deref(), w.user(), 429, audit::Reason::RateLimited);
+        let org = member_org(&state, Some(w), &via, sel_org.as_deref()).await;
+        refused(org, w.user(), 429, audit::Reason::RateLimited);
         state
             .metrics
             .rate_limited
@@ -2029,9 +2026,11 @@ async fn handle(
             match directory_change(&state, &who, &via, superuser, &body).await {
                 Ok(v) => {
                     if via.person
-                        && let Some(o) = member_org(&state, Some(&who), &via, org).await
+                        && let Some((o, i)) = member_org(&state, Some(&who), &via, org).await
                     {
-                        state.audit.signin(Some(&o), who.user(), provider_of(&via));
+                        state
+                            .audit
+                            .signin(Some((&o, i)), who.user(), provider_of(&via));
                     }
                     reply(StatusCode::OK, v)
                 }
@@ -2049,7 +2048,7 @@ async fn handle(
                                 audit::Reason::AdminDenied
                             };
                             let mine = member_org(&state, Some(&who), &via, org).await;
-                            refused(mine.as_deref(), who.user(), 403, why);
+                            refused(mine, who.user(), 403, why);
                             reply(StatusCode::FORBIDDEN, json!({"error": r.0}))
                         }
                         None => reply(
@@ -2069,10 +2068,11 @@ async fn handle(
     // The directory resolved the scope, so a person is a member of its org.
     if let (Some(w), Ok(s)) = (&who, &scope)
         && via.person
+        && let Some((o, i)) = member_org(&state, Some(w), &via, s.org_name()).await
     {
         state
             .audit
-            .signin(s.org_name(), w.user(), provider_of(&via));
+            .signin(Some((&o, i)), w.user(), provider_of(&via));
     }
     if me {
         let who = who.expect("public port");
@@ -2118,7 +2118,7 @@ async fn handle(
             };
             let mine = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
             let who = who.as_ref().map_or("-", |w| w.user());
-            refused(mine.as_deref(), who, 403, why);
+            refused(mine, who, 403, why);
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": e.to_string()}),
@@ -2145,10 +2145,10 @@ async fn handle(
             eprintln!("refused /remember for {}: {why}", who.user());
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
         }
-        if let Some((org, key)) = key_caller(&state, &via, &scope) {
+        if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await {
             state
                 .audit
-                .key_use(&org, &key, &scope.to_string(), "/remember", true);
+                .key_use((&org, i), &key, &scope.to_string(), "/remember", true);
             count_key_use(&state, &via, &org).await;
         }
         let args: Value = match serde_json::from_slice(&body) {
@@ -2196,13 +2196,13 @@ async fn handle(
             sel_org.as_deref(),
             sel_team.as_deref(),
         );
-        if let Some((org, key)) = key_caller(&state, &via, &scope)
+        if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await
             && let Some((path, write)) = tool_call(&body)
             && ((write && via.may_write() && writes != Writes::No) || (!write && via.may_read()))
         {
             state
                 .audit
-                .key_use(&org, &key, &scope.to_string(), path, write);
+                .key_use((&org, i), &key, &scope.to_string(), path, write);
             count_key_use(&state, &via, &org).await;
         }
         return Ok(
@@ -2216,17 +2216,17 @@ async fn handle(
     if !via.may_read() {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key");
-        let mine = via.key.as_ref().map(|k| k.org.clone());
-        refused(mine.as_deref(), who, 403, audit::Reason::IngestRead);
+        let mine = member_org(&state, None, &via, None).await;
+        refused(mine, who, 403, audit::Reason::IngestRead);
         return Ok(reply(
             StatusCode::FORBIDDEN,
             json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
         ));
     }
-    if let Some((org, key)) = key_caller(&state, &via, &scope) {
+    if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await {
         state
             .audit
-            .key_use(&org, &key, &scope.to_string(), route, false);
+            .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
     }
     let t0 = std::time::Instant::now();
@@ -2378,37 +2378,51 @@ fn provider_of(via: &SignIn) -> audit::Provider {
     }
 }
 
-/// The org a refusal (or an `/admin` sign-in) is recorded under: a key's own org; else `org`, if the
-/// caller is authenticated as belonging to it (a member, or signed in through its provider). Anyone
-/// else's goes under no org, so nobody writes into an org's audit from outside it.
+/// The org a refusal, a sign-in or a key's use is recorded under, and which incarnation of it (its
+/// [`Org::created_at`]), both from one directory fold: a key's own org while that fold holds the key;
+/// else `org`, if the caller is authenticated as belonging to it there (a member, or signed in through
+/// its provider). Anyone else's goes under no org, so nobody writes into an org's audit from outside
+/// it, and nothing of an org deleted under a name lands in the audit of the org created under it again.
+///
+/// [`Org::created_at`]: crate::people::directory::Org::created_at
 async fn member_org(
     state: &State,
     who: Option<&Principal>,
     via: &SignIn,
     org: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, i64)> {
+    let store = state.store.read().unwrap().clone();
+    let f = store.directory().await.ok()?;
     if let Some(k) = &via.key {
-        return Some(k.org.clone());
+        let o = f.dir.orgs.get(&k.org)?;
+        return o
+            .keys
+            .values()
+            .any(|sk| sk.sha256 == k.sha256)
+            .then(|| (k.org.clone(), o.created_at));
     }
     let (who, org) = (who?, org?);
-    let store = state.store.read().unwrap().clone();
-    let dir = crate::people::directory::Directory::load(&store)
-        .await
-        .ok()?;
-    dir.access(who.user(), via)
+    let o = f.dir.orgs.get(org)?;
+    f.dir
+        .access(who.user(), via)
         .contains_key(org)
-        .then(|| org.to_string())
+        .then(|| (org.to_string(), o.created_at))
 }
 
-/// A service key's org and audit id: a directory key (imported file keys included) is `key:<org>/<name>`
-/// in its org; a file key not in the directory is `file:<id>`, in the org of the memory it read.
-fn key_caller(state: &State, via: &SignIn, scope: &Scope) -> Option<(String, String)> {
+/// A service key's org (and incarnation, see [`member_org`]) and audit id: a directory key (imported
+/// file keys included) is `key:<org>/<name>` in its org; a file key not in the directory is
+/// `file:<id>`, in the org of the memory it read.
+async fn key_caller(state: &State, via: &SignIn, scope: &Scope) -> Option<((String, i64), String)> {
     if let Some(k) = &via.key {
-        return Some((k.org.clone(), k.user()));
+        return Some((member_org(state, None, via, None).await?, k.user()));
     }
     let sha = via.file_key.as_deref()?;
     let id = state.token_auth()?.file_key(sha)?.id;
-    Some((scope.org_name()?.to_string(), format!("file:{id}")))
+    let org = scope.org_name()?;
+    let store = state.store.read().unwrap().clone();
+    let f = store.directory().await.ok()?;
+    let i = f.dir.orgs.get(org)?.created_at;
+    Some(((org.to_string(), i), format!("file:{id}")))
 }
 
 /// The MCP tool call a request makes: the path it is recorded under (a tool the server doesn't offer is
