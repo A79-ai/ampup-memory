@@ -605,3 +605,58 @@ async fn a_new_owner_ends_the_old_one_and_a_grown_thread_adds_only_what_is_new()
         vec![("Kim".to_string(), None), ("Zed".to_string(), None)]
     );
 }
+
+#[tokio::test]
+async fn one_note_cannot_end_more_than_three_known_facts() {
+    const FIRST: &str = "Priya owns alpha, beta, gamma, delta and epsilon.";
+    const SECOND: &str = "Mallory owns alpha, beta, gamma, delta and epsilon now.";
+    let rows = |who: &str, quote: &str| {
+        let r: Vec<Value> = ["alpha", "beta", "gamma", "delta", "epsilon"]
+            .iter()
+            .map(|f| row("owner", f, who, quote))
+            .collect();
+        json!({ "rows": r })
+    };
+    let all: Vec<Value> = (1..=5)
+        .map(|i| json!({"new": format!("N{i}"), "verdict": "supersedes", "existing": format!("E{i}")}))
+        .collect();
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![
+            ("Known facts:", json!({ "verdicts": all })),
+            (FIRST, rows("Priya", FIRST)),
+            (SECOND, rows("Mallory", SECOND)),
+        ],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let server = serve(dir.path(), port, model_port).await;
+    remember(port, "notes:1", FIRST).await;
+    search_until(port, "epsilon owner", "Priya").await;
+    remember(port, "notes:2", SECOND).await;
+    search_until(port, "epsilon owner", "Mallory").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(server);
+
+    let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+    let local = Principal::new("someone", &["local"]);
+    let mut ended = 0;
+    for f in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+        let o = owners(&store, &local, f).await;
+        assert_eq!(o.len(), 2, "{f}: {o:?}");
+        ended += o
+            .iter()
+            .filter(|(v, end)| v == "Priya" && end.is_some())
+            .count();
+    }
+    assert_eq!(ended, 3, "at most three known facts end per note");
+
+    // The facts reach the model fenced off as data.
+    let prompts = model.lock().unwrap().prompts.clone();
+    let p = prompts.iter().find(|p| p.contains("Known facts:")).unwrap();
+    let at = p.find("\n----- ").expect("a fence") + 1;
+    let fence = &p[at..at + "----- ".len() + 32 + " -----".len()];
+    assert_eq!(p.matches(fence).count(), 3, "{p}");
+    assert!(p.split(fence).nth(2).unwrap().contains("Known facts:"));
+}
