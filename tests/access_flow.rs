@@ -793,6 +793,112 @@ async fn facts_once_caught_up(env: &Env, who: &Principal, at: Option<i64>, n: us
     }
 }
 
+/// Deletes can overtake their records: Slack's delete event lands before the connector has ingested the
+/// message, or a channel is deleted while a backfill of it is still running. What arrives after its delete
+/// never becomes readable, whether the delete named its source, its channel or its id.
+#[tokio::test]
+async fn a_delete_that_overtakes_its_message_still_removes_it() {
+    let env = start().await;
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    let late = Episode::sourced("slack:C05:1.7", b"#c05: the late message", &[]).episode_id;
+    for delete in [
+        json!({"source": "slack:C05:1.7"}),
+        json!({"source_prefix": "slack:C08:"}),
+        json!({"episode_id": late}),
+    ] {
+        let (status, body) = env.post("/retract", Some(OPS_KEY), delete.clone()).await;
+        assert_eq!(
+            (status, body["retracted"].as_u64()),
+            (200, Some(0)),
+            "{body}"
+        );
+    }
+    let (status, body) = env
+        .post(
+            "/ingest",
+            Some(OPS_KEY),
+            json!({"episodes": [
+                wire("slack:C05:1.7", "#c05: the late message", &["group:o1"]),
+                wire("slack:C08:2.0", "#c08: backfilled after the channel went", &["group:o1"]),
+                wire("slack:C09:3.0", "#c09: a channel nobody deleted", &["group:o1"]),
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let ids: Vec<&str> = body["episode_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(ids[0], late);
+    env.eventually(&ben, ids[2], true).await;
+    assert_eq!(env.readable(&ben, &ids).await, vec![false, false, true]);
+    // Replaying a delete writes nothing new, and the late messages stay gone.
+    let (_, body) = env
+        .post(
+            "/retract",
+            Some(OPS_KEY),
+            json!({"source_prefix": "slack:C08:"}),
+        )
+        .await;
+    assert_eq!(body["retracted"].as_u64(), Some(0), "{body}");
+    assert_eq!(env.readable(&ben, &ids).await, vec![false, false, true]);
+}
+
+/// A branch made before a delete at the source doesn't keep what was deleted: the source's delete holds on
+/// every branch, not just main.
+#[tokio::test]
+async fn a_branch_made_before_a_delete_loses_the_deleted_message_too() {
+    let env = start().await;
+    let public = slack::episode_acl(ORG, "C05", false);
+    let history = channel_history(&env, &public).await;
+    env.store
+        .create_branch(&Scope::Org, "trial", "tester")
+        .await
+        .unwrap();
+    let reader = Principal::new("ben@x.com", &[ORG]);
+    let on_branch = env
+        .store
+        .read_on(&Scope::Org, "trial", &reader, None)
+        .await
+        .unwrap();
+    assert_eq!(on_branch.len(), 3, "{on_branch:?}");
+
+    let (status, body) = env
+        .post(
+            "/retract",
+            Some(OPS_KEY),
+            json!({"source": history[1].source}),
+        )
+        .await;
+    assert_eq!(
+        (status, body["retracted"].as_u64()),
+        (200, Some(1)),
+        "{body}"
+    );
+    let t = Instant::now();
+    loop {
+        let facts = env
+            .store
+            .read_on(&Scope::Org, "trial", &reader, None)
+            .await
+            .unwrap();
+        if facts.len() == 2 {
+            assert!(
+                facts.iter().all(|f| !f.value.contains("legal wants")),
+                "{facts:?}"
+            );
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "the branch kept it: {facts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// The channel's three messages, one source each, readable by `acl`.
 async fn channel_history(env: &Env, acl: &[String]) -> Vec<Episode> {
     let mut out = vec![];
