@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::{MAIN, Principal, Scope, Store, platform, query, search};
+use crate::{MAIN, Principal, Scope, Store, authz, platform, query, search};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -56,6 +56,10 @@ struct State {
     learning: std::sync::Mutex<Option<(String, Vec<String>)>>,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
+    /// Membership changes pushed to `/closure`, applied on top of each caller's token.
+    closures: authz::ClosureStore,
+    /// A catalog handed in by the embedder; otherwise each refresh builds one from the environment.
+    catalog: Option<Arc<dyn iceberg::Catalog>>,
 }
 
 impl State {
@@ -70,10 +74,15 @@ impl State {
     }
 }
 
-#[derive(PartialEq)]
 enum Identity {
     Fixed,
     Snowflake,
+    /// `MEMSTORE_CALLER_IDENTITY=token`: a per-org API key (`msk_...`, service callers) or a signed JWT
+    /// (a user's identity and groups, passed on by the app). Keys come from `MEMSTORE_API_KEYS` (JSON
+    /// rows of `{id, sha256, user, groups, admin}`); JWTs are checked with `MEMSTORE_JWT_SECRET` (HS256)
+    /// or `MEMSTORE_JWT_PUBLIC_KEY` (RS256) against `MEMSTORE_JWT_ISSUER`, `MEMSTORE_JWT_AUDIENCE` and
+    /// the deployment's `MEMSTORE_ORG`.
+    Token(authz::TokenAuth),
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
@@ -83,10 +92,34 @@ enum Identity {
 /// Caller tokens are valid for about two minutes; a cached identity never outlives that.
 const CALLER_TTL: Duration = Duration::from_secs(110);
 
+/// What a caller can hand `serve_with` instead of the environment: a catalog to serve (so an embedding
+/// process, or a test, shares its catalog with the server) and token auth.
+#[derive(Default)]
+pub struct Options {
+    pub catalog: Option<Arc<dyn iceberg::Catalog>>,
+    pub token_auth: Option<authz::TokenAuth>,
+    /// Where disabled users are kept across restarts (`MEMSTORE_DISABLED_FILE` otherwise).
+    pub disabled_file: Option<std::path::PathBuf>,
+}
+
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
-    let store = Store::new(platform::catalog_from_env().await?);
+    serve_with(port, scope, groups, Options::default()).await
+}
+
+pub async fn serve_with(
+    port: u16,
+    scope: Scope,
+    groups: Vec<String>,
+    options: Options,
+) -> Result<()> {
+    let catalog = options.catalog;
+    let store = Store::new(match &catalog {
+        Some(c) => c.clone(),
+        None => platform::catalog_from_env().await?,
+    });
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
     let identity = match std::env::var("MEMSTORE_CALLER_IDENTITY").as_deref() {
+        _ if options.token_auth.is_some() => Identity::Token(options.token_auth.unwrap()),
         Ok("snowflake") => Identity::Snowflake,
         Ok("google") => Identity::Google {
             bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
@@ -98,10 +131,45 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
                 .filter(|a| !a.is_empty())
                 .collect(),
         },
+        Ok("token") => {
+            let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let jwt = match (var("MEMSTORE_JWT_SECRET"), var("MEMSTORE_JWT_PUBLIC_KEY")) {
+                (None, None) => None,
+                (secret, pem) => {
+                    let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
+                    Some(authz::JwtConfig::new(
+                        secret.as_deref(),
+                        pem.as_deref(),
+                        &need("MEMSTORE_JWT_ISSUER")?,
+                        &need("MEMSTORE_JWT_AUDIENCE")?,
+                        &need("MEMSTORE_ORG")?,
+                    )?)
+                }
+            };
+            let keys = match var("MEMSTORE_API_KEYS") {
+                Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                    anyhow::anyhow!("MEMSTORE_API_KEYS {path}: {e}")
+                })?),
+                None => None,
+            };
+            Identity::Token(authz::TokenAuth::new(keys.as_deref(), jwt)?)
+        }
         Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
         Err(_) => Identity::Fixed,
     };
-    let snowflake_callers = identity == Identity::Snowflake;
+    let disabled_file = options
+        .disabled_file
+        .or_else(|| std::env::var("MEMSTORE_DISABLED_FILE").ok().map(Into::into));
+    let closures = match disabled_file {
+        Some(path) => authz::ClosureStore::with_disabled_file(path)?,
+        None => {
+            if matches!(identity, Identity::Token(_)) {
+                eprintln!("MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart");
+            }
+            Default::default()
+        }
+    };
+    let snowflake_callers = matches!(identity, Identity::Snowflake);
     let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
         .ok()
         .filter(|s| s.len() >= 16);
@@ -120,6 +188,8 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         learned_bigquery: Default::default(),
         learning: Default::default(),
         callers: Default::default(),
+        closures,
+        catalog,
     });
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
@@ -180,16 +250,25 @@ async fn request_principal(
     session_user: Option<&str>,
 ) -> Result<Principal> {
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
-    if state.identity == Identity::Fixed {
+    if matches!(state.identity, Identity::Fixed) {
         return Ok(Principal::new(SERVICE_PRINCIPAL, &groups));
     }
     // Fail closed: no token, or a lookup that fails, is no access.
     let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
-    let key: String = sha2::Sha256::digest(format!("{token}\0{}", session_user.unwrap_or("")))
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if let Some((at, p)) = state.callers.lock().unwrap().get(&key)
+    // A pushed closure change bumps the generation, so cached callers are re-made on their next request.
+    let key: String = sha2::Sha256::digest(format!(
+        "{token}\0{}\0{}",
+        session_user.unwrap_or(""),
+        state.closures.generation()
+    ))
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
+    // Token identity is checked on every request (a signature check is cheap), so a JWT never outlives
+    // its `exp` and a pushed closure change lands at once.
+    let cached = !matches!(state.identity, Identity::Token(_));
+    if cached
+        && let Some((at, p)) = state.callers.lock().unwrap().get(&key)
         && at.elapsed() < CALLER_TTL
     {
         return Ok(p.clone());
@@ -219,10 +298,15 @@ async fn request_principal(
             };
             let mut p = principal_of(state, &user, &[]);
             match platform::google_groups(&user).await {
-                Ok(groups) => p.groups.extend(groups),
+                Ok(groups) => p.add_groups(groups),
                 Err(e) => eprintln!("groups of {user} unavailable (no group access): {e:#}"),
             }
             p
+        }
+        Identity::Token(auth) => {
+            let c = auth.authenticate(token)?;
+            anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+            token_principal(state, c.user, c.groups)
         }
         _ => {
             let store = state.store.read().unwrap().clone();
@@ -231,9 +315,11 @@ async fn request_principal(
             principal_of(state, &user, &held)
         }
     };
-    let mut cache = state.callers.lock().unwrap();
-    cache.retain(|_, (at, _)| at.elapsed() < CALLER_TTL);
-    cache.insert(key, (std::time::Instant::now(), p.clone()));
+    if cached {
+        let mut cache = state.callers.lock().unwrap();
+        cache.retain(|_, (at, _)| at.elapsed() < CALLER_TTL);
+        cache.insert(key, (std::time::Instant::now(), p.clone()));
+    }
     Ok(p)
 }
 
@@ -285,10 +371,133 @@ fn row_principal(state: &State, row: &[Value]) -> Result<Principal> {
 fn principal_of(state: &State, user: &str, roles: &[String]) -> Principal {
     let mut groups = state.groups.clone();
     groups.extend(roles.iter().map(|r| format!("role:{r}")));
-    Principal {
-        user: user.to_string(),
-        groups,
+    Principal::from_parts(user.to_string(), groups)
+}
+
+/// The caller a token proves, with the deployment's groups and any membership changes pushed since.
+fn token_principal(state: &State, user: String, token_groups: Vec<String>) -> Principal {
+    let mut groups = state.groups.clone();
+    groups.extend(token_groups);
+    let groups = state.closures.apply(&user, groups);
+    Principal::from_parts(user, groups)
+}
+
+/// A request the caller can fix; its message goes back to them. Other failures are logged only.
+#[derive(Debug)]
+struct BadRequest(String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
+}
+
+impl std::error::Error for BadRequest {}
+
+/// `source_prefix` must be at least this long.
+const MIN_PREFIX: usize = 4;
+
+/// The caller must hold an admin API key (token identity only).
+fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
+    let Identity::Token(auth) = &state.identity else {
+        anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
+    };
+    let c = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    anyhow::ensure!(c.admin, "not an admin key");
+    anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+    Ok(c.user)
+}
+
+/// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
+/// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
+/// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
+/// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
+async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
+    let req: Value = serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let named: Vec<(&str, &str)> = ["episode_id", "source", "source_prefix"]
+        .into_iter()
+        .filter_map(|k| Some((k, req[k].as_str()?)))
+        .collect();
+    let [(kind, name)] = named.as_slice() else {
+        return Err(BadRequest("name exactly one of episode_id, source, source_prefix".into()).into());
+    };
+    // A short prefix sweeps up whole sources by accident.
+    if name.is_empty() || (*kind == "source_prefix" && name.len() < MIN_PREFIX) {
+        return Err(BadRequest(format!("{kind} is too short (at least {MIN_PREFIX} characters)")).into());
+    }
+    let target = match *kind {
+        "episode_id" => crate::AclTarget::Episode(name.to_string()),
+        "source" => crate::AclTarget::Source(name.to_string()),
+        _ => crate::AclTarget::SourcePrefix(name.to_string()),
+    };
+    let acl: Vec<String> = req["acl"]
+        .as_array()
+        .ok_or_else(|| BadRequest("acl is a list of entries".into()))?
+        .iter()
+        .map(|e| e.as_str().map(String::from))
+        .collect::<Option<_>>()
+        .ok_or_else(|| BadRequest("acl entries are strings".into()))?;
+    // Making episodes readable by everyone is never a source change; a source names its own readers.
+    if acl.is_empty() || acl.iter().any(|e| e == "*") {
+        return Err(BadRequest("acl names its readers: at least one, and not *".into()).into());
+    }
+    let store = state.store.read().unwrap().clone();
+    // An entry the engine doesn't accept is the caller's mistake; anything else is ours, and stays in the log.
+    let changed = store
+        .change_acl(&state.scope, "acl-feed", &target, &acl)
+        .await
+        .map_err(|e| match e.to_string().starts_with("invalid ACL entry") {
+            true => BadRequest(e.to_string()).into(),
+            false => e,
+        })?;
+    eprintln!("acl change: {kind} {name:?} -> {acl:?}: {changed} episodes");
+    Ok(json!({"changed": changed}))
+}
+
+/// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
+/// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
+/// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
+fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
+    let admin = require_admin(state, token)?;
+    let req: Value = serde_json::from_slice(body)?;
+    let user = req["user"].as_str().unwrap_or_default();
+    anyhow::ensure!(!user.is_empty(), "user is required");
+    let list = |k: &str| -> Result<Vec<String>> {
+        req[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|g| {
+                        g.as_str()
+                            .filter(|g| !g.is_empty() && !g.contains(','))
+                            .map(String::from)
+                            .ok_or_else(|| anyhow::anyhow!("{k} entries are non-empty strings"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| Ok(vec![]))
+    };
+    let (add, remove) = (list("add")?, list("remove")?);
+    // `"disabled": true` refuses every request as this user from now on (a deprovisioned account); `false`
+    // lets them back in. A request that only sets it leaves the user's group edits alone.
+    let disabled = match req.get("disabled") {
+        None => None,
+        Some(d) => Some(
+            d.as_bool()
+                .ok_or_else(|| anyhow::anyhow!("disabled is true or false"))?,
+        ),
+    };
+    if let Some(disabled) = disabled {
+        anyhow::ensure!(
+            !(disabled && admin.eq_ignore_ascii_case(user)),
+            "an admin key can't disable its own user"
+        );
+        state.closures.set_disabled(user, disabled)?;
+    }
+    if disabled.is_none() || req.get("add").is_some() || req.get("remove").is_some() {
+        state.closures.set(user, add, remove);
+    }
+    Ok(json!({"ok": true}))
 }
 
 async fn refresh(state: &State) -> Result<()> {
@@ -334,7 +543,10 @@ async fn refresh(state: &State) -> Result<()> {
     // A fresh catalog (and with it fresh catalog and storage tokens, which expire after about an
     // hour) goes in at once, every refresh. The index update follows in the background, one at a
     // time: a long first build must not hold back the credentials.
-    let store = Arc::new(Store::new(platform::catalog_from_env().await?));
+    let store = Arc::new(Store::new(match &state.catalog {
+        Some(c) => c.clone(),
+        None => platform::catalog_from_env().await?,
+    }));
     *state.store.write().unwrap() = store.clone();
     static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -440,7 +652,16 @@ async fn handle(
         });
     }
     let acl_roles = internal && path == "/acl_roles";
-    if path != "/search" && path != "/episode" && path != "/query" && path != "/mcp" && !acl_roles {
+    let closure = !internal && path == "/closure";
+    let acl_feed = !internal && path == "/acl";
+    if path != "/search"
+        && path != "/episode"
+        && path != "/query"
+        && path != "/mcp"
+        && !acl_roles
+        && !closure
+        && !acl_feed
+    {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.
@@ -451,7 +672,7 @@ async fn handle(
         .unwrap_or("-")
         .to_string();
     let caller_token = match state.identity {
-        Identity::Google { .. } => req
+        Identity::Google { .. } | Identity::Token(_) => req
             .headers()
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok()?.split_once(' '))
@@ -484,6 +705,35 @@ async fn handle(
             json!({"error": "request too large"}),
         ));
     };
+    if acl_feed {
+        if let Err(e) = require_admin(&state, caller_token.as_deref()) {
+            eprintln!("acl change refused: {e:#}");
+            return Ok(reply(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "unauthorized"}),
+            ));
+        }
+        return Ok(match change_acl(&state, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                eprintln!("acl change failed: {e:#}");
+                let msg = match e.downcast_ref::<BadRequest>() {
+                    Some(b) => b.0.clone(),
+                    None => "bad request or change failed".to_string(),
+                };
+                reply(StatusCode::BAD_REQUEST, json!({"error": msg}))
+            }
+        });
+    }
+    if closure {
+        return Ok(match set_closure(&state, caller_token.as_deref(), &body) {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                eprintln!("closure refused: {e:#}");
+                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+            }
+        });
+    }
     if acl_roles {
         return Ok(match acl_role_rows(&state, &body).await {
             Ok(v) => reply(StatusCode::OK, v),
@@ -993,7 +1243,7 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
         &format!("INSERT `{table}` (source, body, occurred_at, acl) VALUES (@source, @body, CURRENT_TIMESTAMP(), @acl)"),
         &[
             // Who wrote it is part of the source, so nobody can file a memory as `slack:#exec`.
-            ("source", "STRING", json!(format!("mcp:{}:{source}", who.user))),
+            ("source", "STRING", json!(format!("mcp:{}:{source}", who.user()))),
             ("body", "STRING", json!(body)),
             ("acl", "ARRAY<STRING>", json!(acl)),
         ],
@@ -1012,8 +1262,8 @@ fn remember_acl(
     who: &Principal,
     requested: Option<&Vec<Value>>,
 ) -> Result<Vec<String>> {
-    let held: Vec<String> = std::iter::once(format!("user:{}", who.user))
-        .chain(who.groups.iter().map(|g| match g.strip_prefix("role:") {
+    let held: Vec<String> = std::iter::once(format!("user:{}", who.user()))
+        .chain(who.groups().iter().map(|g| match g.strip_prefix("role:") {
             Some(r) => format!("role:{r}"),
             None => format!("group:{g}"),
         }))
@@ -1023,7 +1273,7 @@ fn remember_acl(
             .iter()
             .map(|e| e.as_str().unwrap_or_default().to_string())
             .collect(),
-        _ if audience.is_empty() => vec![format!("user:{}", who.user)],
+        _ if audience.is_empty() => vec![format!("user:{}", who.user())],
         _ => audience.iter().map(|g| format!("group:{g}")).collect(),
     };
     match acl.iter().find(|e| !held.contains(e)) {

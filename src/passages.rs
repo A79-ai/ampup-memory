@@ -629,18 +629,28 @@ pub(crate) async fn search(
     let index = open_cached(store, scope).await?;
     let files = store.episode_files(scope).await?;
     let visible = |p: &Passage| {
-        vis.acls
-            .get(&p.episode_id)
-            .is_some_and(|acl| who.can_see(acl))
-            && filter.matches(p)
+        vis.can_see_episode(&p.episode_id, who) && filter.matches(p)
     };
     let tail = tail(store, scope, &files, &index.held).await?;
-    let sql = filter.to_sql();
+    let mut sql = filter.to_sql();
+    // A reader who may see few episodes: ask the index for those only, rather than ranking everyone's
+    // passages, filtering after, and over-fetching until enough survive.
+    let narrow = vis.narrow_episodes(who, MAX_PREFILTER_IDS);
+    if let Some(ids) = narrow.as_ref().filter(|ids| !ids.is_empty()) {
+        let list: Vec<String> = ids.iter().map(|i| lit(i)).collect();
+        let only = format!("`episode_id` IN ({})", list.join(", "));
+        sql = Some(match sql {
+            Some(f) => format!("({f}) AND ({only})"),
+            None => only,
+        });
+    }
+    // They may see nothing indexed at all: the index has nothing to give them.
+    let nothing = narrow.as_ref().is_some_and(Vec::is_empty);
     let text = text.map(str::trim).filter(|t| !t.is_empty());
 
     let Some(text) = text else {
         let mut out: HashMap<(String, i32), Passage> = HashMap::new();
-        if let Some(ds) = &index.passages {
+        if let Some(ds) = index.passages.as_ref().filter(|_| !nothing) {
             let mut scan = ds.scan();
             if let Some(f) = &sql {
                 scan.filter(f)?;
@@ -685,7 +695,7 @@ pub(crate) async fn search(
     // (bm25, distance) per (episode, chunk), and the passage.
     let mut hits: HashMap<(String, i32), Ranked> = HashMap::new();
     let mut fetch = k * search::FETCH_MULTIPLE;
-    if let Some(ds) = &index.passages {
+    if let Some(ds) = index.passages.as_ref().filter(|_| !nothing) {
         loop {
             let mut saturated = false;
             for by_vector in [false, true] {

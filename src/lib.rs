@@ -3,6 +3,7 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+pub mod authz;
 pub mod checks;
 pub mod corpus;
 pub mod dataset;
@@ -84,19 +85,44 @@ impl Scope {
     }
 }
 
-/// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none.
+/// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none. They are the
+/// caller's closure: every team, role, account and channel they hold, already flattened.
 #[derive(Clone, Debug)]
 pub struct Principal {
-    pub user: String,
-    pub groups: Vec<String>,
+    user: String,
+    groups: Vec<String>,
+    /// The ACL entries this closure can match (`authz::tokens_of`), sorted.
+    tokens: Arc<Vec<String>>,
+    /// The episodes this closure may read, for the last visibility snapshot it was asked about.
+    seen: Arc<Mutex<Option<(u64, Arc<roaring::RoaringBitmap>)>>>,
 }
 
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
+        Self::from_parts(user.into(), groups.iter().map(|g| g.to_string()).collect())
+    }
+
+    pub fn from_parts(user: String, groups: Vec<String>) -> Self {
         Principal {
-            user: user.into(),
-            groups: groups.iter().map(|g| g.to_string()).collect(),
+            tokens: Arc::new(authz::tokens_of(&user, &groups)),
+            user,
+            groups,
+            seen: Default::default(),
         }
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
+    /// Adds groups to the closure.
+    pub fn add_groups(&mut self, more: impl IntoIterator<Item = String>) {
+        self.groups.extend(more);
+        *self = Self::from_parts(std::mem::take(&mut self.user), std::mem::take(&mut self.groups));
     }
 
     /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
@@ -137,6 +163,9 @@ pub struct Episode {
     /// prose (a CRM row's JSON); the body is still stored and its facts still cite it.
     pub index_text: bool,
     pub body: Vec<u8>,
+    /// When the engine records this row (microseconds since the epoch); `None` is now. Rows rank by it
+    /// (the newest ACL wins), so a change feed sets it past the row it replaces.
+    pub recorded_at: Option<i64>,
 }
 
 impl Episode {
@@ -153,6 +182,7 @@ impl Episode {
             about: vec![],
             index_text: true,
             body: body.to_vec(),
+            recorded_at: None,
         }
     }
 
@@ -166,6 +196,27 @@ impl Episode {
     pub fn without_text_index(mut self) -> Self {
         self.index_text = false;
         self
+    }
+}
+
+/// Which committed episodes a source's ACL change applies to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AclTarget {
+    /// One episode, by id.
+    Episode(String),
+    /// Every episode from this source (`slack:C09:1712.345`).
+    Source(String),
+    /// Every episode whose source starts with this (`slack:C09:`, a whole channel).
+    SourcePrefix(String),
+}
+
+impl AclTarget {
+    fn matches(&self, episode_id: &str, source: &str) -> bool {
+        match self {
+            AclTarget::Episode(id) => id == episode_id,
+            AclTarget::Source(s) => s == source,
+            AclTarget::SourcePrefix(p) => source.starts_with(p.as_str()),
+        }
     }
 }
 
@@ -326,6 +377,8 @@ impl CacheEntry {
 pub(crate) struct Vis {
     committed: HashSet<String>,
     acls: HashMap<String, Vec<String>>,
+    /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
+    index: authz::AclIndex,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
     quotes: HashMap<String, String>,
     /// The branch's schema: the latest committed one, if any.
@@ -336,6 +389,34 @@ pub(crate) struct Vis {
 }
 
 impl Vis {
+    /// The episodes this reader may see. Memoized on the reader for this snapshot, and shared
+    /// across readers with the same closure.
+    fn seen(&self, who: &Principal) -> Arc<roaring::RoaringBitmap> {
+        let mut memo = who.seen.lock().unwrap();
+        if let Some((id, b)) = memo.as_ref()
+            && *id == self.index.id()
+        {
+            return b.clone();
+        }
+        let b = self.index.visible(&who.tokens);
+        *memo = Some((self.index.id(), b.clone()));
+        b
+    }
+
+    /// Every episode the reader may see, when there are at most `max`: a narrow reader's whole visible set,
+    /// which search hands to the index as a prefilter instead of ranking everyone's and filtering after.
+    /// `None` for a wide reader, who is filtered after ranking.
+    pub(crate) fn narrow_episodes(&self, who: &Principal, max: usize) -> Option<Vec<String>> {
+        self.index.ids_if_narrow(&self.seen(who), max)
+    }
+
+    /// Whether the reader may see a committed episode.
+    pub(crate) fn can_see_episode(&self, episode: &str, who: &Principal) -> bool {
+        self.index
+            .ordinal(episode)
+            .is_some_and(|o| self.seen(who).contains(o))
+    }
+
     /// The fact as this reader sees it: its quote filled in from `fact_quotes` when it was written
     /// without one, and its `valid_to` as [`Vis::valid_to`] gives it.
     pub(crate) fn annotate(&self, mut f: Fact, who: &Principal) -> Fact {
@@ -356,7 +437,7 @@ impl Vis {
             .get(&f.fact_id)
             .into_iter()
             .flatten()
-            .find(|(_, episode)| self.acls.get(episode).is_some_and(|acl| who.can_see(acl)))
+            .find(|(_, episode)| self.can_see_episode(episode, who))
             .map(|(end, _)| *end);
         match (f.valid_to, closed) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -400,10 +481,11 @@ impl Vis {
         {
             return false;
         }
+        let seen = self.seen(who);
         !sources.is_empty()
             && sources
                 .iter()
-                .all(|id| self.acls.get(id).is_some_and(|acl| who.can_see(acl)))
+                .all(|id| self.index.ordinal(id).is_some_and(|o| seen.contains(o)))
     }
 }
 
@@ -1345,7 +1427,6 @@ impl Store {
                 .buffer_unordered(64)
                 .try_collect::<Vec<_>>()
                 .await?;
-            let n = episodes.len();
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
             };
@@ -1362,7 +1443,9 @@ impl Store {
                 ),
                 (
                     "recorded_at",
-                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                    ts(episodes
+                        .iter()
+                        .map(|e| Some(e.recorded_at.unwrap_or_else(now_micros)))),
                 ),
                 ("acl", col(|e| e.acl.join(","))),
                 ("about", col(|e| e.about.join(","))),
@@ -1758,6 +1841,7 @@ impl Store {
                 .collect();
             Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
+                index: authz::AclIndex::build(&acls),
                 acls,
                 quotes: quote_of,
                 schema,
@@ -1948,7 +2032,7 @@ impl Store {
         // The cached visibility state holds main's committed episode ACLs; rebuilding them here
         // per call cost ~20 ms on a 14k-episode scope, up to 8 times per search with snippets.
         let vis = self.visibility(scope, MAIN).await?;
-        if !vis.acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
+        if !vis.can_see_episode(episode_id, who) {
             return Ok(None);
         }
         let table = &self.rows(&scope.namespace(), EPISODES).await?.table;
@@ -1958,6 +2042,111 @@ impl Store {
             .read()
             .await?;
         Ok(Some(body.to_vec()))
+    }
+
+    /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
+    /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
+    /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
+    /// episodes (and the facts that cite them) on their next read. Returns how many episodes changed;
+    /// episodes already carrying exactly this ACL are left alone, so replaying a feed is harmless.
+    pub async fn change_acl(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        target: &AclTarget,
+        acl: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
+        let ns = scope.namespace();
+        // What is true now, not what a cached snapshot last saw: a change sent right after another must
+        // see it, or it could skip an episode that needs narrowing.
+        self.invalidate(&ns, LEDGER);
+        self.invalidate(&ns, EPISODES);
+        let vis = self.visibility(scope, MAIN).await?;
+        let want: BTreeSet<&str> = acl.iter().map(String::as_str).collect();
+        // Each episode's newest committed row (its current source, time, subjects and ACL), whatever the
+        // target: an older row that matches must not stand in for a newer one that doesn't.
+        let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id, source, have) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+                strings(b, "acl"),
+            );
+            let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
+            let (about, indexed) = (optional_strings(b, "about"), optional_bools(b, "index_text"));
+            for i in 0..b.num_rows() {
+                let at = at[i].unwrap_or(i64::MIN);
+                if !vis.committed.contains(&commit[i]) {
+                    continue;
+                }
+                let row = Episode {
+                    episode_id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: occurred[i].unwrap_or_default(),
+                    acl: split_list(&have[i]),
+                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                    index_text: indexed[i].unwrap_or(true),
+                    body: vec![],
+                    recorded_at: Some(at),
+                };
+                match newest.get_mut(&id[i]) {
+                    Some((seen, _)) if *seen > at => {}
+                    // rows recorded at the same instant (one batch) are one state: their ACLs union
+                    Some((seen, have)) if *seen == at => {
+                        for a in row.acl {
+                            if !have.acl.contains(&a) {
+                                have.acl.push(a);
+                            }
+                        }
+                    }
+                    _ => {
+                        newest.insert(id[i].clone(), (at, row));
+                    }
+                }
+            }
+        }
+        let mut todo: Vec<Episode> = newest
+            .into_values()
+            .map(|(_, e)| e)
+            .filter(|e| target.matches(&e.episode_id, &e.source))
+            .filter(|e| e.acl.iter().map(String::as_str).collect::<BTreeSet<_>>() != want)
+            .map(|e| Episode {
+                acl: acl.to_vec(),
+                // Rank past the row this replaces even if its writer's clock ran ahead of ours: a change
+                // that lost to a "newer" broad row would leave the episode exposed.
+                recorded_at: Some(now_micros().max(e.recorded_at.unwrap_or(i64::MIN) + 1)),
+                ..e
+            })
+            .collect();
+        todo.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
+        let table = self.rows(&ns, EPISODES).await?.table;
+        let mut changed = 0;
+        for chunk in todo.chunks(500) {
+            // Owned inputs per future, as in `write_episodes`: keeps the future `Send` for every lifetime.
+            let reads: Vec<_> = chunk
+                .iter()
+                .map(|e| {
+                    let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
+                    async move { Ok::<_, anyhow::Error>(io.new_input(path)?.read().await?.to_vec()) }
+                })
+                .collect();
+            let bodies: Vec<Result<Vec<u8>>> = futures::stream::iter(reads)
+                .buffered(32)
+                .collect()
+                .await;
+            let mut eps = Vec::with_capacity(chunk.len());
+            for (e, body) in chunk.iter().zip(bodies) {
+                eps.push(Episode {
+                    body: body.with_context(|| format!("read body of episode {}", e.episode_id))?,
+                    ..e.clone()
+                });
+            }
+            self.commit_on(scope, MAIN, actor, &eps, &[]).await?;
+            changed += eps.len();
+        }
+        Ok(changed)
     }
 
     /// Attach a supporting quote to every committed fact that has none: the sentence of a source
@@ -2085,29 +2274,27 @@ impl Ledger {
 
 impl Store {
     /// ACL per committed episode. An episode ingested again with a new ACL (its source
-    /// permissions changed) is visible to the union of its committed ACLs.
-    // ponytail: union, not latest-wins. A revoked source permission needs latest-wins by
-    // recorded_at; do that with the permission-fidelity check (M7 check=source-acl).
+    /// permissions changed) takes the newest committed ACL: a permission revoked at the source
+    /// stops granting access. Rows recorded at the same instant (one batch) are unioned.
     fn episode_acls(
         batches: &[RecordBatch],
         committed: &HashSet<String>,
     ) -> HashMap<String, Vec<String>> {
-        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        let mut rows = Vec::new();
         for b in batches {
             let (commit, id, acl) = (
                 strings(b, "commit_id"),
                 strings(b, "episode_id"),
                 strings(b, "acl"),
             );
+            let at = timestamps(b, "recorded_at");
             for i in 0..b.num_rows() {
                 if committed.contains(&commit[i]) {
-                    out.entry(id[i].clone())
-                        .or_default()
-                        .extend(split_list(&acl[i]));
+                    rows.push((id[i].clone(), at[i].unwrap_or(i64::MIN), split_list(&acl[i])));
                 }
             }
         }
-        out
+        latest_acls(rows)
     }
 
     async fn table(&self, ns: &str, name: &str) -> Result<Table> {
@@ -2117,6 +2304,28 @@ impl Store {
             .await
             .with_context(|| format!("load table {ns}.{name}"))
     }
+}
+
+/// The newest ACL per episode from (episode, recorded_at, acl) rows; rows tied at the newest time are unioned.
+fn latest_acls(rows: Vec<(String, i64, Vec<String>)>) -> HashMap<String, Vec<String>> {
+    let mut newest: HashMap<String, (i64, Vec<String>)> = HashMap::new();
+    for (id, at, acl) in rows {
+        match newest.get_mut(&id) {
+            Some((seen, have)) if at == *seen => {
+                for a in acl {
+                    if !have.contains(&a) {
+                        have.push(a);
+                    }
+                }
+            }
+            Some((seen, have)) if at > *seen => (*seen, *have) = (at, acl),
+            Some(_) => {}
+            None => {
+                newest.insert(id, (at, acl));
+            }
+        }
+    }
+    newest.into_iter().map(|(id, (_, acl))| (id, acl)).collect()
 }
 
 /// End-to-end check of the commit model and episode-derived visibility, run unchanged
