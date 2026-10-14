@@ -66,10 +66,10 @@ const CLOSURES: &str = "fact_closures";
 /// produced, so an episode is extracted once per extractor and a crash can't leave facts without their row.
 const EXTRACTIONS: &str = "extractions";
 /// Deletes at the source (a Slack message deleted, a channel or a record removed), committed through the
-/// ledger. Each row names what was deleted, by exactly one of `episode_id`, `source` or `source_prefix`;
-/// a delete also writes one row per episode it matched, by id. A retracted episode is gone for every
-/// reader, on every branch and at every time, with the facts that cite it, and so is one that arrives
-/// after its delete. The rows stay until a purge rewrites the tables.
+/// ledger. Each row names an episode id or one exact source; a delete writes one row per episode it
+/// matched, and one for the exact id or source it named, which also covers that record arriving after
+/// its delete. A retracted episode is gone for every reader, on every branch and at every time, with the
+/// facts that cite it. The rows stay until a purge rewrites the tables.
 const RETRACTIONS: &str = "episode_retractions";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
@@ -553,7 +553,7 @@ pub(crate) struct Vis {
     documents: Documents,
     /// Committed retracted episodes. They are left out of `acls` and `index`, so no reader sees them.
     retracted: HashSet<String>,
-    /// What committed retractions name (`id:`, `source:` or `prefix:` and the name).
+    /// What committed retractions name (`id:` or `source:` and the name).
     retraction_targets: HashSet<String>,
 }
 
@@ -3249,11 +3249,13 @@ impl Store {
 
     /// The source deleted some records (a Slack message, a channel, a CRM record): retract what `target`
     /// names, on main, for every branch. Every episode it names is gone for every reader and at every time,
-    /// and so is every fact citing it (a fact is readable only if all its episodes are). So is an episode
-    /// it names that arrives later: a delete can overtake its record, and the same id or source arriving
-    /// again is a late retry of what was deleted, not new content. Returns the ids of the committed
-    /// episodes it retracted, sorted; replaying a delete retracts nothing and writes nothing. The rows
-    /// stay in the tables until a purge rewrites them.
+    /// and so is every fact citing it (a fact is readable only if all its episodes are). A delete naming one
+    /// id or one exact source also holds for that record arriving later: a delete can overtake its record,
+    /// and the same id or source arriving again is a late retry of what was deleted. A prefix holds only for
+    /// what exists now: a standing delete of a whole family of sources would quietly drop every record
+    /// written under it from then on, with no way back. Returns the ids of the committed episodes it
+    /// retracted, sorted; replaying a delete retracts nothing and writes nothing. The rows stay in the
+    /// tables until a purge rewrites them.
     pub async fn retract_episodes(
         &self,
         scope: &Scope,
@@ -3268,29 +3270,22 @@ impl Store {
             .map(|e| e.episode_id)
             .collect();
         ids.sort();
-        let (kind, name) = match target {
-            AclTarget::Episode(id) => ("id", id),
-            AclTarget::Source(s) => ("source", s),
-            AclTarget::SourcePrefix(p) => ("prefix", p),
-        };
-        // The delete itself, unless already committed, then each episode it matched by id: what a purge
-        // removes, and what stays retracted if it is written again under another source.
-        let mut rows: Vec<(Option<&str>, Option<&str>, Option<&str>)> = vec![];
-        let known = self
-            .visibility(scope, MAIN)
-            .await?
-            .retraction_targets
-            .contains(&format!("{kind}:{name}"));
-        if !known {
-            rows.push(match target {
-                AclTarget::Episode(id) => (Some(id.as_str()), None, None),
-                AclTarget::Source(s) => (None, Some(s.as_str()), None),
-                AclTarget::SourcePrefix(p) => (None, None, Some(p.as_str())),
-            });
+        // The exact id or source named, unless already committed, then each episode matched by id: what a
+        // purge removes, and what stays retracted if it is written again under another source.
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut rows: Vec<(Option<&str>, Option<&str>)> = vec![];
+        match target {
+            AclTarget::Episode(id) if !vis.retraction_targets.contains(&format!("id:{id}")) => {
+                rows.push((Some(id.as_str()), None))
+            }
+            AclTarget::Source(s) if !vis.retraction_targets.contains(&format!("source:{s}")) => {
+                rows.push((None, Some(s.as_str())))
+            }
+            _ => {}
         }
         for id in &ids {
             if !matches!(target, AclTarget::Episode(t) if t == id) {
-                rows.push((Some(id.as_str()), None, None));
+                rows.push((Some(id.as_str()), None));
             }
         }
         if rows.is_empty() {
@@ -3303,7 +3298,7 @@ impl Store {
         let n = rows.len();
         let col = |i: usize| -> ArrayRef {
             Arc::new(StringArray::from(
-                rows.iter().map(|r| [r.0, r.1, r.2][i]).collect::<Vec<_>>(),
+                rows.iter().map(|r| [r.0, r.1][i]).collect::<Vec<_>>(),
             ))
         };
         append(
@@ -3316,7 +3311,6 @@ impl Store {
                 ),
                 ("episode_id", col(0)),
                 ("source", col(1)),
-                ("source_prefix", col(2)),
                 (
                     "recorded_at",
                     ts(std::iter::repeat_n(Some(now_micros()), n)),
@@ -3746,23 +3740,21 @@ fn closures_schema() -> Result<Schema> {
     ])
 }
 
-/// The episodes committed retractions remove, and what those retractions name (`id:`, `source:` or
-/// `prefix:` and the name). An episode is removed when a retraction names its id, or the source of any of
-/// its rows exactly or by prefix, whenever it was written: a delete that overtook its record still
-/// removes the record. `committed` says which retraction commits count.
+/// The episodes committed retractions remove, and what those retractions name (`id:` or `source:` and the
+/// name). An episode is removed when a retraction names its id or the exact source of any of its rows,
+/// whenever it was written: a delete that overtook its record still removes the record. `committed` says
+/// which retraction commits count.
 pub(crate) fn retracted(
     retractions: &[RecordBatch],
     episodes: &[RecordBatch],
     committed: &dyn Fn(&str) -> bool,
 ) -> (HashSet<String>, HashSet<String>) {
-    let (mut ids, mut sources, mut prefixes, mut targets) =
-        (HashSet::new(), HashSet::new(), vec![], HashSet::new());
+    let (mut ids, mut sources, mut targets) = (HashSet::new(), HashSet::new(), HashSet::new());
     for b in retractions {
         let commit = strings(b, "commit_id");
-        let (id, source, prefix) = (
+        let (id, source) = (
             optional_strings(b, "episode_id"),
             optional_strings(b, "source"),
-            optional_strings(b, "source_prefix"),
         );
         for i in 0..b.num_rows() {
             if !committed(&commit[i]) {
@@ -3776,13 +3768,9 @@ pub(crate) fn retracted(
                 sources.insert(s.clone());
                 targets.insert(format!("source:{s}"));
             }
-            if let Some(p) = &prefix[i] {
-                prefixes.push(p.clone());
-                targets.insert(format!("prefix:{p}"));
-            }
         }
     }
-    if !sources.is_empty() || !prefixes.is_empty() {
+    if !sources.is_empty() {
         // Any row of the episode, whatever its commit: a source that ever carried it deleted it, and a
         // newer row (committed or not) naming another source must not bring it back.
         for b in episodes {
@@ -3790,9 +3778,7 @@ pub(crate) fn retracted(
                 .into_iter()
                 .zip(strings(b, "source"))
             {
-                if sources.contains(&source)
-                    || prefixes.iter().any(|p| source.starts_with(p.as_str()))
-                {
+                if sources.contains(&source) {
                     ids.insert(id);
                 }
             }
@@ -3804,10 +3790,9 @@ pub(crate) fn retracted(
 fn retractions_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
-        // Exactly one of these three per row.
+        // Exactly one of these two per row.
         ("episode_id", false, PrimitiveType::String),
         ("source", false, PrimitiveType::String),
-        ("source_prefix", false, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }

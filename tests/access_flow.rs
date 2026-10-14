@@ -794,17 +794,18 @@ async fn facts_once_caught_up(env: &Env, who: &Principal, at: Option<i64>, n: us
 }
 
 /// Deletes can overtake their records: Slack's delete event lands before the connector has ingested the
-/// message, or a channel is deleted while a backfill of it is still running. What arrives after its delete
-/// never becomes readable, whether the delete named its source, its channel or its id.
+/// message. A message arriving after a delete that named its source, or its id, never becomes readable. A
+/// delete by prefix covers only what exists when it runs: a standing delete of a whole family of sources
+/// would drop everything later written under it, with no way back.
 #[tokio::test]
 async fn a_delete_that_overtakes_its_message_still_removes_it() {
     let env = start().await;
     let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
-    let late = Episode::sourced("slack:C05:1.7", b"#c05: the late message", &[]).episode_id;
+    let by_id = Episode::sourced("slack:C05:1.8", b"#c05: deleted by id", &[]).episode_id;
     for delete in [
         json!({"source": "slack:C05:1.7"}),
+        json!({"episode_id": by_id}),
         json!({"source_prefix": "slack:C08:"}),
-        json!({"episode_id": late}),
     ] {
         let (status, body) = env.post("/retract", Some(OPS_KEY), delete.clone()).await;
         assert_eq!(
@@ -818,8 +819,9 @@ async fn a_delete_that_overtakes_its_message_still_removes_it() {
             "/ingest",
             Some(OPS_KEY),
             json!({"episodes": [
-                wire("slack:C05:1.7", "#c05: the late message", &["group:o1"]),
-                wire("slack:C08:2.0", "#c08: backfilled after the channel went", &["group:o1"]),
+                wire("slack:C05:1.7", "#c05: deleted by source", &["group:o1"]),
+                wire("slack:C05:1.8", "#c05: deleted by id", &["group:o1"]),
+                wire("slack:C08:2.0", "#c08: written after the prefix delete", &["group:o1"]),
                 wire("slack:C09:3.0", "#c09: a channel nobody deleted", &["group:o1"]),
             ]}),
         )
@@ -831,19 +833,25 @@ async fn a_delete_that_overtakes_its_message_still_removes_it() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(ids[0], late);
-    env.eventually(&ben, ids[2], true).await;
-    assert_eq!(env.readable(&ben, &ids).await, vec![false, false, true]);
-    // Replaying a delete writes nothing new, and the late messages stay gone.
+    assert_eq!(ids[1], by_id);
+    env.eventually(&ben, ids[3], true).await;
+    assert_eq!(
+        env.readable(&ben, &ids).await,
+        vec![false, false, true, true]
+    );
+    // Replaying a delete retracts nothing new, and the late messages stay gone.
     let (_, body) = env
         .post(
             "/retract",
             Some(OPS_KEY),
-            json!({"source_prefix": "slack:C08:"}),
+            json!({"source": "slack:C05:1.7"}),
         )
         .await;
     assert_eq!(body["retracted"].as_u64(), Some(0), "{body}");
-    assert_eq!(env.readable(&ben, &ids).await, vec![false, false, true]);
+    assert_eq!(
+        env.readable(&ben, &ids).await,
+        vec![false, false, true, true]
+    );
 }
 
 /// A branch made before a delete at the source doesn't keep what was deleted: the source's delete holds on
