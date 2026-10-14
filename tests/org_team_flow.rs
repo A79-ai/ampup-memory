@@ -68,15 +68,16 @@ async fn start_idp() -> Idp {
 
 /// An identity provider whose one client is `client_id`.
 async fn start_idp_for(client_id: &'static str) -> Idp {
-    let port = free_port();
+    // Bound here, not picked and then re-bound: a test running alongside could take a port in between.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
     let url = format!("http://127.0.0.1:{port}");
     let signs_in = Arc::new(Mutex::new(String::new()));
     let groups: Arc<Mutex<Vec<String>>> = Arc::default();
     let codes: Codes = Arc::default();
     let secrets: Arc<Mutex<Vec<String>>> = Arc::default();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
     let (issuer, who, in_groups, seen) = (
         url.clone(),
         signs_in.clone(),
