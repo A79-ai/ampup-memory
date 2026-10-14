@@ -428,6 +428,24 @@ impl TokenAuth {
         )
     }
 
+    /// Whether a bearer is one this source takes: an API key, or a JWT from its JWT or OIDC issuer. Used to
+    /// tell its tokens from a platform's (Google's) when both are accepted.
+    pub fn issues(&self, token: &str) -> bool {
+        if token.starts_with(KEY_PREFIX) {
+            return true;
+        }
+        match token_issuer(token) {
+            Some(iss) => {
+                self.oidc.as_ref().is_some_and(|o| o.issuer == iss)
+                    || self
+                        .jwt
+                        .as_ref()
+                        .is_some_and(|j| j.opts.issuer.trim_end_matches('/') == iss)
+            }
+            None => false,
+        }
+    }
+
     pub fn jwt(&self) -> Option<&JwtConfig> {
         self.jwt.as_ref()
     }
