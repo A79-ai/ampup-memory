@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use memstore::authz::{self, OidcConfig, TokenAuth};
-use memstore::directory::{self, Actor, Change};
-use memstore::serve::{Options, serve_with};
+use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::people::directory::{self, Actor, Change};
+use memstore::server::{Options, serve_with};
 use memstore::{Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -189,7 +189,7 @@ async fn start(directory_only: bool) -> Env {
     };
     directory::apply(&store, &owner, &create).await.unwrap();
 
-    let keys = json!([{"id": "platform", "sha256": authz::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
                        "user": "svc:platform", "admin": true}]);
     let auth = TokenAuth::new(Some(&keys.to_string()), None)
         .unwrap()

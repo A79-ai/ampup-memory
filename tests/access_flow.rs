@@ -4,9 +4,10 @@
 
 use std::time::{Duration, Instant};
 
-use memstore::authz::{self, JwtConfig, TokenAuth, slack};
-use memstore::serve::{Options, serve_with};
-use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, passages, platform, query, search};
+use memstore::auth::{self, JwtConfig, TokenAuth, slack};
+use memstore::server::{Options, serve_with};
+use memstore::search::passages;
+use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -24,7 +25,7 @@ struct Env {
 
 fn token_auth() -> TokenAuth {
     let key_row = |id: &str, key: &str, groups: &[&str], admin: bool| {
-        json!({"id": id, "sha256": authz::hex(&sha2::Sha256::digest(key.as_bytes())),
+        json!({"id": id, "sha256": auth::hex(&sha2::Sha256::digest(key.as_bytes())),
                "user": format!("svc:{id}"), "groups": groups, "admin": admin})
     };
     let keys = json!([

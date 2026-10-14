@@ -20,8 +20,8 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
 use crate::Store;
-use crate::client::{self, Config, Context, Credentials};
-use crate::directory::{self, Actor, Change, Directory, Profile, Role, SyncMember};
+use crate::people::client::{self, Config, Context, Credentials};
+use crate::people::directory::{self, Actor, Change, Directory, Profile, Role, SyncMember};
 
 #[derive(Subcommand)]
 pub enum PeopleCmd {
@@ -567,7 +567,7 @@ impl Target<'_> {
     async fn set_schema(&self, org: &str, kind: &str) -> Result<()> {
         match self.store {
             Some(store) => {
-                let schema = crate::schema::Schema::load(kind)?;
+                let schema = crate::query::schema::Schema::load(kind)?;
                 store
                     .set_schema(
                         &crate::Scope::org(org)?,

@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::{MAIN, Principal, Scope, Store, authz, platform, query, search};
+use crate::auth;
+use crate::{MAIN, Principal, Scope, Store, platform, query, search};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -57,7 +58,7 @@ struct State {
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
     /// Membership changes pushed to `/closure`, applied on top of each caller's token.
-    closures: authz::ClosureStore,
+    closures: auth::ClosureStore,
     /// A catalog handed in by the embedder; otherwise each refresh builds one from the environment.
     catalog: Option<Arc<dyn iceberg::Catalog>>,
     /// Every caller must select an org or team they belong to (`MEMSTORE_DIRECTORY=required`, or
@@ -87,7 +88,7 @@ enum Identity {
     /// rows of `{id, sha256, user, groups, admin}`); JWTs are checked with `MEMSTORE_JWT_SECRET` (HS256)
     /// or `MEMSTORE_JWT_PUBLIC_KEY` (RS256) against `MEMSTORE_JWT_ISSUER`, `MEMSTORE_JWT_AUDIENCE` and
     /// the deployment's `MEMSTORE_ORG`.
-    Token(authz::TokenAuth),
+    Token(auth::TokenAuth),
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
@@ -102,7 +103,7 @@ const CALLER_TTL: Duration = Duration::from_secs(110);
 #[derive(Default)]
 pub struct Options {
     pub catalog: Option<Arc<dyn iceberg::Catalog>>,
-    pub token_auth: Option<authz::TokenAuth>,
+    pub token_auth: Option<auth::TokenAuth>,
     /// Where disabled users are kept across restarts (`MEMSTORE_DISABLED_FILE` otherwise).
     pub disabled_file: Option<std::path::PathBuf>,
     /// Every caller must select an org or team they belong to (`MEMSTORE_DIRECTORY=required` otherwise).
@@ -144,7 +145,7 @@ pub async fn serve_with(
                 (None, None) => None,
                 (secret, pem) => {
                     let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
-                    Some(authz::JwtConfig::new(
+                    Some(auth::JwtConfig::new(
                         secret.as_deref(),
                         pem.as_deref(),
                         &need("MEMSTORE_JWT_ISSUER")?,
@@ -159,10 +160,10 @@ pub async fn serve_with(
                 })?),
                 None => None,
             };
-            let mut auth = authz::TokenAuth::new(keys.as_deref(), jwt)?;
+            let mut auth = auth::TokenAuth::new(keys.as_deref(), jwt)?;
             if let Some(issuer) = var("MEMSTORE_OIDC_ISSUER") {
                 let audiences = crate::split_list(&var("MEMSTORE_OIDC_AUDIENCE").unwrap_or_default());
-                auth = auth.with_oidc(authz::OidcConfig::discover(&issuer, audiences).await?);
+                auth = auth.with_oidc(auth::OidcConfig::discover(&issuer, audiences).await?);
             }
             anyhow::ensure!(
                 auth.has_credentials(),
@@ -177,7 +178,7 @@ pub async fn serve_with(
         .disabled_file
         .or_else(|| std::env::var("MEMSTORE_DISABLED_FILE").ok().map(Into::into));
     let closures = match disabled_file {
-        Some(path) => authz::ClosureStore::with_disabled_file(path)?,
+        Some(path) => auth::ClosureStore::with_disabled_file(path)?,
         None => {
             if matches!(identity, Identity::Token(_)) {
                 eprintln!("MEMSTORE_DISABLED_FILE is not set: disabled users are forgotten on restart");
@@ -582,7 +583,7 @@ async fn refresh(state: &State) -> Result<()> {
             for scope in scopes {
                 let r = async {
                     search::update(&store, &scope).await?;
-                    crate::passages::update(&store, &scope).await
+                    crate::search::passages::update(&store, &scope).await
                 }
                 .await;
                 if let Err(e) = r {
@@ -818,7 +819,7 @@ async fn handle(
             Ok(v) => reply(StatusCode::OK, v),
             Err(e) => {
                 eprintln!("directory change by {} refused: {e:#}", who.user());
-                match e.downcast_ref::<crate::directory::Refused>() {
+                match e.downcast_ref::<crate::people::directory::Refused>() {
                     Some(r) => reply(StatusCode::FORBIDDEN, json!({"error": r.0})),
                     None => reply(
                         StatusCode::BAD_REQUEST,
@@ -839,7 +840,7 @@ async fn handle(
     if me {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
-        let dir = crate::directory::Directory::load(&store).await;
+        let dir = crate::people::directory::Directory::load(&store).await;
         if let Err(e) = &dir {
             eprintln!("directory unavailable: {e:#}");
         }
@@ -964,7 +965,7 @@ fn protected_resource(state: &State, base: &str) -> Option<Value> {
 fn is_person(state: &State, token: Option<&str>) -> bool {
     match (&state.identity, token) {
         (Identity::Token(auth), Some(t)) => {
-            !t.starts_with(authz::KEY_PREFIX) && auth.oidc().is_some_and(|o| o.claims_issuer(t))
+            !t.starts_with(auth::KEY_PREFIX) && auth.oidc().is_some_and(|o| o.claims_issuer(t))
         }
         _ => false,
     }
@@ -990,7 +991,7 @@ async fn select_scope(
         state.scope
     );
     let store = state.store.read().unwrap().clone();
-    let dir = crate::directory::Directory::load(&store).await?;
+    let dir = crate::people::directory::Directory::load(&store).await?;
     let scope = dir.resolve(who.user(), org, team)?;
     let new = !state.served.lock().unwrap().contains(&scope);
     if new {
@@ -1008,7 +1009,7 @@ async fn directory_change(
     token: Option<&str>,
     body: &[u8],
 ) -> Result<Value> {
-    use crate::directory::{Actor, Change, Directory, Refused, apply, plan};
+    use crate::people::directory::{Actor, Change, Directory, Refused, apply, plan};
     let superuser = match (&state.identity, token) {
         (Identity::Token(auth), Some(t)) => auth.authenticate_any(t).await?.admin,
         (Identity::Fixed, _) => {
@@ -1026,10 +1027,10 @@ async fn directory_change(
             return Err(Refused(format!("{} may not change org {org} (only its admins may)", who.user())).into());
         }
         let schema = match &req["schema"] {
-            Value::String(name) => crate::schema::builtin(name)
+            Value::String(name) => crate::query::schema::builtin(name)
                 .ok_or_else(|| Refused(format!("no built-in schema {name}")))
-                .and_then(|j| crate::schema::Schema::parse(j).map_err(|e| Refused(e.to_string())))?,
-            v @ Value::Object(_) => crate::schema::Schema::parse(&v.to_string())
+                .and_then(|j| crate::query::schema::Schema::parse(j).map_err(|e| Refused(e.to_string())))?,
+            v @ Value::Object(_) => crate::query::schema::Schema::parse(&v.to_string())
                 .map_err(|e| Refused(format!("schema: {e}")))?,
             _ => return Err(Refused("schema is a built-in name or a schema object".into()).into()),
         };
@@ -1242,7 +1243,7 @@ async fn mcp(state: &State, scope: &Scope, who: &Principal, body: &[u8]) -> Opti
             // What this org told `memstore org init` it wants from memory.
             let store = state.store.read().unwrap().clone();
             if let Some(org) = scope.org_name()
-                && let Ok(dir) = crate::directory::Directory::load(&store).await
+                && let Ok(dir) = crate::people::directory::Directory::load(&store).await
                 && let Some(p) = dir.orgs.get(org).and_then(|o| o.profile.as_ref())
             {
                 instructions = format!("{}\n\n{instructions}", p.instructions(org));
@@ -1393,7 +1394,7 @@ someone said or wrote (opinions, promises, concerns, exact wording) comes from f
 about a named entity often needs both: find the record, then passages about it. Example: @EXAMPLE@.";
 
 /// [`QUERY_GUIDE`] with its examples drawn from `schema`, so each scope sees its own types.
-fn query_guide(schema: Option<&crate::schema::Schema>) -> String {
+fn query_guide(schema: Option<&crate::query::schema::Schema>) -> String {
     let path = schema
         .and_then(|s| s.reference_path())
         .unwrap_or_else(|| "<reference>.name".into());
@@ -1436,7 +1437,7 @@ fn article(word: &str) -> &'static str {
     }
 }
 
-fn tools(schema: Option<&crate::schema::Schema>) -> Value {
+fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     let types = match schema {
         Some(s) => format!("\n\nThis memory's {}", s.summary()),
         None => {
@@ -1645,7 +1646,7 @@ mod tests {
     use super::{Principal, Value, excerpt, json};
 
     /// Every tool description an agent on a scope with `schema` reads.
-    fn described(schema: Option<&crate::schema::Schema>) -> String {
+    fn described(schema: Option<&crate::query::schema::Schema>) -> String {
         super::tools(schema)
             .as_array()
             .unwrap()
@@ -1657,7 +1658,7 @@ mod tests {
 
     #[test]
     fn tool_text_draws_its_examples_from_the_scope_schema() {
-        let load = |n| crate::schema::Schema::load(n).unwrap();
+        let load = |n| crate::query::schema::Schema::load(n).unwrap();
         let sales = described(Some(&load("sales")));
         for want in [
             r#""type":"deal""#,

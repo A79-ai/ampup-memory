@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use memstore::{Episode, Fact, Principal, Scope, Store, corpus, platform, smoke};
+use memstore::harness::corpus;
+use memstore::{Episode, Fact, Principal, Scope, Store, platform, smoke};
 
 /// Adaptive Memory Store: facts in the customer's Iceberg catalog, read and written through a
 /// ledger.
@@ -151,7 +152,7 @@ enum Cmd {
     #[command(subcommand)]
     Check(CheckCmd),
     #[command(flatten)]
-    People(memstore::cli::PeopleCmd),
+    People(memstore::people::cli::PeopleCmd),
 }
 
 #[derive(Subcommand)]
@@ -259,7 +260,7 @@ enum CheckCmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(c) = &cli.context {
-        memstore::client::override_context(c);
+        memstore::people::client::override_context(c);
     }
     // Debug builds poll deep futures (nested query sub-queries over Lance scans) with large
     // frames; tokio's default 2 MiB worker stacks are too small for them.
@@ -280,8 +281,8 @@ fn principal(user: &str) -> Principal {
 async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     // Commands that need no catalog.
     match &cmd {
-        Cmd::People(p) if !memstore::cli::needs_catalog(p, direct)? => {
-            return memstore::cli::run(p, None).await;
+        Cmd::People(p) if !memstore::people::cli::needs_catalog(p, direct)? => {
+            return memstore::people::cli::run(p, None).await;
         }
         Cmd::VerifyCorpus { dir } => {
             println!("{}", corpus::verify(dir)?);
@@ -302,15 +303,15 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let v = memstore::search::embed_text(&text.join(" ")).await?;
             println!(
                 "{}: {} dims, first {:?}",
-                memstore::embed::provider().describe(),
+                memstore::search::embed::provider().describe(),
                 v.len(),
                 &v[..3.min(v.len())]
             );
             return Ok(());
         }
         Cmd::Schema(SchemaCmd::List) => {
-            for name in memstore::schema::BUILTIN {
-                println!("{}\n", memstore::schema::Schema::load(name)?.summary());
+            for name in memstore::query::schema::BUILTIN {
+                println!("{}\n", memstore::query::schema::Schema::load(name)?.summary());
             }
             return Ok(());
         }
@@ -361,7 +362,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             reason,
         } => {
             let scope = Scope::parse(&scope)?;
-            let end = memstore::schema::parse_instant(&when)?;
+            let end = memstore::query::schema::parse_instant(&when)?;
             let acl: Vec<&str> = acl.split(',').collect();
             let body = format!("cli closure of {fact_id} at {when}: {}", reason.join(" "));
             let ep = Episode::new("cli", body.as_bytes(), &acl);
@@ -408,7 +409,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             breaking,
         }) => {
-            let s = memstore::schema::Schema::load(&schema)?;
+            let s = memstore::query::schema::Schema::load(&schema)?;
             let id = store
                 .set_schema(&Scope::parse(&scope)?, &branch, "cli", &s, breaking)
                 .await?;
@@ -439,7 +440,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
             let t = std::time::Instant::now();
-            let (passages, files) = memstore::passages::update(&store, &scope).await?;
+            let (passages, files) = memstore::search::passages::update(&store, &scope).await?;
             println!(
                 "indexed {passages} passages from {files} new episodes files in {:.1}s",
                 t.elapsed().as_secs_f64()
@@ -451,7 +452,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             groups,
         } => {
             let groups = groups.map_or(vec![], |g| memstore::split_list(&g));
-            memstore::serve::serve(port, Scope::parse(&scope)?, groups).await?;
+            memstore::server::serve(port, Scope::parse(&scope)?, groups).await?;
         }
         Cmd::SearchBatch { input, output } => search_batch(&store, &input, &output).await?,
         Cmd::Search { scope, user, text } => {
@@ -509,7 +510,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             anyhow::ensure!(wrong == 0, "{wrong} gold questions answered wrong");
         }
         Cmd::Check(c) => println!("{}", check(c, catalog, &store).await?),
-        Cmd::People(p) => memstore::cli::run(&p, Some(&store)).await?,
+        Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
@@ -524,7 +525,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
 async fn dataset(d: &DatasetCmd) -> Result<()> {
     match d {
         DatasetCmd::List => {
-            for (name, latest) in memstore::dataset::list().await? {
+            for (name, latest) in memstore::harness::dataset::list().await? {
                 println!("{name}\t{latest}");
             }
         }
@@ -533,7 +534,7 @@ async fn dataset(d: &DatasetCmd) -> Result<()> {
             let dir = dir
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(format!("claude_corpora/{name}")));
-            let (fetched, kept) = memstore::dataset::get(spec, &dir).await?;
+            let (fetched, kept) = memstore::harness::dataset::get(spec, &dir).await?;
             println!(
                 "{spec} -> {}: {fetched} fetched, {kept} already there",
                 dir.display()
@@ -548,7 +549,7 @@ async fn dataset(d: &DatasetCmd) -> Result<()> {
             let version = version
                 .clone()
                 .unwrap_or_else(|| chrono::Utc::now().format("%Y%m%d-%H%M").to_string());
-            let n = memstore::dataset::put(name, dir, &version, description).await?;
+            let n = memstore::harness::dataset::put(name, dir, &version, description).await?;
             println!("{name}@{version}: {n} files");
         }
     }
@@ -560,7 +561,7 @@ async fn check(
     catalog: std::sync::Arc<dyn iceberg::Catalog>,
     store: &Store,
 ) -> Result<String> {
-    use memstore::checks;
+    use memstore::harness::checks;
     Ok(match c {
         CheckCmd::Concurrent {
             scope,
@@ -733,7 +734,7 @@ async fn search_batch(
                 }
                 if let Some(b) = store.episode_body(&scope, &who, src).await? {
                     let text =
-                        memstore::serve::best_window(&String::from_utf8_lossy(&b), query, chars);
+                        memstore::server::best_window(&String::from_utf8_lossy(&b), query, chars);
                     snippets.insert(src.clone(), serde_json::json!(text));
                 }
             }

@@ -266,9 +266,9 @@ impl Credentials {
     /// Sign in to `server` with an API key; the server tells who it belongs to.
     pub async fn api_key(server: &str, key: &str) -> Result<Self> {
         anyhow::ensure!(
-            key.starts_with(crate::authz::KEY_PREFIX),
+            key.starts_with(crate::auth::KEY_PREFIX),
             "API keys start with {}",
-            crate::authz::KEY_PREFIX
+            crate::auth::KEY_PREFIX
         );
         let server = server.trim_end_matches('/').to_string();
         let r = http()

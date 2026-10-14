@@ -10,6 +10,9 @@
 //! erasure) is scanned directly. So the index can be stale but never serves a deleted row, and
 //! freshness never waits on indexing (NFR-3). Every hit is post-filtered like a read.
 
+pub mod embed;
+pub mod passages;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -31,9 +34,9 @@ use lance_index::scalar::{
 use crate::{Fact, Principal, Scope, Store};
 
 const FTS_INDEX: &str = "facts_text";
-/// Embedding width of the process's provider (see `crate::embed`).
+/// Embedding width of the process's provider (see `crate::search::embed`).
 pub(crate) fn dims() -> i32 {
-    crate::embed::dims()
+    crate::search::embed::dims()
 }
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
@@ -58,9 +61,9 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
     Ok(embed(vec![text.to_string()]).await?.remove(0))
 }
 
-/// Unit-length embeddings of `texts`, from the process's provider (`crate::embed`).
+/// Unit-length embeddings of `texts`, from the process's provider (`crate::search::embed`).
 pub(crate) async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-    crate::embed::embed(texts).await
+    crate::search::embed::embed(texts).await
 }
 
 pub(crate) fn vec_field() -> Field {
@@ -120,12 +123,12 @@ fn base_uri(base: &str, scope: &Scope) -> String {
     // plus a files marker; older layouts are ignored (the next `update` rebuilds the index from
     // the facts table).
     // The default local model keeps the original path, so existing indexes stay valid; any other
-    // embedding provider or model gets its own (see `crate::embed`).
+    // embedding provider or model gets its own (see `crate::search::embed`).
     format!(
         "{}/{}/v6{}",
         base.trim_end_matches('/'),
         scope.namespace(),
-        crate::embed::provider().layout_tag()
+        crate::search::embed::provider().layout_tag()
     )
 }
 
@@ -1019,7 +1022,7 @@ pub(crate) async fn search_with(
     let one = |f: &Fact| {
         valid_at.is_some()
             && vis.schema.as_ref().is_some_and(|s| {
-                s.card(f.entity_type.as_deref(), &f.predicate) == crate::schema::Card::One
+                s.card(f.entity_type.as_deref(), &f.predicate) == crate::query::schema::Card::One
             })
     };
     let mut newest: HashMap<VersionKey, (i64, String)> = HashMap::new();

@@ -3,20 +3,16 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
-pub mod authz;
-pub mod checks;
-pub mod cli;
-pub mod client;
-pub mod corpus;
-pub mod dataset;
-pub mod directory;
-pub mod embed;
-pub mod passages;
+pub mod auth;
+pub mod harness;
+pub mod people;
 pub mod platform;
 pub mod query;
-pub mod schema;
 pub mod search;
-pub mod serve;
+pub mod server;
+
+use people::directory;
+use query::schema;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -178,7 +174,7 @@ pub fn check_name(kind: &str, name: &str) -> Result<()> {
 pub struct Principal {
     user: String,
     groups: Vec<String>,
-    /// The ACL entries this closure can match (`authz::tokens_of`), sorted.
+    /// The ACL entries this closure can match (`auth::tokens_of`), sorted.
     tokens: Arc<Vec<String>>,
     /// The episodes this closure may read, for the last visibility snapshot it was asked about.
     seen: Arc<Mutex<Option<(u64, Arc<roaring::RoaringBitmap>)>>>,
@@ -191,7 +187,7 @@ impl Principal {
 
     pub fn from_parts(user: String, groups: Vec<String>) -> Self {
         Principal {
-            tokens: Arc::new(authz::tokens_of(&user, &groups)),
+            tokens: Arc::new(auth::tokens_of(&user, &groups)),
             user,
             groups,
             seen: Default::default(),
@@ -465,7 +461,7 @@ pub(crate) struct Vis {
     committed: HashSet<String>,
     acls: HashMap<String, Vec<String>>,
     /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
-    index: authz::AclIndex,
+    index: auth::AclIndex,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
     quotes: HashMap<String, String>,
     /// The branch's schema: the latest committed one, if any.
@@ -2007,7 +2003,7 @@ impl Store {
                 .collect();
             Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
-                index: authz::AclIndex::build(&acls),
+                index: auth::AclIndex::build(&acls),
                 acls,
                 quotes: quote_of,
                 schema,
