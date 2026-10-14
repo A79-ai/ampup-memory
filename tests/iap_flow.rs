@@ -103,16 +103,11 @@ async fn google(published: Vec<Value>) -> Google {
                                         (200, json!({}))
                                     }
                                 }
-                                "/tokeninfo"
-                                    if body
-                                        == format!("id_token={}", GSA_TOKEN.replace('.', ".")) =>
-                                {
-                                    (
-                                        200,
-                                        json!({"aud": RUN_URL, "email": GSA, "email_verified": "true",
+                                "/tokeninfo" if body == format!("id_token={GSA_TOKEN}") => (
+                                    200,
+                                    json!({"aud": RUN_URL, "email": GSA, "email_verified": "true",
                                        "sub": "1234567890", "iss": "https://accounts.google.com"}),
-                                    )
-                                }
+                                ),
                                 "/tokeninfo" => (400, json!({"error": "invalid_token"})),
                                 _ => (404, json!({})),
                             };
@@ -803,7 +798,8 @@ async fn iap_misconfiguration_is_refused_at_start_and_by_identity_check() {
     assert!(!baseline.contains("MEMSTORE_IAP_AUDIENCE"), "{out}");
 
     // Each mistake: `serve` won't start, and `identity check` fails on that line.
-    let bad: [(&str, &[(&str, &str)], &str); 4] = [
+    type Env<'a> = &'a [(&'a str, &'a str)];
+    let bad: [(&str, Env, &str); 4] = [
         (
             "an audience that isn't IAP's",
             &[("MEMSTORE_IAP_AUDIENCE", "memstore")],
