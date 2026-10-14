@@ -561,26 +561,44 @@ async fn request_principal(
     // Fail closed: no token, or a lookup that fails, is no access.
     let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
     // A pushed closure change bumps the generation, so cached callers are re-made on their next request.
-    let key: String = sha2::Sha256::digest(format!(
-        "{token}\0{}\0{}",
-        session_user.unwrap_or(""),
-        state.closures.generation()
-    ))
-    .iter()
-    .map(|b| format!("{b:02x}"))
-    .collect();
-    // Token identity is checked on every request (a signature check is cheap), so a JWT never outlives
-    // its `exp` and a pushed closure change lands at once.
+    let cache_key = |id: &str| -> String {
+        sha2::Sha256::digest(format!(
+            "{id}\0{}\0{}",
+            session_user.unwrap_or(""),
+            state.closures.generation()
+        ))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+    };
+    let from_cache = |key: &str| {
+        state
+            .callers
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < CALLER_TTL)
+            .map(|(_, p)| p.clone())
+    };
+    // Token identity and IAP's assertion are checked on every request (a signature check is cheap), so
+    // neither outlives its `exp` or its signing key, and a pushed closure change lands at once. What a
+    // platform answers about a caller (their Snowflake roles, their Google groups) is cached.
     let cached = !matches!(source, Identity::Token(_));
+    let mut key = cache_key(token);
     if cached
-        && let Some((at, p)) = state.callers.lock().unwrap().get(&key)
-        && at.elapsed() < CALLER_TTL
+        && !via_iap
+        && let Some(p) = from_cache(&key)
     {
-        return Ok(plain(p.clone()));
+        return Ok(plain(p));
     }
     let p = match source {
         Identity::Google { iap: Some(iap), .. } if via_iap => {
             let email = iap.verify(token).await?;
+            // Cached by person, not by assertion: the same groups whichever assertion IAP minted.
+            key = cache_key(&format!("iap\0{email}"));
+            if let Some(p) = from_cache(&key) {
+                return Ok(plain(p));
+            }
             let groups = match platform::google_groups(&email).await {
                 Ok(groups) => groups,
                 Err(e) => {
@@ -899,6 +917,12 @@ pub struct Check {
 /// What `serve` would make of this environment's caller identity, each part tried the way `serve` tries it
 /// (files read, JWKS fetched, the provider discovered, Cloud Run asked), so a wrong setting shows before a
 /// user is refused.
+const IAP_WITHOUT_GOOGLE: &str = "MEMSTORE_IAP_AUDIENCE is set but MEMSTORE_CALLER_IDENTITY has no `google`: the proxy's header would be ignored";
+
+fn iap_set() -> bool {
+    std::env::var("MEMSTORE_IAP_AUDIENCE").is_ok_and(|a| !a.is_empty())
+}
+
 pub async fn identity_check() -> Vec<Check> {
     let mut out = Vec::new();
     // Non-admin keys in a keys file: they belong in the directory now.
@@ -929,6 +953,12 @@ pub async fn identity_check() -> Vec<Check> {
                     .collect::<Vec<_>>()
                     .join(", then ")
             )),
+        );
+    }
+    if iap_set() && !names.contains(&Some("google")) {
+        check(
+            "MEMSTORE_IAP_AUDIENCE",
+            Err(anyhow::anyhow!(IAP_WITHOUT_GOOGLE)),
         );
     }
     for mode in names {
@@ -969,15 +999,10 @@ pub async fn identity_check() -> Vec<Check> {
                     Some(a) => Ok(a),
                 },
             );
-            if let Ok(aud) = std::env::var("MEMSTORE_IAP_AUDIENCE") {
-                let keys = std::env::var("MEMSTORE_IAP_JWKS_URL").unwrap_or_else(|_| auth::iap::KEYS_URL.into());
-                check(
-                    "MEMSTORE_IAP_AUDIENCE",
-                    match auth::Iap::new(&aud, &keys) {
-                        Ok(iap) => iap.probe().await,
-                        Err(e) => Err(e),
-                    },
-                );
+            match auth::Iap::from_env() {
+                Ok(None) => {}
+                Ok(Some(iap)) => check("MEMSTORE_IAP_AUDIENCE", iap.probe().await),
+                Err(e) => check("MEMSTORE_IAP_AUDIENCE", Err(e)),
             }
             check(
                 "Cloud Run IAM",
@@ -1206,6 +1231,8 @@ async fn sources_from(
             names
         }
     };
+    // IAP's assertion is read only by `google`: without it the header would be ignored and people refused.
+    anyhow::ensure!(names.contains(&"google") || !iap_set(), IAP_WITHOUT_GOOGLE);
     let mut sources = Vec::new();
     for (i, name) in names.iter().enumerate() {
         anyhow::ensure!(
@@ -1215,14 +1242,7 @@ async fn sources_from(
         sources.push(match *name {
             "snowflake" => Identity::Snowflake,
             "google" => Identity::Google {
-                iap: match std::env::var("MEMSTORE_IAP_AUDIENCE") {
-                    Ok(aud) => Some(auth::Iap::new(
-                        &aud,
-                        &std::env::var("MEMSTORE_IAP_JWKS_URL")
-                            .unwrap_or_else(|_| auth::iap::KEYS_URL.into()),
-                    )?),
-                    Err(_) => None,
-                },
+                iap: auth::Iap::from_env()?,
                 bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
                 // This service's URLs, comma-separated: intact tokens must be minted for one of them.
                 audiences: std::env::var("MEMSTORE_ID_AUDIENCE")

@@ -31,6 +31,28 @@ impl Iap {
         })
     }
 
+    /// IAP from the environment: `MEMSTORE_IAP_AUDIENCE` (unset: no IAP), `MEMSTORE_IAP_JWKS_URL` and
+    /// `MEMSTORE_IAP_KEYS_TTL_SECS` (how long its keys are trusted before they are re-read; an hour).
+    pub fn from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let Some(aud) = var("MEMSTORE_IAP_AUDIENCE") else {
+            return Ok(None);
+        };
+        let mut iap = Iap::new(
+            &aud,
+            &var("MEMSTORE_IAP_JWKS_URL").unwrap_or_else(|| KEYS_URL.into()),
+        )?;
+        if let Some(t) = var("MEMSTORE_IAP_KEYS_TTL_SECS") {
+            let secs: u64 = t
+                .parse()
+                .context("MEMSTORE_IAP_KEYS_TTL_SECS is a number of seconds")?;
+            iap.keys = iap
+                .keys
+                .with_ttl(std::time::Duration::from_secs(secs.max(1)));
+        }
+        Ok(Some(iap))
+    }
+
     pub fn audience(&self) -> &str {
         &self.keys.audiences[0]
     }
