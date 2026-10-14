@@ -497,4 +497,15 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     for t in ["xqyoungslack", "xqlegalslack", "xqoldnote", "xqteamslack"] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }
+    // Acme's audit holds each policy change and the purge, counts and rules only, never what went.
+    let (status, body) = admin_as(s, &alice, json!({"op": "audit", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    for want in [
+        "retention: slack:=30d slack:C-legal:=forever",
+        "retention: slack:=1y slack:C-legal:=forever",
+        r#"purge retracted memory: {\"episodes\":2"#,
+    ] {
+        assert!(body.contains(want), "{want} not in acme's audit: {body}");
+    }
+    assert!(!body.contains("xqoldslack"), "{body}");
 }

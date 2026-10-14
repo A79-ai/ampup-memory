@@ -786,6 +786,7 @@ pub async fn retention(
                 at: chrono::Utc::now().timestamp_micros(),
                 kind: crate::audit::Kind::Change,
                 org: Some(org.to_string()),
+                incarnation: Some(known.map_or(0, |o| o.created_at)),
                 actor: crate::audit::clean(&actor.user),
                 scope: Some(scope.to_string()),
                 path: None,
