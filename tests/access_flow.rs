@@ -358,7 +358,7 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
         .await; // the server has caught up
 
     let book: Vec<String> = (0..40).map(|a| format!("o1.acct.a{a}")).collect();
-    let mut vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
+    let vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
     let vp = jwt("vp@x.com", &vp_groups, ORG, 3600);
     let ic = jwt("ic@x.com", &["o1.acct.a3", "o1.acct.a45"], ORG, 3600);
 
