@@ -30,7 +30,19 @@ fn secret(var: &str) -> Option<String> {
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     let platform = env("MEMSTORE_PLATFORM")?;
     if platform == "local" {
-        return local(&env("MEMSTORE_WAREHOUSE")?).await;
+        // The local catalog lives in this process's memory: a new one would know none of the tables
+        // made so far (a server refreshing its catalog would lose them all). One per warehouse.
+        static LOCAL: tokio::sync::Mutex<Option<HashMap<String, Arc<dyn Catalog>>>> =
+            tokio::sync::Mutex::const_new(None);
+        let warehouse = env("MEMSTORE_WAREHOUSE")?;
+        let mut held = LOCAL.lock().await;
+        let held = held.get_or_insert_with(HashMap::new);
+        if let Some(c) = held.get(&warehouse) {
+            return Ok(c.clone());
+        }
+        let c = local(&warehouse).await?;
+        held.insert(warehouse, c.clone());
+        return Ok(c);
     }
     let props = match platform.as_str() {
         "gcp" => gcp_props(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?)?,
