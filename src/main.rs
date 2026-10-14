@@ -311,7 +311,10 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::Schema(SchemaCmd::List) => {
             for name in memstore::query::schema::BUILTIN {
-                println!("{}\n", memstore::query::schema::Schema::load(name)?.summary());
+                println!(
+                    "{}\n",
+                    memstore::query::schema::Schema::load(name)?.summary()
+                );
             }
             return Ok(());
         }
