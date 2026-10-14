@@ -30,8 +30,9 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES, RETRACTIONS,
-    SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files, strings, timestamps,
+    CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES, RETENTION,
+    RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files, strings,
+    timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -423,28 +424,35 @@ impl Store {
         Ok(out)
     }
 
-    /// Delete for good the episodes retracted in one namespace (deleted at their source, `POST /retract`):
-    /// their rows and bodies, the facts citing them, those facts' backfilled quotes, the closures they
-    /// are evidence for, and the namespace's search indexes. The retraction rows stay (they hold only
-    /// ids), so a late retry of a purged episode is still retracted. Nothing to purge, nothing rewritten.
+    /// Delete for good the episodes retracted in one namespace (deleted at their source, `POST /retract`)
+    /// or past its retention policy: their rows and bodies, the facts citing them, those facts' backfilled
+    /// quotes, the closures they are evidence for, and the namespace's search indexes. The retraction rows
+    /// stay (they hold only ids), so a late retry of a purged episode is still retracted. Nothing to purge,
+    /// nothing rewritten.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
-        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), RETRACTIONS.into());
         let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
-        if !self.catalog.table_exists(&ident).await?
-            || !self.catalog.table_exists(&episodes_ident).await?
-        {
+        if !self.catalog.table_exists(&episodes_ident).await? {
             return Ok(Forgotten::default());
         }
         // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
         let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
         let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
         let committed = Ledger::from_batches(&ledger, ns).visible(MAIN);
+        // A side table a scope predates holds nothing.
         let read = async |name: &str| -> Result<Vec<RecordBatch>> {
+            let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+            if !self.catalog.table_exists(&ident).await? {
+                return Ok(vec![]);
+            }
             let files = read_files(&self.table(ns, name).await?, HashMap::new()).await?;
             Ok(files.values().flat_map(|v| v.iter().cloned()).collect())
         };
         let (retractions, episodes) = (read(RETRACTIONS).await?, read(EPISODES).await?);
-        let (retracted, _) = crate::retracted(&retractions, &episodes, &|c| committed.contains(c));
+        let on_main = |c: &str| committed.contains(c);
+        let (mut retracted, _) = crate::retracted(&retractions, &episodes, &on_main);
+        let policy = crate::newest_retention(&read(RETENTION).await?, &on_main)?;
+        let now = chrono::Utc::now().timestamp_micros();
+        retracted.extend(crate::expired(&episodes, &policy, now).0);
         // Only those still stored: a purge run again finds the rest of what it left, nothing more.
         let gone: HashSet<String> = episodes
             .iter()
@@ -735,6 +743,62 @@ pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<
         }])
         .await?;
     Ok(json!({"org": org, "purged": total}))
+}
+
+/// `memstore org retention`: show an org's (or one of its teams') retention policy, or with `rules` set a
+/// new one ([`crate::retention::Retention::parse`]; none keeps everything) and record it in the org's
+/// audit. Episodes past the policy are gone for every reader at once; `org purge` removes them from
+/// storage. Org admins in their org, or the operator.
+pub async fn retention(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    team: Option<&str>,
+    rules: Option<&[String]>,
+) -> Result<Value> {
+    if crate::check_name("org", org).is_err() {
+        return Err(refused(format!("invalid org name {org:?}")));
+    }
+    let dir = Directory::load(store).await?;
+    let what = match rules {
+        Some(_) => "set retention",
+        None => "see retention",
+    };
+    may_manage(&dir, actor, org, what)?;
+    let known = dir.orgs.get(org);
+    if org != DEFAULT_ORG && known.is_none() {
+        return Err(refused(format!("no org {org}")));
+    }
+    let scope = match team {
+        None => Scope::org(org)?,
+        Some(t) => {
+            if !known.is_some_and(|o| o.teams.contains_key(t)) {
+                return Err(refused(format!("no team {t} in org {org}")));
+            }
+            Scope::team(org, t)?
+        }
+    };
+    if let Some(rules) = rules {
+        let policy = crate::retention::Retention::parse(rules)?;
+        store.set_retention(&scope, &actor.user, &policy).await?;
+        store
+            .append_audit(&[crate::audit::Entry {
+                at: chrono::Utc::now().timestamp_micros(),
+                kind: crate::audit::Kind::Change,
+                org: Some(org.to_string()),
+                actor: crate::audit::clean(&actor.user),
+                scope: Some(scope.to_string()),
+                path: None,
+                detail: Some(format!("retention: {}", policy.describe().join(" "))),
+                status: None,
+                count: 1,
+                reads: 0,
+                writes: 0,
+            }])
+            .await?;
+    }
+    let policy = store.retention(&scope).await?;
+    Ok(json!({"scope": scope.to_string(), "retention": policy.describe()}))
 }
 
 /// One file of an export: its path under the export directory and its JSON lines.

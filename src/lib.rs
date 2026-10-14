@@ -14,6 +14,7 @@ pub mod offboard;
 pub mod people;
 pub mod platform;
 pub mod query;
+pub mod retention;
 pub mod search;
 pub mod server;
 
@@ -71,6 +72,9 @@ const EXTRACTIONS: &str = "extractions";
 /// its delete. A retracted episode is gone for every reader, on every branch and at every time, with the
 /// facts that cite it. The rows stay until a purge rewrites the tables.
 const RETRACTIONS: &str = "episode_retractions";
+/// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
+/// committed row holds on every branch.
+const RETENTION: &str = "retention";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
 const DIRECTORY: &str = "directory";
@@ -555,6 +559,10 @@ pub(crate) struct Vis {
     retracted: HashSet<String>,
     /// What committed retractions name (`id:` or `source:` and the name).
     retraction_targets: HashSet<String>,
+    /// The scope's retention policy. Episodes past it are in `retracted`.
+    pub(crate) retention: retention::Retention,
+    /// When the next kept episode ages out (microseconds): this state is stale from then on.
+    fresh_until: Option<i64>,
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -748,7 +756,7 @@ impl Vis {
 
 type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
-type CachedVis = ([Arc<Vec<RecordBatch>>; 6], Arc<Vis>);
+type CachedVis = ([Arc<Vec<RecordBatch>>; 7], Arc<Vis>);
 
 /// A read session pinned to one ledger state (spec D-9): every read through it sees exactly
 /// the commits (and episode ACLs) that were visible on its branch when it was pinned, however
@@ -1073,12 +1081,15 @@ impl Store {
             .await?;
         self.ensure_table(&ns, RETRACTIONS, retractions_schema()?)
             .await?;
+        self.ensure_table(&ns, RETENTION, retention_schema()?)
+            .await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
             absent.remove(&format!("{ns}.{CLOSURES}"));
             absent.remove(&format!("{ns}.{EXTRACTIONS}"));
             absent.remove(&format!("{ns}.{RETRACTIONS}"));
+            absent.remove(&format!("{ns}.{RETENTION}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -2781,13 +2792,14 @@ impl Store {
 
     pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
-        let (ledger, episodes, quotes, schemas, closures, retractions) = tokio::try_join!(
+        let (ledger, episodes, quotes, schemas, closures, retractions, retention) = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
             self.rows(&ns, EPISODES),
             self.rows(&ns, QUOTES),
             self.side_rows(&ns, SCHEMAS),
             self.side_rows(&ns, CLOSURES),
-            self.side_rows(&ns, RETRACTIONS)
+            self.side_rows(&ns, RETRACTIONS),
+            self.side_rows(&ns, RETENTION)
         )?;
         let stamp = [
             ledger.rows.clone(),
@@ -2796,10 +2808,13 @@ impl Store {
             schemas.clone(),
             closures.clone(),
             retractions.clone(),
+            retention.clone(),
         ];
         let key = (ns.clone(), branch.to_string());
+        // Episodes age out with no write to mark it: past `fresh_until` the state is rebuilt.
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
             && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+            && v.fresh_until.is_none_or(|t| now_micros() < t)
         {
             return Ok(v.clone());
         }
@@ -2815,7 +2830,12 @@ impl Store {
             };
             let deleted =
                 |c: &str| committed.contains(c) || on_main.as_ref().is_some_and(|m| m.contains(c));
-            let (retracted, retraction_targets) = retracted(&retractions, &episodes.rows, &deleted);
+            let (mut retracted, retraction_targets) =
+                retracted(&retractions, &episodes.rows, &deleted);
+            // Retention is the scope's, set on main: it holds on every branch.
+            let retention = newest_retention(&retention, &deleted)?;
+            let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
+            retracted.extend(aged);
             let mut acls = Self::episode_acls(&episodes.rows, &committed);
             acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
@@ -2893,6 +2913,8 @@ impl Store {
                 documents,
                 retracted,
                 retraction_targets,
+                retention,
+                fresh_until,
             }))
         })
         .await??;
@@ -3326,6 +3348,45 @@ impl Store {
         .await?;
         self.visibility(scope, MAIN).await?;
         Ok(ids)
+    }
+
+    /// Set the scope's retention policy, on main, for every branch: episodes older than their source's
+    /// rule are gone for every reader from the next read, with the facts citing them, and the rest go as
+    /// they age out. The newest policy wins, so loosening it brings back what a purge hasn't yet removed.
+    /// Returns the commit id.
+    pub async fn set_retention(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        policy: &retention::Retention,
+    ) -> Result<String> {
+        policy.check()?;
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, RETENTION).await?;
+        let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("commit_id", s(&id)),
+                ("body", s(&serde_json::to_string(policy)?)),
+                ("recorded_at", ts([Some(now_micros())])),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, RETENTION);
+        self.append_ledger(&id, scope, MAIN, actor, &|l: &Ledger| Ok(l.heads(MAIN)))
+            .await?;
+        self.visibility(scope, MAIN).await?;
+        Ok(id)
+    }
+
+    /// The scope's retention policy (empty: everything is kept).
+    pub async fn retention(&self, scope: &Scope) -> Result<retention::Retention> {
+        Ok(self.visibility(scope, MAIN).await?.retention.clone())
     }
 
     /// Attach a supporting quote to every committed fact that has none: the sentence of a source
@@ -3785,6 +3846,66 @@ pub(crate) fn retracted(
         }
     }
     (ids, targets)
+}
+
+/// The newest committed retention policy (none: keep everything).
+pub(crate) fn newest_retention(
+    batches: &[RecordBatch],
+    committed: &dyn Fn(&str) -> bool,
+) -> Result<retention::Retention> {
+    let mut newest: Option<(i64, String)> = None;
+    for b in batches {
+        let (commit, body) = (strings(b, "commit_id"), strings(b, "body"));
+        let at = timestamps(b, "recorded_at");
+        for i in 0..b.num_rows() {
+            let t = at[i].unwrap_or_default();
+            if committed(&commit[i]) && newest.as_ref().is_none_or(|(s, _)| t >= *s) {
+                newest = Some((t, body[i].clone()));
+            }
+        }
+    }
+    Ok(match newest {
+        None => retention::Retention::default(),
+        Some((_, body)) => serde_json::from_str(&body)?,
+    })
+}
+
+/// The episodes past `policy` at `now`, and when the next one still kept ages out. Any row of an episode
+/// past its age expires it: a newer row naming another source or time must not keep it.
+pub(crate) fn expired(
+    episodes: &[RecordBatch],
+    policy: &retention::Retention,
+    now: i64,
+) -> (HashSet<String>, Option<i64>) {
+    let mut gone = HashSet::new();
+    let mut next: Option<i64> = None;
+    if policy.rules.is_empty() {
+        return (gone, next);
+    }
+    for b in episodes {
+        let (id, source) = (strings(b, "episode_id"), strings(b, "source"));
+        let at = timestamps(b, "occurred_at");
+        for i in 0..b.num_rows() {
+            let Some(age) = policy.max_age_us(&source[i]) else {
+                continue;
+            };
+            let end = at[i].unwrap_or_default().saturating_add(age);
+            if end <= now {
+                gone.insert(id[i].clone());
+            } else if next.is_none_or(|n| end < n) {
+                next = Some(end);
+            }
+        }
+    }
+    (gone, next)
+}
+
+fn retention_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("body", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
 }
 
 fn retractions_schema() -> Result<Schema> {

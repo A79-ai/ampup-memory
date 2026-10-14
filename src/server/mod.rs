@@ -2930,7 +2930,11 @@ async fn directory_change(
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
-    if req["op"] == "forget_user" || req["op"] == "export_org" || req["op"] == "purge_retracted" {
+    if req["op"] == "forget_user"
+        || req["op"] == "export_org"
+        || req["op"] == "purge_retracted"
+        || req["op"] == "retention"
+    {
         // Offboarding: an org's admins in their own org, the operator anywhere (`crate::offboard`).
         let actor = Actor {
             user: who.user().to_string(),
@@ -2948,6 +2952,25 @@ async fn directory_change(
                 .map(|(p, rows)| (p, json!(rows)))
                 .collect();
             return Ok(json!({"org": org, "files": files}));
+        }
+        if req["op"] == "retention" {
+            let org = org.ok_or_else(|| Refused("which org?".into()))?;
+            let rules: Option<Vec<String>> = match &req["rules"] {
+                Value::Null => None,
+                v => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|_| Refused("rules are a list of <source prefix>=<age>".into()))?,
+                ),
+            };
+            let done = crate::offboard::retention(
+                &store,
+                &actor,
+                org,
+                req["team"].as_str(),
+                rules.as_deref(),
+            )
+            .await?;
+            return Ok(done);
         }
         let done = if req["op"] == "purge_retracted" {
             let org = org.ok_or_else(|| Refused("which org?".into()))?;
