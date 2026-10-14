@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod auth;
 pub mod harness;
+pub mod metrics;
 pub mod offboard;
 pub mod people;
 pub mod platform;
@@ -185,8 +186,11 @@ pub struct Principal {
     /// The ACL entries this closure can match (`auth::tokens_of`), sorted.
     tokens: Arc<Vec<String>>,
     /// The episodes this closure may read, for the last visibility snapshot it was asked about.
-    seen: Arc<Mutex<Option<(u64, Arc<roaring::RoaringBitmap>)>>>,
+    seen: Arc<Mutex<Option<SeenAt>>>,
 }
+
+/// A visibility snapshot id and the episodes readable at it.
+type SeenAt = (u64, Arc<roaring::RoaringBitmap>);
 
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
@@ -771,6 +775,8 @@ struct DirState {
     writes: tokio::sync::Mutex<()>,
     /// Changes covered by the newest snapshot this server knows of.
     snapshot_events: std::sync::atomic::AtomicU64,
+    /// Load latency, commit retries, and whether the log holds a change this engine can't read.
+    metrics: metrics::DirMetrics,
 }
 
 /// A directory change is re-read, re-planned and tried again at most this many times when other
@@ -1149,16 +1155,14 @@ impl Store {
         let ns_ident = NamespaceIdent::new(ns.into());
         // Two processes starting at once both see "missing" and both create: losing that race is
         // fine as long as the object exists afterwards.
-        if !self.catalog.namespace_exists(&ns_ident).await? {
-            if let Err(e) = self
+        if !self.catalog.namespace_exists(&ns_ident).await?
+            && let Err(e) = self
                 .catalog
                 .create_namespace(&ns_ident, HashMap::new())
                 .await
-            {
-                if !self.catalog.namespace_exists(&ns_ident).await? {
-                    return Err(e).with_context(|| format!("create namespace {ns}"));
-                }
-            }
+            && !self.catalog.namespace_exists(&ns_ident).await?
+        {
+            return Err(e).with_context(|| format!("create namespace {ns}"));
         }
         let ident = TableIdent::new(ns_ident.clone(), name.into());
         if !self.catalog.table_exists(&ident).await? {
@@ -1285,8 +1289,8 @@ impl Store {
     /// One batch of commits: rows grouped per scope into one append per table, then one ledger
     /// append whose rows are chained per (scope, branch).
     async fn commit_batch(&self, batch: &[PendingCommit], ids: &[String]) -> Result<()> {
-        let mut by_ns: BTreeMap<String, (Vec<(&str, &Episode)>, Vec<(&str, &Fact)>)> =
-            BTreeMap::new();
+        type Rows<'a> = (Vec<(&'a str, &'a Episode)>, Vec<(&'a str, &'a Fact)>);
+        let mut by_ns: BTreeMap<String, Rows> = BTreeMap::new();
         for (p, id) in batch.iter().zip(ids) {
             let e = by_ns.entry(p.scope.namespace()).or_default();
             e.0.extend(p.episodes.iter().map(|x| (id.as_str(), x)));
@@ -1912,7 +1916,12 @@ impl Store {
         {
             return Ok(f.clone());
         }
+        let t0 = Instant::now();
         let (table, f) = self.fold_directory(held.as_ref()).await?;
+        self.dir
+            .metrics
+            .refresh_seconds
+            .observe(t0.elapsed().as_secs_f64());
         let sid = table
             .as_ref()
             .and_then(|t| t.metadata().current_snapshot())
@@ -1921,12 +1930,26 @@ impl Store {
         Ok(f)
     }
 
+    /// The directory's metrics (load latency, commit retries, the version gate).
+    pub fn directory_metrics(&self) -> &metrics::DirMetrics {
+        &self.dir.metrics
+    }
+
     /// The directory table now, and the directory folded from it: `held` (this server's last fold)
     /// plus the changes after it, or on a first load the newest snapshot plus the changes after it.
     /// What it starts from must account for exactly the log's changes up to its last one (the table's
     /// row count says how many there are); if not (a snapshot that doesn't match the log, a change a
     /// writer from before compare-and-set committed out of order), the whole log is replayed.
     async fn fold_directory(
+        &self,
+        held: Option<&HeldFold>,
+    ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
+        let (table, f) = self.fold_directory_from(held).await?;
+        self.dir.metrics.loaded(f.blocked);
+        Ok((table, f))
+    }
+
+    async fn fold_directory_from(
         &self,
         held: Option<&HeldFold>,
     ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
@@ -1965,7 +1988,7 @@ impl Store {
         if let Some(base) = base {
             let tail = directory_rows(&table, Some(base.last_at)).await?;
             if total == Some(base.events + tail.len() as u64) {
-                if tail.is_empty() {
+                if tail.is_empty() && base.blocked.is_none() {
                     return Ok((Some(table), base));
                 }
                 let mut f = (*base).clone();
@@ -2016,6 +2039,14 @@ impl Store {
                     return self.directory_written(base, events).await;
                 }
             }
+            // Fail closed: a change planned against a directory that stops short of the log could
+            // undo or contradict what the newer change did.
+            if let Some((version, _)) = base.blocked {
+                anyhow::bail!(
+                    "the directory holds a change of version {version}, newer than this engine reads ({}): upgrade it before changing the directory",
+                    directory::EVENT_VERSION
+                );
+            }
             let mut events = plan(&base.dir)?;
             if events.is_empty() {
                 return Ok(events);
@@ -2038,6 +2069,7 @@ impl Store {
                     return self.directory_written(Arc::new(after), events).await;
                 }
                 Err(e) if is_commit_conflict(&e) => {
+                    self.dir.metrics.commit_retries.inc();
                     tried = Some((base.last_at, events));
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 40) as u64
@@ -2125,6 +2157,11 @@ impl Store {
     /// then folds only the changes after it. Returns it.
     pub async fn snapshot_directory(&self, actor: &str) -> Result<directory::Snapshot> {
         let f = self.directory_loaded_after(Some(Instant::now())).await?;
+        if let Some((version, _)) = f.blocked {
+            anyhow::bail!(
+                "the directory holds a change of version {version}, newer than this engine reads: snapshot it with an engine that reads it"
+            );
+        }
         let snap = directory::Snapshot::of(&f, actor, self.now());
         self.append_directory_snapshot(&snap).await?;
         self.dir
@@ -3152,6 +3189,8 @@ fn directory_schema() -> Result<Schema> {
         ("user", false, PrimitiveType::String),
         ("role", false, PrimitiveType::String),
         ("detail", false, PrimitiveType::String),
+        // The change's format (`directory::EVENT_VERSION`); rows from before versions have none: 1.
+        ("version", false, PrimitiveType::Long),
     ])
 }
 
@@ -3889,8 +3928,13 @@ async fn directory_rows(table: &Table, after: Option<i64>) -> Result<Vec<directo
             optional_strings(&b, "role"),
             optional_strings(&b, "detail"),
         );
+        let version = match b.column_by_name("version") {
+            Some(_) => longs(&b, "version"),
+            None => vec![None; b.num_rows()],
+        };
         for i in 0..b.num_rows() {
             events.push(directory::Event {
+                version: version[i].unwrap_or(1),
                 at: at[i].unwrap_or_default(),
                 actor: actor[i].clone(),
                 op: op[i].clone(),
@@ -3929,6 +3973,12 @@ fn directory_columns(events: &[directory::Event]) -> Vec<(&'static str, ArrayRef
         ("user", col(&|e| e.user.as_deref())),
         ("role", col(&|e| e.role.as_deref())),
         ("detail", col(&|e| e.detail.as_deref())),
+        (
+            "version",
+            Arc::new(Int64Array::from(
+                events.iter().map(|e| Some(e.version)).collect::<Vec<_>>(),
+            )),
+        ),
     ]
 }
 

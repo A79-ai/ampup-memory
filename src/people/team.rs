@@ -199,6 +199,9 @@ pub fn new_key() -> String {
     format!("{}{}", auth::KEY_PREFIX, auth::hex(&b))
 }
 
+/// Newly issued (email, key) pairs, and every key row to write.
+pub type IssuedKeys = (Vec<(String, String)>, Vec<Value>);
+
 /// Issue one API key per person in `team` and add them to the keys file's rows (`MEMSTORE_API_KEYS`
 /// format), replacing any earlier row whose id is that email. `only` limits it to those people;
 /// otherwise everyone without a row gets one, and `rotate` re-issues for everyone. Returns the new rows'
@@ -208,7 +211,7 @@ pub fn issue_keys(
     existing: &[Value],
     only: &[String],
     rotate: bool,
-) -> Result<(Vec<(String, String)>, Vec<Value>)> {
+) -> Result<IssuedKeys> {
     let only: HashSet<String> = only.iter().map(|e| norm_id(e)).collect();
     for e in &only {
         anyhow::ensure!(team.get(e).is_some(), "{e} is not in the csv");

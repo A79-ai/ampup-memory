@@ -713,6 +713,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         user: None,
         role: None,
         detail: None,
+        version: memstore::people::directory::EVENT_VERSION,
     };
     halfway.at = chrono::Utc::now().timestamp_micros();
     store.append_directory(&[halfway]).await.unwrap();

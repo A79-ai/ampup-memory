@@ -359,7 +359,7 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
         .await; // the server has caught up
 
     let book: Vec<String> = (0..40).map(|a| format!("o1.acct.a{a}")).collect();
-    let mut vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
+    let vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
     let vp = jwt("vp@x.com", &vp_groups, ORG, 3600);
     let ic = jwt("ic@x.com", &["o1.acct.a3", "o1.acct.a45"], ORG, 3600);
 
@@ -1256,7 +1256,9 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     assert_eq!(hits(), 1, "the keys are fetched once, then cached");
 
     // A key with the right id but the wrong private half, and a key id nobody published, never verify, and 20
-    // of them cost the issuer at most one more request.
+    // of them cost the issuer at most one more request per refetch interval (2 s here): a slow machine that
+    // spans more than one interval may make one more each time, never one per token.
+    let flood = Instant::now();
     for _ in 0..10 {
         assert_eq!(read(&rs256_token(&evil, "amy@x.com")).await, 401);
         assert_eq!(
@@ -1264,7 +1266,12 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
             401
         );
     }
-    assert!(hits() <= 2, "{} requests for 20 bad tokens", hits());
+    let intervals = (flood.elapsed().as_secs_f64() / 2.0).ceil() as usize;
+    assert!(
+        hits() <= 1 + intervals.max(1),
+        "{} requests for 20 bad tokens over {intervals} refetch intervals",
+        hits()
+    );
 
     // HS256 using the public modulus as the secret: the algorithm is pinned, so the token is refused.
     let forged = jsonwebtoken::encode(

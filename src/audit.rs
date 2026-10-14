@@ -99,9 +99,11 @@ pub enum Reason {
     ServiceKeyAdmin,
     AuditDenied,
     AdminDenied,
+    RateLimited,
+    OperatorOnly,
 }
 
-const REASONS: [Reason; 13] = [
+const REASONS: [Reason; 15] = [
     Reason::NoCredential,
     Reason::Unauthenticated,
     Reason::Expired,
@@ -115,6 +117,8 @@ const REASONS: [Reason; 13] = [
     Reason::ServiceKeyAdmin,
     Reason::AuditDenied,
     Reason::AdminDenied,
+    Reason::RateLimited,
+    Reason::OperatorOnly,
 ];
 
 impl Reason {
@@ -133,6 +137,8 @@ impl Reason {
             Reason::ServiceKeyAdmin => "service_key_admin",
             Reason::AuditDenied => "audit_denied",
             Reason::AdminDenied => "admin_denied",
+            Reason::RateLimited => "rate_limited",
+            Reason::OperatorOnly => "operator_only",
         }
     }
 
@@ -157,6 +163,8 @@ impl Reason {
             Reason::ServiceKeyAdmin => "a service key doesn't manage the org or read its audit",
             Reason::AuditDenied => "only the org's admins may read its audit",
             Reason::AdminDenied => "the directory request was refused",
+            Reason::RateLimited => "over the caller's rate limit (429)",
+            Reason::OperatorOnly => "only the operator's admin key may read this",
         }
     }
 
@@ -177,7 +185,7 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 11] = [
+const ROUTES: [&str; 12] = [
     "/search",
     "/query",
     "/episode",
@@ -189,6 +197,7 @@ const ROUTES: [&str; 11] = [
     "/closure",
     "/acl_roles",
     "/whoami",
+    "/metrics",
 ];
 
 /// A request path as it may be stored: one of the server's routes, never the caller's own text.
@@ -471,6 +480,8 @@ pub struct Recorder {
     forced: Mutex<Option<Instant>>,
     /// The last write failed (its rows are kept for the next).
     failing: AtomicBool,
+    /// Failed writes and dropped events, for `/metrics`.
+    metrics: crate::metrics::AuditMetrics,
 }
 
 impl Recorder {
@@ -542,6 +553,11 @@ impl Recorder {
         self.pending.lock().unwrap().entries()
     }
 
+    /// Failed writes and dropped events.
+    pub fn metrics(&self) -> &crate::metrics::AuditMetrics {
+        &self.metrics
+    }
+
     /// Whether the last write failed.
     pub fn failing(&self) -> bool {
         self.failing.load(Ordering::Relaxed)
@@ -565,6 +581,7 @@ impl Recorder {
         let _one = self.writing.lock().await;
         let (rows, dropped) = self.take();
         if dropped > 0 {
+            self.metrics.dropped.inc_by(dropped);
             eprintln!(
                 "audit: {dropped} events dropped: the buffer held {MAX_PENDING} rows the catalog hadn't taken"
             );
@@ -580,6 +597,7 @@ impl Recorder {
             }
             Err(e) => {
                 self.failing.store(true, Ordering::Relaxed);
+                self.metrics.flush_failures.inc();
                 let mut guard = self.pending.lock().unwrap();
                 let p = &mut *guard;
                 let (r, other) = p.rows();
@@ -822,6 +840,38 @@ pub async fn collect(
         }
         out.extend(keys);
     }
+    out.sort_by(|a, b| a.at.cmp(&b.at).then(a.kind.as_str().cmp(b.kind.as_str())));
+    Ok((out, warnings))
+}
+
+/// The operator's view (`memstore audit --operator`): the rows that belong to no org (refusals of
+/// anonymous callers and of outsiders, whatever org they named), since `since`, oldest first, optionally
+/// of one kind, with `buffered` (a server's events not written yet). The second value lists what
+/// couldn't be read.
+pub async fn collect_operator(
+    store: &Store,
+    since: i64,
+    kind: Option<Kind>,
+    buffered: Vec<Entry>,
+) -> Result<(Vec<Entry>, Vec<String>)> {
+    let mut warnings = vec![];
+    let mut rows = match store.audit_rows().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            eprintln!("audit: table unreadable: {e:#}");
+            warnings.push(
+                "written sign-ins, refusals and key use are unavailable (see the server's log)"
+                    .to_string(),
+            );
+            vec![]
+        }
+    };
+    rows.extend(buffered);
+    let mut out: Vec<Entry> = rows
+        .into_iter()
+        .filter(|e| e.org.is_none() && e.kind != Kind::Change)
+        .filter(|e| kind.is_none_or(|k| k == e.kind) && e.at >= since)
+        .collect();
     out.sort_by(|a, b| a.at.cmp(&b.at).then(a.kind.as_str().cmp(b.kind.as_str())));
     Ok((out, warnings))
 }

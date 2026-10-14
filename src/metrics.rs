@@ -1,0 +1,227 @@
+//! A server's Prometheus metrics (`/metrics`).
+//!
+//! Every label takes its values from a fixed, small set the server owns, never from a caller's text:
+//! a route template ([`crate::audit::route`]), an HTTP status, a refusal reason code
+//! ([`crate::audit::Reason`]), a key role, and an org name only when the directory holds that org
+//! (else `-`). No user, key name, token, raw path or query ever becomes a label or a value, so a scrape
+//! leaks nothing an operator's dashboard shouldn't hold and the series count stays bounded (by the
+//! routes times the statuses, the reasons, and the directory's orgs times four roles).
+//!
+//! `/metrics` is served on its own port (`MEMSTORE_METRICS_PORT`, bound like the public port), or on
+//! the public port to the operator's admin key only: never to anyone else.
+
+use prometheus::{
+    Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
+    TextEncoder,
+};
+
+/// The directory's own metrics: kept with the directory a server holds (so they outlive a store
+/// rebuilt on refresh), and registered with the server's metrics.
+pub struct DirMetrics {
+    /// Seconds a directory load from the catalog took (reading the log's new rows and folding them).
+    pub refresh_seconds: Histogram,
+    /// Directory commits that lost a compare-and-set to another server and were re-planned.
+    pub commit_retries: IntCounter,
+    /// 1 while the directory log holds a change newer than this engine reads (the fold stops before
+    /// it); 0 otherwise.
+    pub blocked: IntGauge,
+    /// The version of that change (0: none).
+    pub blocked_version: IntGauge,
+    /// Loads that met a change newer than this engine reads.
+    pub unsupported_events: IntCounter,
+}
+
+impl Default for DirMetrics {
+    fn default() -> Self {
+        DirMetrics {
+            refresh_seconds: Histogram::with_opts(
+                HistogramOpts::new(
+                    "memstore_directory_refresh_seconds",
+                    "Time to load the directory's new changes from the catalog and fold them",
+                )
+                .buckets(vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]),
+            )
+            .unwrap(),
+            commit_retries: IntCounter::new(
+                "memstore_directory_commit_retries_total",
+                "Directory commits re-planned after another server committed first",
+            )
+            .unwrap(),
+            blocked: IntGauge::new(
+                "memstore_directory_blocked",
+                "1 while the directory log holds a change newer than this server reads: it serves the directory as of the change before and refuses directory writes",
+            )
+            .unwrap(),
+            blocked_version: IntGauge::new(
+                "memstore_directory_blocked_event_version",
+                "The version of the change this server can't read (0: none)",
+            )
+            .unwrap(),
+            unsupported_events: IntCounter::new(
+                "memstore_directory_unsupported_events_total",
+                "Directory loads that met a change newer than this server reads",
+            )
+            .unwrap(),
+        }
+    }
+}
+
+impl DirMetrics {
+    /// A fold was loaded: whether it stopped before a change it can't read.
+    pub fn loaded(&self, blocked: Option<(i64, i64)>) {
+        match blocked {
+            Some((version, at)) => {
+                self.unsupported_events.inc();
+                if self.blocked.get() == 0 || self.blocked_version.get() != version {
+                    eprintln!(
+                        "ALERT directory: a change of version {version} at {at} is newer than this server reads ({}): serving the directory as of the change before it and refusing directory writes until this server is upgraded",
+                        crate::people::directory::EVENT_VERSION
+                    );
+                }
+                self.blocked.set(1);
+                self.blocked_version.set(version);
+            }
+            None => {
+                if self.blocked.get() == 1 {
+                    eprintln!("directory: every change folds again");
+                }
+                self.blocked.set(0);
+                self.blocked_version.set(0);
+            }
+        }
+    }
+}
+
+/// The server's metrics.
+pub struct Metrics {
+    registry: Registry,
+    /// Requests by route template and status.
+    pub requests: IntCounterVec,
+    /// 401s, 403s and 429s by reason code.
+    pub refusals: IntCounterVec,
+    /// Service keys' authenticated uses by their org (`-` unless the directory holds it) and role.
+    pub key_uses: IntCounterVec,
+    /// 429s by which limit (`default` or `ingest`).
+    pub rate_limited: IntCounterVec,
+    /// Seconds since the start of the last index update that brought every served scope's index up to
+    /// date (since the server started, until one has). Set when scraped.
+    pub index_lag: prometheus::Gauge,
+    /// Index updates that failed (search keeps the previous index).
+    pub index_failures: IntCounter,
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        let registry = Registry::new();
+        let vec = |name: &str, help: &str, labels: &[&str]| {
+            let c = IntCounterVec::new(Opts::new(name, help), labels).unwrap();
+            registry.register(Box::new(c.clone())).unwrap();
+            c
+        };
+        let requests = vec(
+            "memstore_http_requests_total",
+            "Requests by route template and HTTP status",
+            &["route", "status"],
+        );
+        let refusals = vec(
+            "memstore_auth_refusals_total",
+            "Refused requests (401, 403, 429) by reason code",
+            &["reason"],
+        );
+        let key_uses = vec(
+            "memstore_key_uses_total",
+            "Service key uses by org (- unless the directory holds it) and role",
+            &["org", "role"],
+        );
+        let rate_limited = vec(
+            "memstore_rate_limited_total",
+            "Requests answered 429 by which limit (default, ingest)",
+            &["limit"],
+        );
+        let index_lag = prometheus::Gauge::new(
+            "memstore_index_freshness_lag_seconds",
+            "Seconds since the start of the last index update that brought every served scope up to date",
+        )
+        .unwrap();
+        registry.register(Box::new(index_lag.clone())).unwrap();
+        let index_failures = IntCounter::new(
+            "memstore_index_update_failures_total",
+            "Index updates that failed (search keeps the previous index)",
+        )
+        .unwrap();
+        registry.register(Box::new(index_failures.clone())).unwrap();
+        Metrics {
+            registry,
+            requests,
+            refusals,
+            key_uses,
+            rate_limited,
+            index_lag,
+            index_failures,
+        }
+    }
+
+    /// Add a collector kept elsewhere (the directory's, the audit recorder's).
+    pub fn register(&self, c: Box<dyn prometheus::core::Collector>) {
+        if let Err(e) = self.registry.register(c) {
+            eprintln!("metrics: {e}");
+        }
+    }
+
+    /// Register the directory's metrics.
+    pub fn register_dir(&self, d: &DirMetrics) {
+        self.register(Box::new(d.refresh_seconds.clone()));
+        self.register(Box::new(d.commit_retries.clone()));
+        self.register(Box::new(d.blocked.clone()));
+        self.register(Box::new(d.blocked_version.clone()));
+        self.register(Box::new(d.unsupported_events.clone()));
+    }
+
+    /// The Prometheus text format.
+    pub fn render(&self) -> String {
+        let mut out = vec![];
+        TextEncoder::new()
+            .encode(&self.registry.gather(), &mut out)
+            .unwrap_or_default();
+        String::from_utf8(out).unwrap_or_default()
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The audit recorder's metrics.
+pub struct AuditMetrics {
+    /// Buffered audit writes that failed (their rows are kept and retried).
+    pub flush_failures: IntCounter,
+    /// Audit events dropped because the buffer was full.
+    pub dropped: IntCounter,
+}
+
+impl Default for AuditMetrics {
+    fn default() -> Self {
+        AuditMetrics {
+            flush_failures: IntCounter::new(
+                "memstore_audit_flush_failures_total",
+                "Writes of buffered audit events that failed (kept and retried)",
+            )
+            .unwrap(),
+            dropped: IntCounter::new(
+                "memstore_audit_dropped_events_total",
+                "Audit events dropped because the buffer was full",
+            )
+            .unwrap(),
+        }
+    }
+}
+
+impl Metrics {
+    /// Register the audit recorder's metrics.
+    pub fn register_audit(&self, a: &AuditMetrics) {
+        self.register(Box::new(a.flush_failures.clone()));
+        self.register(Box::new(a.dropped.clone()));
+    }
+}

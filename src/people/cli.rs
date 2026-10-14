@@ -95,10 +95,15 @@ pub enum PeopleCmd {
     /// The selected memory on the server, as you
     #[command(subcommand)]
     Remote(RemoteCmd),
-    /// An org's audit log: access changes, sign-ins, refusals and key use (org admins)
+    /// An org's audit log: access changes, sign-ins, refusals and key use (org admins); with
+    /// --operator, the rows of no org: anonymous callers' and outsiders' refusals (the operator's admin
+    /// key only)
     Audit {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "operator")]
         org: Option<String>,
+        /// The operator's view: refusals of anonymous callers and of outsiders, which belong to no org
+        #[arg(long)]
+        operator: bool,
         /// How far back: e.g. 24h, 7d, 30m
         #[arg(long, default_value = "24h")]
         since: String,
@@ -849,10 +854,17 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         PeopleCmd::Apikey(k) => apikey(&to, k).await?,
         PeopleCmd::Audit {
             org,
+            operator,
             since,
             kind,
             json,
-        } => audit(&to, &org_of(org)?, since, kind.as_deref(), *json).await?,
+        } => {
+            let org = match operator {
+                true => None,
+                false => Some(org_of(org)?),
+            };
+            audit(&to, org.as_deref(), since, kind.as_deref(), *json).await?
+        }
     }
     Ok(())
 }
@@ -990,9 +1002,10 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
 }
 
 /// `memstore audit`: through the server as you (an org admin), or straight from the catalog as its owner.
+/// No org: the operator's view, the rows of no org (through the server, with the admin key only).
 async fn audit(
     to: &Target<'_>,
-    org: &str,
+    org: Option<&str>,
     since: &str,
     kind: Option<&str>,
     as_json: bool,
@@ -1003,10 +1016,14 @@ async fn audit(
     let parsed = kind.map(crate::audit::Kind::parse).transpose()?;
     let (events, warnings): (Vec<Value>, Vec<String>) = match to.store {
         Some(store) => {
-            crate::check_name("org", org)?;
             let since = chrono::Utc::now().timestamp_micros() - since_secs * 1_000_000;
-            let (events, warnings) =
-                crate::audit::collect(store, org, since, parsed, vec![]).await?;
+            let (events, warnings) = match org {
+                Some(org) => {
+                    crate::check_name("org", org)?;
+                    crate::audit::collect(store, org, since, parsed, vec![]).await?
+                }
+                None => crate::audit::collect_operator(store, since, parsed, vec![]).await?,
+            };
             (events.iter().map(|e| e.to_json()).collect(), warnings)
         }
         None => {
@@ -1016,15 +1033,15 @@ async fn audit(
                 .context("no server: `memstore join <url>`, or `memstore config set server <url>`")?
                 .to_string();
             // As the org's own sign-in, if there is one.
-            let v = client::call_on(
-                &server,
-                Some(org),
-                None,
-                "POST",
-                "/admin",
-                Some(json!({"op": "audit", "org": org, "since_secs": since_secs, "kind": kind})),
-            )
-            .await?;
+            let body = match org {
+                Some(org) => {
+                    json!({"op": "audit", "org": org, "since_secs": since_secs, "kind": kind})
+                }
+                None => {
+                    json!({"op": "audit", "operator": true, "since_secs": since_secs, "kind": kind})
+                }
+            };
+            let v = client::call_on(&server, org, None, "POST", "/admin", Some(body)).await?;
             (
                 v["events"].as_array().cloned().unwrap_or_default(),
                 strings(&v["warnings"]),
@@ -1041,7 +1058,10 @@ async fn audit(
         return Ok(());
     }
     if events.is_empty() {
-        println!("no events in {org} in the last {since}");
+        match org {
+            Some(org) => println!("no events in {org} in the last {since}"),
+            None => println!("no events outside the orgs in the last {since}"),
+        }
     }
     for e in &events {
         // Every field escaped: a tab, newline or terminal escape in a name is shown, never acted on.
@@ -1951,7 +1971,7 @@ async fn pilot(cmd: &TeamCmd) -> Result<()> {
             rotate,
         } => {
             let team = Team::parse(&read(csv)?)?;
-            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(&keys_file) {
+            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(keys_file) {
                 Ok(t) => serde_json::from_str(&t)
                     .map_err(|e| anyhow::anyhow!("{}: {e}", keys_file.display()))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
@@ -1961,7 +1981,7 @@ async fn pilot(cmd: &TeamCmd) -> Result<()> {
             let (issued, rows) = issue_keys(&team, &existing, &only, *rotate)?;
             let tmp = keys_file.with_extension("tmp");
             std::fs::write(&tmp, serde_json::to_string_pretty(&rows)?)?;
-            std::fs::rename(&tmp, &keys_file)?;
+            std::fs::rename(&tmp, keys_file)?;
             for (email, key) in &issued {
                 println!("{email} {key}");
             }

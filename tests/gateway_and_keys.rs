@@ -296,12 +296,78 @@ async fn people_come_through_the_platform_gateway_and_services_with_a_key() {
         .eventually(bot, &all, Some(&[false, false, true, true]))
         .await;
 
+    // Gateway callers get the same closure edits and disabling as token callers: Bob is given the bot's group
+    // and sees its config on his next request; disabling Alice refuses her at once, enabling lets her back.
+    let closure = |body: Value| {
+        server
+            .http
+            .post(format!("http://127.0.0.1:{}/closure", server.port))
+            .bearer_auth(OPS_KEY)
+            .body(body.to_string())
+            .send()
+    };
+    assert_eq!(
+        closure(json!({"user": "BOB", "add": ["slack-ingest"]}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        server.readable(bob, &all).await,
+        Some(vec![false, false, true, true])
+    );
+    assert_eq!(
+        closure(json!({"user": "ALICE", "disabled": true}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(server.readable(alice, &all).await, None);
+    assert_eq!(
+        closure(json!({"user": "ALICE", "disabled": false}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        server.readable(alice, &all).await,
+        Some(vec![true, true, false, false])
+    );
+
     // A token-only server takes no gateway header: Alice's SPCS proof means nothing there.
-    let token_only = start(catalog, "token").await;
+    let token_only = start(catalog.clone(), "token").await;
     assert_eq!(token_only.readable(alice, &all).await, None);
     token_only
         .eventually(bot, &all, Some(&[false, false, true, true]))
         .await;
+
+    // `MEMSTORE_CALLER_IDENTITY` set to nothing is a mistake, not a server that serves everyone as one caller.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let started = tokio::time::timeout(
+        Duration::from_secs(10),
+        serve_with(
+            port,
+            Scope::Org,
+            vec![],
+            Options {
+                catalog: Some(catalog),
+                identity: Some(" ".into()),
+                ..Default::default()
+            },
+        ),
+    )
+    .await;
+    assert!(
+        matches!(started, Ok(Err(_))),
+        "a server came up identifying nobody: {started:?}"
+    );
 
     // `identity check` shows the order and tries each source's parts.
     let keys = dir.path().join("keys.json");

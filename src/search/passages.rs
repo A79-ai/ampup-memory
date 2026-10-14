@@ -1037,6 +1037,11 @@ pub(crate) async fn read(
     Ok(out)
 }
 
+/// Forget this process's open passage indexes under `prefix` (their files are being deleted).
+pub(crate) fn forget_open(prefix: &str) {
+    OPEN.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1148,9 +1153,4 @@ mod tests {
         assert!(!f.matches(&p(&["deal:4'2"], "email", 25)));
         assert!(PassageFilter::default().to_sql().is_none());
     }
-}
-
-/// Forget this process's open passage indexes under `prefix` (their files are being deleted).
-pub(crate) fn forget_open(prefix: &str) {
-    OPEN.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
 }
