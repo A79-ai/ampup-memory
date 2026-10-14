@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::{MAIN, Principal, Scope, Store, platform, query, search};
+use crate::{MAIN, Principal, Scope, Store, authz, platform, query, search};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -56,6 +56,8 @@ struct State {
     learning: std::sync::Mutex<Option<(String, Vec<String>)>>,
     /// Verified callers by token hash, for the token's life.
     callers: std::sync::Mutex<HashMap<String, (std::time::Instant, Principal)>>,
+    /// Membership changes pushed to `/closure`, applied on top of each caller's token.
+    closures: authz::ClosureStore,
 }
 
 impl State {
@@ -70,10 +72,15 @@ impl State {
     }
 }
 
-#[derive(PartialEq)]
 enum Identity {
     Fixed,
     Snowflake,
+    /// `MEMSTORE_CALLER_IDENTITY=token`: a per-org API key (`msk_...`, service callers) or a signed JWT
+    /// (a user's identity and groups, passed on by the app). Keys come from `MEMSTORE_API_KEYS` (JSON
+    /// rows of `{id, sha256, user, groups, admin}`); JWTs are checked with `MEMSTORE_JWT_SECRET` (HS256)
+    /// or `MEMSTORE_JWT_PUBLIC_KEY` (RS256) against `MEMSTORE_JWT_ISSUER`, `MEMSTORE_JWT_AUDIENCE` and
+    /// the deployment's `MEMSTORE_ORG`.
+    Token(authz::TokenAuth),
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
@@ -98,10 +105,33 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
                 .filter(|a| !a.is_empty())
                 .collect(),
         },
+        Ok("token") => {
+            let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let jwt = match (var("MEMSTORE_JWT_SECRET"), var("MEMSTORE_JWT_PUBLIC_KEY")) {
+                (None, None) => None,
+                (secret, pem) => {
+                    let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
+                    Some(authz::JwtConfig::new(
+                        secret.as_deref(),
+                        pem.as_deref(),
+                        &need("MEMSTORE_JWT_ISSUER")?,
+                        &need("MEMSTORE_JWT_AUDIENCE")?,
+                        &need("MEMSTORE_ORG")?,
+                    )?)
+                }
+            };
+            let keys = match var("MEMSTORE_API_KEYS") {
+                Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                    anyhow::anyhow!("MEMSTORE_API_KEYS {path}: {e}")
+                })?),
+                None => None,
+            };
+            Identity::Token(authz::TokenAuth::new(keys.as_deref(), jwt)?)
+        }
         Ok(other) => anyhow::bail!("unknown MEMSTORE_CALLER_IDENTITY {other}"),
         Err(_) => Identity::Fixed,
     };
-    let snowflake_callers = identity == Identity::Snowflake;
+    let snowflake_callers = matches!(identity, Identity::Snowflake);
     let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
         .ok()
         .filter(|s| s.len() >= 16);
@@ -120,6 +150,7 @@ pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
         learned_bigquery: Default::default(),
         learning: Default::default(),
         callers: Default::default(),
+        closures: Default::default(),
     });
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
@@ -180,15 +211,20 @@ async fn request_principal(
     session_user: Option<&str>,
 ) -> Result<Principal> {
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
-    if state.identity == Identity::Fixed {
+    if matches!(state.identity, Identity::Fixed) {
         return Ok(Principal::new(SERVICE_PRINCIPAL, &groups));
     }
     // Fail closed: no token, or a lookup that fails, is no access.
     let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
-    let key: String = sha2::Sha256::digest(format!("{token}\0{}", session_user.unwrap_or("")))
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    // A pushed closure change bumps the generation, so cached callers are re-made on their next request.
+    let key: String = sha2::Sha256::digest(format!(
+        "{token}\0{}\0{}",
+        session_user.unwrap_or(""),
+        state.closures.generation()
+    ))
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
     if let Some((at, p)) = state.callers.lock().unwrap().get(&key)
         && at.elapsed() < CALLER_TTL
     {
@@ -219,10 +255,14 @@ async fn request_principal(
             };
             let mut p = principal_of(state, &user, &[]);
             match platform::google_groups(&user).await {
-                Ok(groups) => p.groups.extend(groups),
+                Ok(groups) => p.add_groups(groups),
                 Err(e) => eprintln!("groups of {user} unavailable (no group access): {e:#}"),
             }
             p
+        }
+        Identity::Token(auth) => {
+            let (user, groups, _) = auth.authenticate(token)?;
+            token_principal(state, user, groups)
         }
         _ => {
             let store = state.store.read().unwrap().clone();
@@ -285,10 +325,46 @@ fn row_principal(state: &State, row: &[Value]) -> Result<Principal> {
 fn principal_of(state: &State, user: &str, roles: &[String]) -> Principal {
     let mut groups = state.groups.clone();
     groups.extend(roles.iter().map(|r| format!("role:{r}")));
-    Principal {
-        user: user.to_string(),
-        groups,
-    }
+    Principal::from_parts(user.to_string(), groups)
+}
+
+/// The caller a token proves, with the deployment's groups and any membership changes pushed since.
+fn token_principal(state: &State, user: String, token_groups: Vec<String>) -> Principal {
+    let mut groups = state.groups.clone();
+    groups.extend(token_groups);
+    let groups = state.closures.apply(&user, groups);
+    Principal::from_parts(user, groups)
+}
+
+/// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
+/// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
+/// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
+fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
+    let Identity::Token(auth) = &state.identity else {
+        anyhow::bail!("closure changes need MEMSTORE_CALLER_IDENTITY=token");
+    };
+    let (_, _, admin) = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    anyhow::ensure!(admin, "not an admin key");
+    let req: Value = serde_json::from_slice(body)?;
+    let user = req["user"].as_str().unwrap_or_default();
+    anyhow::ensure!(!user.is_empty(), "user is required");
+    let list = |k: &str| -> Result<Vec<String>> {
+        req[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|g| {
+                        g.as_str()
+                            .filter(|g| !g.is_empty() && !g.contains(','))
+                            .map(String::from)
+                            .ok_or_else(|| anyhow::anyhow!("{k} entries are non-empty strings"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| Ok(vec![]))
+    };
+    state.closures.set(user, list("add")?, list("remove")?);
+    Ok(json!({"ok": true}))
 }
 
 async fn refresh(state: &State) -> Result<()> {
@@ -440,7 +516,14 @@ async fn handle(
         });
     }
     let acl_roles = internal && path == "/acl_roles";
-    if path != "/search" && path != "/episode" && path != "/query" && path != "/mcp" && !acl_roles {
+    let closure = !internal && path == "/closure";
+    if path != "/search"
+        && path != "/episode"
+        && path != "/query"
+        && path != "/mcp"
+        && !acl_roles
+        && !closure
+    {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.
@@ -451,7 +534,7 @@ async fn handle(
         .unwrap_or("-")
         .to_string();
     let caller_token = match state.identity {
-        Identity::Google { .. } => req
+        Identity::Google { .. } | Identity::Token(_) => req
             .headers()
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok()?.split_once(' '))
@@ -484,6 +567,15 @@ async fn handle(
             json!({"error": "request too large"}),
         ));
     };
+    if closure {
+        return Ok(match set_closure(&state, caller_token.as_deref(), &body) {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                eprintln!("closure refused: {e:#}");
+                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+            }
+        });
+    }
     if acl_roles {
         return Ok(match acl_role_rows(&state, &body).await {
             Ok(v) => reply(StatusCode::OK, v),
@@ -993,7 +1085,7 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
         &format!("INSERT `{table}` (source, body, occurred_at, acl) VALUES (@source, @body, CURRENT_TIMESTAMP(), @acl)"),
         &[
             // Who wrote it is part of the source, so nobody can file a memory as `slack:#exec`.
-            ("source", "STRING", json!(format!("mcp:{}:{source}", who.user))),
+            ("source", "STRING", json!(format!("mcp:{}:{source}", who.user()))),
             ("body", "STRING", json!(body)),
             ("acl", "ARRAY<STRING>", json!(acl)),
         ],
@@ -1012,8 +1104,8 @@ fn remember_acl(
     who: &Principal,
     requested: Option<&Vec<Value>>,
 ) -> Result<Vec<String>> {
-    let held: Vec<String> = std::iter::once(format!("user:{}", who.user))
-        .chain(who.groups.iter().map(|g| match g.strip_prefix("role:") {
+    let held: Vec<String> = std::iter::once(format!("user:{}", who.user()))
+        .chain(who.groups().iter().map(|g| match g.strip_prefix("role:") {
             Some(r) => format!("role:{r}"),
             None => format!("group:{g}"),
         }))
@@ -1023,7 +1115,7 @@ fn remember_acl(
             .iter()
             .map(|e| e.as_str().unwrap_or_default().to_string())
             .collect(),
-        _ if audience.is_empty() => vec![format!("user:{}", who.user)],
+        _ if audience.is_empty() => vec![format!("user:{}", who.user())],
         _ => audience.iter().map(|g| format!("group:{g}")).collect(),
     };
     match acl.iter().find(|e| !held.contains(e)) {

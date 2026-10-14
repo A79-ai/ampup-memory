@@ -3,6 +3,7 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+pub mod authz;
 pub mod checks;
 pub mod corpus;
 pub mod dataset;
@@ -83,19 +84,44 @@ impl Scope {
     }
 }
 
-/// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none.
+/// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none. They are the
+/// caller's closure: every team, role, account and channel they hold, already flattened.
 #[derive(Clone, Debug)]
 pub struct Principal {
-    pub user: String,
-    pub groups: Vec<String>,
+    user: String,
+    groups: Vec<String>,
+    /// The ACL entries this closure can match (`authz::tokens_of`), sorted.
+    tokens: Arc<Vec<String>>,
+    /// The episodes this closure may read, for the last visibility snapshot it was asked about.
+    seen: Arc<Mutex<Option<(u64, Arc<roaring::RoaringBitmap>)>>>,
 }
 
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
+        Self::from_parts(user.into(), groups.iter().map(|g| g.to_string()).collect())
+    }
+
+    pub fn from_parts(user: String, groups: Vec<String>) -> Self {
         Principal {
-            user: user.into(),
-            groups: groups.iter().map(|g| g.to_string()).collect(),
+            tokens: Arc::new(authz::tokens_of(&user, &groups)),
+            user,
+            groups,
+            seen: Default::default(),
         }
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
+    /// Adds groups to the closure.
+    pub fn add_groups(&mut self, more: impl IntoIterator<Item = String>) {
+        self.groups.extend(more);
+        *self = Self::from_parts(std::mem::take(&mut self.user), std::mem::take(&mut self.groups));
     }
 
     /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
@@ -325,6 +351,8 @@ impl CacheEntry {
 pub(crate) struct Vis {
     committed: HashSet<String>,
     acls: HashMap<String, Vec<String>>,
+    /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
+    index: authz::AclIndex,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
     quotes: HashMap<String, String>,
     /// The branch's schema: the latest committed one, if any.
@@ -335,6 +363,27 @@ pub(crate) struct Vis {
 }
 
 impl Vis {
+    /// The episodes this reader may see. Memoized on the reader for this snapshot, and shared
+    /// across readers with the same closure.
+    fn seen(&self, who: &Principal) -> Arc<roaring::RoaringBitmap> {
+        let mut memo = who.seen.lock().unwrap();
+        if let Some((id, b)) = memo.as_ref()
+            && *id == self.index.id()
+        {
+            return b.clone();
+        }
+        let b = self.index.visible(&who.tokens);
+        *memo = Some((self.index.id(), b.clone()));
+        b
+    }
+
+    /// Whether the reader may see a committed episode.
+    pub(crate) fn can_see_episode(&self, episode: &str, who: &Principal) -> bool {
+        self.index
+            .ordinal(episode)
+            .is_some_and(|o| self.seen(who).contains(o))
+    }
+
     /// The fact as this reader sees it: its quote filled in from `fact_quotes` when it was written
     /// without one, and its `valid_to` as [`Vis::valid_to`] gives it.
     pub(crate) fn annotate(&self, mut f: Fact, who: &Principal) -> Fact {
@@ -355,7 +404,7 @@ impl Vis {
             .get(&f.fact_id)
             .into_iter()
             .flatten()
-            .find(|(_, episode)| self.acls.get(episode).is_some_and(|acl| who.can_see(acl)))
+            .find(|(_, episode)| self.can_see_episode(episode, who))
             .map(|(end, _)| *end);
         match (f.valid_to, closed) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -399,10 +448,11 @@ impl Vis {
         {
             return false;
         }
+        let seen = self.seen(who);
         !sources.is_empty()
             && sources
                 .iter()
-                .all(|id| self.acls.get(id).is_some_and(|acl| who.can_see(acl)))
+                .all(|id| self.index.ordinal(id).is_some_and(|o| seen.contains(o)))
     }
 }
 
@@ -1757,6 +1807,7 @@ impl Store {
                 .collect();
             Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
+                index: authz::AclIndex::build(&acls),
                 acls,
                 quotes: quote_of,
                 schema,
@@ -1947,7 +1998,7 @@ impl Store {
         // The cached visibility state holds main's committed episode ACLs; rebuilding them here
         // per call cost ~20 ms on a 14k-episode scope, up to 8 times per search with snippets.
         let vis = self.visibility(scope, MAIN).await?;
-        if !vis.acls.get(episode_id).is_some_and(|acl| who.can_see(acl)) {
+        if !vis.can_see_episode(episode_id, who) {
             return Ok(None);
         }
         let table = &self.rows(&scope.namespace(), EPISODES).await?.table;

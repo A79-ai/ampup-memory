@@ -632,10 +632,7 @@ pub(crate) async fn search(
     let index = open_cached(store, scope).await?;
     let files = store.episode_files(scope).await?;
     let visible = |p: &Passage| {
-        vis.acls
-            .get(&p.episode_id)
-            .is_some_and(|acl| who.can_see(acl))
-            && filter.matches(p)
+        vis.can_see_episode(&p.episode_id, who) && filter.matches(p)
     };
     let tail = tail(store, scope, &files, &index.held).await?;
     let sql = filter.to_sql();

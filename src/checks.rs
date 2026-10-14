@@ -530,8 +530,8 @@ pub async fn source_acl(
                 got == expected,
                 "fact {} as {}{:?}: engine {got}, ground truth {expected}",
                 f.fact_id,
-                who.user,
-                who.groups
+                who.user(),
+                who.groups()
             );
             checks += 1;
             shown += got as usize;
