@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use memstore::auth::{self, JwtConfig, TokenAuth, slack};
-use memstore::server::{Options, serve_with};
 use memstore::search::passages;
+use memstore::server::{Options, serve_with};
 use memstore::{Episode, Fact, MAIN, Principal, Scope, Store, platform, query, search};
 use serde_json::{Value, json};
 use sha2::Digest;
