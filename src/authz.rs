@@ -406,7 +406,7 @@ impl OidcConfig {
         Ok(jsonwebtoken::DecodingKey::from_jwk(j)?)
     }
 
-    /// The user an ID token proves: its verified email (or its subject, when it carries no email).
+    /// The user an ID token proves: its verified email.
     /// Signature, issuer, audience and expiry are checked; only asymmetric algorithms are accepted.
     pub async fn verify(&self, token: &str) -> Result<String> {
         use jsonwebtoken::Algorithm::*;
@@ -424,16 +424,17 @@ impl OidcConfig {
         let c = jsonwebtoken::decode::<serde_json::Value>(token, &key, &v)
             .context("invalid token")?
             .claims;
-        match c["email"].as_str().filter(|e| !e.is_empty()) {
-            Some(email) => {
-                anyhow::ensure!(
-                    c["email_verified"] != false && c["email_verified"] != "false",
-                    "the token's email is not verified"
-                );
-                Ok(email.to_lowercase())
-            }
-            None => Ok(c["sub"].as_str().unwrap_or_default().to_string()),
-        }
+        // People are known by their verified email, which is what the directory names. A subject id is
+        // never used instead: some providers let it look like an email, which would let it pose as one.
+        let email = c["email"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .context("the token carries no email (ask the provider for the email scope)")?;
+        anyhow::ensure!(
+            c["email_verified"] != false && c["email_verified"] != "false",
+            "the token's email is not verified"
+        );
+        Ok(email.to_lowercase())
     }
 }
 

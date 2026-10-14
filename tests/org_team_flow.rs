@@ -549,6 +549,21 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
     );
     assert_eq!(me(forged).await.status(), 401);
 
+    // A provider token with no email can't pose as a member through a subject id that looks like one.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    let no_email = jsonwebtoken::encode(
+        &header,
+        &json!({"iss": env.idp.url, "aud": CLIENT_ID, "sub": "alice@acme.com", "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(me(no_email).await.status(), 401);
+
     // A token from the provider for a user outside the org reads nothing of it.
     let mallory = id_token(
         &env.idp.url,
