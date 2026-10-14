@@ -2,6 +2,7 @@
 //! signed JWTs, episodes written through the store the way the app's writer would, membership pushed to
 //! `/closure` the way Slack join/leave events would be.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use memstore::authz::{self, JwtConfig, TokenAuth, slack};
@@ -31,7 +32,11 @@ fn token_auth() -> TokenAuth {
         key_row("app", APP_KEY, &[ORG], false),
         key_row("ops", OPS_KEY, &[], true)
     ]);
-    let jwt = JwtConfig::new(Some(SECRET), None, "ampup", "memstore", ORG).unwrap();
+    let jwt = JwtConfig::new(
+        authz::KeySource::Secret(SECRET.into()),
+        authz::JwtOptions::new("ampup", "memstore").with_org("org", ORG),
+    )
+    .unwrap();
     TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap()
 }
 
@@ -50,6 +55,11 @@ async fn start() -> Env {
 
 /// The same, keeping disabled users in `disabled_file`.
 async fn start_with(disabled_file: Option<std::path::PathBuf>) -> Env {
+    start_auth(token_auth(), disabled_file).await
+}
+
+/// The same, with the given authentication.
+async fn start_auth(auth: TokenAuth, disabled_file: Option<std::path::PathBuf>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
         .await
@@ -64,8 +74,9 @@ async fn start_with(disabled_file: Option<std::path::PathBuf>) -> Env {
         vec![],
         Options {
             catalog: Some(catalog),
-            token_auth: Some(token_auth()),
+            token_auth: Some(auth),
             disabled_file,
+            ..Default::default()
         },
     ));
     let http = reqwest::Client::new();
@@ -337,16 +348,17 @@ async fn a_vp_reads_their_whole_book_and_an_ic_only_their_accounts() {
         .ingest("report", "pipeline report", &["role:SALES".to_string()])
         .await;
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    env.eventually(
-        &jwt("vp@x.com", &["role:SALES"], ORG, 60),
-        &role_ep.episode_id,
-        true,
-    )
-    .await; // the server has caught up with the writes
+    // Roles aren't something an IdP group can be: an admin grants the VP theirs.
+    assert_eq!(
+        env.push_closure(OPS_KEY, "vp@x.com", &["role:SALES"], &[])
+            .await,
+        200
+    );
+    env.eventually(&jwt("vp@x.com", &[], ORG, 60), &role_ep.episode_id, true)
+        .await; // the server has caught up
 
     let book: Vec<String> = (0..40).map(|a| format!("o1.acct.a{a}")).collect();
     let mut vp_groups: Vec<&str> = book.iter().map(String::as_str).collect();
-    vp_groups.push("role:SALES");
     let vp = jwt("vp@x.com", &vp_groups, ORG, 3600);
     let ic = jwt("ic@x.com", &["o1.acct.a3", "o1.acct.a45"], ORG, 3600);
 
@@ -848,6 +860,7 @@ async fn a_server_wont_start_with_an_unreadable_disabled_users_file() {
             catalog: Some(catalog),
             token_auth: Some(token_auth()),
             disabled_file: Some(file),
+            ..Default::default()
         },
     )
     .await;
@@ -930,4 +943,438 @@ async fn disabling_any_of_a_callers_ids_locks_them_out() {
     assert_eq!(read(APP_KEY).await, 401);
     assert_eq!(disable("key:app", false).await, 200);
     assert_eq!(read(APP_KEY).await, 200);
+}
+
+/// Okta says `Amy@X.com`, the writer stored `amy@x.com`, an admin pushes `AMY@x.com`, a Google group is
+/// `Sales@x.com` in one place and `sales@x.com` in another: all one person, one group. Names that aren't
+/// emails (a Snowflake user) stay exact.
+#[tokio::test]
+async fn email_casing_from_an_idp_never_locks_a_user_out() {
+    let env = start().await;
+    let mine = env
+        .ingest(
+            "note",
+            "amy's private note",
+            &["user:amy@x.com".to_string()],
+        )
+        .await;
+    let theirs = env
+        .ingest(
+            "note",
+            "ben's private note",
+            &["user:ben@x.com".to_string()],
+        )
+        .await;
+    let team = env
+        .ingest("doc", "sales team plan", &["group:sales@x.com".to_string()])
+        .await;
+    let snow = env
+        .ingest("note", "snowflake user note", &["user:ALICE".to_string()])
+        .await;
+    let amy = jwt("Amy@X.com", &[ORG, "Sales@X.com"], ORG, 3600);
+    env.eventually(&amy, &mine.episode_id, true).await;
+    assert_eq!(
+        env.readable(
+            &amy,
+            &[&mine.episode_id, &theirs.episode_id, &team.episode_id]
+        )
+        .await,
+        [true, false, true]
+    );
+    // Written in capitals, read in lower case.
+    let shouty = env
+        .ingest("note", "shouted note", &["user:AMY@X.COM".to_string()])
+        .await;
+    env.eventually(
+        &jwt("amy@x.com", &[ORG], ORG, 3600),
+        &shouty.episode_id,
+        true,
+    )
+    .await;
+    // A closure push in another case reaches her.
+    let join = slack::closure_entry(ORG, "C09");
+    let private = env
+        .ingest(
+            "slack:C09:1.0",
+            "#deal-room: legal wants a discount",
+            &slack::episode_acl(ORG, "C09", true),
+        )
+        .await;
+    env.eventually(
+        &jwt("ben@x.com", &[ORG, &join], ORG, 3600),
+        &private.episode_id,
+        true,
+    )
+    .await;
+    assert!(!env.can_read(&amy, &private.episode_id).await);
+    assert_eq!(
+        env.push_closure(OPS_KEY, "AMY@x.com", &[&join], &[]).await,
+        200
+    );
+    assert!(env.can_read(&amy, &private.episode_id).await);
+    // Names that aren't emails stay exact.
+    let alice = jwt("ALICE", &[ORG], ORG, 3600);
+    let lower = jwt("alice", &[ORG], ORG, 3600);
+    assert!(env.can_read(&alice, &snow.episode_id).await);
+    assert!(!env.can_read(&lower, &snow.episode_id).await);
+}
+
+fn okta_like_auth(claims: impl FnOnce(&mut authz::JwtOptions)) -> TokenAuth {
+    let mut opts = authz::JwtOptions::new("https://acme.okta.com", "api://memstore");
+    claims(&mut opts);
+    let jwt = JwtConfig::new(authz::KeySource::Secret(SECRET.into()), opts).unwrap();
+    let keys = json!([{"id": "ops", "sha256": authz::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
+                       "user": "svc:ops", "groups": [], "admin": true}]);
+    TokenAuth::new(Some(&keys.to_string()), Some(jwt)).unwrap()
+}
+
+fn okta_token(claims: Value) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut c = json!({"iss": "https://acme.okta.com", "aud": "api://memstore", "exp": now + 3600});
+    c.as_object_mut()
+        .unwrap()
+        .extend(claims.as_object().unwrap().clone());
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &c,
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap()
+}
+
+/// A token from an issuer that names things its own way: no org claim (the issuer and audience bind it to this
+/// deployment), groups under a namespaced claim, as a string or a list, the user in `preferred_username`, and
+/// an email that must be verified. A token with no groups claim at all gets no groups, never more.
+#[tokio::test]
+async fn tokens_from_okta_style_issuers_work_with_their_own_claim_names() {
+    let auth = okta_like_auth(|o| {
+        o.groups_claim = "https://acme.example/groups".into();
+        o.user_claims = vec!["preferred_username".into(), "sub".into()];
+    });
+    let env = start_auth(auth, None).await;
+    let eng = env
+        .ingest("doc", "engineering roadmap", &["group:00g1eng".to_string()])
+        .await;
+    let sales = env
+        .ingest("doc", "sales plan", &["group:00g2sales".to_string()])
+        .await;
+    let list = okta_token(json!({"sub": "00u1", "preferred_username": "amy@x.com",
+        "https://acme.example/groups": ["00g1eng"]}));
+    let spaced = okta_token(json!({"sub": "00u2", "preferred_username": "ben@x.com",
+        "https://acme.example/groups": "00g1eng 00g2sales"}));
+    let none = okta_token(json!({"sub": "00u3", "preferred_username": "cy@x.com"}));
+    let wrong_name =
+        okta_token(json!({"sub": "00u4", "preferred_username": "di@x.com", "groups": ["00g1eng"]}));
+    env.eventually(&list, &eng.episode_id, true).await;
+    let both = [eng.episode_id.as_str(), sales.episode_id.as_str()];
+    assert_eq!(env.readable(&list, &both).await, [true, false]);
+    assert_eq!(env.readable(&spaced, &both).await, [true, true]);
+    assert_eq!(
+        env.readable(&none, &both).await,
+        [false, false],
+        "no groups claim, no groups"
+    );
+    assert_eq!(
+        env.readable(&wrong_name, &both).await,
+        [false, false],
+        "only the configured claim counts"
+    );
+
+    // An email the IdP says is unverified is refused; a token for another audience or issuer is too.
+    let unverified = okta_token(json!({"sub": "00u5", "preferred_username": "eve@x.com",
+        "email_verified": false, "https://acme.example/groups": ["00g1eng"]}));
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&unverified),
+            json!({"data": [[0, eng.episode_id]]})
+        )
+        .await
+        .0,
+        401
+    );
+    let other_aud =
+        okta_token(json!({"aud": "api://other", "sub": "00u6", "preferred_username": "x@x.com"}));
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&other_aud),
+            json!({"data": [[0, eng.episode_id]]})
+        )
+        .await
+        .0,
+        401
+    );
+    // Disabling by the IdP's `sub` locks out a token keyed by the username.
+    assert_eq!(env.push_closure(OPS_KEY, "00u1", &[], &[]).await, 200);
+    assert_eq!(
+        env.post(
+            "/closure",
+            Some(OPS_KEY),
+            json!({"user": "00u1", "disabled": true})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&list),
+            json!({"data": [[0, eng.episode_id]]})
+        )
+        .await
+        .0,
+        401
+    );
+}
+
+/// An issuer's signing key: its private half signs tokens, its public half is published in the JWKS.
+struct SigningKey {
+    kid: String,
+    private: jsonwebtoken::EncodingKey,
+    jwk: Value,
+}
+
+fn signing_key(kid: &str) -> SigningKey {
+    use base64::Engine;
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use rsa::traits::PublicKeyParts;
+    let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+    let b64 = |b: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    SigningKey {
+        kid: kid.into(),
+        private: jsonwebtoken::EncodingKey::from_rsa_pem(
+            key.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap(),
+        jwk: json!({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
+                    "n": b64(key.n().to_bytes_be()), "e": b64(key.e().to_bytes_be())}),
+    }
+}
+
+fn rs256_token(key: &SigningKey, email: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(key.kid.clone());
+    jsonwebtoken::encode(
+        &header,
+        &json!({"iss": "https://acme.okta.com", "aud": "api://memstore", "exp": now + 3600,
+                "sub": "00u1", "email": email, "groups": [ORG]}),
+        &key.private,
+    )
+    .unwrap()
+}
+
+/// A stand-in for an issuer's JWKS endpoint: serves whatever keys it is told to, and counts requests.
+struct JwksServer {
+    url: String,
+    keys: Arc<std::sync::Mutex<Vec<Value>>>,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn jwks_server(initial: &[&SigningKey]) -> JwksServer {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    let keys = Arc::new(std::sync::Mutex::new(
+        initial.iter().map(|k| k.jwk.clone()).collect::<Vec<_>>(),
+    ));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/jwks.json", listener.local_addr().unwrap());
+    let (k, h) = (keys.clone(), hits.clone());
+    tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let (k, h) = (k.clone(), h.clone());
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |_req| {
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = json!({"keys": *k.lock().unwrap()}).to_string();
+                    async move {
+                        Ok::<_, hyper::Error>(hyper::Response::new(Full::new(Bytes::from(body))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    JwksServer { url, keys, hits }
+}
+
+/// An issuer rotates its signing key: tokens from the new key work once a token names it, the retired key's
+/// tokens stop, a forged or unknown key never verifies, an HS256 token can't pass by using the published key
+/// as its secret, and a flood of bad tokens doesn't become a flood of requests to the issuer.
+#[tokio::test]
+async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
+    let (old, new, evil) = (signing_key("k1"), signing_key("k2"), signing_key("k1"));
+    let jwks = jwks_server(&[&old]).await;
+    let auth = okta_like_auth(|o| {
+        o.jwks_min_refetch = Duration::from_secs(2);
+    });
+    // The same auth, but keyed by the issuer's JWKS.
+    let mut opts = authz::JwtOptions::new("https://acme.okta.com", "api://memstore");
+    opts.jwks_min_refetch = Duration::from_secs(2);
+    let jwt_cfg = JwtConfig::new(authz::KeySource::Jwks(jwks.url.clone()), opts).unwrap();
+    drop(auth);
+    let keys = json!([{"id": "ops", "sha256": authz::hex(&sha2::Sha256::digest(OPS_KEY.as_bytes())),
+                       "user": "svc:ops", "groups": [], "admin": true}]);
+    let env = start_auth(
+        TokenAuth::new(Some(&keys.to_string()), Some(jwt_cfg)).unwrap(),
+        None,
+    )
+    .await;
+    let doc = env
+        .ingest("doc", "org-wide plan", &[format!("group:{ORG}")])
+        .await;
+    let read = async |t: &str| {
+        env.post("/episode", Some(t), json!({"data": [[0, doc.episode_id]]}))
+            .await
+            .0
+    };
+    let hits = || jwks.hits.load(std::sync::atomic::Ordering::SeqCst);
+
+    let t_old = rs256_token(&old, "amy@x.com");
+    let mut tries = 0;
+    while read(&t_old).await != 200 {
+        tries += 1;
+        assert!(
+            tries < 100,
+            "a valid token from the published key is refused"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await; // the server's snapshot catching up
+    }
+    assert_eq!(hits(), 1, "the keys are fetched once, then cached");
+
+    // A key with the right id but the wrong private half, and a key id nobody published, never verify, and 20
+    // of them cost the issuer at most one more request.
+    for _ in 0..10 {
+        assert_eq!(read(&rs256_token(&evil, "amy@x.com")).await, 401);
+        assert_eq!(
+            read(&rs256_token(&signing_key("unpublished"), "amy@x.com")).await,
+            401
+        );
+    }
+    assert!(hits() <= 2, "{} requests for 20 bad tokens", hits());
+
+    // HS256 using the public modulus as the secret: the algorithm is pinned, so the token is refused.
+    let forged = jsonwebtoken::encode(
+        &{
+            let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+            h.kid = Some("k1".into());
+            h
+        },
+        &json!({"iss": "https://acme.okta.com", "aud": "api://memstore", "sub": "x", "email": "x@x.com",
+                "exp": chrono::Utc::now().timestamp() + 3600, "groups": [ORG]}),
+        &jsonwebtoken::EncodingKey::from_secret(old.jwk["n"].as_str().unwrap().as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(read(&forged).await, 401);
+
+    // Rotation: the issuer now publishes only k2. A k2 token is accepted as soon as the refetch interval allows,
+    // and the retired k1 stops verifying.
+    *jwks.keys.lock().unwrap() = vec![new.jwk.clone()];
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let t_new = rs256_token(&new, "amy@x.com");
+    assert_eq!(read(&t_new).await, 200);
+    assert_eq!(
+        read(&t_old).await,
+        401,
+        "the retired key no longer verifies"
+    );
+}
+
+/// What an IdP can put in a token can't be used to become someone else: an email that only lower-cases to
+/// the victim's (a Kelvin sign for K, a dotted capital I) is a different person, and a group an IdP admin
+/// names `role:SALES`, or one that smuggles in a comma, grants nothing, while the ordinary groups still work.
+#[tokio::test]
+async fn lookalike_emails_and_odd_group_names_from_an_idp_grant_nothing() {
+    let env = start().await;
+    let victim = env
+        .ingest(
+            "note",
+            "kent's private note",
+            &["user:kent@x.com".to_string()],
+        )
+        .await;
+    let role = env
+        .ingest("report", "pipeline report", &["role:SALES".to_string()])
+        .await;
+    let eng = env
+        .ingest("doc", "engineering plan", &["group:eng".to_string()])
+        .await;
+    let real = jwt("KENT@x.com", &[ORG], ORG, 3600);
+    env.eventually(&real, &victim.episode_id, true).await;
+
+    // U+212A KELVIN SIGN lower-cases to a plain k; U+0130 lower-cases to i + a combining dot.
+    for spoof in [
+        "\u{212A}ent@x.com",
+        "kent@x.com\u{0307}",
+        "k\u{0307}ent@x.com",
+    ] {
+        let t = jwt(spoof, &[ORG], ORG, 3600);
+        assert!(
+            !env.can_read(&t, &victim.episode_id).await,
+            "{spoof:?} read kent's note"
+        );
+    }
+    // Disabling Kent doesn't disable the lookalike, and doesn't leave Kent in.
+    let kelvin = jwt("\u{212A}ent@x.com", &[ORG], ORG, 3600);
+    assert_eq!(
+        env.post(
+            "/closure",
+            Some(OPS_KEY),
+            json!({"user": "kent@x.com", "disabled": true})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&real),
+            json!({"data": [[0, victim.episode_id]]})
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        env.post(
+            "/episode",
+            Some(&kelvin),
+            json!({"data": [[0, victim.episode_id]]})
+        )
+        .await
+        .0,
+        200,
+        "a different account isn't disabled by Kent's"
+    );
+
+    // Groups: a plain one works; one named like a role, or with a comma, a colon or a space, matches nothing.
+    let odd = jwt(
+        "amy@x.com",
+        &[ORG, "eng", "role:SALES", "a,b", "group:eng", "x y"],
+        ORG,
+        3600,
+    );
+    assert_eq!(
+        env.readable(&odd, &[&eng.episode_id, &role.episode_id])
+            .await,
+        [true, false]
+    );
+    let only_role = jwt("amy@x.com", &[ORG, "role:SALES"], ORG, 3600);
+    assert!(
+        !env.can_read(&only_role, &role.episode_id).await,
+        "an IdP group can't be a held role"
+    );
 }

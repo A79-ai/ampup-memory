@@ -22,16 +22,45 @@ use roaring::RoaringBitmap;
 use serde::Deserialize;
 use sha2::Digest;
 
+/// What an ACL id may be made of. Group names from an IdP that don't fit (a space, a colon, a comma) can never
+/// match an ACL entry, and a colon would let a group pose as another kind of entry (`role:`), so they are dropped.
+pub fn is_acl_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
+}
+
+/// An id as compared. Emails (anything with an `@`) are case-insensitive, so an IdP's `Amy@X.com` and a
+/// writer's `amy@x.com` are one person; every other id (a Snowflake user, a role) stays exact. Only ASCII
+/// letters fold: a Unicode lower-casing would make a Kelvin sign (`K`) in someone else's address equal to `k`.
+pub fn norm_id(id: &str) -> String {
+    if id.contains('@') {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_string()
+    }
+}
+
+/// An ACL entry as compared: the ids of `user:` and `group:` entries (a Google group is an email) go through
+/// [`norm_id`].
+pub fn norm_entry(entry: &str) -> String {
+    match entry.split_once(':') {
+        Some((kind @ ("user" | "group"), id)) => format!("{kind}:{}", norm_id(id)),
+        _ => entry.to_string(),
+    }
+}
+
 /// The ACL entries a caller can match: `*`, `user:<id>`, `group:<g>`, `role:<r>`. A closure entry
 /// `role:<r>` is a held role and never matches a `group:` entry (mirrors `Principal::can_see`).
 pub fn tokens_of(user: &str, groups: &[String]) -> Vec<String> {
     let mut t = Vec::with_capacity(groups.len() + 2);
     t.push("*".to_string());
-    t.push(format!("user:{user}"));
+    t.push(format!("user:{}", norm_id(user)));
     for g in groups {
         match g.strip_prefix("role:") {
             Some(r) => t.push(format!("role:{r}")),
-            None => t.push(format!("group:{g}")),
+            None => t.push(format!("group:{}", norm_id(g))),
         }
     }
     t.sort_unstable();
@@ -65,7 +94,7 @@ impl AclIndex {
             ordinal.insert(episode.clone(), o);
             ids.push(episode.clone());
             for entry in acl {
-                by_entry.entry(entry.clone()).or_default().insert(o);
+                by_entry.entry(norm_entry(entry)).or_default().insert(o);
             }
         }
         AclIndex {
@@ -128,6 +157,9 @@ impl AclIndex {
 /// caller's next request: no token re-minting, no re-indexing.
 #[derive(Default)]
 pub struct ClosureStore {
+    /// The pilot team csv's closures by email (`crate::team`), under every caller's token groups and
+    /// the edits; replaced whole when the csv is reloaded.
+    team: Mutex<HashMap<String, Vec<String>>>,
     edits: Mutex<HashMap<String, Edit>>,
     generation: AtomicU64,
     /// Users refused outright (lower-cased: an IdP's casing of an email must not slip past), and the file
@@ -150,7 +182,7 @@ impl ClosureStore {
             Ok(text) => serde_json::from_str::<Vec<String>>(&text)
                 .with_context(|| format!("disabled users file {}", path.display()))?
                 .into_iter()
-                .map(|u| u.to_lowercase())
+                .map(|u| u.to_ascii_lowercase())
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
@@ -165,7 +197,7 @@ impl ClosureStore {
     /// Whether any of a caller's ids is disabled.
     pub fn any_disabled(&self, ids: &[String]) -> bool {
         let set = self.disabled.lock().unwrap();
-        ids.iter().any(|id| set.contains(&id.to_lowercase()))
+        ids.iter().any(|id| set.contains(&id.to_ascii_lowercase()))
     }
 
     /// Refuse (or let back in) every request made as `user`. Kept on disk first when there is a file: a
@@ -174,9 +206,9 @@ impl ClosureStore {
         let mut set = self.disabled.lock().unwrap();
         let mut next = set.clone();
         if disabled {
-            next.insert(user.to_lowercase());
+            next.insert(user.to_ascii_lowercase());
         } else {
-            next.remove(&user.to_lowercase());
+            next.remove(&user.to_ascii_lowercase());
         }
         if let Some(path) = &self.disabled_file {
             let tmp = path.with_extension("tmp");
@@ -193,10 +225,16 @@ impl ClosureStore {
     pub fn set(&self, user: &str, add: Vec<String>, remove: Vec<String>) {
         let mut e = self.edits.lock().unwrap();
         if add.is_empty() && remove.is_empty() {
-            e.remove(user);
+            e.remove(&norm_id(user));
         } else {
-            e.insert(user.to_string(), Edit { add, remove });
+            e.insert(norm_id(user), Edit { add, remove });
         }
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Replace the team csv's closures (emails already normalized).
+    pub fn set_team(&self, closures: HashMap<String, Vec<String>>) {
+        *self.team.lock().unwrap() = closures;
         self.generation.fetch_add(1, Ordering::Release);
     }
 
@@ -206,9 +244,16 @@ impl ClosureStore {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub fn apply(&self, user: &str, groups: Vec<String>) -> Vec<String> {
+    pub fn apply(&self, user: &str, mut groups: Vec<String>) -> Vec<String> {
+        if let Some(team) = self.team.lock().unwrap().get(&norm_id(user)) {
+            for g in team {
+                if !groups.contains(g) {
+                    groups.push(g.clone());
+                }
+            }
+        }
         let edits = self.edits.lock().unwrap();
-        match edits.get(user) {
+        match edits.get(&norm_id(user)) {
             None => groups,
             Some(e) => {
                 let mut g: Vec<String> = groups
@@ -267,79 +312,259 @@ pub struct KeyCaller {
     pub admin: bool,
 }
 
-#[derive(Deserialize)]
-struct Claims {
-    sub: String,
-    email: Option<String>,
-    org: Option<String>,
-    #[serde(default)]
-    groups: Vec<String>,
+/// Where the keys that verify tokens come from.
+pub enum KeySource {
+    /// An HS256 shared secret (32+ characters).
+    Secret(String),
+    /// One RS256 public key, as PEM.
+    Pem(String),
+    /// An issuer's JWKS URL (Okta, Entra, Auth0, Google): RS256 keys found by the token's `kid`, fetched on
+    /// first use and refetched when a token names a key we don't hold, or the keys are an hour old.
+    Jwks(String),
+}
+
+/// What tokens must carry and where their claims live. Defaults fit a token minted by AmpUp's own auth;
+/// Okta, Entra and Google name things differently.
+pub struct JwtOptions {
+    pub issuer: String,
+    pub audience: String,
+    /// The org claim and the org this deployment serves. `None` for an issuer with no such claim (Okta's
+    /// defaults): the deployment is then bound to its issuer and audience alone.
+    pub org: Option<(String, String)>,
+    /// The claim holding the caller's groups: a list, or one comma- or space-separated string.
+    pub groups_claim: String,
+    /// Claims tried in order for the id requests run as; the first one present wins.
+    pub user_claims: Vec<String>,
+    /// Refuse a token whose `email_verified` is false (an absent claim passes).
+    pub require_verified_email: bool,
+    /// JWKS only: the least time between refetches triggered by a token naming an unknown key.
+    pub jwks_min_refetch: std::time::Duration,
+}
+
+impl JwtOptions {
+    pub fn new(issuer: &str, audience: &str) -> Self {
+        JwtOptions {
+            issuer: issuer.into(),
+            audience: audience.into(),
+            org: None,
+            groups_claim: "groups".into(),
+            user_claims: vec!["email".into(), "sub".into()],
+            require_verified_email: true,
+            jwks_min_refetch: JWKS_MIN_REFETCH,
+        }
+    }
+
+    pub fn with_org(mut self, claim: &str, org: &str) -> Self {
+        self.org = Some((claim.into(), org.into()));
+        self
+    }
+}
+
+/// An issuer's published keys, by `kid`.
+struct Jwks {
+    url: String,
+    http: reqwest::Client,
+    keys: std::sync::RwLock<HashMap<String, jsonwebtoken::DecodingKey>>,
+    min_refetch: std::time::Duration,
+    /// When we last asked the issuer, and the lock that keeps concurrent misses to one request.
+    last_fetch: tokio::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// Keys this old are refetched on the next token, so a retired key stops verifying.
+const JWKS_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+/// A token naming a key we don't hold triggers a refetch, but not more often than this, so a flood of bad
+/// tokens can't turn into a flood of requests to the issuer.
+const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Jwks {
+    /// Refetch if the keys are old, or (`missing`) if a token named a key we lack and the last fetch wasn't
+    /// just now. A failed fetch keeps the keys we have.
+    async fn refresh(&self, missing: bool) {
+        let mut last = self.last_fetch.lock().await;
+        let age = last.map(|t| t.elapsed());
+        let due = match age {
+            None => true,
+            Some(a) => a >= JWKS_TTL || (missing && a >= self.min_refetch),
+        };
+        if !due {
+            return;
+        }
+        // Stamped before the request so a failing issuer is retried at the same pace, not every token.
+        *last = Some(std::time::Instant::now());
+        match self.fetch().await {
+            Ok(keys) => *self.keys.write().unwrap() = keys,
+            Err(e) => eprintln!("jwks {}: {e:#} (keeping the keys we have)", self.url),
+        }
+    }
+
+    async fn fetch(&self) -> Result<HashMap<String, jsonwebtoken::DecodingKey>> {
+        let set: jsonwebtoken::jwk::JwkSet = self
+            .http
+            .get(&self.url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut keys = HashMap::new();
+        for jwk in &set.keys {
+            // Signing RSA keys with an id only: anything else can't verify an RS256 token.
+            let signing = jwk
+                .common
+                .public_key_use
+                .as_ref()
+                .is_none_or(|u| matches!(u, jsonwebtoken::jwk::PublicKeyUse::Signature));
+            if let (Some(kid), true, jsonwebtoken::jwk::AlgorithmParameters::RSA(_)) =
+                (&jwk.common.key_id, signing, &jwk.algorithm)
+            {
+                keys.insert(kid.clone(), jsonwebtoken::DecodingKey::from_jwk(jwk)?);
+            }
+        }
+        anyhow::ensure!(!keys.is_empty(), "no usable RSA signing keys");
+        Ok(keys)
+    }
+}
+
+enum Keys {
+    Fixed(jsonwebtoken::DecodingKey),
+    Jwks(Jwks),
 }
 
 /// How signed tokens are checked.
 pub struct JwtConfig {
-    key: jsonwebtoken::DecodingKey,
+    keys: Keys,
     validation: jsonwebtoken::Validation,
-    /// Tokens must carry this `org` claim: a deployment serves one org's data.
-    org: String,
+    opts: JwtOptions,
 }
 
 impl JwtConfig {
-    /// `secret` signs HS256 tokens; `public_pem` verifies RS256 ones. One of them is required.
-    pub fn new(
-        secret: Option<&str>,
-        public_pem: Option<&str>,
-        issuer: &str,
-        audience: &str,
-        org: &str,
-    ) -> Result<Self> {
+    pub fn new(keys: KeySource, opts: JwtOptions) -> Result<Self> {
         use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-        let (key, alg) = match (secret, public_pem) {
-            (Some(s), None) => {
+        // The algorithm is pinned by the key source, never read from the token: a token can't pick HS256 and
+        // be "verified" with a public key as the secret.
+        let (keys, alg) = match keys {
+            KeySource::Secret(s) => {
                 anyhow::ensure!(s.len() >= 32, "MEMSTORE_JWT_SECRET needs 32+ chars");
-                (DecodingKey::from_secret(s.as_bytes()), Algorithm::HS256)
+                (
+                    Keys::Fixed(DecodingKey::from_secret(s.as_bytes())),
+                    Algorithm::HS256,
+                )
             }
-            (None, Some(p)) => (
-                DecodingKey::from_rsa_pem(p.as_bytes()).context("MEMSTORE_JWT_PUBLIC_KEY")?,
+            KeySource::Pem(p) => (
+                Keys::Fixed(
+                    DecodingKey::from_rsa_pem(p.as_bytes()).context("MEMSTORE_JWT_PUBLIC_KEY")?,
+                ),
                 Algorithm::RS256,
             ),
-            _ => anyhow::bail!("set exactly one of MEMSTORE_JWT_SECRET, MEMSTORE_JWT_PUBLIC_KEY"),
+            KeySource::Jwks(url) => {
+                anyhow::ensure!(
+                    url.starts_with("https://") || url.starts_with("http://"),
+                    "jwks url"
+                );
+                (
+                    Keys::Jwks(Jwks {
+                        url,
+                        min_refetch: opts.jwks_min_refetch,
+                        http: reqwest::Client::new(),
+                        keys: Default::default(),
+                        last_fetch: Default::default(),
+                    }),
+                    Algorithm::RS256,
+                )
+            }
         };
         let mut validation = Validation::new(alg);
-        validation.set_issuer(&[issuer]);
-        validation.set_audience(&[audience]);
+        validation.set_issuer(&[opts.issuer.as_str()]);
+        validation.set_audience(&[opts.audience.as_str()]);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         Ok(JwtConfig {
-            key,
+            keys,
             validation,
-            org: org.to_string(),
+            opts,
         })
     }
 
-    /// The caller a valid token names. Expired, mis-issued, other-org and unsigned tokens are refused.
-    pub fn verify(&self, token: &str) -> Result<Caller> {
-        let c = jsonwebtoken::decode::<Claims>(token, &self.key, &self.validation)
-            .context("invalid token")?
-            .claims;
+    /// The caller a valid token names. Expired, mis-issued, other-org, unverified-email and unsigned tokens
+    /// are refused.
+    pub async fn verify(&self, token: &str) -> Result<Caller> {
+        let claims = match &self.keys {
+            Keys::Fixed(k) => jsonwebtoken::decode::<serde_json::Value>(token, k, &self.validation),
+            Keys::Jwks(j) => {
+                let kid = jsonwebtoken::decode_header(token)
+                    .context("invalid token")?
+                    .kid
+                    .ok_or_else(|| anyhow::anyhow!("token names no key id"))?;
+                j.refresh(false).await;
+                let mut key = j.keys.read().unwrap().get(&kid).cloned();
+                if key.is_none() {
+                    j.refresh(true).await;
+                    key = j.keys.read().unwrap().get(&kid).cloned();
+                }
+                let key =
+                    key.ok_or_else(|| anyhow::anyhow!("token is signed by an unknown key"))?;
+                jsonwebtoken::decode::<serde_json::Value>(token, &key, &self.validation)
+            }
+        }
+        .context("invalid token")?
+        .claims;
+        self.caller(&claims)
+    }
+
+    fn caller(&self, claims: &serde_json::Value) -> Result<Caller> {
+        let text = |k: &str| {
+            claims[k]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        };
+        if let Some((claim, org)) = &self.opts.org {
+            anyhow::ensure!(
+                text(claim).as_deref() == Some(org.as_str()),
+                "token is for another org"
+            );
+        }
         anyhow::ensure!(
-            c.org.as_deref() == Some(&self.org),
-            "token is for another org"
+            !(self.opts.require_verified_email
+                && claims["email_verified"] == serde_json::Value::Bool(false)),
+            "token's email is not verified"
         );
-        let user = c
-            .email
-            .clone()
-            .filter(|e| !e.is_empty())
-            .unwrap_or(c.sub.clone());
-        anyhow::ensure!(!user.is_empty(), "token names no user");
+        let user = self
+            .opts
+            .user_claims
+            .iter()
+            .find_map(|c| text(c))
+            .ok_or_else(|| anyhow::anyhow!("token names no user"))?;
         // Everything the token calls this person: disabling any of them locks them out.
-        let aliases = [Some(c.sub), c.email]
-            .into_iter()
-            .flatten()
-            .filter(|a| !a.is_empty())
+        let mut aliases: Vec<String> = self
+            .opts
+            .user_claims
+            .iter()
+            .filter_map(|c| text(c))
             .collect();
+        aliases.extend(text("sub"));
+        aliases.extend(text("email"));
+        aliases.sort();
+        aliases.dedup();
+        let groups: Vec<String> = match &claims[self.opts.groups_claim.as_str()] {
+            serde_json::Value::Array(a) => a
+                .iter()
+                .filter_map(|g| g.as_str().map(String::from))
+                .collect(),
+            serde_json::Value::String(s) => s
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|g| !g.is_empty())
+                .map(String::from)
+                .collect(),
+            // No groups claim (an Entra token over its group limit, a Google ID token): no groups, so
+            // fewer rights, never more.
+            _ => vec![],
+        };
+        // Only groups an ACL entry can name: an IdP admin's group called `role:SALES` is not the role.
+        let groups = groups.into_iter().filter(|g| is_acl_id(g)).collect();
         Ok(Caller {
             user,
-            groups: c.groups,
+            groups,
             admin: false,
             aliases,
         })
@@ -406,7 +631,7 @@ impl TokenAuth {
     }
 
     /// The caller a bearer token proves.
-    pub fn authenticate(&self, token: &str) -> Result<Caller> {
+    pub async fn authenticate(&self, token: &str) -> Result<Caller> {
         if token.starts_with(KEY_PREFIX) {
             let k = self
                 .key_caller(token)
@@ -422,7 +647,7 @@ impl TokenAuth {
             .jwt
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("signed tokens aren't accepted here"))?;
-        jwt.verify(token)
+        jwt.verify(token).await
     }
 }
 

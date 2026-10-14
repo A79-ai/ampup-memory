@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response, StatusCode};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use sha2::Digest;
 
-use crate::{MAIN, Principal, Scope, Store, authz, platform, query, search};
+use crate::{MAIN, Principal, Scope, Store, authz, platform, query, search, team};
 
 /// Rebuild the catalog this often: inside SPCS its session token rotates.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -100,6 +100,8 @@ pub struct Options {
     pub token_auth: Option<authz::TokenAuth>,
     /// Where disabled users are kept across restarts (`MEMSTORE_DISABLED_FILE` otherwise).
     pub disabled_file: Option<std::path::PathBuf>,
+    /// A pilot team's csv (`MEMSTORE_TEAM_CSV` otherwise): each person's closure comes from it.
+    pub team_csv: Option<std::path::PathBuf>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -133,17 +135,41 @@ pub async fn serve_with(
         },
         Ok("token") => {
             let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-            let jwt = match (var("MEMSTORE_JWT_SECRET"), var("MEMSTORE_JWT_PUBLIC_KEY")) {
-                (None, None) => None,
-                (secret, pem) => {
-                    let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
-                    Some(authz::JwtConfig::new(
-                        secret.as_deref(),
-                        pem.as_deref(),
+            let need = |k: &str| var(k).ok_or_else(|| anyhow::anyhow!("{k} is not set"));
+            let keys = match (
+                var("MEMSTORE_JWT_SECRET"),
+                var("MEMSTORE_JWT_PUBLIC_KEY"),
+                var("MEMSTORE_JWT_JWKS_URL"),
+            ) {
+                (None, None, None) => None,
+                (Some(s), None, None) => Some(authz::KeySource::Secret(s)),
+                (None, Some(p), None) => Some(authz::KeySource::Pem(p)),
+                (None, None, Some(u)) => Some(authz::KeySource::Jwks(u)),
+                _ => anyhow::bail!(
+                    "set one of MEMSTORE_JWT_SECRET, MEMSTORE_JWT_PUBLIC_KEY, MEMSTORE_JWT_JWKS_URL"
+                ),
+            };
+            let jwt = match keys {
+                None => None,
+                Some(keys) => {
+                    let mut opts = authz::JwtOptions::new(
                         &need("MEMSTORE_JWT_ISSUER")?,
                         &need("MEMSTORE_JWT_AUDIENCE")?,
-                        &need("MEMSTORE_ORG")?,
-                    )?)
+                    );
+                    // Bound to one org by a claim, unless the issuer has none (`MEMSTORE_JWT_ORG_CLAIM=none`).
+                    let claim = var("MEMSTORE_JWT_ORG_CLAIM").unwrap_or_else(|| "org".into());
+                    if claim != "none" {
+                        opts = opts.with_org(&claim, &need("MEMSTORE_ORG")?);
+                    }
+                    if let Some(c) = var("MEMSTORE_JWT_GROUPS_CLAIM") {
+                        opts.groups_claim = c;
+                    }
+                    if let Some(c) = var("MEMSTORE_JWT_USER_CLAIMS") {
+                        opts.user_claims = c.split(',').map(|c| c.trim().to_string()).collect();
+                    }
+                    opts.require_verified_email =
+                        var("MEMSTORE_JWT_REQUIRE_VERIFIED_EMAIL").as_deref() != Some("false");
+                    Some(authz::JwtConfig::new(keys, opts)?)
                 }
             };
             let keys = match var("MEMSTORE_API_KEYS") {
@@ -172,6 +198,21 @@ pub async fn serve_with(
             Default::default()
         }
     };
+    if let Some(path) = options
+        .team_csv
+        .or_else(|| std::env::var("MEMSTORE_TEAM_CSV").ok().map(Into::into))
+    {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("MEMSTORE_TEAM_CSV {}", path.display()))?;
+        let team =
+            team::Team::parse(&text).with_context(|| format!("team csv {}", path.display()))?;
+        eprintln!(
+            "team csv: {} people from {}",
+            team.people().len(),
+            path.display()
+        );
+        closures.set_team(team.closures().into_iter().collect());
+    }
     let snowflake_callers = matches!(identity, Identity::Snowflake);
     let fn_secret = std::env::var("MEMSTORE_FN_SECRET")
         .ok()
@@ -307,7 +348,7 @@ async fn request_principal(
             p
         }
         Identity::Token(auth) => {
-            let c = auth.authenticate(token)?;
+            let c = auth.authenticate(token).await?;
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
             token_principal(state, c.user, c.groups)
         }
@@ -401,11 +442,13 @@ impl std::error::Error for BadRequest {}
 const MIN_PREFIX: usize = 4;
 
 /// The caller must hold an admin API key (token identity only).
-fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
+async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     let Identity::Token(auth) = &state.identity else {
         anyhow::bail!("this needs MEMSTORE_CALLER_IDENTITY=token");
     };
-    let c = auth.authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)?;
+    let c = auth
+        .authenticate(token.ok_or_else(|| anyhow::anyhow!("no token"))?)
+        .await?;
     anyhow::ensure!(c.admin, "not an admin key");
     anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
     Ok(c.user)
@@ -466,8 +509,22 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 /// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
 /// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
 /// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
-fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
-    let admin = require_admin(state, token)?;
+/// `/team` (admin API key): the pilot team csv, replacing the one loaded. Body: the csv text. Every
+/// person's closure follows on their next request. Answers `{"people": n}`; a csv that doesn't parse
+/// changes nothing and says why.
+async fn set_team(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
+    require_admin(state, token).await?;
+    let text = std::str::from_utf8(body).map_err(|_| BadRequest("the csv must be utf-8".into()))?;
+    let team = team::Team::parse(text).map_err(|e| BadRequest(format!("{e:#}")))?;
+    let n = team.people().len();
+    state
+        .closures
+        .set_team(team.closures().into_iter().collect());
+    Ok(json!({"people": n}))
+}
+
+async fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
+    let admin = require_admin(state, token).await?;
     let req: Value = serde_json::from_slice(body)?;
     let user = req["user"].as_str().unwrap_or_default();
     anyhow::ensure!(!user.is_empty(), "user is required");
@@ -663,6 +720,7 @@ async fn handle(
     let acl_roles = internal && path == "/acl_roles";
     let closure = !internal && path == "/closure";
     let acl_feed = !internal && path == "/acl";
+    let team_csv = !internal && path == "/team";
     if path != "/search"
         && path != "/episode"
         && path != "/query"
@@ -670,6 +728,7 @@ async fn handle(
         && !acl_roles
         && !closure
         && !acl_feed
+        && !team_csv
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -715,7 +774,7 @@ async fn handle(
         ));
     };
     if acl_feed {
-        if let Err(e) = require_admin(&state, caller_token.as_deref()) {
+        if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
             return Ok(reply(
                 StatusCode::UNAUTHORIZED,
@@ -734,14 +793,30 @@ async fn handle(
             }
         });
     }
+    if team_csv {
+        return Ok(
+            match set_team(&state, caller_token.as_deref(), &body).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<BadRequest>() {
+                    Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                    None => {
+                        eprintln!("team csv refused: {e:#}");
+                        reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+                    }
+                },
+            },
+        );
+    }
     if closure {
-        return Ok(match set_closure(&state, caller_token.as_deref(), &body) {
-            Ok(v) => reply(StatusCode::OK, v),
-            Err(e) => {
-                eprintln!("closure refused: {e:#}");
-                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
-            }
-        });
+        return Ok(
+            match set_closure(&state, caller_token.as_deref(), &body).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => {
+                    eprintln!("closure refused: {e:#}");
+                    reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+                }
+            },
+        );
     }
     if acl_roles {
         return Ok(match acl_role_rows(&state, &body).await {
@@ -1285,7 +1360,8 @@ fn remember_acl(
         _ if audience.is_empty() => vec![format!("user:{}", who.user())],
         _ => audience.iter().map(|g| format!("group:{g}")).collect(),
     };
-    match acl.iter().find(|e| !held.contains(e)) {
+    let held: Vec<String> = held.iter().map(|e| authz::norm_entry(e)).collect();
+    match acl.iter().find(|e| !held.contains(&authz::norm_entry(e))) {
         Some(bad) => Err(ToolError(format!(
             "you can't share with {bad}: name only entries you hold"
         ))
