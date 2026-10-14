@@ -33,6 +33,8 @@ const MAX_ROWS: usize = 100;
 const SERVICE_PRINCIPAL: &str = "service caller";
 
 struct State {
+    /// See [`Options::loopback_only`].
+    loopback_only: bool,
     store: RwLock<Arc<Store>>,
     scope: Scope,
     /// Every caller gets these groups (e.g. the app's audience); with Snowflake caller identity, also the
@@ -268,6 +270,14 @@ pub struct Options {
     pub rate_limit: Option<String>,
     /// Ingest keys' rate limit (`MEMSTORE_INGEST_RATE_LIMIT` otherwise).
     pub ingest_rate_limit: Option<String>,
+    /// Where the search index lives (`MEMSTORE_INDEX_URI` otherwise).
+    pub index_base: Option<String>,
+    /// The address to listen on (`MEMSTORE_SERVE_BIND` otherwise, else 127.0.0.1).
+    pub bind: Option<String>,
+    /// Answer only requests addressed to this machine by name (`Host` and any `Origin` are 127.0.0.1,
+    /// localhost or [::1]), so a web page that rebinds its own domain to 127.0.0.1 can't reach a server
+    /// that has no sign-in.
+    pub loopback_only: bool,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -285,10 +295,13 @@ pub async fn serve_with(
         Some(k) => Some(k),
         None => auth::secret::SecretKey::from_env()?,
     };
-    let store = Store::new(match &catalog {
+    let mut store = Store::new(match &catalog {
         Some(c) => c.clone(),
         None => platform::catalog_from_env().await?,
     });
+    if let Some(base) = &options.index_base {
+        store = store.with_index_base(base.clone());
+    }
     store.ensure_scope(&scope).await?; // a fresh install has no tables yet
     let spec = options
         .identity
@@ -347,6 +360,7 @@ pub async fn serve_with(
         },
     };
     let state = Arc::new(State {
+        loopback_only: options.loopback_only,
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
@@ -403,7 +417,10 @@ pub async fn serve_with(
     });
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
     // Snowflake's service-function ingress (a non-public SPCS endpoint sets MEMSTORE_SERVE_BIND).
-    let bind = std::env::var("MEMSTORE_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let bind = match options.bind {
+        Some(b) => b,
+        None => std::env::var("MEMSTORE_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into()),
+    };
     if let Some(port) = metrics_port {
         // Only `/metrics`, to whoever reaches the port: keep it off the public network (a pod port the
         // scraper reaches, not the load balancer's). Bound like the public port (`MEMSTORE_SERVE_BIND`).
@@ -1172,6 +1189,8 @@ async fn sources_from(
             "MEMSTORE_CALLER_IDENTITY names {name} twice"
         );
         sources.push(match *name {
+            // One principal for every request: a single person's machine (`serve --local`).
+            "fixed" => Identity::Fixed,
             "snowflake" => Identity::Snowflake,
             "google" => Identity::Google {
                 bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
@@ -1451,7 +1470,9 @@ async fn refresh(state: &State) -> Result<()> {
             Some(c) => c.clone(),
             None => platform::catalog_from_env().await?,
         })
-        .sharing_directory(&previous),
+        .sharing_directory(&previous)
+        // The index stays where serving started it (`Options::index_base`), not the default location.
+        .with_index_base(previous.index_base()),
     );
     *state.store.write().unwrap() = store.clone();
     static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1498,6 +1519,12 @@ async fn handle(
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap()
     };
+    if state.loopback_only && !addressed_to_this_machine(req.headers()) {
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            json!({"error": "this server answers requests to 127.0.0.1 or localhost only"}),
+        ));
+    }
     let path = req.uri().path().to_string();
     let base = public_url(&req);
     // MCP authorization discovery (RFC 9728): where clients, `memstore auth login` among them, sign in.
@@ -1974,6 +2001,28 @@ async fn handle(
             }
         },
     )
+}
+
+/// Whether a request names this machine: its `Host` (without the port) is 127.0.0.1, localhost or [::1],
+/// and so is its `Origin`, if a browser sent one. A DNS-rebinding page keeps its own domain in both.
+fn addressed_to_this_machine(headers: &hyper::HeaderMap) -> bool {
+    let loopback = |host: &str| {
+        let host = match host.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or_default(),
+            None => host.split(':').next().unwrap_or_default(),
+        };
+        matches!(host, "127.0.0.1" | "localhost" | "::1")
+    };
+    let header = |name| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
+    let host_ok = header(hyper::header::HOST).is_some_and(loopback);
+    let origin_ok = match header(hyper::header::ORIGIN) {
+        None => true,
+        Some(o) => o
+            .strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://"))
+            .is_some_and(loopback),
+    };
+    host_ok && origin_ok
 }
 
 /// The base URL callers reach this server at: `MEMSTORE_PUBLIC_URL`, else the request's host (https

@@ -305,6 +305,12 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         Some(f) => covered(f).await?,
         None => HashSet::new(),
     };
+    // `files` is written last, so without it the first build is still under way: `open` may exist with
+    // no full-text index yet. Nothing is trusted from the parts until it lands; the facts are read directly.
+    let (open, closed) = match files {
+        Some(_) => (open, closed),
+        None => (None, None),
+    };
     Ok(OpenIndex {
         checked: std::time::Instant::now(),
         files_version: files.as_ref().map(|f| f.version().version),
