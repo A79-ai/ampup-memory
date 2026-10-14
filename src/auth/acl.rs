@@ -17,16 +17,45 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use roaring::RoaringBitmap;
 
+/// What an ACL id may be made of. Group names from an IdP that don't fit (a space, a colon, a comma) can never
+/// match an ACL entry, and a colon would let a group pose as another kind of entry (`role:`), so they are dropped.
+pub fn is_acl_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
+}
+
+/// An id as compared. Emails (anything with an `@`) are case-insensitive, so an IdP's `Amy@X.com` and a
+/// writer's `amy@x.com` are one person; every other id (a Snowflake user, a role) stays exact. Only ASCII
+/// letters fold: a Unicode lower-casing would make a Kelvin sign (`K`) in someone else's address equal to `k`.
+pub fn norm_id(id: &str) -> String {
+    if id.contains('@') {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_string()
+    }
+}
+
+/// An ACL entry as compared: the ids of `user:` and `group:` entries (a Google group is an email) go through
+/// [`norm_id`].
+pub fn norm_entry(entry: &str) -> String {
+    match entry.split_once(':') {
+        Some((kind @ ("user" | "group"), id)) => format!("{kind}:{}", norm_id(id)),
+        _ => entry.to_string(),
+    }
+}
+
 /// The ACL entries a caller can match: `*`, `user:<id>`, `group:<g>`, `role:<r>`. A closure entry
 /// `role:<r>` is a held role and never matches a `group:` entry (mirrors `Principal::can_see`).
 pub fn tokens_of(user: &str, groups: &[String]) -> Vec<String> {
     let mut t = Vec::with_capacity(groups.len() + 2);
     t.push("*".to_string());
-    t.push(format!("user:{user}"));
+    t.push(format!("user:{}", norm_id(user)));
     for g in groups {
         match g.strip_prefix("role:") {
             Some(r) => t.push(format!("role:{r}")),
-            None => t.push(format!("group:{g}")),
+            None => t.push(format!("group:{}", norm_id(g))),
         }
     }
     t.sort_unstable();
@@ -60,7 +89,7 @@ impl AclIndex {
             ordinal.insert(episode.clone(), o);
             ids.push(episode.clone());
             for entry in acl {
-                by_entry.entry(entry.clone()).or_default().insert(o);
+                by_entry.entry(norm_entry(entry)).or_default().insert(o);
             }
         }
         AclIndex {
@@ -123,6 +152,9 @@ impl AclIndex {
 /// caller's next request: no token re-minting, no re-indexing.
 #[derive(Default)]
 pub struct ClosureStore {
+    /// The pilot team csv's closures by email (`crate::people::team`), under every caller's token groups and
+    /// the edits; replaced whole when the csv is reloaded.
+    team: Mutex<HashMap<String, Vec<String>>>,
     edits: Mutex<HashMap<String, Edit>>,
     generation: AtomicU64,
     /// Users refused outright (lower-cased: an IdP's casing of an email must not slip past), and the file
@@ -145,7 +177,7 @@ impl ClosureStore {
             Ok(text) => serde_json::from_str::<Vec<String>>(&text)
                 .with_context(|| format!("disabled users file {}", path.display()))?
                 .into_iter()
-                .map(|u| u.to_lowercase())
+                .map(|u| u.to_ascii_lowercase())
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
@@ -160,7 +192,7 @@ impl ClosureStore {
     /// Whether any of a caller's ids is disabled.
     pub fn any_disabled(&self, ids: &[String]) -> bool {
         let set = self.disabled.lock().unwrap();
-        ids.iter().any(|id| set.contains(&id.to_lowercase()))
+        ids.iter().any(|id| set.contains(&id.to_ascii_lowercase()))
     }
 
     /// Refuse (or let back in) every request made as `user`. Kept on disk first when there is a file: a
@@ -169,9 +201,9 @@ impl ClosureStore {
         let mut set = self.disabled.lock().unwrap();
         let mut next = set.clone();
         if disabled {
-            next.insert(user.to_lowercase());
+            next.insert(user.to_ascii_lowercase());
         } else {
-            next.remove(&user.to_lowercase());
+            next.remove(&user.to_ascii_lowercase());
         }
         if let Some(path) = &self.disabled_file {
             let tmp = path.with_extension("tmp");
@@ -188,10 +220,16 @@ impl ClosureStore {
     pub fn set(&self, user: &str, add: Vec<String>, remove: Vec<String>) {
         let mut e = self.edits.lock().unwrap();
         if add.is_empty() && remove.is_empty() {
-            e.remove(user);
+            e.remove(&norm_id(user));
         } else {
-            e.insert(user.to_string(), Edit { add, remove });
+            e.insert(norm_id(user), Edit { add, remove });
         }
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Replace the team csv's closures (emails already normalized).
+    pub fn set_team(&self, closures: HashMap<String, Vec<String>>) {
+        *self.team.lock().unwrap() = closures;
         self.generation.fetch_add(1, Ordering::Release);
     }
 
@@ -201,9 +239,16 @@ impl ClosureStore {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub fn apply(&self, user: &str, groups: Vec<String>) -> Vec<String> {
+    pub fn apply(&self, user: &str, mut groups: Vec<String>) -> Vec<String> {
+        if let Some(team) = self.team.lock().unwrap().get(&norm_id(user)) {
+            for g in team {
+                if !groups.contains(g) {
+                    groups.push(g.clone());
+                }
+            }
+        }
         let edits = self.edits.lock().unwrap();
-        match edits.get(user) {
+        match edits.get(&norm_id(user)) {
             None => groups,
             Some(e) => {
                 let mut g: Vec<String> = groups

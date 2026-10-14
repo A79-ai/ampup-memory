@@ -227,8 +227,8 @@ async fn start(directory_only: bool) -> Env {
         Options {
             catalog: Some(catalog),
             token_auth: Some(auth),
-            disabled_file: None,
             directory_only,
+            ..Default::default()
         },
     ));
     let server = format!("http://127.0.0.1:{port}");
