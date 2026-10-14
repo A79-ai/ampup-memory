@@ -59,11 +59,12 @@ fn id_token(issuer: &str, user: &str) -> String {
 /// The identity provider's public side: OpenID discovery and its signing key. People's tokens are minted
 /// with [`id_token`], as if they had signed in.
 async fn start_idp() -> String {
-    let port = free_port();
-    let issuer = format!("http://127.0.0.1:{port}");
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    // Bound here, not picked and then re-bound: a test running alongside could take a port in between.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let issuer = format!("http://127.0.0.1:{port}");
     let iss = issuer.clone();
     tokio::spawn(async move {
         loop {
