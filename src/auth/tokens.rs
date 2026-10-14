@@ -31,6 +31,8 @@ pub struct KeyCaller {
     pub user: String,
     pub groups: Vec<String>,
     pub admin: bool,
+    /// The key's sha256, hex.
+    pub sha256: String,
 }
 
 /// Where the keys that verify tokens come from.
@@ -347,6 +349,9 @@ pub struct OrgKey {
     pub expires_at: Option<i64>,
     #[serde(skip)]
     pub sha256: String,
+    /// A verified import of a file key: it, and only it, takes that file key's place.
+    #[serde(skip)]
+    pub replaces_file_key: bool,
 }
 
 impl OrgKey {
@@ -360,13 +365,18 @@ impl OrgKey {
 /// not expired.
 pub fn org_key_caller(token: &str, keys: &[OrgKey]) -> Result<Caller> {
     let digest = hex(&sha2::Sha256::digest(token.as_bytes()));
-    let mut found = None;
+    let mut found = vec![];
     for k in keys {
         if constant_eq(k.sha256.as_bytes(), digest.as_bytes()) {
-            found = Some(k);
+            found.push(k);
         }
     }
-    let k = found.ok_or_else(|| anyhow::anyhow!("unknown api key"))?;
+    // A bearer is exactly one caller: two keys with one hash (made on two servers at once) name
+    // neither, rather than whichever comes last.
+    anyhow::ensure!(found.len() <= 1, "api key names {} keys", found.len());
+    let k = found
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("unknown api key"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
@@ -504,7 +514,12 @@ impl TokenAuth {
 
     /// A key's caller, if `token` is one of ours.
     pub fn key_caller(&self, token: &str) -> Option<KeyCaller> {
-        let digest = hex(&sha2::Sha256::digest(token.as_bytes()));
+        self.file_key(&hex(&sha2::Sha256::digest(token.as_bytes())))
+    }
+
+    /// The file key whose sha256 (hex) is `digest`, if this server holds one.
+    pub fn file_key(&self, digest: &str) -> Option<KeyCaller> {
+        let digest = digest.to_ascii_lowercase();
         // Every key is compared, in constant time, so timing doesn't say how close a guess was.
         let mut found = None;
         for k in &self.keys {
@@ -514,6 +529,7 @@ impl TokenAuth {
                     user: k.user.clone(),
                     groups: k.groups.clone(),
                     admin: k.admin,
+                    sha256: digest.clone(),
                 });
             }
         }

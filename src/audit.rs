@@ -5,25 +5,34 @@
 //! - `change`: a directory change (`memory_system.directory`, already an append-only log with each
 //!   change's time, actor and org). It is read from there, not copied.
 //! - `signin`: a person's identity-provider token, first seen by a server in an hour for an org.
-//! - `refusal`: a 401 or 403, with the caller (`-` when no credential proved who they are), the path and
-//!   the reason. Attributed to the org the caller selected (for `/admin`, the org the request names).
-//! - `key`: a service key's use, per key, path and hour: how many reads and writes.
+//! - `refusal`: a 401 or 403: the caller (`-` when no credential proved who they are), the route, the
+//!   status and why ([`Reason`]).
+//! - `key`: a service key's use, per key, route and hour: how many reads and writes.
 //!
-//! The last three are frequent, so a server buffers them in memory ([`Recorder`]) and appends them to
-//! their own table (`memory_system.audit`) in one write every so often (`MEMSTORE_AUDIT_FLUSH_SECS`,
-//! default 60), when an audit is read through it, and on shutdown. Recording never waits on the catalog
-//! and never fails a request: a write that fails is logged and retried with the next one, and past
-//! [`MAX_PENDING`] buffered rows new events are dropped (and counted in the log) rather than held. Refusals,
-//! which anyone can cause, get half of that and sign-ins and key use the other half, so a flood of
-//! refusals can't push out the record of who signed in or what a key did.
+//! An event belongs to an org only if its caller is authenticated as belonging to that org (a member, one
+//! of its keys, or someone its provider signed in); the server decides that against the directory.
+//! Anything else (anonymous callers, outsiders probing an org) is recorded under no org, in the operator's
+//! view of the table only. So nobody can write into another org's audit, and an org's admins never see
+//! rows made by callers outside their org.
 //!
-//! Events hold ids, counts and reasons only: never a token, a key or its hash, a client secret, or memory.
-//! Every stored string is cleaned first ([`clean`]): control characters go, anything shaped like a key
-//! (`msk_…`) or a JWT (`eyJ…`) is redacted, and it is cut to a bounded length.
+//! Nothing a caller types is stored. A row holds values from fixed sets only: a reason code
+//! ([`Reason`]), a route template ([`route`], never the query string), an MCP tool from the server's own
+//! list ([`mcp_path`]), a provider code, and org and scope names the directory resolved. The caller column
+//! holds the identity the server verified (a provider-verified email, `key:<org>/<name>`, a file key's id,
+//! or `-`), cleaned ([`clean`]). Text for people is made from the codes when the audit is read.
+//!
+//! The last three kinds are frequent, so a server buffers them in memory ([`Recorder`]) and appends them
+//! to their own table (`memory_system.audit`) in one write every so often (`MEMSTORE_AUDIT_FLUSH_SECS`,
+//! default 60), on shutdown, and when an audit is read through it (at most once every [`FORCED_GAP`]: in
+//! between, a read shows what is written plus this server's buffer). Recording never waits on the
+//! catalog and never fails a request: a write that fails is logged and retried with the next one, and
+//! past [`MAX_PENDING`] buffered rows new events are dropped (and counted in the log) rather than held.
+//! Refusals, which anyone can cause, get half of that and sign-ins and key use the other half.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arrow_array::{Array, ArrayRef, Int64Array, StringArray, cast::AsArray, types::Int64Type};
@@ -39,8 +48,10 @@ pub const AUDIT: &str = "audit";
 pub const MAX_PENDING: usize = 10_000;
 /// How often a server writes its buffered events, unless `MEMSTORE_AUDIT_FLUSH_SECS` says otherwise.
 pub const DEFAULT_FLUSH: Duration = Duration::from_secs(60);
+/// An audit read makes its server write its buffer at most this often.
+pub const FORCED_GAP: Duration = Duration::from_secs(5);
 const HOUR_US: i64 = 3_600_000_000;
-/// Longest stored string (characters).
+/// Longest stored caller id (characters).
 const MAX_TEXT: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +83,170 @@ impl Kind {
     }
 }
 
+/// Why a request was refused: stored as its code, described when read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reason {
+    NoCredential,
+    Unauthenticated,
+    Expired,
+    Revoked,
+    Disabled,
+    Origin,
+    NotAdminKey,
+    NotMember,
+    ProviderRequired,
+    IngestRead,
+    ServiceKeyAdmin,
+    AuditDenied,
+    AdminDenied,
+}
+
+const REASONS: [Reason; 13] = [
+    Reason::NoCredential,
+    Reason::Unauthenticated,
+    Reason::Expired,
+    Reason::Revoked,
+    Reason::Disabled,
+    Reason::Origin,
+    Reason::NotAdminKey,
+    Reason::NotMember,
+    Reason::ProviderRequired,
+    Reason::IngestRead,
+    Reason::ServiceKeyAdmin,
+    Reason::AuditDenied,
+    Reason::AdminDenied,
+];
+
+impl Reason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Reason::NoCredential => "no_credential",
+            Reason::Unauthenticated => "unauthenticated",
+            Reason::Expired => "expired",
+            Reason::Revoked => "revoked",
+            Reason::Disabled => "disabled",
+            Reason::Origin => "origin",
+            Reason::NotAdminKey => "not_admin_key",
+            Reason::NotMember => "not_member",
+            Reason::ProviderRequired => "provider_required",
+            Reason::IngestRead => "ingest_read",
+            Reason::ServiceKeyAdmin => "service_key_admin",
+            Reason::AuditDenied => "audit_denied",
+            Reason::AdminDenied => "admin_denied",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<Self> {
+        REASONS.into_iter().find(|r| r.code() == code)
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Reason::NoCredential => "no credential",
+            Reason::Unauthenticated => "credential not accepted",
+            Reason::Expired => "credential expired",
+            Reason::Revoked => "key revoked",
+            Reason::Disabled => "user is disabled",
+            Reason::Origin => "origin not allowed",
+            Reason::NotAdminKey => "needs the operator's admin key",
+            Reason::NotMember => "not a member of the org or team selected",
+            Reason::ProviderRequired => {
+                "the org takes sign-ins through its own identity provider only"
+            }
+            Reason::IngestRead => "an ingest key doesn't read memory",
+            Reason::ServiceKeyAdmin => "a service key doesn't manage the org or read its audit",
+            Reason::AuditDenied => "only the org's admins may read its audit",
+            Reason::AdminDenied => "the directory request was refused",
+        }
+    }
+
+    /// A 401's reason, from the server's own error (only which fixed code it is: none of its text).
+    pub fn of_401(error: &str) -> Self {
+        if error.contains("disabled") {
+            Reason::Disabled
+        } else if error.contains("revoked") {
+            Reason::Revoked
+        } else if error.contains("expired") {
+            Reason::Expired
+        } else if error.contains("not an admin key") {
+            Reason::NotAdminKey
+        } else {
+            Reason::Unauthenticated
+        }
+    }
+}
+
+/// The routes the server answers on (`other`: anything else).
+const ROUTES: [&str; 11] = [
+    "/search",
+    "/query",
+    "/episode",
+    "/mcp",
+    "/admin",
+    "/me",
+    "/acl",
+    "/team",
+    "/closure",
+    "/acl_roles",
+    "/whoami",
+];
+
+/// A request path as it may be stored: one of the server's routes, never the caller's own text.
+pub fn route(path: &str) -> &'static str {
+    ROUTES.into_iter().find(|r| *r == path).unwrap_or("other")
+}
+
+/// The server's MCP tools, and the path a call of each is recorded under.
+const MCP_TOOLS: [(&str, &str); 6] = [
+    ("query_memory", "/mcp query_memory"),
+    ("get_entity", "/mcp get_entity"),
+    ("search_memory", "/mcp search_memory"),
+    ("get_episode", "/mcp get_episode"),
+    ("ask_memory", "/mcp ask_memory"),
+    ("remember_memory", "/mcp remember_memory"),
+];
+
+/// The path an MCP tool call is recorded under (`/mcp other` for a tool the server doesn't offer).
+pub fn mcp_path(tool: &str) -> &'static str {
+    MCP_TOOLS
+        .into_iter()
+        .find(|(t, _)| *t == tool)
+        .map_or("/mcp other", |(_, p)| p)
+}
+
+fn known_path(p: &str) -> bool {
+    p == "other"
+        || p == "/mcp other"
+        || ROUTES.contains(&p)
+        || MCP_TOOLS.iter().any(|(_, q)| *q == p)
+}
+
+/// How a person signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    /// The server's own identity provider.
+    Server,
+    /// The org's own identity provider.
+    Org,
+}
+
+impl Provider {
+    fn code(self) -> &'static str {
+        match self {
+            Provider::Server => "server_provider",
+            Provider::Org => "org_provider",
+        }
+    }
+
+    fn describe(code: &str) -> &'static str {
+        match code {
+            "server_provider" => "through the server's identity provider",
+            "org_provider" => "through the org's own identity provider",
+            _ => "unknown",
+        }
+    }
+}
+
 /// One audit event.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -79,13 +254,13 @@ pub struct Entry {
     pub at: i64,
     pub kind: Kind,
     pub org: Option<String>,
-    /// Who: a person's id, `key:<org>/<name>`, an operator's key's user, or `-` (no credential proved it).
+    /// Who: a person's verified id, `key:<org>/<name>`, `file:<id>`, an operator key's user, or `-`.
     pub actor: String,
     /// `key`: the memory it used (`org:acme`, `team:acme/sales`).
     pub scope: Option<String>,
-    /// `refusal`, `key`: the request's path (`/search`; `/mcp search_memory` for a tool call).
+    /// `refusal`, `key`: the route (`/search`; `/mcp search_memory` for a tool call).
     pub path: Option<String>,
-    /// `change`: what changed. `signin`: through which provider. `refusal`: why.
+    /// `change`: what changed (made when read). `signin`: a provider code. `refusal`: a reason code.
     pub detail: Option<String>,
     /// `refusal`: the HTTP status.
     pub status: Option<i64>,
@@ -113,7 +288,7 @@ impl Entry {
         }
     }
 
-    /// As the audit view shows it.
+    /// As the audit view shows it: codes become words here, and only known codes and routes show.
     pub fn to_json(&self) -> Value {
         let mut v = json!({
             "at": rfc3339(self.at),
@@ -122,27 +297,39 @@ impl Entry {
             "actor": self.actor,
         });
         let o = v.as_object_mut().unwrap();
-        for (k, s) in [
-            ("scope", &self.scope),
-            ("path", &self.path),
-            ("detail", &self.detail),
-        ] {
-            if let Some(s) = s {
-                o.insert(k.into(), json!(s));
-            }
+        if let Some(s) = &self.scope {
+            o.insert("scope".into(), json!(s));
         }
-        if let Some(s) = self.status {
-            o.insert("status".into(), json!(s));
+        if let Some(p) = &self.path {
+            o.insert(
+                "path".into(),
+                json!(if known_path(p) { p.as_str() } else { "other" }),
+            );
         }
+        let code = self.detail.as_deref().unwrap_or_default();
         match self.kind {
+            Kind::Change => {
+                o.insert("detail".into(), json!(code));
+            }
+            Kind::Signin => {
+                o.insert("detail".into(), json!(Provider::describe(code)));
+            }
             Kind::Refusal => {
+                let r = Reason::parse(code);
+                o.insert("reason".into(), json!(r.map_or("unknown", |r| r.code())));
+                o.insert(
+                    "detail".into(),
+                    json!(r.map_or("unknown", |r| r.describe())),
+                );
                 o.insert("count".into(), json!(self.count));
             }
             Kind::Key => {
                 o.insert("reads".into(), json!(self.reads));
                 o.insert("writes".into(), json!(self.writes));
             }
-            _ => {}
+        }
+        if let Some(s) = self.status {
+            o.insert("status".into(), json!(s));
         }
         v
     }
@@ -159,7 +346,7 @@ fn now_us() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }
 
-/// A string as it may be stored: no control characters, nothing shaped like a key or a token, bounded.
+/// A caller id as it may be stored: no control characters, nothing shaped like a key or a token, bounded.
 pub fn clean(s: &str) -> String {
     let s: String = s
         .chars()
@@ -191,17 +378,29 @@ pub fn clean(s: &str) -> String {
     out.chars().take(MAX_TEXT).collect()
 }
 
-/// An org name as it may be stored: a valid one, else none (so a refusal can't land in an org by a
-/// name that only looks like it).
+/// Text for a terminal: control characters (tabs, newlines, escapes) shown as escapes, never acted on.
+pub fn escape(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+/// An org name as it may be stored: a valid one, else none.
 fn org_name(org: Option<&str>) -> Option<String> {
     org.filter(|o| crate::check_name("org", o).is_ok())
         .map(String::from)
 }
 
-/// Refusals buffered: (org, actor, path, status, reason) -> (first at, count).
-type RefusalKey = (Option<String>, String, String, i64, String);
-/// Key uses buffered: (org, key, scope, path, hour) -> (reads, writes).
-type KeyUseKey = (String, String, String, String, i64);
+/// Refusals buffered: (org, actor, route, status, reason) -> (first at, count).
+type RefusalKey = (Option<String>, String, &'static str, i64, Reason);
+/// Key uses buffered: (org, key, scope, route, hour) -> (reads, writes).
+type KeyUseKey = (String, String, String, &'static str, i64);
 
 #[derive(Default)]
 struct Pending {
@@ -236,6 +435,30 @@ impl Pending {
         }
         ok
     }
+
+    /// What is buffered, as rows.
+    fn entries(&self) -> Vec<Entry> {
+        let mut rows = self.retry.clone();
+        rows.extend(self.retry_refusals.iter().cloned());
+        rows.extend(self.signins.iter().cloned());
+        for ((org, actor, path, status, reason), (at, n)) in &self.refusals {
+            let mut e = Entry::new(*at, Kind::Refusal, org.clone(), actor.clone());
+            e.path = Some(path.to_string());
+            e.status = Some(*status);
+            e.detail = Some(reason.code().into());
+            e.count = *n;
+            rows.push(e);
+        }
+        for ((org, key, scope, path, hour), (r, w)) in &self.keys {
+            let mut e = Entry::new(*hour, Kind::Key, Some(org.clone()), key.clone());
+            e.scope = Some(scope.clone());
+            e.path = Some(path.to_string());
+            e.reads = *r;
+            e.writes = *w;
+            rows.push(e);
+        }
+        rows
+    }
 }
 
 /// A server's audit buffer: recording is a map update under a lock, never a catalog call.
@@ -244,6 +467,10 @@ pub struct Recorder {
     pending: Mutex<Pending>,
     /// One write at a time (the timer's, a reader's, shutdown's).
     writing: tokio::sync::Mutex<()>,
+    /// When an audit read last made this server write.
+    forced: Mutex<Option<Instant>>,
+    /// The last write failed (its rows are kept for the next).
+    failing: AtomicBool,
 }
 
 impl Recorder {
@@ -251,15 +478,18 @@ impl Recorder {
         Arc::default()
     }
 
-    /// A 401 or 403. `actor` is `-` when no credential proved who the caller is.
-    pub fn refusal(&self, org: Option<&str>, actor: &str, path: &str, status: u16, reason: &str) {
-        let key = (
-            org_name(org),
-            clean(actor),
-            clean(path),
-            status as i64,
-            clean(reason),
-        );
+    /// A 401 or 403. `org`: the org the caller is authenticated as belonging to, if the refusal is about
+    /// it (none otherwise). `actor` is `-` when no credential proved who the caller is.
+    pub fn refusal(
+        &self,
+        org: Option<&str>,
+        actor: &str,
+        route: &'static str,
+        status: u16,
+        why: Reason,
+    ) {
+        let org = if actor == "-" { None } else { org_name(org) };
+        let key = (org, clean(actor), route, status as i64, why);
         let mut p = self.pending.lock().unwrap();
         if let Some((_, n)) = p.refusals.get_mut(&key) {
             *n += 1;
@@ -268,9 +498,9 @@ impl Recorder {
         }
     }
 
-    /// A person's identity-provider token was accepted; recorded the first time this server sees them in
-    /// an hour for `org`.
-    pub fn signin(&self, org: Option<&str>, user: &str, detail: &str) {
+    /// A person's identity-provider token was accepted in `org` (one they belong to); recorded the first
+    /// time this server sees them in an hour for it.
+    pub fn signin(&self, org: Option<&str>, user: &str, via: Provider) {
         let at = now_us();
         let hour = at.div_euclid(HOUR_US);
         let (org, user) = (org_name(org), clean(user));
@@ -284,17 +514,17 @@ impl Recorder {
         }
         p.seen.insert((user.clone(), org.clone()));
         let mut e = Entry::new(at, Kind::Signin, org, user);
-        e.detail = Some(clean(detail));
+        e.detail = Some(via.code().into());
         p.signins.push(e);
     }
 
-    /// A service key read (or wrote) through `path`.
-    pub fn key_use(&self, org: &str, key: &str, scope: &str, path: &str, write: bool) {
+    /// A service key of `org` read (or wrote) `scope` through `route`.
+    pub fn key_use(&self, org: &str, key: &str, scope: &str, route: &'static str, write: bool) {
         let Some(org) = org_name(Some(org)) else {
             return;
         };
         let hour = now_us().div_euclid(HOUR_US) * HOUR_US;
-        let k = (org, clean(key), clean(scope), clean(path), hour);
+        let k = (org, clean(key), clean(scope), route, hour);
         let mut p = self.pending.lock().unwrap();
         if !p.keys.contains_key(&k) && !p.room(false) {
             return;
@@ -307,28 +537,25 @@ impl Recorder {
         }
     }
 
+    /// What this server holds and hasn't written yet.
+    pub fn buffered(&self) -> Vec<Entry> {
+        self.pending.lock().unwrap().entries()
+    }
+
+    /// Whether the last write failed.
+    pub fn failing(&self) -> bool {
+        self.failing.load(Ordering::Relaxed)
+    }
+
     /// Everything buffered, as rows; the buffer is left empty (sign-ins already seen stay seen).
     fn take(&self) -> (Vec<Entry>, u64) {
         let mut p = self.pending.lock().unwrap();
-        let mut rows = std::mem::take(&mut p.retry);
-        rows.append(&mut p.retry_refusals);
-        rows.append(&mut p.signins);
-        for ((org, actor, path, status, reason), (at, n)) in p.refusals.drain() {
-            let mut e = Entry::new(at, Kind::Refusal, org, actor);
-            e.path = Some(path);
-            e.status = Some(status);
-            e.detail = Some(reason);
-            e.count = n;
-            rows.push(e);
-        }
-        for ((org, key, scope, path, hour), (r, w)) in p.keys.drain() {
-            let mut e = Entry::new(hour, Kind::Key, Some(org), key);
-            e.scope = Some(scope);
-            e.path = Some(path);
-            e.reads = r;
-            e.writes = w;
-            rows.push(e);
-        }
+        let rows = p.entries();
+        p.retry.clear();
+        p.retry_refusals.clear();
+        p.signins.clear();
+        p.refusals.clear();
+        p.keys.clear();
         (rows, std::mem::take(&mut p.dropped))
     }
 
@@ -347,8 +574,12 @@ impl Recorder {
         }
         let n = rows.len();
         match store.append_audit(&rows).await {
-            Ok(()) => Ok(n),
+            Ok(()) => {
+                self.failing.store(false, Ordering::Relaxed);
+                Ok(n)
+            }
             Err(e) => {
+                self.failing.store(true, Ordering::Relaxed);
                 let mut guard = self.pending.lock().unwrap();
                 let p = &mut *guard;
                 let (r, other) = p.rows();
@@ -372,6 +603,19 @@ impl Recorder {
                 Err(e)
             }
         }
+    }
+
+    /// The write an audit read asks for: at most once every [`FORCED_GAP`] per server (otherwise none,
+    /// and the read shows the buffer alongside what is written). Whether it wrote.
+    pub async fn flush_for_read(&self, store: &Store) -> Result<bool> {
+        {
+            let mut last = self.forced.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < FORCED_GAP) {
+                return Ok(false);
+            }
+            *last = Some(Instant::now());
+        }
+        self.flush(store).await.map(|_| true)
     }
 
     /// Write every `every`, for as long as the server runs; a failure is a warning, retried next time.
@@ -512,13 +756,15 @@ impl Store {
 }
 
 /// An org's audit since `since` (µs since the epoch), oldest first, optionally of one kind: its
-/// directory changes and the events servers wrote. A key's uses in one hour, written in several rows
-/// (one per write, per server), come back as one. The second value lists what couldn't be read.
+/// directory changes, the events servers wrote, and `buffered` (a server's events not written yet). A
+/// key's uses in one hour, in several rows (one per write, per server), come back as one. The second
+/// value lists what couldn't be read.
 pub async fn collect(
     store: &Store,
     org: &str,
     since: i64,
     kind: Option<Kind>,
+    buffered: Vec<Entry>,
 ) -> Result<(Vec<Entry>, Vec<String>)> {
     let wants = |k: Kind| kind.is_none_or(|w| w == k);
     let mut out = vec![];
@@ -539,39 +785,42 @@ pub async fn collect(
         .into_iter()
         .any(wants)
     {
-        match store.audit_rows().await {
-            Ok(rows) => {
-                let mut keys: Vec<Entry> = vec![];
-                for e in rows {
-                    if e.org.as_deref() != Some(org) || !wants(e.kind) {
-                        continue;
-                    }
-                    if e.kind == Kind::Key {
-                        // An hour that ends after `since` had uses after it.
-                        if e.at + HOUR_US <= since {
-                            continue;
-                        }
-                        match keys.iter_mut().find(|k| {
-                            (k.at, &k.actor, &k.scope, &k.path)
-                                == (e.at, &e.actor, &e.scope, &e.path)
-                        }) {
-                            Some(k) => {
-                                k.reads += e.reads;
-                                k.writes += e.writes;
-                            }
-                            None => keys.push(e),
-                        }
-                    } else if e.at >= since {
-                        out.push(e);
-                    }
-                }
-                out.extend(keys);
+        let mut rows = match store.audit_rows().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("audit: table unreadable: {e:#}");
+                warnings.push(
+                    "written sign-ins, refusals and key use are unavailable (see the server's log)"
+                        .to_string(),
+                );
+                vec![]
             }
-            Err(e) => warnings.push(format!(
-                "sign-ins, refusals and key use are unavailable: {}",
-                clean(&format!("{e:#}"))
-            )),
+        };
+        rows.extend(buffered);
+        let mut keys: Vec<Entry> = vec![];
+        for e in rows {
+            if e.org.as_deref() != Some(org) || !wants(e.kind) {
+                continue;
+            }
+            if e.kind == Kind::Key {
+                // An hour that ends after `since` had uses after it.
+                if e.at + HOUR_US <= since {
+                    continue;
+                }
+                match keys.iter_mut().find(|k| {
+                    (k.at, &k.actor, &k.scope, &k.path) == (e.at, &e.actor, &e.scope, &e.path)
+                }) {
+                    Some(k) => {
+                        k.reads += e.reads;
+                        k.writes += e.writes;
+                    }
+                    None => keys.push(e),
+                }
+            } else if e.at >= since {
+                out.push(e);
+            }
         }
+        out.extend(keys);
     }
     out.sort_by(|a, b| a.at.cmp(&b.at).then(a.kind.as_str().cmp(b.kind.as_str())));
     Ok((out, warnings))

@@ -79,6 +79,99 @@ struct State {
     secret_env: Option<HashMap<String, String>>,
     /// Sign-ins, refusals and key use, buffered until they are written (`crate::audit`).
     audit: Arc<audit::Recorder>,
+    /// Service keys' last use as this server saw it, by sha256. Written to the catalog's usage table by
+    /// [`flush_key_uses`], at most once per key per [`KEY_USE_FLUSH`]: never one write per request.
+    key_uses: std::sync::Mutex<HashMap<String, KeyUse>>,
+    /// Wakes [`flush_key_uses`]: a key has a use that is due to be written.
+    key_use_due: tokio::sync::Notify,
+}
+
+/// A service key's last use, as one server saw it.
+struct KeyUse {
+    org: String,
+    name: String,
+    /// µs since the epoch.
+    seen: i64,
+    /// The last `seen` written to the usage table, and when.
+    flushed: Option<(i64, std::time::Instant)>,
+}
+
+/// A key's use is written at most this often: `apikey list` says when a key was last used to within
+/// this (exactly, when it asks the server that saw it).
+const KEY_USE_FLUSH: Duration = Duration::from_secs(3600);
+
+impl KeyUse {
+    fn due(&self) -> bool {
+        match self.flushed {
+            None => true,
+            Some((at, when)) => self.seen > at && when.elapsed() >= KEY_USE_FLUSH,
+        }
+    }
+}
+
+impl State {
+    /// A service key authenticated: note it, and wake the flusher if its use is due to be written.
+    fn key_used(&self, k: &auth::OrgKey) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        let mut uses = self.key_uses.lock().unwrap();
+        let u = uses.entry(k.sha256.clone()).or_insert_with(|| KeyUse {
+            org: k.org.clone(),
+            name: k.name.clone(),
+            seen: 0,
+            flushed: None,
+        });
+        u.seen = u.seen.max(now);
+        if u.due() {
+            self.key_use_due.notify_one();
+        }
+    }
+
+    /// When each key was last used: the usage table, overlaid with what this server saw since.
+    async fn key_usage(&self, store: &Store) -> HashMap<String, i64> {
+        let mut usage = store.key_usage().await.unwrap_or_else(|e| {
+            eprintln!("key usage unavailable: {e:#}");
+            HashMap::new()
+        });
+        for (sha, u) in self.key_uses.lock().unwrap().iter() {
+            let e = usage.entry(sha.clone()).or_default();
+            *e = (*e).max(u.seen);
+        }
+        usage
+    }
+}
+
+/// Write keys' due uses to the usage table, all of them in one append, whenever [`State::key_used`] says
+/// one is due. A failed write is retried a minute later.
+async fn flush_key_uses(state: Arc<State>) {
+    loop {
+        state.key_use_due.notified().await;
+        let due: Vec<(String, String, String, i64)> = {
+            let mut uses = state.key_uses.lock().unwrap();
+            uses.iter_mut()
+                .filter(|(_, u)| u.due())
+                .map(|(sha, u)| {
+                    u.flushed = Some((u.seen, std::time::Instant::now()));
+                    (sha.clone(), u.org.clone(), u.name.clone(), u.seen)
+                })
+                .collect()
+        };
+        let store = state.store.read().unwrap().clone();
+        if let Err(e) = store.append_key_usage(&due).await {
+            eprintln!("key usage not recorded (retrying in a minute): {e:#}");
+            {
+                let mut uses = state.key_uses.lock().unwrap();
+                for (sha, ..) in &due {
+                    if let Some(u) = uses.get_mut(sha) {
+                        u.flushed = None;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            state.key_use_due.notify_one();
+        }
+    }
 }
 
 impl State {
@@ -96,6 +189,8 @@ impl State {
 struct DirectoryAuth {
     providers: Vec<auth::OrgProvider>,
     keys: Vec<auth::OrgKey>,
+    /// sha256 of keys revoked from the directory: a file key among them stays refused.
+    retired: std::collections::BTreeSet<String>,
 }
 
 /// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
@@ -238,6 +333,8 @@ pub async fn serve_with(
         secret_key,
         secret_env: options.secret_env,
         audit: audit::Recorder::new(),
+        key_uses: Default::default(),
+        key_use_due: Default::default(),
     });
     // Audit events are written in batches, never per request.
     let writer = state.clone();
@@ -245,6 +342,16 @@ pub async fn serve_with(
         options.audit_flush.unwrap_or_else(audit::flush_interval),
         move || writer.store.read().unwrap().clone(),
     ));
+    if let Some(auth) = state.token_auth() {
+        let (keys, admins) = auth.key_counts();
+        if keys > admins {
+            eprintln!(
+                "deprecated: {} API keys come from a keys file (MEMSTORE_API_KEYS); move them into the directory with `memstore apikey import --org <org> --from <file>` (admin keys stay in the file)",
+                keys - admins
+            );
+        }
+    }
+    tokio::spawn(flush_key_uses(state.clone()));
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -416,8 +523,43 @@ async fn request_principal(
         Identity::Token(auth) => {
             // Orgs' own providers and keys live in the directory: read it only for a token that may be
             // theirs. A key the deployment's own keys don't know may be an org's.
-            let c = if token.starts_with(auth::KEY_PREFIX) && auth.key_caller(token).is_none() {
-                auth::org_key_caller(token, &directory_auth(state).await?.keys)?
+            // The directory is where keys live. A file key it imported, checked against the file key
+            // itself, is the directory's key from then on, even where a keys file still lists it, and
+            // once revoked there stays revoked. No other directory key ever takes a file key's place,
+            // whatever hash it was given; an admin file key is the file's alone.
+            let file_key = match token.starts_with(auth::KEY_PREFIX) {
+                true => Some(auth.key_caller(token)),
+                false => None,
+            };
+            // Set when the request runs as a (non-admin) file key: the sha256 it proves holding.
+            let mut as_file_key = None;
+            let c = if let Some(file_key) = file_key
+                && file_key.as_ref().is_none_or(|k| !k.admin)
+            {
+                let d = directory_auth(state).await?;
+                match file_key {
+                    Some(f) => {
+                        let mine: Vec<auth::OrgKey> = d
+                            .keys
+                            .iter()
+                            .filter(|k| k.replaces_file_key && k.sha256 == f.sha256)
+                            .cloned()
+                            .collect();
+                        if mine.is_empty() {
+                            anyhow::ensure!(
+                                !d.retired.contains(&f.sha256),
+                                "api key {} was revoked from the directory",
+                                f.id
+                            );
+                            as_file_key = Some(f.sha256.clone());
+                            auth.authenticate(token).await?
+                        } else {
+                            // Expired or not, the imported key decides: never its file twin.
+                            auth::org_key_caller(token, &mine)?
+                        }
+                    }
+                    None => auth::org_key_caller(token, &d.keys)?,
+                }
             } else {
                 let providers = if auth.wants_org_providers(token) {
                     directory_auth(state).await?.providers
@@ -427,12 +569,16 @@ async fn request_principal(
                 auth.authenticate_any(token, &providers).await?
             };
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
+            if let Some(k) = &c.key {
+                state.key_used(k);
+            }
             let via = SignIn {
                 person: c.person,
                 orgs: c.orgs,
                 groups: c.idp_groups,
                 verified_email: c.email_verified,
                 key: c.key,
+                file_key: as_file_key,
             };
             let who = if c.person || via.key.is_some() {
                 // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
@@ -483,6 +629,7 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
                 role: k.role,
                 expires_at: k.expires_at,
                 sha256: k.sha256.clone(),
+                replaces_file_key: k.verified_import,
             })
         })
         .collect();
@@ -498,7 +645,11 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
             })
         })
         .collect();
-    let d = DirectoryAuth { providers, keys };
+    let d = DirectoryAuth {
+        providers,
+        keys,
+        retired: dir.retired_keys,
+    };
     *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
     Ok(d)
 }
@@ -628,6 +779,8 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
 pub struct Check {
     pub what: String,
     pub ok: bool,
+    /// Works, but should change (it doesn't fail the check).
+    pub warn: bool,
     pub detail: String,
 }
 
@@ -636,10 +789,13 @@ pub struct Check {
 /// user is refused.
 pub async fn identity_check() -> Vec<Check> {
     let mut out = Vec::new();
+    // Non-admin keys in a keys file: they belong in the directory now.
+    let mut file_keys: Option<String> = None;
     let mut check = |what: &str, r: Result<String>| {
         out.push(Check {
             what: what.to_string(),
             ok: r.is_ok(),
+            warn: false,
             detail: r.unwrap_or_else(|e| format!("{e:#}")),
         });
     };
@@ -723,6 +879,12 @@ pub async fn identity_check() -> Vec<Check> {
                 Err(e) => check("token auth", Err(e)),
                 Ok(auth) => {
                     let (keys, admins) = auth.key_counts();
+                    if let Some(p) = var("MEMSTORE_API_KEYS").filter(|_| keys > admins) {
+                        file_keys = Some(format!(
+                            "{p} holds {} non-admin keys: keys files are deprecated, move them into the directory with `memstore apikey import --org <org> --from {p}`",
+                            keys - admins
+                        ));
+                    }
                     check(
                         "MEMSTORE_API_KEYS",
                         match var("MEMSTORE_API_KEYS") {
@@ -778,6 +940,14 @@ pub async fn identity_check() -> Vec<Check> {
         ),
     }
     }
+    if let Some(detail) = file_keys {
+        out.push(Check {
+            what: "file keys".into(),
+            ok: true,
+            warn: true,
+            detail,
+        });
+    }
     out.extend(secrets_check().await);
     out
 }
@@ -792,6 +962,7 @@ async fn secrets_check() -> Vec<Check> {
         out.push(Check {
             what: KEY_ENV.into(),
             ok: key.is_ok(),
+            warn: false,
             detail: match &key {
                 Ok(_) => "set: orgs' client secrets are sealed with it".into(),
                 Err(e) => format!("{e:#}"),
@@ -814,6 +985,7 @@ async fn secrets_check() -> Vec<Check> {
         Err(e) => out.push(Check {
             what: "directory".into(),
             ok: false,
+            warn: false,
             detail: format!("{e:#}"),
         }),
     }
@@ -852,6 +1024,7 @@ pub fn directory_secrets_check(
         out.push(Check {
             what: format!("{org} client secret"),
             ok: r.is_ok(),
+            warn: false,
             detail: r.unwrap_or_else(|e| format!("{e:#}")),
         });
     }
@@ -1228,9 +1401,11 @@ async fn handle(
         }
         r
     };
-    // Every 401 and 403 goes to the audit log, with the caller (`-`: no credential proved who) and why.
-    let refused = |org: Option<&str>, actor: &str, status: u16, reason: &str| {
-        state.audit.refusal(org, actor, &path, status, reason)
+    // Every 401 and 403 goes to the audit log: the caller (`-`: no credential proved who), the route (never
+    // the caller's text), the status and a reason code. An org's only when the caller belongs to it.
+    let route = audit::route(&path);
+    let refused = |org: Option<&str>, actor: &str, status: u16, why: audit::Reason| {
+        state.audit.refusal(org, actor, route, status, why)
     };
     // DNS-rebinding guard (MCP spec): browsers send Origin, MCP clients and Snowflake/BigQuery
     // don't. Refuse any Origin that isn't explicitly allowed.
@@ -1244,9 +1419,7 @@ async fn handle(
             .split(',')
             .any(|a| !a.is_empty() && a.trim() == origin)
         {
-            state
-                .audit
-                .refusal(sel_org.as_deref(), "-", &path, 403, "origin not allowed");
+            refused(None, "-", 403, audit::Reason::Origin);
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": "origin not allowed"}),
@@ -1357,7 +1530,7 @@ async fn handle(
     if acl_feed {
         if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
-            refused(sel_org.as_deref(), "-", 401, &e.to_string());
+            refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
             return Ok(reply(
                 StatusCode::UNAUTHORIZED,
                 json!({"error": "unauthorized"}),
@@ -1383,7 +1556,7 @@ async fn handle(
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
                     None => {
                         eprintln!("team csv refused: {e:#}");
-                        refused(sel_org.as_deref(), "-", 401, &e.to_string());
+                        refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                         reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                     }
                 },
@@ -1396,7 +1569,7 @@ async fn handle(
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => {
                     eprintln!("closure refused: {e:#}");
-                    refused(sel_org.as_deref(), "-", 401, &e.to_string());
+                    refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                     reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
                 }
             },
@@ -1420,7 +1593,7 @@ async fn handle(
             .and_then(|v| v["sessionUser"].as_str().map(String::from));
         let Some(source) = source else {
             eprintln!("refused {path} (header user {user}): no caller credential");
-            refused(sel_org.as_deref(), "-", 401, "no caller credential");
+            refused(None, "-", 401, audit::Reason::NoCredential);
             return Ok(unauthorized("unauthorized"));
         };
         match request_principal(
@@ -1434,7 +1607,7 @@ async fn handle(
             Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
-                refused(sel_org.as_deref(), "-", 401, &e.to_string());
+                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                 return Ok(unauthorized("unauthorized"));
             }
         }
@@ -1445,16 +1618,18 @@ async fn handle(
     };
     if admin {
         let who = who.expect("public port");
-        // An `/admin` request is about the org it names (else the one selected).
-        let named = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| v["org"].as_str().map(String::from));
+        // An `/admin` request is about the org it names (else the one selected): the audit's only if the
+        // caller belongs to it.
+        let req = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        let named = req["org"].as_str().map(String::from);
         let org = named.as_deref().or(sel_org.as_deref());
         return Ok(
             match directory_change(&state, &who, &via, superuser, &body).await {
                 Ok(v) => {
-                    if via.person {
-                        state.audit.signin(org, who.user(), &provider_of(&via));
+                    if via.person
+                        && let Some(o) = member_org(&state, Some(&who), &via, org).await
+                    {
+                        state.audit.signin(Some(&o), who.user(), provider_of(&via));
                     }
                     reply(StatusCode::OK, v)
                 }
@@ -1462,7 +1637,17 @@ async fn handle(
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
                         Some(r) => {
-                            refused(org, who.user(), 403, &r.0);
+                            let why = if via.key.is_some()
+                                || (via.file_key.is_some() && req["op"] == "audit")
+                            {
+                                audit::Reason::ServiceKeyAdmin
+                            } else if req["op"] == "audit" {
+                                audit::Reason::AuditDenied
+                            } else {
+                                audit::Reason::AdminDenied
+                            };
+                            let mine = member_org(&state, Some(&who), &via, org).await;
+                            refused(mine.as_deref(), who.user(), 403, why);
                             reply(StatusCode::FORBIDDEN, json!({"error": r.0}))
                         }
                         None => reply(
@@ -1479,15 +1664,13 @@ async fn handle(
         None => Ok(state.scope.clone()),
         Some(w) => select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await,
     };
-    // A refusal here is the selected org's (else the key's own).
-    let key_org = via.key.as_ref().map(|k| k.org.clone());
-    let refused_org = sel_org.as_deref().or(key_org.as_deref());
+    // The directory resolved the scope, so a person is a member of its org.
     if let (Some(w), Ok(s)) = (&who, &scope)
         && via.person
     {
         state
             .audit
-            .signin(s.org_name(), w.user(), &provider_of(&via));
+            .signin(s.org_name(), w.user(), provider_of(&via));
     }
     if me {
         let who = who.expect("public port");
@@ -1526,8 +1709,14 @@ async fn handle(
         Ok(s) => s,
         Err(e) => {
             eprintln!("refused {path} for {user}: {e:#}");
+            let why = if e.to_string().contains("own identity provider") {
+                audit::Reason::ProviderRequired
+            } else {
+                audit::Reason::NotMember
+            };
+            let mine = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
             let who = who.as_ref().map_or("-", |w| w.user());
-            refused(refused_org, who, 403, &e.to_string());
+            refused(mine.as_deref(), who, 403, why);
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": e.to_string()}),
@@ -1550,16 +1739,13 @@ async fn handle(
         } else {
             Writes::No
         };
-        if let Some(k) = &via.key {
-            if let Some((tool, write)) = tool_call(&body) {
-                if (write && via.may_write() && writes != Writes::No) || (!write && via.may_read())
-                {
-                    let path = format!("/mcp {tool}");
-                    state
-                        .audit
-                        .key_use(&k.org, &k.user(), &scope.to_string(), &path, write);
-                }
-            }
+        if let Some((org, key)) = key_caller(&state, &via, &scope)
+            && let Some((path, write)) = tool_call(&body)
+            && ((write && via.may_write() && writes != Writes::No) || (!write && via.may_read()))
+        {
+            state
+                .audit
+                .key_use(&org, &key, &scope.to_string(), path, write);
         }
         return Ok(
             match mcp(&state, &scope, &who, (writes, &via), &body).await {
@@ -1572,21 +1758,17 @@ async fn handle(
     if !via.may_read() {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key");
-        refused(
-            refused_org,
-            who,
-            403,
-            "an ingest key: it writes memory, it doesn't read it",
-        );
+        let mine = via.key.as_ref().map(|k| k.org.clone());
+        refused(mine.as_deref(), who, 403, audit::Reason::IngestRead);
         return Ok(reply(
             StatusCode::FORBIDDEN,
             json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
         ));
     }
-    if let Some(k) = &via.key {
+    if let Some((org, key)) = key_caller(&state, &via, &scope) {
         state
             .audit
-            .key_use(&k.org, &k.user(), &scope.to_string(), &path, false);
+            .key_use(&org, &key, &scope.to_string(), route, false);
     }
     let t0 = std::time::Instant::now();
     Ok(
@@ -1710,35 +1892,56 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
 }
 
 /// How a person signed in, for the audit log.
-fn provider_of(via: &SignIn) -> String {
-    match &via.orgs {
-        Some(orgs) => format!(
-            "through {}'s identity provider",
-            orgs.iter().cloned().collect::<Vec<_>>().join(", ")
-        ),
-        None => "through the server's identity provider".into(),
+fn provider_of(via: &SignIn) -> audit::Provider {
+    match via.orgs {
+        Some(_) => audit::Provider::Org,
+        None => audit::Provider::Server,
     }
 }
 
-/// The MCP tool a request calls, and whether it writes. A tool this server doesn't offer is `other`, so
-/// the audit log never holds a caller's own text.
+/// The org a refusal (or an `/admin` sign-in) is recorded under: a key's own org; else `org`, if the
+/// caller is authenticated as belonging to it (a member, or signed in through its provider). Anyone
+/// else's goes under no org, so nobody writes into an org's audit from outside it.
+async fn member_org(
+    state: &State,
+    who: Option<&Principal>,
+    via: &SignIn,
+    org: Option<&str>,
+) -> Option<String> {
+    if let Some(k) = &via.key {
+        return Some(k.org.clone());
+    }
+    let (who, org) = (who?, org?);
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store)
+        .await
+        .ok()?;
+    dir.access(who.user(), via)
+        .contains_key(org)
+        .then(|| org.to_string())
+}
+
+/// A service key's org and audit id: a directory key (imported file keys included) is `key:<org>/<name>`
+/// in its org; a file key not in the directory is `file:<id>`, in the org of the memory it read.
+fn key_caller(state: &State, via: &SignIn, scope: &Scope) -> Option<(String, String)> {
+    if let Some(k) = &via.key {
+        return Some((k.org.clone(), k.user()));
+    }
+    let sha = via.file_key.as_deref()?;
+    let id = state.token_auth()?.file_key(sha)?.id;
+    Some((scope.org_name()?.to_string(), format!("file:{id}")))
+}
+
+/// The MCP tool call a request makes: the path it is recorded under (a tool the server doesn't offer is
+/// `/mcp other`, so the audit never holds a caller's text), and whether it writes.
 fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
-    const TOOLS: [&str; 6] = [
-        "query_memory",
-        "get_entity",
-        "search_memory",
-        "get_episode",
-        "ask_memory",
-        "remember_memory",
-    ];
     let c: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     // Only a call with an id is answered (see `mcp`): a notification runs nothing.
     if c["method"] != "tools/call" || c.get("id").is_none() {
         return None;
     }
-    let name = c["params"]["name"].as_str().unwrap_or_default();
-    let tool = TOOLS.into_iter().find(|t| *t == name).unwrap_or("other");
-    Some((tool, tool == "remember_memory"))
+    let path = audit::mcp_path(c["params"]["name"].as_str().unwrap_or_default());
+    Some((path, path == "/mcp remember_memory"))
 }
 
 /// Whether a caller's memory is the directory's to decide (else they read the served scope).
@@ -1831,7 +2034,9 @@ async fn directory_change(
     }
     if req["op"] == "show" {
         // An admin key sees every org; a person sees the orgs they belong to.
-        let dir = Directory::load(&store).await?;
+        let dir = Directory::load(&store)
+            .await?
+            .with_usage(&state.key_usage(&store).await);
         let access = dir.access(who.user(), via);
         let mine = |o: &str| superuser || access.contains_key(o);
         return Ok(match req["org"].as_str() {
@@ -1842,8 +2047,21 @@ async fn directory_change(
             }
         });
     }
+    // A key's hash is computed here from the key, never taken from the client (see `Change::CreateKey`).
+    if req["op"] == "create_key" && req.get("sha256").is_some() {
+        let msg = "a new key's hash is computed by the server: send the key itself (`memstore apikey create`)";
+        return Err(Refused(msg.into()).into());
+    }
     if req["op"] == "audit" {
-        // An org's audit: its admins (signed in so they count there) and the operator, no one else.
+        // An org's audit: its admins (signed in so they count there) and the operator, no one else. A file
+        // key is a service key too, whoever it acts as.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't read the org's audit",
+                who.user()
+            ))
+            .into());
+        }
         let org = req["org"].as_str().unwrap_or_default();
         crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
         let dir = Directory::load(&store).await?;
@@ -1865,21 +2083,47 @@ async fn directory_change(
             None => None,
             Some(k) => Some(audit::Kind::parse(k).map_err(|e| Refused(e.to_string()))?),
         };
-        // This server's own buffered events first, so the view is current here.
+        // This server writes its buffer (at most every few seconds); what is still buffered shows too.
         let mut warnings = vec![];
-        if let Err(e) = state.audit.flush(&store).await {
+        if let Err(e) = state.audit.flush_for_read(&store).await {
             eprintln!("audit: events not written yet (kept, retried): {e:#}");
+        }
+        if state.audit.failing() {
             warnings
                 .push("this server's latest events aren't written yet (kept, retried)".to_string());
         }
         let since = chrono::Utc::now().timestamp_micros() - since_secs.saturating_mul(1_000_000);
-        let (events, more) = audit::collect(&store, org, since, kind).await?;
+        let buffered = state.audit.buffered();
+        let (events, more) = audit::collect(&store, org, since, kind, buffered).await?;
         warnings.extend(more);
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
     let mut change: Change = serde_json::from_value(req.clone())
         .map_err(|e| Refused(format!("not a directory change: {e}")))?;
+    // `apikey import --self`: the file key this request is made with, as this server holds it.
+    if let Change::ImportKeys {
+        keys,
+        self_import: true,
+        ..
+    } = &mut change
+    {
+        let held = via
+            .file_key
+            .as_deref()
+            .and_then(|sha| state.token_auth()?.file_key(sha));
+        let Some(h) = held else {
+            let msg = "--self imports the file key the request is made with: sign in with it (memstore auth login --api-key …)";
+            return Err(Refused(msg.into()).into());
+        };
+        *keys = vec![crate::people::directory::FileKey {
+            id: h.id,
+            sha256: h.sha256,
+            user: h.user,
+            groups: h.groups,
+            admin: h.admin,
+        }];
+    }
     // A provider's client secret is sealed here, before anything is planned or stored: the directory
     // never holds it in plain text.
     crate::people::directory::seal_secrets(&mut change, state.secret_key.as_ref())?;
@@ -1891,10 +2135,40 @@ async fn directory_change(
         let msg = format!("the client secret is env:{n}, but {n} is not set on this server");
         return Err(Refused(msg).into());
     }
+    // An imported row must be the key this server holds under that sha256, if it holds one: nobody can
+    // pass off an operator's file key (an admin key above all) as a lesser one and so take it over.
+    let mut vouched = std::collections::BTreeSet::new();
+    // One key, one caller: a new key may not be one of this server's file keys.
+    if let (Change::CreateKey { key, .. }, Some(auth)) = (&change, state.token_auth())
+        && auth.file_key(&key.sha256()).is_some()
+    {
+        return Err(Refused("that key is already in use".into()).into());
+    }
+    if let (Change::ImportKeys { keys, .. }, Some(auth)) = (&change, state.token_auth()) {
+        use crate::people::directory::user_id;
+        for k in keys {
+            if let Some(held) = auth.file_key(&k.sha256) {
+                let same = held.id == k.id
+                    && user_id(&held.user) == user_id(&k.user)
+                    && held.groups == k.groups
+                    && held.admin == k.admin;
+                if !same {
+                    let msg = format!(
+                        "file key {} is not the key this server holds with that sha256 (that is {}, acting as {})",
+                        k.id, held.id, held.user
+                    );
+                    return Err(Refused(msg).into());
+                }
+                vouched.insert(k.sha256.to_ascii_lowercase());
+            }
+        }
+    }
     let actor = Actor {
         user: who.user().to_string(),
         superuser,
         via: via.clone(),
+        owner: false,
+        vouched_keys: vouched,
     };
     let dry_run = req["dry_run"] == true;
     if let (Change::SetProvider { provider, .. }, Some(auth)) = (&change, state.token_auth()) {

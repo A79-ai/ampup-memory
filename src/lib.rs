@@ -60,6 +60,9 @@ const CLOSURES: &str = "fact_closures";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
 const DIRECTORY: &str = "directory";
+/// When service keys were last used (`memory_system.key_usage`): one row per key per flush, written by
+/// servers at most once per key per hour, kept apart from the directory so its log stays small.
+const KEY_USAGE: &str = "key_usage";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
 ///
@@ -1899,6 +1902,55 @@ impl Store {
         Ok(())
     }
 
+    /// When each service key was last used, by its sha256: µs since the epoch, the latest of the
+    /// usage rows servers flushed. Empty before the first.
+    pub async fn key_usage(&self) -> Result<HashMap<String, i64>> {
+        let batches = self.side_rows(SYSTEM_NS, KEY_USAGE).await?;
+        let mut out: HashMap<String, i64> = HashMap::new();
+        for b in batches.iter() {
+            let (sha, at) = (strings(b, "sha256"), timestamps(b, "used_at"));
+            for i in 0..b.num_rows() {
+                let at = at[i].unwrap_or_default();
+                let e = out.entry(sha[i].clone()).or_default();
+                *e = (*e).max(at);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record that keys were used: `(sha256, org, name, µs since the epoch)`, one append for all.
+    pub async fn append_key_usage(&self, uses: &[(String, String, String, i64)]) -> Result<()> {
+        if uses.is_empty() {
+            return Ok(());
+        }
+        self.ensure_table(SYSTEM_NS, KEY_USAGE, key_usage_schema()?)
+            .await?;
+        self.no_side_table
+            .lock()
+            .unwrap()
+            .remove(&format!("{SYSTEM_NS}.{KEY_USAGE}"));
+        let col = |f: &dyn Fn(&(String, String, String, i64)) -> &str| -> ArrayRef {
+            Arc::new(StringArray::from(
+                uses.iter().map(|u| Some(f(u))).collect::<Vec<_>>(),
+            ))
+        };
+        let table = self.table(SYSTEM_NS, KEY_USAGE).await?;
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("sha256", col(&|u| u.0.as_str())),
+                ("org", col(&|u| u.1.as_str())),
+                ("name", col(&|u| u.2.as_str())),
+                ("used_at", ts(uses.iter().map(|u| Some(u.3)))),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(SYSTEM_NS, KEY_USAGE);
+        Ok(())
+    }
+
     pub async fn acl_roles(&self, scope: &Scope) -> Result<Vec<String>> {
         let vis = self.visibility(scope, MAIN).await?;
         let roles: BTreeSet<String> = vis
@@ -2725,6 +2777,15 @@ fn closures_schema() -> Result<Schema> {
         ("valid_to", true, PrimitiveType::Timestamptz),
         ("episode_id", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn key_usage_schema() -> Result<Schema> {
+    schema(&[
+        ("sha256", true, PrimitiveType::String),
+        ("org", true, PrimitiveType::String),
+        ("name", true, PrimitiveType::String),
+        ("used_at", true, PrimitiveType::Timestamptz),
     ])
 }
 

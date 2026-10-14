@@ -1,13 +1,19 @@
 //! The audit log, end to end: a real `memstore serve` over HTTP on a local catalog, a stand-in identity
 //! provider, and the `memstore` binary.
 //!
-//! An org admin makes changes, a person signs in, a service key reads, and outsiders are refused; then
-//! `memstore audit --org` shows each of those with its actor and time, to the org's admins (and the
-//! operator) only. A member, a key and another org's admin are refused it, another org's admin sees none
-//! of this org's events in their own, and nothing in the audit is a token, a key, a key's hash or memory.
+//! An org admin makes changes, a person signs in, service keys (directory keys, an imported file key, a
+//! file key) read, and callers are refused; then `memstore audit --org` shows each of those with its actor
+//! and time, to the org's admins (and the operator) only. A member, a key, a file key acting as an admin
+//! and another org's admin are refused it; another org's admin sees none of this org's events.
+//!
+//! An event is an org's only if its caller belongs to the org: an outsider probing the org, or an anonymous
+//! caller naming it, leaves nothing in its audit (it is recorded under no org). Nothing a caller types is
+//! stored (only route templates, known tools and reason codes), names are shown escaped, and nothing in
+//! the audit is a token, a key, a key's hash or memory.
 //!
 //! Sign-ins, refusals and key use are buffered and written in batches: nothing is written per request,
-//! what is buffered is written on shutdown, and a write that fails never fails a request.
+//! an audit read writes at most every few seconds (and shows the buffer in between), what is buffered is
+//! written on shutdown, and a write that fails never fails a request.
 
 use std::path::Path;
 use std::process::Command;
@@ -109,8 +115,17 @@ struct Server {
     done: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
-/// A server on a fresh local catalog: the operator's admin key, people from `issuer`, audit events
-/// written every `flush`, and stopped by `shutdown`.
+/// Two of the operator's keys file rows (non-admin, deprecated by the directory): Hal's CI key, which the
+/// operator imports into acme, and a key acting as Ivy, an acme admin, that stays in the file.
+const HAL_FILE_KEY: &str = "msk_hal_ci_file_key_for_audit_0001";
+const IVY_FILE_KEY: &str = "msk_ivy_file_key_for_audit_0002";
+
+fn sha(k: &str) -> String {
+    auth::hex(&sha2::Sha256::digest(k.as_bytes()))
+}
+
+/// A server on a fresh local catalog: the operator's admin key and two file keys, people from `issuer`,
+/// audit events written every `flush`, and stopped by `shutdown`.
 async fn start(
     dir: &Path,
     issuer: &str,
@@ -132,8 +147,11 @@ async fn serve_on(
     flush: Duration,
     shutdown: Option<Arc<tokio::sync::Notify>>,
 ) -> Server {
-    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
-                       "user": "svc:platform", "admin": true}]);
+    let keys = json!([
+        {"id": "platform", "sha256": sha(ADMIN_KEY), "user": "svc:platform", "admin": true},
+        {"id": "Hal-CI", "sha256": sha(HAL_FILE_KEY), "user": "hal@acme.com"},
+        {"id": "Ivy-CI", "sha256": sha(IVY_FILE_KEY), "user": "ivy@acme.com"},
+    ]);
     let auth = TokenAuth::new(Some(&keys.to_string()), None)
         .unwrap()
         .allow_local_issuers()
@@ -190,13 +208,11 @@ async fn admin(server: &str, bearer: &str, change: Value) {
     assert_eq!(status, 200, "{change}: {body}");
 }
 
-/// A key for `org`, and the change that creates it.
+/// A key for `org`, its sha256, and the change that creates it (the server hashes the key it is sent).
 fn new_key(org: &str, name: &str, role: &str) -> (String, String, Value) {
     let k = format!("msk_{}{}", uuid::Uuid::new_v4().simple(), name);
-    let sha = auth::hex(&sha2::Sha256::digest(k.as_bytes()));
-    let change =
-        json!({"op": "create_key", "org": org, "name": name, "role": role, "sha256": sha.clone()});
-    (k, sha, change)
+    let change = json!({"op": "create_key", "org": org, "name": name, "role": role, "key": k});
+    (k.clone(), sha(&k), change)
 }
 
 /// `/search` for `text` as `bearer`, selecting `sel` (`?org=acme`).
@@ -215,6 +231,13 @@ async fn audit_http(server: &str, bearer: &str, req: Value) -> (u16, Value) {
     (status, serde_json::from_str(&body).unwrap_or(Value::Null))
 }
 
+/// acme's audit as its operator sees it, over HTTP.
+async fn acme_events(server: &str) -> Vec<Value> {
+    let (status, v) = audit_http(server, ADMIN_KEY, json!({"op": "audit", "org": "acme"})).await;
+    assert_eq!(status, 200, "{v}");
+    v["events"].as_array().unwrap().clone()
+}
+
 /// Runs the binary with its own config dir (sign-ins live there).
 fn memstore(home: &Path, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_memstore"))
@@ -229,6 +252,29 @@ fn memstore(home: &Path, args: &[&str]) -> (bool, String, String) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// A config dir signed in to `url` as `user` with their ID token, pointed at org acme.
+fn signed_in(url: &str, issuer: &str, user: &str, token: &str) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let (ok, _, err) = memstore(
+        home.path(),
+        &[
+            "config",
+            "set-context",
+            "acme",
+            "--server",
+            url,
+            "--org",
+            "acme",
+            "--use",
+        ],
+    );
+    assert!(ok, "{err}");
+    let creds = json!({url: {"user": user, "issuer": issuer, "id_token": token,
+                             "expires_at": now_secs() + 3600}});
+    std::fs::write(home.path().join("credentials.json"), creds.to_string()).unwrap();
+    home
 }
 
 /// The events of one kind (by actor, when given).
@@ -252,27 +298,40 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
         id_token(&issuer, "gary@globex.com"),
     );
 
-    // The operator creates two orgs; acme's admin invites a member and creates a key.
-    admin(
-        url,
-        ADMIN_KEY,
-        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
-    )
-    .await;
-    admin(
-        url,
-        ADMIN_KEY,
-        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
-    )
-    .await;
+    // The operator creates two orgs; acme's admin invites people and creates a key; the operator imports
+    // Hal's file key into acme.
+    for (org, admin_user) in [("acme", "alice@acme.com"), ("globex", "gary@globex.com")] {
+        admin(
+            url,
+            ADMIN_KEY,
+            json!({"op": "create_org", "org": org, "admin": admin_user}),
+        )
+        .await;
+    }
     admin(
         url,
         &alice,
-        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}]}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"}, {"user": "hal@acme.com"}, {"user": "ivy@acme.com", "role": "admin"}]}),
+    )
+    .await;
+    // A name with a newline and a forged line in it, from an admin: shown escaped, never as a line.
+    admin(
+        url,
+        &alice,
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "xmallory@acme.com\n2001-01-01T00:00:00Z  change   svc:platform  xforged"}]}),
     )
     .await;
     let (dash, dash_sha, create) = new_key("acme", "dash", "reader");
     admin(url, &alice, create).await;
+    admin(
+        url,
+        ADMIN_KEY,
+        json!({"op": "import_keys", "org": "acme", "role": "reader",
+               "keys": [{"id": "Hal-CI", "sha256": sha(HAL_FILE_KEY), "user": "hal@acme.com"}]}),
+    )
+    .await;
     // A memory in acme, which the audit must never repeat.
     let ep = Episode::new("note", b"xsecretmemo owner note", &["*"]);
     let f = Fact::new("deal:xsecretmemo", "owner", "xsecretmemo").from_episodes(&[&ep]);
@@ -280,64 +339,84 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
     s.store.ensure_scope(&acme).await.unwrap();
     s.store.commit(&acme, "test", &[ep], &[f]).await.unwrap();
 
-    // Bob signs in (twice in the hour: one sign-in), the key reads, outsiders are refused.
+    // Bob signs in (twice in the hour: one sign-in), the keys read.
     for _ in 0..2 {
         let (status, body) = search(url, "?org=acme", Some(&bob), "xsecretmemo").await;
         assert_eq!(status, 200, "{body}");
-    }
-    for _ in 0..2 {
         let (status, body) = search(url, "", Some(&dash), "xsecretquery").await;
         assert_eq!(status, 200, "{body}");
     }
-    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": "search_memory", "arguments": {"query": "xsecretquery"}}});
-    let (status, body) = post(&format!("{url}/mcp"), Some(&dash), &call).await;
+    let (status, body) = search(url, "", Some(HAL_FILE_KEY), "xsecretquery").await;
+    assert_eq!(status, 200, "the imported file key: {body}");
+    let (status, body) = search(url, "?org=acme", Some(IVY_FILE_KEY), "xsecretquery").await;
+    assert_eq!(status, 200, "the file key: {body}");
+    let call = |tool: &str| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": tool, "arguments": {"query": "xsecretquery"}}})
+    };
+    let (status, body) = post(&format!("{url}/mcp"), Some(&dash), &call("search_memory")).await;
     assert_eq!(status, 200, "{body}");
+    // A tool name with a newline in it: recorded as `/mcp other`.
+    let (status, _) = post(
+        &format!("{url}/mcp"),
+        Some(&dash),
+        &call("xinjecttool\n2001-01-01 forged"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Refusals. A member who selects a team she isn't in: acme's. Outsiders and anonymous callers, whatever
+    // org they name: no org's.
+    let (status, _) = search(url, "?org=acme&team=xinjectteam", Some(&bob), "x").await;
+    assert_eq!(status, 403);
     let (status, _) = search(url, "?org=acme", Some(&gary), "xsecretquery").await;
     assert_eq!(status, 403, "gary is not in acme");
+    let (status, _) = post(
+        &format!("{url}/admin"),
+        Some(&gary),
+        &json!({"op": "create_team", "org": "acme", "team": "xinjectteam"}),
+    )
+    .await;
+    assert_eq!(status, 403, "gary may not change acme");
     let (status, _) = search(url, "?org=acme", Some(BOGUS_KEY), "xsecretquery").await;
     assert_eq!(status, 401);
     let (status, _) = search(url, "?org=acme", None, "xsecretquery").await;
     assert_eq!(status, 401);
+    let (status, _) = search(url, "?org=xinjectorg%0Aforged", None, "x").await;
+    assert_eq!(status, 401);
+    let r = CLIENT
+        .post(format!("{url}/xinjectpath?org=acme"))
+        .header("origin", "https://xinjectorigin.example")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "an origin not allowed");
 
     // Nothing was written per request: the events wait in the server's buffer.
-    let fresh = Store::new(s.catalog.clone());
     assert!(
-        fresh.audit_rows().await.unwrap().is_empty(),
+        Store::new(s.catalog.clone())
+            .audit_rows()
+            .await
+            .unwrap()
+            .is_empty(),
         "audit events were written per request"
     );
 
     // Alice reads acme's audit with the CLI, signed in as herself.
-    let home = tempfile::tempdir().unwrap();
-    let (ok, _, err) = memstore(
-        home.path(),
-        &[
-            "config",
-            "set-context",
-            "acme",
-            "--server",
-            url,
-            "--org",
-            "acme",
-            "--use",
-        ],
-    );
-    assert!(ok, "{err}");
-    let creds = json!({url: {"user": "alice@acme.com", "issuer": issuer, "id_token": alice,
-                             "expires_at": now_secs() + 3600}});
-    std::fs::write(home.path().join("credentials.json"), creds.to_string()).unwrap();
+    let home = signed_in(url, &issuer, "alice@acme.com", &alice);
     let (ok, as_json, err) = memstore(home.path(), &["audit", "--org", "acme", "--json"]);
     assert!(ok, "{err}");
     let events: Vec<Value> = as_json
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+    let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
     for e in &events {
         assert_eq!(e["org"], "acme", "{e}");
         assert!(!e["actor"].as_str().unwrap().is_empty(), "{e}");
         let at = chrono::DateTime::parse_from_rfc3339(e["at"].as_str().unwrap()).unwrap();
-        assert!(at > hour_ago - chrono::Duration::hours(1), "{e}");
+        assert!(at > two_hours_ago, "{e}");
     }
     // Changes: who made them, from the directory's own log.
     let changes = of(&events, "change", None);
@@ -356,19 +435,17 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
         "{changes:?}"
     );
     assert!(
-        !changes
-            .iter()
-            .any(|e| e["detail"].as_str().unwrap().contains("globex")),
-        "another org's changes: {changes:?}"
+        said(
+            "svc:platform",
+            "import file key Hal-CI (hal@acme.com) as reader key hal_ci"
+        ),
+        "{changes:?}"
     );
     // Sign-ins: once per person per hour.
+    let bob_in = of(&events, "signin", Some("bob@acme.com"));
+    assert_eq!(bob_in.len(), 1, "{events:?}");
     assert_eq!(
-        of(&events, "signin", Some("bob@acme.com")).len(),
-        1,
-        "{events:?}"
-    );
-    assert_eq!(
-        of(&events, "signin", Some("bob@acme.com"))[0]["detail"],
+        bob_in[0]["detail"],
         "through the server's identity provider"
     );
     assert_eq!(
@@ -376,60 +453,70 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
         1,
         "{events:?}"
     );
-    // Key use: counts per path in the hour.
-    let uses = of(&events, "key", Some("key:acme/dash"));
-    let reads = |path: &str| {
-        uses.iter()
+    // Key use: counts per route in the hour, for directory keys, imported file keys and file keys.
+    let reads = |actor: &str, path: &str| {
+        of(&events, "key", Some(actor))
+            .iter()
             .find(|e| e["path"] == path)
             .map(|e| (e["reads"].as_i64().unwrap(), e["writes"].as_i64().unwrap()))
     };
-    assert_eq!(reads("/search"), Some((2, 0)), "{uses:?}");
-    assert_eq!(reads("/mcp search_memory"), Some((1, 0)), "{uses:?}");
-    assert!(uses.iter().all(|e| e["scope"] == "org:acme"), "{uses:?}");
-    // Refusals: the outsider who selected acme, and the callers no credential proved.
+    assert_eq!(
+        reads("key:acme/dash", "/search"),
+        Some((2, 0)),
+        "{events:?}"
+    );
+    assert_eq!(
+        reads("key:acme/dash", "/mcp search_memory"),
+        Some((1, 0)),
+        "{events:?}"
+    );
+    assert_eq!(
+        reads("key:acme/dash", "/mcp other"),
+        Some((1, 0)),
+        "{events:?}"
+    );
+    assert_eq!(
+        reads("key:acme/hal_ci", "/search"),
+        Some((1, 0)),
+        "{events:?}"
+    );
+    assert_eq!(reads("file:Ivy-CI", "/search"), Some((1, 0)), "{events:?}");
+    // Refusals: only the member's. The outsider's probes and the anonymous ones are no row of acme's.
     let refusals = of(&events, "refusal", None);
-    let gary_refused = of(&events, "refusal", Some("gary@globex.com"));
-    assert_eq!(gary_refused.len(), 1, "{refusals:?}");
-    assert_eq!(gary_refused[0]["status"], 403);
-    assert_eq!(gary_refused[0]["path"], "/search");
-    assert!(
-        gary_refused[0]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("not a member of org acme"),
-        "{refusals:?}"
-    );
-    let anonymous = of(&events, "refusal", Some("-"));
-    assert!(
-        anonymous
-            .iter()
-            .any(|e| e["status"] == 401 && e["detail"] == "unknown api key"),
-        "{refusals:?}"
-    );
-    assert!(
-        anonymous
-            .iter()
-            .any(|e| e["status"] == 401 && e["detail"] == "no caller credential"),
-        "{refusals:?}"
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    let r = refusals[0];
+    assert_eq!(
+        (&r["actor"], &r["status"], &r["path"], &r["reason"]),
+        (
+            &json!("bob@acme.com"),
+            &json!(403),
+            &json!("/search"),
+            &json!("not_member")
+        ),
+        "{r}"
     );
 
-    // The same, as text, and one kind at a time.
+    // As text: one line per event, every field escaped.
     let (ok, text, err) = memstore(home.path(), &["audit", "--org", "acme"]);
     assert!(ok, "{err}");
     for want in [
         "change   alice@acme.com  create reader key dash for acme",
         "signin   bob@acme.com  through the server's identity provider",
         "key      key:acme/dash  /search on org:acme: 2 reads, 0 writes in the hour",
-        "refusal  gary@globex.com  403 /search: gary@globex.com is not a member of org acme",
+        "refusal  bob@acme.com  403 /search: not a member of the org or team selected",
     ] {
         assert!(text.contains(want), "{want:?} not in:\n{text}");
     }
+    assert!(
+        text.lines().all(|l| !l.starts_with("2001-01-01")),
+        "a forged line:\n{text}"
+    );
+    assert!(!text.contains('\t') && !as_json.contains('\t'));
     let (ok, only, err) = memstore(
         home.path(),
         &["audit", "--org", "acme", "--kind", "refusal", "--json"],
     );
     assert!(ok, "{err}");
-    assert!(!only.trim().is_empty());
     for l in only.lines() {
         assert_eq!(
             serde_json::from_str::<Value>(l).unwrap()["kind"],
@@ -437,7 +524,7 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
             "{l}"
         );
     }
-    // `--since` bounds it: nothing but this hour's key use happened in the last 0 seconds.
+    // `since_secs` bounds it: nothing but this hour's key use happened in the last 0 seconds.
     let (status, recent) = audit_http(
         url,
         &alice,
@@ -454,31 +541,49 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
         "{recent}"
     );
 
-    // Refused callers: a member, the org's own key, and another org's admin.
+    // Reads within a few seconds don't make the server write again: a new event shows from the buffer,
+    // and isn't in the table yet.
+    tokio::time::sleep(memstore::audit::FORCED_GAP).await;
+    acme_events(url).await; // writes
+    let (status, _) = search(url, "?org=acme&team=xother", Some(&bob), "x").await;
+    assert_eq!(status, 403);
+    let events = acme_events(url).await; // doesn't
+    let bobs: i64 = of(&events, "refusal", Some("bob@acme.com"))
+        .iter()
+        .map(|e| e["count"].as_i64().unwrap())
+        .sum();
+    assert_eq!(bobs, 2, "the buffered refusal shows: {events:?}");
+    let written = Store::new(s.catalog.clone()).audit_rows().await.unwrap();
+    assert_eq!(
+        written
+            .iter()
+            .filter(|e| e.kind == memstore::audit::Kind::Refusal && e.actor == "bob@acme.com")
+            .map(|e| e.count)
+            .sum::<i64>(),
+        1,
+        "a forced write within 5 seconds of the last"
+    );
+
+    // Refused callers: a member, the org's own key, a file key acting as an acme admin, another org's admin.
     let ask = json!({"op": "audit", "org": "acme"});
-    let (status, body) = audit_http(url, &bob, ask.clone()).await;
-    assert_eq!(status, 403, "a member read the audit: {body}");
-    let (status, body) = audit_http(url, &dash, ask.clone()).await;
-    assert_eq!(status, 403, "a key read the audit: {body}");
-    let (status, body) = audit_http(url, &gary, ask.clone()).await;
-    assert_eq!(status, 403, "another org's admin read the audit: {body}");
+    for (who, bearer) in [
+        ("a member", bob.as_str()),
+        ("a key", dash.as_str()),
+        ("an imported file key", HAL_FILE_KEY),
+        ("a file key acting as an admin", IVY_FILE_KEY),
+        ("another org's admin", gary.as_str()),
+    ] {
+        let (status, body) = audit_http(url, bearer, ask.clone()).await;
+        assert_eq!(status, 403, "{who} read the audit: {body}");
+    }
     let (status, _) = audit_http(url, BOGUS_KEY, ask.clone()).await;
     assert_eq!(status, 401);
-    // The CLI says so too, as bob.
-    let creds = json!({url: {"user": "bob@acme.com", "issuer": issuer, "id_token": bob,
-                             "expires_at": now_secs() + 3600}});
-    let bob_home = tempfile::tempdir().unwrap();
-    let (ok, _, _) = memstore(
-        bob_home.path(),
-        &["config", "set-context", "acme", "--server", url, "--use"],
-    );
-    assert!(ok);
-    std::fs::write(bob_home.path().join("credentials.json"), creds.to_string()).unwrap();
+    let bob_home = signed_in(url, &issuer, "bob@acme.com", &bob);
     let (ok, out, err) = memstore(bob_home.path(), &["audit", "--org", "acme"]);
     assert!(!ok, "bob read the audit: {out}");
     assert!(err.contains("403"), "{err}");
 
-    // Gary's own org's audit holds none of acme's events, not even his refusal there.
+    // Gary's own org's audit holds none of acme's events, and acme's none of his.
     let (status, theirs) = audit_http(url, &gary, json!({"op": "audit", "org": "globex"})).await;
     assert_eq!(status, 200, "{theirs}");
     let theirs_events = theirs["events"].as_array().unwrap();
@@ -493,22 +598,58 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
             "{leak} in globex's audit: {theirs}"
         );
     }
-
-    // Acme's audit now shows each refused audit read, attributed to acme; the operator may read it.
-    let (status, now) = audit_http(url, ADMIN_KEY, ask.clone()).await;
-    assert_eq!(status, 200, "{now}");
-    let events = now["events"].as_array().unwrap().clone();
-    let refused_read = |actor: &str| {
+    tokio::time::sleep(memstore::audit::FORCED_GAP).await;
+    let events = acme_events(url).await;
+    let refused_read = |actor: &str, reason: &str| {
         of(&events, "refusal", Some(actor))
             .iter()
-            .any(|e| e["path"] == "/admin" && e["status"] == 403)
+            .any(|e| e["path"] == "/admin" && e["status"] == 403 && e["reason"] == reason)
     };
-    assert!(refused_read("bob@acme.com"), "{now}");
-    assert!(refused_read("key:acme/dash"), "{now}");
-    assert!(refused_read("gary@globex.com"), "{now}");
+    assert!(refused_read("bob@acme.com", "audit_denied"), "{events:?}");
+    assert!(
+        refused_read("key:acme/dash", "service_key_admin"),
+        "{events:?}"
+    );
+    assert!(
+        refused_read("key:acme/hal_ci", "service_key_admin"),
+        "{events:?}"
+    );
+    assert!(
+        refused_read("ivy@acme.com", "service_key_admin"),
+        "{events:?}"
+    );
+    assert!(
+        of(&events, "refusal", None)
+            .iter()
+            .all(|e| e["actor"] != "gary@globex.com" && e["actor"] != "-"),
+        "an outsider's or anonymous refusal in acme's audit: {events:?}"
+    );
+    // They are recorded, under no org.
+    let rows = Store::new(s.catalog.clone()).audit_rows().await.unwrap();
+    let unowned: Vec<_> = rows
+        .iter()
+        .filter(|e| e.kind == memstore::audit::Kind::Refusal && e.org.is_none())
+        .collect();
+    for actor in ["gary@globex.com", "-"] {
+        assert!(
+            unowned.iter().any(|e| e.actor == actor),
+            "{actor}'s refusals: {rows:?}"
+        );
+    }
+    assert!(
+        rows.iter()
+            .filter(|e| e.kind == memstore::audit::Kind::Refusal)
+            .filter(|e| e.actor == "gary@globex.com" || e.actor == "-")
+            .all(|e| e.org.is_none()),
+        "{rows:?}"
+    );
 
-    // No token, key, key hash or memory anywhere in what the audit shows.
-    let shown = format!("{as_json}{text}{only}{now}{recent}{theirs}{out}{err}");
+    // No token, key, key hash, memory or caller-typed string anywhere in what is shown or stored.
+    let stored = format!("{rows:?}");
+    let shown = format!(
+        "{as_json}{text}{only}{recent}{theirs}{out}{err}{}",
+        json!(events)
+    );
     for secret in [
         dash.as_str(),
         dash_sha.as_str(),
@@ -517,25 +658,35 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
         gary.as_str(),
         ADMIN_KEY,
         BOGUS_KEY,
+        HAL_FILE_KEY,
+        IVY_FILE_KEY,
         "SECRETPLAINTEXT",
         "xsecretmemo",
         "xsecretquery",
     ] {
         assert!(!shown.contains(secret), "{secret} in the audit");
+        assert!(
+            !stored.contains(secret),
+            "{secret} stored in the audit table"
+        );
     }
-    // Nor in what is stored.
-    let rows = format!(
-        "{:?}",
-        Store::new(s.catalog.clone()).audit_rows().await.unwrap()
-    );
-    for secret in [
-        dash.as_str(),
-        dash_sha.as_str(),
-        bob.as_str(),
-        BOGUS_KEY,
-        "xsecretquery",
+    for injected in [
+        "xinjecttool",
+        "xinjectteam",
+        "xinjectorg",
+        "xinjectpath",
+        "xinjectorigin",
+        "forged",
     ] {
-        assert!(!rows.contains(secret), "{secret} stored in the audit table");
+        assert!(
+            !stored.contains(injected),
+            "{injected} stored in the audit table"
+        );
+        // ("forged" is in a member's name, a directory change acme's admin made: shown, escaped.)
+        assert!(
+            injected == "forged" || !shown.contains(injected),
+            "{injected} in the audit"
+        );
     }
 }
 
@@ -562,7 +713,12 @@ async fn audit_events_are_written_on_shutdown_and_a_failing_write_fails_no_reque
     let (key, _, create) = new_key("acme", "ci", "reader");
     admin(&s.url, ADMIN_KEY, create).await;
     for _ in 0..3 {
-        assert_eq!(search(&s.url, "?org=acme", None, "x").await.0, 401);
+        assert_eq!(
+            search(&s.url, "?org=acme&team=nope", Some(&key), "x")
+                .await
+                .0,
+            403
+        );
         assert_eq!(search(&s.url, "", Some(&key), "x").await.0, 200);
     }
     assert!(
@@ -584,8 +740,12 @@ async fn audit_events_are_written_on_shutdown_and_a_failing_write_fails_no_reque
         .find(|e| e.kind == memstore::audit::Kind::Refusal)
         .expect("refusals written on shutdown");
     assert_eq!(
-        (refusal.org.as_deref(), refusal.count),
-        (Some("acme"), 3),
+        (
+            refusal.org.as_deref(),
+            refusal.actor.as_str(),
+            refusal.count
+        ),
+        (Some("acme"), "key:acme/ci", 3),
         "{rows:?}"
     );
     let used = rows
@@ -639,15 +799,21 @@ async fn audit_events_are_written_on_shutdown_and_a_failing_write_fails_no_reque
         assert_eq!(status, 200, "{body}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // The audit still answers, with the changes, and says what isn't written yet.
+    // The audit still answers, with the changes and the events kept in the buffer, and says what isn't
+    // written yet.
     let (status, v) = audit_http(&s.url, &alice, json!({"op": "audit", "org": "acme"})).await;
     assert_eq!(status, 200, "{v}");
+    let events = v["events"].as_array().unwrap();
     assert!(
-        v["events"]
-            .as_array()
-            .unwrap()
+        events
             .iter()
             .any(|e| e["kind"] == "change" && e["detail"] == "create org acme"),
+        "{v}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "key" && e["actor"] == "key:acme/ci"),
         "{v}"
     );
     assert!(
