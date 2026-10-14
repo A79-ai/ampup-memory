@@ -7,6 +7,7 @@ pub mod audit;
 pub mod auth;
 pub mod extract;
 pub mod harness;
+pub mod hook;
 pub mod metrics;
 pub mod offboard;
 pub mod people;
@@ -700,6 +701,8 @@ impl Session {
             .await
     }
 
+    /// Top-`k` facts matching `query` the reader may see, valid at `valid_at` (None = any time),
+    /// ordered by `rank` (see [`search::Rank`]).
     pub async fn search(
         &self,
         store: &Store,
@@ -707,11 +710,24 @@ impl Session {
         query: &str,
         k: usize,
         valid_at: Option<i64>,
+        rank: search::Rank,
     ) -> Result<Vec<search::Hit>> {
-        search::search_with(store, &self.scope, &self.vis, who, query, k, valid_at, None).await
+        search::search_with(
+            store,
+            &self.scope,
+            &self.vis,
+            who,
+            query,
+            k,
+            valid_at,
+            None,
+            rank,
+        )
+        .await
     }
 
     /// [`Session::search`] restricted to facts matching `filter`, applied before ranking.
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_filtered(
         &self,
         store: &Store,
@@ -720,6 +736,7 @@ impl Session {
         k: usize,
         valid_at: Option<i64>,
         filter: &search::Filter,
+        rank: search::Rank,
     ) -> Result<Vec<search::Hit>> {
         search::search_with(
             store,
@@ -730,6 +747,7 @@ impl Session {
             k,
             valid_at,
             Some(filter),
+            rank,
         )
         .await
     }
@@ -2170,12 +2188,19 @@ impl Store {
         }
     }
 
+    /// Whether a table exists: not when its namespace doesn't (a fresh catalog has none of the
+    /// system tables, nor their namespace, and some catalogs answer that with an error).
+    async fn has_table(&self, ident: &TableIdent) -> Result<bool> {
+        Ok(self.catalog.namespace_exists(ident.namespace()).await?
+            && self.catalog.table_exists(ident).await?)
+    }
+
     /// The directory table as it is now; none before the first change.
     async fn directory_table(&self) -> Result<Option<Table>> {
         let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), DIRECTORY.into());
         match with_retries(|| async { Ok(self.catalog.load_table(&ident).await?) }).await {
             Ok(t) => Ok(Some(t)),
-            Err(_) if !self.catalog.table_exists(&ident).await? => Ok(None),
+            Err(_) if !self.has_table(&ident).await? => Ok(None),
             Err(e) => Err(e).context("load table memory_system.directory"),
         }
     }
@@ -2488,7 +2513,7 @@ impl Store {
             NamespaceIdent::new(SYSTEM_NS.into()),
             DIRECTORY_SNAPSHOT.into(),
         );
-        if !self.catalog.table_exists(&ident).await? {
+        if !self.has_table(&ident).await? {
             return Ok(None);
         }
         let table = self.table(SYSTEM_NS, DIRECTORY_SNAPSHOT).await?;
@@ -2742,7 +2767,7 @@ impl Store {
             if checked.is_some_and(|at| at.elapsed() < self.max_staleness) {
                 return Ok(NONE.clone());
             }
-            if !self.catalog.table_exists(&ident).await? {
+            if !self.has_table(&ident).await? {
                 self.no_side_table
                     .lock()
                     .unwrap()
@@ -4170,7 +4195,7 @@ pub fn split_list(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn now_micros() -> i64 {
+pub(crate) fn now_micros() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }
 

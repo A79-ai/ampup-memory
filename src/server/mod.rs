@@ -1199,6 +1199,15 @@ async fn secrets_check() -> Vec<Check> {
     };
     match platform::catalog_from_env().await {
         Ok(c) => out.push(match Store::new(c).check_directory().await {
+            // A fresh catalog: nothing set up an org yet. Keys files' keys serve as they are.
+            Ok(r) if r.snapshot.is_none() && r.events == 0 => Check {
+                what: "directory".into(),
+                ok: true,
+                warn: true,
+                detail: "none yet: no orgs, so no org keys, retired keys or identity providers \
+                         (keys files' keys serve as they are)"
+                    .into(),
+            },
             Ok(r) => Check {
                 what: "directory snapshot".into(),
                 ok: r.problems.is_empty(),
@@ -1252,9 +1261,34 @@ pub fn directory_secrets_check(
     use auth::secret::{ENV_PREFIX, KEY_ENV, Stored, resolve, stored};
     let mut out = Vec::new();
     for (org, o) in &dir.orgs {
-        let Some(s) = o.provider.as_ref().and_then(|p| p.client_secret.as_deref()) else {
+        let Some(p) = o.provider.as_ref() else {
             continue;
         };
+        let Some(s) = p.client_secret.as_deref() else {
+            continue;
+        };
+        use crate::people::directory::ClientType;
+        let kind = match p.client_type {
+            Some(ClientType::Public) => None,
+            None => Some(format!(
+                "the client type isn't declared, and its secret is handed to anyone who asks how to sign \
+                 in: if the CLI's client is an installed app (Google's), run `memstore auth setup --org {org} \
+                 ... --public-client` with the secret; if it is confidential, run it with \
+                 --confidential-client and no --client-secret (or register a public client for the CLI)"
+            )),
+            Some(ClientType::Confidential) => Some(format!(
+                "a confidential client's secret is in the directory (it is never handed out): run \
+                 `memstore auth setup --org {org} ... --confidential-client` without --client-secret"
+            )),
+        };
+        if let Some(detail) = kind {
+            out.push(Check {
+                what: format!("{org} client type"),
+                ok: false,
+                warn: false,
+                detail,
+            });
+        }
         let r = match stored(s) {
             Stored::Plain => Err(anyhow::anyhow!(
                 "stored in plain text in the directory, where anyone who can read the bucket reads it: \
@@ -2405,8 +2439,16 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {
                 if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
+                    use crate::people::directory::ClientType;
+                    // A confidential client's secret is never handed out, however it got into the
+                    // directory (`plan` refuses it). Providers set up before the type was declared keep
+                    // theirs, which `identity check` flags.
+                    let served = p
+                        .client_secret
+                        .as_deref()
+                        .filter(|_| p.client_type != Some(ClientType::Confidential));
                     // The directory holds a reference (env:MEMSTORE_IDP_SECRET_…) or the sealed secret, never the secret.
-                    let secret = p.client_secret.as_deref().and_then(|s| {
+                    let secret = served.and_then(|s| {
                         auth::secret::resolve(o, s, state.secret_key.as_ref(), &|n| {
                             state.secret_var(n)
                         })
@@ -3328,6 +3370,9 @@ so try other spellings when a name finds little. An empty result means nothing y
 that it doesn't exist. Under now and as_of, a newer value of a one-valued attribute replaces the older one, and a value \
 can also end with no replacement (it is then absent under now; find changes reports it as \"ended\", and \
 as_of an earlier date shows it with its valid_to). find changes takes time {\"between\": [from, to]} (a date as to includes that whole day) or \"all\". \
+Text searches rank newer sources and facts a little higher as of the query's time (recency: false ranks by match \
+alone), and a page of passages spreads over kinds of source (diverse: false keeps pure rank order). A passage answer \
+says newest_source (when the newest source you may see occurred, by the answer's as_of): memory reaches no further. \
 Which to use: records, their history, relations and counts come from entities, facts, count and changes; what \
 someone said or wrote (opinions, promises, concerns, exact wording) comes from find passages. A question \
 about a named entity often needs both: find the record, then passages about it. Example: @EXAMPLE@.";
@@ -3404,9 +3449,9 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }),
         json!({
                 "name": "search_memory",
-                "description": "Full-text search over the team memory's facts. Returns the best \
-                    matches with entity, predicate, value, valid_from (microseconds since epoch) \
-                    and the ids of the episodes each fact cites.",
+                "description": "Full-text search over the team memory's facts, newer facts ranking \
+                    a little higher. Returns the best matches with entity, predicate, value, \
+                    valid_from (microseconds since epoch) and the ids of the episodes each fact cites.",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "k": {"type": "integer", "description": "How many facts (default 10, at most 50)"},

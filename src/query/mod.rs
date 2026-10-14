@@ -168,10 +168,17 @@ pub struct Query {
     pub evidence: bool,
     pub about: Option<About>,
     pub evidence_filter: EvidenceFilter,
+    /// Rank newer sources and facts a little higher (`recency`, on unless the query says
+    /// `false`), as of the query's time.
+    pub recency: bool,
+    /// Spread a page of passages over kinds of source (`diverse`, on unless `false`).
+    pub diverse: bool,
     pub limit: usize,
     /// Where this page starts (from `cursor`): results are in a total order (ties broken by
     /// id), so the next page is the next slice of the same ordering.
     pub offset: usize,
+    /// When the query was parsed (µs), what `"now"` meant.
+    pub now: i64,
     /// The query without `cursor` and `limit`, hashed: a cursor only continues its own query.
     pub fingerprint: String,
 }
@@ -197,7 +204,8 @@ impl Query {
         };
         const KEYS: &[&str] = &[
             "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
-            "metrics", "order", "include", "limit", "cursor", "about", "evidence",
+            "metrics", "order", "include", "limit", "cursor", "about", "evidence", "recency",
+            "diverse",
         ];
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return bad(format!(
@@ -404,6 +412,12 @@ impl Query {
             }
             _ => return bad("evidence is {\"source\": [...], \"occurred\": {...}}"),
         };
+        let flag = |key: &str| match o.get(key) {
+            None => Ok(true),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(QueryError(format!("{key} is true or false"))),
+        };
+        let (recency, diverse) = (flag("recency")?, flag("diverse")?);
         Ok(Query {
             find,
             ty: o.get("type").and_then(Value::as_str).map(String::from),
@@ -424,10 +438,33 @@ impl Query {
             evidence: !include.is_empty(),
             about,
             evidence_filter,
+            recency,
+            diverse,
             limit,
             offset,
             fingerprint,
+            now,
         })
+    }
+
+    /// How text searches order their hits: recency as of the query's time (its `as_of`, the end
+    /// of its window, or now; no later than the evidence window's end), and diversity for passages.
+    pub fn rank(&self) -> crate::search::Rank {
+        crate::search::Rank {
+            as_of: self.recency.then_some(self.reference_time()),
+            diverse: self.diverse,
+        }
+    }
+
+    /// The time a text search is judged as of: the query's `as_of`, the end of its `between`
+    /// window, or now, and no later than an `evidence.occurred` upper bound.
+    pub fn reference_time(&self) -> i64 {
+        let t = match self.time {
+            Time::AsOf(t) => t,
+            Time::Between(_, to) => to,
+            Time::Now | Time::All => self.now,
+        };
+        self.evidence_filter.to.map_or(t, |to| t.min(to))
     }
 }
 
@@ -860,7 +897,8 @@ impl Exec<'_> {
         if latest.is_empty() {
             return Ok(out);
         }
-        let keys = latest.keys().cloned().collect();
+        let keys: BTreeSet<(String, String)> = latest.keys().cloned().collect();
+        let ty = self.one_type(keys.iter().map(|(e, _)| e));
         let newest = crate::search::newest_versions(
             self.store,
             self.session.scope(),
@@ -868,6 +906,7 @@ impl Exec<'_> {
             self.who,
             &keys,
             t,
+            ty.as_deref(),
         )
         .await?;
         out.extend(latest.into_iter().filter_map(|(key, f)| {
@@ -1272,6 +1311,21 @@ impl Exec<'_> {
             .collect())
     }
 
+    /// The schema type every one of `ids` is of, if they share one.
+    fn one_type<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Option<String> {
+        let schema = self.schema.as_ref()?;
+        let mut ty = None;
+        for id in ids {
+            let t = schema.entity_type(id)?;
+            match ty {
+                None => ty = Some(t),
+                Some(u) if u != t => return None,
+                Some(_) => {}
+            }
+        }
+        ty.map(str::to_string)
+    }
+
     /// The facts of `ids` (only `preds` when given), visible and current under `time`.
     async fn facts_of(
         &self,
@@ -1286,7 +1340,19 @@ impl Exec<'_> {
                 p.iter().map(|s| Lit::Str(s.clone())).collect(),
             ));
         }
-        let facts = self.visible_in(&base, Col::Entity, ids, time).await?;
+        // Many ids of one type: one scan of that type's values of `preds`, kept to `ids` here, is
+        // much cheaper than a scan per chunk of ids.
+        let facts = match self.one_type(ids) {
+            Some(ty) if preds.is_some() && ids.len() > CHUNK => {
+                base.push(crate::search::of_type(&ty));
+                self.visible(&Filter::and(base), time)
+                    .await?
+                    .into_iter()
+                    .filter(|f| ids.contains(&f.entity))
+                    .collect()
+            }
+            _ => self.visible_in(&base, Col::Entity, ids, time).await?,
+        };
         self.current(facts, time).await
     }
 
@@ -1520,13 +1586,29 @@ impl Exec<'_> {
                 ));
                 run(self
                     .session
-                    .search_filtered(self.store, self.who, text, k, valid_at, &Filter::and(f))
+                    .search_filtered(
+                        self.store,
+                        self.who,
+                        text,
+                        k,
+                        valid_at,
+                        &Filter::and(f),
+                        q.rank(),
+                    )
                     .await?);
             }
             _ => {
                 let hits = self
                     .session
-                    .search_filtered(self.store, self.who, text, k, valid_at, &Filter::and(base))
+                    .search_filtered(
+                        self.store,
+                        self.who,
+                        text,
+                        k,
+                        valid_at,
+                        &Filter::and(base),
+                        q.rank(),
+                    )
                     .await?;
                 run(hits
                     .into_iter()
@@ -1590,6 +1672,9 @@ impl Exec<'_> {
             occurred_to: q.evidence_filter.to,
         };
         let want = q.offset + q.limit;
+        // A page spreads over source kinds; a pool for grouping or time order is the best matches.
+        let mut rank = q.rank();
+        rank.diverse &= group.is_none() && !by_time;
         // Ordered by time with text: the most relevant few, newest first.
         let k = match (&group, by_time && q.text.is_some()) {
             (Some(_), _) => GROUP_POOL.max(want * 4),
@@ -1606,6 +1691,7 @@ impl Exec<'_> {
             &extra,
             &filter,
             k,
+            rank,
         )
         .await?;
         if by_time {
@@ -1633,6 +1719,19 @@ impl Exec<'_> {
         };
         if !variants.is_empty() {
             out["variants"] = json!(variants);
+        }
+        // How fresh the memory behind the answer is: when the newest source the reader may see
+        // occurred by the time the search is judged as of.
+        if let Some(t) = crate::search::passages::newest_visible(
+            self.store,
+            self.session.scope(),
+            self.session.vis(),
+            self.who,
+            q.reference_time(),
+        )
+        .await?
+        {
+            out["newest_source"] = json!(schema::format_instant(t));
         }
         Ok(out)
     }
@@ -2010,6 +2109,7 @@ impl Exec<'_> {
                         q.limit,
                         valid_at,
                         &Filter::and(f),
+                        q.rank(),
                     )
                     .await?;
                 // Search leaves out superseded one-valued facts under now/as_of itself.

@@ -138,6 +138,10 @@ enum Cmd {
         #[arg(default_value_t = 10)]
         keep: usize,
     },
+    /// A Claude Code hook (the plugin in plugins/claude-code): session-start, prompt, stop, session-end or
+    /// status, reading the hook's JSON on stdin and talking to MEMSTORE_URL. Never fails the session: errors
+    /// go to stderr and it exits 0
+    Hook { event: String },
     /// Read episodes no extractor run has read yet and commit the facts found (MEMSTORE_EXTRACT picks the model)
     Extract {
         #[arg(default_value = "org")]
@@ -303,6 +307,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
             return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
+        }
+        Cmd::Hook { event } => {
+            if let Err(e) = memstore::hook::run(event).await {
+                eprintln!("memstore hook {event}: {e:#}");
+            }
+            return Ok(());
         }
         Cmd::People(p) if !memstore::people::cli::needs_catalog(p, direct)? => {
             return memstore::people::cli::run(p, None).await;
@@ -559,6 +569,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Check(c) => println!("{}", check(c, catalog, &store).await?),
         Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
+        | Cmd::Hook { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)

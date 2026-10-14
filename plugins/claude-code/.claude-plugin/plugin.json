@@ -1,0 +1,7 @@
+{
+  "name": "memstore",
+  "version": "0.1.0",
+  "description": "Team memory for Claude Code: sessions are remembered as they go, and what the memory knows about the repo and the first prompt is recalled into context.",
+  "author": { "name": "A79" },
+  "repository": "https://github.com/A79-ai/ampup-memory"
+}

@@ -9,7 +9,8 @@ use serde::Deserialize;
 use sha2::Digest;
 
 use super::acl::is_acl_id;
-use super::oidc::{provider_http, token_issuer};
+use super::fetch::FetchPolicy;
+use super::oidc::token_issuer;
 use super::{OidcConfig, OrgProvider};
 
 #[derive(Deserialize)]
@@ -416,7 +417,8 @@ pub struct TokenAuth {
     oidc: Option<OidcConfig>,
     /// Orgs' own providers, by issuer, discovered when their first token arrives.
     org_issuers: std::sync::Mutex<HashMap<String, Issuer>>,
-    /// Orgs' providers may be served over http from this machine (a provider running locally, in tests).
+    /// Orgs' providers may be on this machine, over http too (a provider running locally, in tests).
+    /// Never on the private network, link-local (the cloud's metadata service) and the like.
     local_issuers: bool,
 }
 
@@ -453,23 +455,18 @@ impl TokenAuth {
         self
     }
 
-    /// Let orgs connect providers served over http on this machine (`MEMSTORE_ALLOW_LOCAL_ISSUERS`): for
-    /// a provider run locally. Otherwise an org's provider and its keys must be https.
+    /// Let orgs connect providers on this machine (`MEMSTORE_ALLOW_LOCAL_ISSUERS`), over http too: for a
+    /// provider run locally. Otherwise an org's provider and its keys must be https on a public address.
     pub fn allow_local_issuers(mut self) -> Self {
         self.local_issuers = true;
         self
     }
 
-    /// An org admin names the provider, and the server fetches from it: only https (or, when allowed,
-    /// http on this machine).
-    fn fetchable(&self, url: &str) -> Result<()> {
-        let u = reqwest::Url::parse(url).with_context(|| format!("{url} is not a URL"))?;
-        let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-        anyhow::ensure!(
-            u.scheme() == "https" || (self.local_issuers && u.scheme() == "http" && local),
-            "{url}: an org's identity provider must be served over https"
-        );
-        Ok(())
+    /// An org admin names the provider, and the server fetches from it: vetted (see [`super::fetch`]).
+    fn org_fetch(&self) -> FetchPolicy {
+        FetchPolicy::Vetted {
+            allow_loopback: self.local_issuers,
+        }
     }
 
     /// Whether any caller could authenticate.
@@ -656,13 +653,9 @@ impl TokenAuth {
             _ => {}
         }
         // Read without holding the lock: one slow provider doesn't hold up the others.
-        let read = async {
-            self.fetchable(issuer)?;
-            let c = OidcConfig::discover_issuer(issuer, vec![]).await?;
-            self.fetchable(&c.jwks_uri)?;
-            anyhow::Ok(Arc::new(c))
-        }
-        .await;
+        let read = OidcConfig::discover_issuer(issuer, vec![], self.org_fetch())
+            .await
+            .map(Arc::new);
         let entry = match &read {
             Ok(c) => Issuer::Ready(c.clone()),
             Err(_) => Issuer::Failed(std::time::Instant::now()),
@@ -674,19 +667,11 @@ impl TokenAuth {
         read
     }
 
-    /// Check that an org's provider can be used: its discovery document and keys are readable.
+    /// Check that an org's provider can be used: its discovery document and keys are readable. What
+    /// went wrong is logged; the error says only [`super::fetch::UNREADABLE`].
     pub async fn check_issuer(&self, issuer: &str) -> Result<()> {
-        self.fetchable(issuer)?;
-        let c = OidcConfig::discover_issuer(issuer, vec![]).await?;
-        self.fetchable(&c.jwks_uri)?;
-        provider_http()
-            .get(&c.jwks_uri)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<jsonwebtoken::jwk::JwkSet>()
-            .await
-            .context("the issuer's signing keys")?;
+        let c = OidcConfig::discover_issuer(issuer, vec![], self.org_fetch()).await?;
+        c.read_keys().await?;
         self.org_issuers
             .lock()
             .unwrap()
