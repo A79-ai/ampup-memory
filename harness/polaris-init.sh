@@ -1,7 +1,9 @@
 #!/bin/sh
 # Create the `memstore` catalog on the local S3 store and give the root principal full access to it.
+# S3_ENDPOINT is the store as the engine reaches it: localhost from the laptop, s3 inside GKE.
 set -e
 P=http://polaris:8181
+S3=${S3_ENDPOINT:-http://localhost:9000}
 TOKEN=$(curl -sf -X POST $P/api/catalog/v1/oauth/tokens \
   -d grant_type=client_credentials -d client_id=root -d client_secret=s3cr3t \
   -d scope=PRINCIPAL_ROLE:ALL | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
@@ -12,7 +14,7 @@ curl -s -X POST $P/api/management/v1/catalogs -H "$H" -H 'Content-Type: applicat
     "properties": {"default-base-location": "s3://warehouse/memstore"},
     "storageConfigInfo": {
       "storageType": "S3", "allowedLocations": ["s3://warehouse/"],
-      "endpoint": "http://localhost:9000", "endpointInternal": "http://s3:9000",
+      "endpoint": "'"$S3"'", "endpointInternal": "http://s3:9000",
       "pathStyleAccess": true, "stsUnavailable": true
     }
   }

@@ -313,6 +313,7 @@ pub async fn cloud_run_verifies_callers() -> Result<(bool, Vec<String>)> {
 ///   what `cloud_run_verifies_callers` last said); otherwise anyone could hand-make one.
 /// - Signature intact (service accounts, BigQuery): Google's tokeninfo checks it, and it must be minted for this
 ///   service (`audiences`, from `MEMSTORE_ID_AUDIENCE`), so a token issued for some other app can't be replayed.
+///
 /// User tokens carry their own client's audience (gcloud's, Claude's), which is why the stripped shape has no
 /// audience check: Cloud Run IAM has already decided they may call.
 pub async fn google_caller(
