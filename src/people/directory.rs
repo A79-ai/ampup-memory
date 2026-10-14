@@ -43,9 +43,11 @@ pub struct Event {
     /// When it was made (µs since epoch); changes apply in this order.
     pub at: i64,
     pub actor: String,
-    /// `org.create`, `org.delete`, `team.create`, `team.delete`, `member.add` (or a role change),
-    /// `member.remove`, `team.add` (a member joins a team), `team.remove`, `org.profile`, `auth.provider`,
-    /// `domain.add`, `domain.remove`, `group.map`, `group.unmap`, `key.create`, `key.revoke`.
+    /// `org.create`, `org.delete`, `org.purged` (its memory is gone), `team.create`, `team.delete`,
+    /// `member.add` (or a role change), `member.remove`, `member.forget` (a tombstone: the person's
+    /// memories were deleted), `team.add` (a member joins a team), `team.remove`, `org.profile`,
+    /// `auth.provider`, `domain.add`, `domain.remove`, `group.map`, `group.unmap`, `key.create`,
+    /// `key.revoke`.
     pub op: String,
     pub org: String,
     pub team: Option<String>,
@@ -54,7 +56,7 @@ pub struct Event {
     /// `org.profile`: the org's memory profile, JSON. `auth.provider`: its identity provider, JSON (none:
     /// removed). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group. `key.create`:
     /// the key, JSON ([`KeyDetail`]; an imported file key names the row it came from). `key.revoke`: the
-    /// key's name.
+    /// key's name. `member.forget`: what was removed, as counts ([`Forgotten`]), never content.
     pub detail: Option<String>,
     /// The format of this change ([`EVENT_VERSION`] for every change this engine writes; a row from
     /// before versions is 1). A change of a newer version is never folded: see [`Folded::apply`].
@@ -69,7 +71,7 @@ pub struct Event {
 pub const EVENT_VERSION: i64 = 1;
 
 impl Event {
-    fn new(actor: &str, op: &str, org: &str) -> Self {
+    pub(crate) fn new(actor: &str, op: &str, org: &str) -> Self {
         Event {
             at: 0,
             actor: actor.into(),
@@ -86,7 +88,7 @@ impl Event {
         self.team = Some(team.into());
         self
     }
-    fn user(mut self, user: &str) -> Self {
+    pub(crate) fn user(mut self, user: &str) -> Self {
         self.user = Some(user.into());
         self
     }
@@ -94,7 +96,7 @@ impl Event {
         self.role = Some(role.as_str().into());
         self
     }
-    fn detail(mut self, detail: &str) -> Self {
+    pub(crate) fn detail(mut self, detail: &str) -> Self {
         self.detail = Some(detail.into());
         self
     }
@@ -108,6 +110,18 @@ impl Event {
         match self.op.as_str() {
             "org.create" => format!("create org {org}"),
             "org.delete" => format!("delete org {org}"),
+            "org.purged" => format!("purge the memory of org {org}"),
+            "member.forget" => match self
+                .detail
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<Forgotten>(d).ok())
+            {
+                Some(f) => format!(
+                    "forget {user} in {org}: {} episodes, {} facts, {} quotes and {} closures deleted",
+                    f.episodes, f.facts, f.quotes, f.closures
+                ),
+                None => format!("forget {user} in {org}"),
+            },
             "team.create" => format!("create team {org}/{team}"),
             "team.delete" => format!("delete team {org}/{team}"),
             "member.add" => format!("{user} is {role} of {org}"),
@@ -178,6 +192,29 @@ impl Event {
             ),
             other => format!("{other} {org} {team} {user}"),
         }
+    }
+}
+
+/// What `memstore users forget` removed from one org's memory: counts only, never content. The
+/// `member.forget` tombstone's detail.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Forgotten {
+    /// Episodes the person wrote (`remember_memory`), each gone with its body.
+    pub episodes: usize,
+    /// Facts that cited any of them.
+    pub facts: usize,
+    /// Backfilled quotes of those facts.
+    pub quotes: usize,
+    /// Closures whose evidence was one of them.
+    pub closures: usize,
+}
+
+impl Forgotten {
+    pub fn add(&mut self, o: &Forgotten) {
+        self.episodes += o.episodes;
+        self.facts += o.facts;
+        self.quotes += o.quotes;
+        self.closures += o.closures;
     }
 }
 
@@ -588,7 +625,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 1;
+pub const SNAPSHOT_FORMAT: i64 = 2;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -713,6 +750,15 @@ pub struct Directory {
     /// again: that file key stays refused, though a keys file may still list it.
     #[serde(skip)]
     pub retired_keys: BTreeSet<String>,
+    /// Orgs deleted whose memory isn't known to be purged yet (`org.delete` with no `org.purged` after
+    /// it): nobody can create one of these names again until `memstore org delete` has finished it.
+    #[serde(skip)]
+    pub purging: BTreeSet<String>,
+    /// Orgs whose memory was purged and whose name hasn't been taken again since: a server still
+    /// serving the old org (its directory a few seconds behind) may have written to it after the purge,
+    /// so creating the name again purges whatever is there first.
+    #[serde(skip)]
+    pub purged: BTreeSet<String>,
 }
 
 /// User ids are compared as the IdP's emails are: case-insensitively.
@@ -734,6 +780,8 @@ impl Directory {
         Directory {
             orgs: BTreeMap::from([(DEFAULT_ORG.into(), Org::default())]),
             retired_keys: BTreeSet::new(),
+            purging: BTreeSet::new(),
+            purged: BTreeSet::new(),
         }
     }
 
@@ -741,14 +789,23 @@ impl Directory {
     pub fn apply_events(&mut self, events: &[Event]) {
         let orgs = &mut self.orgs;
         let retired = &mut self.retired_keys;
+        let purging = &mut self.purging;
+        let purged = &mut self.purged;
         for e in events {
             let user = e.user.as_deref().map(user_id);
             let team = e.team.as_deref();
             if e.op == "org.create" {
                 orgs.entry(e.org.clone()).or_default();
+                purged.remove(&e.org);
+                continue;
+            }
+            if e.op == "org.purged" {
+                purging.remove(&e.org);
+                purged.insert(e.org.clone());
                 continue;
             }
             if e.op == "org.delete" {
+                purging.insert(e.org.clone());
                 if let Some(o) = orgs.remove(&e.org) {
                     retired.extend(
                         o.keys
@@ -915,7 +972,9 @@ impl Directory {
                 (name, org)
             })
             .collect();
-        json!({"orgs": orgs, "retired_keys": self.retired_keys}).to_string()
+        json!({"orgs": orgs, "retired_keys": self.retired_keys, "purging": self.purging,
+               "purged": self.purged})
+        .to_string()
     }
 
     /// A directory from [`Self::snapshot_json`].
@@ -924,6 +983,10 @@ impl Directory {
         struct Snap {
             orgs: BTreeMap<String, SnapOrg>,
             retired_keys: BTreeSet<String>,
+            #[serde(default)]
+            purging: BTreeSet<String>,
+            #[serde(default)]
+            purged: BTreeSet<String>,
         }
         let snap: Snap = serde_json::from_str(text)?;
         let orgs = snap
@@ -963,6 +1026,8 @@ impl Directory {
         Ok(Directory {
             orgs,
             retired_keys: snap.retired_keys,
+            purging: snap.purging,
+            purged: snap.purged,
         })
     }
 
@@ -1166,8 +1231,11 @@ pub enum Change {
         /// Its first admin.
         admin: Option<String>,
     },
+    /// Delete an org and its memory for good (`memstore org delete`): `confirm` must repeat its name.
     DeleteOrg {
         org: String,
+        #[serde(default)]
+        confirm: Option<String>,
     },
     CreateTeam {
         org: String,
@@ -1289,7 +1357,7 @@ impl Change {
     pub fn org(&self) -> &str {
         match self {
             Change::CreateOrg { org, .. }
-            | Change::DeleteOrg { org }
+            | Change::DeleteOrg { org, .. }
             | Change::CreateTeam { org, .. }
             | Change::DeleteTeam { org, .. }
             | Change::AddMember { org, .. }
@@ -1400,11 +1468,32 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         if dir.orgs.contains_key(org_name) {
             refuse!("org {org_name} already exists");
         }
+        // Its old memory may still be in the catalog: a new org of that name must never read it.
+        if dir.purging.contains(org_name) {
+            refuse!(
+                "org {org_name} was deleted and its memory isn't purged yet: finish that first (memstore org delete {org_name} --confirm {org_name})"
+            );
+        }
         let mut out = vec![ev("org.create")];
         if let Some(a) = admin {
             out.push(ev("member.add").user(&user_id(a)).role(Role::Admin));
         }
         return Ok(out);
+    }
+    if let Change::DeleteOrg { confirm, .. } = change {
+        if org_name == DEFAULT_ORG {
+            refuse!("the default org can't be deleted");
+        }
+        if confirm.as_deref() != Some(org_name) {
+            refuse!(
+                "deleting org {org_name} deletes its memory for good: repeat its name to confirm (--confirm {org_name})"
+            );
+        }
+        // Deleted already, its memory not yet purged (a delete that stopped halfway): nothing more to
+        // write here; `apply` finishes the purge.
+        if !dir.orgs.contains_key(org_name) && dir.purging.contains(org_name) {
+            return Ok(vec![]);
+        }
     }
     let Ok(org) = dir.org(org_name) else {
         refuse!("no org {org_name}");
@@ -1432,12 +1521,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
     };
     Ok(match change {
         Change::CreateOrg { .. } => unreachable!(),
-        Change::DeleteOrg { .. } => {
-            if org_name == DEFAULT_ORG {
-                refuse!("the default org can't be deleted");
-            }
-            vec![ev("org.delete")]
-        }
+        Change::DeleteOrg { .. } => vec![ev("org.delete")],
         Change::CreateTeam { team, .. } => {
             team_ok(team)?;
             if org.teams.contains_key(team) {
@@ -1863,11 +1947,37 @@ pub fn secure_issuer(issuer: &str) -> bool {
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
+    // A purged org's name taken again: whatever a lagging server wrote to the old org after its purge
+    // goes first, so the new org starts with nothing of the old one's. Only the operator creates orgs.
+    if let Change::CreateOrg { org, .. } = change
+        && actor.superuser
+        && Directory::load(store).await?.purged.contains(org)
+    {
+        crate::offboard::purge_memory(store, org).await?;
+    }
     // Planned against the directory as it is when the change commits: if another writer commits first,
     // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
-    let events = store
+    let mut events = store
         .append_directory_with(|dir| plan(dir, actor, change))
         .await?;
+    // Deleting an org deletes its memory: the directory change above has already cut off every key,
+    // provider and member, so what follows only removes what nobody can read any more. Run again, it
+    // picks up where a delete that stopped halfway left off.
+    if let Change::DeleteOrg { org, .. } = change {
+        crate::offboard::purge_org(store, &actor.user, org).await?;
+        let me = actor.user.clone();
+        events.extend(
+            store
+                .append_directory_with(|dir| {
+                    let pending = dir.purging.contains(org) && !dir.orgs.contains_key(org);
+                    Ok(match pending {
+                        true => vec![Event::new(&me, "org.purged", org)],
+                        false => vec![],
+                    })
+                })
+                .await?,
+        );
+    }
     for e in &events {
         match (e.op.as_str(), &e.team) {
             ("org.create", _) => store.ensure_scope(&Scope::org(&e.org)?).await?,
