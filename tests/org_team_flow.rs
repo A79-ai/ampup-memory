@@ -78,13 +78,21 @@ async fn start_idp_for(client_id: &'static str) -> Idp {
     tokio::spawn(async move {
         loop {
             let (conn, _) = listener.accept().await.unwrap();
-            let (issuer, who, codes, in_groups) =
-                (issuer.clone(), who.clone(), codes.clone(), in_groups.clone());
+            let (issuer, who, codes, in_groups) = (
+                issuer.clone(),
+                who.clone(),
+                codes.clone(),
+                in_groups.clone(),
+            );
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(
                     move |req: hyper::Request<hyper::body::Incoming>| {
-                        let (issuer, who, codes, in_groups) =
-                            (issuer.clone(), who.clone(), codes.clone(), in_groups.clone());
+                        let (issuer, who, codes, in_groups) = (
+                            issuer.clone(),
+                            who.clone(),
+                            codes.clone(),
+                            in_groups.clone(),
+                        );
                         async move {
                             let path = req.uri().path().to_string();
                             let query: HashMap<String, String> =
@@ -148,8 +156,13 @@ async fn start_idp_for(client_id: &'static str) -> Idp {
                                         return Ok(refuse("invalid_grant"));
                                     }
                                     let groups = in_groups.lock().unwrap().clone();
-                                    let id = id_token_for(&issuer, &user, client_id, &groups,
-                                        include_bytes!("fixtures/idp_key.pem"));
+                                    let id = id_token_for(
+                                        &issuer,
+                                        &user,
+                                        client_id,
+                                        &groups,
+                                        include_bytes!("fixtures/idp_key.pem"),
+                                    );
                                     ok(
                                         json!({"access_token": "opaque", "token_type": "Bearer", "expires_in": 3600,
                                     "refresh_token": format!("refresh-{user}"), "id_token": id}),
@@ -831,12 +844,28 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
         .await;
     ops.ok(&["create-team", "eng"]).await;
     ops.ok(&["create-team", "sales"]).await;
-    remember(&env.store, &Scope::team("initech", "eng").unwrap(), "bug:1", "milton").await;
-    remember(&env.store, &Scope::team("initech", "sales").unwrap(), "deal:9", "lumbergh").await;
+    remember(
+        &env.store,
+        &Scope::team("initech", "eng").unwrap(),
+        "bug:1",
+        "milton",
+    )
+    .await;
+    remember(
+        &env.store,
+        &Scope::team("initech", "sales").unwrap(),
+        "deal:9",
+        "lumbergh",
+    )
+    .await;
 
     // Until initech connects a provider, the server's signs its people in.
     peter
-        .sign_in(&env, "peter@initech.com", &["join", s, "--org", "initech", "--no-browser"])
+        .sign_in(
+            &env,
+            "peter@initech.com",
+            &["join", s, "--org", "initech", "--no-browser"],
+        )
         .await;
     alice.login(&env, "alice@acme.com").await;
 
@@ -844,16 +873,45 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     // already signing people in to one org can't be claimed by another.
     let u = okta.url.as_str();
     let connect = |org: &'static str, client: &'static str| {
-        ["auth", "setup", "--org", org, "--provider", "okta", "--issuer", u, "--client-id", client]
+        [
+            "auth",
+            "setup",
+            "--org",
+            org,
+            "--provider",
+            "okta",
+            "--issuer",
+            u,
+            "--client-id",
+            client,
+        ]
     };
     let out = alice.refused(&connect("initech", "initech-cli")).await;
     assert!(out.contains("may not change org initech"), "{out}");
     let out = peter
-        .refused(&["auth", "setup", "--provider", "oidc", "--issuer", &env.idp.url, "--client-id", CLIENT_ID])
+        .refused(&[
+            "auth",
+            "setup",
+            "--provider",
+            "oidc",
+            "--issuer",
+            &env.idp.url,
+            "--client-id",
+            CLIENT_ID,
+        ])
         .await;
     assert!(out.contains("the server's own sign-in"), "{out}");
     let out = peter
-        .refused(&["auth", "setup", "--provider", "oidc", "--issuer", "http://memory.example.com", "--client-id", "x"])
+        .refused(&[
+            "auth",
+            "setup",
+            "--provider",
+            "oidc",
+            "--issuer",
+            "http://memory.example.com",
+            "--client-id",
+            "x",
+        ])
         .await;
     assert!(out.contains("must be an https:// URL"), "{out}");
     let out = peter
@@ -861,30 +919,59 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
         .await;
     assert!(out.contains("initech signs in with okta"), "{out}");
     let out = alice.refused(&connect("acme", "initech-cli")).await;
-    assert!(out.contains("already signs people in to org initech"), "{out}");
+    assert!(
+        out.contains("already signs people in to org initech"),
+        "{out}"
+    );
 
     // MCP clients (and `auth login`) asking about initech are sent to its provider; others to the server's.
     let http = reqwest::Client::new();
     let meta = |q: &'static str| {
         let http = http.clone();
         let url = format!("{s}/.well-known/oauth-protected-resource{q}");
-        async move { http.get(url).send().await.unwrap().json::<Value>().await.unwrap() }
+        async move {
+            http.get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
     };
     let m = meta("?org=initech").await;
     assert_eq!(m["authorization_servers"][0], okta.url.as_str(), "{m}");
     assert_eq!(m["memstore_cli_client_id"], "initech-cli");
-    assert_eq!(meta("").await["authorization_servers"][0], env.idp.url.as_str());
-    let r = http.post(format!("{s}/mcp?org=initech")).body("{}").send().await.unwrap();
+    assert_eq!(
+        meta("").await["authorization_servers"][0],
+        env.idp.url.as_str()
+    );
+    let r = http
+        .post(format!("{s}/mcp?org=initech"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 401);
-    let challenge = r.headers()["www-authenticate"].to_str().unwrap().to_string();
-    assert!(challenge.contains("oauth-protected-resource?org=initech"), "{challenge}");
+    let challenge = r.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        challenge.contains("oauth-protected-resource?org=initech"),
+        "{challenge}"
+    );
 
     // initech requires its provider: Peter's sign-in through the server's no longer counts there, until he
     // signs in again and the server sends him to initech's.
     let out = peter.refused(&["remote", "search", "anything"]).await;
     assert!(out.contains("its own identity provider only"), "{out}");
     let out = peter
-        .sign_in_at(&okta, "peter@initech.com", &["auth", "login", "--no-browser"])
+        .sign_in_at(
+            &okta,
+            "peter@initech.com",
+            &["auth", "login", "--no-browser"],
+        )
         .await;
     assert!(out.contains("counts in initech only"), "{out}");
     peter.ok(&["remote", "search", "anything"]).await;
@@ -897,10 +984,24 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     assert!(out.contains("their own email's domain"), "{out}");
     // Initech's own provider says whatever initech's admins make it say, so it can't prove a domain:
     // the platform's operator adds it.
-    let out = peter.refused(&["auth", "domain", "add", "initech.com"]).await;
-    assert!(out.contains("through the server's identity provider"), "{out}");
-    ops.ok(&["auth", "domain", "add", "initech.com", "--team", "eng", "--org", "initech"])
+    let out = peter
+        .refused(&["auth", "domain", "add", "initech.com"])
         .await;
+    assert!(
+        out.contains("through the server's identity provider"),
+        "{out}"
+    );
+    ops.ok(&[
+        "auth",
+        "domain",
+        "add",
+        "initech.com",
+        "--team",
+        "eng",
+        "--org",
+        "initech",
+    ])
+    .await;
     let out = ops
         .refused(&["auth", "domain", "add", "initech.com", "--org", "acme"])
         .await;
@@ -908,7 +1009,15 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     hank.sign_in_at(
         &okta,
         "hank@initech.com",
-        &["join", s, "--org", "initech", "--team", "eng", "--no-browser"],
+        &[
+            "join",
+            s,
+            "--org",
+            "initech",
+            "--team",
+            "eng",
+            "--no-browser",
+        ],
     )
     .await;
     let out = hank.search_until("bug owner", "milton").await;
@@ -919,7 +1028,9 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
         .refused(&["auth", "map-group", "Sales", "--team", "marketing"])
         .await;
     assert!(out.contains("no team initech/marketing"), "{out}");
-    peter.ok(&["auth", "map-group", "Sales", "--team", "sales"]).await;
+    peter
+        .ok(&["auth", "map-group", "Sales", "--team", "sales"])
+        .await;
     peter
         .ok(&["auth", "map-group", "Engineering", "--team", "eng"])
         .await;
@@ -927,7 +1038,15 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     ivy.sign_in_at(
         &okta,
         "ivy@contractor.io",
-        &["join", s, "--org", "initech", "--team", "sales", "--no-browser"],
+        &[
+            "join",
+            s,
+            "--org",
+            "initech",
+            "--team",
+            "sales",
+            "--no-browser",
+        ],
     )
     .await;
     let out = ivy.search_until("deal owner", "lumbergh").await;
@@ -942,7 +1061,14 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
         .sign_in_at(
             &okta,
             "ivy@contractor.io",
-            &["auth", "setup", "--org", "initech", "--test", "--no-browser"],
+            &[
+                "auth",
+                "setup",
+                "--org",
+                "initech",
+                "--test",
+                "--no-browser",
+            ],
         )
         .await;
     assert!(out.contains("groups: [\"Engineering\"]"), "{out}");
@@ -970,7 +1096,10 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     };
     let foreign = id_token_for(&okta.url, "alice@acme.com", "initech-cli", &[], pem);
     assert_eq!(as_alice(foreign.clone(), "acme").await, 403);
-    assert_eq!(as_alice(id_token(&env.idp.url, "alice@acme.com", pem), "acme").await, 200);
+    assert_eq!(
+        as_alice(id_token(&env.idp.url, "alice@acme.com", pem), "acme").await,
+        200
+    );
     let r = http
         .post(format!("{s}/admin"))
         .bearer_auth(&foreign)
@@ -984,7 +1113,8 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     assert_eq!(as_alice(stray, "initech").await, 401);
 
     // A domain admits only emails the provider says are verified.
-    ops.ok(&["auth", "domain", "add", "acme.com", "--org", "acme"]).await;
+    ops.ok(&["auth", "domain", "add", "acme.com", "--org", "acme"])
+        .await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -997,7 +1127,12 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
         if !verified.is_null() {
             claims["email_verified"] = verified;
         }
-        jsonwebtoken::encode(&header, &claims, &jsonwebtoken::EncodingKey::from_rsa_pem(pem).unwrap()).unwrap()
+        jsonwebtoken::encode(
+            &header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_rsa_pem(pem).unwrap(),
+        )
+        .unwrap()
     };
     assert_eq!(as_alice(dave(Value::Null), "acme").await, 403);
     assert_eq!(as_alice(dave(json!(true)), "acme").await, 200);

@@ -61,6 +61,18 @@ pub enum PeopleCmd {
     Use { target: String },
     /// Who you are and which memory you're pointed at
     Whoami,
+    /// Which caller-identity source this environment configures, and whether each part works
+    #[command(subcommand)]
+    Identity(IdentityCmd),
+    /// API keys for `MEMSTORE_CALLER_IDENTITY=token` (the keys file)
+    #[command(subcommand)]
+    Keys(KeysCmd),
+    /// Disable or re-enable a user on a running server
+    #[command(subcommand)]
+    Users(UsersCmd),
+    /// Change episodes' ACLs on a running server
+    #[command(subcommand)]
+    Acl(AclCmd),
     /// Orgs: init, list, show, delete, sync members from an IdP export
     #[command(subcommand)]
     Org(OrgCmd),
@@ -232,6 +244,77 @@ pub enum MemberCmd {
     List {
         #[arg(long)]
         org: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum IdentityCmd {
+    /// What `serve` would make of this environment's caller identity, each part tried (files read,
+    /// JWKS fetched, the provider discovered, Cloud Run asked); exits non-zero if any part fails
+    Check,
+}
+
+#[derive(Subcommand)]
+pub enum KeysCmd {
+    /// Issue an API key into the keys file (`MEMSTORE_API_KEYS`, created if missing), printing it once
+    New {
+        keys_file: PathBuf,
+        /// The user the key acts as (an email, or `svc:<name>` for a service)
+        #[arg(long)]
+        user: String,
+        /// Groups the key holds, comma-separated
+        #[arg(long)]
+        groups: Option<String>,
+        /// May change the directory, closures and ACLs
+        #[arg(long)]
+        admin: bool,
+        /// The row's id (default: the user)
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Remove a key by its id (takes effect when the server next starts)
+    Revoke { keys_file: PathBuf, id: String },
+}
+
+#[derive(Subcommand)]
+pub enum UsersCmd {
+    /// Refuse every request as this user from now on (a deprovisioned account)
+    Disable {
+        /// The server, e.g. http://127.0.0.1:8080
+        url: String,
+        user: String,
+        /// An admin API key (or MEMSTORE_ADMIN_KEY)
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY", hide_env_values = true)]
+        key: String,
+    },
+    /// Let a disabled user back in
+    Enable {
+        url: String,
+        user: String,
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY", hide_env_values = true)]
+        key: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AclCmd {
+    /// Change who may read some committed episodes (the source's change feed)
+    Set {
+        /// The server, e.g. http://127.0.0.1:8080
+        url: String,
+        /// The new ACL: `*`, `user:<id>`, `group:<id>`, `role:<name>` (comma-separated)
+        acl: String,
+        /// Every episode whose source starts with this
+        #[arg(long, conflicts_with_all = ["source", "episode"])]
+        source_prefix: Option<String>,
+        /// Every episode of exactly this source
+        #[arg(long, conflicts_with = "episode")]
+        source: Option<String>,
+        /// One episode
+        #[arg(long)]
+        episode: Option<String>,
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY", hide_env_values = true)]
+        key: String,
     },
 }
 
@@ -613,11 +696,145 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             to.change(change, false).await?;
         }
         PeopleCmd::Auth(a) => auth(&to, a).await?,
-        PeopleCmd::Team(t @ (TeamCmd::Check { .. } | TeamCmd::Keys { .. } | TeamCmd::Load { .. })) => {
-            pilot(t).await?
-        }
+        PeopleCmd::Team(
+            t @ (TeamCmd::Check { .. } | TeamCmd::Keys { .. } | TeamCmd::Load { .. }),
+        ) => pilot(t).await?,
         PeopleCmd::Config(c) => config(c)?,
+        PeopleCmd::Identity(IdentityCmd::Check) => identity_check().await?,
+        PeopleCmd::Keys(k) => keys(k)?,
+        PeopleCmd::Users(u) => users(u).await?,
+        PeopleCmd::Acl(a) => acl(a).await?,
     }
+    Ok(())
+}
+
+async fn identity_check() -> Result<()> {
+    let checks = crate::server::identity_check().await;
+    let mut failed = 0;
+    for c in &checks {
+        println!(
+            "{} {}: {}",
+            if c.ok { "ok  " } else { "FAIL" },
+            c.what,
+            c.detail
+        );
+        failed += usize::from(!c.ok);
+    }
+    anyhow::ensure!(failed == 0, "{failed} of {} checks failed", checks.len());
+    Ok(())
+}
+
+/// The keys file's rows; none if it doesn't exist yet.
+fn read_keys(path: &PathBuf) -> Result<Vec<Value>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => serde_json::from_str(&t).with_context(|| path.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
+    }
+}
+
+fn write_keys(path: &PathBuf, rows: &[Value]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(rows)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn keys(cmd: &KeysCmd) -> Result<()> {
+    match cmd {
+        KeysCmd::New {
+            keys_file,
+            user,
+            groups,
+            admin,
+            id,
+        } => {
+            // Stored as compared: an email folds, so the row reads as the server will name the user.
+            let user = crate::auth::norm_id(user);
+            let id = id.clone().unwrap_or_else(|| user.clone());
+            let mut rows = read_keys(keys_file)?;
+            anyhow::ensure!(
+                !rows.iter().any(|r| r["id"] == id),
+                "a key with id {id} exists: revoke it first, or pass --id"
+            );
+            let key = crate::people::team::new_key();
+            rows.push(json!({
+                "id": id,
+                "sha256": crate::auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes())),
+                "user": user,
+                "groups": groups.as_deref().map_or(vec![], crate::split_list),
+                "admin": admin,
+            }));
+            write_keys(keys_file, &rows)?;
+            println!("{key}");
+            eprintln!(
+                "added {id} to {} (restart the server to pick it up)",
+                keys_file.display()
+            );
+        }
+        KeysCmd::Revoke { keys_file, id } => {
+            let mut rows = read_keys(keys_file)?;
+            let before = rows.len();
+            rows.retain(|r| &r["id"] != id);
+            anyhow::ensure!(
+                rows.len() < before,
+                "no key with id {id} in {}",
+                keys_file.display()
+            );
+            write_keys(keys_file, &rows)?;
+            eprintln!("revoked {id} (restart the server to drop it)");
+        }
+    }
+    Ok(())
+}
+
+/// POST JSON to a running server with an admin key; the body, or an error naming the status.
+async fn admin_post(url: &str, path: &str, key: &str, body: Value) -> Result<String> {
+    let res = reqwest::Client::new()
+        .post(format!("{}{path}", url.trim_end_matches('/')))
+        .bearer_auth(key)
+        .body(body.to_string())
+        .send()
+        .await?;
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    anyhow::ensure!(status.is_success(), "{url}{path}: {status} {text}");
+    Ok(text)
+}
+
+async fn users(cmd: &UsersCmd) -> Result<()> {
+    let (url, user, key, disabled) = match cmd {
+        UsersCmd::Disable { url, user, key } => (url, user, key, true),
+        UsersCmd::Enable { url, user, key } => (url, user, key, false),
+    };
+    admin_post(
+        url,
+        "/closure",
+        key,
+        json!({"user": user, "disabled": disabled}),
+    )
+    .await?;
+    println!("{user} {}", if disabled { "disabled" } else { "enabled" });
+    Ok(())
+}
+
+async fn acl(cmd: &AclCmd) -> Result<()> {
+    let AclCmd::Set {
+        url,
+        acl,
+        source_prefix,
+        source,
+        episode,
+        key,
+    } = cmd;
+    let mut body = json!({"acl": crate::split_list(acl)});
+    match (source_prefix, source, episode) {
+        (Some(p), _, _) => body["source_prefix"] = p.as_str().into(),
+        (_, Some(s), _) => body["source"] = s.as_str().into(),
+        (_, _, Some(e)) => body["episode_id"] = e.as_str().into(),
+        _ => anyhow::bail!("say which episodes: --source-prefix, --source or --episode"),
+    }
+    println!("{}", admin_post(url, "/acl", key, body).await?);
     Ok(())
 }
 
@@ -1170,7 +1387,10 @@ async fn setup(to: &Target<'_>, a: &SetupArgs) -> Result<()> {
         let groups_claim = a.groups_claim.as_str();
         println!("The provider says:");
         for k in ["email", "email_verified", groups_claim, "iss", "aud"] {
-            println!("  {k}: {}", c.get(k).map_or("(not sent)".into(), |v| v.to_string()));
+            println!(
+                "  {k}: {}",
+                c.get(k).map_or("(not sent)".into(), |v| v.to_string())
+            );
         }
         let me = client::call_on(&server, Some(&org), None, "GET", "/me", None).await?;
         match me["memberships"].get(&org) {
