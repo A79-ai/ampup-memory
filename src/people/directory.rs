@@ -1955,6 +1955,12 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
     {
         crate::offboard::purge_memory(store, org).await?;
     }
+    // Deleting an org rewrites the audit and key usage tables after the directory change: a catalog that
+    // can't is refused before anything changes (once the change is known to be allowed), not halfway.
+    if let Change::DeleteOrg { .. } = change {
+        plan(&Directory::load(store).await?, actor, change)?;
+        store.check_rewrites().await?;
+    }
     // Planned against the directory as it is when the change commits: if another writer commits first,
     // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
     let mut events = store
