@@ -472,3 +472,45 @@ async fn channel_history(env: &Env, acl: &[String]) -> Vec<Episode> {
     }
     out
 }
+
+/// The feed acts on what is true now: changes sent back to back each see the last one (so a channel made
+/// private, then public, then private again ends private), an episode now sourced from another channel
+/// isn't swept up by its old channel's change, and the feed refuses the grants that would expose everything.
+#[tokio::test]
+async fn the_change_feed_acts_on_current_state_and_refuses_over_broad_grants() {
+    let env = start().await;
+    let public = slack::episode_acl(ORG, "C05", false);
+    let private = slack::episode_acl(ORG, "C05", true);
+    let msg = env.ingest("slack:C05:1.0", "#c05: renewal moved to june", &public).await;
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&ben, &msg.episode_id, true).await;
+
+    // private, public, private again, with no pause for the server to catch up in between.
+    for (acl, changed, readable) in [(&private, 1, false), (&public, 1, true), (&private, 1, false)] {
+        let (status, body) = env
+            .post("/acl", Some(OPS_KEY), json!({"source_prefix": "slack:C05:", "acl": acl}))
+            .await;
+        assert_eq!((status, body["changed"].as_u64()), (200, Some(changed)), "{body}");
+        env.eventually(&ben, &msg.episode_id, readable).await;
+    }
+
+    // The same text arrives again from channel C07 (a cross-post): that is now its source. C05's change
+    // doesn't touch it, and doesn't bring back C05 as its source.
+    let cross = Episode::new("slack:C07:2.0", b"#c05: renewal moved to june", &["group:o1"]);
+    assert_eq!(cross.episode_id, msg.episode_id);
+    env.store.commit(&Scope::Org, "writer", &[cross], &[]).await.unwrap();
+    env.eventually(&ben, &msg.episode_id, true).await;
+    let (_, body) = env
+        .post("/acl", Some(OPS_KEY), json!({"source_prefix": "slack:C05:", "acl": private}))
+        .await;
+    assert_eq!(body["changed"].as_u64(), Some(0), "{body}");
+    assert!(env.can_read(&ben, &msg.episode_id).await);
+
+    // Grants that would expose everything, or sweep up whole sources by accident, are refused.
+    for bad in [
+        json!({"source_prefix": "slack:C07:", "acl": ["*"]}),
+        json!({"source_prefix": "s", "acl": private}),
+    ] {
+        assert_eq!(env.post("/acl", Some(OPS_KEY), bad.clone()).await.0, 400, "{bad}");
+    }
+}

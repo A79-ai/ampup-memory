@@ -367,6 +367,21 @@ fn token_principal(state: &State, user: String, token_groups: Vec<String>) -> Pr
     Principal::from_parts(user, groups)
 }
 
+/// A request the caller can fix; its message goes back to them. Other failures are logged only.
+#[derive(Debug)]
+struct BadRequest(String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadRequest {}
+
+/// `source_prefix` must be at least this long.
+const MIN_PREFIX: usize = 4;
+
 /// The caller must hold an admin API key (token identity only).
 fn require_admin(state: &State, token: Option<&str>) -> Result<()> {
     let Identity::Token(auth) = &state.identity else {
@@ -382,15 +397,18 @@ fn require_admin(state: &State, token: Option<&str>) -> Result<()> {
 /// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
 /// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
 async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
-    let req: Value = serde_json::from_slice(body)?;
+    let req: Value = serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
     let named: Vec<(&str, &str)> = ["episode_id", "source", "source_prefix"]
         .into_iter()
         .filter_map(|k| Some((k, req[k].as_str()?)))
         .collect();
     let [(kind, name)] = named.as_slice() else {
-        anyhow::bail!("name exactly one of episode_id, source, source_prefix");
+        return Err(BadRequest("name exactly one of episode_id, source, source_prefix".into()).into());
     };
-    anyhow::ensure!(!name.is_empty(), "{kind} is empty");
+    // A short prefix sweeps up whole sources by accident.
+    if name.is_empty() || (*kind == "source_prefix" && name.len() < MIN_PREFIX) {
+        return Err(BadRequest(format!("{kind} is too short (at least {MIN_PREFIX} characters)")).into());
+    }
     let target = match *kind {
         "episode_id" => crate::AclTarget::Episode(name.to_string()),
         "source" => crate::AclTarget::Source(name.to_string()),
@@ -398,15 +416,24 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
     };
     let acl: Vec<String> = req["acl"]
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("acl is a list of entries"))?
+        .ok_or_else(|| BadRequest("acl is a list of entries".into()))?
         .iter()
         .map(|e| e.as_str().map(String::from))
         .collect::<Option<_>>()
-        .ok_or_else(|| anyhow::anyhow!("acl entries are strings"))?;
+        .ok_or_else(|| BadRequest("acl entries are strings".into()))?;
+    // Making episodes readable by everyone is never a source change; a source names its own readers.
+    if acl.is_empty() || acl.iter().any(|e| e == "*") {
+        return Err(BadRequest("acl names its readers: at least one, and not *".into()).into());
+    }
     let store = state.store.read().unwrap().clone();
+    // An entry the engine doesn't accept is the caller's mistake; anything else is ours, and stays in the log.
     let changed = store
         .change_acl(&state.scope, "acl-feed", &target, &acl)
-        .await?;
+        .await
+        .map_err(|e| match e.to_string().starts_with("invalid ACL entry") {
+            true => BadRequest(e.to_string()).into(),
+            false => e,
+        })?;
     eprintln!("acl change: {kind} {name:?} -> {acl:?}: {changed} episodes");
     Ok(json!({"changed": changed}))
 }
@@ -655,7 +682,11 @@ async fn handle(
             Ok(v) => reply(StatusCode::OK, v),
             Err(e) => {
                 eprintln!("acl change failed: {e:#}");
-                reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")}))
+                let msg = match e.downcast_ref::<BadRequest>() {
+                    Some(b) => b.0.clone(),
+                    None => "bad request or change failed".to_string(),
+                };
+                reply(StatusCode::BAD_REQUEST, json!({"error": msg}))
             }
         });
     }

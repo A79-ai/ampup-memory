@@ -2052,54 +2052,62 @@ impl Store {
     ) -> Result<usize> {
         anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
         let ns = scope.namespace();
+        // What is true now, not what a cached snapshot last saw: a change sent right after another must
+        // see it, or it could skip an episode that needs narrowing.
+        self.invalidate(&ns, LEDGER);
         self.invalidate(&ns, EPISODES);
         let vis = self.visibility(scope, MAIN).await?;
         let want: BTreeSet<&str> = acl.iter().map(String::as_str).collect();
-        // The newest committed row per episode: what to carry over.
+        // Each episode's newest committed row (its current source, time, subjects and ACL), whatever the
+        // target: an older row that matches must not stand in for a newer one that doesn't.
         let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
-            let (commit, id, source) = (
+            let (commit, id, source, have) = (
                 strings(b, "commit_id"),
                 strings(b, "episode_id"),
                 strings(b, "source"),
+                strings(b, "acl"),
             );
             let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
             let (about, indexed) = (optional_strings(b, "about"), optional_bools(b, "index_text"));
             for i in 0..b.num_rows() {
                 let at = at[i].unwrap_or(i64::MIN);
-                if !vis.committed.contains(&commit[i])
-                    || !target.matches(&id[i], &source[i])
-                    || newest.get(&id[i]).is_some_and(|(seen, _)| *seen > at)
-                {
+                if !vis.committed.contains(&commit[i]) {
                     continue;
                 }
-                newest.insert(
-                    id[i].clone(),
-                    (
-                        at,
-                        Episode {
-                            episode_id: id[i].clone(),
-                            source: source[i].clone(),
-                            occurred_at: occurred[i].unwrap_or_default(),
-                            acl: acl.to_vec(),
-                            about: about[i].as_deref().map(split_list).unwrap_or_default(),
-                            index_text: indexed[i].unwrap_or(true),
-                            body: vec![],
-                        },
-                    ),
-                );
+                let row = Episode {
+                    episode_id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: occurred[i].unwrap_or_default(),
+                    acl: split_list(&have[i]),
+                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                    index_text: indexed[i].unwrap_or(true),
+                    body: vec![],
+                };
+                match newest.get_mut(&id[i]) {
+                    Some((seen, _)) if *seen > at => {}
+                    // rows recorded at the same instant (one batch) are one state: their ACLs union
+                    Some((seen, have)) if *seen == at => {
+                        for a in row.acl {
+                            if !have.acl.contains(&a) {
+                                have.acl.push(a);
+                            }
+                        }
+                    }
+                    _ => {
+                        newest.insert(id[i].clone(), (at, row));
+                    }
+                }
             }
         }
         let mut todo: Vec<Episode> = newest
             .into_values()
             .map(|(_, e)| e)
-            .filter(|e| {
-                let have: BTreeSet<&str> = vis
-                    .acls
-                    .get(&e.episode_id)
-                    .map(|a| a.iter().map(String::as_str).collect())
-                    .unwrap_or_default();
-                have != want
+            .filter(|e| target.matches(&e.episode_id, &e.source))
+            .filter(|e| e.acl.iter().map(String::as_str).collect::<BTreeSet<_>>() != want)
+            .map(|e| Episode {
+                acl: acl.to_vec(),
+                ..e
             })
             .collect();
         todo.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
