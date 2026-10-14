@@ -1261,9 +1261,34 @@ pub fn directory_secrets_check(
     use auth::secret::{ENV_PREFIX, KEY_ENV, Stored, resolve, stored};
     let mut out = Vec::new();
     for (org, o) in &dir.orgs {
-        let Some(s) = o.provider.as_ref().and_then(|p| p.client_secret.as_deref()) else {
+        let Some(p) = o.provider.as_ref() else {
             continue;
         };
+        let Some(s) = p.client_secret.as_deref() else {
+            continue;
+        };
+        use crate::people::directory::ClientType;
+        let kind = match p.client_type {
+            Some(ClientType::Public) => None,
+            None => Some(format!(
+                "the client type isn't declared, and its secret is handed to anyone who asks how to sign \
+                 in: if the CLI's client is an installed app (Google's), run `memstore auth setup --org {org} \
+                 ... --public-client` with the secret; if it is confidential, run it with \
+                 --confidential-client and no --client-secret (or register a public client for the CLI)"
+            )),
+            Some(ClientType::Confidential) => Some(format!(
+                "a confidential client's secret is in the directory (it is never handed out): run \
+                 `memstore auth setup --org {org} ... --confidential-client` without --client-secret"
+            )),
+        };
+        if let Some(detail) = kind {
+            out.push(Check {
+                what: format!("{org} client type"),
+                ok: false,
+                warn: false,
+                detail,
+            });
+        }
         let r = match stored(s) {
             Stored::Plain => Err(anyhow::anyhow!(
                 "stored in plain text in the directory, where anyone who can read the bucket reads it: \
@@ -2414,8 +2439,16 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {
                 if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
+                    use crate::people::directory::ClientType;
+                    // A confidential client's secret is never handed out, however it got into the
+                    // directory (`plan` refuses it). Providers set up before the type was declared keep
+                    // theirs, which `identity check` flags.
+                    let served = p
+                        .client_secret
+                        .as_deref()
+                        .filter(|_| p.client_type != Some(ClientType::Confidential));
                     // The directory holds a reference (env:MEMSTORE_IDP_SECRET_…) or the sealed secret, never the secret.
-                    let secret = p.client_secret.as_deref().and_then(|s| {
+                    let secret = served.and_then(|s| {
                         auth::secret::resolve(o, s, state.secret_key.as_ref(), &|n| {
                             state.secret_var(n)
                         })

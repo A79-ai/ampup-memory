@@ -2,6 +2,7 @@
 //! may read ([`acl`]).
 
 pub mod acl;
+pub mod fetch;
 pub mod iap;
 pub mod oidc;
 pub mod secret;
