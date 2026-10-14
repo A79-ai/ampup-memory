@@ -9,8 +9,18 @@ pub struct OidcConfig {
     pub issuer: String,
     /// The client ids tokens may be issued to (the CLI's, Claude's, ...).
     pub audiences: Vec<String>,
-    jwks_uri: String,
+    pub(crate) jwks_uri: String,
     keys: tokio::sync::RwLock<(Option<std::time::Instant>, jsonwebtoken::jwk::JwkSet)>,
+}
+
+/// For reading providers' documents and keys: no redirects (a provider's answer can't send the server
+/// somewhere else), and a provider that hangs doesn't hang requests for long.
+pub(crate) fn provider_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("http client")
 }
 
 /// The keys of an issuer are re-read at most this often, so unknown-key tokens can't hammer it.
@@ -19,12 +29,17 @@ const JWKS_MIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60)
 impl OidcConfig {
     /// Reads `<issuer>/.well-known/openid-configuration`.
     pub async fn discover(issuer: &str, audiences: Vec<String>) -> Result<Self> {
-        let issuer = issuer.trim_end_matches('/').to_string();
         anyhow::ensure!(
             !audiences.is_empty(),
             "an OIDC issuer needs its client ids (MEMSTORE_OIDC_AUDIENCE)"
         );
-        let doc: serde_json::Value = reqwest::Client::new()
+        Self::discover_issuer(issuer, audiences).await
+    }
+
+    /// An org's provider: its client ids come with each check ([`Self::verify_for`]).
+    pub(crate) async fn discover_issuer(issuer: &str, audiences: Vec<String>) -> Result<Self> {
+        let issuer = issuer.trim_end_matches('/').to_string();
+        let doc: serde_json::Value = provider_http()
             .get(format!("{issuer}/.well-known/openid-configuration"))
             .send()
             .await?
@@ -66,7 +81,7 @@ impl OidcConfig {
                 anyhow::bail!("unknown signing key {kid}");
             }
         }
-        let set: jsonwebtoken::jwk::JwkSet = reqwest::Client::new()
+        let set: jsonwebtoken::jwk::JwkSet = provider_http()
             .get(&self.jwks_uri)
             .send()
             .await?
@@ -85,6 +100,15 @@ impl OidcConfig {
     /// The user an ID token proves: its verified email.
     /// Signature, issuer, audience and expiry are checked; only asymmetric algorithms are accepted.
     pub async fn verify(&self, token: &str) -> Result<String> {
+        Ok(self.verify_for(token, &self.audiences).await?.0)
+    }
+
+    /// [`Self::verify`] for tokens issued to one of `audiences`; also returns the token's claims.
+    pub(crate) async fn verify_for(
+        &self,
+        token: &str,
+        audiences: &[String],
+    ) -> Result<(String, serde_json::Value)> {
         use jsonwebtoken::Algorithm::*;
         let header = jsonwebtoken::decode_header(token).context("invalid token")?;
         anyhow::ensure!(
@@ -98,7 +122,7 @@ impl OidcConfig {
         let key = self.key(header.kid.as_deref().unwrap_or_default()).await?;
         let mut v = jsonwebtoken::Validation::new(header.alg);
         v.set_issuer(&[&self.issuer, &format!("{}/", self.issuer)]);
-        v.set_audience(&self.audiences);
+        v.set_audience(audiences);
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         let c = jsonwebtoken::decode::<serde_json::Value>(token, &key, &v)
             .context("invalid token")?
@@ -113,6 +137,26 @@ impl OidcConfig {
             c["email_verified"] != false && c["email_verified"] != "false",
             "the token's email is not verified"
         );
-        Ok(email.to_lowercase())
+        Ok((email.to_lowercase(), c))
     }
+}
+
+/// The issuer a JWT names, unverified (only to pick who checks it).
+pub(crate) fn token_issuer(token: &str) -> Option<String> {
+    jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+        .ok()
+        .and_then(|t| {
+            t.claims["iss"]
+                .as_str()
+                .map(|i| i.trim_end_matches('/').to_string())
+        })
+}
+
+/// An org's own identity provider, as the directory holds it.
+#[derive(Clone, Debug)]
+pub struct OrgProvider {
+    pub org: String,
+    pub issuer: String,
+    pub client_ids: Vec<String>,
+    pub groups_claim: String,
 }

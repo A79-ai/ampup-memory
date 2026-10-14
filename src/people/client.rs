@@ -1,6 +1,7 @@
 //! The CLI as a client of a `memstore serve`: who you are (`memstore auth login`) and which memory you
 //! want, kept the way kubectl keeps clusters and namespaces. `config.json` holds named **contexts**
-//! (a server, an org, a team) and the current one; `credentials.json` holds one sign-in per server.
+//! (a server, an org, a team) and the current one; `credentials.json` holds one sign-in per server, plus
+//! one per org that signs people in through its own identity provider.
 //! Both live in `MEMSTORE_CONFIG_DIR` (default `~/.memstore`), readable by you only.
 //!
 //! Signing in is the MCP authorization flow (the one Claude and other MCP clients run when they connect):
@@ -218,9 +219,14 @@ pub struct Credentials {
     /// A service caller's key (`msk_...`): sent as it is, never renewed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Which server these are for (the key in `credentials.json`).
+    /// Which server these are for: the key in `credentials.json`, `<server>` or, for a sign-in through
+    /// an org's own provider (good in that org only), `<server>#<org>`.
     #[serde(skip)]
     server: String,
+}
+
+fn org_key(server: &str, org: &str) -> String {
+    format!("{server}#{org}")
 }
 
 type CredentialFile = BTreeMap<String, Credentials>;
@@ -234,17 +240,29 @@ fn credential_file() -> Result<CredentialFile> {
 }
 
 impl Credentials {
-    /// The sign-in for `server` (the context's server when None).
+    /// The sign-in for the context's server and org.
     pub fn load(server: Option<&str>) -> Result<Option<Self>> {
+        let ctx = Config::load()?.context();
         let server = match server {
             Some(s) => s.trim_end_matches('/').to_string(),
-            None => match Config::load()?.get("server") {
-                Some(s) => s,
+            None => match ctx.get("server") {
+                Some(s) => s.to_string(),
                 None => return Ok(None),
             },
         };
-        Ok(credential_file()?.remove(&server).map(|mut c| {
-            c.server = server;
+        Self::load_for(&server, ctx.get("org"))
+    }
+
+    /// The sign-in to use on `server` for `org`: the org's own, if it has one, else the server's.
+    pub fn load_for(server: &str, org: Option<&str>) -> Result<Option<Self>> {
+        let server = server.trim_end_matches('/');
+        let mut all = credential_file()?;
+        let key = org
+            .map(|o| org_key(server, o))
+            .filter(|k| all.contains_key(k))
+            .unwrap_or_else(|| server.to_string());
+        Ok(all.remove(&key).map(|mut c| {
+            c.server = key;
             c
         }))
     }
@@ -255,10 +273,13 @@ impl Credentials {
         write_private("credentials.json", &serde_json::to_string_pretty(&all)?)
     }
 
-    /// Forget the sign-in for `server`; whether there was one.
+    /// Forget every sign-in to `server` (its own and its orgs'); whether there was one.
     pub fn remove(server: &str) -> Result<bool> {
+        let server = server.trim_end_matches('/');
         let mut all = credential_file()?;
-        let had = all.remove(server.trim_end_matches('/')).is_some();
+        let before = all.len();
+        all.retain(|k, _| k != server && !k.starts_with(&format!("{server}#")));
+        let had = all.len() < before;
         write_private("credentials.json", &serde_json::to_string_pretty(&all)?)?;
         Ok(had)
     }
@@ -301,6 +322,8 @@ pub struct LoginOptions {
     pub client_secret: Option<String>,
     /// Print the sign-in URL instead of opening a browser.
     pub no_browser: bool,
+    /// Sign in for this org: through its own identity provider, if it has one.
+    pub org: Option<String>,
 }
 
 fn now() -> u64 {
@@ -361,13 +384,23 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         opts.client_id.clone(),
         opts.client_secret.clone(),
     );
+    // Set when the server sends us to an org's own provider.
+    let mut org_provider: Option<String> = None;
     if issuer.is_none() || client_id.is_none() {
         let server = server.context(
             "no server to ask how to sign in: pass --server (or `memstore config set server <url>`), or --issuer and --client-id",
         )?;
-        let meta = get_json(&format!("{server}/.well-known/oauth-protected-resource"))
-            .await
-            .context("the server didn't say how to sign in; pass --issuer and --client-id")?;
+        let query = opts
+            .org
+            .as_deref()
+            .map(|o| format!("?org={o}"))
+            .unwrap_or_default();
+        let meta = get_json(&format!(
+            "{server}/.well-known/oauth-protected-resource{query}"
+        ))
+        .await
+        .context("the server didn't say how to sign in; pass --issuer and --client-id")?;
+        org_provider = meta["memstore_org"].as_str().map(String::from);
         issuer = issuer.or_else(|| meta["authorization_servers"][0].as_str().map(String::from));
         client_id = client_id.or_else(|| meta["memstore_cli_client_id"].as_str().map(String::from));
         client_secret = client_secret.or_else(|| {
@@ -450,8 +483,13 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         token_endpoint,
         client_id,
         client_secret,
-        // Sign-ins are kept per server; one made without a server is kept under its provider.
-        server: server.map_or(issuer, String::from),
+        // Sign-ins are kept per server (and per org, through an org's own provider); one made without a
+        // server is kept under its provider.
+        server: match (server, &org_provider) {
+            (Some(s), Some(o)) => org_key(s, o),
+            (Some(s), None) => s.to_string(),
+            (None, _) => issuer,
+        },
         ..Default::default()
     };
     creds.take(&tokens)?;
@@ -460,6 +498,16 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
 }
 
 impl Credentials {
+    /// The org whose own provider this sign-in is through, if it is.
+    pub fn org(&self) -> Option<&str> {
+        self.server.split_once('#').map(|(_, o)| o)
+    }
+
+    /// The ID token's claims (unverified: for showing what the provider says).
+    pub fn claims(&self) -> Value {
+        self.id_token.as_deref().map(claims).unwrap_or(Value::Null)
+    }
+
     /// Fill in a token response.
     fn take(&mut self, t: &Value) -> Result<()> {
         self.access_token = t["access_token"]
@@ -610,7 +658,7 @@ pub async fn call_on(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let mut creds = Credentials::load(Some(server))?
+    let mut creds = Credentials::load_for(server, org)?
         .with_context(|| format!("not signed in to {server}: run `memstore auth login`"))?;
     let bearer = creds.bearer().await?;
     let url = format!("{server}{path}");
