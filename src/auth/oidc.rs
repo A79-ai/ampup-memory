@@ -59,6 +59,31 @@ impl OidcConfig {
         })
     }
 
+    /// Keys at a known URL, no discovery (Google's IAP publishes a JWK set and no OpenID configuration).
+    pub(crate) fn with_keys(issuer: &str, jwks_uri: &str, audiences: Vec<String>) -> Self {
+        OidcConfig {
+            issuer: issuer.trim_end_matches('/').to_string(),
+            audiences,
+            jwks_uri: jwks_uri.to_string(),
+            keys: tokio::sync::RwLock::new((None, jsonwebtoken::jwk::JwkSet { keys: vec![] })),
+        }
+    }
+
+    /// Re-read the key set now; how many keys it holds.
+    pub(crate) async fn fetch_keys(&self) -> Result<usize> {
+        let set: jsonwebtoken::jwk::JwkSet = provider_http()
+            .get(&self.jwks_uri)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .context("issuer's signing keys")?;
+        let n = set.keys.len();
+        *self.keys.write().await = (Some(std::time::Instant::now()), set);
+        Ok(n)
+    }
+
     /// Whether `token` claims to come from this issuer (unverified: picks the checker, nothing more).
     pub fn claims_issuer(&self, token: &str) -> bool {
         jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
@@ -110,12 +135,24 @@ impl OidcConfig {
         audiences: &[String],
     ) -> Result<(String, serde_json::Value)> {
         use jsonwebtoken::Algorithm::*;
+        self.verify_with(
+            token,
+            audiences,
+            &[RS256, RS384, RS512, ES256, ES384, PS256, EdDSA],
+        )
+        .await
+    }
+
+    /// [`Self::verify_for`] accepting only `algs` (an issuer that signs one way, like IAP's ES256, pins it).
+    pub(crate) async fn verify_with(
+        &self,
+        token: &str,
+        audiences: &[String],
+        algs: &[jsonwebtoken::Algorithm],
+    ) -> Result<(String, serde_json::Value)> {
         let header = jsonwebtoken::decode_header(token).context("invalid token")?;
         anyhow::ensure!(
-            matches!(
-                header.alg,
-                RS256 | RS384 | RS512 | ES256 | ES384 | PS256 | EdDSA
-            ),
+            algs.contains(&header.alg),
             "token signed with {:?}, not an identity provider's key",
             header.alg
         );

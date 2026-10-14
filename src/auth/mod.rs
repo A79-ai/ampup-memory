@@ -2,10 +2,12 @@
 //! may read ([`acl`]).
 
 pub mod acl;
+pub mod iap;
 pub mod oidc;
 pub mod secret;
 pub mod tokens;
 
 pub use acl::*;
+pub use iap::Iap;
 pub use oidc::*;
 pub use tokens::*;

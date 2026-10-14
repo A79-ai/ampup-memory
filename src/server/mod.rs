@@ -233,6 +233,8 @@ enum Identity {
     Google {
         bigquery: Option<String>,
         audiences: Vec<String>,
+        /// IAP in front of the service (`MEMSTORE_IAP_AUDIENCE`): people arrive with its assertion header.
+        iap: Option<auth::Iap>,
     },
 }
 
@@ -544,6 +546,7 @@ async fn request_principal(
     state: &State,
     source: &Identity,
     caller_token: Option<&str>,
+    via_iap: bool,
     session_user: Option<&str>,
 ) -> Result<Authed> {
     let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
@@ -576,6 +579,17 @@ async fn request_principal(
         return Ok(plain(p.clone()));
     }
     let p = match source {
+        Identity::Google { iap: Some(iap), .. } if via_iap => {
+            let email = iap.verify(token).await?;
+            let groups = match platform::google_groups(&email).await {
+                Ok(groups) => groups,
+                Err(e) => {
+                    eprintln!("groups of {email} unavailable (no group access): {e:#}");
+                    vec![]
+                }
+            };
+            gateway_principal(state, email, groups)?
+        }
         Identity::Google { bigquery, .. } => {
             let (email, sub) = platform::google_caller(
                 token,
@@ -955,6 +969,16 @@ pub async fn identity_check() -> Vec<Check> {
                     Some(a) => Ok(a),
                 },
             );
+            if let Ok(aud) = std::env::var("MEMSTORE_IAP_AUDIENCE") {
+                let keys = std::env::var("MEMSTORE_IAP_JWKS_URL").unwrap_or_else(|_| auth::iap::KEYS_URL.into());
+                check(
+                    "MEMSTORE_IAP_AUDIENCE",
+                    match auth::Iap::new(&aud, &keys) {
+                        Ok(iap) => iap.probe().await,
+                        Err(e) => Err(e),
+                    },
+                );
+            }
             check(
                 "Cloud Run IAM",
                 platform::cloud_run_verifies_callers()
@@ -1191,6 +1215,14 @@ async fn sources_from(
         sources.push(match *name {
             "snowflake" => Identity::Snowflake,
             "google" => Identity::Google {
+                iap: match std::env::var("MEMSTORE_IAP_AUDIENCE") {
+                    Ok(aud) => Some(auth::Iap::new(
+                        &aud,
+                        &std::env::var("MEMSTORE_IAP_JWKS_URL")
+                            .unwrap_or_else(|_| auth::iap::KEYS_URL.into()),
+                    )?),
+                    Err(_) => None,
+                },
                 bigquery: std::env::var("MEMSTORE_BIGQUERY_CALLER").ok(),
                 // This service's URLs, comma-separated: intact tokens must be minted for one of them.
                 audiences: std::env::var("MEMSTORE_ID_AUDIENCE")
@@ -1221,7 +1253,7 @@ impl State {
     /// The source a request is identified by, with its credential: the first whose credential it carries.
     /// A bearer goes to `token` when it is an API key or a JWT from one of `token`'s own issuers, else to
     /// `google` when there is one; a request with no credential has no source and is refused.
-    fn pick(&self, headers: &hyper::HeaderMap) -> (Option<&Identity>, Option<String>) {
+    fn pick(&self, headers: &hyper::HeaderMap) -> (Option<&Identity>, Option<String>, bool) {
         let bearer = headers
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok()?.split_once(' '))
@@ -1232,30 +1264,42 @@ impl State {
             .get("sf-context-current-user-token")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+        let iap = headers
+            .get(auth::iap::HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let google_too = self.google().is_some();
         for src in &self.sources {
             match src {
-                Identity::Fixed => return (Some(src), None),
+                Identity::Fixed => return (Some(src), None, false),
                 Identity::Snowflake => {
                     if snowflake.is_some() {
-                        return (Some(src), snowflake);
+                        return (Some(src), snowflake, false);
                     }
                 }
                 Identity::Token(auth) => {
                     if let Some(t) = &bearer
                         && (!google_too || auth.issues(t))
                     {
-                        return (Some(src), bearer);
+                        return (Some(src), bearer, false);
                     }
                 }
-                Identity::Google { .. } => {
-                    if bearer.is_some() {
-                        return (Some(src), bearer);
+                Identity::Google { iap: proxy, .. } => {
+                    // A person through IAP: the proxy's assertion, whatever bearer the client also sent.
+                    if proxy.is_some() && iap.is_some() {
+                        return (Some(src), iap, true);
+                    }
+                    // A bearer the token source issued (a key, its own JWT) is that source's, whatever
+                    // the order; anything else is a Google token.
+                    if let Some(t) = &bearer
+                        && !self.token_auth().is_some_and(|a| a.issues(t))
+                    {
+                        return (Some(src), bearer, false);
                     }
                 }
             }
         }
-        (None, None)
+        (None, None, false)
     }
 
     fn token_auth(&self) -> Option<&auth::TokenAuth> {
@@ -1633,7 +1677,7 @@ async fn handle(
         });
     }
     if !internal && path == "/metrics" {
-        let (_, token) = state.pick(req.headers());
+        let (_, token, _) = state.pick(req.headers());
         return Ok(match require_admin(&state, token.as_deref()).await {
             Ok(_) => metrics_reply(&state),
             Err(e) => {
@@ -1673,7 +1717,7 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
-    let (source, caller_token) = state.pick(req.headers());
+    let (source, caller_token, via_iap) = state.pick(req.headers());
     if req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
@@ -1767,6 +1811,7 @@ async fn handle(
             &state,
             source,
             caller_token.as_deref(),
+            via_iap,
             session_user.as_deref(),
         )
         .await
