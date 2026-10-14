@@ -1207,6 +1207,106 @@ fn excerpt(body: &str, around: Option<&str>, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Principal, Value, excerpt, json};
+    use sha2::Digest;
+
+    const KEY: &str = "msk_serve_test_key";
+    const ADMIN_KEY: &str = "msk_serve_test_admin";
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A token-identity `State` over an empty local catalog: one service key, one admin key, JWTs for org o1.
+    async fn token_state() -> (super::State, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = crate::platform::local(&format!("file://{}", dir.path().display()))
+            .await
+            .unwrap();
+        let row = |id: &str, key: &str, admin: bool| {
+            format!(
+                r#"{{"id":"{id}","sha256":"{}","user":"svc:{id}","groups":["o1"],"admin":{admin}}}"#,
+                crate::authz::hex(&sha2::Sha256::digest(key.as_bytes()))
+            )
+        };
+        let keys = format!("[{},{}]", row("app", KEY, false), row("ops", ADMIN_KEY, true));
+        let jwt = crate::authz::JwtConfig::new(Some(SECRET), None, "ampup", "memstore", "o1").unwrap();
+        let auth = crate::authz::TokenAuth::new(Some(&keys), Some(jwt)).unwrap();
+        let state = super::State {
+            store: std::sync::RwLock::new(std::sync::Arc::new(crate::Store::new(catalog))),
+            scope: crate::Scope::Org,
+            groups: vec!["deployment".into()],
+            identity: super::Identity::Token(auth),
+            fn_secret: None,
+            cloud_run_verifies: Default::default(),
+            service_urls: Default::default(),
+            learned_bigquery: Default::default(),
+            learning: Default::default(),
+            callers: Default::default(),
+            closures: Default::default(),
+        };
+        (state, dir)
+    }
+
+    fn jwt(exp_in: i64, org: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &json!({"sub":"u1","email":"amy@x.com","org":org,"iss":"ampup","aud":"memstore",
+                "exp":now + exp_in,"groups":["t7"]}),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn token_callers_are_who_their_key_or_jwt_says() {
+        let (state, _dir) = token_state().await;
+        let p = super::request_principal(&state, Some(KEY), None).await.unwrap();
+        assert_eq!(p.user(), "svc:app");
+        // the deployment's groups come first, then the key's
+        assert_eq!(p.groups(), ["deployment", "o1"]);
+        let p = super::request_principal(&state, Some(&jwt(60, "o1")), None).await.unwrap();
+        assert_eq!((p.user(), p.groups()), ("amy@x.com", &["deployment".to_string(), "t7".to_string()][..]));
+        for bad in [None, Some("msk_unknown"), Some("garbage")] {
+            assert!(super::request_principal(&state, bad, None).await.is_err(), "{bad:?}");
+        }
+        assert!(super::request_principal(&state, Some(&jwt(-600, "o1")), None).await.is_err(), "expired");
+        assert!(super::request_principal(&state, Some(&jwt(60, "o2")), None).await.is_err(), "other org");
+        // verified on every request: nothing is cached to outlive a token's exp
+        assert!(state.callers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closure_pushes_need_an_admin_key_and_land_on_the_next_request() {
+        let (state, _dir) = token_state().await;
+        let body = br#"{"user":"amy@x.com","add":["o1.slack.C09"],"remove":["t7"]}"#;
+        let amy_token = jwt(60, "o1");
+        let amy = || super::request_principal(&state, Some(&amy_token), None);
+        // a service key, a user's JWT, no token and a bad body change nothing
+        for tok in [Some(KEY), Some(amy_token.as_str()), None] {
+            assert!(super::set_closure(&state, tok, body).is_err());
+        }
+        for bad in [&br#"{"add":["x"]}"#[..], br#"{"user":"a","add":[""]}"#, br#"{"user":"a","add":["a,b"]}"#, b"not json"] {
+            assert!(super::set_closure(&state, Some(ADMIN_KEY), bad).is_err());
+        }
+        assert_eq!(amy().await.unwrap().groups(), ["deployment", "t7"]);
+
+        super::set_closure(&state, Some(ADMIN_KEY), body).unwrap();
+        assert_eq!(amy().await.unwrap().groups(), ["deployment", "o1.slack.C09"]);
+        // other callers are untouched
+        let other = super::request_principal(&state, Some(KEY), None).await.unwrap();
+        assert_eq!(other.groups(), ["deployment", "o1"]);
+        // an empty change clears it
+        super::set_closure(&state, Some(ADMIN_KEY), br#"{"user":"amy@x.com"}"#).unwrap();
+        assert_eq!(amy().await.unwrap().groups(), ["deployment", "t7"]);
+    }
+
+    #[tokio::test]
+    async fn closure_pushes_are_refused_without_token_identity() {
+        let (mut state, _dir) = token_state().await;
+        state.identity = super::Identity::Fixed;
+        assert!(super::set_closure(&state, Some(ADMIN_KEY), br#"{"user":"a"}"#).is_err());
+    }
 
     /// Every tool description an agent on a scope with `schema` reads.
     fn described(schema: Option<&crate::schema::Schema>) -> String {

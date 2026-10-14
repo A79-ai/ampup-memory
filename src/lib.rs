@@ -3188,7 +3188,45 @@ mod latest_acl_tests {
 
 #[cfg(test)]
 mod principal_tests {
-    use super::Principal;
+    use super::{Principal, Vis};
+    use std::collections::{HashMap, HashSet};
+
+    fn vis(acls: &[(&str, &[&str])]) -> Vis {
+        let acls: HashMap<String, Vec<String>> = acls
+            .iter()
+            .map(|(e, a)| (e.to_string(), a.iter().map(|s| s.to_string()).collect()))
+            .collect();
+        Vis {
+            committed: HashSet::new(),
+            index: crate::authz::AclIndex::build(&acls),
+            acls,
+            quotes: HashMap::new(),
+            schema: None,
+            closures: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn adding_groups_widens_what_a_principal_sees() {
+        let v = vis(&[("e", &["group:eng"])]);
+        let mut p = Principal::new("bob", &[]);
+        assert!(!v.can_see_episode("e", &p));
+        p.add_groups(["eng".to_string()]);
+        assert!(v.can_see_episode("e", &p), "the memoized set is rebuilt");
+        assert_eq!((p.user(), p.groups()), ("bob", &["eng".to_string()][..]));
+    }
+
+    /// A reader keeps its answer per snapshot: the same principal asked of a newer snapshot (an ACL
+    /// changed) sees the new answer, and a clone shares nothing stale.
+    #[test]
+    fn a_principals_memo_follows_the_snapshot_it_is_asked_about() {
+        let (before, after) = (vis(&[("e", &["user:bob"])]), vis(&[("e", &["user:amy"])]));
+        let bob = Principal::new("bob", &[]);
+        assert!(before.can_see_episode("e", &bob));
+        assert!(!after.can_see_episode("e", &bob), "revoked in the newer snapshot");
+        assert!(before.can_see_episode("e", &bob.clone()));
+        assert!(!before.can_see_episode("nope", &bob), "unknown episodes are never visible");
+    }
 
     #[test]
     fn snowflake_users_and_roles_match_exactly_and_fail_closed() {
