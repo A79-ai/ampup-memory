@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod auth;
 pub mod harness;
+pub mod offboard;
 pub mod people;
 pub mod platform;
 pub mod query;

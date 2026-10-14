@@ -2154,6 +2154,41 @@ async fn directory_change(
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
+    if req["op"] == "forget_user" || req["op"] == "export_org" {
+        // Offboarding: an org's admins in their own org, the operator anywhere (`crate::offboard`).
+        let actor = Actor {
+            user: who.user().to_string(),
+            superuser,
+            via: via.clone(),
+            owner: false,
+            vouched_keys: Default::default(),
+        };
+        let org = req["org"].as_str();
+        if req["op"] == "export_org" {
+            let org = org.ok_or_else(|| Refused("which org?".into()))?;
+            let files = crate::offboard::export_org(&store, &actor, org).await?;
+            let files: serde_json::Map<String, Value> = files
+                .into_iter()
+                .map(|(p, rows)| (p, json!(rows)))
+                .collect();
+            return Ok(json!({"org": org, "files": files}));
+        }
+        let user = req["user"].as_str().unwrap_or_default();
+        let done = crate::offboard::forget_user(&store, &actor, user, org).await?;
+        // This server's own caches of what was rewritten go with a fresh store.
+        renew_store(state);
+        return Ok(done);
+    }
+    let deleting = match req["op"].as_str() {
+        Some("delete_org") => req["org"].as_str().map(String::from),
+        _ => None,
+    };
+    if deleting.is_some() && req["dry_run"] != true {
+        // This server's buffered audit rows land before the org's rows are removed from the table.
+        if let Err(e) = state.audit.flush(&store).await {
+            eprintln!("audit: events not written before an org delete: {e:#}");
+        }
+    }
     let mut change: Change = serde_json::from_value(req.clone())
         .map_err(|e| Refused(format!("not a directory change: {e}")))?;
     // `apikey import --self`: the file key this request is made with, as this server holds it.
@@ -2252,8 +2287,28 @@ async fn directory_change(
     if !dry_run {
         *state.providers.lock().unwrap() = None;
     }
+    if let (Some(org), false) = (&deleting, dry_run) {
+        // Nothing of the org is served, indexed or counted here any more.
+        state
+            .served
+            .lock()
+            .unwrap()
+            .retain(|s| s.org_name() != Some(org.as_str()));
+        state.key_uses.lock().unwrap().retain(|_, u| &u.org != org);
+        renew_store(state);
+    }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     Ok(json!({"changes": changes, "dry_run": dry_run}))
+}
+
+/// Replace the server's store with a fresh one on the same catalog (sharing the directory): after memory
+/// was deleted, nothing this server cached of it is served again.
+fn renew_store(state: &State) {
+    let fresh = {
+        let current = state.store.read().unwrap().clone();
+        Arc::new(Store::new(current.catalog.clone()).sharing_directory(&current))
+    };
+    *state.store.write().unwrap() = fresh;
 }
 
 /// Row-at-a-time functions over HTTP. `/query` takes a query (see `query`) and returns its answer;
@@ -2772,7 +2827,7 @@ fn provenance(who: &Principal, source: &str) -> String {
 }
 
 /// The tool every `remember_memory` episode's source starts with.
-const REMEMBER_SOURCE: &str = "mcp:remember_memory";
+pub(crate) const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 
 /// `remember_memory`'s source and body, checked.
 fn remember_args(args: &Value) -> Result<(&str, &str)> {
