@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result};
 
+use super::fetch::FetchPolicy;
+
 /// An identity provider's ID tokens (OpenID Connect): what people sign in with, through
 /// `memstore auth login` or an MCP client's OAuth flow. The provider's signing keys come from its
 /// discovery document and are re-read when a token names a key not seen yet (keys rotate).
@@ -13,16 +15,8 @@ pub struct OidcConfig {
     keys: tokio::sync::RwLock<(Option<std::time::Instant>, jsonwebtoken::jwk::JwkSet)>,
     /// Keys this old are re-read on the next token, so a key the issuer retired stops verifying.
     ttl: std::time::Duration,
-}
-
-/// For reading providers' documents and keys: no redirects (a provider's answer can't send the server
-/// somewhere else), and a provider that hangs doesn't hang requests for long.
-pub(crate) fn provider_http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .expect("http client")
+    /// How its keys are read: as they are (the operator's provider), or vetted (an org admin's).
+    fetch: FetchPolicy,
 }
 
 /// The keys of an issuer are re-read at most this often, so unknown-key tokens can't hammer it.
@@ -37,30 +31,41 @@ impl OidcConfig {
             !audiences.is_empty(),
             "an OIDC issuer needs its client ids (MEMSTORE_OIDC_AUDIENCE)"
         );
-        Self::discover_issuer(issuer, audiences).await
+        Self::discover_issuer(issuer, audiences, FetchPolicy::Trusted).await
     }
 
-    /// An org's provider: its client ids come with each check ([`Self::verify_for`]).
-    pub(crate) async fn discover_issuer(issuer: &str, audiences: Vec<String>) -> Result<Self> {
+    /// An org's provider: its client ids come with each check ([`Self::verify_for`]). With
+    /// [`FetchPolicy::Vetted`], the discovery document and the keys (whose URL the document names, maybe
+    /// on another host) are each vetted, and a failure says only [`super::fetch::UNREADABLE`].
+    pub(crate) async fn discover_issuer(
+        issuer: &str,
+        audiences: Vec<String>,
+        fetch: FetchPolicy,
+    ) -> Result<Self> {
         let issuer = issuer.trim_end_matches('/').to_string();
-        let doc: serde_json::Value = provider_http()
-            .get(format!("{issuer}/.well-known/openid-configuration"))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-            .context("OIDC discovery document")?;
-        let jwks_uri = doc["jwks_uri"]
-            .as_str()
-            .context("discovery document has no jwks_uri")?
-            .to_string();
+        let doc: serde_json::Value = fetch
+            .get_json(
+                &format!("{issuer}/.well-known/openid-configuration"),
+                "OIDC discovery document",
+            )
+            .await?;
+        let jwks_uri = match doc["jwks_uri"].as_str() {
+            Some(u) => u.to_string(),
+            None if fetch == FetchPolicy::Trusted => {
+                anyhow::bail!("discovery document has no jwks_uri")
+            }
+            None => {
+                eprintln!("org identity provider {issuer}: the discovery document has no jwks_uri");
+                anyhow::bail!(super::fetch::UNREADABLE)
+            }
+        };
         Ok(OidcConfig {
             issuer,
             audiences,
             jwks_uri,
             keys: tokio::sync::RwLock::new((None, jsonwebtoken::jwk::JwkSet { keys: vec![] })),
             ttl: JWKS_TTL,
+            fetch,
         })
     }
 
@@ -72,6 +77,7 @@ impl OidcConfig {
             jwks_uri: jwks_uri.to_string(),
             keys: tokio::sync::RwLock::new((None, jsonwebtoken::jwk::JwkSet { keys: vec![] })),
             ttl: JWKS_TTL,
+            fetch: FetchPolicy::Trusted,
         }
     }
 
@@ -134,15 +140,10 @@ impl OidcConfig {
         Ok(jsonwebtoken::DecodingKey::from_jwk(j)?)
     }
 
-    async fn read_keys(&self) -> Result<jsonwebtoken::jwk::JwkSet> {
-        provider_http()
-            .get(&self.jwks_uri)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+    pub(crate) async fn read_keys(&self) -> Result<jsonwebtoken::jwk::JwkSet> {
+        self.fetch
+            .get_json(&self.jwks_uri, "issuer's signing keys")
             .await
-            .context("issuer's signing keys")
     }
 
     /// The user an ID token proves: its verified email.

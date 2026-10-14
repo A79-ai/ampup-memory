@@ -6,7 +6,10 @@
 //! - a member who writes the same text as someone else's `remember_memory` episode writes an episode of
 //!   their own: they can't re-ACL (hide or widen) the other author's episode;
 //! - an org's admin can't name another org's `env:MEMSTORE_IDP_SECRET_…` variable as their client
-//!   secret, which the server would then hand out as theirs.
+//!   secret, which the server would then hand out as theirs;
+//! - an org's admin can't make the server fetch from internal hosts (loopback, the private network,
+//!   the cloud's metadata service) through their provider's issuer, its keys' URL or a redirect, and the
+//!   refusal reads the same whether or not the host is up.
 
 use std::time::{Duration, Instant};
 
@@ -103,6 +106,11 @@ async fn start_idp() -> String {
 /// `globex` (gary its admin). Its keys file holds the operator's admin key and a plain file key in
 /// alice's name; its environment holds acme's client secret. Returns (server URL, issuer, catalog dir).
 async fn start() -> (String, String, tempfile::TempDir) {
+    start_with(true).await
+}
+
+/// [`start`]; `local_issuers`: orgs' providers may be on this machine (`MEMSTORE_ALLOW_LOCAL_ISSUERS`).
+async fn start_with(local_issuers: bool) -> (String, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let issuer = start_idp().await;
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
@@ -116,14 +124,15 @@ async fn start() -> (String, String, tempfile::TempDir) {
         {"id": "platform", "sha256": sha(ADMIN_KEY), "user": "svc:platform", "admin": true},
         {"id": "alicefile", "sha256": sha(ALICE_FILE_KEY), "user": "alice@acme.com"},
     ]);
-    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
-        .unwrap()
-        .allow_local_issuers()
-        .with_oidc(
-            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
-                .await
-                .unwrap(),
-        );
+    let mut token_auth = TokenAuth::new(Some(&keys.to_string()), None).unwrap();
+    if local_issuers {
+        token_auth = token_auth.allow_local_issuers();
+    }
+    let token_auth = token_auth.with_oidc(
+        OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+            .await
+            .unwrap(),
+    );
     let port = free_port();
     tokio::spawn(serve_with(
         port,
@@ -325,7 +334,8 @@ async fn an_org_admin_names_only_their_own_org_s_secret_variable() {
     let [alice, gary] = ["alice@acme.com", "gary@globex.com"].map(|u| id_token(&issuer, u));
     let provider = |org: &str, var: &str| {
         json!({"op": "set_provider", "org": org, "provider": {"kind": "oidc", "issuer": issuer,
-               "client_ids": [format!("{org}-cli")], "client_secret": format!("env:{var}"),
+               "client_ids": [format!("{org}-cli")], "client_type": "public",
+               "client_secret": format!("env:{var}"),
                "groups_claim": "groups", "required": false}})
     };
     let meta = |org: &'static str| {
@@ -368,4 +378,228 @@ async fn an_org_admin_names_only_their_own_org_s_secret_variable() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(meta("acme").await.contains(ACME_SECRET));
+}
+
+/// What a refused provider change says, with the issuer it names taken out: everything else must be the
+/// same, whatever the host is and whether or not it is up.
+fn refusal(body: &Value, issuer: &str) -> String {
+    body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .replace(issuer.trim_end_matches('/'), "<issuer>")
+}
+
+type Count = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+/// A listener that answers nothing and counts who connects: a host that is up.
+async fn counting_listener(addr: &str) -> Option<(u16, Count)> {
+    let l = tokio::net::TcpListener::bind(addr).await.ok()?;
+    let port = l.local_addr().unwrap().port();
+    let n = Count::default();
+    let seen = n.clone();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = l.accept().await {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(conn);
+        }
+    });
+    Some((port, n))
+}
+
+/// acme's admin points acme's provider at hosts only the server can reach. Each is refused
+/// before anything is fetched (a host that is up sees no connection), quickly (an unreachable private
+/// address doesn't wait for a timeout), and in the same words whether the host is up, down or never
+/// tried, so the refusals map nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
+    // As deployed: no MEMSTORE_ALLOW_LOCAL_ISSUERS.
+    let (s, issuer, _dir) = start_with(false).await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let (up, connections) = counting_listener("127.0.0.1:0").await.unwrap();
+    // The same port on ::1, where the machine has IPv6.
+    let up6 = counting_listener(&format!("[::1]:{up}")).await;
+    let down = free_port();
+    let targets = [
+        format!("https://127.0.0.1:{up}"),
+        format!("https://127.0.0.1:{down}"),
+        format!("https://localhost:{up}"),
+        format!("https://[::1]:{up}"),
+        format!("https://[::1]:{down}"),
+        // 127.0.0.1 written as one decimal number, in octal, in hex, and IPv4-mapped.
+        format!("https://2130706433:{up}"),
+        format!("https://0177.0.0.1:{up}"),
+        format!("https://0x7f.1:{up}"),
+        format!("https://[::ffff:127.0.0.1]:{up}"),
+        format!("https://0.0.0.0:{up}"),
+        format!("https://[::]:{up}"),
+        // Another name in the URL's userinfo; the host is 127.0.0.1.
+        format!("https://accounts.google.com@127.0.0.1:{up}"),
+        "https://10.1.2.3".into(),
+        "https://172.16.0.1".into(),
+        "https://192.168.0.1".into(),
+        "https://100.64.0.1".into(),
+        "https://169.254.169.254".into(),
+        "https://[::ffff:169.254.169.254]".into(),
+        "https://[::ffff:a9fe:a9fe]".into(),
+        "https://[fe80::1]".into(),
+        "https://[fd00:ec2::254]".into(),
+        "https://224.0.0.1".into(),
+        // The stand-in provider itself, which works where local providers are allowed.
+        issuer.clone(),
+    ];
+    let mut said = std::collections::BTreeSet::new();
+    for target in &targets {
+        let change = json!({"op": "set_provider", "org": "acme", "provider": {"kind": "oidc",
+            "issuer": target, "client_ids": ["acme-cli"], "groups_claim": "groups", "required": false}});
+        let t = Instant::now();
+        let (status, body) = post(&s, "/admin", &alice, &change).await;
+        assert_eq!(status, 403, "{target}: {body}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "{target} took {:?}: was it tried?",
+            t.elapsed()
+        );
+        said.insert(refusal(&body, target));
+    }
+    assert_eq!(said.len(), 1, "the refusals differ: {said:#?}");
+    let said = said.into_iter().next().unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "can't use <issuer> as an identity provider: {}",
+            auth::fetch::UNREADABLE
+        )
+    );
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+    if let Some((_, n)) = up6 {
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+    let (_, view) = post(
+        &s,
+        "/admin",
+        ADMIN_KEY,
+        &json!({"op": "show", "org": "acme"}),
+    )
+    .await;
+    assert!(view["view"].get("provider").is_none(), "{view}");
+}
+
+/// A stand-in provider whose discovery documents, under `/<case>/`, each try to send the server
+/// somewhere else: through their keys' URL, or a redirect. `/good/` is a working provider, reached by a
+/// redirect from `/hop/`. Returns its base URL.
+async fn start_tricky_idp() -> String {
+    let port = free_port();
+    let base = format!("http://127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let b = base.clone();
+    tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let b = b.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let b = b.clone();
+                        async move {
+                            let doc =
+                                |jwks: &str| (200, None, json!({"issuer": "x", "jwks_uri": jwks}));
+                            let to = |loc: &str| (302, Some(loc.to_string()), Value::Null);
+                            let path = req
+                                .uri()
+                                .path()
+                                .trim_end_matches("/.well-known/openid-configuration");
+                            let (status, location, body) = match path {
+                                "/jwks-private" => doc("https://10.0.0.1/jwks"),
+                                "/jwks-metadata" => doc("http://169.254.169.254/latest/meta-data/"),
+                                "/jwks-mapped" => doc("https://[::ffff:a9fe:a9fe]/jwks"),
+                                // 10.0.0.1 as one decimal number.
+                                "/jwks-decimal" => doc("https://167772161/jwks"),
+                                "/jwks-redirect" => doc(&format!("{b}/keys-elsewhere")),
+                                "/keys-elsewhere" => to("http://10.0.0.1/keys"),
+                                "/redirect-metadata" => {
+                                    to("http://169.254.169.254/latest/meta-data/")
+                                }
+                                "/redirect-private" => {
+                                    to("https://10.0.0.1/.well-known/openid-configuration")
+                                }
+                                "/hop" => to("/good/.well-known/openid-configuration"),
+                                "/good" => doc(&format!("{b}/jwks")),
+                                "/jwks" => (
+                                    200,
+                                    None,
+                                    json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+                                        "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]}),
+                                ),
+                                _ => (404, None, Value::Null),
+                            };
+                            let mut r = hyper::Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json");
+                            if let Some(l) = location {
+                                r = r.header("location", l);
+                            }
+                            Ok::<_, hyper::Error>(
+                                r.body(Full::new(Bytes::from(body.to_string()))).unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    base
+}
+
+/// with providers on this machine allowed (as these tests run them), a provider's own answers
+/// still can't send the server to the private network or the metadata service: not through the keys'
+/// URL its discovery document names (maybe on another host), nor through a redirect. Each hop is vetted,
+/// so a redirect to a good place is still followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_s_answers_can_t_send_the_server_to_internal_hosts() {
+    let (s, issuer, _dir) = start().await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let idp = start_tricky_idp().await;
+    let set = |issuer: String| {
+        json!({"op": "set_provider", "org": "acme", "provider": {"kind": "oidc",
+            "issuer": issuer, "client_ids": ["acme-cli"], "groups_claim": "groups", "required": false}})
+    };
+    let mut said = std::collections::BTreeSet::new();
+    for case in [
+        "jwks-private",
+        "jwks-metadata",
+        "jwks-mapped",
+        "jwks-decimal",
+        "jwks-redirect",
+        "redirect-metadata",
+        "redirect-private",
+    ] {
+        let target = format!("{idp}/{case}");
+        let t = Instant::now();
+        let (status, body) = post(&s, "/admin", &alice, &set(target.clone())).await;
+        assert_eq!(status, 403, "{case}: {body}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "{case}: {:?}",
+            t.elapsed()
+        );
+        said.insert(refusal(&body, &target));
+    }
+    assert_eq!(said.len(), 1, "the refusals differ: {said:#?}");
+    let (_, view) = post(
+        &s,
+        "/admin",
+        ADMIN_KEY,
+        &json!({"op": "show", "org": "acme"}),
+    )
+    .await;
+    assert!(view["view"].get("provider").is_none(), "{view}");
+
+    // A redirect on this machine is vetted and followed, and the provider works.
+    let (status, body) = post(&s, "/admin", &alice, &set(format!("{idp}/hop"))).await;
+    assert_eq!(status, 200, "{body}");
 }

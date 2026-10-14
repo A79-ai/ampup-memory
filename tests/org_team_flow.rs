@@ -1270,6 +1270,7 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
             u,
             "--client-id",
             "initech-cli",
+            "--public-client",
             "--client-secret",
             secret,
         ]
@@ -1436,6 +1437,14 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
     );
     assert!(text.contains("ok initech client secret: sealed"), "{text}");
     assert!(!text.contains("legacy-plain-secret"), "{text}");
+    // Its client type wasn't declared either (the secret is still served, as before): flagged too.
+    // Initech's is declared public.
+    assert!(
+        text.contains("FAIL legacy client type: the client type isn't declared")
+            && text.contains("--public-client")
+            && !text.contains("initech client type"),
+        "{text}"
+    );
     // A server with another key can't open initech's.
     let other = auth::secret::SecretKey::parse(&"ab".repeat(32)).unwrap();
     let checks = memstore::server::directory_secrets_check(&dir, Some(&other), &|_| None);
@@ -1539,6 +1548,208 @@ async fn an_org_s_client_secret_is_kept_out_of_the_directory_and_still_signs_peo
             .any(|c| c.what == "initech client secret" && c.ok),
         "initech's env: secret resolves"
     );
+}
+
+/// `/.well-known/oauth-protected-resource?org=` answers anyone, so only a public client's
+/// secret may be in it. `auth setup` says which kind the CLI's client is. A confidential client's secret
+/// is never taken (not by the CLI, not by the server, not even from the operator, and not as an `env:`
+/// name), so it is in no answer, view, error or file; the CLI signs in with PKCE alone. A confidential
+/// secret written into the directory by other means is still never served, and `identity check` flags it.
+#[tokio::test]
+async fn a_confidential_client_s_secret_is_never_taken_or_served() {
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const CONFIDENTIAL: &str = "okta-web-app-confidential-secret";
+    const IN_ENV: &str = "confidential-secret-in-the-servers-environment";
+    let server_env = [
+        ("MEMSTORE_SECRET_KEY", KEY),
+        ("MEMSTORE_IDP_SECRET_INITECH", IN_ENV),
+    ];
+    let env = start_with(true, Some(KEY), &server_env).await;
+    let okta = start_idp_for("initech-cli").await;
+    let s = env.server.as_str();
+    let (ops, peter) = (Person::new(), Person::new());
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "initech", "--admin", "peter@initech.com"])
+        .await;
+    peter
+        .sign_in(
+            &env,
+            "peter@initech.com",
+            &["join", s, "--org", "initech", "--no-browser"],
+        )
+        .await;
+    let u = okta.url.as_str();
+    let setup = |extra: &[&'static str]| {
+        let mut args = vec![
+            "auth",
+            "setup",
+            "--org",
+            "initech",
+            "--provider",
+            "okta",
+            "--issuer",
+            u,
+            "--client-id",
+            "initech-cli",
+        ];
+        args.extend_from_slice(extra);
+        args
+    };
+    let http = reqwest::Client::new();
+    let meta = || {
+        let http = http.clone();
+        let url = format!("{s}/.well-known/oauth-protected-resource?org=initech");
+        async move { http.get(url).send().await.unwrap().text().await.unwrap() }
+    };
+
+    // The org's admin, at the CLI: a confidential client with its secret is refused before anything is
+    // sent, and so is a secret whose client's kind isn't said.
+    let out = peter
+        .refused(&setup(&[
+            "--confidential-client",
+            "--client-secret",
+            CONFIDENTIAL,
+        ]))
+        .await;
+    assert!(
+        out.contains("confidential client's secret is never stored or handed out"),
+        "{out}"
+    );
+    assert!(!out.contains(CONFIDENTIAL), "{out}");
+    let out = peter
+        .refused(&setup(&["--client-secret", CONFIDENTIAL]))
+        .await;
+    assert!(
+        out.contains("--public-client") && out.contains("--confidential-client"),
+        "{out}"
+    );
+    assert!(!out.contains(CONFIDENTIAL), "{out}");
+
+    // Straight to the server, even as the operator: refused, and the refusal doesn't echo it. An `env:`
+    // name is refused too, without being looked up.
+    let change = |client_type: Option<&str>, secret: &str| {
+        let mut p = json!({"kind": "okta", "issuer": u, "client_ids": ["initech-cli"],
+                           "client_secret": secret, "groups_claim": "groups", "required": false});
+        if let Some(t) = client_type {
+            p["client_type"] = json!(t);
+        }
+        json!({"op": "set_provider", "org": "initech", "provider": p})
+    };
+    for (t, secret) in [
+        (Some("confidential"), CONFIDENTIAL),
+        (Some("confidential"), "env:MEMSTORE_IDP_SECRET_INITECH"),
+        (None, CONFIDENTIAL),
+    ] {
+        let (status, body) = post(s, "/admin", ADMIN_KEY, change(t, secret)).await;
+        assert_eq!(status, 403, "{t:?}: {body}");
+        let why = body.to_string();
+        assert!(
+            why.contains("confidential") && !why.contains(CONFIDENTIAL) && !why.contains(IN_ENV),
+            "{why}"
+        );
+    }
+    let m = meta().await;
+    assert!(!m.contains(CONFIDENTIAL) && !m.contains(IN_ENV), "{m}");
+    assert!(!m.contains("initech-cli"), "nothing was set up: {m}");
+
+    // A confidential client without its secret: set up, and the CLI signs in with PKCE alone (the
+    // provider sees no secret).
+    let out = peter.ok(&setup(&["--confidential-client"])).await;
+    assert!(out.contains("initech signs in with okta"), "{out}");
+    let m: Value = serde_json::from_str(&meta().await).unwrap();
+    assert_eq!(m["memstore_cli_client_id"], "initech-cli", "{m}");
+    assert!(m["memstore_cli_client_secret"].is_null(), "{m}");
+    let out = peter
+        .sign_in_at(
+            &okta,
+            "peter@initech.com",
+            &["auth", "login", "--no-browser"],
+        )
+        .await;
+    assert!(out.contains("counts in initech only"), "{out}");
+    assert!(okta.secrets.lock().unwrap().is_empty());
+    peter.ok(&["remote", "search", "anything"]).await;
+    let (_, view) = post(
+        s,
+        "/admin",
+        ADMIN_KEY,
+        json!({"op": "show", "org": "initech"}),
+    )
+    .await;
+    assert_eq!(
+        view["view"]["provider"]["client_type"], "confidential",
+        "{view}"
+    );
+    let out = peter.ok(&["org", "show"]).await;
+    assert!(
+        !out.contains(CONFIDENTIAL) && !out.contains(IN_ENV),
+        "{out}"
+    );
+    // Nowhere in the catalog either: not the directory, not the audit.
+    let leaked = files_containing(env.dir.path(), CONFIDENTIAL);
+    assert!(leaked.is_empty(), "the secret is in {leaked:?}");
+
+    // A confidential client's secret put into the directory some other way (by hand, by an older
+    // server): never served, and flagged.
+    ops.ok(&["create-org", "planted", "--admin", "pat@planted.com"])
+        .await;
+    let planted = json!({"kind": "oidc", "issuer": u, "client_ids": ["planted-cli"],
+                         "client_type": "confidential", "client_secret": CONFIDENTIAL,
+                         "groups_claim": "groups", "required": false});
+    env.store
+        .append_directory(&[directory::Event {
+            at: 0,
+            actor: "owner".into(),
+            op: "auth.provider".into(),
+            org: "planted".into(),
+            team: None,
+            user: None,
+            role: None,
+            detail: Some(planted.to_string()),
+            version: directory::EVENT_VERSION,
+        }])
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let m = loop {
+        let m: Value = http
+            .get(format!(
+                "{s}/.well-known/oauth-protected-resource?org=planted"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if m["memstore_org"] == "planted" || t.elapsed() > Duration::from_secs(15) {
+            break m;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(m["memstore_org"], "planted", "{m}");
+    assert!(m["memstore_cli_client_secret"].is_null(), "{m}");
+    assert!(!m.to_string().contains(CONFIDENTIAL), "{m}");
+    let dir = directory::Directory::load(&Store::new(env.catalog.clone()))
+        .await
+        .unwrap();
+    let key = auth::secret::SecretKey::parse(KEY).unwrap();
+    let checks = memstore::server::directory_secrets_check(&dir, Some(&key), &|_| None);
+    let flagged = checks
+        .iter()
+        .find(|c| c.what == "planted client type")
+        .expect("planted's client type is checked");
+    assert!(
+        !flagged.ok
+            && flagged
+                .detail
+                .contains("confidential client's secret is in the directory"),
+        "{}",
+        flagged.detail
+    );
+    assert!(!checks.iter().any(|c| c.detail.contains(CONFIDENTIAL)));
+    assert!(!checks.iter().any(|c| c.what == "initech client type"));
 }
 
 /// The key `apikey create` printed, once.
