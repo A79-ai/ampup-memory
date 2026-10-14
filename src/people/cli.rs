@@ -185,6 +185,29 @@ pub enum TeamCmd {
         #[arg(long)]
         org: Option<String>,
     },
+    /// Pilot from a csv (`email,name,manager,role,team`), no IdP: print each person's closure
+    Check { csv: PathBuf },
+    /// Pilot: issue one API key per person into the keys file (`MEMSTORE_API_KEYS`), printing each once
+    Keys {
+        csv: PathBuf,
+        /// JSON rows; created if missing
+        keys_file: PathBuf,
+        /// Only these people (comma-separated emails); otherwise everyone without a key
+        #[arg(long)]
+        only: Option<String>,
+        /// Re-issue for everyone (old keys stop working)
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Pilot: replace a running server's team: POST the csv to its `/team` with an admin key
+    Load {
+        csv: PathBuf,
+        /// The server, e.g. http://127.0.0.1:8080
+        url: String,
+        /// An admin API key (or MEMSTORE_ADMIN_KEY)
+        #[arg(long, env = "MEMSTORE_ADMIN_KEY")]
+        key: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -300,7 +323,13 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
             | PeopleCmd::CreateTeam { .. }
             | PeopleCmd::Invite(_)
             | PeopleCmd::Org(_)
-            | PeopleCmd::Team(_)
+            | PeopleCmd::Team(
+                TeamCmd::Create { .. }
+                    | TeamCmd::Delete { .. }
+                    | TeamCmd::List { .. }
+                    | TeamCmd::Add { .. }
+                    | TeamCmd::Remove { .. }
+            )
             | PeopleCmd::Member(_)
     );
     Ok(directory && (direct || !signed_in()?))
@@ -492,6 +521,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             to.change(change, false).await?;
         }
         PeopleCmd::Auth(a) => auth(a).await?,
+        PeopleCmd::Team(t @ (TeamCmd::Check { .. } | TeamCmd::Keys { .. } | TeamCmd::Load { .. })) => {
+            pilot(t).await?
+        }
         PeopleCmd::Config(c) => config(c)?,
     }
     Ok(())
@@ -1034,4 +1066,75 @@ async fn remote(r: &RemoteCmd) -> Result<()> {
         }
     };
     print_json(&v)
+}
+
+/// `memstore team check|keys|load`: a team pilot from a csv.
+async fn pilot(cmd: &TeamCmd) -> Result<()> {
+    use crate::people::team::{Team, issue_keys};
+    let read = |p: &PathBuf| {
+        std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+    };
+    match cmd {
+        TeamCmd::Create { .. }
+        | TeamCmd::Delete { .. }
+        | TeamCmd::List { .. }
+        | TeamCmd::Add { .. }
+        | TeamCmd::Remove { .. } => unreachable!("directory commands"),
+        TeamCmd::Check { csv } => {
+            let team = Team::parse(&read(csv)?)?;
+            for (email, closure) in team.closures() {
+                let p = team.get(&email).unwrap();
+                println!(
+                    "{email} ({}; manager {}): {}",
+                    p.name,
+                    p.manager.as_deref().unwrap_or("-"),
+                    closure.join(" ")
+                );
+            }
+            println!("{} people, ok", team.people().len());
+        }
+        TeamCmd::Keys {
+            csv,
+            keys_file,
+            only,
+            rotate,
+        } => {
+            let team = Team::parse(&read(csv)?)?;
+            let existing: Vec<serde_json::Value> = match std::fs::read_to_string(&keys_file) {
+                Ok(t) => serde_json::from_str(&t)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", keys_file.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) => anyhow::bail!("{}: {e}", keys_file.display()),
+            };
+            let only = only.as_deref().map_or(vec![], crate::split_list);
+            let (issued, rows) = issue_keys(&team, &existing, &only, *rotate)?;
+            let tmp = keys_file.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(&rows)?)?;
+            std::fs::rename(&tmp, &keys_file)?;
+            for (email, key) in &issued {
+                println!("{email} {key}");
+            }
+            eprintln!(
+                "{} keys issued, {} rows in {} (restart the server to pick them up)",
+                issued.len(),
+                rows.len(),
+                keys_file.display()
+            );
+        }
+        TeamCmd::Load { csv, url, key } => {
+            let text = read(csv)?;
+            Team::parse(&text)?; // say what's wrong here, not through the server
+            let res = reqwest::Client::new()
+                .post(format!("{}/team", url.trim_end_matches('/')))
+                .bearer_auth(key)
+                .body(text)
+                .send()
+                .await?;
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            anyhow::ensure!(status.is_success(), "{url}/team: {status} {body}");
+            println!("{body}");
+        }
+    }
+    Ok(())
 }
