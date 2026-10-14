@@ -2135,29 +2135,27 @@ impl Ledger {
 
 impl Store {
     /// ACL per committed episode. An episode ingested again with a new ACL (its source
-    /// permissions changed) is visible to the union of its committed ACLs.
-    // ponytail: union, not latest-wins. A revoked source permission needs latest-wins by
-    // recorded_at; do that with the permission-fidelity check (M7 check=source-acl).
+    /// permissions changed) takes the newest committed ACL: a permission revoked at the source
+    /// stops granting access. Rows recorded at the same instant (one batch) are unioned.
     fn episode_acls(
         batches: &[RecordBatch],
         committed: &HashSet<String>,
     ) -> HashMap<String, Vec<String>> {
-        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        let mut rows = Vec::new();
         for b in batches {
             let (commit, id, acl) = (
                 strings(b, "commit_id"),
                 strings(b, "episode_id"),
                 strings(b, "acl"),
             );
+            let at = timestamps(b, "recorded_at");
             for i in 0..b.num_rows() {
                 if committed.contains(&commit[i]) {
-                    out.entry(id[i].clone())
-                        .or_default()
-                        .extend(split_list(&acl[i]));
+                    rows.push((id[i].clone(), at[i].unwrap_or(i64::MIN), split_list(&acl[i])));
                 }
             }
         }
-        out
+        latest_acls(rows)
     }
 
     async fn table(&self, ns: &str, name: &str) -> Result<Table> {
@@ -2167,6 +2165,28 @@ impl Store {
             .await
             .with_context(|| format!("load table {ns}.{name}"))
     }
+}
+
+/// The newest ACL per episode from (episode, recorded_at, acl) rows; rows tied at the newest time are unioned.
+fn latest_acls(rows: Vec<(String, i64, Vec<String>)>) -> HashMap<String, Vec<String>> {
+    let mut newest: HashMap<String, (i64, Vec<String>)> = HashMap::new();
+    for (id, at, acl) in rows {
+        match newest.get_mut(&id) {
+            Some((seen, have)) if at == *seen => {
+                for a in acl {
+                    if !have.contains(&a) {
+                        have.push(a);
+                    }
+                }
+            }
+            Some((seen, have)) if at > *seen => (*seen, *have) = (at, acl),
+            Some(_) => {}
+            None => {
+                newest.insert(id, (at, acl));
+            }
+        }
+    }
+    newest.into_iter().map(|(id, (_, acl))| (id, acl)).collect()
 }
 
 /// End-to-end check of the commit model and episode-derived visibility, run unchanged
@@ -3143,6 +3163,26 @@ mod quote_tests {
         // Whatever is returned is verbatim text from the body.
         let q = find_quote(body, "flag export_v2 button").unwrap();
         assert!(body.contains(&q));
+    }
+}
+
+#[cfg(test)]
+mod latest_acl_tests {
+    use super::latest_acls;
+
+    #[test]
+    fn newest_acl_wins_and_ties_union() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let got = latest_acls(vec![
+            ("e1".into(), 20, v(&["user:bob"])),
+            ("e1".into(), 10, v(&["user:alice", "group:eng"])), // older row, read later
+            ("e2".into(), 5, v(&["user:a"])),
+            ("e2".into(), 5, v(&["user:b", "user:a"])), // same batch: union
+            ("e3".into(), i64::MIN, v(&["*"])),
+        ]);
+        assert_eq!(got["e1"], v(&["user:bob"]));
+        assert_eq!(got["e2"], v(&["user:a", "user:b"]));
+        assert_eq!(got["e3"], v(&["*"]));
     }
 }
 
