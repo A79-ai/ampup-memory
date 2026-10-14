@@ -225,7 +225,11 @@ async fn request_principal(
     .iter()
     .map(|b| format!("{b:02x}"))
     .collect();
-    if let Some((at, p)) = state.callers.lock().unwrap().get(&key)
+    // Token identity is checked on every request (a signature check is cheap), so a JWT never outlives
+    // its `exp` and a pushed closure change lands at once.
+    let cached = !matches!(state.identity, Identity::Token(_));
+    if cached
+        && let Some((at, p)) = state.callers.lock().unwrap().get(&key)
         && at.elapsed() < CALLER_TTL
     {
         return Ok(p.clone());
@@ -271,9 +275,11 @@ async fn request_principal(
             principal_of(state, &user, &held)
         }
     };
-    let mut cache = state.callers.lock().unwrap();
-    cache.retain(|_, (at, _)| at.elapsed() < CALLER_TTL);
-    cache.insert(key, (std::time::Instant::now(), p.clone()));
+    if cached {
+        let mut cache = state.callers.lock().unwrap();
+        cache.retain(|_, (at, _)| at.elapsed() < CALLER_TTL);
+        cache.insert(key, (std::time::Instant::now(), p.clone()));
+    }
     Ok(p)
 }
 

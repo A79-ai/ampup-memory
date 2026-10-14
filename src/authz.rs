@@ -39,8 +39,8 @@ pub fn tokens_of(user: &str, groups: &[String]) -> Vec<String> {
     t
 }
 
-/// Cap on cached per-closure bitmaps; a full cache is dropped whole (they rebuild in microseconds).
-const CACHE_MAX: usize = 4096;
+/// Cap on cached per-closure bitmaps (a dense one is ~100 KB at 1M episodes); a full cache is dropped whole (they rebuild in microseconds).
+const CACHE_MAX: usize = 512;
 
 static NEXT_INDEX: AtomicU64 = AtomicU64::new(1);
 
