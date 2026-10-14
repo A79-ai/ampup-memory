@@ -162,6 +162,9 @@ pub struct Episode {
     /// prose (a CRM row's JSON); the body is still stored and its facts still cite it.
     pub index_text: bool,
     pub body: Vec<u8>,
+    /// When the engine records this row (microseconds since the epoch); `None` is now. Rows rank by it
+    /// (the newest ACL wins), so a change feed sets it past the row it replaces.
+    pub recorded_at: Option<i64>,
 }
 
 impl Episode {
@@ -178,6 +181,7 @@ impl Episode {
             about: vec![],
             index_text: true,
             body: body.to_vec(),
+            recorded_at: None,
         }
     }
 
@@ -1422,7 +1426,6 @@ impl Store {
                 .buffer_unordered(64)
                 .try_collect::<Vec<_>>()
                 .await?;
-            let n = episodes.len();
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
             };
@@ -1439,7 +1442,9 @@ impl Store {
                 ),
                 (
                     "recorded_at",
-                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                    ts(episodes
+                        .iter()
+                        .map(|e| Some(e.recorded_at.unwrap_or_else(now_micros)))),
                 ),
                 ("acl", col(|e| e.acl.join(","))),
                 ("about", col(|e| e.about.join(","))),
@@ -2083,6 +2088,7 @@ impl Store {
                     about: about[i].as_deref().map(split_list).unwrap_or_default(),
                     index_text: indexed[i].unwrap_or(true),
                     body: vec![],
+                    recorded_at: Some(at),
                 };
                 match newest.get_mut(&id[i]) {
                     Some((seen, _)) if *seen > at => {}
@@ -2107,6 +2113,9 @@ impl Store {
             .filter(|e| e.acl.iter().map(String::as_str).collect::<BTreeSet<_>>() != want)
             .map(|e| Episode {
                 acl: acl.to_vec(),
+                // Rank past the row this replaces even if its writer's clock ran ahead of ours: a change
+                // that lost to a "newer" broad row would leave the episode exposed.
+                recorded_at: Some(now_micros().max(e.recorded_at.unwrap_or(i64::MIN) + 1)),
                 ..e
             })
             .collect();

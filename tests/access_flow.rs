@@ -514,3 +514,30 @@ async fn the_change_feed_acts_on_current_state_and_refuses_over_broad_grants() {
         assert_eq!(env.post("/acl", Some(OPS_KEY), bad.clone()).await.0, 400, "{bad}");
     }
 }
+
+/// A writer whose clock runs an hour ahead recorded the episode as public. The source then narrows it
+/// through the change feed: the narrowing still wins, though the public row looks newer than "now".
+#[tokio::test]
+async fn a_change_feed_narrowing_wins_over_a_writer_with_a_fast_clock() {
+    let env = start().await;
+    let hour = 3_600_000_000_i64;
+    let now = chrono::Utc::now().timestamp_micros();
+    let mut e = Episode::new("slack:C05:1.0", b"#c05: acme is leaving", &["group:o1"]);
+    e.recorded_at = Some(now + hour);
+    env.store
+        .commit(&Scope::Org, "fast-writer", std::slice::from_ref(&e), &[])
+        .await
+        .unwrap();
+    let ben = jwt("ben@x.com", &[ORG], ORG, 3600);
+    env.eventually(&ben, &e.episode_id, true).await;
+
+    let (_, body) = env
+        .post(
+            "/acl",
+            Some(OPS_KEY),
+            json!({"source_prefix": "slack:C05:", "acl": slack::episode_acl(ORG, "C05", true)}),
+        )
+        .await;
+    assert_eq!(body["changed"].as_u64(), Some(1), "{body}");
+    env.eventually(&ben, &e.episode_id, false).await;
+}
