@@ -402,7 +402,7 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
                 org: org.clone(),
                 name: name.clone(),
                 team: k.team.clone(),
-                writer: k.role == crate::people::directory::KeyRole::Writer,
+                role: k.role,
                 expires_at: k.expires_at,
                 sha256: k.sha256.clone(),
             })
@@ -1306,11 +1306,15 @@ async fn handle(
         if let Err(e) = &dir {
             eprintln!("directory unavailable: {e:#}");
         }
+        // An ingest key learns who it is and where it writes, nothing about the org.
+        let reads = via.may_read();
         let memberships = dir
             .as_ref()
+            .ok()
+            .filter(|_| reads)
             .map_or(json!({}), |d| d.memberships(who.user(), &via));
         let profile = match (&dir, &scope) {
-            (Ok(d), Ok(s)) => json!(
+            (Ok(d), Ok(s)) if reads => json!(
                 s.org_name()
                     .and_then(|o| d.orgs.get(o))
                     .and_then(|o| o.profile.as_ref())
@@ -1354,11 +1358,21 @@ async fn handle(
         } else {
             Writes::No
         };
-        let writes = (writes, via.may_write());
-        return Ok(match mcp(&state, &scope, &who, writes, &body).await {
-            Some(v) => reply(StatusCode::OK, v),
-            None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
-        });
+        return Ok(
+            match mcp(&state, &scope, &who, (writes, &via), &body).await {
+                Some(v) => reply(StatusCode::OK, v),
+                None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
+            },
+        );
+    }
+    // `/search`, `/query` and `/episode` all read: an ingest key gets none of them.
+    if !via.may_read() {
+        let who = who.as_ref().map_or("-", |w| w.user());
+        eprintln!("refused {path} for {who}: an ingest key");
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
+        ));
     }
     let t0 = std::time::Instant::now();
     Ok(
@@ -1528,7 +1542,8 @@ async fn directory_change(
         );
         return Err(Refused(msg).into());
     }
-    let req: Value = serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
     let store = state.store.read().unwrap().clone();
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
@@ -1780,15 +1795,16 @@ enum Writes {
 }
 
 /// MCP over streamable HTTP, stateless: one JSON-RPC message in, one JSON response out (`None`
-/// for notifications). Same principal and limits as `/search`. `writes`: where `remember_memory` writes,
-/// and whether this caller may (a reader key may not).
+/// for notifications). Same principal and limits as `/search`. `writes`: where `remember_memory` writes;
+/// `via` says whether this caller may write (a reader key may not) and read (an ingest key may not).
 async fn mcp(
     state: &State,
     scope: &Scope,
     who: &Principal,
-    (writes, may_write): (Writes, bool),
+    (writes, via): (Writes, &SignIn),
     body: &[u8],
 ) -> Option<Value> {
+    let (may_read, may_write) = (via.may_read(), via.may_write());
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -1797,6 +1813,12 @@ async fn mcp(
     };
     let text = |t: String, is_error: bool| json!({"content": [{"type": "text", "text": t}], "isError": is_error});
     match req["method"].as_str().unwrap_or_default() {
+        "initialize" if !may_read => ok(json!({
+            "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "memstore", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Memory, write only: remember_memory adds text to it. This key reads nothing.",
+        })),
         "initialize" => {
             let mut instructions = "Memory: facts extracted from the organization's conversations, documents \
                 and systems, each citing its source episodes. query_memory filters typed entities (its \
@@ -1821,8 +1843,12 @@ async fn mcp(
         "ping" => ok(json!({})),
         "tools/list" => {
             let store = state.store.read().unwrap().clone();
-            let schema = store.schema(scope, MAIN).await.ok().flatten();
-            let mut tools = tools(schema.as_deref());
+            let mut tools = if may_read {
+                let schema = store.schema(scope, MAIN).await.ok().flatten();
+                tools(schema.as_deref())
+            } else {
+                json!([])
+            };
             if may_write && writes != Writes::No {
                 tools
                     .as_array_mut()
@@ -1834,7 +1860,18 @@ async fn mcp(
         "tools/call" => {
             let args = &req["params"]["arguments"];
             let store = state.store.read().unwrap().clone();
-            let result = match req["params"]["name"].as_str().unwrap_or_default() {
+            let name = req["params"]["name"].as_str().unwrap_or_default();
+            if !may_read && name != "remember_memory" {
+                eprintln!("mcp {name} refused for {}: an ingest key", who.user());
+                return ok(text(
+                    format!(
+                        "{} is an ingest key: it writes memory (remember_memory), it doesn't read it",
+                        who.user()
+                    ),
+                    true,
+                ));
+            }
+            let result = match name {
                 "search_memory" => {
                     let k = args["k"].as_u64().unwrap_or(10).min(50) as usize;
                     let query = args["query"].as_str().unwrap_or_default();
@@ -1861,7 +1898,7 @@ async fn mcp(
                     run_query(scope, &store, who, &ir).await
                 }
                 "remember_memory" if !may_write => Err(ToolError(format!(
-                    "{} only reads: it is a reader key (a writer key may write to {scope})",
+                    "{} only reads: it is a reader key (a writer or ingest key may write to {scope})",
                     who.user()
                 ))
                 .into()),
@@ -2097,6 +2134,16 @@ fn remember_tool(writes: Writes, scope: &Scope) -> Value {
     })
 }
 
+/// The source an agent's write is recorded under: the tool, its author (an email, or `key:<org>/<name>`
+/// for a service key), then the source the caller named. Who wrote it is part of the source, so nobody
+/// can file a memory as `slack:#exec`, and every reader of the episode sees who wrote it.
+fn provenance(who: &Principal, source: &str) -> String {
+    format!("{REMEMBER_SOURCE}:{}:{source}", who.user())
+}
+
+/// The tool every `remember_memory` episode's source starts with.
+const REMEMBER_SOURCE: &str = "mcp:remember_memory";
+
 /// `remember_memory`'s source and body, checked.
 fn remember_args(args: &Value) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
@@ -2126,12 +2173,7 @@ async fn remember_here(
         None => vec!["*".to_string()],
     };
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
-    // Who wrote it is part of the source, as in the inbox.
-    let ep = crate::Episode::new(
-        &format!("mcp:{}:{source}", who.user()),
-        body.as_bytes(),
-        &entries,
-    );
+    let ep = crate::Episode::new(&provenance(who, source), body.as_bytes(), &entries);
     let id = ep.episode_id.clone();
     store.commit(scope, who.user(), &[ep], &[]).await?;
     let readers = match entries.as_slice() {
@@ -2153,7 +2195,7 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
         &format!("INSERT `{table}` (source, body, occurred_at, acl) VALUES (@source, @body, CURRENT_TIMESTAMP(), @acl)"),
         &[
             // Who wrote it is part of the source, so nobody can file a memory as `slack:#exec`.
-            ("source", "STRING", json!(format!("mcp:{}:{source}", who.user()))),
+            ("source", "STRING", json!(provenance(who, source))),
             ("body", "STRING", json!(body)),
             ("acl", "ARRAY<STRING>", json!(acl)),
         ],

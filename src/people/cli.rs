@@ -436,7 +436,7 @@ pub enum ApikeyCmd {
         /// Read (and write) only this team's memory; otherwise the org's own
         #[arg(long)]
         team: Option<String>,
-        /// reader, or writer (may also add memory)
+        /// reader; writer (may also add memory); or ingest (only adds memory, reads nothing)
         #[arg(long, default_value = "reader")]
         role: String,
         /// How long it works: e.g. 90d, 12h, 30m, 45s (default: until revoked)
@@ -806,7 +806,9 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 .unwrap_or_else(|| "<server url>".into());
             let query = format!(
                 "org={org}{}",
-                team.as_deref().map(|t| format!("&team={t}")).unwrap_or_default()
+                team.as_deref()
+                    .map(|t| format!("&team={t}"))
+                    .unwrap_or_default()
             );
             println!("\nThe key (shown once; keep it in your CI's secrets):\n  {key}");
             println!("\nUse it:");
@@ -827,7 +829,9 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                     "{name}\t{}\t{}\texpires {}\tcreated by {} at {}",
                     k["team"].as_str().unwrap_or("(org)"),
                     s("role"),
-                    k["expires_at"].as_i64().map_or("never".into(), |t| t.to_string()),
+                    k["expires_at"]
+                        .as_i64()
+                        .map_or("never".into(), |t| t.to_string()),
                     s("created_by"),
                     k["created_at"].as_i64().unwrap_or_default()
                 );

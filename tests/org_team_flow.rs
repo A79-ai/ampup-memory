@@ -1393,3 +1393,205 @@ async fn an_org_admin_creates_service_keys_that_read_only_their_scope_until_revo
     assert_eq!(me(short).await, 401);
     assert_eq!(me(writer).await, 200);
 }
+
+/// A POST to the public port with `bearer`: the HTTP status and the JSON answer.
+async fn post(server: &str, path: &str, bearer: &str, body: Value) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .post(format!("{server}{path}"))
+        .bearer_auth(bearer)
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+/// `GET /me` with `bearer`.
+async fn me_of(server: &str, bearer: &str) -> Value {
+    reqwest::Client::new()
+        .get(format!("{server}/me"))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// The episode id in `remember_memory`'s answer.
+fn remembered_episode(text: &str) -> String {
+    text.split("episode ")
+        .nth(1)
+        .and_then(|t| t.split(',').next())
+        .unwrap_or_else(|| panic!("no episode in: {text}"))
+        .to_string()
+}
+
+/// An episode's recorded source, as `query_memory` shows it to `bearer`; retried while the server's
+/// snapshot catches up.
+async fn source_of(server: &str, bearer: &str, episode: &str) -> String {
+    let q = json!({"query": {"find": "passages", "id": [episode]}});
+    let t = Instant::now();
+    loop {
+        let (text, _) = call_tool(server, bearer, "", "query_memory", q.clone()).await;
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if let Some(s) = v["results"][0]["source"].as_str() {
+            return s.to_string();
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "{text}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_ingest_key_only_writes_and_every_agent_write_is_bounded_and_signed() {
+    let env = start(false).await;
+    let s = env.server.as_str();
+    let (ops, gina, hal, nora) = (Person::new(), Person::new(), Person::new(), Person::new());
+    ops.ok(&["auth", "login", "--server", s, "--api-key", ADMIN_KEY])
+        .await;
+    ops.ok(&["create-org", "globex", "--admin", "gina@globex.com"])
+        .await;
+    ops.ok(&["invite", "--email", "hal@globex.com"]).await;
+    remember(&env.store, &Scope::org("globex").unwrap(), "deal:3", "lena").await;
+    gina.sign_in(&env, "gina@globex.com", &["join", s, "--no-browser"])
+        .await;
+    hal.sign_in(&env, "hal@globex.com", &["join", s, "--no-browser"])
+        .await;
+
+    // One key per connector: the Slack feed only writes, CI reads and writes, a dashboard only reads.
+    let out = gina
+        .ok(&[
+            "apikey",
+            "create",
+            "--name",
+            "slack_feed",
+            "--role",
+            "ingest",
+        ])
+        .await;
+    assert!(
+        out.contains("create ingest key slack_feed for globex"),
+        "{out}"
+    );
+    let ingest = printed_key(&out);
+    let writer = printed_key(
+        &gina
+            .ok(&["apikey", "create", "--name", "ci", "--role", "writer"])
+            .await,
+    );
+    let reader = printed_key(&gina.ok(&["apikey", "create", "--name", "dash"]).await);
+    let list = gina.ok(&["apikey", "list"]).await;
+    assert!(list.contains("slack_feed\t(org)\tingest"), "{list}");
+
+    // The ingest key writes, and lists only the tool that writes.
+    let note = json!({"source": "slack:#deals", "body": "the globex renewal closed at 40k"});
+    let (text, failed) = call_tool(s, &ingest, "", "remember_memory", note).await;
+    assert!(
+        !failed && text.contains("remembered in org:globex as episode"),
+        "{text}"
+    );
+    let fed = remembered_episode(&text);
+    let list_tools = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let (_, list) = post(s, "/mcp", &ingest, list_tools).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["remember_memory"], "{list}");
+
+    // It reads nothing back: not through a read tool, nor search, query or episode over HTTP, nor the
+    // directory's view of its org.
+    for (tool, args) in [
+        ("search_memory", json!({"query": "renewal"})),
+        ("get_episode", json!({"episode_id": fed})),
+        ("query_memory", json!({"query": {"find": "entities"}})),
+        ("get_entity", json!({"id": "deal:3"})),
+    ] {
+        let (text, failed) = call_tool(s, &ingest, "", tool, args).await;
+        assert!(
+            failed && text.contains("key:globex/slack_feed is an ingest key"),
+            "{tool}: {text}"
+        );
+    }
+    for (path, row) in [
+        ("/search", json!(["deal", 5])),
+        ("/query", json!({"find": "entities"})),
+        ("/episode", json!([fed])),
+    ] {
+        let (status, body) = post(s, path, &ingest, json!({"calls": [row]})).await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("is an ingest key"),
+            "{path}: {body}"
+        );
+    }
+    let show = json!({"op": "show", "org": "globex"});
+    let (status, body) = post(s, "/admin", &ingest, show).await;
+    assert_eq!(status, 403, "{body}");
+    // `/me` says who it is, not who else is in the org; a reader key's does name its org.
+    let me = me_of(s, &ingest).await;
+    assert_eq!(me["user"], "key:globex/slack_feed", "{me}");
+    assert_eq!(me["memberships"], json!({}), "{me}");
+    let me = me_of(s, &reader).await;
+    assert!(me["memberships"]["globex"].is_object(), "{me}");
+
+    // What it wrote is there for those who read, signed by the key that wrote it.
+    let source = source_of(s, &writer, &fed).await;
+    assert_eq!(
+        source,
+        "mcp:remember_memory:key:globex/slack_feed:slack:#deals"
+    );
+
+    // A reader key doesn't write.
+    let note = json!({"source": "dash", "body": "a dashboard's note"});
+    let (text, failed) = call_tool(s, &reader, "", "remember_memory", note).await;
+    assert!(
+        failed && text.contains("key:globex/dash only reads"),
+        "{text}"
+    );
+
+    // A writer key's episode carries its author.
+    let note = json!({"source": "ci:build-9", "body": "build 9 of the billing service shipped"});
+    let (text, failed) = call_tool(s, &writer, "", "remember_memory", note).await;
+    assert!(!failed, "{text}");
+    let source = source_of(s, &writer, &remembered_episode(&text)).await;
+    assert_eq!(source, "mcp:remember_memory:key:globex/ci:ci:build-9");
+
+    // A member remembers into their org, signed with their email.
+    let hal_token = hal.ok(&["auth", "print-token"]).await;
+    let note = json!({"source": "call:2026-10-14", "body": "hal heard the renewal is at risk"});
+    let (text, failed) = call_tool(
+        s,
+        hal_token.trim(),
+        "?org=globex",
+        "remember_memory",
+        note.clone(),
+    )
+    .await;
+    assert!(
+        !failed && text.contains("remembered in org:globex"),
+        "{text}"
+    );
+    let source = source_of(s, &writer, &remembered_episode(&text)).await;
+    assert_eq!(source, "mcp:remember_memory:hal@globex.com:call:2026-10-14");
+
+    // Someone who isn't a member of globex can't write there.
+    nora.login(&env, "nora@initech.com").await;
+    let nora_token = nora.ok(&["auth", "print-token"]).await;
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "remember_memory", "arguments": note}});
+    let (status, body) = post(s, "/mcp?org=globex", nora_token.trim(), call).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("nora@initech.com is not a member of org globex"),
+        "{body}"
+    );
+}

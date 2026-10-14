@@ -341,8 +341,8 @@ pub struct OrgKey {
     pub org: String,
     pub name: String,
     pub team: Option<String>,
-    /// May write to its scope (role `writer`); otherwise it only reads.
-    pub writer: bool,
+    /// Reads its scope (`reader`), reads and writes it (`writer`), or only writes it (`ingest`).
+    pub role: crate::people::directory::KeyRole,
     /// Seconds since the epoch.
     pub expires_at: Option<i64>,
     #[serde(skip)]
