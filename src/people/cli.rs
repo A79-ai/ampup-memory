@@ -435,8 +435,18 @@ pub struct SetupArgs {
     /// The client people sign in with (repeat for more: Claude's, Cursor's, ...); the first is the CLI's
     #[arg(long = "client-id")]
     pub client_ids: Vec<String>,
-    /// The CLI client's secret, for providers that give installed apps one (Google): the secret (the
-    /// server seals it with its MEMSTORE_SECRET_KEY) or env:MEMSTORE_IDP_SECRET_<NAME> (that server variable)
+    /// The CLI client (the first --client-id) is public: an installed app, signing in with PKCE and no
+    /// secret, or a secret the provider doesn't treat as confidential (Google's installed apps). Its
+    /// secret is handed to anyone who asks how to sign in
+    #[arg(long, conflicts_with = "confidential_client")]
+    pub public_client: bool,
+    /// The CLI client is confidential (a web app): its secret is never taken, and the CLI signs in with
+    /// PKCE alone. If the provider won't allow that, register a public client for the CLI instead
+    #[arg(long)]
+    pub confidential_client: bool,
+    /// A public client's secret, for providers that give installed apps one (Google): the secret (the
+    /// server seals it with its MEMSTORE_SECRET_KEY) or env:MEMSTORE_IDP_SECRET_<NAME> (that server
+    /// variable). Needs --public-client
     #[arg(long)]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists groups
@@ -1789,14 +1799,29 @@ async fn setup(to: &Target<'_>, a: &SetupArgs) -> Result<()> {
             !a.client_ids.is_empty(),
             "--client-id: the client registered with {kind} for memstore"
         );
+        // With no secret and nothing said, the CLI's client signs in with PKCE alone: a public client.
+        let client_type = match (a.public_client, a.confidential_client, &a.client_secret) {
+            (_, true, _) => directory::ClientType::Confidential,
+            (true, _, _) | (false, false, None) => directory::ClientType::Public,
+            (false, false, Some(_)) => None.context(
+                "--client-secret: say what kind of client this is, --public-client (an installed app, \
+                 whose secret is handed to anyone who asks how to sign in) or --confidential-client \
+                 (whose secret is never taken)",
+            )?,
+        };
         let provider = directory::Provider {
             kind: kind.clone(),
             issuer,
             client_ids: a.client_ids.clone(),
+            client_type: Some(client_type),
             client_secret: a.client_secret.clone(),
             groups_claim: a.groups_claim.clone(),
             required: a.require,
         };
+        // Refused here too, so a confidential client's secret never leaves this machine.
+        if let Some(why) = directory::client_type_problem(&provider) {
+            anyhow::bail!("{why}");
+        }
         to.change(
             Change::SetProvider {
                 org: org.clone(),

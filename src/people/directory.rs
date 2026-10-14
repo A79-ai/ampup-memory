@@ -403,10 +403,15 @@ pub struct Provider {
     pub issuer: String,
     /// The client ids its ID tokens may be issued to; the first is the one `memstore auth login` uses.
     pub client_ids: Vec<String>,
-    /// The CLI client's secret, for providers that give installed-app clients one (Google): handed to
-    /// those who sign in, but never kept in the directory, which anyone who can read the bucket reads. It
-    /// is stored as `env:MEMSTORE_IDP_SECRET_<NAME>` or `sealed:…` (see [`crate::auth::secret`]); events written before that
-    /// may hold it in plain text, which still works and `memstore identity check` flags.
+    /// What kind of client the CLI's (the first) is. Only a public client's secret is ever handed out;
+    /// none on providers set up before this was declared, which `memstore identity check` flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<ClientType>,
+    /// The CLI client's secret, for public clients the provider gives one anyway (Google's installed
+    /// apps): handed to anyone who asks how to sign in, but never kept in the directory, which anyone who
+    /// can read the bucket reads. It is stored as `env:MEMSTORE_IDP_SECRET_<NAME>` or `sealed:…` (see
+    /// [`crate::auth::secret`]); events written before that may hold it in plain text, which still works
+    /// and `memstore identity check` flags. A confidential client's secret is refused: it is never served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     /// The ID-token claim that lists a person's groups.
@@ -415,6 +420,36 @@ pub struct Provider {
     /// Members must sign in through this provider: a sign-in through the server's own is refused here.
     #[serde(default)]
     pub required: bool,
+}
+
+/// The kind of OAuth client (RFC 6749 §2.1) the CLI signs in with.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientType {
+    /// An installed app: PKCE, and no secret, or one the provider doesn't treat as confidential
+    /// (Google's installed-app secrets). Its secret, if any, is handed to anyone who asks how to sign in.
+    Public,
+    /// A web app whose secret proves it is the client. The secret is never taken or served: the CLI
+    /// signs in with PKCE alone, which a provider allows only if the client accepts it (otherwise the org
+    /// registers a public client for the CLI).
+    Confidential,
+}
+
+/// Why `p`'s client type and secret don't go together, if they don't. Checked before a secret is sealed,
+/// and again when the change is planned.
+pub fn client_type_problem(p: &Provider) -> Option<&'static str> {
+    match (p.client_type, &p.client_secret) {
+        (Some(ClientType::Confidential), Some(_)) => Some(
+            "a confidential client's secret is never stored or handed out (anyone who asks how to sign in would get it): \
+             leave out --client-secret, and the CLI signs in with PKCE alone; if the provider requires the \
+             secret, register a public (installed-app) client for the CLI and pass --public-client",
+        ),
+        (None, Some(_)) => Some(
+            "say what kind of client this is: --public-client (an installed app: its secret, if any, is handed to \
+             anyone who asks how to sign in) or --confidential-client (its secret is never taken)",
+        ),
+        _ => None,
+    }
 }
 
 /// An org's provider as views show it: never its client secret, sealed or not.
@@ -1431,6 +1466,12 @@ pub fn seal_secrets(
     change: &mut Change,
     key: Option<&crate::auth::secret::SecretKey>,
 ) -> Result<()> {
+    if let Change::SetProvider { provider, .. } = change
+        && let Some(why) = client_type_problem(provider)
+    {
+        // Before sealing: a secret refused here is neither sealed nor looked up.
+        return Err(Refused(why.into()).into());
+    }
     if let Change::SetProvider { org, provider } = change
         && let Some(s) = &provider.client_secret
     {
@@ -1626,6 +1667,9 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if p.groups_claim.trim().is_empty() {
                 refuse!("the groups claim can't be empty");
+            }
+            if let Some(why) = client_type_problem(p) {
+                refuse!("{why}");
             }
             // Anyone who can read the bucket reads the directory: a secret goes in sealed with the
             // server's key, or as the name of the server's environment variable that holds it.

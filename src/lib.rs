@@ -8,6 +8,7 @@ pub mod auth;
 pub mod browse;
 pub mod extract;
 pub mod harness;
+pub mod hook;
 pub mod metrics;
 pub mod offboard;
 pub mod people;
