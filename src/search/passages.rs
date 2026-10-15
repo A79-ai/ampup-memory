@@ -960,11 +960,18 @@ pub(crate) async fn search(
 
 /// Reciprocal-rank fusion of the keyword and vector rankings, as for facts, over episodes: each
 /// ranks by its best chunk in each, so one long episode can't fill a ranking with its chunks.
-/// Each episode shows its best keyword chunk, else its nearest. Both rankings are of the scores
-/// scaled by the episode's recency (`rank.as_of`). Ties go to the stronger keyword match, then
-/// the nearer. With `rank.diverse`, the page is then picked greedily with each source kind
-/// already on it counting [`search::DIVERSITY_DECAY`] less per hit it has. At most `k`.
-fn fuse(chunks: Vec<Ranked>, k: usize, rank: search::Rank) -> Vec<PassageHit> {
+/// Each episode shows its best keyword chunk, else its nearest, and of chunks that score the same
+/// its first. Both rankings are of the scores scaled by the episode's recency (`rank.as_of`).
+/// Ties go to the stronger keyword match, then the nearer. With `rank.diverse`, the page is then
+/// picked greedily with each source kind already on it counting [`search::DIVERSITY_DECAY`] less
+/// per hit it has. At most `k`.
+fn fuse(mut chunks: Vec<Ranked>, k: usize, rank: search::Rank) -> Vec<PassageHit> {
+    // In chunk order, so the same search shows the same chunk every time (they come from a map).
+    chunks.sort_by(|a, b| {
+        a.0.episode_id
+            .cmp(&b.0.episode_id)
+            .then(a.0.chunk.cmp(&b.0.chunk))
+    });
     // per episode: the chunk to show, its best keyword score and its nearest distance
     let mut eps: HashMap<String, (Passage, Option<f32>, Option<f32>)> = HashMap::new();
     for (p, bm25, d) in chunks {
