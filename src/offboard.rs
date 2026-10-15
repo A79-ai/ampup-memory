@@ -30,8 +30,8 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, MAIN, QUOTES, SYSTEM_NS, Scope, Store,
-    body_path, optional_strings, read_files, strings, timestamps,
+    CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES, RETRACTIONS,
+    SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files, strings, timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -390,10 +390,9 @@ impl Store {
     /// their author), the facts citing any of those episodes, the backfilled quotes of those facts, the
     /// closures those episodes are evidence for, the episodes' bodies and the namespace's search indexes.
     pub async fn forget_in(&self, ns: &str, user: &str) -> Result<Forgotten> {
-        let mut out = Forgotten::default();
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog.table_exists(&ident).await? {
-            return Ok(out);
+            return Ok(Forgotten::default());
         }
         let prefix = format!("{}:{}:", crate::server::REMEMBER_SOURCE, user_id(user));
         let authored = |source: &str| source.to_lowercase().starts_with(&prefix);
@@ -412,12 +411,65 @@ impl Store {
             }
         }
         if theirs.is_empty() {
-            return Ok(out);
+            return Ok(Forgotten::default());
         }
         // An id another source shares (an episode written before `remember_memory` ids covered their
         // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
         let gone: HashSet<String> = theirs.difference(&others).cloned().collect();
+        let mut out = self
+            .erase_in(ns, &gone, &|_, source| authored(source))
+            .await?;
         out.episodes = theirs.len();
+        Ok(out)
+    }
+
+    /// Delete for good the episodes retracted in one namespace (deleted at their source, `POST /retract`):
+    /// their rows and bodies, the facts citing them, those facts' backfilled quotes, the closures they
+    /// are evidence for, and the namespace's search indexes. The retraction rows stay (they hold only
+    /// ids), so a late retry of a purged episode is still retracted. Nothing to purge, nothing rewritten.
+    pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), RETRACTIONS.into());
+        let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+        if !self.catalog.table_exists(&ident).await?
+            || !self.catalog.table_exists(&episodes_ident).await?
+        {
+            return Ok(Forgotten::default());
+        }
+        // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
+        let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
+        let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
+        let committed = Ledger::from_batches(&ledger, ns).visible(MAIN);
+        let read = async |name: &str| -> Result<Vec<RecordBatch>> {
+            let files = read_files(&self.table(ns, name).await?, HashMap::new()).await?;
+            Ok(files.values().flat_map(|v| v.iter().cloned()).collect())
+        };
+        let (retractions, episodes) = (read(RETRACTIONS).await?, read(EPISODES).await?);
+        let (retracted, _) = crate::retracted(&retractions, &episodes, &|c| committed.contains(c));
+        // Only those still stored: a purge run again finds the rest of what it left, nothing more.
+        let gone: HashSet<String> = episodes
+            .iter()
+            .flat_map(|b| strings(b, "episode_id"))
+            .filter(|id| retracted.contains(id))
+            .collect();
+        if gone.is_empty() {
+            return Ok(Forgotten::default());
+        }
+        let mut out = self.erase_in(ns, &gone, &|id, _| gone.contains(id)).await?;
+        out.episodes = gone.len();
+        Ok(out)
+    }
+
+    /// Delete the episodes `gone` names from one namespace: the facts citing any of them, those facts'
+    /// backfilled quotes, the closures they are evidence for, their bodies, the episode rows `drop`
+    /// marks (by id and source), and the namespace's search indexes. `episodes` is left at 0.
+    async fn erase_in(
+        &self,
+        ns: &str,
+        gone: &HashSet<String>,
+        drop: &(dyn Fn(&str, &str) -> bool + Send + Sync),
+    ) -> Result<Forgotten> {
+        let mut out = Forgotten::default();
+        let episodes = self.table(ns, EPISODES).await?;
         // Facts first, the episodes last: run again after stopping halfway, the same episodes are found.
         let mut dropped_facts: HashSet<String> = HashSet::new();
         out.facts = self
@@ -452,7 +504,7 @@ impl Store {
                     .collect())
             })
             .await?;
-        for id in &gone {
+        for id in gone {
             let path = body_path(&episodes, id);
             let io = episodes.file_io();
             if io.exists(&path).await? {
@@ -465,9 +517,10 @@ impl Store {
         // between the two can't keep them) and after (in case one ran meanwhile).
         crate::search::drop_namespace_index(self, ns).await?;
         self.rewrite_table(ns, EPISODES, &mut |b| {
-            Ok(strings(b, "source")
+            Ok(strings(b, "episode_id")
                 .iter()
-                .map(|s| Some(!authored(s)))
+                .zip(strings(b, "source"))
+                .map(|(id, source)| Some(!drop(id, &source)))
                 .collect())
         })
         .await?;
@@ -644,6 +697,44 @@ pub async fn forget_user(
         counts.insert(o.clone(), total);
     }
     Ok(json!({"changes": changes, "forgotten": counts}))
+}
+
+/// `memstore org purge`: delete for good what was retracted in the org (its scope and every team's, deleted
+/// teams' left-over memory included), as [`Store::purge_retracted_in`] does, and record in the org's audit
+/// how much went (never what). Retraction already hid it from every reader; this takes it out of storage, a
+/// table rewrite per table holding such rows, so it runs in batches rather than once per delete. Can be run
+/// again. Returns the counts.
+pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<Value> {
+    if crate::check_name("org", org).is_err() {
+        return Err(refused(format!("invalid org name {org:?}")));
+    }
+    let dir = Directory::load(store).await?;
+    may_manage(&dir, actor, org, "purge memory")?;
+    if org != DEFAULT_ORG && !dir.orgs.contains_key(org) {
+        return Err(refused(format!("no org {org}")));
+    }
+    let mut total = Forgotten::default();
+    for ns in store.org_namespaces(org).await? {
+        total.add(&store.purge_retracted_in(&ns).await?);
+    }
+    let detail = serde_json::to_string(&total)?;
+    store
+        .append_audit(&[crate::audit::Entry {
+            at: chrono::Utc::now().timestamp_micros(),
+            kind: crate::audit::Kind::Change,
+            org: Some(org.to_string()),
+            incarnation: Some(dir.orgs.get(org).map_or(0, |o| o.created_at)),
+            actor: crate::audit::clean(&actor.user),
+            scope: None,
+            path: None,
+            detail: Some(format!("purge retracted memory: {detail}")),
+            status: None,
+            count: 1,
+            reads: 0,
+            writes: 0,
+        }])
+        .await?;
+    Ok(json!({"org": org, "purged": total}))
 }
 
 /// One file of an export: its path under the export directory and its JSON lines.

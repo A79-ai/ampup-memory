@@ -165,6 +165,11 @@ pub enum OrgCmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Delete for good what was retracted in the org (episodes deleted at their source, POST /retract):
+    /// their rows, bodies and the facts citing them, from its and its teams' tables and search indexes
+    /// (org admins, or the operator). Readers already lost them at retraction; this removes them from
+    /// storage. Run it now and then, or again to finish one that stopped halfway
+    Purge { org: String },
     /// Make the org's members, roles and teams match an IdP export (JSON or CSV `user,role,team;team`)
     Sync {
         file: PathBuf,
@@ -757,6 +762,16 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             to.change(change, false).await?;
         }
         PeopleCmd::Org(OrgCmd::Export { org, out }) => export(&to, org, out).await?,
+        PeopleCmd::Org(OrgCmd::Purge { org }) => {
+            let v = match to.store {
+                Some(store) => crate::offboard::purge_retracted(store, &owner(), org).await?,
+                None => {
+                    let body = json!({"op": "purge_retracted", "org": org});
+                    client::call("POST", "/admin", Some(body)).await?
+                }
+            };
+            print_json(&v)?;
+        }
         PeopleCmd::Users(UsersCmd::Forget { user, org }) => {
             let v = match to.store {
                 Some(store) => {

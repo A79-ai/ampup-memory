@@ -2930,7 +2930,7 @@ async fn directory_change(
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
-    if req["op"] == "forget_user" || req["op"] == "export_org" {
+    if req["op"] == "forget_user" || req["op"] == "export_org" || req["op"] == "purge_retracted" {
         // Offboarding: an org's admins in their own org, the operator anywhere (`crate::offboard`).
         let actor = Actor {
             user: who.user().to_string(),
@@ -2949,8 +2949,13 @@ async fn directory_change(
                 .collect();
             return Ok(json!({"org": org, "files": files}));
         }
-        let user = req["user"].as_str().unwrap_or_default();
-        let done = crate::offboard::forget_user(&store, &actor, user, org).await?;
+        let done = if req["op"] == "purge_retracted" {
+            let org = org.ok_or_else(|| Refused("which org?".into()))?;
+            crate::offboard::purge_retracted(&store, &actor, org).await?
+        } else {
+            let user = req["user"].as_str().unwrap_or_default();
+            crate::offboard::forget_user(&store, &actor, user, org).await?
+        };
         // This server's own caches of what was rewritten go with a fresh store.
         renew_store(state);
         return Ok(done);
