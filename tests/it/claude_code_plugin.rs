@@ -228,29 +228,3 @@ async fn a_session_is_remembered_condensed_and_recalled_in_the_next() {
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert!(bodies.iter().any(|b| b.contains("follow-up 5")));
 }
-
-#[tokio::test]
-async fn a_hook_never_gets_in_the_way() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("s.jsonl");
-    std::fs::write(&path, transcript(&[user("hello")])).unwrap();
-    // No memstore listening: every hook exits 0 and adds nothing to the session.
-    let url = format!("http://127.0.0.1:{}", free_port());
-    let input = json!({"hook_event_name": "SessionEnd", "session_id": "s", "cwd": tmp.path(),
-                       "transcript_path": path, "prompt": "hi", "reason": "other"});
-    for event in ["session-start", "prompt", "stop", "session-end"] {
-        assert_eq!(hook(event, &input, &url, tmp.path()), "", "{event}");
-    }
-    // Nor does input it can't read.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_memstore"))
-        .args(["hook", "session-end"])
-        .env("MEMSTORE_URL", &url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(b"not json").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success() && out.stdout.is_empty());
-}

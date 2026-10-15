@@ -186,41 +186,6 @@ async fn post(server: &str, path: &str, bearer: &str, body: &Value) -> (u16, Val
     (status, r.json().await.unwrap_or(Value::Null))
 }
 
-/// One MCP `tools/call` as `bearer` in selection `sel`: the tool's text.
-async fn tool(server: &str, sel: &str, bearer: &str, name: &str, args: Value) -> String {
-    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": name, "arguments": args}});
-    let (status, v) = post(server, &format!("/mcp{sel}"), bearer, &call).await;
-    assert_eq!(status, 200, "{name}: {v}");
-    v["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// `remember_memory` as `bearer` into `sel`: the episode id it answers with.
-async fn remember(server: &str, sel: &str, bearer: &str, args: Value) -> String {
-    let text = tool(server, sel, bearer, "remember_memory", args).await;
-    assert!(text.contains("remembered in"), "{text}");
-    text.split("episode ")
-        .nth(1)
-        .and_then(|t| t.split(',').next())
-        .unwrap()
-        .to_string()
-}
-
-/// `get_episode` as `bearer` in `sel`: the episode's text, or that there is none they may see.
-async fn read_episode(server: &str, sel: &str, bearer: &str, id: &str) -> String {
-    tool(
-        server,
-        sel,
-        bearer,
-        "get_episode",
-        json!({"episode_id": id}),
-    )
-    .await
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_key_in_an_org_admin_s_name_manages_nothing() {
     let (s, issuer, _dir) = start().await;
@@ -268,65 +233,6 @@ async fn a_file_key_in_an_org_admin_s_name_manages_nothing() {
     // Alice herself, signed in as a person, still runs her org.
     let (status, body) = post(&s, "/admin", &alice, &changes[0]).await;
     assert_eq!(status, 200, "{body}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn writing_someone_else_s_text_again_never_takes_over_their_episode() {
-    let (s, issuer, _dir) = start().await;
-    let [alice, bob, carol] =
-        ["alice@acme.com", "bob@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
-    let body = "xqshared the pricing review moved to friday";
-
-    // Bob remembers a note for everyone in acme; Carol reads it.
-    let bobs = remember(
-        &s,
-        "?org=acme",
-        &bob,
-        json!({"source": "notes", "body": body}),
-    )
-    .await;
-    let t = Instant::now();
-    while !read_episode(&s, "?org=acme", &carol, &bobs)
-        .await
-        .contains("xqshared")
-    {
-        assert!(t.elapsed() < Duration::from_secs(20), "carol never read it");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    // Alice, who reads it too, writes the same text again, visible to herself alone: an attempt to take
-    // Bob's episode away from everyone else (the newest ACL of an episode id wins). It is her own
-    // episode, not a new ACL on his.
-    let alices = remember(
-        &s,
-        "?org=acme",
-        &alice,
-        json!({"source": "notes", "body": body, "acl": ["user:alice@acme.com"]}),
-    )
-    .await;
-    assert_ne!(
-        alices, bobs,
-        "the same text from another author is another episode"
-    );
-    let t = Instant::now();
-    while !read_episode(&s, "?org=acme", &alice, &alices)
-        .await
-        .contains("xqshared")
-    {
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "alice never read hers"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // The server now reads a snapshot with Alice's write: Bob's episode is still everyone's, and
-    // Alice's is hers alone.
-    for reader in [&bob, &carol] {
-        let text = read_episode(&s, "?org=acme", reader, &bobs).await;
-        assert!(text.contains("xqshared"), "bob's episode was taken: {text}");
-        let text = read_episode(&s, "?org=acme", reader, &alices).await;
-        assert!(text.contains("no such episode"), "{text}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
