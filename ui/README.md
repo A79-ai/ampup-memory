@@ -37,7 +37,9 @@ scope in its catalog (`MEMSTORE_SERVE_ANY_SCOPE`), which the scope picker lists.
 Links: `?ns=<namespace>&scope=<scope>`, then `#/f/<path>` a folder, `#/e/entities/<type>/<key>` an entity,
 `#/x/<episode id>` an episode, `#/q/<text>` a search, `#/t/<tool>` the Tools tab.
 
-## Not built yet
+## Vercel
 
-Hosting on Vercel with Google sign-in: it needs a memstore reachable from the internet, with each person's own
-Google ID token forwarded so their ACLs apply.
+A Vercel project (Root Directory `ui/`) hosts the UI against one memstore, read as the
+signed-in person (`MEMSTORE_URL`, `src/lib/auth.ts`). Only `main`
+deploys on its own (`vercel.json`): pushes to other branches build nothing, so a PR neither waits on a Vercel
+deployment nor reports one. For a preview, push a branch named `preview/<name>`, or run `vercel deploy` in `ui/`.
