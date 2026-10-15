@@ -3,3 +3,7 @@
 # frames; the default 2 MiB test-thread stack is too small for them. The binary sets its own
 # runtime's worker stacks (src/main.rs).
 RUST_MIN_STACK = "8388608"
+# Tests and `cargo run` embed with the local model, whatever API keys the machine carries, so the
+# suite never calls an embeddings API (src/search/embed.rs: a key otherwise means OpenAI). Set
+# MEMSTORE_EMBED to choose otherwise; the built binary has no such pin.
+MEMSTORE_EMBED = "local"
