@@ -1545,7 +1545,7 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 }
 
 /// `/ingest` (public port, an admin API key): a connector writes source records as episodes. Body:
-/// `{"episodes": [{"source", "occurred_at" (micros), "acl": [...], "about"?: [...], "index_text"?, "body"}]}`,
+/// `{"episodes": [{"source", "occurred_at" (micros), "acl": [...], "about"?: [...], "index_text"?, "document"?, "body"}]}`,
 /// at most 500. All of them commit together, to the served scope, or none do. Episode ids hash the source
 /// and the body ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see
 /// each once, while the same text from two sources stays two episodes with their own ACLs. Answers
@@ -1601,6 +1601,11 @@ async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Valu
         ep.acl = acl;
         ep.about = strings(&e["about"], "about", i)?;
         ep.index_text = e["index_text"].as_bool().unwrap_or(true);
+        ep.document = match &e["document"] {
+            Value::Null => None,
+            Value::String(d) if !d.is_empty() => Some(d.clone()),
+            _ => return Err(bad(format!("episodes[{i}].document is a non-empty string"))),
+        };
         episodes.push(ep);
     }
     let store = state.store.read().unwrap().clone();
@@ -1953,6 +1958,7 @@ async fn handle(
     }
     if path != "/search"
         && path != "/episode"
+        && path != "/document"
         && path != "/query"
         && path != "/mcp"
         && !acl_roles
@@ -3156,6 +3162,25 @@ async fn search_rows(
                     None => return Err(e),
                 },
             }
+        } else if path == "/document" {
+            // [key, at?, max?]: the version of a document the caller sees at `at` (µs since the epoch;
+            // default now), or null; a key ending in "/" lists the documents under it instead.
+            let key = r[arg].as_str().unwrap_or_default();
+            let at = r[arg + 1].as_i64().filter(|t| *t >= 0);
+            let max = r[arg + 2].as_u64().unwrap_or(20_000).clamp(200, 100_000) as usize;
+            if key.is_empty() || key.ends_with('/') {
+                json!(store.documents(scope, who, key, at).await?)
+            } else {
+                match store.document(scope, who, key, at).await? {
+                    Some((id, t, body)) => json!({
+                        "document": key,
+                        "episode_id": id,
+                        "occurred_at": t,
+                        "text": excerpt(&String::from_utf8_lossy(&body), None, max),
+                    }),
+                    None => Value::Null,
+                }
+            }
         } else if path == "/episode" {
             let eid = r[arg].as_str().unwrap_or_default();
             let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
@@ -3359,13 +3384,16 @@ async fn mcp(
                         .await
                         .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
                 }
-                "get_episode" => {
-                    let eid = args["episode_id"].as_str().unwrap_or_default();
-                    store.episode_body(scope, who, eid).await.map(|b| match b {
-                        Some(b) => String::from_utf8_lossy(&b).into_owned(),
-                        None => "no such episode (or not visible)".into(),
-                    })
-                }
+                "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
+                    Some(key) => document_text(scope, &store, who, key, args["as_of"].as_str()).await,
+                    None => {
+                        let eid = args["episode_id"].as_str().unwrap_or_default();
+                        store.episode_body(scope, who, eid).await.map(|b| match b {
+                            Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                            None => "no such episode (or not visible)".into(),
+                        })
+                    }
+                },
                 "query_memory" => run_query(scope, &store, who, &args["query"]).await,
                 "get_entity" => {
                     let mut ir = json!({"id": args["id"], "include": ["evidence"]});
@@ -3571,10 +3599,14 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         json!({
                 "name": "get_episode",
                 "description": "The source text of an episode (a Slack thread, PR, call, doc) by \
-                    the id a fact cites in source_episodes.",
+                    the id a fact cites in source_episodes. Or, with `document`, a document kept in \
+                    versions, by its key: the newest version, or the one current on `as_of`. A key \
+                    ending in \"/\" lists the documents under it.",
                 "inputSchema": {"type": "object", "properties": {
                     "episode_id": {"type": "string"},
-                }, "required": ["episode_id"]},
+                    "document": {"type": "string", "description": "A document's key, instead of an episode id"},
+                    "as_of": {"type": "string", "description": "With document: a date or time; the version current then"},
+                }},
         }),
     ];
     if answer_model().is_some() {
@@ -3590,6 +3622,66 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }));
     }
     json!(tools)
+}
+
+/// `get_episode` with a document key: its version as of `as_of` (a date is the end of that day), or
+/// the keys under it when it ends in "/"; a key with no version visible then names its neighbours.
+async fn document_text(
+    scope: &Scope,
+    store: &Store,
+    who: &Principal,
+    key: &str,
+    as_of: Option<&str>,
+) -> Result<String> {
+    use crate::query::schema::{day_micros, parse_day, parse_instant};
+    let at = match as_of.map(str::trim) {
+        None => None,
+        Some(t) => Some(
+            if chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").is_ok() {
+                parse_day(t).map(|d| day_micros(d + chrono::Days::new(1)) - 1)
+            } else {
+                parse_instant(t)
+            }
+            .map_err(|_| ToolError(format!("as_of {t:?} is not a date or time")))?,
+        ),
+    };
+    if key.ends_with('/') {
+        let keys = store.documents(scope, who, key, at).await?;
+        return Ok(if keys.is_empty() {
+            format!("no documents under {key}")
+        } else {
+            keys.join("\n")
+        });
+    }
+    if let Some((_, t, body)) = store.document(scope, who, key, at).await? {
+        let day = chrono::DateTime::from_timestamp_micros(t)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        return Ok(format!(
+            "{key} (version of {day})\n\n{}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    let dir = key.rsplit_once('/').map_or("", |(d, _)| d);
+    let near = store
+        .documents(
+            scope,
+            who,
+            &format!("{dir}{}", if dir.is_empty() { "" } else { "/" }),
+            at,
+        )
+        .await?;
+    Ok(format!(
+        "no document {key}{}",
+        if near.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; documents nearby:\n{}",
+                near.into_iter().take(40).collect::<Vec<_>>().join("\n")
+            )
+        }
+    ))
 }
 
 /// The `remember_memory` tool, as offered where it writes.
@@ -3869,7 +3961,7 @@ mod tests {
             "commitment",
         ];
         let engineering = described(Some(&load("engineering")));
-        assert!(engineering.contains(r#""type":"feature""#), "{engineering}");
+        assert!(engineering.contains(r#""type":"finding""#), "{engineering}");
         let untyped = described(None);
         assert!(untyped.contains(r#""attr":"<attribute>""#), "{untyped}");
         for (scope, text) in [("engineering", &engineering), ("untyped", &untyped)] {
