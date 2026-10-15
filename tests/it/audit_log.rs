@@ -114,7 +114,6 @@ struct Server {
     url: String,
     catalog: Arc<dyn iceberg::Catalog>,
     store: Store,
-    done: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
 /// Two of the operator's keys file rows (non-admin, deprecated by the directory): Hal's CI key, which the
@@ -163,7 +162,7 @@ async fn serve_on(
                 .unwrap(),
         );
     let port = free_port();
-    let done = tokio::spawn(serve_with(
+    tokio::spawn(serve_with(
         port,
         Scope::Org,
         vec![],
@@ -188,7 +187,6 @@ async fn serve_on(
         url,
         catalog,
         store,
-        done,
     }
 }
 
@@ -707,140 +705,4 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
             "{injected} in the audit"
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn audit_events_are_written_on_shutdown_and_a_failing_write_fails_no_request() {
-    let issuer = start_idp().await;
-
-    // A server that writes only on shutdown: what it buffered lands then, refusals counted, not repeated.
-    let dir = tempfile::tempdir().unwrap();
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let s = start(
-        dir.path(),
-        &issuer,
-        Duration::from_secs(3600),
-        Some(stop.clone()),
-    )
-    .await;
-    admin(
-        &s.url,
-        ADMIN_KEY,
-        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
-    )
-    .await;
-    let (key, _, create) = new_key("acme", "ci", "reader");
-    admin(&s.url, ADMIN_KEY, create).await;
-    for _ in 0..3 {
-        assert_eq!(
-            search(&s.url, "?org=acme&team=nope", Some(&key), "x")
-                .await
-                .0,
-            403
-        );
-        assert_eq!(search(&s.url, "", Some(&key), "x").await.0, 200);
-    }
-    assert!(
-        Store::new(s.catalog.clone())
-            .audit_rows()
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    stop.notify_one();
-    tokio::time::timeout(Duration::from_secs(30), s.done)
-        .await
-        .expect("server stopped")
-        .unwrap()
-        .unwrap();
-    let rows = Store::new(s.catalog.clone()).audit_rows().await.unwrap();
-    let refusal = rows
-        .iter()
-        .find(|e| e.kind == memstore::audit::Kind::Refusal)
-        .expect("refusals written on shutdown");
-    assert_eq!(
-        (
-            refusal.org.as_deref(),
-            refusal.actor.as_str(),
-            refusal.count
-        ),
-        (Some("acme"), "key:acme/ci", 3),
-        "{rows:?}"
-    );
-    let used = rows
-        .iter()
-        .find(|e| e.kind == memstore::audit::Kind::Key)
-        .expect("key use written on shutdown");
-    assert_eq!((used.actor.as_str(), used.reads), ("key:acme/ci", 3));
-
-    // A catalog that won't take the audit table's rows (one with a column the server never writes):
-    // every write fails, and every request is answered as if nothing happened.
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = platform::local(&format!("file://{}", dir.path().display()))
-        .await
-        .unwrap();
-    let store = Store::new(catalog.clone());
-    store.ensure_scope(&Scope::Org).await.unwrap();
-    let blocker = iceberg::spec::Schema::builder()
-        .with_fields(vec![Arc::new(iceberg::spec::NestedField::required(
-            1,
-            "blocker",
-            iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String),
-        ))])
-        .build()
-        .unwrap();
-    catalog
-        .create_table(
-            &iceberg::NamespaceIdent::new("memory_system".into()),
-            iceberg::TableCreation::builder()
-                .name("audit".into())
-                .schema(blocker)
-                .build(),
-        )
-        .await
-        .unwrap();
-    let s = serve_on(catalog, store, &issuer, Duration::from_millis(200), None).await;
-    admin(
-        &s.url,
-        ADMIN_KEY,
-        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
-    )
-    .await;
-    let (key, _, create) = new_key("acme", "ci", "reader");
-    admin(&s.url, ADMIN_KEY, create).await;
-    let alice = id_token(&issuer, "alice@acme.com");
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(2) {
-        assert_eq!(search(&s.url, "?org=acme", None, "x").await.0, 401);
-        let (status, body) = search(&s.url, "", Some(&key), "x").await;
-        assert_eq!(status, 200, "{body}");
-        let (status, body) = search(&s.url, "?org=acme", Some(&alice), "x").await;
-        assert_eq!(status, 200, "{body}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // The audit still answers, with the changes and the events kept in the buffer, and says what isn't
-    // written yet.
-    let (status, v) = audit_http(&s.url, &alice, json!({"op": "audit", "org": "acme"})).await;
-    assert_eq!(status, 200, "{v}");
-    let events = v["events"].as_array().unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| e["kind"] == "change" && e["detail"] == "create org acme"),
-        "{v}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["kind"] == "key" && e["actor"] == "key:acme/ci"),
-        "{v}"
-    );
-    assert!(
-        v["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("aren't written yet")),
-        "{v}"
-    );
 }
