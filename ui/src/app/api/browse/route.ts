@@ -4,5 +4,5 @@ import { memstore, selection } from "@/lib/memstore";
 export async function POST(req: Request) {
   const b = await req.json().catch(() => ({}));
   const { op, path, id, limit, after } = b ?? {};
-  return memstore(b?.ns, "/browse", { body: { op, path, id, limit, after }, sel: selection(b?.sel) });
+  return memstore(req, b?.ns, "/browse", { body: { op, path, id, limit, after }, sel: selection(b?.sel) });
 }

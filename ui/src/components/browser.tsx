@@ -1,5 +1,6 @@
 "use client";
 
+import { signIn, signOut, useSession } from "next-auth/react";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { browse, me as loadMe, namespaces as loadNamespaces } from "./api";
 import { Inspector } from "./inspector";
@@ -80,14 +81,17 @@ export function Browser() {
   }, [search]);
   const [scopes, setScopes] = useState<{ ns: string; list: string[] } | null>(null);
   const [who, setWho] = useState<{ sel: string; me?: Me; error?: string } | null>(null);
-  const [nss, setNss] = useState<{ list?: Namespace[]; error?: string } | null>(null);
+  const [nss, setNss] = useState<{ list?: Namespace[]; hosted?: boolean; error?: string } | null>(null);
+  const { data: session, status: signedIn } = useSession();
+  // Hosted, nothing is read until someone signs in.
+  const waiting = !!nss?.hosted && signedIn !== "authenticated";
   const [query, setQuery] = useState("");
 
   // The memstore- namespaces on GKE; with none picked, the first one serving.
   useEffect(() => {
-    loadNamespaces<{ namespaces: Namespace[] }>().then(
+    loadNamespaces<{ namespaces: Namespace[]; hosted: boolean }>().then(
       (r) => {
-        setNss({ list: r.namespaces });
+        setNss({ list: r.namespaces, hosted: r.hosted });
         const first = r.namespaces.find((n) => n.serving);
         if (!new URLSearchParams(window.location.search).get("ns") && first) {
           navigate(`${window.location.pathname}?ns=${first.namespace}`);
@@ -100,15 +104,15 @@ export function Browser() {
   // The scopes in the picked namespace's catalog.
   useEffect(() => {
     const ns = sel.ns;
-    if (!ns) return;
+    if (!ns || waiting) return;
     browse<{ scopes: string[] }>({ op: "scopes" }, { ns }).then(
       (r) => setScopes({ ns, list: r.scopes }),
       () => setScopes({ ns, list: [] }),
     );
-  }, [sel.ns]);
+  }, [sel.ns, waiting]);
 
   useEffect(() => {
-    if (!sel.ns) return;
+    if (!sel.ns || waiting) return;
     let live = true;
     loadMe<Me>(sel).then(
       (me) => live && setWho({ sel: search, me }),
@@ -117,7 +121,7 @@ export function Browser() {
     return () => {
       live = false;
     };
-  }, [sel, search]);
+  }, [sel, search, waiting]);
 
   const go = useCallback((f: Focus) => {
     const h = toHash(f);
@@ -152,6 +156,11 @@ export function Browser() {
           </span>
           memstore
         </div>
+        {nss?.hosted ? (
+          <div className="scope mono" title="The memstore this UI reads">
+            {nss.list?.[0]?.namespace}
+          </div>
+        ) : (
         <select
           className="picker mono"
           aria-label="Namespace"
@@ -168,6 +177,7 @@ export function Browser() {
             </option>
           ))}
         </select>
+        )}
         {scopes && scopes.ns === sel.ns && scopes.list.length > 1 ? (
           <select
             className="picker mono"
@@ -238,13 +248,20 @@ export function Browser() {
           />
         </form>
         <div className="who muted" title={me?.groups?.join(", ")}>
-          {me?.user ?? ""}
+          {me?.user ?? session?.user?.email ?? ""}
         </div>
+        {nss?.hosted && signedIn === "authenticated" && (
+          <button className="link" onClick={() => signOut()}>
+            sign out
+          </button>
+        )}
       </header>
       {(nss?.error || whoError || me?.refused) && (
         <div className="banner error">{nss?.error ?? whoError ?? me?.refused}</div>
       )}
-      {!sel.ns ? (
+      {waiting ? (
+        <SignIn loading={signedIn === "loading"} />
+      ) : !sel.ns ? (
         <Namespaces list={nss?.list} onPick={(ns) => choose({ ns })} />
       ) : focus?.kind === "tools" ? (
         <main className="split">
@@ -282,6 +299,22 @@ export function Browser() {
         </section>
       </main>
       )}
+    </div>
+  );
+}
+
+/** Hosted: who may read is memstore's to decide, so everyone signs in with Google first. */
+function SignIn({ loading }: { loading: boolean }) {
+  return (
+    <div className="signin">
+      <h2 className="title">Sign in to read memory</h2>
+      <p className="muted">
+        memstore shows you what your Google account may read: your orgs and teams, and the episodes shared with
+        you.
+      </p>
+      <button className="run" disabled={loading} onClick={() => signIn("google")}>
+        {loading ? "…" : "Sign in with Google"}
+      </button>
     </div>
   );
 }

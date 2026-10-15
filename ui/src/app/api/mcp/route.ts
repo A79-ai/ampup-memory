@@ -8,5 +8,5 @@ export async function POST(req: Request) {
     return Response.json({ error: "method is tools/list or tools/call" }, { status: 400 });
   }
   const body = { jsonrpc: "2.0", id: 1, method, params: b?.params ?? {} };
-  return memstore(b?.ns, "/mcp", { body, sel: selection(b?.sel) });
+  return memstore(req, b?.ns, "/mcp", { body, sel: selection(b?.sel) });
 }
