@@ -4,7 +4,7 @@
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use memstore::{Episode, Fact, Scope, Store, platform};
+use memstore::{Episode, Fact, Scope};
 use serde_json::{Value, json};
 
 fn free_port() -> u16 {
@@ -89,7 +89,7 @@ async fn search(port: u16, query: &str) -> String {
 /// Write one fact, cited by one episode shared with the local caller, straight into the directory (no
 /// server holds it), the way an import would.
 async fn remember(dir: &std::path::Path, entity: &str, value: &str) {
-    let store = Store::new(platform::local_dir(dir).await.unwrap());
+    let store = crate::local_store(dir).await;
     store.ensure_scope(&Scope::Org).await.unwrap();
     let ep = Episode::new(
         "note",

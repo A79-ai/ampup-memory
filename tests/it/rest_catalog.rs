@@ -20,7 +20,7 @@
 //! ```text
 //! docker compose -f tests/fixtures/rest-catalog/docker-compose.yml up -d --wait
 //! source tests/fixtures/rest-catalog/env.sh
-//! cargo test --test rest_catalog
+//! cargo test --test it rest_catalog::
 //! ```
 //!
 //! Without `MEMSTORE_TEST_REST_URI` each test prints that it was skipped and passes without running. Every
@@ -64,7 +64,9 @@ struct Rest {
 }
 
 impl Rest {
-    /// The fixture, or None (and the test says it was skipped) without `MEMSTORE_TEST_REST_URI`.
+    /// The fixture, or None (and the test says it was skipped) without `MEMSTORE_TEST_REST_URI`. Also None
+    /// once the test passed in a process of its own (`crate::own_process`): this sets the index's S3 settings
+    /// in the environment, which no other test may see.
     fn from_env(test: &str) -> Option<Rest> {
         let Ok(uri) = std::env::var("MEMSTORE_TEST_REST_URI") else {
             eprintln!(
@@ -73,6 +75,9 @@ impl Rest {
             );
             return None;
         };
+        if !crate::own_process(&format!("rest_catalog::{test}")) {
+            return None;
+        }
         let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
         let bucket = var("MEMSTORE_TEST_S3_BUCKET", "memstore");
         let rest = Rest {
@@ -86,7 +91,7 @@ impl Rest {
             extra: var("MEMSTORE_TEST_REST_PROPS", ""),
         };
         // The search index (Lance) reads its S3 settings from the environment, in this process and in the
-        // servers it starts. Set once, before any store of this test binary opens an index.
+        // servers it starts. Set once, before any store of this process opens an index.
         static ENV: std::sync::Once = std::sync::Once::new();
         ENV.call_once(|| unsafe {
             std::env::set_var("MEMSTORE_INDEX_URI", &rest.index);
@@ -185,7 +190,7 @@ impl Rest {
     }
 }
 
-/// One id per run of this test binary: its search indexes, orgs and tags carry it.
+/// One id per process (each test here has its own): its search indexes, orgs and tags carry it.
 fn run_id() -> &'static str {
     static ID: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
@@ -304,7 +309,8 @@ fn id_token(issuer: &str, user: &str) -> String {
         &header,
         &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
                 "email_verified": true, "iat": now, "exp": now + 3600}),
-        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
+            .unwrap(),
     )
     .unwrap()
 }
@@ -334,7 +340,7 @@ async fn start_idp() -> String {
                                 }),
                                 "/jwks" => {
                                     json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
-                                    "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                    "n": include_str!("../fixtures/idp_key.n").trim(), "e": "AQAB"}]})
                                 }
                                 _ => json!({"error": "unsupported"}),
                             };

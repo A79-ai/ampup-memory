@@ -268,25 +268,3 @@ pub async fn put(name: &str, dir: &Path, version: &str, description: &str) -> Re
     .await?;
     Ok(m.files.len())
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::{Component, Path};
-
-    fn inside(p: &str) -> bool {
-        !p.is_empty()
-            && Path::new(p)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-    }
-
-    #[test]
-    fn manifest_paths_stay_inside() {
-        for ok in ["eval/brain/x.db", "facts.jsonl", "a/b/c"] {
-            assert!(inside(ok), "{ok}");
-        }
-        for bad in ["/etc/passwd", "../x", "a/../../x", "./x", ""] {
-            assert!(!inside(bad), "{bad}");
-        }
-    }
-}

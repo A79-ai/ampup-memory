@@ -47,7 +47,8 @@ fn id_token(issuer: &str, user: &str) -> String {
         &header,
         &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
                 "email_verified": true, "iat": now, "exp": now + 3600}),
-        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
+            .unwrap(),
     )
     .unwrap()
 }
@@ -76,7 +77,7 @@ async fn start_idp() -> String {
                                 }),
                                 "/jwks" => {
                                     json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
-                                    "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                    "n": include_str!("../fixtures/idp_key.n").trim(), "e": "AQAB"}]})
                                 }
                                 _ => json!({"error": "unsupported"}),
                             };
@@ -237,6 +238,11 @@ async fn seed(store: &Store, scope: &Scope, source: &str, tag: &str, ago: i64) -
 
 #[tokio::test(flavor = "multi_thread")]
 async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
+    // Its index location is set in the environment (below), which no other test may see.
+    if !crate::own_process("retention::old_messages_age_out_for_everyone_and_a_purge_removes_them")
+    {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
     let index_dir = dir.path().join("index");

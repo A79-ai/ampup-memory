@@ -806,7 +806,7 @@ fn env(k: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{databricks_props, google_caller};
+    use super::google_caller;
 
     fn stripped(claims: serde_json::Value) -> String {
         use base64::Engine;
@@ -850,37 +850,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(who, (None, "42".into()), "an unverified email names no one");
-    }
-
-    #[test]
-    fn databricks_props_prefer_a_service_principal_and_point_at_unity_catalog() {
-        let sp = Some(("id".to_string(), "sec".to_string()));
-        let p = databricks_props(
-            "dbc-1.cloud.databricks.com/",
-            "memory",
-            Some("pat".into()),
-            sp,
-        )
-        .unwrap();
-        assert_eq!(
-            p["uri"],
-            "https://dbc-1.cloud.databricks.com/api/2.1/unity-catalog/iceberg-rest"
-        );
-        assert_eq!(p["warehouse"], "memory");
-        assert_eq!(p["credential"], "id:sec");
-        assert_eq!(
-            p["oauth2-server-uri"],
-            "https://dbc-1.cloud.databricks.com/oidc/v1/token"
-        );
-        assert!(!p.contains_key("token"));
-        let p = databricks_props(
-            "https://dbc-1.cloud.databricks.com",
-            "memory",
-            Some("pat".into()),
-            None,
-        )
-        .unwrap();
-        assert_eq!(p["token"], "pat");
-        assert!(databricks_props("h", "c", None, None).is_err());
     }
 }

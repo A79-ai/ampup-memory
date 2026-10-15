@@ -170,6 +170,12 @@ fn values(hits: &[(String, String)]) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_workspaces_are_loaded_snapshotted_served_side_by_side_and_deleted() {
+    // Its index location is set in the environment (below), which no other test may see.
+    if !crate::own_process(
+        "workspaces::two_workspaces_are_loaded_snapshotted_served_side_by_side_and_deleted",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
     let index_dir = dir.path().join("index");

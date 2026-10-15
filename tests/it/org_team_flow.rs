@@ -130,7 +130,7 @@ async fn start_idp_for(client_id: &'static str) -> Idp {
                                 })),
                                 "/jwks" => ok(
                                     json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
-                                "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]}),
+                                "n": include_str!("../fixtures/idp_key.n").trim(), "e": "AQAB"}]}),
                                 ),
                                 "/authorize" => {
                                     assert_eq!(query["client_id"], client_id);
@@ -175,7 +175,7 @@ async fn start_idp_for(client_id: &'static str) -> Idp {
                                         &user,
                                         client_id,
                                         &groups,
-                                        include_bytes!("fixtures/idp_key.pem"),
+                                        include_bytes!("../fixtures/idp_key.pem"),
                                     );
                                     ok(
                                         json!({"access_token": "opaque", "token_type": "Bearer", "expires_in": 3600,
@@ -635,7 +635,7 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
     let good = id_token(
         &env.idp.url,
         "alice@acme.com",
-        include_bytes!("fixtures/idp_key.pem"),
+        include_bytes!("../fixtures/idp_key.pem"),
     );
     let r = me(good).await;
     assert_eq!(r.status(), 200);
@@ -644,7 +644,7 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
     let forged = id_token(
         &env.idp.url,
         "alice@acme.com",
-        include_bytes!("fixtures/forged_key.pem"),
+        include_bytes!("../fixtures/forged_key.pem"),
     );
     assert_eq!(me(forged).await.status(), 401);
 
@@ -658,7 +658,7 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
     let no_email = jsonwebtoken::encode(
         &header,
         &json!({"iss": env.idp.url, "aud": CLIENT_ID, "sub": "alice@acme.com", "iat": now, "exp": now + 3600}),
-        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem")).unwrap(),
     )
     .unwrap();
     assert_eq!(me(no_email).await.status(), 401);
@@ -667,7 +667,7 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
     let mallory = id_token(
         &env.idp.url,
         "mallory@evil.com",
-        include_bytes!("fixtures/idp_key.pem"),
+        include_bytes!("../fixtures/idp_key.pem"),
     );
     let r = http
         .post(format!("{}/search", env.server))
@@ -696,14 +696,14 @@ async fn the_server_names_its_identity_provider_and_refuses_tokens_it_did_not_is
     let r = unselected(id_token(
         &env.idp.url,
         "mallory@evil.com",
-        include_bytes!("fixtures/idp_key.pem"),
+        include_bytes!("../fixtures/idp_key.pem"),
     ))
     .await;
     assert_eq!(r.status(), 403);
     let alice = id_token(
         &env.idp.url,
         "alice@acme.com",
-        include_bytes!("fixtures/idp_key.pem"),
+        include_bytes!("../fixtures/idp_key.pem"),
     );
     let r = unselected(alice).await;
     assert_eq!(r.status(), 200);
@@ -893,7 +893,7 @@ async fn an_org_connects_its_own_identity_provider_and_it_decides_who_gets_in() 
     let env = start(true).await;
     let okta = start_idp_for("initech-cli").await;
     let s = env.server.as_str();
-    let pem = include_bytes!("fixtures/idp_key.pem");
+    let pem = include_bytes!("../fixtures/idp_key.pem");
     let (ops, peter, alice, hank, ivy) = (
         Person::new(),
         Person::new(),

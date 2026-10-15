@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use memstore::{Episode, MAIN, Principal, Scope, Store, platform};
+use memstore::{Episode, MAIN, Principal, Scope, Store};
 use serde_json::{Value, json};
 
 fn free_port() -> u16 {
@@ -331,7 +331,7 @@ async fn facts_from_a_private_note_are_only_for_those_who_may_read_it() {
     let dir = tempfile::tempdir().unwrap();
     // A DM only Amy may read, written before the server starts (as an import would).
     {
-        let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+        let store = crate::local_store(dir.path()).await;
         store.ensure_scope(&Scope::Org).await.unwrap();
         let dm = Episode::new(
             "slack:D1",
@@ -355,7 +355,7 @@ async fn facts_from_a_private_note_are_only_for_those_who_may_read_it() {
     assert!(!search(port, "acme renewal").await.contains("at risk"));
     drop(server);
 
-    let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+    let store = crate::local_store(dir.path()).await;
     let read = |who: Principal| {
         let store = &store;
         async move {
@@ -421,7 +421,7 @@ async fn one_bad_episode_or_fact_holds_up_nothing_and_a_refused_one_is_given_up_
     let model_port = fake_model(model.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     {
-        let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+        let store = crate::local_store(dir.path()).await;
         store.ensure_scope(&Scope::Org).await.unwrap();
         let schema = memstore::query::schema::Schema::parse(
             r#"{"name": "owners", "default_type": "feature",
@@ -496,7 +496,7 @@ async fn a_note_deleted_before_it_was_read_never_reaches_the_model() {
     let model_port = fake_model(model.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     {
-        let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+        let store = crate::local_store(dir.path()).await;
         store.ensure_scope(&Scope::Org).await.unwrap();
         let kept = Episode::sourced("slack:C1:1.0", NOTE.as_bytes(), &["*"]);
         let gone = Episode::sourced("slack:C1:1.1", b"Sam's salary is in this message.", &["*"]);
@@ -623,7 +623,7 @@ async fn a_new_owner_ends_the_old_one_and_a_grown_thread_adds_only_what_is_new()
     let dir = tempfile::tempdir().unwrap();
     // A fact only Amy may read: no one else's note is reconciled against it.
     {
-        let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+        let store = crate::local_store(dir.path()).await;
         store.ensure_scope(&Scope::Org).await.unwrap();
         let dm = Episode::new("slack:D1", b"amy: Zed owns payroll", &["user:amy@x.com"]);
         let mut zed = memstore::Fact::new("payroll", "owner", "Zed").from_episodes(&[&dm]);
@@ -652,7 +652,7 @@ async fn a_new_owner_ends_the_old_one_and_a_grown_thread_adds_only_what_is_new()
     search_until(port, "payroll owner", "Kim").await;
     drop(server);
 
-    let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+    let store = crate::local_store(dir.path()).await;
     let local = Principal::new("someone", &["local"]);
     let ended = owners(&store, &local, "billing export").await;
     assert_eq!(
@@ -722,7 +722,7 @@ async fn one_note_cannot_end_more_than_three_known_facts() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     drop(server);
 
-    let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+    let store = crate::local_store(dir.path()).await;
     let local = Principal::new("someone", &["local"]);
     let mut ended = 0;
     for f in ["alpha", "beta", "gamma", "delta", "epsilon"] {

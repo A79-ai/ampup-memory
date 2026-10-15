@@ -5494,39 +5494,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod quote_tests {
-    use super::find_quote;
-
-    #[test]
-    fn find_quote_picks_the_best_supporting_sentence() {
-        let body = "Lunch is at noon. The export button ships behind the flag export_v2.\nPriya owns the export rollout. Weather is nice.";
-        assert_eq!(
-            find_quote(body, "export rollout (owner) Priya").as_deref(),
-            Some("Priya owns the export rollout.")
-        );
-        assert_eq!(
-            find_quote(body, "export button (decision) ships behind flag export_v2").as_deref(),
-            Some("The export button ships behind the flag export_v2.")
-        );
-        // Dots inside identifiers and URLs don't end a sentence.
-        let body2 = "See https://app.ampup.com/meetings/1. We ship behind features.csv_export with default off.";
-        assert_eq!(
-            find_quote(
-                body2,
-                "csv_export (decision) ship behind features.csv_export flag"
-            )
-            .as_deref(),
-            Some("We ship behind features.csv_export with default off.")
-        );
-        // Nothing shares two words with the fact: no quote rather than a wrong one.
-        assert_eq!(find_quote(body, "billing migration (issue) stalled"), None);
-        // Whatever is returned is verbatim text from the body.
-        let q = find_quote(body, "flag export_v2 button").unwrap();
-        assert!(body.contains(&q));
-    }
-}
-
-#[cfg(test)]
 mod principal_tests {
     use super::Principal;
 

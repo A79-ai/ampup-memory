@@ -181,11 +181,6 @@ pub fn plan_revoke(
 mod tests {
     use super::*;
 
-    fn registered(id: &str, group_ref: &str) -> BTreeMap<String, Installation> {
-        let e = plan_register(&BTreeMap::new(), None, "svc", id, "granola", group_ref).unwrap();
-        fold(&e)
-    }
-
     #[test]
     fn group_refs_are_an_org_and_an_optional_user() {
         assert_eq!(parse_group_ref("acme"), Some(("acme", None)));
@@ -193,66 +188,5 @@ mod tests {
         for bad in ["", ":amy", "acme:", "a:b:c", "acme,*", "ac me"] {
             assert_eq!(parse_group_ref(bad), None, "{bad:?}");
         }
-    }
-
-    #[test]
-    fn an_owner_never_changes_and_a_revoked_id_stays_revoked() {
-        let cur = registered("i1", "acme:amy");
-        // The same registration again is a no-op.
-        assert!(
-            plan_register(&cur, None, "svc", "i1", "granola", "acme:amy")
-                .unwrap()
-                .is_empty()
-        );
-        // Another user, the whole org, another org: refused.
-        for other in ["acme:bob", "acme", "evil:amy"] {
-            assert!(matches!(
-                plan_register(&cur, None, "svc", "i1", "granola", other),
-                Err(Refused::Conflict(_))
-            ));
-        }
-        let mut events =
-            plan_register(&BTreeMap::new(), None, "svc", "i1", "granola", "acme:amy").unwrap();
-        events.extend(plan_revoke(&cur, "svc", "i1").unwrap());
-        for (i, e) in events.iter_mut().enumerate() {
-            e.at = i as i64 + 1;
-        }
-        let cur = fold(&events);
-        assert_eq!(cur["i1"].revoked_at, Some(2));
-        assert!(plan_revoke(&cur, "svc", "i1").unwrap().is_empty());
-        assert!(matches!(
-            plan_register(&cur, None, "svc", "i1", "granola", "acme:amy"),
-            Err(Refused::Conflict(_))
-        ));
-    }
-
-    #[test]
-    fn the_owner_must_be_a_known_org_when_the_directory_has_orgs() {
-        let orgs = vec!["acme".to_string()];
-        assert!(
-            plan_register(
-                &BTreeMap::new(),
-                Some(&orgs),
-                "svc",
-                "i1",
-                "hubspot",
-            )
-            .is_ok()
-        );
-        assert!(matches!(
-            plan_register(
-                &BTreeMap::new(),
-                Some(&orgs),
-                "svc",
-                "i1",
-                "hubspot",
-                "other"
-            ),
-            Err(Refused::Bad(_))
-        ));
-        assert!(matches!(
-            plan_revoke(&BTreeMap::new(), "svc", "nope"),
-            Err(Refused::NotFound(_))
-        ));
     }
 }

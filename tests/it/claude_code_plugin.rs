@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use memstore::{Episode, Fact, Scope, Store, platform};
+use memstore::{Episode, Fact, Scope};
 use serde_json::{Value, json};
 
 fn free_port() -> u16 {
@@ -114,7 +114,7 @@ const SECRET: &str = "sk-live-4f9Qa7Zx2Lm8Np3Rt6Vw1Yb5Cd0Ef";
 
 /// The episodes in the store no extractor has read, which is all of them here: what the hooks remembered.
 async fn remembered(dir: &std::path::Path) -> Vec<String> {
-    let store = Store::new(platform::local_dir(dir).await.unwrap());
+    let store = crate::local_store(dir).await;
     let (eps, _) = store.to_extract(&Scope::Org, "nobody", 100).await.unwrap();
     eps.into_iter()
         .map(|e| String::from_utf8(e.body).unwrap())
@@ -130,7 +130,7 @@ async fn a_session_is_remembered_condensed_and_recalled_in_the_next() {
     std::fs::create_dir(&repo).unwrap();
     // What the memory already knows about the repo.
     {
-        let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+        let store = crate::local_store(dir.path()).await;
         store.ensure_scope(&Scope::Org).await.unwrap();
         let ep = Episode::new("slack:C1", b"Priya owns shopfront checkout.", &["*"]);
         let mut f = Fact::new("shopfront checkout", "owner", "Priya").from_episodes(&[&ep]);
