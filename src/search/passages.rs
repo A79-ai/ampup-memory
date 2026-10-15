@@ -678,6 +678,22 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     Ok(fresh)
 }
 
+/// The dataset version of each part of the scope's passage index that reads use now; empty without one.
+pub(crate) async fn current_versions(
+    store: &Store,
+    scope: &Scope,
+) -> Result<std::collections::BTreeMap<String, u64>> {
+    let o = open_cached(store, scope).await?;
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(v) = o.files_version {
+        out.insert("files".to_string(), v);
+    }
+    if let Some(d) = &o.passages {
+        out.insert("passages".to_string(), d.version().version);
+    }
+    Ok(out)
+}
+
 /// The passage index a read uses: the current one, or for a pinned read the version its snapshot recorded
 /// (or none, when it recorded none).
 async fn index_for(

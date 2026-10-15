@@ -14,6 +14,7 @@ pub mod offboard;
 pub mod people;
 pub mod platform;
 pub mod query;
+pub mod retention;
 pub mod search;
 pub mod server;
 pub mod workspace;
@@ -66,9 +67,21 @@ const CLOSURES: &str = "fact_closures";
 /// Which episodes an extractor has read: one row per (episode, extractor), committed with the facts it
 /// produced, so an episode is extracted once per extractor and a crash can't leave facts without their row.
 const EXTRACTIONS: &str = "extractions";
+/// Deletes at the source (a Slack message deleted, a channel or a record removed), committed through the
+/// ledger. Each row names an episode id or one exact source; a delete writes one row per episode it
+/// matched, and one for the exact id or source it named, which also covers that record arriving after
+/// its delete. A retracted episode is gone for every reader, on every branch and at every time, with the
+/// facts that cite it. The rows stay until a purge rewrites the tables.
+const RETRACTIONS: &str = "episode_retractions";
+/// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
+/// committed row holds on every branch.
+const RETENTION: &str = "retention";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
 const DIRECTORY: &str = "directory";
+/// Who owns each connector installation (`people::installations`): registrations and revocations,
+/// append-only in the system namespace, folded into the current state on read.
+const INSTALLATIONS: &str = "installations";
 /// Folded snapshots of the directory (`directory_snapshot`): loading reads the newest plus the changes
 /// after it, not the whole log.
 const DIRECTORY_SNAPSHOT: &str = "directory_snapshot";
@@ -271,6 +284,10 @@ pub struct Closure {
     pub valid_to: i64,
     pub episode_id: String,
 }
+
+/// The ACL of a forgotten episode ([`Store::forget`]): an entry no one holds (`.invalid` is a reserved
+/// domain), so no one reads it.
+pub const FORGOTTEN: &str = "user:forgotten@memstore.invalid";
 
 /// [`Extraction::facts`] of a failed try.
 pub const FAILED_TRY: i64 = -1;
@@ -546,6 +563,16 @@ pub(crate) struct Vis {
     closures: HashMap<String, Vec<(i64, String)>>,
     /// Which committed episodes are versions of a document.
     documents: Documents,
+    /// Committed retracted episodes. They are left out of `acls` and `index`, so no reader sees them.
+    retracted: HashSet<String>,
+    /// What committed retractions name (`id:` or `source:` and the name).
+    retraction_targets: HashSet<String>,
+    /// The scope's retention policy. Episodes past it are in `retracted`.
+    pub(crate) retention: retention::Retention,
+    /// When the next kept episode ages out (microseconds): this state is stale from then on.
+    fresh_until: Option<i64>,
+    /// The heads this state sees from (sorted): the branch's when it was built, or those it was pinned to.
+    heads: Vec<String>,
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -592,6 +619,11 @@ impl Documents {
 }
 
 impl Vis {
+    /// Whether a committed retraction removed this episode.
+    pub(crate) fn is_retracted(&self, episode: &str) -> bool {
+        self.retracted.contains(episode)
+    }
+
     /// The version of `document` this reader sees at `at` (microseconds since the epoch; `None` is
     /// now): the newest they may read that occurred by then, as (occurred_at, episode id).
     pub(crate) fn version_at(
@@ -734,7 +766,7 @@ impl Vis {
 
 type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
-type CachedVis = ([Arc<Vec<RecordBatch>>; 5], Arc<Vis>);
+type CachedVis = ([Arc<Vec<RecordBatch>>; 7], Arc<Vis>);
 
 /// A read session pinned to one ledger state (spec D-9): every read through it sees exactly
 /// the commits (and episode ACLs) that were visible on its branch when it was pinned, however
@@ -743,6 +775,7 @@ type CachedVis = ([Arc<Vec<RecordBatch>>; 5], Arc<Vis>);
 #[derive(Clone)]
 pub struct Session {
     scope: Scope,
+    branch: String,
     vis: Arc<Vis>,
     /// The time a session pinned to a snapshot reads as of (when it was taken): "now" in its queries and
     /// the recency its searches rank by, so the same reads give the same answers later.
@@ -750,6 +783,47 @@ pub struct Session {
     /// A pinned session's index versions: its searches rank with the indexes as its snapshot recorded
     /// them, never with a later update's.
     index: Option<Arc<search::IndexPin>>,
+}
+
+/// What the first page of a paged answer read, carried by its cursor so every later page reads the same:
+/// the branch's heads then (nothing committed after shows), the time it ranked as of, and the index
+/// versions it searched.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PagePin {
+    #[serde(rename = "h")]
+    pub heads: Vec<String>,
+    #[serde(rename = "t")]
+    pub at: i64,
+    /// The index versions it searched (none: a cursor from before index versions were carried).
+    #[serde(rename = "i", default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<PageIndex>,
+}
+
+/// The dataset versions of each index part a page searched; empty for an index that wasn't there.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PageIndex {
+    #[serde(rename = "f", default)]
+    pub facts: BTreeMap<String, u64>,
+    #[serde(rename = "p", default)]
+    pub passages: BTreeMap<String, u64>,
+}
+
+impl PagePin {
+    /// The pin as cursor text (URL-safe base64 of its JSON; it holds no '.').
+    pub fn encode(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(self).unwrap_or_default())
+    }
+
+    /// A pin from cursor text; none when it isn't one.
+    pub fn decode(text: &str) -> Option<PagePin> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
 }
 
 impl Session {
@@ -760,6 +834,60 @@ impl Session {
     /// The index versions a pinned session searches with; none for a session on the current indexes.
     pub(crate) fn index_pin(&self) -> Option<&search::IndexPin> {
         self.index.as_deref()
+    }
+
+    /// What a page read in this session, as of `at`, for its cursor ([`Session::resume`]): its heads, and the
+    /// index versions it searches with now (none for a session pinned to a snapshot, whose are fixed).
+    pub async fn page_pin(&self, store: &Store, at: i64) -> Result<PagePin> {
+        let index = match self.index {
+            Some(_) => None,
+            None => Some(PageIndex {
+                facts: search::current_versions(store, &self.scope).await?,
+                passages: search::passages::current_versions(store, &self.scope).await?,
+            }),
+        };
+        Ok(PagePin {
+            heads: self.vis.heads.clone(),
+            at,
+            index,
+        })
+    }
+
+    /// This session as a cursor's first page read it: pinned to its heads, time and index versions, so a
+    /// later page neither repeats nor skips what landed meanwhile, nor ranks with a later index update. A
+    /// session already pinned to a snapshot stays as it is.
+    pub async fn resume(&self, store: &Store, pin: &PagePin) -> Result<Session> {
+        if self.at.is_some() {
+            return Ok(self.clone());
+        }
+        let index = pin.index.as_ref().map(|i| {
+            let pinned = |versions: &BTreeMap<String, u64>, config: search::IndexConfig| {
+                (!versions.is_empty()).then(|| search::Coverage {
+                    at: 0,
+                    heads: BTreeMap::new(),
+                    versions: versions.clone(),
+                    config,
+                })
+            };
+            search::IndexPin {
+                facts: pinned(&i.facts, search::config()),
+                passages: pinned(&i.passages, search::passages::config(store)),
+            }
+        });
+        if pin.heads == self.vis.heads {
+            return Ok(Session {
+                at: Some(pin.at),
+                index: index.map(Arc::new),
+                ..self.clone()
+            });
+        }
+        let name = format!(
+            "page-{}",
+            &auth::hex(&Sha256::digest(pin.heads.join(",").as_bytes()))[..16]
+        );
+        store
+            .pin_at(&self.scope, &self.branch, &name, &pin.heads, pin.at, index)
+            .await
     }
 
     /// The time this session reads as of: its snapshot's, else now (µs since the epoch).
@@ -1159,11 +1287,17 @@ impl Store {
         self.ensure_table(&ns, CLOSURES, closures_schema()?).await?;
         self.ensure_table(&ns, EXTRACTIONS, extractions_schema()?)
             .await?;
+        self.ensure_table(&ns, RETRACTIONS, retractions_schema()?)
+            .await?;
+        self.ensure_table(&ns, RETENTION, retention_schema()?)
+            .await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
             absent.remove(&format!("{ns}.{CLOSURES}"));
             absent.remove(&format!("{ns}.{EXTRACTIONS}"));
+            absent.remove(&format!("{ns}.{RETRACTIONS}"));
+            absent.remove(&format!("{ns}.{RETENTION}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -1618,7 +1752,10 @@ impl Store {
             );
             let at = timestamps(b, "occurred_at");
             for i in 0..b.num_rows() {
-                if !vis.committed.contains(&commit[i]) || done.contains(&id[i]) {
+                if !vis.committed.contains(&commit[i])
+                    || done.contains(&id[i])
+                    || vis.is_retracted(&id[i])
+                {
                     continue;
                 }
                 let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
@@ -2436,6 +2573,7 @@ impl Store {
     pub async fn pin(&self, scope: &Scope, branch: &str) -> Result<Session> {
         Ok(Session {
             scope: scope.clone(),
+            branch: branch.to_string(),
             vis: self.visibility(scope, branch).await?,
             at: None,
             index: None,
@@ -2458,6 +2596,7 @@ impl Store {
     ) -> Result<Session> {
         Ok(Session {
             scope: scope.clone(),
+            branch: branch.to_string(),
             vis: self
                 .visibility_at(scope, branch, Some((pin, heads)))
                 .await?,
@@ -2564,6 +2703,15 @@ impl Store {
     async fn has_table(&self, ident: &TableIdent) -> Result<bool> {
         Ok(self.catalog.namespace_exists(ident.namespace()).await?
             && self.catalog.table_exists(ident).await?)
+    }
+
+    /// Whether `memory_system.<name>` exists (see [`Store::has_table`]).
+    async fn system_table_exists(&self, name: &str) -> Result<bool> {
+        self.has_table(&TableIdent::new(
+            NamespaceIdent::new(SYSTEM_NS.into()),
+            name.into(),
+        ))
+        .await
     }
 
     /// The directory table as it is now; none before the first change.
@@ -2801,6 +2949,94 @@ impl Store {
         Ok(events)
     }
 
+    /// Every installation registration and revocation (`memory_system.installations`), in the order
+    /// they were recorded. Empty before the first. Read fresh, not from the cache: connectors check a
+    /// delivery against it moments after the installation is registered, maybe on another server.
+    pub async fn installation_events(&self) -> Result<Vec<people::installations::Event>> {
+        if !self.system_table_exists(INSTALLATIONS).await? {
+            return Ok(vec![]);
+        }
+        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), INSTALLATIONS.into());
+        let table = self.catalog.load_table(&ident).await?;
+        let mut events = vec![];
+        for b in scan_rows(&table, None, None).await? {
+            events.extend(installation_batch(&b));
+        }
+        events.sort_by_key(|e| e.at);
+        Ok(events)
+    }
+
+    /// Record the installation events `plan` makes from the installations as they stand, as one
+    /// commit that fails if anyone else wrote since they were read; then read again and re-plan, up
+    /// to [`DIRECTORY_ATTEMPTS`] times. Plans are idempotent (registering what is registered makes
+    /// nothing), so a commit whose answer was lost re-plans to nothing. A [`people::installations::Refused`]
+    /// from `plan` comes back as the error, for the caller to downcast. Returns what was written.
+    pub async fn append_installations_with<F>(
+        &self,
+        plan: F,
+    ) -> Result<Vec<people::installations::Event>>
+    where
+        F: Fn(
+            &std::collections::BTreeMap<String, people::installations::Installation>,
+        ) -> Result<Vec<people::installations::Event>, people::installations::Refused>,
+    {
+        self.ensure_table(SYSTEM_NS, INSTALLATIONS, installations_schema()?)
+            .await?;
+        for attempt in 0..DIRECTORY_ATTEMPTS {
+            let table = self
+                .catalog
+                .load_table(&TableIdent::new(
+                    NamespaceIdent::new(SYSTEM_NS.into()),
+                    INSTALLATIONS.into(),
+                ))
+                .await?;
+            let mut current = vec![];
+            for b in scan_rows(&table, None, None).await? {
+                current.extend(installation_batch(&b));
+            }
+            current.sort_by_key(|e| e.at);
+            let mut events = plan(&people::installations::fold(&current))?;
+            if events.is_empty() {
+                return Ok(events);
+            }
+            let start = self.now().max(current.last().map_or(0, |e| e.at) + 1);
+            for (i, e) in events.iter_mut().enumerate() {
+                e.at = start + i as i64;
+            }
+            let col = |f: &dyn Fn(&people::installations::Event) -> Option<&str>| -> ArrayRef {
+                Arc::new(StringArray::from(events.iter().map(f).collect::<Vec<_>>()))
+            };
+            let columns = vec![
+                ("at", ts(events.iter().map(|e| Some(e.at)))),
+                ("actor", col(&|e| Some(e.actor.as_str()))),
+                ("op", col(&|e| Some(e.op.as_str()))),
+                (
+                    "installation_id",
+                    col(&|e| Some(e.installation_id.as_str())),
+                ),
+                ("provider", col(&|e| e.provider.as_deref())),
+                ("group_ref", col(&|e| e.group_ref.as_deref())),
+                ("on_behalf_of", col(&|e| e.on_behalf_of.as_deref())),
+            ];
+            match append(&*self.catalog, &table, columns, OnConflict::Fail).await {
+                Ok(()) => {
+                    self.invalidate(SYSTEM_NS, INSTALLATIONS);
+                    return Ok(events);
+                }
+                Err(e) if is_commit_conflict(&e) => {
+                    let ms = 5
+                        + (uuid::Uuid::new_v4().as_u128() % 40) as u64
+                            * (attempt.min(8) as u64 + 1);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        anyhow::bail!(
+            "the installations kept changing under this change ({DIRECTORY_ATTEMPTS} tries): try again"
+        )
+    }
+
     /// Append directory changes as they are, re-stamped after the last change there: for changes made
     /// by an engine that plans them elsewhere. A directory change is [`directory::apply`].
     pub async fn append_directory(&self, events: &[directory::Event]) -> Result<()> {
@@ -3035,12 +3271,14 @@ impl Store {
         pinned: Option<(&str, &[String])>,
     ) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
-        let (ledger, episodes, quotes, schemas, closures) = tokio::try_join!(
+        let (ledger, episodes, quotes, schemas, closures, retractions, retention) = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
             self.rows(&ns, EPISODES),
             self.rows(&ns, QUOTES),
             self.side_rows(&ns, SCHEMAS),
-            self.side_rows(&ns, CLOSURES)
+            self.side_rows(&ns, CLOSURES),
+            self.side_rows(&ns, RETRACTIONS),
+            self.side_rows(&ns, RETENTION)
         )?;
         let stamp = [
             ledger.rows.clone(),
@@ -3048,14 +3286,18 @@ impl Store {
             quotes.rows.clone(),
             schemas.clone(),
             closures.clone(),
+            retractions.clone(),
+            retention.clone(),
         ];
         let key = match pinned {
             None => (ns.clone(), branch.to_string()),
             // No branch name holds '@'.
             Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
         };
+        // Episodes age out with no write to mark it: past `fresh_until` the state is rebuilt.
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
             && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+            && v.fresh_until.is_none_or(|t| now_micros() < t)
         {
             return Ok(v.clone());
         }
@@ -3067,7 +3309,24 @@ impl Store {
                 None => ledger.visible(&branch),
                 Some(h) => ledger.reachable(h),
             };
-            let acls = Self::episode_acls(&episodes.rows, &committed);
+            let mut heads = heads.unwrap_or_else(|| ledger.heads(&branch));
+            heads.sort();
+            // A delete at the source is made on main and holds on every branch: a branch made before it
+            // must not keep what was deleted.
+            let on_main = match branch == MAIN {
+                true => None,
+                false => Some(ledger.visible(MAIN)),
+            };
+            let deleted =
+                |c: &str| committed.contains(c) || on_main.as_ref().is_some_and(|m| m.contains(c));
+            let (mut retracted, retraction_targets) =
+                retracted(&retractions, &episodes.rows, &deleted);
+            // Retention is the scope's, set on main: it holds on every branch.
+            let retention = newest_retention(&retention, &deleted)?;
+            let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
+            retracted.extend(aged);
+            let mut acls = Self::episode_acls(&episodes.rows, &committed);
+            acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
@@ -3141,10 +3400,27 @@ impl Store {
                 schema,
                 closures,
                 documents,
+                retracted,
+                retraction_targets,
+                retention,
+                fresh_until,
+                heads,
             }))
         })
         .await??;
-        self.vis.lock().unwrap().insert(key, (stamp, vis.clone()));
+        let mut cached = self.vis.lock().unwrap();
+        // Pages pin their first page's heads ([`Session::resume`]): keep a few such states per scope, not one
+        // per cursor ever followed.
+        if key.1.contains("@page-") {
+            let paged = cached
+                .keys()
+                .filter(|(n, b)| *n == key.0 && b.contains("@page-"))
+                .count();
+            if paged >= 32 {
+                cached.retain(|(n, b), _| *n != key.0 || !b.contains("@page-"));
+            }
+        }
+        cached.insert(key, (stamp, vis.clone()));
         Ok(vis)
     }
 
@@ -3332,6 +3608,50 @@ impl Store {
             .await
     }
 
+    /// Forget an episode its author wants gone: its ACL becomes [`FORGOTTEN`], an entry nobody holds, so
+    /// no one reads it or the facts that cite it from the next read on (as a source's ACL change does).
+    /// Nothing is deleted: the ledger keeps the change and an operator can restore the episode with
+    /// [`Store::change_acl`]. Only an episode every committed row of which has a source `is_author` accepts
+    /// (the source records who wrote it) is forgotten: one row from anyone else and it is not. Any other, or
+    /// none, is `false`, so a caller learns nothing of others'.
+    pub async fn forget(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episode_id: &str,
+        is_author: impl Fn(&str) -> bool,
+    ) -> Result<bool> {
+        let ns = scope.namespace();
+        self.invalidate(SYSTEM_NS, LEDGER);
+        self.invalidate(&ns, EPISODES);
+        let vis = self.visibility(scope, MAIN).await?;
+        let (mut rows, mut theirs) = (0, true);
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id, src) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            for i in 0..b.num_rows() {
+                if id[i] == episode_id && vis.committed.contains(&commit[i]) {
+                    rows += 1;
+                    theirs &= is_author(&src[i]);
+                }
+            }
+        }
+        if rows == 0 || !theirs {
+            return Ok(false);
+        }
+        self.change_acl(
+            scope,
+            actor,
+            &AclTarget::Episode(episode_id.to_string()),
+            &[FORGOTTEN.to_string()],
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// The version of document `key` that `who` sees on main at `at` (microseconds since the epoch;
     /// `None` is now): the newest version they may read that occurred by then, as (episode id,
     /// occurred_at, body). `None` when they may read no version from by then.
@@ -3359,28 +3679,16 @@ impl Store {
         Ok(self.pin(scope, MAIN).await?.documents(who, prefix, at))
     }
 
-    /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
-    /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
-    /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
-    /// episodes (and the facts that cite them) on their next read. Returns how many episodes changed;
-    /// episodes already carrying exactly this ACL are left alone, so replaying a feed is harmless.
-    pub async fn change_acl(
-        &self,
-        scope: &Scope,
-        actor: &str,
-        target: &AclTarget,
-        acl: &[String],
-    ) -> Result<usize> {
-        anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
+    /// Each committed, unretracted episode's newest row on main (its current source, time, subjects and
+    /// ACL; no body), read fresh: a change sent right after another must see it, or it could skip an
+    /// episode that needs it. An older row that matches a target must not stand in for a newer one
+    /// that doesn't, so targets are matched against these.
+    async fn current_episodes(&self, scope: &Scope) -> Result<HashMap<String, Episode>> {
         let ns = scope.namespace();
-        // What is true now, not what a cached snapshot last saw: a change sent right after another must
-        // see it, or it could skip an episode that needs narrowing.
-        self.invalidate(&ns, LEDGER);
+        self.invalidate(SYSTEM_NS, LEDGER);
         self.invalidate(&ns, EPISODES);
+        self.invalidate(&ns, RETRACTIONS);
         let vis = self.visibility(scope, MAIN).await?;
-        let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
-        // Each episode's newest committed row (its current source, time, subjects and ACL), whatever the
-        // target: an older row that matches must not stand in for a newer one that doesn't.
         let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id, source, have) = (
@@ -3397,7 +3705,8 @@ impl Store {
             );
             for i in 0..b.num_rows() {
                 let at = at[i].unwrap_or(i64::MIN);
-                if !vis.committed.contains(&commit[i]) {
+                // A retracted episode is gone: no ACL change brings it back.
+                if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
                     continue;
                 }
                 let row = Episode {
@@ -3427,9 +3736,27 @@ impl Store {
                 }
             }
         }
+        Ok(newest.into_iter().map(|(id, (_, e))| (id, e)).collect())
+    }
+
+    /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
+    /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
+    /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
+    /// episodes (and the facts that cite them) on their next read. Returns how many episodes changed;
+    /// episodes already carrying exactly this ACL are left alone, so replaying a feed is harmless.
+    pub async fn change_acl(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        target: &AclTarget,
+        acl: &[String],
+    ) -> Result<usize> {
+        anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
+        let ns = scope.namespace();
+        let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
+        let newest = self.current_episodes(scope).await?;
         let mut todo: Vec<Episode> = newest
             .into_values()
-            .map(|(_, e)| e)
             .filter(|e| target.matches(&e.episode_id, &e.source))
             .filter(|e| {
                 e.acl
@@ -3471,6 +3798,126 @@ impl Store {
             changed += eps.len();
         }
         Ok(changed)
+    }
+
+    /// The source deleted some records (a Slack message, a channel, a CRM record): retract what `target`
+    /// names, on main, for every branch. Every episode it names is gone for every reader and at every time,
+    /// and so is every fact citing it (a fact is readable only if all its episodes are). A delete naming one
+    /// id or one exact source also holds for that record arriving later: a delete can overtake its record,
+    /// and the same id or source arriving again is a late retry of what was deleted. A prefix holds only for
+    /// what exists now: a standing delete of a whole family of sources would quietly drop every record
+    /// written under it from then on, with no way back. Returns the ids of the committed episodes it
+    /// retracted, sorted; replaying a delete retracts nothing and writes nothing. The rows stay in the
+    /// tables until a purge rewrites them.
+    pub async fn retract_episodes(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        target: &AclTarget,
+    ) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = self
+            .current_episodes(scope)
+            .await?
+            .into_values()
+            .filter(|e| target.matches(&e.episode_id, &e.source))
+            .map(|e| e.episode_id)
+            .collect();
+        ids.sort();
+        // The exact id or source named, unless already committed, then each episode matched by id: what a
+        // purge removes, and what stays retracted if it is written again under another source.
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut rows: Vec<(Option<&str>, Option<&str>)> = vec![];
+        match target {
+            AclTarget::Episode(id) if !vis.retraction_targets.contains(&format!("id:{id}")) => {
+                rows.push((Some(id.as_str()), None))
+            }
+            AclTarget::Source(s) if !vis.retraction_targets.contains(&format!("source:{s}")) => {
+                rows.push((None, Some(s.as_str())))
+            }
+            _ => {}
+        }
+        for id in &ids {
+            if !matches!(target, AclTarget::Episode(t) if t == id) {
+                rows.push((Some(id.as_str()), None));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(ids);
+        }
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let commit_id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, RETRACTIONS).await?;
+        let n = rows.len();
+        let col = |i: usize| -> ArrayRef {
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| [r.0, r.1][i]).collect::<Vec<_>>(),
+            ))
+        };
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                (
+                    "commit_id",
+                    Arc::new(StringArray::from(vec![commit_id.as_str(); n])) as ArrayRef,
+                ),
+                ("episode_id", col(0)),
+                ("source", col(1)),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                ),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, RETRACTIONS);
+        self.append_ledger(&commit_id, scope, MAIN, actor, &|l: &Ledger| {
+            Ok(l.heads(MAIN))
+        })
+        .await?;
+        self.visibility(scope, MAIN).await?;
+        Ok(ids)
+    }
+
+    /// Set the scope's retention policy, on main, for every branch: episodes older than their source's
+    /// rule are gone for every reader from the next read, with the facts citing them, and the rest go as
+    /// they age out. The newest policy wins, so loosening it brings back what a purge hasn't yet removed.
+    /// Returns the commit id.
+    pub async fn set_retention(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        policy: &retention::Retention,
+    ) -> Result<String> {
+        policy.check()?;
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, RETENTION).await?;
+        let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("commit_id", s(&id)),
+                ("body", s(&serde_json::to_string(policy)?)),
+                ("recorded_at", ts([Some(now_micros())])),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, RETENTION);
+        self.append_ledger(&id, scope, MAIN, actor, &|l: &Ledger| Ok(l.heads(MAIN)))
+            .await?;
+        self.visibility(scope, MAIN).await?;
+        Ok(id)
+    }
+
+    /// The scope's retention policy (empty: everything is kept).
+    pub async fn retention(&self, scope: &Scope) -> Result<retention::Retention> {
+        Ok(self.visibility(scope, MAIN).await?.retention.clone())
     }
 
     /// Attach a supporting quote to every committed fact that has none: the sentence of a source
@@ -3882,6 +4329,135 @@ fn closures_schema() -> Result<Schema> {
         ("valid_to", true, PrimitiveType::Timestamptz),
         ("episode_id", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+/// The episodes committed retractions remove, and what those retractions name (`id:` or `source:` and the
+/// name). An episode is removed when a retraction names its id or the exact source of any of its rows,
+/// whenever it was written: a delete that overtook its record still removes the record. `committed` says
+/// which retraction commits count.
+pub(crate) fn retracted(
+    retractions: &[RecordBatch],
+    episodes: &[RecordBatch],
+    committed: &dyn Fn(&str) -> bool,
+) -> (HashSet<String>, HashSet<String>) {
+    let (mut ids, mut sources, mut targets) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for b in retractions {
+        let commit = strings(b, "commit_id");
+        let (id, source) = (
+            optional_strings(b, "episode_id"),
+            optional_strings(b, "source"),
+        );
+        for i in 0..b.num_rows() {
+            if !committed(&commit[i]) {
+                continue;
+            }
+            if let Some(id) = &id[i] {
+                ids.insert(id.clone());
+                targets.insert(format!("id:{id}"));
+            }
+            if let Some(s) = &source[i] {
+                sources.insert(s.clone());
+                targets.insert(format!("source:{s}"));
+            }
+        }
+    }
+    if !sources.is_empty() {
+        // Any row of the episode, whatever its commit: a source that ever carried it deleted it, and a
+        // newer row (committed or not) naming another source must not bring it back.
+        for b in episodes {
+            for (id, source) in strings(b, "episode_id")
+                .into_iter()
+                .zip(strings(b, "source"))
+            {
+                if sources.contains(&source) {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    (ids, targets)
+}
+
+/// The newest committed retention policy (none: keep everything).
+pub(crate) fn newest_retention(
+    batches: &[RecordBatch],
+    committed: &dyn Fn(&str) -> bool,
+) -> Result<retention::Retention> {
+    let mut newest: Option<(i64, String)> = None;
+    for b in batches {
+        let (commit, body) = (strings(b, "commit_id"), strings(b, "body"));
+        let at = timestamps(b, "recorded_at");
+        for i in 0..b.num_rows() {
+            let t = at[i].unwrap_or_default();
+            if committed(&commit[i]) && newest.as_ref().is_none_or(|(s, _)| t >= *s) {
+                newest = Some((t, body[i].clone()));
+            }
+        }
+    }
+    Ok(match newest {
+        None => retention::Retention::default(),
+        Some((_, body)) => serde_json::from_str(&body)?,
+    })
+}
+
+/// The episodes past `policy` at `now`, and when the next one still kept ages out. Any row of an episode
+/// past its age expires it: a newer row naming another source or time must not keep it.
+pub(crate) fn expired(
+    episodes: &[RecordBatch],
+    policy: &retention::Retention,
+    now: i64,
+) -> (HashSet<String>, Option<i64>) {
+    let mut gone = HashSet::new();
+    let mut next: Option<i64> = None;
+    if policy.rules.is_empty() {
+        return (gone, next);
+    }
+    for b in episodes {
+        let (id, source) = (strings(b, "episode_id"), strings(b, "source"));
+        let at = timestamps(b, "occurred_at");
+        for i in 0..b.num_rows() {
+            let Some(age) = policy.max_age_us(&source[i]) else {
+                continue;
+            };
+            let end = at[i].unwrap_or_default().saturating_add(age);
+            if end <= now {
+                gone.insert(id[i].clone());
+            } else if next.is_none_or(|n| end < n) {
+                next = Some(end);
+            }
+        }
+    }
+    (gone, next)
+}
+
+fn retention_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("body", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn retractions_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        // Exactly one of these two per row.
+        ("episode_id", false, PrimitiveType::String),
+        ("source", false, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn installations_schema() -> Result<Schema> {
+    schema(&[
+        ("at", true, PrimitiveType::Timestamptz),
+        ("actor", true, PrimitiveType::String),
+        ("op", true, PrimitiveType::String),
+        ("installation_id", true, PrimitiveType::String),
+        ("provider", false, PrimitiveType::String),
+        ("group_ref", false, PrimitiveType::String),
+        ("on_behalf_of", false, PrimitiveType::String),
     ])
 }
 
@@ -4646,6 +5222,32 @@ async fn scan_rows(
 /// The directory's changes after `after` (none: all of them), in the order they apply: by time, and
 /// changes that share one (only writers from before compare-and-set made such) by their content, so
 /// every server folds them alike.
+/// One batch of `memory_system.installations` as events.
+fn installation_batch(b: &RecordBatch) -> Vec<people::installations::Event> {
+    let (at, actor, op, id) = (
+        timestamps(b, "at"),
+        strings(b, "actor"),
+        strings(b, "op"),
+        strings(b, "installation_id"),
+    );
+    let (provider, group_ref, on_behalf_of) = (
+        optional_strings(b, "provider"),
+        optional_strings(b, "group_ref"),
+        optional_strings(b, "on_behalf_of"),
+    );
+    (0..b.num_rows())
+        .map(|i| people::installations::Event {
+            at: at[i].unwrap_or_default(),
+            actor: actor[i].clone(),
+            op: op[i].clone(),
+            installation_id: id[i].clone(),
+            provider: provider[i].clone(),
+            group_ref: group_ref[i].clone(),
+            on_behalf_of: on_behalf_of[i].clone(),
+        })
+        .collect()
+}
+
 async fn directory_rows(table: &Table, after: Option<i64>) -> Result<Vec<directory::Event>> {
     let filter = after.map(|a| {
         iceberg::expr::Reference::new("at")

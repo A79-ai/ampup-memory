@@ -1,6 +1,8 @@
 #!/bin/sh
 # Create the `memstore` catalog on the local S3 store and give the root principal full access to it.
 # S3_ENDPOINT is the store as the engine reaches it: localhost from the laptop, s3 inside GKE.
+# Deleting memory (`org delete`, `workspace delete`, `users forget`) drops tables with purge and rewrites a
+# table by putting a new one at the old one's location; Polaris refuses both unless the catalog allows them.
 set -e
 P=http://polaris:8181
 S3=${S3_ENDPOINT:-http://localhost:9000}
@@ -11,7 +13,9 @@ H="Authorization: Bearer $TOKEN"
 curl -s -X POST $P/api/management/v1/catalogs -H "$H" -H 'Content-Type: application/json' -d '{
   "catalog": {
     "name": "memstore", "type": "INTERNAL",
-    "properties": {"default-base-location": "s3://warehouse/memstore"},
+    "properties": {"default-base-location": "s3://warehouse/memstore",
+                   "polaris.config.drop-with-purge.enabled": "true",
+                   "polaris.config.allow.overlapping.table.location": "true"},
     "storageConfigInfo": {
       "storageType": "S3", "allowedLocations": ["s3://warehouse/"],
       "endpoint": "'"$S3"'", "endpointInternal": "http://s3:9000",

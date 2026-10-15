@@ -1,0 +1,511 @@
+//! Retention, end to end, on a real `memstore serve` over HTTP and a local catalog: org `acme` (team `a1`)
+//! holds Slack messages and notes of different ages, each carrying a tag no other memory has. Then:
+//!
+//! - callers who must be refused are: a service key, a file key, another org's admin, a plain member,
+//!   and an org that doesn't exist; a malformed policy changes nothing;
+//! - acme's admin keeps Slack for 30 days, a legal channel for good: older Slack messages and their facts
+//!   are gone from every read path for every reader at once, younger ones, the legal channel, other
+//!   sources and team a1 (its own scope, its own policy) stay;
+//! - a message that ages out while the server runs goes on its own, with no write to prompt it;
+//! - loosening the policy brings back what no purge has removed; `memstore org retention` shows it;
+//! - `memstore org purge acme` removes the aged-out messages from every file in the warehouse and index.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use http_body_util::Full;
+use hyper::body::Bytes;
+use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::server::{Options, serve_with};
+use memstore::{Episode, Fact, Scope, Store, platform};
+use serde_json::{Value, json};
+use sha2::Digest;
+
+const CLIENT_ID: &str = "memstore-cli";
+const ADMIN_KEY: &str = "msk_platform_admin_for_retention";
+const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
+const DAY: i64 = 86_400_000_000;
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A person's ID token from the stand-in identity provider.
+fn id_token(issuer: &str, user: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    jsonwebtoken::encode(
+        &header,
+        &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
+                "email_verified": true, "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+    )
+    .unwrap()
+}
+
+/// The identity provider's public side: OpenID discovery and its signing key.
+async fn start_idp() -> String {
+    let port = free_port();
+    let issuer = format!("http://127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let iss = issuer.clone();
+    tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let iss = iss.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let iss = iss.clone();
+                        async move {
+                            let body = match req.uri().path() {
+                                "/.well-known/openid-configuration" => json!({
+                                    "issuer": iss, "authorization_endpoint": format!("{iss}/authorize"),
+                                    "token_endpoint": format!("{iss}/token"), "jwks_uri": format!("{iss}/jwks"),
+                                }),
+                                "/jwks" => {
+                                    json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+                                    "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                }
+                                _ => json!({"error": "unsupported"}),
+                            };
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    issuer
+}
+
+static CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(reqwest::Client::new);
+
+/// A POST with `bearer`: the HTTP status and the raw answer.
+async fn post(url: &str, bearer: &str, body: &Value) -> (u16, String) {
+    let r = CLIENT
+        .post(url)
+        .bearer_auth(bearer)
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+/// `/admin` as `bearer`.
+async fn admin_as(s: &str, bearer: &str, req: Value) -> (u16, String) {
+    post(&format!("{s}/admin"), bearer, &req).await
+}
+
+/// `/admin` as the operator; must succeed.
+async fn admin(s: &str, req: Value) -> Value {
+    let (status, body) = admin_as(s, ADMIN_KEY, req.clone()).await;
+    assert_eq!(status, 200, "{req}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// The `memstore` binary with its own config dir.
+fn memstore(home: &Path, args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_memstore"))
+        .args(args)
+        .env_remove("MEMSTORE_CALLER_IDENTITY")
+        .env("MEMSTORE_CONFIG_DIR", home)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Everything `bearer` gets back from every read path of selection `sel`: search, facts and passage
+/// queries, and the episodes `ids`, as one text. `None` when the selection is refused.
+async fn reads(s: &str, sel: &str, bearer: &str, ids: &[&str]) -> Option<String> {
+    let mut out = String::new();
+    let mut paths = vec![
+        ("/search", json!({"data": [[0, "owner note deal", 50, -1]]})),
+        (
+            "/query",
+            json!({"data": [[0, {"find": "facts", "time": "all", "limit": 500}]]}),
+        ),
+        (
+            "/query",
+            json!({"data": [[0, {"find": "passages", "text": "note owner", "limit": 100}]]}),
+        ),
+    ];
+    for id in ids {
+        paths.push(("/episode", json!({"data": [[0, id]]})));
+    }
+    for (path, body) in paths {
+        let (status, text) = post(&format!("{s}{path}{sel}"), bearer, &body).await;
+        if status == 401 || status == 403 {
+            return None;
+        }
+        assert_eq!(status, 200, "{path}{sel}: {text}");
+        out.push_str(&text);
+    }
+    let call = |name: &str, args: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let mut tools = vec![call("search_memory", json!({"query": "owner note deal"}))];
+    for id in ids {
+        tools.push(call("get_episode", json!({"episode_id": id})));
+    }
+    for c in tools {
+        let (status, text) = post(&format!("{s}/mcp{sel}"), bearer, &c).await;
+        if status == 401 || status == 403 {
+            return None;
+        }
+        out.push_str(&text);
+    }
+    Some(out)
+}
+
+/// Waits until `check` holds for what `bearer` reads (within the servers' staleness window).
+async fn until(
+    s: &str,
+    sel: &str,
+    bearer: &str,
+    ids: &[&str],
+    what: &str,
+    check: impl Fn(&Option<String>) -> bool,
+) {
+    let t = Instant::now();
+    loop {
+        let got = reads(s, sel, bearer, ids).await;
+        if check(&got) {
+            return;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{what}: {got:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Every file under `root` whose bytes hold `tag`.
+fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(bytes) = std::fs::read(&p)
+                && bytes.windows(tag.len()).any(|w| w == tag.as_bytes())
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// A memory written straight to the catalog (as ingest would): an episode from `source` that happened
+/// `ago` microseconds back, holding `tag`, and a fact whose entity and value carry it. Returns its id.
+async fn seed(store: &Store, scope: &Scope, source: &str, tag: &str, ago: i64) -> String {
+    store.ensure_scope(scope).await.unwrap();
+    let mut ep = Episode::sourced(source, format!("{tag} owner note").as_bytes(), &["*"]);
+    ep.occurred_at = chrono::Utc::now().timestamp_micros() - ago;
+    let id = ep.episode_id.clone();
+    let f = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&ep]);
+    store.commit(scope, "connector", &[ep], &[f]).await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let index_dir = dir.path().join("index");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    // The index lives under this test's directory, so its files are checked too. Set before any store.
+    unsafe { std::env::set_var("MEMSTORE_INDEX_URI", &index_dir) };
+    let roots = [warehouse.as_path(), index_dir.as_path()];
+    let in_files =
+        |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
+
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true},
+                      {"id": "alicefile", "sha256": auth::hex(&sha2::Sha256::digest(ALICE_FILE_KEY.as_bytes())),
+                       "user": "alice@acme.com"}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"}, {"user": "carol@acme.com", "teams": ["a1"]}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+    ] {
+        admin(s, change).await;
+    }
+    let a_key = format!("msk_{}acmereader", uuid::Uuid::new_v4().simple());
+    admin(
+        s,
+        json!({"op": "create_key", "org": "acme", "name": "dash", "role": "reader", "key": a_key}),
+    )
+    .await;
+    let [alice, bob, carol, gary] = [
+        "alice@acme.com",
+        "bob@acme.com",
+        "carol@acme.com",
+        "gary@globex.com",
+    ]
+    .map(|u| id_token(&issuer, u));
+
+    let acme = Scope::org("acme").unwrap();
+    let a1 = Scope::team("acme", "a1").unwrap();
+    // Ages out when the policy is set; younger; about to age out; kept for good; another source.
+    let old = seed(&store, &acme, "slack:C1:1.0", "xqoldslack", 100 * DAY).await;
+    let young = seed(&store, &acme, "slack:C1:2.0", "xqyoungslack", DAY).await;
+    let legal = seed(
+        &store,
+        &acme,
+        "slack:C-legal:1.0",
+        "xqlegalslack",
+        400 * DAY,
+    )
+    .await;
+    let note = seed(&store, &acme, "note:1", "xqoldnote", 100 * DAY).await;
+    let team_old = seed(&store, &a1, "slack:T1:1.0", "xqteamslack", 100 * DAY).await;
+    let ids = [old.as_str(), young.as_str(), legal.as_str(), note.as_str()];
+    let all = ["xqoldslack", "xqyoungslack", "xqlegalslack", "xqoldnote"];
+    until(s, "?org=acme", &bob, &ids, "bob reads acme", |r| {
+        r.as_ref()
+            .is_some_and(|r| all.iter().all(|t| r.contains(t)))
+    })
+    .await;
+
+    // Refused, and nothing changes: a service key, a file key in alice's name, globex's admin, a member,
+    // an org that doesn't exist.
+    let policy = json!(["slack:=30d", "slack:C-legal:=forever"]);
+    for (who, org) in [
+        (a_key.as_str(), "acme"),
+        (ALICE_FILE_KEY, "acme"),
+        (gary.as_str(), "acme"),
+        (bob.as_str(), "acme"),
+        (alice.as_str(), "nosuchorg"),
+    ] {
+        let (status, body) = admin_as(
+            s,
+            who,
+            json!({"op": "retention", "org": org, "rules": policy}),
+        )
+        .await;
+        assert_eq!(status, 403, "{org}: {body}");
+    }
+    // A malformed policy, or one that would keep less than a day, is rejected whole.
+    for bad in [
+        json!(["slack:=12h"]),
+        json!(["slack:=0d"]),
+        json!(["slack"]),
+        json!(["slack:=30d", "slack:=60d"]),
+    ] {
+        let (status, body) = admin_as(
+            s,
+            &alice,
+            json!({"op": "retention", "org": "acme", "rules": bad}),
+        )
+        .await;
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let got = reads(s, "?org=acme", &bob, &ids).await.unwrap();
+    assert!(all.iter().all(|t| got.contains(t)), "{got}");
+
+    // Acme's admin keeps Slack for 30 days and the legal channel for good.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "retention", "org": "acme", "rules": policy}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for who in [&bob, &alice] {
+        until(s, "?org=acme", who, &ids, "acme under 30 days", |r| {
+            r.as_ref().is_some_and(|r| {
+                !r.contains("xqoldslack")
+                    && ["xqyoungslack", "xqlegalslack", "xqoldnote"]
+                        .iter()
+                        .all(|t| r.contains(t))
+            })
+        })
+        .await;
+    }
+    // Team a1 is its own scope with its own (empty) policy.
+    until(
+        s,
+        "?org=acme&team=a1",
+        &carol,
+        &[&team_old],
+        "a1 keeps its own",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqteamslack")),
+    )
+    .await;
+
+    // A message that turns 30 days old while the server runs goes on its own: nothing is written meanwhile.
+    let cusp = seed(
+        &store,
+        &acme,
+        "slack:C1:3.0",
+        "xqcuspslack",
+        30 * DAY - 6_000_000,
+    )
+    .await;
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &[&cusp],
+        "the cusp message, still young",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqcuspslack")),
+    )
+    .await;
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &[&cusp],
+        "the cusp message ages out",
+        |r| r.as_ref().is_some_and(|r| !r.contains("xqcuspslack")),
+    )
+    .await;
+
+    // The operator reads the policy through the CLI; loosening it brings the old message back.
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (ok, out, err) = memstore(
+        &home,
+        &["auth", "login", "--server", s, "--api-key", ADMIN_KEY],
+    );
+    assert!(ok, "{out}{err}");
+    let (ok, out, err) = memstore(&home, &["org", "retention", "acme"]);
+    assert!(ok, "{out}{err}");
+    assert!(
+        out.contains("slack:=30d") && out.contains("slack:C-legal:=forever"),
+        "{out}"
+    );
+    // A new policy replaces the old one whole: the legal channel keeps its own rule only if restated.
+    let (ok, out, err) = memstore(
+        &home,
+        &[
+            "org",
+            "retention",
+            "acme",
+            "slack:=1y",
+            "slack:C-legal:=forever",
+        ],
+    );
+    assert!(ok, "{out}{err}");
+    until(s, "?org=acme", &bob, &ids, "acme under a year", |r| {
+        r.as_ref()
+            .is_some_and(|r| all.iter().all(|t| r.contains(t)))
+    })
+    .await;
+    let (ok, out, err) = memstore(&home, &["org", "retention", "acme", "slack:=12h"]);
+    assert!(
+        !ok && err.contains("12h"),
+        "a typo is refused before it is sent: {out}{err}"
+    );
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "retention", "org": "acme", "rules": policy}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &ids,
+        "acme under 30 days again",
+        |r| {
+            r.as_ref()
+                .is_some_and(|r| !r.contains("xqoldslack") && r.contains("xqyoungslack"))
+        },
+    )
+    .await;
+
+    // Until a purge the aged-out messages are still stored; the purge removes them from every file, and
+    // nothing else.
+    assert!(!in_files("xqoldslack").is_empty());
+    let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
+    assert!(ok, "{out}{err}");
+    let done: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(done["purged"]["episodes"], 2, "{out}");
+    assert_eq!(done["purged"]["facts"], 2, "{out}");
+    for t in ["xqoldslack", "xqcuspslack"] {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
+    }
+    for t in ["xqyoungslack", "xqlegalslack", "xqoldnote", "xqteamslack"] {
+        assert!(!in_files(t).is_empty(), "{t} went with the purge");
+    }
+    // Acme's audit holds each policy change and the purge, counts and rules only, never what went.
+    let (status, body) = admin_as(s, &alice, json!({"op": "audit", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    for want in [
+        "retention: slack:=30d slack:C-legal:=forever",
+        "retention: slack:=1y slack:C-legal:=forever",
+        r#"purge retracted memory: {\"episodes\":2"#,
+    ] {
+        assert!(body.contains(want), "{want} not in acme's audit: {body}");
+    }
+    assert!(!body.contains("xqoldslack"), "{body}");
+}

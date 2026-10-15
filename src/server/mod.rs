@@ -33,6 +33,9 @@ const MAX_INGEST_BODY: usize = 8 << 20;
 /// Most episodes one `/ingest` request commits; a connector splits larger batches.
 const MAX_INGEST_EPISODES: usize = 500;
 const MAX_ROWS: usize = 100;
+/// Most facts one search answers (`/search`'s `k`, `search_memory`'s), and how deep its pages reach.
+const MAX_K: usize = 500;
+const MAX_DEPTH: usize = 2000;
 /// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
 const SERVICE_PRINCIPAL: &str = "service caller";
 
@@ -1488,6 +1491,106 @@ impl std::error::Error for BadRequest {}
 /// `source_prefix` must be at least this long.
 const MIN_PREFIX: usize = 4;
 
+/// `/installations` (public port, an admin API key): who owns each connector installation, kept in
+/// `memory_system.installations`. Body `{"op": ...}`:
+/// - `register` `{installation_id, provider, group_ref}`: `group_ref` is `<org>` or `<org>:<user>`; the
+///   org must be in the directory once it has any. Registering again exactly so changes nothing; an
+///   installation's owner never changes and a revoked one is never registered again (409).
+/// - `revoke` `{installation_id}`: 404 when it was never registered; revoking twice changes nothing.
+/// - `register` and `revoke` take `on_behalf_of`: the person the caller (a service that checked them)
+///   acts for. It is recorded beside the key, never in its place (`registered_for`, not `registered_by`).
+/// - `get` `{installation_id}`: 404 when it was never registered.
+/// - `list` `{org?}`: every installation, or those of one org.
+///
+/// Answers `{"installation": ...}` (`list`: `{"installations": [...]}`), `revoked_at` set once revoked.
+/// Reads are fresh: a registration on one server is seen at once on every other.
+async fn installation_op(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
+    use crate::people::installations::{self as inst, Refused};
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let field = |k: &str| -> Result<String> {
+        req[k]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| BadRequest(format!("{k} is required")).into())
+    };
+    let store = state.store.read().unwrap().clone();
+    let op = req["op"].as_str().unwrap_or_default();
+    let on_behalf_of = match req.get("on_behalf_of") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(who)) if !who.trim().is_empty() && who.len() <= 200 => {
+            Some(who.trim().to_string())
+        }
+        Some(_) => return Err(BadRequest("on_behalf_of is 1 to 200 characters".into()).into()),
+    };
+    match op {
+        "register" | "revoke" => {
+            let id = field("installation_id")?;
+            let (provider, group_ref) = if op == "register" {
+                (field("provider")?, field("group_ref")?)
+            } else {
+                Default::default()
+            };
+            let known_orgs: Option<Vec<String>> = if op == "register" {
+                let dir = crate::people::directory::Directory::load(&store).await?;
+                // Only the default org: this deployment has no directory, and orgs are its callers' own.
+                (dir.orgs.len() > 1).then(|| dir.orgs.keys().cloned().collect())
+            } else {
+                None
+            };
+            store
+                .append_installations_with(|current| {
+                    let mut events = match op {
+                        "register" => inst::plan_register(
+                            current,
+                            known_orgs.as_deref(),
+                            actor,
+                            &id,
+                            &provider,
+                            &group_ref,
+                        ),
+                        _ => inst::plan_revoke(current, actor, &id),
+                    }?;
+                    for e in &mut events {
+                        e.on_behalf_of.clone_from(&on_behalf_of);
+                    }
+                    Ok(events)
+                })
+                .await?;
+            let now = inst::fold(&store.installation_events().await?);
+            // This server's own write is read back at once: `invalidate` dropped its cached rows.
+            let i = now
+                .get(&id)
+                .context("installation written but not read back")?;
+            Ok(json!({"installation": i}))
+        }
+        "get" => {
+            let id = field("installation_id")?;
+            let now = inst::fold(&store.installation_events().await?);
+            match now.get(&id) {
+                Some(i) => Ok(json!({"installation": i})),
+                None => {
+                    Err(Refused::NotFound(format!("installation {id} is not registered")).into())
+                }
+            }
+        }
+        "list" => {
+            let org = req["org"].as_str();
+            let now = inst::fold(&store.installation_events().await?);
+            let list: Vec<_> = now
+                .values()
+                .filter(|i| {
+                    org.is_none_or(|o| {
+                        inst::parse_group_ref(&i.group_ref).is_some_and(|(g, _)| g == o)
+                    })
+                })
+                .collect();
+            Ok(json!({"installations": list}))
+        }
+        _ => Err(BadRequest("op is register, revoke, get or list".into()).into()),
+    }
+}
+
 /// The caller must hold an admin API key (token identity only).
 async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     let Some(auth) = state.token_auth() else {
@@ -1501,13 +1604,9 @@ async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     Ok(c.user)
 }
 
-/// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
-/// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
-/// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
-/// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
-async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
-    let req: Value =
-        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+/// The episodes a source change names: exactly one of `episode_id`, `source` or `source_prefix`. Also
+/// returns which one and its value, for the log.
+fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)> {
     let named: Vec<(&str, &str)> = ["episode_id", "source", "source_prefix"]
         .into_iter()
         .filter_map(|k| Some((k, req[k].as_str()?)))
@@ -1529,6 +1628,35 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
         "source" => crate::AclTarget::Source(name.to_string()),
         _ => crate::AclTarget::SourcePrefix(name.to_string()),
     };
+    Ok((target, kind, name))
+}
+
+/// `/retract` (public port, an admin API key): the source deleted some records (a Slack message, a CRM
+/// record). Body: `{"source_prefix" | "source" | "episode_id": "..."}`. Every episode named is retracted,
+/// with every fact citing it, for every reader and at every time, from their next read; the same episode
+/// arriving again later (a late retry) stays retracted. Answers `{"retracted": n, "episode_ids": [...]}`;
+/// replaying a delete retracts nothing.
+async fn retract(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let (target, kind, name) = episode_target(&req)?;
+    let store = state.store.read().unwrap().clone();
+    let ids = store.retract_episodes(&state.scope, actor, &target).await?;
+    eprintln!(
+        "retract by {actor}: {kind} {name:?}: {} episodes",
+        ids.len()
+    );
+    Ok(json!({"retracted": ids.len(), "episode_ids": ids}))
+}
+
+/// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
+/// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
+/// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
+/// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
+async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let (target, kind, name) = episode_target(&req)?;
     let acl: Vec<String> = req["acl"]
         .as_array()
         .ok_or_else(|| BadRequest("acl is a list of entries".into()))?
@@ -1946,6 +2074,7 @@ async fn handle(
     let me = !internal && path == "/me";
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
+    let installations = !internal && path == "/installations";
     let ingest = !internal && path == "/ingest";
     let remember_route = !internal && path == "/remember";
     let browse = !internal && path == "/browse";
@@ -1955,10 +2084,24 @@ async fn handle(
             json!({"error": "POST {op, path} to /browse"}),
         ));
     }
+    let retract_route = !internal && path == "/retract";
     if remember_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
             json!({"error": "POST {source, body, acl?} to /remember"}),
+        ));
+    }
+    if retract_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {source_prefix | source | episode_id} to /retract"}),
+        ));
+    }
+    let forget_route = !internal && path == "/forget";
+    if forget_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {episode_id} to /forget"}),
         ));
     }
     if ingest && req.method() != hyper::Method::POST {
@@ -1978,9 +2121,12 @@ async fn handle(
         && !me
         && !admin
         && !team_csv
+        && !installations
         && !ingest
         && !remember_route
         && !browse
+        && !retract_route
+        && !forget_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2039,6 +2185,33 @@ async fn handle(
             },
         });
     }
+    if retract_route {
+        let actor = match require_admin(&state, caller_token.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("retract refused: {e:#}");
+                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
+                return Ok(reply(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}),
+                ));
+            }
+        };
+        return Ok(match retract(&state, &actor, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match e.downcast_ref::<BadRequest>() {
+                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                None => {
+                    // Details stay in the log; the connector retries a 5xx.
+                    eprintln!("retract failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "retract failed"}),
+                    )
+                }
+            },
+        });
+    }
     if acl_feed {
         if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
             eprintln!("acl change refused: {e:#}");
@@ -2057,6 +2230,41 @@ async fn handle(
                     None => "bad request or change failed".to_string(),
                 };
                 reply(StatusCode::BAD_REQUEST, json!({"error": msg}))
+            }
+        });
+    }
+    if installations {
+        let actor = match require_admin(&state, caller_token.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("installations refused: {e:#}");
+                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
+                return Ok(reply(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}),
+                ));
+            }
+        };
+        return Ok(match installation_op(&state, &actor, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                use crate::people::installations::Refused;
+                let (status, msg) =
+                    match (e.downcast_ref::<Refused>(), e.downcast_ref::<BadRequest>()) {
+                        (Some(Refused::Bad(m)), _) | (None, Some(BadRequest(m))) => {
+                            (StatusCode::BAD_REQUEST, m.clone())
+                        }
+                        (Some(Refused::Conflict(m)), _) => (StatusCode::CONFLICT, m.clone()),
+                        (Some(Refused::NotFound(m)), _) => (StatusCode::NOT_FOUND, m.clone()),
+                        (None, None) => {
+                            eprintln!("installation change by {actor} failed: {e:#}");
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "installation change failed".to_string(),
+                            )
+                        }
+                    };
+                reply(status, json!({"error": msg}))
             }
         });
     }
@@ -2267,7 +2475,7 @@ async fn handle(
             ));
         }
     };
-    if remember_route {
+    if remember_route || forget_route {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
@@ -2290,14 +2498,45 @@ async fn handle(
             } else {
                 format!("{} only reads: it is a reader key", who.user())
             };
-            eprintln!("refused /remember for {}: {why}", who.user());
+            eprintln!("refused {path} for {}: {why}", who.user());
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
         }
         if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), "/remember", true);
+            state.audit.key_use(
+                (&org, i),
+                &key,
+                &scope.to_string(),
+                if forget_route { "/forget" } else { "/remember" },
+                true,
+            );
             count_key_use(&state, &via, &org).await;
+        }
+        if forget_route {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let store = state.store.read().unwrap().clone();
+            let eid = args["episode_id"].as_str().unwrap_or_default();
+            return Ok(match writes {
+                Writes::Scope => match forget(&store, &scope, &who, eid).await {
+                    Ok(_) => reply(StatusCode::OK, json!({"forgotten": eid})),
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) if eid.trim().is_empty() => {
+                            reply(StatusCode::BAD_REQUEST, json!({"error": m.0}))
+                        }
+                        Some(m) => reply(StatusCode::NOT_FOUND, json!({"error": m.0})),
+                        None => {
+                            eprintln!("forget failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "forget failed"}),
+                            )
+                        }
+                    },
+                },
+                _ => reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory is written through a queue: nothing to forget here"}),
+                ),
+            });
         }
         let args: Value = match serde_json::from_slice(&body) {
             Ok(v @ Value::Object(_)) => v,
@@ -2997,7 +3236,11 @@ async fn directory_change(
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
-    if req["op"] == "forget_user" || req["op"] == "export_org" {
+    if req["op"] == "forget_user"
+        || req["op"] == "export_org"
+        || req["op"] == "purge_retracted"
+        || req["op"] == "retention"
+    {
         // Offboarding: an org's admins in their own org, the operator anywhere (`crate::offboard`).
         let actor = Actor {
             user: who.user().to_string(),
@@ -3016,8 +3259,32 @@ async fn directory_change(
                 .collect();
             return Ok(json!({"org": org, "files": files}));
         }
-        let user = req["user"].as_str().unwrap_or_default();
-        let done = crate::offboard::forget_user(&store, &actor, user, org).await?;
+        if req["op"] == "retention" {
+            let org = org.ok_or_else(|| Refused("which org?".into()))?;
+            let rules: Option<Vec<String>> = match &req["rules"] {
+                Value::Null => None,
+                v => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|_| Refused("rules are a list of <source prefix>=<age>".into()))?,
+                ),
+            };
+            let done = crate::offboard::retention(
+                &store,
+                &actor,
+                org,
+                req["team"].as_str(),
+                rules.as_deref(),
+            )
+            .await?;
+            return Ok(done);
+        }
+        let done = if req["op"] == "purge_retracted" {
+            let org = org.ok_or_else(|| Refused("which org?".into()))?;
+            crate::offboard::purge_retracted(&store, &actor, org).await?
+        } else {
+            let user = req["user"].as_str().unwrap_or_default();
+            crate::offboard::forget_user(&store, &actor, user, org).await?
+        };
         // This server's own caches of what was rewritten go with a fresh store.
         renew_store(state);
         return Ok(done);
@@ -3323,7 +3590,7 @@ async fn search_rows(
                 .unwrap_or(Value::Null)
         } else {
             let query = r[arg].as_str().unwrap_or_default();
-            let k = r[arg + 1].as_u64().unwrap_or(10).min(50) as usize;
+            let k = r[arg + 1].as_u64().unwrap_or(10).min(MAX_K as u64) as usize;
             // optional: what was true at this time (µs since epoch); default now; negative = all history
             let valid_at = match r[arg + 2].as_i64() {
                 Some(t) if t < 0 => None,
@@ -3332,7 +3599,24 @@ async fn search_rows(
             };
             // optional: also return each fact's best-matching source passage, this many chars
             let snippet_chars = r[arg + 3].as_u64().unwrap_or(0).min(4000) as usize;
-            json!(facts(session, &store, who, query, k, valid_at, snippet_chars).await?)
+            // optional: which page, as an offset or the cursor a previous page returned; the answer is then
+            // {"hits", "cursor"} (the cursor of the next page, or null)
+            let page = &r[arg + 4];
+            let (hits, next) = facts(
+                session,
+                &store,
+                who,
+                query,
+                k,
+                valid_at,
+                snippet_chars,
+                page,
+            )
+            .await?;
+            match page {
+                Value::Null => json!(hits),
+                _ => json!({"hits": hits, "cursor": next}),
+            }
         };
         out.push(if bigquery {
             result
@@ -3350,6 +3634,7 @@ async fn search_rows(
 /// The best-matching facts as JSON, as the principal may see them.
 /// Top-`k` facts for `query` valid at `valid_at` (None = any time), each with its source
 /// episode's best-matching `snippet_chars` passage for up to SNIPPET_EPISODES distinct episodes.
+#[allow(clippy::too_many_arguments)]
 async fn facts(
     session: &Session,
     store: &Store,
@@ -3358,17 +3643,76 @@ async fn facts(
     k: usize,
     valid_at: Option<i64>,
     snippet_chars: usize,
-) -> Result<Vec<Value>> {
+    page: &Value,
+) -> Result<(Vec<Value>, Option<String>)> {
+    // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) that reads what its first page read.
+    let fingerprint = {
+        use sha2::Digest;
+        let h = sha2::Sha256::digest(json!([query, valid_at]).to_string().as_bytes());
+        crate::auth::hex(&h)[..16].to_string()
+    };
+    let (offset, pin) = match page {
+        Value::Null => (0, None),
+        Value::Number(n) => (n.as_u64().unwrap_or(0) as usize, None),
+        Value::String(c) => {
+            let parts: Vec<&str> = c.splitn(3, '.').collect();
+            match parts.as_slice() {
+                [n, fp, pin] if *fp == fingerprint => {
+                    match (n.parse(), crate::PagePin::decode(pin)) {
+                        (Ok(n), Some(p)) => (n, Some(p)),
+                        _ => {
+                            return Err(ToolError(
+                                "cursor is the value a previous page returned".into(),
+                            )
+                            .into());
+                        }
+                    }
+                }
+                [_, _, _] => {
+                    return Err(ToolError("cursor belongs to a different search".into()).into());
+                }
+                _ => {
+                    return Err(
+                        ToolError("cursor is the value a previous page returned".into()).into(),
+                    );
+                }
+            }
+        }
+        _ => return Err(ToolError("page is an offset or a cursor".into()).into()),
+    };
+    if offset + k > MAX_DEPTH {
+        return Err(ToolError(format!("a search pages to {MAX_DEPTH} facts at most")).into());
+    }
+    // A paged search's first page pins what it reads the same way, so its cursor names exactly that.
+    let pin = match (pin, page) {
+        (Some(p), _) => Some(p),
+        (None, Value::Null) => None,
+        (None, _) => Some(session.page_pin(store, session.now()).await?),
+    };
+    let session = match &pin {
+        Some(p) => session.resume(store, p).await?,
+        None => session.clone(),
+    };
+    let now = session.now();
     // Newer facts rank a little higher, as of `valid_at` when it is a time, else as of the session's time.
     let rank = search::Rank {
-        as_of: Some(
-            valid_at
-                .filter(|&t| t < i64::MAX)
-                .unwrap_or_else(|| session.now()),
-        ),
+        as_of: Some(valid_at.filter(|&t| t < i64::MAX).unwrap_or(now)),
         diverse: false,
     };
-    let found = session.search(store, who, query, k, valid_at, rank).await?;
+    let mut found = session
+        .search(store, who, query, offset + k + 1, valid_at, rank)
+        .await?;
+    let more = found.len() > offset + k;
+    let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
+    let next = match (more, pin) {
+        (false, _) => None,
+        (true, Some(p)) => Some(format!("{}.{fingerprint}.{}", offset + k, p.encode())),
+        (true, None) => Some(format!(
+            "{}.{fingerprint}.{}",
+            offset + k,
+            session.page_pin(store, now).await?.encode()
+        )),
+    };
     let mut snippets: HashMap<String, Option<String>> = HashMap::new();
     let mut hits = Vec::with_capacity(found.len());
     for h in &found {
@@ -3393,7 +3737,7 @@ async fn facts(
         }
         hits.push(v);
     }
-    Ok(hits)
+    Ok((hits, next))
 }
 
 /// The `n`-char window of `body` holding the most of the query's informative terms (half-window steps).
@@ -3494,6 +3838,17 @@ async fn mcp(
                     .unwrap()
                     .push(remember_tool(writes, scope));
             }
+            // An ingest key calls nothing but remember_memory.
+            if may_read && may_write && writes == Writes::Scope {
+                tools.as_array_mut().unwrap().push(json!({
+                    "name": "forget_memory",
+                    "description": "Forget something you remembered (remember_memory), by the episode id it \
+                        answered with: no one reads it or the facts drawn from it any more. Only its author may.",
+                    "inputSchema": {"type": "object", "properties": {
+                        "episode_id": {"type": "string"},
+                    }, "required": ["episode_id"]},
+                }));
+            }
             ok(json!({"tools": tools}))
         }
         "tools/call" => {
@@ -3512,11 +3867,22 @@ async fn mcp(
             }
             let result = match name {
                 "search_memory" => {
-                    let k = args["k"].as_u64().unwrap_or(10).min(50) as usize;
+                    let k = args["k"].as_u64().unwrap_or(10).min(MAX_K as u64) as usize;
                     let query = args["query"].as_str().unwrap_or_default();
-                    facts(session, &store, who, query, k, Some(i64::MAX), 0)
+                    let page = match (&args["cursor"], &args["offset"]) {
+                        (Value::String(_), _) => args["cursor"].clone(),
+                        (_, Value::Number(_)) => args["offset"].clone(),
+                        _ => Value::Null,
+                    };
+                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page)
                         .await
-                        .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
+                        .map(|(hits, next)| {
+                            let v = match page {
+                                Value::Null => json!(hits),
+                                _ => json!({"hits": hits, "cursor": next}),
+                            };
+                            serde_json::to_string_pretty(&v).unwrap_or_default()
+                        })
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
                     Some(key) => {
@@ -3549,6 +3915,15 @@ async fn mcp(
                 "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
                 "remember_memory" if writes == Writes::Scope => {
                     remember_here(state, &store, scope, who, args).await
+                }
+                "forget_memory" if !may_write => Err(ToolError(format!(
+                    "{} only reads: it is a reader key",
+                    who.user()
+                ))
+                .into()),
+                "forget_memory" if writes == Writes::Scope => {
+                    let eid = args["episode_id"].as_str().unwrap_or_default();
+                    forget(&store, scope, who, eid).await
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 _ => return err(-32602, "unknown tool"),
@@ -3733,7 +4108,9 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     valid_from (microseconds since epoch) and the ids of the episodes each fact cites.",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
-                    "k": {"type": "integer", "description": "How many facts (default 10, at most 50)"},
+                    "k": {"type": "integer", "description": "How many facts (default 10, at most 500)"},
+                    "offset": {"type": "integer", "description": "Skip this many of the best matches (a later page); the answer is then {hits, cursor}"},
+                    "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
                 }, "required": ["query"]},
         }),
         json!({
@@ -3855,6 +4232,39 @@ fn provenance(who: &Principal, source: &str) -> String {
 
 /// The tool every `remember_memory` episode's source starts with.
 pub(crate) const REMEMBER_SOURCE: &str = "mcp:remember_memory";
+
+/// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
+/// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories.
+async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str) -> Result<String> {
+    if episode_id.trim().is_empty() {
+        return Err(ToolError("episode_id is required".into()).into());
+    }
+    let me = who.user();
+    if store
+        .forget(scope, me, episode_id, |source| {
+            remembered_by(source) == Some(me)
+        })
+        .await?
+    {
+        Ok(format!("forgot episode {episode_id}"))
+    } else {
+        Err(ToolError(format!(
+            "no episode {episode_id} remembered by {} in {scope}",
+            who.user()
+        ))
+        .into())
+    }
+}
+
+/// Who remembered an episode, from its source (see [`provenance`]): a service key's `key:<org>/<name>`, else
+/// everything up to the next `:` (an email or a user id). Parsed, not prefix-matched: a user named `key` must
+/// not pass for the author of `key:globex/ci`'s notes. None for an episode no agent remembered.
+fn remembered_by(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix(REMEMBER_SOURCE)?.strip_prefix(':')?;
+    let skip = if rest.starts_with("key:") { 4 } else { 0 };
+    let end = skip + rest[skip..].find(':')?;
+    Some(&rest[..end])
+}
 
 /// `remember_memory`'s source and body, checked.
 fn remember_args(args: &Value) -> Result<(&str, &str)> {
@@ -3994,7 +4404,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     if q.trim().is_empty() {
         return Err(ToolError("question is required".into()).into());
     }
-    let hits = facts(session, store, who, q, 15, Some(i64::MAX), 0).await?;
+    let (hits, _) = facts(session, store, who, q, 15, Some(i64::MAX), 0, &Value::Null).await?;
     let mut sources = String::new();
     if args["use_sources"].as_bool().unwrap_or(true) {
         let mut seen = Vec::new();

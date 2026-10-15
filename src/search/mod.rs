@@ -553,6 +553,24 @@ impl OpenIndex {
     }
 }
 
+/// The dataset version of each part of the scope's facts index that reads use now; empty without an index.
+pub(crate) async fn current_versions(
+    store: &Store,
+    scope: &Scope,
+) -> Result<BTreeMap<String, u64>> {
+    let o = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let mut out = BTreeMap::new();
+    if let Some(v) = o.files_version {
+        out.insert("files".to_string(), v);
+    }
+    for (name, d) in [("open", &o.open), ("closed", &o.closed)] {
+        if let Some(d) = d {
+            out.insert(name.to_string(), d.version().version);
+        }
+    }
+    Ok(out)
+}
+
 /// The index a read uses: the current one, or for a pinned read the versions its snapshot recorded (or
 /// none, when it recorded none).
 async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Result<Arc<OpenIndex>> {

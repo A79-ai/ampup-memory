@@ -476,6 +476,53 @@ async fn one_bad_episode_or_fact_holds_up_nothing_and_a_refused_one_is_given_up_
     assert_eq!(Model::asked(&model, "Priya owns the billing export"), 1);
 }
 
+/// A note deleted at its source before the model read it is never sent to the model, across restarts, while
+/// the note written next to it is read as usual.
+#[tokio::test]
+async fn a_note_deleted_before_it_was_read_never_reaches_the_model() {
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![
+            (
+                "Priya owns the billing export",
+                json!({"rows": [row("owner", "billing export", "Priya", "Priya owns the billing export")]}),
+            ),
+            (
+                "Sam's salary is",
+                json!({"rows": [row("owner", "payroll", "Sam", "Sam's salary is")]}),
+            ),
+        ],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = Store::new(platform::local_dir(dir.path()).await.unwrap());
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        let kept = Episode::sourced("slack:C1:1.0", NOTE.as_bytes(), &["*"]);
+        let gone = Episode::sourced("slack:C1:1.1", b"Sam's salary is in this message.", &["*"]);
+        store
+            .commit(&Scope::Org, "import", &[kept, gone], &[])
+            .await
+            .unwrap();
+        let ids = store
+            .retract_episodes(
+                &Scope::Org,
+                "import",
+                &memstore::AclTarget::Source("slack:C1:1.1".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+    }
+    for _ in 0..2 {
+        let port = free_port();
+        let _server = serve(dir.path(), port, model_port).await;
+        search_until(port, "billing export owner", "Priya").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(Model::asked(&model, "Sam's salary is"), 0);
+    }
+}
+
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).unwrap() {

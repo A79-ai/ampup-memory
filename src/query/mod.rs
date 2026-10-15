@@ -181,6 +181,9 @@ pub struct Query {
     pub now: i64,
     /// The query without `cursor` and `limit`, hashed: a cursor only continues its own query.
     pub fingerprint: String,
+    /// What the first page read ([`crate::PagePin`], encoded): every next cursor carries it, so each page
+    /// reads the memory the first one did.
+    pub pin: Option<String>,
 }
 
 impl Query {
@@ -193,7 +196,10 @@ impl Query {
             .take(self.limit)
             .collect();
         let end = self.offset + self.limit;
-        let next = (end < total).then(|| format!("{end}.{}", self.fingerprint));
+        let next = (end < total).then(|| match &self.pin {
+            Some(p) => format!("{end}.{}.{p}", self.fingerprint),
+            None => format!("{end}.{}", self.fingerprint),
+        });
         (page, next)
     }
 
@@ -350,8 +356,9 @@ impl Query {
                 }
                 let parsed = c
                     .as_str()
-                    .and_then(|c| c.split_once('.'))
-                    .and_then(|(n, fp)| Some((n.parse::<usize>().ok()?, fp)));
+                    .map(|c| c.splitn(3, '.').collect::<Vec<_>>())
+                    .filter(|p| p.len() >= 2)
+                    .and_then(|p| Some((p[0].parse::<usize>().ok()?, p[1])));
                 match parsed {
                     Some((n, fp)) if fp == fingerprint => n,
                     Some(_) => return bad("cursor belongs to a different query"),
@@ -444,6 +451,7 @@ impl Query {
             offset,
             fingerprint,
             now,
+            pin: None,
         })
     }
 
@@ -651,7 +659,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         session,
         who,
         schema: session.schema(),
-        now: session.now(),
+        now: q.now,
     };
     if q.find != Find::Passages
         && (q.about.is_some() || q.evidence_filter != EvidenceFilter::default())
@@ -697,8 +705,30 @@ pub async fn run_json(
     v: &Value,
 ) -> Result<Value> {
     let v = expand_metric(v, session.schema().as_deref())?;
-    let q = Query::parse(&v, session.now())?;
-    run(store, session, who, &q).await
+    // A cursor carries what its first page read: a later page reads that again, whatever landed since.
+    // The first page pins what it reads the same way, so its cursor names exactly that.
+    let pin = match cursor_pin(&v)? {
+        Some(p) => p,
+        None => session.page_pin(store, session.now()).await?,
+    };
+    let session = session.resume(store, &pin).await?;
+    let mut q = Query::parse(&v, pin.at)?;
+    q.pin = Some(pin.encode());
+    run(store, &session, who, &q).await
+}
+
+/// The pin a query's cursor carries (its third part), if it has one; a cursor from before pins had none.
+fn cursor_pin(v: &Value) -> Result<Option<crate::PagePin>> {
+    let Some(c) = v.get("cursor").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    match c.splitn(3, '.').nth(2) {
+        None => Ok(None),
+        Some(p) => match crate::PagePin::decode(p) {
+            Some(pin) => Ok(Some(pin)),
+            None => bad("cursor is the value a previous page returned"),
+        },
+    }
 }
 
 /// `{"metric": name, ...}`: the schema's stored count, plus the caller's extra `where` clauses

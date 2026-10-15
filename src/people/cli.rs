@@ -165,6 +165,25 @@ pub enum OrgCmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Delete for good what was retracted in the org (episodes deleted at their source, POST /retract):
+    /// their rows, bodies and the facts citing them, from its and its teams' tables and search indexes
+    /// (org admins, or the operator). Readers already lost them at retraction; this removes them from
+    /// storage. Run it now and then, or again to finish one that stopped halfway
+    Purge { org: String },
+    /// Show the org's (or a team's) retention policy, or set one: rules `<source prefix>=<age>`, the age in
+    /// days, weeks or years or `forever`, the longest matching prefix winning (`slack:=90d
+    /// slack:C-legal:=forever =2y`). Episodes older than their rule (by when they happened) are gone for
+    /// every reader at once; `org purge` removes them from storage. Org admins, or the operator
+    Retention {
+        org: String,
+        #[arg(long)]
+        team: Option<String>,
+        /// The new policy's rules (replacing the old ones)
+        rules: Vec<String>,
+        /// Keep everything: remove every rule
+        #[arg(long, conflicts_with = "rules")]
+        clear: bool,
+    },
     /// Make the org's members, roles and teams match an IdP export (JSON or CSV `user,role,team;team`)
     Sync {
         file: PathBuf,
@@ -757,6 +776,49 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             to.change(change, false).await?;
         }
         PeopleCmd::Org(OrgCmd::Export { org, out }) => export(&to, org, out).await?,
+        PeopleCmd::Org(OrgCmd::Retention {
+            org,
+            team,
+            rules,
+            clear,
+        }) => {
+            let rules = match (*clear, rules.is_empty()) {
+                (true, _) => Some(vec![]),
+                (false, true) => None,
+                (false, false) => {
+                    // Checked here too, so a typo says what is wrong.
+                    crate::retention::Retention::parse(rules)?;
+                    Some(rules.clone())
+                }
+            };
+            let v = match to.store {
+                Some(store) => {
+                    crate::offboard::retention(
+                        store,
+                        &owner(),
+                        org,
+                        team.as_deref(),
+                        rules.as_deref(),
+                    )
+                    .await?
+                }
+                None => {
+                    let body = json!({"op": "retention", "org": org, "team": team, "rules": rules});
+                    client::call("POST", "/admin", Some(body)).await?
+                }
+            };
+            print_json(&v)?;
+        }
+        PeopleCmd::Org(OrgCmd::Purge { org }) => {
+            let v = match to.store {
+                Some(store) => crate::offboard::purge_retracted(store, &owner(), org).await?,
+                None => {
+                    let body = json!({"op": "purge_retracted", "org": org});
+                    client::call("POST", "/admin", Some(body)).await?
+                }
+            };
+            print_json(&v)?;
+        }
         PeopleCmd::Users(UsersCmd::Forget { user, org }) => {
             let v = match to.store {
                 Some(store) => {

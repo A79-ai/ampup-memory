@@ -9,7 +9,7 @@
 //!
 //! - **Snapshots** (`memstore workspace snapshot`): the ledger heads of every scope and branch, under one id.
 //!   A read pinned to a snapshot (`x-memstore-at`, or `?at=`) sees exactly that memory, whatever is committed
-//!   later. Snapshots are rows of the workspace's own `snapshots` table, so they go with it.
+//!   later. Snapshots are rows of the workspace's own `workspace_snapshots` table, so they go with it.
 //! - **Limits**: caps on its episodes, facts and index bytes (a commit or index update past one is refused),
 //!   and a time to live, after which it is no longer served and `memstore workspace gc` deletes it.
 //! - **Serving without sign-in**: a server that identifies no one serves workspaces side by side when started
@@ -34,8 +34,9 @@ use sha2::{Digest, Sha256};
 use crate::people::directory::{Actor, Change, Directory};
 use crate::{DEFAULT_ORG, EPISODES, FACTS, MAIN, Scope, Session, Store};
 
-/// The table in a workspace's own scope that holds its snapshots.
-const SNAPSHOTS: &str = "snapshots";
+/// The table in a workspace's own scope that holds its snapshots. Not `snapshots`: a REST catalog (Polaris)
+/// reads `<namespace>.snapshots` as the snapshots metadata table of a table named like the namespace.
+const SNAPSHOTS: &str = "workspace_snapshots";
 
 /// What makes an org a workspace, as its directory entry keeps it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
