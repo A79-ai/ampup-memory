@@ -6,24 +6,27 @@
 //! - `local`: a fastembed model run in-process (default `Xenova/bge-small-en-v1.5`, 384 dims).
 //!   Any model fastembed ships can be named; its files are fetched on first use into
 //!   `MEMSTORE_MODEL_DIR` (default `~/.cache/memstore/models`).
+//! - `openai`: OpenAI's embeddings API (default `text-embedding-3-small`, 1,536 dims), or any
+//!   server with its `/embeddings` shape.
 //! - `openrouter`: OpenRouter's embeddings API, where one key reaches every vendor's embedding
 //!   models (`openai/text-embedding-3-small`, `qwen/qwen3-embedding-8b`,
 //!   `google/gemini-embedding-001`, …). OpenRouter does the vendor routing, so the engine
 //!   carries no vendor adapters of its own.
 //!
 //! Environment:
-//! - `MEMSTORE_EMBED`: `local` or `openrouter`. Unset: `openrouter` when
-//!   `MEMSTORE_EMBED_KEY` is set, else `local`. A bare `OPENROUTER_API_KEY` never switches
-//!   the backend on its own (developer machines often carry one); it is the key once
-//!   `openrouter` is chosen.
-//! - `MEMSTORE_EMBED_MODEL`: the model name (a fastembed model code, or an OpenRouter model id
-//!   with its vendor).
+//! - `MEMSTORE_EMBED`: `local`, `openai` or `openrouter`. Unset: `openai` when a key is set
+//!   (`MEMSTORE_EMBED_KEY`, `MEMSTORE_EMBED_KEY_FILE` or `OPENAI_API_KEY`), else `local`. A
+//!   bare `OPENROUTER_API_KEY` never switches the backend on its own; it is the key once
+//!   `openrouter` is chosen. `cargo test` and `cargo run` pin `local` (`.cargo/config.toml`),
+//!   so the test suite never calls an API, whatever keys the machine carries.
+//! - `MEMSTORE_EMBED_MODEL`: the model name (a fastembed model code, an OpenAI model id, or an
+//!   OpenRouter model id with its vendor).
 //! - `MEMSTORE_EMBED_DIMS`: vector width, for API models that accept one. Required for an API
 //!   model the engine doesn't know; the local model's width comes from the model.
-//! - `MEMSTORE_EMBED_URL`: the API base URL (default `https://openrouter.ai/api/v1`; a proxy
-//!   or any server with the same `/embeddings` shape works). `MEMSTORE_EMBED_KEY`: the
-//!   key (or `MEMSTORE_EMBED_KEY_FILE`, a file holding it, for mounted secrets), else
-//!   `OPENROUTER_API_KEY`.
+//! - `MEMSTORE_EMBED_URL`: the API base URL (default `https://api.openai.com/v1` for `openai`,
+//!   `https://openrouter.ai/api/v1` for `openrouter`; a proxy or any server with the same
+//!   `/embeddings` shape works). `MEMSTORE_EMBED_KEY`: the key (or `MEMSTORE_EMBED_KEY_FILE`,
+//!   a file holding it, for mounted secrets), else `OPENAI_API_KEY` or `OPENROUTER_API_KEY`.
 //!
 //! Vectors from different backends, or models, are not comparable, so a non-default choice
 //! gets its own index layout and the next `memstore index` builds the facts and passage
@@ -35,6 +38,8 @@ use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
 
 pub const DEFAULT_LOCAL_MODEL: &str = "Xenova/bge-small-en-v1.5";
+pub const DEFAULT_OPENAI_MODEL: &str = "text-embedding-3-small";
+pub const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/text-embedding-3-small";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 /// OpenRouter's attribution headers, as AmpUp sends them.
@@ -59,6 +64,13 @@ pub enum Provider {
         code: String,
         dims: i32,
     },
+    /// OpenAI's `/embeddings`, or a server with its shape. The key is read from the environment
+    /// at call time (`MEMSTORE_EMBED_KEY`, else `OPENAI_API_KEY`), never held here.
+    OpenAI {
+        model: String,
+        dims: i32,
+        base_url: String,
+    },
     /// OpenRouter's `/embeddings`. The key is read from the environment at call time
     /// (`MEMSTORE_EMBED_KEY`, else `OPENROUTER_API_KEY`), never held here.
     OpenRouter {
@@ -80,7 +92,7 @@ impl Provider {
             var("MEMSTORE_EMBED_KEY").is_some() || var("MEMSTORE_EMBED_KEY_FILE").is_some();
         let choice = match var("MEMSTORE_EMBED").map(|c| c.to_ascii_lowercase()) {
             Some(c) => c,
-            None if own_key => "openrouter".into(),
+            None if own_key || var("OPENAI_API_KEY").is_some() => "openai".into(),
             None => "local".into(),
         };
         let model = var("MEMSTORE_EMBED_MODEL");
@@ -105,33 +117,48 @@ impl Provider {
                     dims: info.dim as i32,
                 })
             }
-            "openrouter" => {
+            api @ ("openai" | "openrouter") => {
+                let (key_var, default_model, default_url) = if api == "openai" {
+                    ("OPENAI_API_KEY", DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_URL)
+                } else {
+                    ("OPENROUTER_API_KEY", DEFAULT_OPENROUTER_MODEL, DEFAULT_OPENROUTER_URL)
+                };
                 anyhow::ensure!(
-                    own_key || var("OPENROUTER_API_KEY").is_some(),
-                    "MEMSTORE_EMBED=openrouter needs MEMSTORE_EMBED_KEY, MEMSTORE_EMBED_KEY_FILE or OPENROUTER_API_KEY"
+                    own_key || var(key_var).is_some(),
+                    "MEMSTORE_EMBED={api} needs MEMSTORE_EMBED_KEY, MEMSTORE_EMBED_KEY_FILE or {key_var}"
                 );
-                let model = model.unwrap_or_else(|| DEFAULT_OPENROUTER_MODEL.into());
+                let model = model.unwrap_or_else(|| default_model.into());
                 let dims = dims.or_else(|| known_dims(&model)).with_context(|| {
                     format!("set MEMSTORE_EMBED_DIMS: the engine doesn't know the width of {model}")
                 })?;
                 let base_url = var("MEMSTORE_EMBED_URL")
                     .map(|u| u.trim_end_matches('/').to_string())
-                    .unwrap_or_else(|| DEFAULT_OPENROUTER_URL.into());
-                Ok(Provider::OpenRouter {
-                    model,
-                    dims,
-                    base_url,
+                    .unwrap_or_else(|| default_url.into());
+                Ok(if api == "openai" {
+                    Provider::OpenAI {
+                        model,
+                        dims,
+                        base_url,
+                    }
+                } else {
+                    Provider::OpenRouter {
+                        model,
+                        dims,
+                        base_url,
+                    }
                 })
             }
             other => {
-                anyhow::bail!("MEMSTORE_EMBED must be local or openrouter, not {other:?}")
+                anyhow::bail!("MEMSTORE_EMBED must be local, openai or openrouter, not {other:?}")
             }
         }
     }
 
     pub fn dims(&self) -> i32 {
         match self {
-            Provider::Local { dims, .. } | Provider::OpenRouter { dims, .. } => *dims,
+            Provider::Local { dims, .. }
+            | Provider::OpenAI { dims, .. }
+            | Provider::OpenRouter { dims, .. } => *dims,
         }
     }
 
@@ -143,6 +170,7 @@ impl Provider {
                 return String::new();
             }
             Provider::Local { code, dims, .. } => ("local", code, dims),
+            Provider::OpenAI { model, dims, .. } => ("openai", model, dims),
             Provider::OpenRouter { model, dims, .. } => ("openrouter", model, dims),
         };
         let model: String = model
@@ -162,6 +190,11 @@ impl Provider {
     pub fn describe(&self) -> String {
         match self {
             Provider::Local { code, dims, .. } => format!("local {code} ({dims} dims)"),
+            Provider::OpenAI {
+                model,
+                dims,
+                base_url,
+            } => format!("openai {model} ({dims} dims) at {base_url}"),
             Provider::OpenRouter {
                 model,
                 dims,
@@ -237,13 +270,15 @@ pub async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     }
     match provider() {
         p @ Provider::Local { .. } => embed_local(p, texts).await,
-        p @ Provider::OpenRouter { .. } => embed_openrouter(p, &api_key()?, texts).await,
+        p @ (Provider::OpenAI { .. } | Provider::OpenRouter { .. }) => {
+            embed_api(p, &api_key(p)?, texts).await
+        }
     }
 }
 
 /// The API key: `MEMSTORE_EMBED_KEY`, the contents of the file `MEMSTORE_EMBED_KEY_FILE` names
-/// (mounted secrets), or `OPENROUTER_API_KEY`.
-fn api_key() -> Result<String> {
+/// (mounted secrets), or the provider's own variable (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
+fn api_key(provider: &Provider) -> Result<String> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     if let Some(k) = var("MEMSTORE_EMBED_KEY") {
         return Ok(k.trim().to_string());
@@ -254,9 +289,13 @@ fn api_key() -> Result<String> {
             .trim()
             .to_string());
     }
-    var("OPENROUTER_API_KEY")
+    let own = match provider {
+        Provider::OpenAI { .. } => "OPENAI_API_KEY",
+        _ => "OPENROUTER_API_KEY",
+    };
+    var(own)
         .map(|k| k.trim().to_string())
-        .context("MEMSTORE_EMBED_KEY, MEMSTORE_EMBED_KEY_FILE or OPENROUTER_API_KEY")
+        .with_context(|| format!("MEMSTORE_EMBED_KEY, MEMSTORE_EMBED_KEY_FILE or {own}"))
 }
 
 /// The local model, loaded once per process.
@@ -350,22 +389,29 @@ fn budget_batches(inputs: Vec<String>, max_items: usize, max_chars: usize) -> Ve
 
 /// One POST of `body` to `url`, retried with backoff on rate limits, server errors and
 /// transport failures. Returns the JSON reply of a success; any other status is an error.
-async fn post_json(url: &str, bearer: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+/// OpenRouter's attribution headers go only to OpenRouter.
+async fn post_json(
+    url: &str,
+    bearer: &str,
+    body: &serde_json::Value,
+    label: &str,
+    openrouter: bool,
+) -> Result<serde_json::Value> {
     let mut last = None;
     for attempt in 0..API_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
         }
-        let req = HTTP
-            .post(url)
-            .bearer_auth(bearer)
-            .header("HTTP-Referer", OPENROUTER_REFERER)
-            .header("X-Title", OPENROUTER_TITLE)
-            .json(body);
+        let mut req = HTTP.post(url).bearer_auth(bearer).json(body);
+        if openrouter {
+            req = req
+                .header("HTTP-Referer", OPENROUTER_REFERER)
+                .header("X-Title", OPENROUTER_TITLE);
+        }
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                last = Some(anyhow::Error::from(e).context("OpenRouter embeddings: request"));
+                last = Some(anyhow::Error::from(e).context(format!("{label}: request")));
                 continue;
             }
         };
@@ -378,17 +424,14 @@ async fn post_json(url: &str, bearer: &str, body: &serde_json::Value) -> Result<
         if status.is_success() {
             return Ok(out);
         }
-        let msg = format!(
-            "OpenRouter embeddings: HTTP {status} {}",
-            out["error"]["message"]
-        );
+        let msg = format!("{label}: HTTP {status} {}", out["error"]["message"]);
         anyhow::ensure!(status.as_u16() == 429 || status.is_server_error(), msg);
         if let Some(s) = retry_after {
             tokio::time::sleep(std::time::Duration::from_secs(s.min(60))).await;
         }
         last = Some(anyhow::anyhow!(msg));
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("OpenRouter embeddings: gave up")))
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("{label}: gave up")))
 }
 
 fn floats(v: &serde_json::Value) -> Vec<f32> {
@@ -399,21 +442,22 @@ fn floats(v: &serde_json::Value) -> Vec<f32> {
         .collect()
 }
 
-/// `texts` through OpenRouter's embeddings API: long texts in pieces, requests within the
-/// input and character budgets, a few requests in flight, replies matched by `index`, every
-/// vector checked against the layout width.
-pub async fn embed_openrouter(
-    provider: &Provider,
-    key: &str,
-    texts: Vec<String>,
-) -> Result<Vec<Vec<f32>>> {
-    let Provider::OpenRouter {
-        model,
-        dims,
-        base_url,
-    } = provider
-    else {
-        anyhow::bail!("not an OpenRouter provider");
+/// `texts` through an embeddings API (OpenAI's or OpenRouter's): long texts in pieces, requests
+/// within the input and character budgets, a few requests in flight, replies matched by
+/// `index`, every vector checked against the layout width.
+pub async fn embed_api(provider: &Provider, key: &str, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+    let (model, dims, base_url, label, openrouter) = match provider {
+        Provider::OpenAI {
+            model,
+            dims,
+            base_url,
+        } => (model, dims, base_url, "OpenAI embeddings", false),
+        Provider::OpenRouter {
+            model,
+            dims,
+            base_url,
+        } => (model, dims, base_url, "OpenRouter embeddings", true),
+        Provider::Local { .. } => anyhow::bail!("not an API provider"),
     };
     let url = format!("{base_url}/embeddings");
     let (counts, inputs): (Vec<usize>, Vec<String>) = texts
@@ -439,30 +483,30 @@ pub async fn embed_openrouter(
                 {
                     body["dimensions"] = (*dims).into();
                 }
-                let out = post_json(&url, key, &body).await?;
+                let out = post_json(&url, key, &body, label, openrouter).await?;
                 let data = out["data"]
                     .as_array()
-                    .context("OpenRouter embeddings: no data in the reply")?;
+                    .with_context(|| format!("{label}: no data in the reply"))?;
                 // Replies carry each vector's input index; they need not come back in order.
                 let mut vecs: Vec<Option<Vec<f32>>> = vec![None; batch.len()];
                 for d in data {
                     let i = d["index"]
                         .as_u64()
-                        .context("OpenRouter embeddings: a vector without an index")?
+                        .with_context(|| format!("{label}: a vector without an index"))?
                         as usize;
                     let slot = vecs.get_mut(i).with_context(|| {
-                        format!("OpenRouter embeddings: index {i} out of range")
+                        format!("{label}: index {i} out of range")
                     })?;
                     *slot = Some(floats(&d["embedding"]));
                 }
                 let vecs = vecs
                     .into_iter()
-                    .map(|v| v.context("OpenRouter embeddings: an input without a vector"))
+                    .map(|v| v.with_context(|| format!("{label}: an input without a vector")))
                     .collect::<Result<Vec<_>>>()?;
                 for v in &vecs {
                     anyhow::ensure!(
                         v.len() == *dims as usize,
-                        "OpenRouter embeddings: the model returned {} dims, the index expects {dims}; set MEMSTORE_EMBED_DIMS={} and rebuild the index",
+                        "{label}: the model returned {} dims, the index expects {dims}; set MEMSTORE_EMBED_DIMS={} and rebuild the index",
                         v.len(),
                         v.len()
                     );
