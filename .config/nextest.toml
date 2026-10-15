@@ -6,7 +6,7 @@ failure-output = "immediate-final"
 # Flag a test still running after a minute; kill it after five.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# The latency tests' measurements (p50 to max, query against batch time) in every run's log, pass or fail.
+# The load test's measurements (p50 to max) in every run's log, pass or fail.
 [[profile.ci.overrides]]
-filter = "binary(load) | binary(embed_sharing)"
+filter = "binary(load)"
 success-output = "final"
