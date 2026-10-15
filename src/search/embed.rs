@@ -29,7 +29,7 @@
 //! gets its own index layout and the next `memstore index` builds the facts and passage
 //! indexes there from scratch.
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
@@ -260,8 +260,13 @@ fn api_key() -> Result<String> {
 }
 
 /// The local model, loaded once per process.
-static EMBEDDER: LazyLock<Mutex<Option<fastembed::TextEmbedding>>> =
+static EMBEDDER: LazyLock<parking_lot::Mutex<Option<fastembed::TextEmbedding>>> =
     LazyLock::new(Default::default);
+
+/// Texts embedded per hold of the local model. Index updates embed thousands at a time; holding the
+/// model for one slice and handing it on fairly means a search embedding its query waits for at most
+/// one slice, not for the whole batch.
+const EMBED_SLICE: usize = 32;
 
 async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     let Provider::Local { model, .. } = provider else {
@@ -269,21 +274,26 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
     };
     let model = model.clone();
     tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
-        let mut m = EMBEDDER.lock().unwrap();
-        if m.is_none() {
-            let dir = std::env::var("MEMSTORE_MODEL_DIR").unwrap_or_else(|_| {
-                format!(
-                    "{}/.cache/memstore/models",
-                    std::env::var("HOME").unwrap_or_else(|_| ".".into())
-                )
-            });
-            *m = Some(fastembed::TextEmbedding::try_new(
-                fastembed::TextInitOptions::new(model)
-                    .with_cache_dir(dir.into())
-                    .with_show_download_progress(false),
-            )?);
+        let mut v = Vec::with_capacity(texts.len());
+        for slice in texts.chunks(EMBED_SLICE) {
+            let mut m = EMBEDDER.lock();
+            if m.is_none() {
+                let dir = std::env::var("MEMSTORE_MODEL_DIR").unwrap_or_else(|_| {
+                    format!(
+                        "{}/.cache/memstore/models",
+                        std::env::var("HOME").unwrap_or_else(|_| ".".into())
+                    )
+                });
+                *m = Some(fastembed::TextEmbedding::try_new(
+                    fastembed::TextInitOptions::new(model.clone())
+                        .with_cache_dir(dir.into())
+                        .with_show_download_progress(false),
+                )?);
+            }
+            v.extend(m.as_mut().unwrap().embed(slice, Some(EMBED_SLICE))?);
+            // To whoever is waiting (a search's query, say), not back to this batch's next slice.
+            parking_lot::MutexGuard::unlock_fair(m);
         }
-        let mut v = m.as_mut().unwrap().embed(&texts, Some(64))?;
         v.iter_mut().for_each(|e| normalize(e));
         Ok(v)
     })

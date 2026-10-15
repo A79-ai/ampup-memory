@@ -6,7 +6,7 @@
 //!
 //! p99 of a search (both calls) must stay under 1 s, and no call may fail.
 //!
-//! It runs on a local catalog. With the harness stack up (`source harness/env.sh`, which sets
+//! The indexes are built before serving, as a deployment's are. It runs on a local catalog. With the harness stack up (`source harness/env.sh`, which sets
 //! `MEMSTORE_PLATFORM=rest`), it runs on that REST catalog instead, in a team scope of its own that it drops
 //! afterwards.
 
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use iceberg::{Catalog, NamespaceIdent};
 use memstore::auth::{self, TokenAuth};
+use memstore::search::{self, passages};
 use memstore::server::{Options, serve_with};
 use memstore::{Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
@@ -121,7 +122,8 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
             Scope::Org,
         )
     };
-    let store = Store::new(catalog.clone());
+    let index = format!("{}/index", dir.path().display());
+    let store = Store::new(catalog.clone()).with_index_base(index.clone());
     store.ensure_scope(&scope).await.unwrap();
 
     // 300 documents of 10 facts each.
@@ -155,6 +157,9 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
         .commit(&scope, "load", &episodes, &facts)
         .await
         .unwrap();
+    // Indexed before serving, as `memstore index` does for a deployment (and ORCA-bench did).
+    Box::pin(search::update(&store, &scope)).await.unwrap();
+    Box::pin(passages::update(&store, &scope)).await.unwrap();
 
     let keys = json!([{"id": "reader", "sha256": auth::hex(&sha2::Sha256::digest(KEY.as_bytes())),
                        "user": "reader@load.test", "admin": false}]);
@@ -166,6 +171,7 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
         Options {
             catalog: Some(catalog.clone()),
             token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
+            index_base: Some(index),
             ..Default::default()
         },
     ));

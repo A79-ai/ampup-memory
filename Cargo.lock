@@ -5270,6 +5270,7 @@ dependencies = [
  "lance-linalg",
  "opendal 0.57.0",
  "p256",
+ "parking_lot",
  "prometheus",
  "rand 0.8.8",
  "reqwest 0.12.28",
