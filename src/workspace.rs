@@ -196,10 +196,16 @@ pub async fn gc(store: &Store, actor: &Actor) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// `memstore workspace branch`: a branch of the workspace's own scope, from main as it is now.
+/// `memstore workspace branch`: a branch of every scope of the workspace, from main as it is now.
 pub async fn branch(store: &Store, actor: &str, ws: &str, name: &str) -> Result<()> {
     get(store, ws).await?;
-    store.create_branch(&Scope::org(ws)?, name, actor).await
+    // Every scope of the workspace, not only its org scope: a corpus loaded into a team scope
+    // (`team:<ws>/<team>`) takes an arm's goal and writes on the same branch, and a snapshot of the
+    // branch covers them all.
+    for scope in scopes(store, ws).await? {
+        store.create_branch(&scope, name, actor).await?;
+    }
+    Ok(())
 }
 
 /// `memstore workspace snapshot`: record the heads of every scope and branch of `ws` as a snapshot, and
