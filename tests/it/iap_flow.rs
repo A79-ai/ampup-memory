@@ -402,13 +402,17 @@ fn identity_check(dir: &std::path::Path, env: &[(&str, &str)]) -> (bool, String)
 
 #[tokio::test(flavor = "multi_thread")]
 async fn people_sign_in_at_the_proxy_and_services_with_a_key() {
+    // It serves in-process with IAP's settings in the environment (below), which no other test may see.
+    if !crate::own_process("iap_flow::people_sign_in_at_the_proxy_and_services_with_a_key") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (iap1, iap2, rogue) = (es256_key("iap-1"), es256_key("iap-2"), es256_key("iap-1"));
     // IAP's key file also lists an RSA key (it never would): only ES256 keys are trusted.
     let (rsa_jwk, rsa_pem) = rsa_key("iap-rsa");
     let g = google(vec![iap1.jwk.clone(), rsa_jwk]).await;
-    // The server's settings, process-wide (this is the one test here that serves in-process; the others
-    // run `memstore` with an environment of its own).
+    // The server's settings, process-wide (this is the one test here that serves in-process, in a process of
+    // its own; the others run `memstore` with an environment of its own).
     unsafe {
         std::env::set_var("MEMSTORE_IAP_AUDIENCE", AUDIENCE);
         std::env::set_var("MEMSTORE_IAP_JWKS_URL", format!("{}/iap/keys", g.url));

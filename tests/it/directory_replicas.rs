@@ -43,7 +43,7 @@ const SNAPSHOT_EVERY: &str = "7";
 /// A local catalog with org `acme`.
 async fn catalog() -> Env {
     static ENV: std::sync::Once = std::sync::Once::new();
-    // SAFETY: set once, before any server of this test binary starts, and never changed.
+    // SAFETY: set once, before any server of this process (one of these tests alone) starts, and never changed.
     ENV.call_once(|| unsafe {
         std::env::set_var("MEMSTORE_DIRECTORY_SNAPSHOT_EVERY", SNAPSHOT_EVERY)
     });
@@ -172,6 +172,10 @@ async fn me(server: &str, key: &str) -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_creates_from_two_servers_all_land() {
+    // `catalog` sets the snapshot cadence in the environment, which no other test may see.
+    if !crate::own_process("directory_replicas::concurrent_creates_from_two_servers_all_land") {
+        return;
+    }
     let env = catalog().await;
     let (a, b) = (serve(&env.catalog).await, serve(&env.catalog).await);
 
@@ -215,6 +219,12 @@ async fn concurrent_creates_from_two_servers_all_land() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_same_name_created_on_two_servers_at_once_is_made_once() {
+    // `catalog` sets the snapshot cadence in the environment, which no other test may see.
+    if !crate::own_process(
+        "directory_replicas::the_same_name_created_on_two_servers_at_once_is_made_once",
+    ) {
+        return;
+    }
     let env = catalog().await;
     let (a, b) = (serve(&env.catalog).await, serve(&env.catalog).await);
 
@@ -324,6 +334,12 @@ async fn the_same_name_created_on_two_servers_at_once_is_made_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_key_revoked_on_one_server_is_refused_on_both_within_the_ttl() {
+    // `catalog` sets the snapshot cadence in the environment, which no other test may see.
+    if !crate::own_process(
+        "directory_replicas::a_key_revoked_on_one_server_is_refused_on_both_within_the_ttl",
+    ) {
+        return;
+    }
     let env = catalog().await;
     let (a, b) = (serve(&env.catalog).await, serve(&env.catalog).await);
     let key = new_key("revoked");
@@ -429,6 +445,12 @@ async fn same_views(server: &str, want: &Value) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_fresh_server_loads_a_snapshot_and_the_changes_after_it_as_the_whole_log() {
+    // `catalog` sets the snapshot cadence in the environment, which no other test may see.
+    if !crate::own_process(
+        "directory_replicas::a_fresh_server_loads_a_snapshot_and_the_changes_after_it_as_the_whole_log",
+    ) {
+        return;
+    }
     let env = catalog().await;
     let (a, b) = (serve(&env.catalog).await, serve(&env.catalog).await);
 

@@ -59,7 +59,8 @@ fn id_token(issuer: &str, user: &str) -> String {
         &header,
         &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
                 "email_verified": true, "iat": now, "exp": now + 3600}),
-        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
+            .unwrap(),
     )
     .unwrap()
 }
@@ -89,7 +90,7 @@ async fn start_idp() -> String {
                                 }),
                                 "/jwks" => {
                                     json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
-                                    "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                    "n": include_str!("../fixtures/idp_key.n").trim(), "e": "AQAB"}]})
                                 }
                                 _ => json!({"error": "unsupported"}),
                             };
@@ -281,6 +282,12 @@ async fn index(store: &Store, scopes: &[Scope]) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
+    // Its index location is set in the environment (below), which no other test may see.
+    if !crate::own_process(
+        "offboarding::an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
     let index_dir = dir.path().join("index");

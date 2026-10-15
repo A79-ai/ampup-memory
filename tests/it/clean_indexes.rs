@@ -181,6 +181,12 @@ async fn rows(store: &Store, ws: &str) -> (Value, Value) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn indexes_are_pinned_verifiable_rebuilt_per_configuration_and_loads_are_idempotent() {
+    // Its index location is set in the environment (below), which no other test may see.
+    if !crate::own_process(
+        "clean_indexes::indexes_are_pinned_verifiable_rebuilt_per_configuration_and_loads_are_idempotent",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
     let index_dir = dir.path().join("index");

@@ -100,8 +100,12 @@ async fn search(s: &str, q: &str) -> Duration {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn twelve_parallel_clients_search_with_p99_under_a_second() {
+    // Its catalog refresh and staleness settings are set in the environment (below), which no other test may see.
+    if !crate::own_process("load::twelve_parallel_clients_search_with_p99_under_a_second") {
+        return;
+    }
     // Before the server's first store is made, which reads them.
-    // SAFETY: this test is its binary's only one, and nothing else reads the environment yet.
+    // SAFETY: this process is this test's alone, and nothing else reads the environment yet.
     unsafe {
         std::env::set_var("MEMSTORE_CATALOG_REFRESH_SECS", "3");
         std::env::set_var("MEMSTORE_HARD_STALENESS_MS", "2000");

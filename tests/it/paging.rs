@@ -52,6 +52,10 @@ async fn post(url: &str, headers: &[(&str, &str)], body: Value) -> (u16, String)
 /// fact. `/search` takes `k` up to 500 and an offset as well as a cursor.
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_read_the_memory_their_first_page_read() {
+    // Its index location is set in the environment (below), which no other test may see.
+    if !crate::own_process("paging::pages_read_the_memory_their_first_page_read") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
     std::fs::create_dir_all(&warehouse).unwrap();

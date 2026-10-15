@@ -39,7 +39,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// A person's ID token from the stand-in identity provider (as `tests/org_team_flow.rs` mints them).
+/// A person's ID token from the stand-in identity provider (as `tests/it/org_team_flow.rs` mints them).
 fn id_token(issuer: &str, user: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -51,7 +51,8 @@ fn id_token(issuer: &str, user: &str) -> String {
         &header,
         &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
                 "email_verified": true, "iat": now, "exp": now + 3600}),
-        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/idp_key.pem")).unwrap(),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
+            .unwrap(),
     )
     .unwrap()
 }
@@ -82,7 +83,7 @@ async fn start_idp() -> String {
                                 }),
                                 "/jwks" => {
                                     json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
-                                    "n": include_str!("fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                    "n": include_str!("../fixtures/idp_key.n").trim(), "e": "AQAB"}]})
                                 }
                                 _ => json!({"error": "unsupported"}),
                             };

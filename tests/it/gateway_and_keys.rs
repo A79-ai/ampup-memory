@@ -205,11 +205,17 @@ async fn write(store: &Store, text: &str, acl: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn people_come_through_the_platform_gateway_and_services_with_a_key() {
+    // Its server's Snowflake stand-in is set in the environment (below), which no other test may see.
+    if !crate::own_process(
+        "gateway_and_keys::people_come_through_the_platform_gateway_and_services_with_a_key",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let token_file = dir.path().join("spcs-token");
     std::fs::write(&token_file, SERVICE_TOKEN).unwrap();
     let api = snowflake_api().await;
-    // The server's Snowflake calls go to the stand-in (process-wide; this file holds one test).
+    // The server's Snowflake calls go to the stand-in (process-wide: this process is this test's alone).
     unsafe {
         std::env::set_var("MEMSTORE_SNOWFLAKE_API", &api);
         std::env::set_var("MEMSTORE_SPCS_TOKEN_FILE", &token_file);
