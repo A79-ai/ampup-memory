@@ -97,6 +97,8 @@ pub struct Metrics {
     registry: Registry,
     /// Requests by route template and status.
     pub requests: IntCounterVec,
+    /// Seconds from a request's headers being read to its response, by route template.
+    pub request_seconds: prometheus::HistogramVec,
     /// 401s, 403s and 429s by reason code.
     pub refusals: IntCounterVec,
     /// Service keys' authenticated uses by their org (`-` unless the directory holds it) and role.
@@ -123,6 +125,20 @@ impl Metrics {
             "Requests by route template and HTTP status",
             &["route", "status"],
         );
+        let request_seconds = prometheus::HistogramVec::new(
+            HistogramOpts::new(
+                "memstore_http_request_seconds",
+                "Seconds from a request's headers being read to its response, by route template",
+            )
+            .buckets(vec![
+                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+            ]),
+            &["route"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(request_seconds.clone()))
+            .unwrap();
         let refusals = vec(
             "memstore_auth_refusals_total",
             "Refused requests (401, 403, 429) by reason code",
@@ -153,6 +169,7 @@ impl Metrics {
         Metrics {
             registry,
             requests,
+            request_seconds,
             refusals,
             key_uses,
             rate_limited,

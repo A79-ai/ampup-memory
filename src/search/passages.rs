@@ -937,7 +937,8 @@ pub(crate) async fn search(
     // The unindexed tail: matched by its share of the query's terms, and by meaning when small.
     let tail: Vec<Passage> = tail.into_iter().filter(|p| visible(p)).collect();
     let tail_vecs = if !tail.is_empty() && tail.len() <= search::TAIL_EMBED_MAX {
-        Some(search::embed(tail.iter().map(|p| p.text.clone()).collect()).await?)
+        let texts: Vec<String> = tail.iter().map(|p| p.text.clone()).collect();
+        Some(search::embed_tail(&texts).await?)
     } else {
         None
     };
