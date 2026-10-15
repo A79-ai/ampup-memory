@@ -458,6 +458,7 @@ async fn append_part(
 /// table's unindexed data files into `open`/`closed`, then mark them in `files` (the commit
 /// point of an index update), and rebuild the text and key indexes. Returns (rows, files).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
+    crate::workspace::check_index(store, scope).await?;
     let base = store.index_base();
     let held = match open_part(base, scope, Part::Files).await? {
         Some(f) => covered(&f).await?,
@@ -1385,6 +1386,39 @@ pub(crate) async fn key_lookup(
         }
     }
     Ok(out)
+}
+
+/// Bytes every index of namespace `ns` takes under the store's index location (0: none).
+pub async fn namespace_index_bytes(store: &Store, ns: &str) -> Result<u64> {
+    anyhow::ensure!(
+        !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
+        "bad namespace {ns:?}"
+    );
+    let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
+    let local = dir.strip_prefix("file://").unwrap_or(&dir);
+    if !local.contains("://") {
+        fn walk(p: &std::path::Path) -> u64 {
+            match std::fs::read_dir(p) {
+                Err(_) => 0,
+                Ok(rd) => rd
+                    .flatten()
+                    .map(|e| match e.metadata() {
+                        Ok(m) if m.is_dir() => walk(&e.path()),
+                        Ok(m) => m.len(),
+                        Err(_) => 0,
+                    })
+                    .sum(),
+            }
+        }
+        return Ok(walk(std::path::Path::new(local)));
+    }
+    let (os, path) = lance::io::ObjectStore::from_uri(&dir).await?;
+    let mut n = 0;
+    let mut files = os.read_dir_all(&path, None);
+    while let Some(f) = files.try_next().await? {
+        n += f.size;
+    }
+    Ok(n)
 }
 
 /// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every

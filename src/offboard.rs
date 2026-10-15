@@ -129,6 +129,28 @@ impl Store {
         Ok(tables)
     }
 
+    /// Remove every ledger row of `org`'s scopes from the system ledger (after its memory is purged): the
+    /// ledger then holds nothing of it either. Returns how many rows went.
+    pub(crate) async fn forget_ledger(&self, org: &str) -> Result<usize> {
+        let own = Scope::org(org)?.namespace();
+        let teams = format!("{own}__team_");
+        let mut keep = |b: &arrow_array::RecordBatch| -> Result<arrow_array::BooleanArray> {
+            Ok(strings(b, "scope")
+                .iter()
+                .map(|s| Some(*s != own && !s.starts_with(&teams)))
+                .collect())
+        };
+        let n = self
+            .rewrite_table(SYSTEM_NS, crate::LEDGER, &mut keep)
+            .await?;
+        // The rewritten ledger is a new table: its compare-and-set setting came with its properties, but
+        // make sure, as every writer does before its first commit.
+        if n > 0 {
+            self.ensure_ledger_cas().await?;
+        }
+        Ok(n)
+    }
+
     /// Drop everything this store holds in memory about a table.
     fn forget_cached(&self, ns: &str, name: &str) {
         self.invalidate(ns, name);
@@ -526,10 +548,11 @@ pub(crate) async fn purge_memory(store: &Store, org: &str) -> Result<(usize, usi
 }
 
 /// `memstore org delete`, after the directory change: purge the org's namespaces and its search indexes,
-/// remove its rows from the audit table and the key usage table, and record the delete in the audit log
+/// remove its rows from the ledger, the audit table and the key usage table, and record the delete in the audit log
 /// under no org (the org is gone; only the operator sees it). Can be run again.
 pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
     let (namespaces, tables) = purge_memory(store, org).await?;
+    let ledger_rows = store.forget_ledger(org).await?;
     // The org's rows in the system tables: removed, not anonymised (an org's audit is the org's).
     let mut not_org = |b: &RecordBatch| -> Result<BooleanArray> {
         Ok(optional_strings(b, "org")
@@ -558,7 +581,7 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
         incarnation: None,
     };
     e.detail = Some(format!(
-        "delete org {org}: {namespaces} namespaces and {tables} tables purged; {audit_rows} audit and {usage_rows} key usage rows removed"
+        "delete org {org}: {namespaces} namespaces and {tables} tables purged; {ledger_rows} ledger, {audit_rows} audit and {usage_rows} key usage rows removed"
     ));
     store.append_audit(&[e]).await?;
     Ok(tables)

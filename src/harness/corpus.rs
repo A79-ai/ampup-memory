@@ -789,7 +789,49 @@ pub async fn load(
     batch: usize,
     only_scope: Option<&str>,
 ) -> Result<String> {
-    use crate::{Episode, Fact, Scope};
+    load_into(store, dir, batch, only_scope, None, crate::MAIN).await
+}
+
+/// The scope a corpus's scope `name` is loaded into: itself, or in workspace `ws` its counterpart there (the
+/// corpus's `org` is the workspace's own scope, its `team:<t>` the workspace's team `t`, made if missing).
+async fn target_scope(store: &crate::Store, name: &str, ws: Option<&str>) -> Result<crate::Scope> {
+    use crate::Scope;
+    let Some(ws) = ws else {
+        return Scope::parse(name);
+    };
+    match Scope::parse(name)? {
+        Scope::Org => Scope::org(ws),
+        Scope::Team(t) if !t.contains('/') => {
+            let dir = crate::people::directory::Directory::load(store).await?;
+            if !dir.orgs.get(ws).is_some_and(|o| o.teams.contains_key(&t)) {
+                crate::people::directory::apply(
+                    store,
+                    &crate::people::cli::owner(),
+                    &crate::people::directory::Change::CreateTeam {
+                        org: ws.into(),
+                        team: t.clone(),
+                    },
+                )
+                .await?;
+            }
+            Scope::team(ws, &t)
+        }
+        other => anyhow::bail!(
+            "corpus scope {other} can't go into workspace {ws}: only org and team:<team> map onto one"
+        ),
+    }
+}
+
+/// [`load`] into workspace `ws` (see [`target_scope`]), if given, on `branch`.
+pub async fn load_into(
+    store: &crate::Store,
+    dir: &std::path::Path,
+    batch: usize,
+    only_scope: Option<&str>,
+    ws: Option<&str>,
+    branch: &str,
+) -> Result<String> {
+    use crate::{Episode, Fact};
     let episodes: Vec<GenEpisode> = read_parts(dir, "episodes")?;
     // A batch with nothing extracted may have no facts file (Snowflake's COPY writes none for 0 rows).
     let facts: Vec<GenFact> = read_parts(dir, "facts")?;
@@ -839,7 +881,7 @@ pub async fn load(
     let (mut commits, mut n_eps, mut n_facts, mut n_closures) = (0, 0, 0, 0);
     let t0 = std::time::Instant::now();
     for (name, eps) in &by_scope {
-        let scope = Scope::parse(name)?;
+        let scope = target_scope(store, name, ws).await?;
         store.ensure_scope(&scope).await?;
         for chunk in eps.chunks(batch) {
             let episodes: Vec<Episode> = chunk.iter().map(to_episode).collect();
@@ -865,7 +907,9 @@ pub async fn load(
                 .collect();
             n_eps += episodes.len();
             n_facts += facts.len();
-            store.commit(&scope, "load", &episodes, &facts).await?;
+            store
+                .commit_on(&scope, branch, "load", &episodes, &facts)
+                .await?;
             commits += 1;
         }
         for chunk in closures_by_scope
@@ -885,9 +929,7 @@ pub async fn load(
                     })?;
                 rows.push((c.fact_id.as_str(), c.valid_to, e));
             }
-            store
-                .close_facts(&scope, crate::MAIN, "load", &rows)
-                .await?;
+            store.close_facts(&scope, branch, "load", &rows).await?;
             n_eps += chunk
                 .iter()
                 .map(|c| &c.episode_id)

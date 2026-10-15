@@ -651,7 +651,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         session,
         who,
         schema: session.schema(),
-        now: chrono::Utc::now().timestamp_micros(),
+        now: session.now(),
     };
     if q.find != Find::Passages
         && (q.about.is_some() || q.evidence_filter != EvidenceFilter::default())
@@ -697,7 +697,7 @@ pub async fn run_json(
     v: &Value,
 ) -> Result<Value> {
     let v = expand_metric(v, session.schema().as_deref())?;
-    let q = Query::parse(&v, chrono::Utc::now().timestamp_micros())?;
+    let q = Query::parse(&v, session.now())?;
     run(store, session, who, &q).await
 }
 

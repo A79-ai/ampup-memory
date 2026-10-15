@@ -1390,7 +1390,7 @@ impl Target<'_> {
 }
 
 /// Reaching the catalog directly is owning it.
-fn owner() -> Actor {
+pub fn owner() -> Actor {
     Actor {
         user: format!(
             "cli:{}",

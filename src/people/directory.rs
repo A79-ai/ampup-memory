@@ -43,7 +43,8 @@ pub struct Event {
     /// When it was made (µs since epoch); changes apply in this order.
     pub at: i64,
     pub actor: String,
-    /// `org.create`, `org.delete`, `org.purged` (its memory is gone), `team.create`, `team.delete`,
+    /// `org.create`, `org.delete`, `org.purged` (its memory is gone), `workspace.set` (the org is a workspace:
+    /// [`crate::workspace`]), `team.create`, `team.delete`,
     /// `member.add` (or a role change), `member.remove`, `member.forget` (a tombstone: the person's
     /// memories were deleted), `team.add` (a member joins a team), `team.remove`, `org.profile`,
     /// `auth.provider`, `domain.add`, `domain.remove`, `group.map`, `group.unmap`, `key.create`,
@@ -129,6 +130,7 @@ impl Event {
             "team.add" => format!("add {user} to {org}/{team}"),
             "team.remove" => format!("remove {user} from {org}/{team}"),
             "org.profile" => format!("set the memory profile of {org}"),
+            "workspace.set" => format!("make {org} a workspace"),
             "auth.provider" => match self
                 .detail
                 .as_deref()
@@ -268,6 +270,10 @@ pub struct Org {
     /// Its service accounts' live keys, by name (revoked ones are gone).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<String, ServiceKey>,
+    /// Set when the org is a workspace (`memstore workspace create`): an isolated, disposable memory, with
+    /// its limits and time to live ([`crate::workspace`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::workspace::Spec>,
     /// People an admin removed: a domain or a group doesn't bring them back (an invite does).
     #[serde(skip)]
     removed: BTreeSet<String>,
@@ -583,6 +589,8 @@ struct SnapOrg {
     keys: BTreeMap<String, SnapKey>,
     removed: BTreeSet<String>,
     created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<crate::workspace::Spec>,
 }
 
 /// A service key as a snapshot keeps it: with its hash, never when it was last used (not the log's).
@@ -666,7 +674,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 3;
+pub const SNAPSHOT_FORMAT: i64 = 4;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -900,6 +908,12 @@ impl Directory {
                         m.remove(&u);
                     }
                 }
+                ("workspace.set", _, _) => {
+                    org.workspace = e
+                        .detail
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str(d).ok());
+                }
                 ("org.profile", _, _) => {
                     org.profile = e
                         .detail
@@ -1013,6 +1027,7 @@ impl Directory {
                     keys,
                     removed: o.removed.clone(),
                     created_at: o.created_at,
+                    workspace: o.workspace.clone(),
                 };
                 (name, org)
             })
@@ -1065,6 +1080,7 @@ impl Directory {
                     keys,
                     removed: o.removed,
                     created_at: o.created_at,
+                    workspace: o.workspace,
                 };
                 (name, org)
             })
@@ -1277,6 +1293,12 @@ pub enum Change {
         /// Its first admin.
         admin: Option<String>,
     },
+    /// An org that is a workspace (`memstore workspace create`): an isolated, disposable memory.
+    CreateWorkspace {
+        org: String,
+        #[serde(default)]
+        spec: crate::workspace::Spec,
+    },
     /// Delete an org and its memory for good (`memstore org delete`): `confirm` must repeat its name.
     DeleteOrg {
         org: String,
@@ -1403,6 +1425,7 @@ impl Change {
     pub fn org(&self) -> &str {
         match self {
             Change::CreateOrg { org, .. }
+            | Change::CreateWorkspace { org, .. }
             | Change::DeleteOrg { org, .. }
             | Change::CreateTeam { org, .. }
             | Change::DeleteTeam { org, .. }
@@ -1503,7 +1526,10 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             );
         }
     }
-    let owner_only = matches!(change, Change::CreateOrg { .. } | Change::DeleteOrg { .. });
+    let owner_only = matches!(
+        change,
+        Change::CreateOrg { .. } | Change::CreateWorkspace { .. } | Change::DeleteOrg { .. }
+    );
     let imports = matches!(change, Change::ImportKeys { .. });
     if !actor.superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
         refuse!(
@@ -1516,6 +1542,20 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         );
     }
     let ev = |op: &str| Event::new(me, op, org_name);
+    if let Change::CreateWorkspace { spec, .. } = change {
+        if dir.orgs.contains_key(org_name) {
+            refuse!("org {org_name} already exists");
+        }
+        if dir.purging.contains(org_name) {
+            refuse!(
+                "{org_name} was deleted and its memory isn't purged yet: finish that first (memstore workspace delete {org_name} --confirm {org_name})"
+            );
+        }
+        return Ok(vec![
+            ev("org.create"),
+            ev("workspace.set").detail(&serde_json::to_string(spec)?),
+        ]);
+    }
     if let Change::CreateOrg { admin, .. } = change {
         if dir.orgs.contains_key(org_name) {
             refuse!("org {org_name} already exists");
@@ -1572,7 +1612,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Ok(())
     };
     Ok(match change {
-        Change::CreateOrg { .. } => unreachable!(),
+        Change::CreateOrg { .. } | Change::CreateWorkspace { .. } => unreachable!(),
         Change::DeleteOrg { .. } => vec![ev("org.delete")],
         Change::CreateTeam { team, .. } => {
             team_ok(team)?;
@@ -2004,7 +2044,7 @@ pub fn secure_issuer(issuer: &str) -> bool {
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
     // A purged org's name taken again: whatever a lagging server wrote to the old org after its purge
     // goes first, so the new org starts with nothing of the old one's. Only the operator creates orgs.
-    if let Change::CreateOrg { org, .. } = change
+    if let Change::CreateOrg { org, .. } | Change::CreateWorkspace { org, .. } = change
         && actor.superuser
         && Directory::load(store).await?.purged.contains(org)
     {

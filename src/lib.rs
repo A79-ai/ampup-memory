@@ -16,6 +16,7 @@ pub mod platform;
 pub mod query;
 pub mod search;
 pub mod server;
+pub mod workspace;
 
 use people::directory;
 use query::schema;
@@ -743,11 +744,19 @@ type CachedVis = ([Arc<Vec<RecordBatch>>; 5], Arc<Vis>);
 pub struct Session {
     scope: Scope,
     vis: Arc<Vis>,
+    /// The time a session pinned to a snapshot reads as of (when it was taken): "now" in its queries and
+    /// the recency its searches rank by, so the same reads give the same answers later.
+    at: Option<i64>,
 }
 
 impl Session {
     pub fn scope(&self) -> &Scope {
         &self.scope
+    }
+
+    /// The time this session reads as of: its snapshot's, else now (µs since the epoch).
+    pub fn now(&self) -> i64 {
+        self.at.unwrap_or_else(now_micros)
     }
 
     /// The schema of the session's branch, if the scope has one.
@@ -848,6 +857,49 @@ impl Session {
             rank,
         )
         .await
+    }
+
+    /// An episode's body, if the session sees it committed and the principal may read it.
+    pub async fn episode_body(
+        &self,
+        store: &Store,
+        who: &Principal,
+        episode_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        if !self.vis.can_see_episode(episode_id, who) {
+            return Ok(None);
+        }
+        let table = &store.rows(&self.scope.namespace(), EPISODES).await?.table;
+        let body = table
+            .file_io()
+            .new_input(body_path(table, episode_id))?
+            .read()
+            .await?;
+        Ok(Some(body.to_vec()))
+    }
+
+    /// The version of document `key` that `who` sees in this session at `at` (microseconds since the
+    /// epoch; `None` is now), as (episode id, occurred_at, body); see [`Store::document`].
+    pub async fn document(
+        &self,
+        store: &Store,
+        who: &Principal,
+        key: &str,
+        at: Option<i64>,
+    ) -> Result<Option<(String, i64, Vec<u8>)>> {
+        let Some((t, id)) = self.vis.version_at(key, who, at) else {
+            return Ok(None);
+        };
+        let id = id.to_string();
+        Ok(self
+            .episode_body(store, who, &id)
+            .await?
+            .map(|b| (id, t, b)))
+    }
+
+    /// The keys of the documents under `prefix` that `who` sees a version of at `at`, sorted.
+    pub fn documents(&self, who: &Principal, prefix: &str, at: Option<i64>) -> Vec<String> {
+        self.vis.documents_under(prefix, who, at)
     }
 
     async fn key(
@@ -1578,6 +1630,7 @@ impl Store {
         closures: &[Closure],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
             .iter()
             .map(|c| (c.fact_id.as_str(), c.valid_to))
@@ -1691,7 +1744,7 @@ impl Store {
     /// the previous row.
     async fn append_ledger_rows(&self, entries: &[(&str, String, &str, &str)]) -> Result<()> {
         for attempt in 0u32.. {
-            let snap = refresh(&*self.catalog, &self.cache, SYSTEM_NS, LEDGER).await?;
+            let snap = self.ledger_now().await?;
             let mut ledgers: HashMap<&str, Ledger> = HashMap::new();
             let mut chains: HashMap<(&str, &str), (String, i64)> = HashMap::new();
             let (mut ids, mut branches, mut actors, mut scopes, mut times, mut parents) =
@@ -1749,6 +1802,15 @@ impl Store {
 
     /// A branch is a ledger row whose parents are main's heads; it sees main as of then.
     pub async fn create_branch(&self, scope: &Scope, branch: &str, actor: &str) -> Result<()> {
+        // '@' separates a branch from a snapshot in a pinned read ([`Store::pin_at`]).
+        anyhow::ensure!(
+            !branch.is_empty()
+                && branch.len() <= 64
+                && branch
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)),
+            "invalid branch name {branch:?}: use letters, digits, '-', '_', '.' and '/' (at most 64)"
+        );
         let id = uuid::Uuid::new_v4().to_string();
         self.append_ledger(&id, scope, branch, actor, &|l: &Ledger| {
             anyhow::ensure!(
@@ -2090,7 +2152,7 @@ impl Store {
     ) -> Result<()> {
         let ns = scope.namespace();
         for attempt in 0u32.. {
-            let snap = refresh(&*self.catalog, &self.cache, SYSTEM_NS, LEDGER).await?;
+            let snap = self.ledger_now().await?;
             let ledger = Ledger::from_batches(&snap.rows, &ns);
             let parents = parents_of(&ledger)?;
             let latest_parent = parents
@@ -2121,6 +2183,21 @@ impl Store {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
                 Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    /// The ledger as it is now, read from the catalog. While an org's rows are removed from it (an org
+    /// delete rewrites it) the table is missing for a moment: wait for it rather than fail the commit.
+    async fn ledger_now(&self) -> Result<Snapshot> {
+        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), LEDGER.into());
+        for attempt in 0u32.. {
+            match refresh(&*self.catalog, &self.cache, SYSTEM_NS, LEDGER).await {
+                Err(_) if attempt < 100 && !self.has_table(&ident).await.unwrap_or(true) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                r => return r,
             }
         }
         unreachable!()
@@ -2266,7 +2343,7 @@ impl Store {
         &self,
         scope: &Scope,
     ) -> Result<Vec<(String, String, Vec<String>, i64)>> {
-        let snap = refresh(&*self.catalog, &self.cache, SYSTEM_NS, LEDGER).await?;
+        let snap = self.ledger_now().await?;
         Ok(Ledger::from_batches(&snap.rows, &scope.namespace())
             .rows
             .into_iter()
@@ -2279,7 +2356,44 @@ impl Store {
         Ok(Session {
             scope: scope.clone(),
             vis: self.visibility(scope, branch).await?,
+            at: None,
         })
+    }
+
+    /// Pin a read session to `heads`, the ledger heads a snapshot (`pin`, taken at `taken_at`) recorded for
+    /// the scope's `branch`: it sees exactly the commits reachable from them, whatever is committed later,
+    /// and reads as of `taken_at`.
+    pub async fn pin_at(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        pin: &str,
+        heads: &[String],
+        taken_at: i64,
+    ) -> Result<Session> {
+        Ok(Session {
+            scope: scope.clone(),
+            vis: self
+                .visibility_at(scope, branch, Some((pin, heads)))
+                .await?,
+            at: Some(taken_at),
+        })
+    }
+
+    /// Every branch of the scope with its heads, read from the catalog now (main has none before its first
+    /// commit).
+    pub async fn branch_heads(&self, scope: &Scope) -> Result<BTreeMap<String, Vec<String>>> {
+        let snap = self.ledger_now().await?;
+        let ledger = Ledger::from_batches(&snap.rows, &scope.namespace());
+        let branches: BTreeSet<&str> = ledger.rows.iter().map(|r| r.branch.as_str()).collect();
+        Ok(branches
+            .into_iter()
+            .map(|b| {
+                let mut heads = ledger.heads(b);
+                heads.sort();
+                (b.to_string(), heads)
+            })
+            .collect())
     }
 
     /// The committed set and episode ACLs for one branch, rebuilt only when the ledger's or the
@@ -2759,6 +2873,18 @@ impl Store {
     }
 
     pub(crate) async fn visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
+        self.visibility_at(scope, branch, None).await
+    }
+
+    /// What `branch` sees: now, or, given `pinned` (the pin's name and the heads it holds), as of those
+    /// heads: every commit reachable from them and nothing committed since. The ledger is append-only, so
+    /// the same heads always give the same commits.
+    pub(crate) async fn visibility_at(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        pinned: Option<(&str, &[String])>,
+    ) -> Result<Arc<Vis>> {
         let ns = scope.namespace();
         let (ledger, episodes, quotes, schemas, closures) = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
@@ -2774,15 +2900,24 @@ impl Store {
             schemas.clone(),
             closures.clone(),
         ];
-        let key = (ns.clone(), branch.to_string());
+        let key = match pinned {
+            None => (ns.clone(), branch.to_string()),
+            // No branch name holds '@'.
+            Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
+        };
         if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
             && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
         {
             return Ok(v.clone());
         }
         let branch = branch.to_string();
+        let heads = pinned.map(|(_, h)| h.to_vec());
         let vis = tokio::task::spawn_blocking(move || {
-            let committed = Ledger::from_batches(&ledger.rows, &ns).visible(&branch);
+            let ledger = Ledger::from_batches(&ledger.rows, &ns);
+            let committed = match &heads {
+                None => ledger.visible(&branch),
+                Some(h) => ledger.reachable(h),
+            };
             let acls = Self::episode_acls(&episodes.rows, &committed);
             let documents = Documents::build(&episodes.rows, &committed);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
@@ -3033,7 +3168,7 @@ impl Store {
             .await)
     }
 
-    /// An episode's body, if it is committed and the principal may see it.
+    /// An episode's body, if it is committed on main and the principal may see it.
     pub async fn episode_body(
         &self,
         scope: &Scope,
@@ -3042,22 +3177,15 @@ impl Store {
     ) -> Result<Option<Vec<u8>>> {
         // The cached visibility state holds main's committed episode ACLs; rebuilding them here
         // per call cost ~20 ms on a 14k-episode scope, up to 8 times per search with snippets.
-        let vis = self.visibility(scope, MAIN).await?;
-        if !vis.can_see_episode(episode_id, who) {
-            return Ok(None);
-        }
-        let table = &self.rows(&scope.namespace(), EPISODES).await?.table;
-        let body = table
-            .file_io()
-            .new_input(body_path(table, episode_id))?
-            .read()
-            .await?;
-        Ok(Some(body.to_vec()))
+        self.pin(scope, MAIN)
+            .await?
+            .episode_body(self, who, episode_id)
+            .await
     }
 
-    /// The version of document `key` that `who` sees at `at` (microseconds since the epoch; `None` is
-    /// now): the newest version they may read that occurred by then, as (episode id, occurred_at,
-    /// body). `None` when they may read no version from by then.
+    /// The version of document `key` that `who` sees on main at `at` (microseconds since the epoch;
+    /// `None` is now): the newest version they may read that occurred by then, as (episode id,
+    /// occurred_at, body). `None` when they may read no version from by then.
     pub async fn document(
         &self,
         scope: &Scope,
@@ -3065,18 +3193,13 @@ impl Store {
         key: &str,
         at: Option<i64>,
     ) -> Result<Option<(String, i64, Vec<u8>)>> {
-        let vis = self.visibility(scope, MAIN).await?;
-        let Some((t, id)) = vis.version_at(key, who, at) else {
-            return Ok(None);
-        };
-        let id = id.to_string();
-        Ok(self
-            .episode_body(scope, who, &id)
+        self.pin(scope, MAIN)
             .await?
-            .map(|b| (id, t, b)))
+            .document(self, who, key, at)
+            .await
     }
 
-    /// The keys of the documents under `prefix` that `who` sees a version of at `at`, sorted.
+    /// The keys of the documents under `prefix` that `who` sees a version of on main at `at`, sorted.
     pub async fn documents(
         &self,
         scope: &Scope,
@@ -3084,10 +3207,7 @@ impl Store {
         prefix: &str,
         at: Option<i64>,
     ) -> Result<Vec<String>> {
-        Ok(self
-            .visibility(scope, MAIN)
-            .await?
-            .documents_under(prefix, who, at))
+        Ok(self.pin(scope, MAIN).await?.documents(who, prefix, at))
     }
 
     /// The source changed who may read some episodes (a Slack channel went private, a CRM record was

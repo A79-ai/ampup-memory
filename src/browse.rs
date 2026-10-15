@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::{Fact, MAIN, Principal, Scope, Store};
+use crate::{Fact, Principal, Scope, Session, Store};
 
 /// Children per page unless the request asks for fewer or more (at most [`MAX_LIMIT`]).
 const LIMIT: usize = 200;
@@ -65,7 +65,7 @@ impl Ep {
 }
 
 /// Answers one `/browse` request as `who`.
-pub async fn run(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> Result<Value> {
+pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value) -> Result<Value> {
     match req["op"].as_str().unwrap_or("ls") {
         "ls" => {
             let path: Vec<String> = match &req["path"] {
@@ -82,14 +82,14 @@ pub async fn run(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> 
                 .map_or(LIMIT, |n| n as usize)
                 .clamp(1, MAX_LIMIT);
             let after = req["after"].as_str();
-            ls(store, scope, who, &path, limit, after).await
+            ls(store, session, who, &path, limit, after).await
         }
         "episode" => {
             let id = req["id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| bad("episode needs an id"))?;
-            episode(store, scope, who, id).await
+            episode(store, session, who, id).await
         }
         op => Err(bad(format!("unknown op {op:?}: ls or episode"))),
     }
@@ -97,7 +97,7 @@ pub async fn run(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> 
 
 async fn ls(
     store: &Store,
-    scope: &Scope,
+    session: &Session,
     who: &Principal,
     path: &[String],
     limit: usize,
@@ -113,7 +113,7 @@ async fn ls(
     match path.first().map(String::as_str) {
         None => {
             let (eps, facts) =
-                tokio::try_join!(episodes(store, scope, who), facts(store, scope, who))?;
+                tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
             let entities = by_entity(&facts).len();
             Ok(page(vec![
                 json!({"name": "entities", "kind": "folder", "path": ["entities"], "count": entities}),
@@ -122,7 +122,7 @@ async fn ls(
         }
         Some("sources") => {
             let at: Vec<&str> = path[1..].iter().map(String::as_str).collect();
-            let eps = episodes(store, scope, who).await?;
+            let eps = episodes(store, session, who).await?;
             let under: Vec<&Ep> = eps
                 .iter()
                 .filter(|e| e.segments().starts_with(&at))
@@ -164,7 +164,7 @@ async fn ls(
             Ok(page(children))
         }
         Some("entities") => {
-            let facts = facts(store, scope, who).await?;
+            let facts = facts(store, session, who).await?;
             let entities = by_entity(&facts);
             match &path[1..] {
                 [] => {
@@ -213,13 +213,13 @@ async fn ls(
     }
 }
 
-async fn episode(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Value> {
-    let (eps, facts) = tokio::try_join!(episodes(store, scope, who), facts(store, scope, who))?;
+async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) -> Result<Value> {
+    let (eps, facts) = tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
     let Some(e) = eps.iter().find(|e| e.id == id) else {
         return Err(NotFound.into());
     };
     // Read with the caller's own access, again: an ACL change since the listing hides it.
-    let Some(body) = store.episode_body(scope, who, id).await? else {
+    let Some(body) = session.episode_body(store, who, id).await? else {
         return Err(NotFound.into());
     };
     let truncated = body.len() > BODY_BYTES;
@@ -259,18 +259,18 @@ fn by_entity(facts: &[Fact]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
 
 /// Every fact the caller may read, over all valid time (history included), once each: a corpus loaded
 /// twice into one catalog commits each fact twice, under the same id.
-async fn facts(store: &Store, scope: &Scope, who: &Principal) -> Result<Vec<Fact>> {
+async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
     let mut seen = std::collections::HashSet::new();
-    let mut facts = store.pin(scope, MAIN).await?.read(store, who, None).await?;
+    let mut facts = session.read(store, who, None).await?;
     facts.retain(|f| seen.insert(f.fact_id.clone()));
     Ok(facts)
 }
 
-/// Every committed episode on main the caller may read, once each.
-async fn episodes(store: &Store, scope: &Scope, who: &Principal) -> Result<Vec<Ep>> {
-    let vis = store.visibility(scope, MAIN).await?;
+/// Every committed episode the session sees that the caller may read, once each.
+async fn episodes(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Ep>> {
+    let vis = session.vis();
     let mut out: BTreeMap<String, Ep> = BTreeMap::new();
-    for bs in store.episode_files(scope).await?.values() {
+    for bs in store.episode_files(session.scope()).await?.values() {
         for b in bs.iter() {
             let (commit, id, source) = (
                 crate::strings(b, "commit_id"),

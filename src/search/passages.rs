@@ -399,6 +399,7 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
 /// rewritten file keeps its chunks' vectors), then mark those files (the commit point of an
 /// update) and rebuild the indexes. Returns (passages written, files, chunks embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    crate::workspace::check_index(store, scope).await?;
     let base = store.index_base();
     let (p_uri, f_uri) = (uri(base, scope, "passages"), uri(base, scope, "files"));
     let held = match open(&f_uri).await? {

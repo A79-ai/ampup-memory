@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 
 use crate::people::team;
-use crate::{Episode, MAIN, Principal, Scope, Store, platform, query, search};
+use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, search};
 use crate::{audit, auth, metrics};
 
 pub mod ratelimit;
@@ -43,6 +43,8 @@ struct State {
     writes_here: bool,
     /// See [`Options::any_scope`].
     any_scope: bool,
+    /// See [`Options::workspaces`].
+    workspaces: bool,
     store: RwLock<Arc<Store>>,
     scope: Scope,
     /// Every caller gets these groups (e.g. the app's audience); with Snowflake caller identity, also the
@@ -298,6 +300,11 @@ pub struct Options {
     /// catalog that a request names with `?scope=` (`MEMSTORE_SERVE_ANY_SCOPE=1` otherwise), so one memory
     /// browser sees everything a developer loaded. Refused at start with caller identity or another bind.
     pub any_scope: bool,
+    /// A server that identifies no one also serves workspaces ([`crate::workspace`]) side by side
+    /// (`MEMSTORE_SERVE_WORKSPACES=1` otherwise): a request selects one as it would an org (`x-memstore-org`,
+    /// `?org=`), and gets that workspace's memory read as the server's groups. Orgs that aren't workspaces
+    /// stay out of reach. With caller identity, workspaces are selected through the directory like any org.
+    pub workspaces: bool,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -384,6 +391,8 @@ pub async fn serve_with(
         writes_here: options.writes_here,
         any_scope: options.any_scope
             || std::env::var("MEMSTORE_SERVE_ANY_SCOPE").is_ok_and(|v| v == "1"),
+        workspaces: options.workspaces
+            || std::env::var("MEMSTORE_SERVE_WORKSPACES").is_ok_and(|v| v == "1"),
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
@@ -1800,6 +1809,7 @@ async fn handle(
     let base = public_url(&req);
     // MCP authorization discovery (RFC 9728): where clients, `memstore auth login` among them, sign in.
     let (sel_org, sel_team) = selection(&req);
+    let view = View::of(&req);
     if path.starts_with("/.well-known/oauth-protected-resource") {
         return Ok(
             match protected_resource(&state, &base, sel_org.as_deref()).await {
@@ -2260,6 +2270,12 @@ async fn handle(
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "a write goes to main as it is now: drop the branch and snapshot (at)"}),
+            ));
+        }
         let writes = writes_for(
             &state,
             &via,
@@ -2316,6 +2332,25 @@ async fn handle(
             },
         });
     }
+    // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
+    let store = state.store.read().unwrap().clone();
+    let session = match crate::workspace::read_session(
+        &store,
+        &scope,
+        view.branch.as_deref(),
+        view.at.as_deref(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("refused {path}: {e:#}");
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": e.to_string()}),
+            ));
+        }
+    };
     if path == "/mcp" {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
@@ -2336,8 +2371,9 @@ async fn handle(
                 .key_use((&org, i), &key, &scope.to_string(), path, write);
             count_key_use(&state, &via, &org).await;
         }
+        let writes = if view.is_main() { writes } else { Writes::No };
         return Ok(
-            match mcp(&state, &scope, &who, (writes, &via), &body).await {
+            match mcp(&state, &session, &who, (writes, &via), &body).await {
                 Some(v) => reply(StatusCode::OK, v),
                 None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
             },
@@ -2393,26 +2429,28 @@ async fn handle(
                 json!({"scopes": scopes, "scope": scope.to_string()}),
             ));
         }
-        return Ok(match crate::browse::run(&store, &scope, &who, &req).await {
-            Ok(v) => reply(StatusCode::OK, v),
-            Err(e) if e.is::<crate::browse::NotFound>() => {
-                reply(StatusCode::NOT_FOUND, json!({"error": e.to_string()}))
-            }
-            Err(e) => match e.downcast_ref::<crate::browse::BadRequest>() {
-                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
-                None => {
-                    eprintln!("browse failed for {user}: {e:#}");
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "browse failed"}),
-                    )
+        return Ok(
+            match crate::browse::run(&store, &session, &who, &req).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) if e.is::<crate::browse::NotFound>() => {
+                    reply(StatusCode::NOT_FOUND, json!({"error": e.to_string()}))
                 }
+                Err(e) => match e.downcast_ref::<crate::browse::BadRequest>() {
+                    Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                    None => {
+                        eprintln!("browse failed for {user}: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "browse failed"}),
+                        )
+                    }
+                },
             },
-        });
+        );
     }
     let t0 = std::time::Instant::now();
     Ok(
-        match search_rows(&state, &scope, who.as_ref(), &body, &path).await {
+        match search_rows(&state, &session, who.as_ref(), &body, &path).await {
             Ok(v) => {
                 let mut r = reply(StatusCode::OK, v);
                 // server-side search time, for benchmarks that call through a tunnel
@@ -2507,6 +2545,43 @@ async fn any_scope(state: &State, named: &str) -> Result<Scope> {
         "no scope {scope} in this catalog"
     );
     Ok(scope)
+}
+
+/// What a request reads within its scope: a branch (`x-memstore-branch` or `?branch=`; main otherwise) and a
+/// workspace snapshot to pin it to (`x-memstore-at` or `?at=`).
+#[derive(Default)]
+struct View {
+    branch: Option<String>,
+    at: Option<String>,
+}
+
+impl View {
+    fn of(req: &Request<Incoming>) -> View {
+        let query: HashMap<&str, &str> = req
+            .uri()
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .collect();
+        let pick = |header: &str, param: &str| {
+            req.headers()
+                .get(header)
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| query.get(param).copied())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        View {
+            branch: pick("x-memstore-branch", "branch"),
+            at: pick("x-memstore-at", "at"),
+        }
+    }
+
+    /// Main as it is now: the only view writes go to.
+    fn is_main(&self) -> bool {
+        self.at.is_none() && self.branch.as_deref().is_none_or(|b| b == MAIN)
+    }
 }
 
 fn selection(req: &Request<Incoming>) -> (Option<String>, Option<String>) {
@@ -2680,16 +2755,67 @@ async fn select_scope(
     if !through_directory(state, via, org, team) {
         return Ok(state.scope.clone());
     }
+    let store = state.store.read().unwrap().clone();
+    if state.fixed() && state.workspaces {
+        return served_workspace(state, &store, org, team).await;
+    }
     anyhow::ensure!(
         !state.fixed(),
         "this server doesn't identify callers, so it serves {} only",
         state.scope
     );
-    let store = state.store.read().unwrap().clone();
     let dir = crate::people::directory::Directory::load(&store).await?;
     let scope = dir.resolve(who.user(), via, org, team)?;
+    if let Some(ws) = scope
+        .org_name()
+        .and_then(|o| crate::workspace::spec_of(&dir, o))
+    {
+        anyhow::ensure!(
+            !ws.expired(crate::now_micros()),
+            "workspace {} is past its time to live",
+            scope.org_name().unwrap_or_default()
+        );
+    }
     let new = !state.served.lock().unwrap().contains(&scope);
     if new {
+        store.ensure_scope(&scope).await?;
+        state.served.lock().unwrap().insert(scope.clone());
+    }
+    Ok(scope)
+}
+
+/// The workspace a request to a server that identifies no one selects (`--workspaces`): its own scope, or one
+/// of its teams'. Refused for an org that isn't a workspace, and for a workspace past its time to live.
+async fn served_workspace(
+    state: &State,
+    store: &Store,
+    org: Option<&str>,
+    team: Option<&str>,
+) -> Result<Scope> {
+    let Some(ws) = org else {
+        anyhow::bail!(
+            "select a workspace (x-memstore-org or ?org=): this server serves workspaces"
+        );
+    };
+    let dir = crate::people::directory::Directory::load(store).await?;
+    let Some(spec) = crate::workspace::spec_of(&dir, ws) else {
+        anyhow::bail!("no workspace {ws} on this server");
+    };
+    anyhow::ensure!(
+        !spec.expired(crate::now_micros()),
+        "workspace {ws} is past its time to live"
+    );
+    let scope = match team {
+        None => Scope::org(ws)?,
+        Some(t) => {
+            anyhow::ensure!(
+                dir.orgs[ws].teams.contains_key(t),
+                "no team {t} in workspace {ws}"
+            );
+            Scope::team(ws, t)?
+        }
+    };
+    if !state.served.lock().unwrap().contains(&scope) {
         store.ensure_scope(&scope).await?;
         state.served.lock().unwrap().insert(scope.clone());
     }
@@ -3118,7 +3244,7 @@ async fn count_key_use(state: &State, via: &SignIn, org: &str) {
 /// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
 async fn search_rows(
     state: &State,
-    scope: &Scope,
+    session: &Session,
     who: Option<&Principal>,
     body: &[u8],
     path: &str,
@@ -3153,8 +3279,7 @@ async fn search_rows(
                 Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
                 v => v.clone(),
             };
-            let session = store.pin(scope, MAIN).await?;
-            match query::run_json(&store, &session, who, &ir).await {
+            match query::run_json(&store, session, who, &ir).await {
                 Ok(v) => v,
                 // A mistake in the query goes back to the caller; anything else is logged.
                 Err(e) => match e.downcast_ref::<query::QueryError>() {
@@ -3169,9 +3294,9 @@ async fn search_rows(
             let at = r[arg + 1].as_i64().filter(|t| *t >= 0);
             let max = r[arg + 2].as_u64().unwrap_or(20_000).clamp(200, 100_000) as usize;
             if key.is_empty() || key.ends_with('/') {
-                json!(store.documents(scope, who, key, at).await?)
+                json!(session.documents(who, key, at))
             } else {
-                match store.document(scope, who, key, at).await? {
+                match session.document(&store, who, key, at).await? {
                     Some((id, t, body)) => json!({
                         "document": key,
                         "episode_id": id,
@@ -3184,8 +3309,8 @@ async fn search_rows(
         } else if path == "/episode" {
             let eid = r[arg].as_str().unwrap_or_default();
             let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
-            store
-                .episode_body(scope, who, eid)
+            session
+                .episode_body(&store, who, eid)
                 .await?
                 .map(|b| {
                     json!(excerpt(
@@ -3206,7 +3331,7 @@ async fn search_rows(
             };
             // optional: also return each fact's best-matching source passage, this many chars
             let snippet_chars = r[arg + 3].as_u64().unwrap_or(0).min(4000) as usize;
-            json!(facts(scope, &store, who, query, k, valid_at, snippet_chars).await?)
+            json!(facts(session, &store, who, query, k, valid_at, snippet_chars).await?)
         };
         out.push(if bigquery {
             result
@@ -3225,7 +3350,7 @@ async fn search_rows(
 /// Top-`k` facts for `query` valid at `valid_at` (None = any time), each with its source
 /// episode's best-matching `snippet_chars` passage for up to SNIPPET_EPISODES distinct episodes.
 async fn facts(
-    scope: &Scope,
+    session: &Session,
     store: &Store,
     who: &Principal,
     query: &str,
@@ -3233,7 +3358,16 @@ async fn facts(
     valid_at: Option<i64>,
     snippet_chars: usize,
 ) -> Result<Vec<Value>> {
-    let found = search::search(store, scope, MAIN, who, query, k, valid_at).await?;
+    // Newer facts rank a little higher, as of `valid_at` when it is a time, else as of the session's time.
+    let rank = search::Rank {
+        as_of: Some(
+            valid_at
+                .filter(|&t| t < i64::MAX)
+                .unwrap_or_else(|| session.now()),
+        ),
+        diverse: false,
+    };
+    let found = session.search(store, who, query, k, valid_at, rank).await?;
     let mut snippets: HashMap<String, Option<String>> = HashMap::new();
     let mut hits = Vec::with_capacity(found.len());
     for h in &found {
@@ -3247,7 +3381,7 @@ async fn facts(
         {
             if !snippets.contains_key(src) && snippets.len() < SNIPPET_EPISODES {
                 // the reader's own access applies: an episode they can't see gives no text
-                let body = store.episode_body(scope, who, src).await?;
+                let body = session.episode_body(store, who, src).await?;
                 let text =
                     body.map(|b| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
                 snippets.insert(src.clone(), text);
@@ -3304,11 +3438,12 @@ enum Writes {
 /// `via` says whether this caller may write (a reader key may not) and read (an ingest key may not).
 async fn mcp(
     state: &State,
-    scope: &Scope,
+    session: &Session,
     who: &Principal,
     (writes, via): (Writes, &SignIn),
     body: &[u8],
 ) -> Option<Value> {
+    let scope = session.scope();
     let (may_read, may_write) = (via.may_read(), via.may_write());
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
@@ -3347,10 +3482,8 @@ async fn mcp(
         }
         "ping" => ok(json!({})),
         "tools/list" => {
-            let store = state.store.read().unwrap().clone();
             let mut tools = if may_read {
-                let schema = store.schema(scope, MAIN).await.ok().flatten();
-                tools(schema.as_deref())
+                tools(session.schema().as_deref())
             } else {
                 json!([])
             };
@@ -3380,21 +3513,23 @@ async fn mcp(
                 "search_memory" => {
                     let k = args["k"].as_u64().unwrap_or(10).min(50) as usize;
                     let query = args["query"].as_str().unwrap_or_default();
-                    facts(scope, &store, who, query, k, Some(i64::MAX), 0)
+                    facts(session, &store, who, query, k, Some(i64::MAX), 0)
                         .await
                         .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
-                    Some(key) => document_text(scope, &store, who, key, args["as_of"].as_str()).await,
+                    Some(key) => {
+                        document_text(session, &store, who, key, args["as_of"].as_str()).await
+                    }
                     None => {
                         let eid = args["episode_id"].as_str().unwrap_or_default();
-                        store.episode_body(scope, who, eid).await.map(|b| match b {
+                        session.episode_body(&store, who, eid).await.map(|b| match b {
                             Some(b) => String::from_utf8_lossy(&b).into_owned(),
                             None => "no such episode (or not visible)".into(),
                         })
                     }
                 },
-                "query_memory" => run_query(scope, &store, who, &args["query"]).await,
+                "query_memory" => run_query(session, &store, who, &args["query"]).await,
                 "get_entity" => {
                     let mut ir = json!({"id": args["id"], "include": ["evidence"]});
                     if args["select"].is_array() {
@@ -3403,7 +3538,7 @@ async fn mcp(
                     if let Some(t) = args["as_of"].as_str() {
                         ir["time"] = json!({"as_of": t});
                     }
-                    run_query(scope, &store, who, &ir).await
+                    run_query(session, &store, who, &ir).await
                 }
                 "remember_memory" if !may_write => Err(ToolError(format!(
                     "{} only reads: it is a reader key (a writer or ingest key may write to {scope})",
@@ -3414,7 +3549,7 @@ async fn mcp(
                 "remember_memory" if writes == Writes::Scope => {
                     remember_here(state, &store, scope, who, args).await
                 }
-                "ask_memory" if answer_model().is_some() => ask(scope, &store, who, args).await,
+                "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 _ => return err(-32602, "unknown tool"),
             };
             match result {
@@ -3434,9 +3569,13 @@ async fn mcp(
 }
 
 /// A query's answer as pretty JSON; a mistake in the query is shown to the caller.
-async fn run_query(scope: &Scope, store: &Store, who: &Principal, ir: &Value) -> Result<String> {
-    let session = store.pin(scope, MAIN).await?;
-    match query::run_json(store, &session, who, ir).await {
+async fn run_query(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    ir: &Value,
+) -> Result<String> {
+    match query::run_json(store, session, who, ir).await {
         Ok(v) => Ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
         Err(e) => match e.downcast_ref::<query::QueryError>() {
             Some(q) => Err(ToolError(q.0.clone()).into()),
@@ -3627,7 +3766,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
 /// `get_episode` with a document key: its version as of `as_of` (a date is the end of that day), or
 /// the keys under it when it ends in "/"; a key with no version visible then names its neighbours.
 async fn document_text(
-    scope: &Scope,
+    session: &Session,
     store: &Store,
     who: &Principal,
     key: &str,
@@ -3646,14 +3785,14 @@ async fn document_text(
         ),
     };
     if key.ends_with('/') {
-        let keys = store.documents(scope, who, key, at).await?;
+        let keys = session.documents(who, key, at);
         return Ok(if keys.is_empty() {
             format!("no documents under {key}")
         } else {
             keys.join("\n")
         });
     }
-    if let Some((_, t, body)) = store.document(scope, who, key, at).await? {
+    if let Some((_, t, body)) = session.document(store, who, key, at).await? {
         let day = chrono::DateTime::from_timestamp_micros(t)
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
@@ -3663,14 +3802,11 @@ async fn document_text(
         ));
     }
     let dir = key.rsplit_once('/').map_or("", |(d, _)| d);
-    let near = store
-        .documents(
-            scope,
-            who,
-            &format!("{dir}{}", if dir.is_empty() { "" } else { "/" }),
-            at,
-        )
-        .await?;
+    let near = session.documents(
+        who,
+        &format!("{dir}{}", if dir.is_empty() { "" } else { "/" }),
+        at,
+    );
     Ok(format!(
         "no document {key}{}",
         if near.is_empty() {
@@ -3852,12 +3988,12 @@ fn remember_acl(
 }
 
 /// `ask_memory`: the SQL `ask` (deploy/gcp/sql/ask.sql) as the caller, answered by Gemini.
-async fn ask(scope: &Scope, store: &Store, who: &Principal, args: &Value) -> Result<String> {
+async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) -> Result<String> {
     let q = args["question"].as_str().unwrap_or_default();
     if q.trim().is_empty() {
         return Err(ToolError("question is required".into()).into());
     }
-    let hits = facts(scope, store, who, q, 15, Some(i64::MAX), 0).await?;
+    let hits = facts(session, store, who, q, 15, Some(i64::MAX), 0).await?;
     let mut sources = String::new();
     if args["use_sources"].as_bool().unwrap_or(true) {
         let mut seen = Vec::new();
@@ -3871,7 +4007,7 @@ async fn ask(scope: &Scope, store: &Store, who: &Principal, args: &Value) -> Res
                 if seen.len() < 5 && !seen.contains(&e) {
                     seen.push(e);
                     // the caller's own access applies: an episode they can't see gives no text
-                    if let Some(b) = store.episode_body(scope, who, e).await? {
+                    if let Some(b) = session.episode_body(store, who, e).await? {
                         let text = excerpt(&String::from_utf8_lossy(&b), h["quote"].as_str(), 4000);
                         sources
                             .push_str(&format!("[episode {}]\n{text}\n\n", &e[..e.len().min(12)]));

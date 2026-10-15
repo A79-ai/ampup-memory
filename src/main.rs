@@ -89,6 +89,12 @@ enum Cmd {
         episodes_per_commit: usize,
         /// Load only this scope, or `questions` for the scopes the gold questions use
         only: Option<String>,
+        /// Into this workspace: the corpus's `org` scope becomes the workspace's, `team:<t>` its team `t`
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Commit on this branch (it must exist) instead of main
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
     },
     /// Answer a corpus's gold questions through the fact-key API
     Eval {
@@ -131,6 +137,10 @@ enum Cmd {
         /// (default ~/.memstore), one caller, MCP at /mcp, bound to 127.0.0.1
         #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "~/.memstore")]
         local: Option<String>,
+        /// Also serve every workspace side by side, each selected with x-memstore-org or ?org= (also
+        /// MEMSTORE_SERVE_WORKSPACES=1)
+        #[arg(long)]
+        workspaces: bool,
     },
     /// Expire all but the last `keep` Iceberg snapshots of a scope's tables
     Maintain {
@@ -168,6 +178,9 @@ enum Cmd {
     /// Engine checks (spec M7)
     #[command(subcommand)]
     Check(CheckCmd),
+    /// Workspaces: isolated, disposable memories, served side by side and read pinned to a snapshot
+    #[command(subcommand)]
+    Workspace(WorkspaceCmd),
     #[command(flatten)]
     People(memstore::people::cli::PeopleCmd),
 }
@@ -192,6 +205,50 @@ enum SchemaCmd {
         #[arg(long)]
         breaking: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCmd {
+    /// A new workspace: an org of its own, with its scope's tables, its schema (if given) and its limits
+    Create {
+        ws: String,
+        /// A built-in schema's name or a JSON file, committed on main
+        #[arg(long)]
+        schema: Option<String>,
+        /// Delete it with `workspace gc` after this long (30m, 12h, 7d); it isn't served after it
+        #[arg(long)]
+        ttl: Option<String>,
+        #[arg(long)]
+        max_episodes: Option<u64>,
+        #[arg(long)]
+        max_facts: Option<u64>,
+        #[arg(long)]
+        max_index_bytes: Option<u64>,
+    },
+    /// Every workspace
+    List,
+    /// A workspace's scopes, branches, row counts, index and snapshots
+    Show { ws: String },
+    /// A branch of the workspace from main as it is now (an arm that shares main's sources)
+    Branch { ws: String, branch: String },
+    /// Record the heads of every scope and branch; prints the snapshot id reads pin to (at=)
+    Snapshot {
+        ws: String,
+        #[arg(long)]
+        label: Option<String>,
+        /// The branch reads pinned to this snapshot read unless they name another
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
+    },
+    /// Delete a workspace for good: its tables, ledger rows, search indexes and snapshots
+    Delete {
+        ws: String,
+        /// Repeat the name
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Delete every workspace past its time to live
+    Gc,
 }
 
 #[derive(Subcommand)]
@@ -304,6 +361,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             port,
             groups,
             local: Some(dir),
+            ..
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
             return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
@@ -488,13 +546,23 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             port,
             groups,
             local,
+            workspaces,
         } => {
             let groups = groups.map_or(vec![], |g| memstore::split_list(&g));
             anyhow::ensure!(
                 local.is_none(),
                 "--local is served before a catalog is opened"
             );
-            memstore::server::serve(port, Scope::parse(&scope)?, groups).await?;
+            memstore::server::serve_with(
+                port,
+                Scope::parse(&scope)?,
+                groups,
+                memstore::server::Options {
+                    workspaces,
+                    ..Default::default()
+                },
+            )
+            .await?;
         }
         Cmd::SearchBatch { input, output } => search_batch(&store, &input, &output).await?,
         Cmd::Search { scope, user, text } => {
@@ -550,12 +618,26 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             dir,
             episodes_per_commit,
             only,
+            workspace,
+            branch,
         } => {
+            if let Some(ws) = &workspace {
+                memstore::workspace::get(&store, ws).await?;
+            }
             println!(
                 "{}",
-                corpus::load(&store, &dir, episodes_per_commit, only.as_deref()).await?
+                corpus::load_into(
+                    &store,
+                    &dir,
+                    episodes_per_commit,
+                    only.as_deref(),
+                    workspace.as_deref(),
+                    &branch
+                )
+                .await?
             );
         }
+        Cmd::Workspace(w) => workspace(&store, w).await?,
         Cmd::Eval { dir, scope, warm } => {
             let scope = scope.as_deref().filter(|s| *s != "all");
             if warm {
@@ -575,6 +657,80 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Dataset(_)
         | Cmd::Schema(SchemaCmd::List) => {
             unreachable!("handled before the catalog")
+        }
+    }
+    Ok(())
+}
+
+async fn workspace(store: &Store, w: WorkspaceCmd) -> Result<()> {
+    use memstore::workspace as ws;
+    let owner = memstore::people::cli::owner();
+    let pretty = |v: &serde_json::Value| serde_json::to_string_pretty(v).unwrap_or_default();
+    match w {
+        WorkspaceCmd::Create {
+            ws: name,
+            schema,
+            ttl,
+            max_episodes,
+            max_facts,
+            max_index_bytes,
+        } => {
+            let loaded = match &schema {
+                Some(s) => Some(memstore::query::schema::Schema::load(s)?),
+                None => None,
+            };
+            let expires_at = match ttl {
+                Some(t) => Some(
+                    chrono::Utc::now().timestamp_micros() + ws::parse_ttl(&t)?.as_micros() as i64,
+                ),
+                None => None,
+            };
+            let spec = ws::Spec {
+                schema,
+                expires_at,
+                limits: ws::Limits {
+                    max_episodes,
+                    max_facts,
+                    max_index_bytes,
+                },
+            };
+            println!(
+                "{}",
+                pretty(&ws::create(store, &owner, &name, spec, loaded.as_ref()).await?)
+            );
+        }
+        WorkspaceCmd::List => {
+            for w in ws::list(store).await? {
+                println!("{w}");
+            }
+        }
+        WorkspaceCmd::Show { ws: name } => println!("{}", pretty(&ws::show(store, &name).await?)),
+        WorkspaceCmd::Branch { ws: name, branch } => {
+            ws::branch(store, &owner.user, &name, &branch).await?;
+            println!("{name}: branch {branch} from main");
+        }
+        WorkspaceCmd::Snapshot {
+            ws: name,
+            label,
+            branch,
+        } => {
+            let s = ws::snapshot(store, &owner.user, &name, &branch, label.as_deref()).await?;
+            println!("{}", s.id);
+        }
+        WorkspaceCmd::Delete { ws: name, confirm } => {
+            println!(
+                "{}",
+                ws::delete(store, &owner, &name, confirm.as_deref()).await?
+            );
+        }
+        WorkspaceCmd::Gc => {
+            let gone = ws::gc(store, &owner).await?;
+            if gone.is_empty() {
+                println!("no workspace is past its time to live");
+            }
+            for g in gone {
+                println!("{g}");
+            }
         }
     }
     Ok(())
