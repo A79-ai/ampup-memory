@@ -97,11 +97,55 @@ pub(crate) const VEC_INDEX_ROWS: usize = 20_000;
 pub(crate) const NPROBES: usize = 512;
 /// Most unindexed facts one search embeds (see `search_with`).
 pub(crate) const TAIL_EMBED_MAX: usize = 500;
-/// Vectors of unindexed facts by text, so repeated searches don't re-embed the same tail.
-/// Cleared when it passes TAIL_CACHE_MAX entries (about 1.5 KB each).
+/// Vectors of unindexed facts and passages by text, so repeated searches don't re-embed the same
+/// tail. Cleared when it passes TAIL_CACHE_MAX entries (about 1.5 KB each).
 static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
     std::sync::LazyLock::new(Default::default);
 const TAIL_CACHE_MAX: usize = 50_000;
+/// Held by the search embedding tail text the cache lacks, so searches that arrive meanwhile wait
+/// for its vectors instead of each embedding the same text.
+static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Unit-length embeddings of unindexed text (`texts`, in order): from the tail cache, embedding
+/// only what it lacks, once however many searches ask at the same time.
+pub(crate) async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    // What's cached now, copied: a search may clear the cache while another embeds.
+    let cached = |texts: &[String]| -> (HashMap<String, Vec<f32>>, Vec<String>) {
+        let cache = TAIL_CACHE.lock().unwrap();
+        let have: HashMap<String, Vec<f32>> = texts
+            .iter()
+            .filter_map(|t| cache.get(t).map(|v| (t.clone(), v.clone())))
+            .collect();
+        let missing = texts
+            .iter()
+            .filter(|t| !have.contains_key(*t))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        (have, missing)
+    };
+    let (mut have, missing) = cached(texts);
+    if !missing.is_empty() {
+        let _turn = TAIL_EMBEDDING.lock().await;
+        // The search ahead may have just embedded them.
+        let (now, missing) = cached(texts);
+        have = now;
+        let fresh: HashMap<String, Vec<f32>> = missing
+            .iter()
+            .cloned()
+            .zip(embed(missing.clone()).await?)
+            .collect();
+        let mut cache = TAIL_CACHE.lock().unwrap();
+        if cache.len() + fresh.len() > TAIL_CACHE_MAX {
+            cache.clear();
+        }
+        cache.extend(fresh.iter().map(|(t, v)| (t.clone(), v.clone())));
+        have.extend(fresh);
+    }
+    Ok(texts.iter().map(|t| have[t].clone()).collect())
+}
 
 /// The unit-length embedding of one text.
 pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
@@ -1236,38 +1280,7 @@ pub(crate) async fn search_with(
             .iter()
             .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
             .collect();
-        // Copy what's cached now: another search may clear the cache while this one embeds.
-        let mut have: HashMap<String, Vec<f32>> = HashMap::new();
-        let missing: Vec<String> = {
-            let cache = TAIL_CACHE.lock().unwrap();
-            for t in &texts {
-                if let Some(v) = cache.get(t) {
-                    have.insert(t.clone(), v.clone());
-                }
-            }
-            texts
-                .iter()
-                .filter(|t| !have.contains_key(*t))
-                .cloned()
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect()
-        };
-        let fresh: HashMap<String, Vec<f32>> = missing
-            .iter()
-            .cloned()
-            .zip(embed(missing.clone()).await?)
-            .collect();
-        let mut cache = TAIL_CACHE.lock().unwrap();
-        let out: Vec<Vec<f32>> = texts
-            .iter()
-            .map(|t| fresh.get(t).or_else(|| have.get(t)).unwrap().clone())
-            .collect();
-        if cache.len() + fresh.len() > TAIL_CACHE_MAX {
-            cache.clear();
-        }
-        cache.extend(fresh);
-        Some(out)
+        Some(embed_tail(&texts).await?)
     } else {
         None
     };

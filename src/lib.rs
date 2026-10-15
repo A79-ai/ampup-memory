@@ -531,14 +531,34 @@ struct CacheEntry {
     files: HashMap<String, Arc<Vec<RecordBatch>>>,
 }
 
-/// Never serve rows older than this without blocking on a refresh, even if background
-/// refreshes keep failing.
-const HARD_STALENESS: Duration = Duration::from_secs(60);
-
 #[derive(Default)]
 struct Cache {
     entries: Mutex<HashMap<String, CacheEntry>>,
     refreshing: Mutex<HashSet<String>>,
+    /// Per table: held by the reader doing a blocking refresh, so readers that arrive meanwhile wait for
+    /// its rows instead of each asking the catalog.
+    loading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Cache {
+    fn loading(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.loading
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+/// A duration in milliseconds from the environment, or `default`.
+fn env_millis(name: &str, default: u64) -> Duration {
+    Duration::from_millis(
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default),
+    )
 }
 
 impl CacheEntry {
@@ -1044,6 +1064,9 @@ pub struct Store {
     catalog: Arc<dyn Catalog>,
     cache: Arc<Cache>,
     max_staleness: Duration,
+    /// Never serve cached rows or plans older than this without blocking on a refresh, even if
+    /// background refreshes keep failing (`MEMSTORE_HARD_STALENESS_MS`, default 60000).
+    hard_staleness: Duration,
     /// Per scope: facts table metadata and its planned data files, for at most the staleness
     /// window, so key lookups don't reload the catalog each time.
     plans: Arc<Mutex<HashMap<String, Plan>>>,
@@ -1051,12 +1074,12 @@ pub struct Store {
     /// be cached after it (read-your-writes for lookups).
     plan_generation: Arc<Mutex<HashMap<String, u64>>>,
     /// Per scope: decoded facts data files not covered by the search index, by file key.
-    tail: Mutex<HashMap<String, DecodedFiles>>,
-    vis: Mutex<HashMap<(String, String), CachedVis>>,
+    tail: Arc<Mutex<HashMap<String, DecodedFiles>>>,
+    vis: Arc<Mutex<HashMap<(String, String), CachedVis>>>,
     /// Per side table (`<ns>.<name>`: schemas, closures): when it was last found missing (a scope
     /// created before the table existed, not yet evolved by `ensure_scope`), so reads don't ask
     /// the catalog every time.
-    no_side_table: Mutex<HashMap<String, Instant>>,
+    no_side_table: Arc<Mutex<HashMap<String, Instant>>>,
     clock_offset_us: i64,
     index_base: String,
     group: Mutex<Group>,
@@ -1098,22 +1121,20 @@ fn snapshot_every() -> u64 {
 }
 
 impl Store {
-    /// Reads may be up to `MEMSTORE_MAX_STALENESS_MS` (default 1000) behind other writers;
-    /// this store's own writes are always visible to its next read.
+    /// Reads may be up to `MEMSTORE_MAX_STALENESS_MS` (default 1000) behind other writers, and
+    /// block on the catalog rather than serve rows older than `MEMSTORE_HARD_STALENESS_MS`
+    /// (default 60000); this store's own writes are always visible to its next read.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
-        let ms = std::env::var("MEMSTORE_MAX_STALENESS_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1000);
         Store {
             catalog,
             cache: Arc::default(),
-            max_staleness: Duration::from_millis(ms),
+            max_staleness: env_millis("MEMSTORE_MAX_STALENESS_MS", 1000),
+            hard_staleness: env_millis("MEMSTORE_HARD_STALENESS_MS", 60_000),
             plans: Arc::default(),
             plan_generation: Arc::default(),
-            tail: Mutex::default(),
-            vis: Mutex::default(),
-            no_side_table: Mutex::default(),
+            tail: Arc::default(),
+            vis: Arc::default(),
+            no_side_table: Arc::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
             group: Mutex::default(),
@@ -1128,36 +1149,105 @@ impl Store {
         self
     }
 
+    /// This store, reading through `other`'s caches (table rows, fact plans, decoded files,
+    /// visibility): for a store that replaces `other` on a fresh catalog connection, so the switch
+    /// doesn't send every read back to the catalog. Cached tables are reloaded through this store's
+    /// catalog as they pass the staleness window, as always.
+    pub fn sharing_caches(mut self, other: &Store) -> Self {
+        self.cache = other.cache.clone();
+        self.plans = other.plans.clone();
+        self.plan_generation = other.plan_generation.clone();
+        self.tail = other.tail.clone();
+        self.vis = other.vis.clone();
+        self.no_side_table = other.no_side_table.clone();
+        self
+    }
+
+    /// Reload every cached table and fact plan through this store's catalog, one at a time, while
+    /// reads keep getting the cached copies: after [`Store::sharing_caches`], so what is cached
+    /// carries this catalog's storage credentials however long the staleness limits are.
+    pub async fn rewarm(&self) {
+        let keys: Vec<String> = self.cache.entries.lock().unwrap().keys().cloned().collect();
+        for key in keys {
+            let Some((ns, name)) = key.rsplit_once('.') else {
+                continue;
+            };
+            if !self.cache.refreshing.lock().unwrap().insert(key.clone()) {
+                continue;
+            }
+            if let Err(e) = refresh(&*self.catalog, &self.cache, ns, name).await {
+                eprintln!("memstore: reloading {key} failed (serving the cached copy): {e:#}");
+            }
+            self.cache.refreshing.lock().unwrap().remove(&key);
+        }
+        let planned: Vec<String> = self.plans.lock().unwrap().keys().cloned().collect();
+        for ns in planned {
+            let started = self.plan_generation.lock().unwrap().get(&ns).copied();
+            match load_plan(&*self.catalog, &ns).await {
+                // Not over a plan our own write made stale meanwhile.
+                Ok((t, tasks))
+                    if self.plan_generation.lock().unwrap().get(&ns).copied() == started =>
+                {
+                    self.plans
+                        .lock()
+                        .unwrap()
+                        .insert(ns, (Instant::now(), t, tasks));
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("memstore: reloading the plan of {ns} failed: {e:#}"),
+            }
+        }
+    }
+
     /// Current rows of a table. Served from memory; once older than the staleness window a
     /// background refresh is started and the cached rows are still returned. A read blocks on
     /// the catalog only on a cold cache, after this store's own write (read-your-writes), or
-    /// when the cache is older than `HARD_STALENESS`.
+    /// when the cache is older than the hard staleness limit. Readers blocked on one table share
+    /// one load.
     async fn rows(&self, ns: &str, name: &str) -> Result<Snapshot> {
         let key = format!("{ns}.{name}");
-        let prev = self.cache.entries.lock().unwrap().get(&key).cloned();
-        if let Some(p) = prev
-            && let Some(at) = p.fetched
-            && at.elapsed() < HARD_STALENESS
-        {
-            if at.elapsed() >= self.max_staleness
-                && self.cache.refreshing.lock().unwrap().insert(key.clone())
-            {
-                let (catalog, cache) = (self.catalog.clone(), self.cache.clone());
-                let (ns, name) = (ns.to_string(), name.to_string());
-                tokio::spawn(async move {
-                    if let Err(e) = refresh(&*catalog, &cache, &ns, &name).await {
-                        eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
-                    }
-                    cache
-                        .refreshing
-                        .lock()
-                        .unwrap()
-                        .remove(&format!("{ns}.{name}"));
-                });
-            }
-            return Ok(p.snap);
+        if let Some(snap) = self.cached_rows(ns, name, &key) {
+            return Ok(snap);
+        }
+        let loading = self.cache.loading(&key);
+        let _turn = loading.lock().await;
+        // The reader ahead may have just loaded it.
+        if let Some(snap) = self.cached_rows(ns, name, &key) {
+            return Ok(snap);
         }
         refresh(&*self.catalog, &self.cache, ns, name).await
+    }
+
+    /// A table's cached rows, if fresh enough to serve without blocking; past the staleness window
+    /// this also starts a background refresh.
+    fn cached_rows(&self, ns: &str, name: &str, key: &str) -> Option<Snapshot> {
+        let p = self.cache.entries.lock().unwrap().get(key).cloned()?;
+        let at = p.fetched?;
+        if at.elapsed() >= self.hard_staleness {
+            return None;
+        }
+        if at.elapsed() >= self.max_staleness
+            && self
+                .cache
+                .refreshing
+                .lock()
+                .unwrap()
+                .insert(key.to_string())
+        {
+            let (catalog, cache) = (self.catalog.clone(), self.cache.clone());
+            let (ns, name) = (ns.to_string(), name.to_string());
+            tokio::spawn(async move {
+                if let Err(e) = refresh(&*catalog, &cache, &ns, &name).await {
+                    eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
+                }
+                cache
+                    .refreshing
+                    .lock()
+                    .unwrap()
+                    .remove(&format!("{ns}.{name}"));
+            });
+        }
+        Some(p.snap)
     }
 
     pub(crate) fn max_staleness(&self) -> Duration {
@@ -2230,7 +2320,7 @@ impl Store {
             .get(&format!("{ns}.{name}"))
             .cloned();
         match cached {
-            Some(e) if e.snap_age() < HARD_STALENESS => Ok(e.snap.table),
+            Some(e) if e.snap_age() < self.hard_staleness => Ok(e.snap.table),
             _ => self.table(ns, name).await,
         }
     }
@@ -3274,10 +3364,10 @@ impl Store {
         let ns = scope.namespace();
         // Same policy as `rows`: serve the cached plan and refresh it in the background once
         // older than the staleness window; block only when cold, after an own write (the entry
-        // is removed), or past HARD_STALENESS.
+        // is removed), or past the hard staleness limit.
         let planned = self.plans.lock().unwrap().get(&ns).cloned();
         let (table, tasks) = match planned {
-            Some((at, table, tasks)) if at.elapsed() < HARD_STALENESS => {
+            Some((at, table, tasks)) if at.elapsed() < self.hard_staleness => {
                 if at.elapsed() >= self.max_staleness
                     && self
                         .cache

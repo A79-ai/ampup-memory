@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -24,8 +24,14 @@ use crate::{audit, auth, metrics};
 
 pub mod ratelimit;
 
-/// Rebuild the catalog this often: inside SPCS its session token rotates.
-const REFRESH: Duration = Duration::from_secs(300);
+/// Rebuild the catalog this often (`MEMSTORE_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
+/// token rotates, and catalog and storage tokens expire after about an hour.
+fn catalog_refresh() -> Duration {
+    std::env::var("MEMSTORE_CATALOG_REFRESH_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(300), Duration::from_secs)
+}
 const SNIPPET_EPISODES: usize = 8;
 const MAX_BODY: usize = 1 << 20;
 /// `/ingest` carries record bodies, so it takes more per request than the query routes.
@@ -486,12 +492,13 @@ pub async fn serve_with(
             }
         });
     }
+    let every = catalog_refresh();
     tokio::spawn(async move {
         loop {
             if let Err(e) = refresh(&bg).await {
                 eprintln!("refresh failed (serving the previous store): {e:#}");
             }
-            tokio::time::sleep(REFRESH).await;
+            tokio::time::sleep(every).await;
         }
     });
     // Loopback unless told otherwise: the caller identity header is only trustworthy behind
@@ -604,22 +611,51 @@ async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Res
             ""
         }
     );
+    let slow = Duration::from_millis(
+        std::env::var("MEMSTORE_SLOW_REQUEST_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000),
+    );
     loop {
-        let (conn, _) = listener.accept().await?;
+        // A client that gave up before we accepted, or no file descriptors left for a moment: keep
+        // serving everyone else.
+        let conn = match listener.accept().await {
+            Ok((conn, _)) => conn,
+            Err(e) => {
+                eprintln!("accept failed (still listening): {e}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+        };
         let state = state.clone();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let state = state.clone();
                 async move {
-                    // Counted by route template and status: never the caller's own path.
+                    // Counted and timed by route template and status: never the caller's own path.
                     let route = audit::route(req.uri().path());
+                    let started = Instant::now();
                     let r = handle(state.clone(), req, internal).await;
+                    let took = started.elapsed();
+                    state
+                        .metrics
+                        .request_seconds
+                        .with_label_values(&[route])
+                        .observe(took.as_secs_f64());
                     if let Ok(r) = &r {
                         state
                             .metrics
                             .requests
                             .with_label_values(&[route, r.status().as_str()])
                             .inc();
+                        if took >= slow {
+                            eprintln!(
+                                "slow request: {route} {} in {} ms",
+                                r.status().as_u16(),
+                                took.as_millis()
+                            );
+                        }
                     }
                     r
                 }
@@ -1869,8 +1905,10 @@ async fn refresh(state: &State) -> Result<()> {
         }
     }
     // A fresh catalog (and with it fresh catalog and storage tokens, which expire after about an
-    // hour) goes in at once, every refresh. The index update follows in the background, one at a
-    // time: a long first build must not hold back the credentials.
+    // hour) goes in at once, every refresh. It reads through the previous store's caches, so searches
+    // don't all go back to the catalog when it does; cached tables are reloaded through the fresh
+    // catalog as they age past the staleness window. The index update follows in the background, one
+    // at a time: a long first build must not hold back the credentials.
     let previous = state.store.read().unwrap().clone();
     let store = Arc::new(
         Store::new(match &state.catalog {
@@ -1878,10 +1916,13 @@ async fn refresh(state: &State) -> Result<()> {
             None => platform::catalog_from_env().await?,
         })
         .sharing_directory(&previous)
+        .sharing_caches(&previous)
         // The index stays where serving started it (`Options::index_base`), not the default location.
         .with_index_base(previous.index_base()),
     );
     *state.store.write().unwrap() = store.clone();
+    let rewarm = store.clone();
+    tokio::spawn(async move { rewarm.rewarm().await });
     static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let mut scopes = vec![state.scope.clone()];
