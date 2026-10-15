@@ -212,6 +212,8 @@ enum SchemaCmd {
         #[arg(long)]
         breaking: bool,
     },
+    /// Check a schema (a built-in name or a JSON file) without a catalog; prints its summary
+    Check { schema: String },
 }
 
 #[derive(clap::Args)]
@@ -257,6 +259,13 @@ enum IndexCmd {
 
 #[derive(Subcommand)]
 enum GoalCmd {
+    /// Check a goal file without a catalog: against a schema (a built-in name or a JSON file), or an
+    /// untyped scope; prints what its slice adds and the schema its writer would extract with
+    Check {
+        file: String,
+        #[arg(long)]
+        schema: Option<String>,
+    },
     /// Write a goal (a JSON file) as the next version of goals/<id>: new, changed, or approved
     Set {
         scope: String,
@@ -491,6 +500,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 );
             }
             return Ok(());
+        }
+        Cmd::Schema(SchemaCmd::Check { schema }) => {
+            println!(
+                "{}",
+                memstore::query::schema::Schema::load(schema)?.summary()
+            );
+            return Ok(());
+        }
+        Cmd::Goal(GoalCmd::Check { file, schema }) => {
+            return goal_check(file, schema.as_deref());
         }
         Cmd::Dataset(d) => return dataset(d).await,
         _ => {}
@@ -767,10 +786,59 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
-        | Cmd::Schema(SchemaCmd::List) => {
+        | Cmd::Schema(SchemaCmd::List)
+        | Cmd::Schema(SchemaCmd::Check { .. })
+        | Cmd::Goal(GoalCmd::Check { .. }) => {
             unreachable!("handled before the catalog")
         }
     }
+    Ok(())
+}
+
+/// `goal check`: what a goal's slice adds to `schema`, and the schema its writer would extract with.
+fn goal_check(file: &str, schema: Option<&str>) -> Result<()> {
+    use memstore::query::schema::Schema;
+    let g = memstore::goal::Goal::load(file)?;
+    let base = schema.map(Schema::load).transpose()?;
+    let Some(merged) = g.effective_schema(base.as_ref())? else {
+        println!(
+            "goal {} ({:?}) fits an untyped scope: its slice adds no types",
+            g.id, g.status
+        );
+        return Ok(());
+    };
+    let (types, preds) = match &base {
+        Some(b) => {
+            merged
+                .types
+                .iter()
+                .fold((0, 0), |(t, p), (name, def)| match b.types.get(name) {
+                    None => (t + 1, p),
+                    Some(old) => (
+                        t,
+                        p + def
+                            .predicates
+                            .keys()
+                            .filter(|k| !old.predicates.contains_key(*k))
+                            .count(),
+                    ),
+                })
+        }
+        None => (merged.types.len(), 0),
+    };
+    let metrics = merged.metrics.len() - base.as_ref().map_or(0, |b| b.metrics.len());
+    println!(
+        "goal {} ({:?}) fits {}: adds {types} types, {preds} predicates to existing types, {metrics} metrics, {} guidance lines\n\n{}",
+        g.id,
+        g.status,
+        base.as_ref()
+            .map_or("an untyped scope".to_string(), |b| format!(
+                "schema {} v{}",
+                b.name, b.version
+            )),
+        g.schema.guidance.len(),
+        merged.summary()
+    );
     Ok(())
 }
 
@@ -821,6 +889,7 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
                 }
             }
         }
+        GoalCmd::Check { .. } => unreachable!("handled before the catalog"),
         GoalCmd::Close { scope, id, branch } => {
             let s = goal::close(store, &Scope::parse(&scope)?, &branch, &actor, &id).await?;
             println!(
