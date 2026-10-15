@@ -6,10 +6,13 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --test --experimental-strip-types --disable-warning=ExperimentalWarning src/lib/*.test.ts"
   },
   "dependencies": {
+    "jose": "^6.2.12",
     "next": "16.4.1",
+    "next-auth": "^4.24.15",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "server-only": "^0.0.1"

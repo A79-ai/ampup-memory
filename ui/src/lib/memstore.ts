@@ -1,10 +1,29 @@
 import "server-only";
 
+import { idToken } from "./auth";
+import { gatewayCall, viaGateway } from "./gateway";
 import { baseUrl, forget, validNamespace } from "./gke";
 
-// The memstores this UI reads: the GKE dev loop's, one per `memstore-*` namespace (see ./gke.ts), called
-// only from route handlers. The browser never talks to memstore, so memstore needs no CORS and the
-// port-forwards stay on this machine.
+// The memstores this UI reads, called only from route handlers (the browser never talks to memstore, so
+// memstore needs no CORS):
+// - hosted (e.g. on Vercel), as the signed-in person with their own Google ID token (./auth.ts): the memstore
+//   at `MEMSTORE_URL`, and the GKE dev loop's namespaces through the gateway at `MEMSTORE_GATEWAY_URL`
+//   (./gateway.ts), either or both;
+// - otherwise the GKE dev loop's, one per `memstore-*` namespace, through port-forwards from where this runs
+//   (./gke.ts): a laptop, or the gateway itself.
+const HOSTED = process.env.MEMSTORE_URL?.replace(/\/$/, "");
+
+/** How this UI reaches memstore, as the page needs to know it. */
+export function mode(): { hosted: boolean; label: string } {
+  if (HOSTED) return { hosted: true, label: process.env.MEMSTORE_LABEL ?? new URL(HOSTED).host };
+  return { hosted: viaGateway(), label: "GKE" };
+}
+
+/** The namespace value that names `MEMSTORE_URL`'s memstore, beside the gateway's memstore-* ones. */
+export const hostedLabel = (): string | null => (HOSTED ? mode().label : null);
+
+/** The paths a hosted UI may send through the gateway, and the gateway may forward. */
+export const PATHS = ["/browse", "/me", "/search", "/mcp"];
 
 export type Selection = { scope?: string; org?: string; team?: string };
 
@@ -19,12 +38,22 @@ function query(sel: Selection | undefined): string {
   return s ? `?${s}` : "";
 }
 
-/** One call to a namespace's memstore, its status and JSON answer passed back as they are. */
+/** One call to memstore (hosted, or a namespace's), its status and JSON answer passed back as they are. */
 export async function memstore(
+  req: Request,
   ns: unknown,
   path: string,
   init: { body?: unknown; sel?: Selection; method?: "GET" | "POST" },
 ): Promise<Response> {
+  if (HOSTED || viaGateway()) {
+    const token = await idToken(req).catch(() => null);
+    if (!token) return Response.json({ error: "sign in", signIn: true }, { status: 401 });
+    if (HOSTED && (ns === mode().label || !viaGateway())) {
+      return call(`${HOSTED}${path}${query(init.sel)}`, init, path, HOSTED, token);
+    }
+    if (!validNamespace(ns)) return Response.json({ error: "pick a memstore- namespace" }, { status: 400 });
+    return gatewayCall("/api/raw", token, { ns, path, method: init.method ?? "POST", body: init.body, sel: init.sel });
+  }
   if (!validNamespace(ns)) return Response.json({ error: "pick a memstore- namespace" }, { status: 400 });
   // A port-forward dies with its pod: one retry through a fresh one.
   for (let attempt = 0; ; attempt++) {
@@ -34,35 +63,49 @@ export async function memstore(
     } catch (e) {
       return Response.json({ error: `can't reach ${ns}: ${(e as Error).message}` }, { status: 502 });
     }
-    let r: Response;
-    try {
-      r = await fetch(`${base}${path}${query(init.sel)}`, {
-        method: init.method ?? "POST",
-        headers: { "content-type": "application/json" },
-        body: init.body === undefined ? undefined : JSON.stringify(init.body),
-        cache: "no-store",
-      });
-    } catch {
+    const r = await call(`${base}${path}${query(init.sel)}`, init, path, ns);
+    if (r.status === 599) {
       forget(ns);
       if (attempt === 0) continue;
       return Response.json({ error: `${ns}'s memstore isn't answering` }, { status: 502 });
     }
-    const text = await r.text();
-    let json: unknown;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      json = { error: text.slice(0, 500) || r.statusText };
-    }
-    // A memstore built before /browse answers unknown paths with {"ok": true}.
-    if (path === "/browse" && r.ok && (json as { ok?: boolean })?.ok === true) {
-      return Response.json(
-        { error: `${ns} runs a memstore without /browse: redeploy it from feat/memory-ui (or main, once merged)` },
-        { status: 501 },
-      );
-    }
-    return Response.json(json, { status: r.status });
+    return r;
   }
+}
+
+/** The request, its answer as JSON with memstore's status (599: no answer at all). */
+async function call(
+  url: string,
+  init: { body?: unknown; method?: "GET" | "POST" },
+  path: string,
+  name: string,
+  bearer?: string,
+): Promise<Response> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (bearer) headers.authorization = `Bearer ${bearer}`;
+  let r: Response;
+  try {
+    r = await fetch(url, {
+      method: init.method ?? "POST",
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      cache: "no-store",
+    });
+  } catch {
+    return Response.json({ error: `${name} isn't answering` }, { status: bearer ? 502 : 599 });
+  }
+  const text = await r.text();
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = { error: text.slice(0, 500) || r.statusText };
+  }
+  // A memstore built before /browse answers unknown paths with {"ok": true}.
+  if (path === "/browse" && r.ok && (json as { ok?: boolean })?.ok === true) {
+    return Response.json({ error: `${name} runs a memstore without /browse: redeploy it from main` }, { status: 501 });
+  }
+  return Response.json(json, { status: r.status });
 }
 
 /** A selection from a request body, keeping only names memstore would accept. */
