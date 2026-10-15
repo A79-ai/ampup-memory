@@ -1,0 +1,76 @@
+import "server-only";
+
+import { baseUrl, forget, validNamespace } from "./gke";
+
+// The memstores this UI reads: the GKE dev loop's, one per `memstore-*` namespace (see ./gke.ts), called
+// only from route handlers. The browser never talks to memstore, so memstore needs no CORS and the
+// port-forwards stay on this machine.
+
+export type Selection = { scope?: string; org?: string; team?: string };
+
+/** Which memory to read: a scope by name (the dev loop's servers read any in their catalog), or memstore's
+ * `?org=&team=` selection. */
+function query(sel: Selection | undefined): string {
+  const q = new URLSearchParams();
+  if (sel?.scope) q.set("scope", sel.scope);
+  if (sel?.org) q.set("org", sel.org);
+  if (sel?.team) q.set("team", sel.team);
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+/** One call to a namespace's memstore, its status and JSON answer passed back as they are. */
+export async function memstore(
+  ns: unknown,
+  path: string,
+  init: { body?: unknown; sel?: Selection; method?: "GET" | "POST" },
+): Promise<Response> {
+  if (!validNamespace(ns)) return Response.json({ error: "pick a memstore- namespace" }, { status: 400 });
+  // A port-forward dies with its pod: one retry through a fresh one.
+  for (let attempt = 0; ; attempt++) {
+    let base: string;
+    try {
+      base = await baseUrl(ns);
+    } catch (e) {
+      return Response.json({ error: `can't reach ${ns}: ${(e as Error).message}` }, { status: 502 });
+    }
+    let r: Response;
+    try {
+      r = await fetch(`${base}${path}${query(init.sel)}`, {
+        method: init.method ?? "POST",
+        headers: { "content-type": "application/json" },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+        cache: "no-store",
+      });
+    } catch {
+      forget(ns);
+      if (attempt === 0) continue;
+      return Response.json({ error: `${ns}'s memstore isn't answering` }, { status: 502 });
+    }
+    const text = await r.text();
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = { error: text.slice(0, 500) || r.statusText };
+    }
+    // A memstore built before /browse answers unknown paths with {"ok": true}.
+    if (path === "/browse" && r.ok && (json as { ok?: boolean })?.ok === true) {
+      return Response.json(
+        { error: `${ns} runs a memstore without /browse: redeploy it from feat/memory-ui (or main, once merged)` },
+        { status: 501 },
+      );
+    }
+    return Response.json(json, { status: r.status });
+  }
+}
+
+/** A selection from a request body, keeping only names memstore would accept. */
+export function selection(v: unknown): Selection | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const { scope, org, team } = v as Record<string, unknown>;
+  const ok = (s: unknown) => (typeof s === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(s) ? s : undefined);
+  const okScope = (s: unknown) =>
+    typeof s === "string" && /^(org|org:[a-z0-9_]+|team:[a-z0-9_/]+|user:[^\s&#]{1,128})$/.test(s) ? s : undefined;
+  return { scope: okScope(scope), org: ok(org), team: ok(team) };
+}

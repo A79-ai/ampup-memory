@@ -190,11 +190,16 @@ impl Extractor {
     /// The model's reply to one prompt.
     async fn complete(&self, prompt: &str) -> Result<String> {
         let (url, body) = match self.api {
-            Api::OpenAi => (
-                format!("{}/chat/completions", self.url),
-                json!({"model": self.model, "temperature": 0,
-                       "messages": [{"role": "user", "content": prompt}]}),
-            ),
+            Api::OpenAi => {
+                let mut body = json!({"model": self.model,
+                                      "messages": [{"role": "user", "content": prompt}]});
+                // OpenAI's reasoning models (the default, gpt-5-mini, among them) refuse any temperature but
+                // their own.
+                if !reasoning(&self.model) {
+                    body["temperature"] = json!(0);
+                }
+                (format!("{}/chat/completions", self.url), body)
+            }
             Api::Anthropic => (
                 format!("{}/messages", self.url),
                 json!({"model": self.model, "max_tokens": 4096, "temperature": 0,
@@ -591,4 +596,14 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
         }
     }
     Ok(done)
+}
+
+/// An OpenAI reasoning model (`gpt-5…`, `o1…`, `o3…`, `o4…`, also behind a router's `openai/` prefix): it takes
+/// no `temperature`.
+fn reasoning(model: &str) -> bool {
+    let m = model.strip_prefix("openai/").unwrap_or(model);
+    m.starts_with("gpt-5")
+        || ["o1", "o3", "o4"]
+            .iter()
+            .any(|p| m == *p || m.starts_with(&format!("{p}-")))
 }

@@ -57,6 +57,18 @@ async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
                     async move {
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let v: Value = serde_json::from_slice(&body).unwrap();
+                        // As OpenAI does: its reasoning models take only the default temperature.
+                        let reasoning = v["model"].as_str().is_some_and(|m| m.starts_with("gpt-5"));
+                        if reasoning && v.get("temperature").is_some_and(|t| t != 1) {
+                            let error = json!({"error": {"message": "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.", "type": "invalid_request_error", "param": "temperature", "code": "unsupported_value"}});
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(400)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(error.to_string())))
+                                    .unwrap(),
+                            );
+                        }
                         let prompt = v["messages"][0]["content"].as_str().unwrap().to_string();
                         let mut m = model.lock().unwrap();
                         m.prompts.push(prompt.clone());
@@ -114,6 +126,11 @@ impl Drop for Server {
 
 /// `memstore serve --local dir`, extracting with the model on `model_port` every second.
 async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
+    serve_model(dir, port, model_port, "fake-model").await
+}
+
+/// As [`serve`], asking for the model named `model`.
+async fn serve_model(dir: &std::path::Path, port: u16, model_port: u16, model: &str) -> Server {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     let child = Command::new(env!("CARGO_BIN_EXE_memstore"))
         .args(["serve", "--local"])
@@ -129,7 +146,7 @@ async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
             "MEMSTORE_EXTRACT_URL",
             format!("http://127.0.0.1:{model_port}/v1"),
         )
-        .env("MEMSTORE_EXTRACT_MODEL", "fake-model")
+        .env("MEMSTORE_EXTRACT_MODEL", model)
         .env("MEMSTORE_EXTRACT_SECS", "1")
         .env_remove("MEMSTORE_EXTRACT_KEY")
         .env_remove("OPENAI_API_KEY")
@@ -280,6 +297,25 @@ async fn a_remembered_note_becomes_cited_facts_read_once_and_only_as_the_text_sa
     assert_eq!(Model::asked(&model, "Priya owns the billing export"), 1);
     assert_eq!(Model::asked(&model, "Omar owns the slack connector"), 2);
     assert!(search(port, "billing export owner").await.contains("Priya"));
+}
+
+#[tokio::test]
+async fn openais_default_model_extracts_though_it_takes_no_temperature() {
+    // `MEMSTORE_EXTRACT=openai` defaults to gpt-5-mini, a reasoning model: a request that sets `temperature`
+    // is a 400, which would give every episode up after three runs.
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![(
+            "Priya owns the billing export",
+            json!({"rows": [row("owner", "billing export", "Priya", "Priya owns the billing export")]}),
+        )],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _server = serve_model(dir.path(), port, model_port, "gpt-5-mini").await;
+    remember(port, "standup:2026-10-14", NOTE).await;
+    search_until(port, "billing export owner", "Priya").await;
 }
 
 #[tokio::test]

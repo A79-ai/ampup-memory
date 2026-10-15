@@ -41,6 +41,8 @@ struct State {
     loopback_only: bool,
     /// See [`Options::writes_here`].
     writes_here: bool,
+    /// See [`Options::any_scope`].
+    any_scope: bool,
     store: RwLock<Arc<Store>>,
     scope: Scope,
     /// Every caller gets these groups (e.g. the app's audience); with Snowflake caller identity, also the
@@ -292,6 +294,10 @@ pub struct Options {
     /// person's own store: `serve --local`). Otherwise only an org's or team's memory the directory gave the
     /// caller is written this way.
     pub writes_here: bool,
+    /// The dev loop's server, which identifies no one and listens on 127.0.0.1 only, reads any scope in its
+    /// catalog that a request names with `?scope=` (`MEMSTORE_SERVE_ANY_SCOPE=1` otherwise), so one memory
+    /// browser sees everything a developer loaded. Refused at start with caller identity or another bind.
+    pub any_scope: bool,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -376,6 +382,8 @@ pub async fn serve_with(
     let state = Arc::new(State {
         loopback_only: options.loopback_only,
         writes_here: options.writes_here,
+        any_scope: options.any_scope
+            || std::env::var("MEMSTORE_SERVE_ANY_SCOPE").is_ok_and(|v| v == "1"),
         store: RwLock::new(Arc::new(store)),
         scope,
         groups,
@@ -480,6 +488,11 @@ pub async fn serve_with(
         Some(b) => b,
         None => std::env::var("MEMSTORE_SERVE_BIND").unwrap_or_else(|_| "127.0.0.1".into()),
     };
+    anyhow::ensure!(
+        !state.any_scope
+            || (state.fixed() && ["127.0.0.1", "localhost", "::1"].contains(&bind.as_str())),
+        "MEMSTORE_SERVE_ANY_SCOPE is for a server that identifies no one and listens on 127.0.0.1 only"
+    );
     if let Some(port) = metrics_port {
         // Only `/metrics`, to whoever reaches the port: keep it off the public network (a pod port the
         // scraper reaches, not the load balancer's). Bound like the public port (`MEMSTORE_SERVE_BIND`).
@@ -1778,6 +1791,7 @@ async fn handle(
         ));
     }
     let path = req.uri().path().to_string();
+    let req_query = req.uri().query().unwrap_or_default().to_string();
     let base = public_url(&req);
     // MCP authorization discovery (RFC 9728): where clients, `memstore auth login` among them, sign in.
     let (sel_org, sel_team) = selection(&req);
@@ -1918,6 +1932,13 @@ async fn handle(
     let team_csv = !internal && path == "/team";
     let ingest = !internal && path == "/ingest";
     let remember_route = !internal && path == "/remember";
+    let browse = !internal && path == "/browse";
+    if browse && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {op, path} to /browse"}),
+        ));
+    }
     if remember_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -1942,6 +1963,7 @@ async fn handle(
         && !team_csv
         && !ingest
         && !remember_route
+        && !browse
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2159,10 +2181,14 @@ async fn handle(
             },
         );
     }
-    // Which memory: the org or team the caller selected, if they belong to it.
-    let scope = match &who {
-        None => Ok(state.scope.clone()),
-        Some(w) => select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await,
+    // Which memory: the org or team the caller selected, if they belong to it; on the dev loop's server, any
+    // scope a request names.
+    let scope = match (&who, named_scope(&req_query)) {
+        (_, Some(named)) => any_scope(&state, &named).await,
+        (None, None) => Ok(state.scope.clone()),
+        (Some(w), None) => {
+            select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await
+        }
     };
     // The directory resolved the scope, so a person is a member of its org.
     if let (Some(w), Ok(s)) = (&who, &scope)
@@ -2311,7 +2337,7 @@ async fn handle(
             },
         );
     }
-    // `/search`, `/query` and `/episode` all read: an ingest key gets none of them.
+    // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them.
     if !via.may_read() {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key");
@@ -2327,6 +2353,56 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if browse {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let req = match serde_json::from_slice::<Value>(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "body is a JSON object: {op, path}"}),
+                ));
+            }
+        };
+        // Which scopes there are to browse: every one in the catalog on the dev loop's server, else this one.
+        if req["op"] == "scopes" {
+            let scopes = if state.any_scope {
+                match store.scopes().await {
+                    Ok(s) => s.iter().map(|s| s.to_string()).collect(),
+                    Err(e) => {
+                        eprintln!("listing scopes failed: {e:#}");
+                        return Ok(reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "browse failed"}),
+                        ));
+                    }
+                }
+            } else {
+                vec![scope.to_string()]
+            };
+            return Ok(reply(
+                StatusCode::OK,
+                json!({"scopes": scopes, "scope": scope.to_string()}),
+            ));
+        }
+        return Ok(match crate::browse::run(&store, &scope, &who, &req).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) if e.is::<crate::browse::NotFound>() => {
+                reply(StatusCode::NOT_FOUND, json!({"error": e.to_string()}))
+            }
+            Err(e) => match e.downcast_ref::<crate::browse::BadRequest>() {
+                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                None => {
+                    eprintln!("browse failed for {user}: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "browse failed"}),
+                    )
+                }
+            },
+        });
     }
     let t0 = std::time::Instant::now();
     Ok(
@@ -2392,6 +2468,41 @@ fn public_url(req: &Request<Incoming>) -> String {
 
 /// The org and team a request selects: `x-memstore-org` / `x-memstore-team` headers, or `?org=&team=` on
 /// the URL (for MCP clients that can't set headers).
+/// The scope a request names with `?scope=` (percent-encoded: `team%3Ataubank`).
+fn named_scope(query: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == "scope")
+        .map(|(_, v)| {
+            v.replace("%3A", ":")
+                .replace("%3a", ":")
+                .replace("%2F", "/")
+                .replace("%2f", "/")
+        })
+        .filter(|v| !v.is_empty())
+}
+
+/// A scope a request named: only the dev loop's server ([`Options::any_scope`]) reads one other than its own,
+/// and only one its catalog holds.
+async fn any_scope(state: &State, named: &str) -> Result<Scope> {
+    let scope = Scope::parse(named)?;
+    if scope == state.scope {
+        return Ok(scope);
+    }
+    anyhow::ensure!(
+        state.any_scope,
+        "this server serves {} only: it reads no scope a request names",
+        state.scope
+    );
+    let store = state.store.read().unwrap().clone();
+    anyhow::ensure!(
+        store.scopes().await?.contains(&scope),
+        "no scope {scope} in this catalog"
+    );
+    Ok(scope)
+}
+
 fn selection(req: &Request<Incoming>) -> (Option<String>, Option<String>) {
     let query: HashMap<&str, &str> = req
         .uri()

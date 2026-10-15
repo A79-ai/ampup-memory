@@ -1,0 +1,332 @@
+//! `/browse`: a scope's memory as a file tree, for a UI to walk. Two trees hang off the root:
+//!
+//! - `sources/…`: episodes by their source split at `:` (`slack:C09:1712.3` is `sources/slack/C09/1712.3`).
+//! - `entities/<type>/<key>`: facts by the entity they are about (`deal:42` is `entities/deal/42`).
+//!
+//! A path is a JSON array of segments, so a segment may hold `/`. Every listing is built from what the
+//! caller may read and nothing else: an episode they can't see is in no count and names no folder, and a
+//! fact shows only when they can see every episode it cites (the same rules as every other read).
+//!
+//! Requests: `{"op": "ls", "path": [...], "limit"?, "after"?}` lists a folder (children sorted by name,
+//! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts;
+//! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it.
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::{Fact, MAIN, Principal, Scope, Store};
+
+/// Children per page unless the request asks for fewer or more (at most [`MAX_LIMIT`]).
+const LIMIT: usize = 200;
+const MAX_LIMIT: usize = 1000;
+/// An episode's text is returned up to this many bytes.
+const BODY_BYTES: usize = 256 << 10;
+
+/// A request the caller got wrong: shown to them.
+#[derive(Debug)]
+pub struct BadRequest(pub String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for BadRequest {}
+
+/// Nothing at that path the caller may see (whether or not it exists for someone else).
+#[derive(Debug)]
+pub struct NotFound;
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing there (or not visible)")
+    }
+}
+impl std::error::Error for NotFound {}
+
+fn bad(msg: impl Into<String>) -> anyhow::Error {
+    BadRequest(msg.into()).into()
+}
+
+/// One visible episode, without its text.
+struct Ep {
+    id: String,
+    source: String,
+    occurred_at: i64,
+    about: Vec<String>,
+}
+
+impl Ep {
+    fn segments(&self) -> Vec<&str> {
+        self.source.split(':').collect()
+    }
+}
+
+/// Answers one `/browse` request as `who`.
+pub async fn run(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> Result<Value> {
+    match req["op"].as_str().unwrap_or("ls") {
+        "ls" => {
+            let path: Vec<String> = match &req["path"] {
+                Value::Null => vec![],
+                Value::Array(a) => a
+                    .iter()
+                    .map(|s| s.as_str().map(String::from))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| bad("path is an array of strings"))?,
+                _ => return Err(bad("path is an array of strings")),
+            };
+            let limit = req["limit"]
+                .as_u64()
+                .map_or(LIMIT, |n| n as usize)
+                .clamp(1, MAX_LIMIT);
+            let after = req["after"].as_str();
+            ls(store, scope, who, &path, limit, after).await
+        }
+        "episode" => {
+            let id = req["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad("episode needs an id"))?;
+            episode(store, scope, who, id).await
+        }
+        op => Err(bad(format!("unknown op {op:?}: ls or episode"))),
+    }
+}
+
+async fn ls(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    path: &[String],
+    limit: usize,
+    after: Option<&str>,
+) -> Result<Value> {
+    let page = |mut children: Vec<Value>| {
+        children.retain(|c| after.is_none_or(|a| c["name"].as_str().unwrap_or_default() > a));
+        let more = children.len() > limit;
+        children.truncate(limit);
+        let next = more.then(|| children.last().map(|c| c["name"].clone()));
+        json!({"path": path, "children": children, "next": next.flatten()})
+    };
+    match path.first().map(String::as_str) {
+        None => {
+            let (eps, facts) =
+                tokio::try_join!(episodes(store, scope, who), facts(store, scope, who))?;
+            let entities = by_entity(&facts).len();
+            Ok(page(vec![
+                json!({"name": "entities", "kind": "folder", "path": ["entities"], "count": entities}),
+                json!({"name": "sources", "kind": "folder", "path": ["sources"], "count": eps.len()}),
+            ]))
+        }
+        Some("sources") => {
+            let at: Vec<&str> = path[1..].iter().map(String::as_str).collect();
+            let eps = episodes(store, scope, who).await?;
+            let under: Vec<&Ep> = eps
+                .iter()
+                .filter(|e| e.segments().starts_with(&at))
+                .collect();
+            if under.is_empty() && !at.is_empty() {
+                return Err(NotFound.into());
+            }
+            // Each next segment, with the episodes under it; episodes whose source ends here are listed
+            // by id.
+            let mut folders: BTreeMap<&str, Vec<&Ep>> = BTreeMap::new();
+            let mut here = vec![];
+            for e in under {
+                match e.segments().get(at.len()) {
+                    Some(s) => folders.entry(s).or_default().push(e),
+                    None => here.push(e),
+                }
+            }
+            let mut children: Vec<Value> = folders
+                .into_iter()
+                .map(|(name, eps)| {
+                    let mut p = path.to_vec();
+                    p.push(name.to_string());
+                    // A folder holding just one episode whose source ends at it is that episode.
+                    match eps.as_slice() {
+                        [e] if e.segments().len() == at.len() + 1 => {
+                            json!({"name": name, "kind": "episode", "path": p, "episode_id": e.id,
+                                   "occurred_at": e.occurred_at})
+                        }
+                        _ => json!({"name": name, "kind": "folder", "path": p, "count": eps.len(),
+                                    "latest": eps.iter().map(|e| e.occurred_at).max()}),
+                    }
+                })
+                .chain(here.into_iter().map(|e| {
+                    json!({"name": e.id, "kind": "episode", "path": path, "episode_id": e.id,
+                           "occurred_at": e.occurred_at})
+                }))
+                .collect();
+            children.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            Ok(page(children))
+        }
+        Some("entities") => {
+            let facts = facts(store, scope, who).await?;
+            let entities = by_entity(&facts);
+            match &path[1..] {
+                [] => {
+                    let mut types: BTreeMap<&str, usize> = BTreeMap::new();
+                    for (t, _) in entities.keys() {
+                        *types.entry(t).or_default() += 1;
+                    }
+                    Ok(page(
+                        types
+                            .into_iter()
+                            .map(|(t, n)| {
+                                json!({"name": t, "kind": "folder", "path": ["entities", t], "count": n})
+                            })
+                            .collect(),
+                    ))
+                }
+                [t] => {
+                    let children: Vec<Value> = entities
+                        .iter()
+                        .filter(|((et, _), _)| et == t)
+                        .map(|((_, k), fs)| {
+                            json!({"name": k, "kind": "entity", "path": ["entities", t, k],
+                                   "entity": fs[0].entity, "count": fs.len()})
+                        })
+                        .collect();
+                    if children.is_empty() {
+                        return Err(NotFound.into());
+                    }
+                    Ok(page(children))
+                }
+                [t, k] => {
+                    let Some(fs) = entities.get(&(t.as_str(), k.as_str())) else {
+                        return Err(NotFound.into());
+                    };
+                    let mut fs = fs.clone();
+                    fs.sort_by(|a, b| {
+                        (&a.predicate, a.valid_from).cmp(&(&b.predicate, b.valid_from))
+                    });
+                    Ok(json!({"path": path, "entity": fs[0].entity,
+                              "facts": fs.iter().map(|f| fact_json(f)).collect::<Vec<_>>()}))
+                }
+                _ => Err(NotFound.into()),
+            }
+        }
+        Some(_) => Err(NotFound.into()),
+    }
+}
+
+async fn episode(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Value> {
+    let (eps, facts) = tokio::try_join!(episodes(store, scope, who), facts(store, scope, who))?;
+    let Some(e) = eps.iter().find(|e| e.id == id) else {
+        return Err(NotFound.into());
+    };
+    // Read with the caller's own access, again: an ACL change since the listing hides it.
+    let Some(body) = store.episode_body(scope, who, id).await? else {
+        return Err(NotFound.into());
+    };
+    let truncated = body.len() > BODY_BYTES;
+    let text = String::from_utf8_lossy(&body[..body.len().min(BODY_BYTES)]).into_owned();
+    let mut path = vec!["sources".to_string()];
+    path.extend(e.segments().into_iter().map(String::from));
+    let cites: Vec<Value> = facts
+        .iter()
+        .filter(|f| f.source_episodes.iter().any(|s| s == id))
+        .map(fact_json)
+        .collect();
+    Ok(
+        json!({"episode_id": e.id, "source": e.source, "path": path, "occurred_at": e.occurred_at,
+              "about": e.about, "body": text, "truncated": truncated, "facts": cites}),
+    )
+}
+
+fn fact_json(f: &Fact) -> Value {
+    json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value,
+           "valid_from": f.valid_from, "valid_to": f.valid_to, "source_episodes": f.source_episodes,
+           "quote": f.quote})
+}
+
+/// An entity id's type and key: `deal:42` is (`deal`, `42`); an id without a type has type `_`.
+fn split_entity(e: &str) -> (&str, &str) {
+    e.split_once(':').unwrap_or(("_", e))
+}
+
+/// Visible facts by entity (type, key).
+fn by_entity(facts: &[Fact]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
+    let mut out: BTreeMap<(&str, &str), Vec<&Fact>> = BTreeMap::new();
+    for f in facts {
+        out.entry(split_entity(&f.entity)).or_default().push(f);
+    }
+    out
+}
+
+/// Every fact the caller may read, over all valid time (history included), once each: a corpus loaded
+/// twice into one catalog commits each fact twice, under the same id.
+async fn facts(store: &Store, scope: &Scope, who: &Principal) -> Result<Vec<Fact>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut facts = store.pin(scope, MAIN).await?.read(store, who, None).await?;
+    facts.retain(|f| seen.insert(f.fact_id.clone()));
+    Ok(facts)
+}
+
+/// Every committed episode on main the caller may read, once each.
+async fn episodes(store: &Store, scope: &Scope, who: &Principal) -> Result<Vec<Ep>> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let mut out: BTreeMap<String, Ep> = BTreeMap::new();
+    for bs in store.episode_files(scope).await?.values() {
+        for b in bs.iter() {
+            let (commit, id, source) = (
+                crate::strings(b, "commit_id"),
+                crate::strings(b, "episode_id"),
+                crate::strings(b, "source"),
+            );
+            let at = crate::timestamps(b, "occurred_at");
+            let about = crate::optional_strings(b, "about");
+            for i in 0..b.num_rows() {
+                if !vis.committed.contains(&commit[i]) || !vis.can_see_episode(&id[i], who) {
+                    continue;
+                }
+                out.entry(id[i].clone()).or_insert_with(|| Ep {
+                    id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: at[i].unwrap_or_default(),
+                    about: crate::split_list(about[i].as_deref().unwrap_or("")),
+                });
+            }
+        }
+    }
+    Ok(out.into_values().collect())
+}
+
+impl Store {
+    /// Every scope in the catalog, from its namespaces (see [`Scope::namespace`]); org and team names hold no
+    /// `__`, so each namespace names one scope.
+    pub async fn scopes(&self) -> Result<Vec<Scope>> {
+        let mut out: Vec<Scope> = self
+            .catalog
+            .list_namespaces(None)
+            .await?
+            .into_iter()
+            .filter_map(|n| scope_of(&n.to_url_string()))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+}
+
+fn scope_of(ns: &str) -> Option<Scope> {
+    let s = match ns.strip_prefix("memory_")? {
+        "org" => Scope::Org,
+        rest => match (
+            rest.strip_prefix("org_"),
+            rest.strip_prefix("team_"),
+            rest.strip_prefix("user_"),
+        ) {
+            (Some(o), _, _) => match o.split_once("__team_") {
+                Some((org, team)) => Scope::team(org, team).ok()?,
+                None => Scope::org(o).ok()?,
+            },
+            (_, Some(t), _) => Scope::Team(t.into()),
+            (_, _, Some(u)) => Scope::User(u.into()),
+            _ => return None,
+        },
+    };
+    (s.namespace() == ns).then_some(s)
+}

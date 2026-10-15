@@ -1,0 +1,312 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { browse, me as loadMe, namespaces as loadNamespaces } from "./api";
+import { Inspector } from "./inspector";
+import { Tools } from "./tools";
+import { Tree } from "./tree";
+import type { Focus, Me, Namespace, Selection } from "./types";
+
+// The focus lives in the address bar's hash, so a view can be linked to and survives a reload:
+//   #/f/sources/slack/C09   a folder      #/e/entities/deal/42   an entity
+//   #/x/<episode id>        an episode    #/q/<text>             a search
+//   #/t/<tool>              the Tools tab, a tool picked
+// Each segment is URI-encoded, so one may hold `/`. `?ns=` picks the memstore (a `memstore-*` namespace on
+// GKE) and `?org=&team=` the memory within it.
+function toHash(f: Focus | null): string {
+  if (!f) return "";
+  const enc = (p: string[]) => p.map(encodeURIComponent).join("/");
+  switch (f.kind) {
+    case "folder":
+      return `#/f/${enc(f.path)}`;
+    case "entity":
+      return `#/e/${enc(f.path)}`;
+    case "episode":
+      return `#/x/${encodeURIComponent(f.id)}`;
+    case "search":
+      return `#/q/${encodeURIComponent(f.query)}`;
+    case "tools":
+      return `#/t/${encodeURIComponent(f.tool ?? "")}`;
+  }
+}
+
+function fromHash(h: string): Focus | null {
+  const m = /^#\/([fexqt])\/(.*)$/.exec(h);
+  if (!m) return null;
+  const segs = m[2] ? m[2].split("/").map(decodeURIComponent) : [];
+  switch (m[1]) {
+    case "f":
+      return { kind: "folder", path: segs };
+    case "e":
+      return { kind: "entity", path: segs };
+    case "x":
+      return { kind: "episode", id: decodeURIComponent(m[2]) };
+    case "t":
+      return { kind: "tools", tool: decodeURIComponent(m[2]) || undefined };
+    default:
+      return { kind: "search", query: decodeURIComponent(m[2]) };
+  }
+}
+
+// The URL is the state: subscribe to it, and change it to move.
+const NAVIGATE = "memstore:navigate";
+function subscribe(on: () => void) {
+  window.addEventListener("hashchange", on);
+  window.addEventListener("popstate", on);
+  window.addEventListener(NAVIGATE, on);
+  return () => {
+    window.removeEventListener("hashchange", on);
+    window.removeEventListener("popstate", on);
+    window.removeEventListener(NAVIGATE, on);
+  };
+}
+function navigate(url: string) {
+  history.pushState(null, "", url);
+  window.dispatchEvent(new Event(NAVIGATE));
+}
+
+export function Browser() {
+  const hash = useSyncExternalStore(subscribe, () => window.location.hash, () => "");
+  const search = useSyncExternalStore(subscribe, () => window.location.search, () => "");
+  const focus = useMemo(() => fromHash(hash), [hash]);
+  const sel = useMemo<Selection>(() => {
+    const q = new URLSearchParams(search);
+    return {
+      ns: q.get("ns") ?? undefined,
+      scope: q.get("scope") ?? undefined,
+      org: q.get("org") ?? undefined,
+      team: q.get("team") ?? undefined,
+    };
+  }, [search]);
+  const [scopes, setScopes] = useState<{ ns: string; list: string[] } | null>(null);
+  const [who, setWho] = useState<{ sel: string; me?: Me; error?: string } | null>(null);
+  const [nss, setNss] = useState<{ list?: Namespace[]; error?: string } | null>(null);
+  const [query, setQuery] = useState("");
+
+  // The memstore- namespaces on GKE; with none picked, the first one serving.
+  useEffect(() => {
+    loadNamespaces<{ namespaces: Namespace[] }>().then(
+      (r) => {
+        setNss({ list: r.namespaces });
+        const first = r.namespaces.find((n) => n.serving);
+        if (!new URLSearchParams(window.location.search).get("ns") && first) {
+          navigate(`${window.location.pathname}?ns=${first.namespace}`);
+        }
+      },
+      (e) => setNss({ error: e.message }),
+    );
+  }, []);
+
+  // The scopes in the picked namespace's catalog.
+  useEffect(() => {
+    const ns = sel.ns;
+    if (!ns) return;
+    browse<{ scopes: string[] }>({ op: "scopes" }, { ns }).then(
+      (r) => setScopes({ ns, list: r.scopes }),
+      () => setScopes({ ns, list: [] }),
+    );
+  }, [sel.ns]);
+
+  useEffect(() => {
+    if (!sel.ns) return;
+    let live = true;
+    loadMe<Me>(sel).then(
+      (me) => live && setWho({ sel: search, me }),
+      (e) => live && setWho({ sel: search, error: e.message }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [sel, search]);
+
+  const go = useCallback((f: Focus) => {
+    const h = toHash(f);
+    if (h !== window.location.hash) navigate(`${window.location.pathname}${window.location.search}${h}`);
+  }, []);
+
+  const choose = (s: Selection) => {
+    const q = new URLSearchParams();
+    if (s.ns) q.set("ns", s.ns);
+    if (s.scope) q.set("scope", s.scope);
+    if (s.org) q.set("org", s.org);
+    if (s.team) q.set("team", s.team);
+    navigate(`${window.location.pathname}${q.size ? `?${q}` : ""}`);
+  };
+
+  const current = who?.sel === search ? who : null;
+  const whoError = current?.error ?? null;
+  const me = current?.me;
+  const orgs = useMemo(() => {
+    const m = (me?.memberships ?? {}) as Record<string, { teams?: string[] }>;
+    return Object.entries(m).map(([org, a]) => ({ org, teams: a?.teams ?? [] }));
+  }, [me]);
+  const scope = me?.scope ?? null;
+  const reveal = focus && (focus.kind === "folder" || focus.kind === "entity") ? focus.path : null;
+
+  return (
+    <div className="app">
+      <header className="bar">
+        <div className="brand">
+          <span className="logo" aria-hidden>
+            ◆
+          </span>
+          memstore
+        </div>
+        <select
+          className="picker mono"
+          aria-label="Namespace"
+          value={sel.ns ?? ""}
+          onChange={(e) => choose({ ns: e.target.value || undefined })}
+        >
+          <option value="" disabled>
+            {nss?.list ? "pick a namespace" : "loading namespaces…"}
+          </option>
+          {nss?.list?.map((n) => (
+            <option key={n.namespace} value={n.namespace}>
+              {n.namespace}
+              {n.serving ? "" : " (not serving)"}
+            </option>
+          ))}
+        </select>
+        {scopes && scopes.ns === sel.ns && scopes.list.length > 1 ? (
+          <select
+            className="picker mono"
+            aria-label="Scope"
+            title="The memory you are reading: each scope is its own episodes and facts"
+            value={scope ?? ""}
+            onChange={(e) => choose({ ns: sel.ns, scope: e.target.value })}
+          >
+            {scope && !scopes.list.includes(scope) && <option value={scope}>{scope}</option>}
+            {scopes.list.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <div className="scope mono" title="The memory you are reading">
+            memstore://{scope ?? "…"}
+          </div>
+        )}
+        {orgs.length > 0 && (
+          <select
+            className="picker"
+            aria-label="Org and team"
+            value={JSON.stringify({ org: sel.org ?? "", team: sel.team ?? "" })}
+            onChange={(e) => {
+              const v = JSON.parse(e.target.value);
+              choose({ ns: sel.ns, scope: sel.scope, org: v.org || undefined, team: v.team || undefined });
+            }}
+          >
+            <option value={JSON.stringify({ org: "", team: "" })}>default selection</option>
+            {orgs.flatMap(({ org, teams }) => [
+              <option key={org} value={JSON.stringify({ org, team: "" })}>
+                {org}
+              </option>,
+              ...teams.map((t) => (
+                <option key={`${org}/${t}`} value={JSON.stringify({ org, team: t })}>
+                  {org} / {t}
+                </option>
+              )),
+            ])}
+          </select>
+        )}
+        <nav className="tabs" aria-label="View">
+          <button
+            className={focus?.kind !== "tools" ? "tab tab-on" : "tab"}
+            onClick={() => go({ kind: "folder", path: [] })}
+          >
+            Browse
+          </button>
+          <button className={focus?.kind === "tools" ? "tab tab-on" : "tab"} onClick={() => go({ kind: "tools" })}>
+            Tools
+          </button>
+        </nav>
+        <form
+          className="search"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (query.trim()) go({ kind: "search", query: query.trim() });
+          }}
+        >
+          <input
+            type="search"
+            placeholder="Search facts…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search facts"
+          />
+        </form>
+        <div className="who muted" title={me?.groups?.join(", ")}>
+          {me?.user ?? ""}
+        </div>
+      </header>
+      {(nss?.error || whoError || me?.refused) && (
+        <div className="banner error">{nss?.error ?? whoError ?? me?.refused}</div>
+      )}
+      {!sel.ns ? (
+        <Namespaces list={nss?.list} onPick={(ns) => choose({ ns })} />
+      ) : focus?.kind === "tools" ? (
+        <main className="split">
+          <Tools key={search} sel={sel} tool={focus.tool} onFocus={go} />
+        </main>
+      ) : (
+      <main className="split">
+        <aside className="side">
+          <Tree key={search} sel={sel} focus={focus} onFocus={go} reveal={reveal} />
+        </aside>
+        <section className="pane">
+          <div className="crumbs mono">
+            <button className="link" onClick={() => go({ kind: "folder", path: [] })}>
+              memstore://{scope ?? "…"}
+            </button>
+            {reveal?.map((seg, i) => (
+              <span key={i}>
+                <span className="muted">/</span>
+                <button
+                  className="link"
+                  onClick={() =>
+                    go(
+                      focus?.kind === "entity" && i === reveal.length - 1
+                        ? focus
+                        : { kind: "folder", path: reveal.slice(0, i + 1) },
+                    )
+                  }
+                >
+                  {seg || "∅"}
+                </button>
+              </span>
+            ))}
+          </div>
+          <Inspector focus={focus} sel={sel} onFocus={go} />
+        </section>
+      </main>
+      )}
+    </div>
+  );
+}
+
+/** Every memstore on GKE, before one is picked. */
+function Namespaces({ list, onPick }: { list?: Namespace[]; onPick: (ns: string) => void }) {
+  if (!list) return <div className="pad muted">Looking for memstore- namespaces on GKE…</div>;
+  if (!list.length) return <div className="pad muted">No memstore- namespaces on the cluster.</div>;
+  return (
+    <div className="pad">
+      <h2 className="title">Memstores on GKE</h2>
+      <p className="muted">
+        One per <span className="mono">memstore-*</span> namespace. A namespace whose memstore-serve isn&apos;t
+        running has nothing to show until it is (trigger it in its Tilt).
+      </p>
+      <table className="tbl">
+        <tbody>
+          {list.map((n) => (
+            <tr key={n.namespace} className="clickable" onClick={() => onPick(n.namespace)}>
+              <td className="mono">{n.namespace}</td>
+              <td className={n.serving ? "current" : "muted"}>{n.serving ? "serving" : "not serving"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
