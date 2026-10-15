@@ -110,6 +110,9 @@ enum Cmd {
     /// Schemas: list the built-in ones, read or set a scope's
     #[command(subcommand)]
     Schema(SchemaCmd),
+    /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
+    #[command(subcommand)]
+    Goal(GoalCmd),
     /// Run a typed query (JSON, or @file)
     Query {
         scope: String,
@@ -204,6 +207,41 @@ enum SchemaCmd {
         /// Allow a breaking change on main (the version must also be higher)
         #[arg(long)]
         breaking: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalCmd {
+    /// Write a goal (a JSON file) as the next version of goals/<id>: new, changed, or approved
+    Set {
+        scope: String,
+        file: String,
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
+    },
+    /// The active goals (with --all, every goal), newest version of each
+    List {
+        scope: String,
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
+        #[arg(long)]
+        all: bool,
+    },
+    /// One goal's newest version (with --history, every version, newest first)
+    Get {
+        scope: String,
+        id: String,
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
+        #[arg(long)]
+        history: bool,
+    },
+    /// Close a goal: a new version with status closed, which nothing serves
+    Close {
+        scope: String,
+        id: String,
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
     },
 }
 
@@ -638,6 +676,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             );
         }
         Cmd::Workspace(w) => workspace(&store, w).await?,
+        Cmd::Goal(g) => goal(&store, g).await?,
         Cmd::Eval { dir, scope, warm } => {
             let scope = scope.as_deref().filter(|s| *s != "all");
             if warm {
@@ -660,6 +699,68 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
+    use memstore::goal;
+    // Reaching the catalog directly is owning it; goals are readable by everyone who reads the scope.
+    let actor = memstore::people::cli::owner().user;
+    let who = Principal::new(&actor, &[]);
+    match g {
+        GoalCmd::Set {
+            scope,
+            file,
+            branch,
+        } => {
+            let s = goal::set(
+                store,
+                &Scope::parse(&scope)?,
+                &branch,
+                &actor,
+                goal::Goal::load(&file)?,
+            )
+            .await?;
+            println!(
+                "{scope} on {branch}: goal {} v{} ({:?})",
+                s.goal.id, s.version, s.goal.status
+            );
+        }
+        GoalCmd::List { scope, branch, all } => {
+            let session = store.pin(&Scope::parse(&scope)?, &branch).await?;
+            println!("{}", pretty(&goal::list(&session, store, &who, all).await?));
+        }
+        GoalCmd::Get {
+            scope,
+            id,
+            branch,
+            history,
+        } => {
+            let session = store.pin(&Scope::parse(&scope)?, &branch).await?;
+            if history {
+                println!(
+                    "{}",
+                    pretty(&goal::history(&session, store, &who, &id).await?)
+                );
+            } else {
+                match goal::get(&session, store, &who, &id).await? {
+                    Some(g) => println!("{}", pretty(&g)),
+                    None => anyhow::bail!("{scope} has no goal {id} on {branch}"),
+                }
+            }
+        }
+        GoalCmd::Close { scope, id, branch } => {
+            let s = goal::close(store, &Scope::parse(&scope)?, &branch, &actor, &id).await?;
+            println!(
+                "{scope} on {branch}: goal {} closed (v{})",
+                s.goal.id, s.version
+            );
+        }
+    }
+    Ok(())
+}
+
+fn pretty<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
 async fn workspace(store: &Store, w: WorkspaceCmd) -> Result<()> {
