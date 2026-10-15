@@ -434,10 +434,29 @@ async fn post_json(
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-        let out: serde_json::Value = resp.json().await.unwrap_or_default();
+        // A reply holds a vector per input, megabytes of JSON for a full request: a body cut off or
+        // unreadable on the way is a transport failure, retried like one, not an empty answer.
+        let body = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                last = Some(anyhow::Error::from(e).context(format!("{label}: reading the reply")));
+                continue;
+            }
+        };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body);
         if status.is_success() {
-            return Ok(out);
+            match parsed {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    last = Some(anyhow::anyhow!(
+                        "{label}: an unreadable reply ({} bytes): {e}",
+                        body.len()
+                    ));
+                    continue;
+                }
+            }
         }
+        let out = parsed.unwrap_or_default();
         let msg = format!("{label}: HTTP {status} {}", out["error"]["message"]);
         anyhow::ensure!(status.as_u16() == 429 || status.is_server_error(), msg);
         if let Some(s) = retry_after {
