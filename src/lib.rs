@@ -530,14 +530,34 @@ struct CacheEntry {
     files: HashMap<String, Arc<Vec<RecordBatch>>>,
 }
 
-/// Never serve rows older than this without blocking on a refresh, even if background
-/// refreshes keep failing.
-const HARD_STALENESS: Duration = Duration::from_secs(60);
-
 #[derive(Default)]
 struct Cache {
     entries: Mutex<HashMap<String, CacheEntry>>,
     refreshing: Mutex<HashSet<String>>,
+    /// Per table: held by the reader doing a blocking refresh, so readers that arrive meanwhile wait for
+    /// its rows instead of each asking the catalog.
+    loading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Cache {
+    fn loading(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.loading
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+/// A duration in milliseconds from the environment, or `default`.
+fn env_millis(name: &str, default: u64) -> Duration {
+    Duration::from_millis(
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default),
+    )
 }
 
 impl CacheEntry {
@@ -932,6 +952,9 @@ pub struct Store {
     catalog: Arc<dyn Catalog>,
     cache: Arc<Cache>,
     max_staleness: Duration,
+    /// Never serve cached rows or plans older than this without blocking on a refresh, even if
+    /// background refreshes keep failing (`MEMSTORE_HARD_STALENESS_MS`, default 60000).
+    hard_staleness: Duration,
     /// Per scope: facts table metadata and its planned data files, for at most the staleness
     /// window, so key lookups don't reload the catalog each time.
     plans: Arc<Mutex<HashMap<String, Plan>>>,
@@ -939,12 +962,12 @@ pub struct Store {
     /// be cached after it (read-your-writes for lookups).
     plan_generation: Arc<Mutex<HashMap<String, u64>>>,
     /// Per scope: decoded facts data files not covered by the search index, by file key.
-    tail: Mutex<HashMap<String, DecodedFiles>>,
-    vis: Mutex<HashMap<(String, String), CachedVis>>,
+    tail: Arc<Mutex<HashMap<String, DecodedFiles>>>,
+    vis: Arc<Mutex<HashMap<(String, String), CachedVis>>>,
     /// Per side table (`<ns>.<name>`: schemas, closures): when it was last found missing (a scope
     /// created before the table existed, not yet evolved by `ensure_scope`), so reads don't ask
     /// the catalog every time.
-    no_side_table: Mutex<HashMap<String, Instant>>,
+    no_side_table: Arc<Mutex<HashMap<String, Instant>>>,
     clock_offset_us: i64,
     index_base: String,
     group: Mutex<Group>,
@@ -986,22 +1009,20 @@ fn snapshot_every() -> u64 {
 }
 
 impl Store {
-    /// Reads may be up to `MEMSTORE_MAX_STALENESS_MS` (default 1000) behind other writers;
-    /// this store's own writes are always visible to its next read.
+    /// Reads may be up to `MEMSTORE_MAX_STALENESS_MS` (default 1000) behind other writers, and
+    /// block on the catalog rather than serve rows older than `MEMSTORE_HARD_STALENESS_MS`
+    /// (default 60000); this store's own writes are always visible to its next read.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
-        let ms = std::env::var("MEMSTORE_MAX_STALENESS_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1000);
         Store {
             catalog,
             cache: Arc::default(),
-            max_staleness: Duration::from_millis(ms),
+            max_staleness: env_millis("MEMSTORE_MAX_STALENESS_MS", 1000),
+            hard_staleness: env_millis("MEMSTORE_HARD_STALENESS_MS", 60_000),
             plans: Arc::default(),
             plan_generation: Arc::default(),
-            tail: Mutex::default(),
-            vis: Mutex::default(),
-            no_side_table: Mutex::default(),
+            tail: Arc::default(),
+            vis: Arc::default(),
+            no_side_table: Arc::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
             group: Mutex::default(),
@@ -1016,36 +1037,98 @@ impl Store {
         self
     }
 
+    /// This store, reading through `other`'s caches (table rows, fact plans, decoded files,
+    /// visibility): for a store that replaces `other` on a fresh catalog connection, so the switch
+    /// doesn't send every read back to the catalog. Cached tables are reloaded through this store's
+    /// catalog as they pass the staleness window, as always.
+    pub fn sharing_caches(mut self, other: &Store) -> Self {
+        self.cache = other.cache.clone();
+        self.plans = other.plans.clone();
+        self.plan_generation = other.plan_generation.clone();
+        self.tail = other.tail.clone();
+        self.vis = other.vis.clone();
+        self.no_side_table = other.no_side_table.clone();
+        self
+    }
+
+    /// Reload every cached table and fact plan through this store's catalog, one at a time, while
+    /// reads keep getting the cached copies: after [`Store::sharing_caches`], so what is cached
+    /// carries this catalog's storage credentials however long the staleness limits are.
+    pub async fn rewarm(&self) {
+        let keys: Vec<String> = self.cache.entries.lock().unwrap().keys().cloned().collect();
+        for key in keys {
+            let Some((ns, name)) = key.rsplit_once('.') else {
+                continue;
+            };
+            if !self.cache.refreshing.lock().unwrap().insert(key.clone()) {
+                continue;
+            }
+            if let Err(e) = refresh(&*self.catalog, &self.cache, ns, name).await {
+                eprintln!("memstore: reloading {key} failed (serving the cached copy): {e:#}");
+            }
+            self.cache.refreshing.lock().unwrap().remove(&key);
+        }
+        let planned: Vec<String> = self.plans.lock().unwrap().keys().cloned().collect();
+        for ns in planned {
+            let started = self.plan_generation.lock().unwrap().get(&ns).copied();
+            match load_plan(&*self.catalog, &ns).await {
+                // Not over a plan our own write made stale meanwhile.
+                Ok((t, tasks)) if self.plan_generation.lock().unwrap().get(&ns).copied() == started => {
+                    self.plans
+                        .lock()
+                        .unwrap()
+                        .insert(ns, (Instant::now(), t, tasks));
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("memstore: reloading the plan of {ns} failed: {e:#}"),
+            }
+        }
+    }
+
     /// Current rows of a table. Served from memory; once older than the staleness window a
     /// background refresh is started and the cached rows are still returned. A read blocks on
     /// the catalog only on a cold cache, after this store's own write (read-your-writes), or
-    /// when the cache is older than `HARD_STALENESS`.
+    /// when the cache is older than the hard staleness limit. Readers blocked on one table share
+    /// one load.
     async fn rows(&self, ns: &str, name: &str) -> Result<Snapshot> {
         let key = format!("{ns}.{name}");
-        let prev = self.cache.entries.lock().unwrap().get(&key).cloned();
-        if let Some(p) = prev
-            && let Some(at) = p.fetched
-            && at.elapsed() < HARD_STALENESS
-        {
-            if at.elapsed() >= self.max_staleness
-                && self.cache.refreshing.lock().unwrap().insert(key.clone())
-            {
-                let (catalog, cache) = (self.catalog.clone(), self.cache.clone());
-                let (ns, name) = (ns.to_string(), name.to_string());
-                tokio::spawn(async move {
-                    if let Err(e) = refresh(&*catalog, &cache, &ns, &name).await {
-                        eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
-                    }
-                    cache
-                        .refreshing
-                        .lock()
-                        .unwrap()
-                        .remove(&format!("{ns}.{name}"));
-                });
-            }
-            return Ok(p.snap);
+        if let Some(snap) = self.cached_rows(ns, name, &key) {
+            return Ok(snap);
+        }
+        let loading = self.cache.loading(&key);
+        let _turn = loading.lock().await;
+        // The reader ahead may have just loaded it.
+        if let Some(snap) = self.cached_rows(ns, name, &key) {
+            return Ok(snap);
         }
         refresh(&*self.catalog, &self.cache, ns, name).await
+    }
+
+    /// A table's cached rows, if fresh enough to serve without blocking; past the staleness window
+    /// this also starts a background refresh.
+    fn cached_rows(&self, ns: &str, name: &str, key: &str) -> Option<Snapshot> {
+        let p = self.cache.entries.lock().unwrap().get(key).cloned()?;
+        let at = p.fetched?;
+        if at.elapsed() >= self.hard_staleness {
+            return None;
+        }
+        if at.elapsed() >= self.max_staleness
+            && self.cache.refreshing.lock().unwrap().insert(key.to_string())
+        {
+            let (catalog, cache) = (self.catalog.clone(), self.cache.clone());
+            let (ns, name) = (ns.to_string(), name.to_string());
+            tokio::spawn(async move {
+                if let Err(e) = refresh(&*catalog, &cache, &ns, &name).await {
+                    eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
+                }
+                cache
+                    .refreshing
+                    .lock()
+                    .unwrap()
+                    .remove(&format!("{ns}.{name}"));
+            });
+        }
+        Some(p.snap)
     }
 
     pub(crate) fn max_staleness(&self) -> Duration {
@@ -2108,7 +2191,7 @@ impl Store {
             .get(&format!("{ns}.{name}"))
             .cloned();
         match cached {
-            Some(e) if e.snap_age() < HARD_STALENESS => Ok(e.snap.table),
+            Some(e) if e.snap_age() < self.hard_staleness => Ok(e.snap.table),
             _ => self.table(ns, name).await,
         }
     }
@@ -3063,10 +3146,10 @@ impl Store {
         let ns = scope.namespace();
         // Same policy as `rows`: serve the cached plan and refresh it in the background once
         // older than the staleness window; block only when cold, after an own write (the entry
-        // is removed), or past HARD_STALENESS.
+        // is removed), or past the hard staleness limit.
         let planned = self.plans.lock().unwrap().get(&ns).cloned();
         let (table, tasks) = match planned {
-            Some((at, table, tasks)) if at.elapsed() < HARD_STALENESS => {
+            Some((at, table, tasks)) if at.elapsed() < self.hard_staleness => {
                 if at.elapsed() >= self.max_staleness
                     && self
                         .cache
@@ -4999,6 +5082,178 @@ mod tests {
         let ledger = Ledger { rows };
         assert_eq!(ledger.reachable(&["c60".into()]).len(), 181);
         assert_eq!(ledger.heads(MAIN), vec!["c60".to_string()]);
+    }
+}
+
+/// When reads go to the catalog: a store's cache under concurrent readers and across a catalog refresh.
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    /// A catalog that counts `load_table` calls per table.
+    #[derive(Debug)]
+    struct Counting {
+        inner: Arc<dyn Catalog>,
+        loads: Mutex<HashMap<String, usize>>,
+    }
+
+    impl Counting {
+        fn new(inner: Arc<dyn Catalog>) -> Arc<Self> {
+            Arc::new(Counting {
+                inner,
+                loads: Mutex::default(),
+            })
+        }
+        fn loads(&self, table: &str) -> usize {
+            self.loads.lock().unwrap().get(table).copied().unwrap_or(0)
+        }
+        fn total(&self) -> usize {
+            self.loads.lock().unwrap().values().sum()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for Counting {
+        async fn list_namespaces(
+            &self,
+            parent: Option<&NamespaceIdent>,
+        ) -> iceberg::Result<Vec<NamespaceIdent>> {
+            self.inner.list_namespaces(parent).await
+        }
+        async fn create_namespace(
+            &self,
+            ns: &NamespaceIdent,
+            props: HashMap<String, String>,
+        ) -> iceberg::Result<iceberg::Namespace> {
+            self.inner.create_namespace(ns, props).await
+        }
+        async fn get_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<iceberg::Namespace> {
+            self.inner.get_namespace(ns).await
+        }
+        async fn namespace_exists(&self, ns: &NamespaceIdent) -> iceberg::Result<bool> {
+            self.inner.namespace_exists(ns).await
+        }
+        async fn update_namespace(
+            &self,
+            ns: &NamespaceIdent,
+            props: HashMap<String, String>,
+        ) -> iceberg::Result<()> {
+            self.inner.update_namespace(ns, props).await
+        }
+        async fn drop_namespace(&self, ns: &NamespaceIdent) -> iceberg::Result<()> {
+            self.inner.drop_namespace(ns).await
+        }
+        async fn list_tables(&self, ns: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+            self.inner.list_tables(ns).await
+        }
+        async fn create_table(
+            &self,
+            ns: &NamespaceIdent,
+            creation: TableCreation,
+        ) -> iceberg::Result<Table> {
+            self.inner.create_table(ns, creation).await
+        }
+        async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+            *self
+                .loads
+                .lock()
+                .unwrap()
+                .entry(format!("{}.{}", table.namespace().join("."), table.name()))
+                .or_default() += 1;
+            self.inner.load_table(table).await
+        }
+        async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+            self.inner.drop_table(table).await
+        }
+        async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+            self.inner.purge_table(table).await
+        }
+        async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+            self.inner.table_exists(table).await
+        }
+        async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+            self.inner.rename_table(src, dest).await
+        }
+        async fn register_table(
+            &self,
+            table: &TableIdent,
+            location: String,
+        ) -> iceberg::Result<Table> {
+            self.inner.register_table(table, location).await
+        }
+        async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
+            self.inner.update_table(commit).await
+        }
+    }
+
+    /// A local catalog holding an org scope with a few episodes.
+    async fn seeded(dir: &tempfile::TempDir) -> Arc<dyn Catalog> {
+        let catalog = platform::local(&format!("file://{}", dir.path().display()))
+            .await
+            .unwrap();
+        let store = Store::new(catalog.clone());
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        let eps: Vec<Episode> = (0..5)
+            .map(|i| Episode::new(&format!("kb:doc-{i}"), format!("doc {i}").as_bytes(), &["*"]))
+            .collect();
+        store.commit(&Scope::Org, "test", &eps, &[]).await.unwrap();
+        catalog
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readers_of_a_cold_table_share_one_catalog_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let counting = Counting::new(seeded(&dir).await);
+        let store = Store::new(counting.clone());
+        let ns = Scope::Org.namespace();
+        let reads = futures::future::join_all((0..12).map(|_| store.rows(&ns, EPISODES))).await;
+        let sizes: Vec<usize> = reads
+            .into_iter()
+            .map(|r| r.unwrap().rows.iter().map(|b| b.num_rows()).sum())
+            .collect();
+        assert!(sizes.iter().all(|&n| n == 5), "{sizes:?}");
+        assert_eq!(counting.loads(&format!("{ns}.{EPISODES}")), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_on_a_fresh_catalog_reads_through_the_previous_stores_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = seeded(&dir).await;
+        let ns = Scope::Org.namespace();
+        let key = format!("{ns}.{EPISODES}");
+        let first = Store::new(catalog.clone());
+        first.rows(&ns, EPISODES).await.unwrap();
+
+        // Without the previous store's cache, the first read goes to the catalog.
+        let cold = Counting::new(catalog.clone());
+        Store::new(cold.clone()).rows(&ns, EPISODES).await.unwrap();
+        assert_eq!(cold.loads(&key), 1);
+
+        // Sharing it, reads don't, until the store reloads what is cached through its own catalog.
+        let fresh = Counting::new(catalog.clone());
+        let next = Store::new(fresh.clone()).sharing_caches(&first);
+        let rows = next.rows(&ns, EPISODES).await.unwrap();
+        assert_eq!(rows.rows.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
+        assert_eq!(fresh.total(), 0);
+        next.rewarm().await;
+        assert_eq!(fresh.loads(&key), 1, "reloaded once through the new catalog");
+        next.rows(&ns, EPISODES).await.unwrap();
+        assert_eq!(fresh.loads(&key), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn past_the_hard_staleness_limit_a_read_waits_for_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let counting = Counting::new(seeded(&dir).await);
+        let ns = Scope::Org.namespace();
+        let key = format!("{ns}.{EPISODES}");
+        let mut store = Store::new(counting.clone());
+        store.rows(&ns, EPISODES).await.unwrap();
+        store.rows(&ns, EPISODES).await.unwrap();
+        assert_eq!(counting.loads(&key), 1, "within the limit: served from memory");
+        store.hard_staleness = Duration::ZERO;
+        store.rows(&ns, EPISODES).await.unwrap();
+        assert_eq!(counting.loads(&key), 2);
     }
 }
 
