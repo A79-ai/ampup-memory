@@ -14,7 +14,9 @@ fn memstore(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     cmd.args(args)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("MEMSTORE_CONFIG_DIR", dir.join("home"));
+        .env("MEMSTORE_CONFIG_DIR", dir.join("home"))
+        // The server's index updates write under the test's directory, not the working directory.
+        .env("MEMSTORE_INDEX_URI", dir.join("index"));
     for (k, v) in env {
         cmd.env(k, v);
     }

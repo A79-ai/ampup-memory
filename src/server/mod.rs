@@ -1918,7 +1918,8 @@ async fn refresh(state: &State) -> Result<()> {
         .sharing_directory(&previous)
         .sharing_caches(&previous)
         // The index stays where serving started it (`Options::index_base`), not the default location.
-        .with_index_base(previous.index_base()),
+        .with_index_base(previous.index_base())
+        .with_chunking(previous.chunking().0, previous.chunking().1),
     );
     *state.store.write().unwrap() = store.clone();
     let rewarm = store.clone();
@@ -3822,6 +3823,12 @@ async fn facts(
     if offset + k > MAX_DEPTH {
         return Err(ToolError(format!("a search pages to {MAX_DEPTH} facts at most")).into());
     }
+    // A paged search's first page pins what it reads the same way, so its cursor names exactly that.
+    let pin = match (pin, page) {
+        (Some(p), _) => Some(p),
+        (None, Value::Null) => None,
+        (None, _) => Some(session.page_pin(store, session.now()).await?),
+    };
     let session = match &pin {
         Some(p) => session.resume(store, p).await?,
         None => session.clone(),
@@ -3837,10 +3844,15 @@ async fn facts(
         .await?;
     let more = found.len() > offset + k;
     let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
-    let next = more.then(|| {
-        let pin = pin.unwrap_or_else(|| session.page_pin(now));
-        format!("{}.{fingerprint}.{}", offset + k, pin.encode())
-    });
+    let next = match (more, pin) {
+        (false, _) => None,
+        (true, Some(p)) => Some(format!("{}.{fingerprint}.{}", offset + k, p.encode())),
+        (true, None) => Some(format!(
+            "{}.{fingerprint}.{}",
+            offset + k,
+            session.page_pin(store, now).await?.encode()
+        )),
+    };
     let mut snippets: HashMap<String, Option<String>> = HashMap::new();
     let mut hits = Vec::with_capacity(found.len());
     for h in &found {

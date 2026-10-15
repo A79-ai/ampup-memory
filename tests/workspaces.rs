@@ -217,6 +217,7 @@ async fn two_workspaces_are_loaded_snapshotted_served_side_by_side_and_deleted()
         None,
         Some("orca_blind"),
         MAIN,
+        false,
     )
     .await
     .unwrap();
@@ -237,6 +238,7 @@ async fn two_workspaces_are_loaded_snapshotted_served_side_by_side_and_deleted()
         None,
         Some("orca_blind"),
         MAIN,
+        false,
     )
     .await;
     assert!(
@@ -257,6 +259,7 @@ async fn two_workspaces_are_loaded_snapshotted_served_side_by_side_and_deleted()
         None,
         Some("orca_goal"),
         MAIN,
+        false,
     )
     .await
     .unwrap();

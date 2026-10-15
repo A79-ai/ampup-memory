@@ -1,6 +1,6 @@
 //! Pages read the memory their first page read, end to end on a real `memstore serve` over HTTP:
 //! typed-query cursors and `/search` pages (`k` up to 500, an offset or a cursor) neither repeat nor skip
-//! rows when a commit lands between them, while a fresh query sees the commit.
+//! rows when a commit lands between them, or an index update, while a fresh query sees the commit.
 
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,8 @@ async fn pages_read_the_memory_their_first_page_read() {
     for i in 0..8 {
         seed(&store, &Scope::Org, MAIN, &format!("svc{i}")).await;
     }
+    // Indexed, so pages search the index; it is updated again between pages below.
+    memstore::search::update(&store, &Scope::Org).await.unwrap();
     let port = free_port();
     tokio::spawn(serve_with(
         port,
@@ -141,6 +143,7 @@ async fn pages_read_the_memory_their_first_page_read() {
 
     // A commit that would land in both answers; the server sees it before the next pages are asked for.
     seed(&store, &Scope::Org, MAIN, "aardvark").await;
+    memstore::search::update(&store, &Scope::Org).await.unwrap();
     let waited = Instant::now();
     loop {
         let now = query(facts_q.clone()).await;
@@ -196,4 +199,68 @@ async fn pages_read_the_memory_their_first_page_read() {
     )
     .await;
     assert_eq!(status, 400, "a cursor of another search");
+
+    // An index update between pages: a search's later pages rank with the index its first page searched.
+    // "quokka" is rarer than "wombat" now, so the quokka note ranks first by keyword; thirty more indexed
+    // quokkas would make it the commoner word.
+    let note = |entity: &str, value: &str| {
+        let ep = Episode::new("notes", format!("{entity}: {value}").as_bytes(), &["*"]);
+        let f = Fact::new(entity, "says", value).from_episodes(&[&ep]);
+        (ep, f)
+    };
+    let (eps, facts): (Vec<Episode>, Vec<Fact>) = [
+        note("note:x", "quokka"),
+        note("note:y", "wombat"),
+        note("note:z", "wombat"),
+    ]
+    .into_iter()
+    .unzip();
+    store
+        .commit(&Scope::Org, "test", &eps, &facts)
+        .await
+        .unwrap();
+    memstore::search::update(&store, &Scope::Org).await.unwrap();
+    let words = |page: Value, k: u64| async move {
+        let (status, body) = post(
+            &format!("{s}/search"),
+            &[],
+            json!({"data": [[0, "quokka wombat", k, -1, 0, page]]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["data"][0][1].clone()
+    };
+    let waited = Instant::now();
+    let w1 = loop {
+        let w1 = words(json!(0), 1).await;
+        if w1["hits"][0]["entity"] == "note:x" {
+            break w1;
+        }
+        assert!(waited.elapsed() < Duration::from_secs(15), "{w1}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut w_paged = hit_ids(&w1["hits"]);
+    let mut w_cursor = w1["cursor"].clone();
+    let (eps, facts): (Vec<Episode>, Vec<Fact>) = (0..30)
+        .map(|i| note(&format!("note:q{i}"), "quokka"))
+        .unzip();
+    store
+        .commit(&Scope::Org, "test", &eps, &facts)
+        .await
+        .unwrap();
+    memstore::search::update(&store, &Scope::Org).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await; // past the server's staleness window
+    let c = w_cursor.as_str().unwrap();
+    let w_before =
+        hit_ids(&words(json!(format!("0.{}", c.split_once('.').unwrap().1)), 500).await["hits"]);
+    assert_eq!(w_paged, w_before[..1], "the first page is the first hit");
+    while let Some(c) = w_cursor.as_str().map(String::from) {
+        let page = words(json!(c), 2).await;
+        w_paged.extend(hit_ids(&page["hits"]));
+        w_cursor = page["cursor"].clone();
+    }
+    assert_eq!(
+        w_paged, w_before,
+        "pages after an index update repeated or skipped a hit"
+    );
 }

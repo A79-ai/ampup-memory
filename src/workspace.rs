@@ -85,6 +85,11 @@ pub struct Snapshot {
     /// µs since the epoch.
     pub taken_at: i64,
     pub actor: String,
+    /// Per scope, the index versions its pinned searches use: the newest update of each index that covers
+    /// nothing the snapshot doesn't reach, tagged with the snapshot's id so they are kept. A scope missing
+    /// here (a snapshot from before indexes were pinned) searches the current indexes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub index: BTreeMap<String, crate::search::IndexPin>,
 }
 
 impl Snapshot {
@@ -221,6 +226,42 @@ pub async fn snapshot(
         serde_json::to_string(&heads)?
     ));
     let id = format!("snap_{}", &crate::auth::hex(&h.finalize())[..16]);
+    let have = store.snapshots(ws).await?;
+    // Taken before: the same memory, read with the same index versions (a new label is another row).
+    if let Some(old) = have.iter().find(|s| s.id == id) {
+        if label.is_some()
+            && !have
+                .iter()
+                .any(|s| s.id == id && s.label.as_deref() == label)
+        {
+            let mut again = old.clone();
+            again.label = label.map(String::from);
+            again.taken_at = crate::now_micros();
+            again.actor = actor.into();
+            store.append_snapshot(&again).await?;
+        }
+        return Ok(old.clone());
+    }
+    let mut index = BTreeMap::new();
+    for (name, branches) in &heads {
+        let scope = Scope::parse(name)?;
+        let all: Vec<String> = branches.values().flatten().cloned().collect();
+        let reach = store.reachable(&scope, &all).await?;
+        let (fdir, pdir) = (
+            crate::search::dir_uri(store, &scope),
+            crate::search::passages::dir_uri(store, &scope),
+        );
+        let pin = crate::search::IndexPin {
+            facts: crate::search::newest_within(&crate::search::coverage(&fdir).await?, &reach),
+            passages: crate::search::newest_within(&crate::search::coverage(&pdir).await?, &reach),
+        };
+        for (dir, c) in [(&fdir, &pin.facts), (&pdir, &pin.passages)] {
+            if let Some(c) = c {
+                crate::search::tag_versions(dir, c, &id).await?;
+            }
+        }
+        index.insert(name.clone(), pin);
+    }
     let snap = Snapshot {
         id,
         workspace: ws.into(),
@@ -229,15 +270,44 @@ pub async fn snapshot(
         label: label.map(String::from),
         taken_at: crate::now_micros(),
         actor: actor.into(),
+        index,
     };
-    let have = store.snapshots(ws).await?;
-    if !have
-        .iter()
-        .any(|s| s.id == snap.id && (snap.label.is_none() || s.label == snap.label))
-    {
-        store.append_snapshot(&snap).await?;
+    store.append_snapshot(&snap).await?;
+    Ok(snap)
+}
+
+/// What a snapshot's pinned searches read from the tables rather than an index: per scope and kind of
+/// index, a line for each index that covers less than the snapshot (none at all, or an update from
+/// before its last commits). Empty when its indexes cover all of it.
+pub async fn unindexed(store: &Store, snap: &Snapshot) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for (name, pin) in &snap.index {
+        let scope = Scope::parse(name)?;
+        let wanted: Vec<&String> = snap
+            .heads
+            .get(name)
+            .into_iter()
+            .flat_map(|b| b.values().flatten())
+            .collect();
+        for (kind, c) in [("facts", &pin.facts), ("passages", &pin.passages)] {
+            let gap = match c {
+                None if wanted.is_empty() => None,
+                None => Some("no index".to_string()),
+                Some(c) => {
+                    let had: Vec<String> = c.heads.values().flatten().cloned().collect();
+                    let reach = store.reachable(&scope, &had).await?;
+                    let missing = wanted.iter().filter(|h| !reach.contains(**h)).count();
+                    (missing > 0).then(|| format!("an index from before {missing} of its heads"))
+                }
+            };
+            if let Some(g) = gap {
+                out.push(format!(
+                    "{name}: {kind} searches read {g}; the rest from the tables (run `memstore index {name}` before snapshotting)"
+                ));
+            }
+        }
     }
-    Ok(have.into_iter().find(|s| s.id == snap.id).unwrap_or(snap))
+    Ok(out)
 }
 
 /// Snapshots read so far, by workspace and id: they never change, so a server reads each once.
@@ -283,8 +353,9 @@ pub async fn read_session(
     let snap = find_snapshot(store, ws, at).await?;
     let branch = branch.unwrap_or(&snap.branch);
     let heads = snap.heads_of(scope, branch)?;
+    let index = snap.index.get(&scope.to_string()).cloned();
     store
-        .pin_at(scope, branch, &snap.id, &heads, snap.taken_at)
+        .pin_at(scope, branch, &snap.id, &heads, snap.taken_at, index)
         .await
 }
 

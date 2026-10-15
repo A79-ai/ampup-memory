@@ -131,23 +131,53 @@ impl PassageFilter {
     }
 }
 
+/// The chunking a store starts with, as (bytes, overlap): `MEMSTORE_CHUNK_BYTES` and
+/// `MEMSTORE_CHUNK_OVERLAP`, else [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
+pub fn default_chunking() -> (usize, usize) {
+    let var = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(d)
+    };
+    let bytes = var("MEMSTORE_CHUNK_BYTES", CHUNK_BYTES).max(100);
+    let overlap = std::env::var("MEMSTORE_CHUNK_OVERLAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(OVERLAP_BYTES)
+        .min(bytes / 2);
+    (bytes, overlap)
+}
+
 /// Split text into chunks of about [`CHUNK_BYTES`], preferring paragraph, then sentence, then
 /// line, then word boundaries in the second half of each window, with [`OVERLAP_BYTES`] overlap.
 pub fn chunks(body: &str) -> Vec<String> {
+    chunks_with(body, (CHUNK_BYTES, OVERLAP_BYTES))
+}
+
+/// [`chunks`] with another chunking: (bytes, overlap).
+pub fn chunks_with(body: &str, chunking: (usize, usize)) -> Vec<String> {
     let body = body.trim();
-    spans(body)
+    spans_with(body, chunking)
         .into_iter()
         .map(|(a, z)| body[a..z].to_string())
         .collect()
 }
 
 /// The byte ranges of `body` that [`chunks`] cuts it into (`body` already trimmed).
+#[cfg(test)]
 fn spans(body: &str) -> Vec<(usize, usize)> {
+    spans_with(body, (CHUNK_BYTES, OVERLAP_BYTES))
+}
+
+/// The byte ranges of `body` that [`chunks_with`] cuts it into (`body` already trimmed).
+fn spans_with(body: &str, (chunk_bytes, overlap_bytes): (usize, usize)) -> Vec<(usize, usize)> {
     let n = body.len();
     let mut out = vec![];
     let mut start = 0;
     while start < n {
-        let mut end = floor_boundary(body, (start + CHUNK_BYTES).min(n));
+        let mut end = floor_boundary(body, (start + chunk_bytes).min(n));
         if end < n {
             let window = &body[start..end];
             let min = window.len() / 2;
@@ -176,7 +206,7 @@ fn spans(body: &str) -> Vec<(usize, usize)> {
             break;
         }
         // Start the next chunk a little before this one ended, at the start of a word.
-        let mut next = ceil_boundary(body, end.saturating_sub(OVERLAP_BYTES).max(start + 1));
+        let mut next = ceil_boundary(body, end.saturating_sub(overlap_bytes).max(start + 1));
         if let Some(i) = body[next..end].find(char::is_whitespace) {
             next = ceil_boundary(body, next + i + 1);
         }
@@ -199,14 +229,47 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
     i.min(s.len())
 }
 
-fn uri(base: &str, scope: &Scope, part: &str) -> String {
-    // Named by the embedding provider too, except the default local model (see `crate::search::embed`).
+/// The passage index's directory name under the scope's index location: its layout, then the embedding
+/// provider (except the default local model, see `crate::search::embed`) and the chunking (except the
+/// default), so each configuration is an index of its own.
+pub fn dir_name(store: &Store) -> String {
     let emb = crate::search::embed::provider().layout_tag();
+    let (bytes, overlap) = store.chunking();
+    let chunk = if (bytes, overlap) == (CHUNK_BYTES, OVERLAP_BYTES) {
+        String::new()
+    } else {
+        format!("-c{bytes}-{overlap}")
+    };
+    format!("{LAYOUT}{emb}{chunk}")
+}
+
+/// Where the scope's passage index lives in the store's index location.
+pub fn dir_uri(store: &Store, scope: &Scope) -> String {
     format!(
-        "{}/{}/{LAYOUT}{emb}/{part}.lance",
-        base.trim_end_matches('/'),
-        scope.namespace()
+        "{}/{}/{}",
+        store.index_base().trim_end_matches('/'),
+        scope.namespace(),
+        dir_name(store)
     )
+}
+
+/// What the passage index is built with.
+pub fn config(store: &Store) -> search::IndexConfig {
+    let (bytes, overlap) = store.chunking();
+    search::IndexConfig {
+        kind: "passages".into(),
+        layout: LAYOUT.into(),
+        embedding: crate::search::embed::provider().describe(),
+        dims: search::dims(),
+        chunk_bytes: Some(bytes),
+        chunk_overlap: Some(overlap),
+        bm25: search::bm25_settings(),
+        dir: dir_name(store),
+    }
+}
+
+fn uri(store: &Store, scope: &Scope, part: &str) -> String {
+    format!("{}/{part}.lance", dir_uri(store, scope))
 }
 
 fn schema() -> Arc<Schema> {
@@ -400,8 +463,9 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
 /// update) and rebuild the indexes. Returns (passages written, files, chunks embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     crate::workspace::check_index(store, scope).await?;
-    let base = store.index_base();
-    let (p_uri, f_uri) = (uri(base, scope, "passages"), uri(base, scope, "files"));
+    // The heads before the files are read: every commit reachable from them has its rows in those files.
+    let heads = store.branch_heads(scope).await?;
+    let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
     let held = match open(&f_uri).await? {
         Some(f) => search::covered(&f).await?,
         None => HashSet::new(),
@@ -452,6 +516,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         }
     }
     if fresh.is_empty() && stale == 0 {
+        record_coverage(store, scope, heads).await?;
         return Ok((0, 0, 0));
     }
     let rows: Vec<(String, EpisodeRow)> = fresh
@@ -475,7 +540,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         let Some(body) = bodies.get(&r.id) else {
             continue;
         };
-        for (i, text) in chunks(&String::from_utf8_lossy(body))
+        for (i, text) in chunks_with(&String::from_utf8_lossy(body), store.chunking())
             .into_iter()
             .enumerate()
         {
@@ -549,7 +614,24 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
     OPEN.lock().unwrap().remove(&p_uri);
+    record_coverage(store, scope, heads).await?;
     Ok((out.len(), fresh.len(), missing.len()))
+}
+
+/// Record in the index's manifest that it now covers `heads` (read before its files were), with each
+/// part's version and the configuration; nothing when the newest record already says so.
+async fn record_coverage(
+    store: &Store,
+    scope: &Scope,
+    heads: std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let mut versions = std::collections::BTreeMap::new();
+    for part in ["passages", "files"] {
+        if let Some(d) = open(&uri(store, scope, part)).await? {
+            versions.insert(part.to_string(), d.version().version);
+        }
+    }
+    search::record_coverage(&dir_uri(store, scope), heads, versions, config(store)).await
 }
 
 /// The passages dataset and the files it holds, opened once per process and re-checked after
@@ -565,8 +647,7 @@ static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =
     std::sync::LazyLock::new(Default::default);
 
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
-    let base = store.index_base();
-    let (p_uri, f_uri) = (uri(base, scope, "passages"), uri(base, scope, "files"));
+    let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     if let Some(o) = &cached
         && o.checked.elapsed() < store.max_staleness()
@@ -597,6 +678,60 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     Ok(fresh)
 }
 
+/// The dataset version of each part of the scope's passage index that reads use now; empty without one.
+pub(crate) async fn current_versions(
+    store: &Store,
+    scope: &Scope,
+) -> Result<std::collections::BTreeMap<String, u64>> {
+    let o = open_cached(store, scope).await?;
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(v) = o.files_version {
+        out.insert("files".to_string(), v);
+    }
+    if let Some(d) = &o.passages {
+        out.insert("passages".to_string(), d.version().version);
+    }
+    Ok(out)
+}
+
+/// The passage index a read uses: the current one, or for a pinned read the version its snapshot recorded
+/// (or none, when it recorded none).
+async fn index_for(
+    store: &Store,
+    scope: &Scope,
+    pin: Option<&search::IndexPin>,
+) -> Result<Arc<OpenIndex>> {
+    let Some(pin) = pin else {
+        return open_cached(store, scope).await;
+    };
+    let Some(c) = &pin.passages else {
+        return Ok(Arc::new(OpenIndex {
+            checked: std::time::Instant::now(),
+            files_version: None,
+            passages: None,
+            held: Arc::default(),
+        }));
+    };
+    search::check_config(c, &config(store))?;
+    let dir = dir_uri(store, scope);
+    let key = format!("{dir}/@{}", serde_json::to_string(&c.versions)?);
+    if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
+        return Ok(o);
+    }
+    let files = search::checkout(&dir, c, "files").await?;
+    let o = Arc::new(OpenIndex {
+        checked: std::time::Instant::now(),
+        files_version: files.as_ref().map(|f| f.version().version),
+        passages: search::checkout(&dir, c, "passages").await?,
+        held: Arc::new(match &files {
+            Some(f) => search::covered(f).await?,
+            None => HashSet::new(),
+        }),
+    });
+    OPEN.lock().unwrap().insert(key, o.clone());
+    Ok(o)
+}
+
 /// Chunks of the episodes in files the index doesn't hold, read from the table and the bodies.
 async fn tail(
     store: &Store,
@@ -609,10 +744,13 @@ async fn tail(
         .filter(|(k, _)| !held.contains(*k))
         .flat_map(|(_, bs)| bs.iter().flat_map(episode_rows).collect::<Vec<_>>())
         .collect();
+    // Cached by chunking and episode: stores that chunk differently share the process.
+    let (bytes, overlap) = store.chunking();
+    let key = |id: &str| format!("{bytes}/{overlap}/{id}");
     let missing: Vec<String> = {
         let cache = TAIL.lock().unwrap();
         rows.iter()
-            .filter(|r| !cache.contains_key(&r.id))
+            .filter(|r| !cache.contains_key(&key(&r.id)))
             .map(|r| r.id.clone())
             .collect::<HashSet<_>>()
             .into_iter()
@@ -625,7 +763,10 @@ async fn tail(
             cache.clear();
         }
         for (id, b) in bodies {
-            cache.insert(id, Arc::new(chunks(&String::from_utf8_lossy(&b))));
+            cache.insert(
+                key(&id),
+                Arc::new(chunks_with(&String::from_utf8_lossy(&b), store.chunking())),
+            );
         }
     }
     let cache = TAIL.lock().unwrap();
@@ -633,7 +774,7 @@ async fn tail(
         .iter()
         .flat_map(|r| {
             cache
-                .get(&r.id)
+                .get(&key(&r.id))
                 .map(|cs| {
                     cs.iter()
                         .enumerate()
@@ -664,6 +805,7 @@ pub(crate) async fn search(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
+    pin: Option<&search::IndexPin>,
     who: &Principal,
     text: Option<&str>,
     extra: &[String],
@@ -671,7 +813,7 @@ pub(crate) async fn search(
     k: usize,
     rank: search::Rank,
 ) -> Result<Vec<PassageHit>> {
-    let index = open_cached(store, scope).await?;
+    let index = index_for(store, scope, pin).await?;
     let files = store.episode_files(scope).await?;
     // Of a document kept in versions, only the one current by the filter's end shows.
     let visible = |p: &Passage| {
@@ -1156,7 +1298,7 @@ pub(crate) async fn read(
         };
         let body = String::from_utf8_lossy(body);
         let body = body.trim();
-        let sp = spans(body);
+        let sp = spans_with(body, store.chunking());
         let n = sp.len().max(1);
         let (text, shown) = if body.len() <= READ_BYTES || sp.is_empty() {
             (body.to_string(), (0, n - 1))

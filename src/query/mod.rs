@@ -706,13 +706,14 @@ pub async fn run_json(
 ) -> Result<Value> {
     let v = expand_metric(v, session.schema().as_deref())?;
     // A cursor carries what its first page read: a later page reads that again, whatever landed since.
-    let pin = cursor_pin(&v)?;
-    let session = match &pin {
-        Some(p) => session.resume(store, p).await?,
-        None => session.clone(),
+    // The first page pins what it reads the same way, so its cursor names exactly that.
+    let pin = match cursor_pin(&v)? {
+        Some(p) => p,
+        None => session.page_pin(store, session.now()).await?,
     };
-    let mut q = Query::parse(&v, pin.as_ref().map_or_else(|| session.now(), |p| p.at))?;
-    q.pin = Some(pin.unwrap_or_else(|| session.page_pin(q.now)).encode());
+    let session = session.resume(store, &pin).await?;
+    let mut q = Query::parse(&v, pin.at)?;
+    q.pin = Some(pin.encode());
     run(store, &session, who, &q).await
 }
 
@@ -1715,6 +1716,7 @@ impl Exec<'_> {
             self.store,
             self.session.scope(),
             self.session.vis(),
+            self.session.index_pin(),
             self.who,
             q.text.as_deref(),
             &extra,
