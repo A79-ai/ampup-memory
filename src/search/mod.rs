@@ -11,9 +11,10 @@
 //! freshness never waits on indexing (NFR-3). Every hit is post-filtered like a read.
 
 pub mod embed;
+pub mod manage;
 pub mod passages;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -30,6 +31,8 @@ use lance_index::IndexType;
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
+
+use serde::{Deserialize, Serialize};
 
 use crate::{Fact, Principal, Scope, Store};
 
@@ -165,18 +168,213 @@ pub fn default_index_base() -> String {
     })
 }
 
-fn base_uri(base: &str, scope: &Scope) -> String {
+/// The facts index's directory name under the scope's index location.
+pub fn dir_name() -> String {
     // v6: open/closed parts with the fact's quote, embedding and typed columns (filterable),
     // plus a files marker; older layouts are ignored (the next `update` rebuilds the index from
     // the facts table).
     // The default local model keeps the original path, so existing indexes stay valid; any other
     // embedding provider or model gets its own (see `crate::search::embed`).
+    format!("{LAYOUT}{}", crate::search::embed::provider().layout_tag())
+}
+
+const LAYOUT: &str = "v6";
+
+fn base_uri(base: &str, scope: &Scope) -> String {
     format!(
-        "{}/{}/v6{}",
+        "{}/{}/{}",
         base.trim_end_matches('/'),
         scope.namespace(),
-        crate::search::embed::provider().layout_tag()
+        dir_name()
     )
+}
+
+/// Where the scope's facts index lives in the store's index location.
+pub fn dir_uri(store: &Store, scope: &Scope) -> String {
+    base_uri(store.index_base(), scope)
+}
+
+/// What an index is built with: its layout, embedding model, chunking (passages) and keyword (BM25)
+/// settings. Each configuration has a directory of its own under the scope's index location
+/// ([`IndexConfig::dir`]), so a change builds a second index beside the first and never edits it; the
+/// first stays readable, by a store configured as it was, until it is dropped (`memstore index drop`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IndexConfig {
+    /// `facts` or `passages`.
+    pub kind: String,
+    pub layout: String,
+    /// The embedding provider and model, with its width.
+    pub embedding: String,
+    pub dims: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_overlap: Option<usize>,
+    /// The keyword index's tokenizer settings (Lance's inverted index, BM25-ranked), as JSON.
+    pub bm25: String,
+    /// The directory it lives in.
+    pub dir: String,
+}
+
+/// The keyword index's settings, as JSON.
+pub fn bm25_settings() -> String {
+    serde_json::to_string(&InvertedIndexParams::default()).unwrap_or_default()
+}
+
+/// What the facts index is built with.
+pub fn config() -> IndexConfig {
+    IndexConfig {
+        kind: "facts".into(),
+        layout: LAYOUT.into(),
+        embedding: crate::search::embed::provider().describe(),
+        dims: dims(),
+        chunk_bytes: None,
+        chunk_overlap: None,
+        bm25: bm25_settings(),
+        dir: dir_name(),
+    }
+}
+
+/// One update of an index, as its manifest (`manifest.lance` in the index's directory) records it: the
+/// ledger heads it covers, each part's dataset version after it, and the configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Coverage {
+    /// When it was recorded (µs since the epoch).
+    pub at: i64,
+    /// Per branch, the heads read before the update read the table's files: every commit reachable from
+    /// them has its rows in the index. (Rows of commits still in flight then may be there too; reads show
+    /// only committed rows a reader's branch or snapshot reaches.)
+    pub heads: BTreeMap<String, Vec<String>>,
+    pub versions: BTreeMap<String, u64>,
+    pub config: IndexConfig,
+}
+
+/// The index versions a pinned read uses (a workspace snapshot's), per kind of index: the update it was
+/// taken with, or none when the snapshot had no index of that kind covering at most its commits, so every
+/// row comes from the tables.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IndexPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<Coverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passages: Option<Coverage>,
+}
+
+fn manifest_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new("row", DataType::Utf8, false)]))
+}
+
+/// Every update recorded in the manifest of the index in `dir`, oldest first; none without a manifest.
+pub async fn coverage(dir: &str) -> Result<Vec<Coverage>> {
+    let ds = match Dataset::open(&format!("{dir}/manifest.lance")).await {
+        Ok(d) => d,
+        Err(lance::Error::DatasetNotFound { .. }) => return Ok(vec![]),
+        Err(e) => return Err(e).context("open index manifest"),
+    };
+    let batches: Vec<RecordBatch> = ds.scan().try_into_stream().await?.try_collect().await?;
+    let mut out: Vec<Coverage> = vec![];
+    for b in &batches {
+        for row in crate::strings(b, "row") {
+            out.push(serde_json::from_str(&row)?);
+        }
+    }
+    out.sort_by_key(|c| c.at);
+    Ok(out)
+}
+
+/// Record an update in the manifest of the index in `dir`, unless the newest record already says the same.
+pub(crate) async fn record_coverage(
+    dir: &str,
+    heads: BTreeMap<String, Vec<String>>,
+    versions: BTreeMap<String, u64>,
+    config: IndexConfig,
+) -> Result<()> {
+    // An index of nothing, of a scope with no commits yet: nothing to record (and no directory to make).
+    if heads.is_empty() && versions.is_empty() {
+        return Ok(());
+    }
+    if coverage(dir)
+        .await?
+        .last()
+        .is_some_and(|c| c.heads == heads && c.versions == versions && c.config == config)
+    {
+        return Ok(());
+    }
+    let c = Coverage {
+        at: crate::now_micros(),
+        heads,
+        versions,
+        config,
+    };
+    let row = RecordBatch::try_new(
+        manifest_schema(),
+        vec![Arc::new(StringArray::from(vec![serde_json::to_string(
+            &c,
+        )?]))],
+    )?;
+    let uri = format!("{dir}/manifest.lance");
+    let reader = RecordBatchIterator::new([Ok(row)], manifest_schema());
+    match Dataset::open(&uri).await {
+        Ok(mut d) => d.append(reader, None).await?,
+        Err(lance::Error::DatasetNotFound { .. }) => {
+            let params = WriteParams {
+                mode: WriteMode::Create,
+                ..Default::default()
+            };
+            Dataset::write(reader, uri.as_str(), Some(params)).await?;
+        }
+        Err(e) => return Err(e).context("open index manifest"),
+    }
+    Ok(())
+}
+
+/// The newest update in `records` that covers nothing a snapshot doesn't reach: every head it records is in
+/// `reach`, the commits reachable from the snapshot's heads.
+pub(crate) fn newest_within(records: &[Coverage], reach: &HashSet<String>) -> Option<Coverage> {
+    records
+        .iter()
+        .rev()
+        .find(|c| c.heads.values().flatten().all(|h| reach.contains(h)))
+        .cloned()
+}
+
+/// Keep the dataset versions `c` names from being cleaned up, by tagging each with `tag` (a snapshot id).
+pub(crate) async fn tag_versions(dir: &str, c: &Coverage, tag: &str) -> Result<()> {
+    for (part, v) in &c.versions {
+        let ds = Dataset::open(&format!("{dir}/{part}.lance")).await?;
+        if let Err(e) = ds.tags().create(tag, *v).await
+            && !e.to_string().contains("already exists")
+        {
+            return Err(e).with_context(|| format!("tag {dir}/{part}.lance version {v}"));
+        }
+    }
+    Ok(())
+}
+
+/// A part of an index as a pinned read sees it: the dataset at the version `c` names.
+pub(crate) async fn checkout(dir: &str, c: &Coverage, part: &str) -> Result<Option<Dataset>> {
+    let Some(v) = c.versions.get(part) else {
+        return Ok(None);
+    };
+    let ds = Dataset::open(&format!("{dir}/{part}.lance"))
+        .await
+        .with_context(|| format!("open {dir}/{part}.lance"))?;
+    Ok(Some(ds.checkout_version(*v).await.with_context(|| {
+        format!("{dir}/{part}.lance has no version {v} any more")
+    })?))
+}
+
+/// Refuse a pinned index built with another configuration than this store reads with (another embedding
+/// model's vectors can't be searched with this one's).
+pub(crate) fn check_config(c: &Coverage, now: &IndexConfig) -> Result<()> {
+    anyhow::ensure!(
+        c.config.dir == now.dir,
+        "the snapshot's {} index was built as {} and this server reads {}: serve it with that configuration",
+        now.kind,
+        c.config.dir,
+        now.dir
+    );
+    Ok(())
 }
 
 /// A scope's index is two Lance datasets of fact rows, split by whether the row's validity
@@ -342,6 +540,51 @@ struct OpenIndex {
 static OPEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<OpenIndex>>>> =
     std::sync::LazyLock::new(Default::default);
 
+impl OpenIndex {
+    /// No index: every row is read from the table.
+    fn none() -> Self {
+        OpenIndex {
+            checked: std::time::Instant::now(),
+            files_version: None,
+            open: None,
+            closed: None,
+            held: Arc::default(),
+        }
+    }
+}
+
+/// The index a read uses: the current one, or for a pinned read the versions its snapshot recorded (or
+/// none, when it recorded none).
+async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Result<Arc<OpenIndex>> {
+    let Some(pin) = pin else {
+        return open_cached(store.index_base(), scope, store.max_staleness()).await;
+    };
+    let Some(c) = &pin.facts else {
+        return Ok(Arc::new(OpenIndex::none()));
+    };
+    check_config(c, &config())?;
+    let dir = base_uri(store.index_base(), scope);
+    // Pinned versions never change: opened once per process.
+    let key = format!("{dir}/@{}", serde_json::to_string(&c.versions)?);
+    if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
+        return Ok(o);
+    }
+    let files = checkout(&dir, c, "files").await?;
+    let held = match &files {
+        Some(f) => covered(f).await?,
+        None => HashSet::new(),
+    };
+    let o = Arc::new(OpenIndex {
+        checked: std::time::Instant::now(),
+        files_version: files.as_ref().map(|f| f.version().version),
+        open: checkout(&dir, c, "open").await?,
+        closed: checkout(&dir, c, "closed").await?,
+        held: Arc::new(held),
+    });
+    OPEN.lock().unwrap().insert(key, o.clone());
+    Ok(o)
+}
+
 async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
     let (open, closed, files) = tokio::try_join!(
         open_part(base, scope, Part::Open),
@@ -459,6 +702,8 @@ async fn append_part(
 /// point of an index update), and rebuild the text and key indexes. Returns (rows, files).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     crate::workspace::check_index(store, scope).await?;
+    // The heads before the files are read: every commit reachable from them has its rows in those files.
+    let heads = store.branch_heads(scope).await?;
     let base = store.index_base();
     let held = match open_part(base, scope, Part::Files).await? {
         Some(f) => covered(&f).await?,
@@ -508,6 +753,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         }
     }
     if files.is_empty() && stale == 0 {
+        record_facts_coverage(store, scope, heads).await?;
         return Ok((0, 0));
     }
     // Split on the stored `valid_to` alone. A closure (`fact_closures`) or a newer version ends a
@@ -604,7 +850,28 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     )?;
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
     OPEN.lock().unwrap().remove(&base_uri(base, scope));
+    record_facts_coverage(store, scope, heads).await?;
     Ok((n_rows, files.len()))
+}
+
+/// Record in the facts index's manifest that it covers `heads`, with its parts' versions.
+async fn record_facts_coverage(
+    store: &Store,
+    scope: &Scope,
+    heads: BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let base = store.index_base();
+    let mut versions = BTreeMap::new();
+    for (part, name) in [
+        (Part::Open, "open"),
+        (Part::Closed, "closed"),
+        (Part::Files, "files"),
+    ] {
+        if let Some(d) = open_part(base, scope, part).await? {
+            versions.insert(name.to_string(), d.version().version);
+        }
+    }
+    record_coverage(&base_uri(base, scope), heads, versions, config()).await
 }
 
 /// A fact column a filter can test.
@@ -1031,6 +1298,7 @@ pub(crate) async fn search_with(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
+    pin: Option<&IndexPin>,
     who: &Principal,
     query: &str,
     k: usize,
@@ -1085,7 +1353,7 @@ pub(crate) async fn search_with(
             }
         };
 
-    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let index = index_for(store, scope, pin).await?;
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
     let (current, tail) = store.fact_files(scope, &index.held).await?;
@@ -1394,8 +1662,16 @@ pub async fn namespace_index_bytes(store: &Store, ns: &str) -> Result<u64> {
         !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
         "bad namespace {ns:?}"
     );
-    let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
-    let local = dir.strip_prefix("file://").unwrap_or(&dir);
+    bytes_under(&format!(
+        "{}/{ns}",
+        store.index_base().trim_end_matches('/')
+    ))
+    .await
+}
+
+/// Bytes of every file under `dir` (a local path, `file://…`, `gs://…` or `s3://…`); 0 when there is none.
+pub async fn bytes_under(dir: &str) -> Result<u64> {
+    let local = dir.strip_prefix("file://").unwrap_or(dir);
     if !local.contains("://") {
         fn walk(p: &std::path::Path) -> u64 {
             match std::fs::read_dir(p) {
@@ -1412,13 +1688,56 @@ pub async fn namespace_index_bytes(store: &Store, ns: &str) -> Result<u64> {
         }
         return Ok(walk(std::path::Path::new(local)));
     }
-    let (os, path) = lance::io::ObjectStore::from_uri(&dir).await?;
+    let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
     let mut n = 0;
     let mut files = os.read_dir_all(&path, None);
     while let Some(f) = files.try_next().await? {
         n += f.size;
     }
     Ok(n)
+}
+
+/// The names of the directories directly under `dir`, sorted; none when it doesn't exist.
+pub(crate) async fn subdirs(dir: &str) -> Result<Vec<String>> {
+    let local = dir.strip_prefix("file://").unwrap_or(dir);
+    let mut out: Vec<String> = if !local.contains("://") {
+        match std::fs::read_dir(local) {
+            Err(_) => vec![],
+            Ok(rd) => rd
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str().map(String::from))
+                .collect(),
+        }
+    } else {
+        let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
+        os.read_dir(path).await.unwrap_or_default()
+    };
+    out.sort();
+    Ok(out)
+}
+
+/// Delete `dir` and everything under it, and forget this process's open handles there.
+pub(crate) async fn remove_dir(dir: &str) -> Result<()> {
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    OPEN.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
+    passages::forget_open(&prefix);
+    let local = dir.strip_prefix("file://").unwrap_or(dir);
+    if !local.contains("://") {
+        return match std::fs::remove_dir_all(local) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("delete index {local}"))
+            }
+            _ => Ok(()),
+        };
+    }
+    let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
+    match os.remove_dir_all(path).await {
+        Err(e) if !e.to_string().to_lowercase().contains("not found") => {
+            Err(e).with_context(|| format!("delete index {dir}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every
@@ -1432,24 +1751,6 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
         "bad namespace {ns:?}"
     );
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
-    let prefix = format!("{dir}/");
-    OPEN.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
-    passages::forget_open(&prefix);
     TAIL_CACHE.lock().unwrap().clear();
-    let local = dir.strip_prefix("file://").unwrap_or(&dir);
-    if !local.contains("://") {
-        return match std::fs::remove_dir_all(local) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("delete index {local}"))
-            }
-            _ => Ok(()),
-        };
-    }
-    let (os, path) = lance::io::ObjectStore::from_uri(&dir).await?;
-    match os.remove_dir_all(path).await {
-        Err(e) if !e.to_string().to_lowercase().contains("not found") => {
-            Err(e).with_context(|| format!("delete index {dir}"))
-        }
-        _ => Ok(()),
-    }
+    remove_dir(&dir).await
 }

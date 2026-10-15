@@ -1751,7 +1751,8 @@ async fn refresh(state: &State) -> Result<()> {
         })
         .sharing_directory(&previous)
         // The index stays where serving started it (`Options::index_base`), not the default location.
-        .with_index_base(previous.index_base()),
+        .with_index_base(previous.index_base())
+        .with_chunking(previous.chunking().0, previous.chunking().1),
     );
     *state.store.write().unwrap() = store.clone();
     static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

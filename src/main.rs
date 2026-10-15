@@ -95,6 +95,9 @@ enum Cmd {
         /// Commit on this branch (it must exist) instead of main
         #[arg(long, default_value = memstore::MAIN)]
         branch: String,
+        /// Refuse unless every scope it writes to (every scope of --workspace) is empty
+        #[arg(long)]
+        fresh: bool,
     },
     /// Answer a corpus's gold questions through the fact-key API
     Eval {
@@ -105,8 +108,9 @@ enum Cmd {
         #[arg(long)]
         warm: bool,
     },
-    /// Bring a scope's fact and passage indexes up to date
-    Index { scope: String },
+    /// Bring a scope's fact and passage indexes up to date (`index <scope>`), or wait for them, check,
+    /// rebuild, verify, list and drop them
+    Index(IndexArgs),
     /// Schemas: list the built-in ones, read or set a scope's
     #[command(subcommand)]
     Schema(SchemaCmd),
@@ -205,6 +209,47 @@ enum SchemaCmd {
         #[arg(long)]
         breaking: bool,
     },
+}
+
+#[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct IndexArgs {
+    #[command(subcommand)]
+    cmd: Option<IndexCmd>,
+    /// The scope to bring up to date
+    scope: Option<String>,
+    /// Don't update: wait until the indexes cover the head (as a server updates them)
+    #[arg(long)]
+    wait: bool,
+    /// With --wait: this branch's head only
+    #[arg(long)]
+    branch: Option<String>,
+    /// With --wait: give up after this many seconds
+    #[arg(long, default_value_t = 600)]
+    timeout: u64,
+}
+
+#[derive(Subcommand)]
+enum IndexCmd {
+    /// The heads each index covers, the scope's heads, the tail not indexed yet, and the configuration
+    Status { scope: String },
+    /// Build the indexes from the tables into an empty location
+    Rebuild {
+        scope: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// Compare the incremental indexes with a rebuild (into a temporary location, unless --against one);
+    /// fails on any difference
+    Verify {
+        scope: String,
+        #[arg(long)]
+        against: Option<String>,
+    },
+    /// Every index of the scope in the index location, with its configuration and size
+    List { scope: String },
+    /// Delete an index of another configuration (a directory `index list` shows)
+    Drop { scope: String, dir: String },
 }
 
 #[derive(Subcommand)]
@@ -525,7 +570,33 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&answer)?);
             eprintln!("{} ms", t.elapsed().as_millis());
         }
-        Cmd::Index { scope } => {
+        Cmd::Index(IndexArgs { cmd: Some(c), .. }) => index_cmd(&store, catalog, c).await?,
+        Cmd::Index(IndexArgs {
+            cmd: None,
+            scope: Some(scope),
+            wait: true,
+            branch,
+            timeout,
+        }) => {
+            let s = memstore::search::manage::wait(
+                &store,
+                &Scope::parse(&scope)?,
+                branch.as_deref(),
+                std::time::Duration::from_secs(timeout),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&s)?);
+        }
+        Cmd::Index(IndexArgs {
+            cmd: None,
+            scope: None,
+            ..
+        }) => anyhow::bail!("memstore index <scope>, or index status|rebuild|verify|list|drop"),
+        Cmd::Index(IndexArgs {
+            cmd: None,
+            scope: Some(scope),
+            ..
+        }) => {
             let scope = Scope::parse(&scope)?;
             let t = std::time::Instant::now();
             let (rows, files) = memstore::search::update(&store, &scope).await?;
@@ -620,6 +691,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             only,
             workspace,
             branch,
+            fresh,
         } => {
             if let Some(ws) = &workspace {
                 memstore::workspace::get(&store, ws).await?;
@@ -632,7 +704,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                     episodes_per_commit,
                     only.as_deref(),
                     workspace.as_deref(),
-                    &branch
+                    &branch,
+                    fresh
                 )
                 .await?
             );
@@ -657,6 +730,50 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Dataset(_)
         | Cmd::Schema(SchemaCmd::List) => {
             unreachable!("handled before the catalog")
+        }
+    }
+    Ok(())
+}
+
+async fn index_cmd(
+    store: &Store,
+    catalog: std::sync::Arc<dyn iceberg::Catalog>,
+    c: IndexCmd,
+) -> Result<()> {
+    use memstore::search::manage;
+    let elsewhere = |base: &str| {
+        let (bytes, overlap) = store.chunking();
+        Store::new(catalog.clone())
+            .with_index_base(base)
+            .with_chunking(bytes, overlap)
+    };
+    match c {
+        IndexCmd::Status { scope } => {
+            let s = manage::status(store, &Scope::parse(&scope)?).await?;
+            println!("{}", serde_json::to_string_pretty(&s)?);
+        }
+        IndexCmd::Rebuild { scope, to } => {
+            println!(
+                "{}",
+                manage::rebuild(&elsewhere(&to), &Scope::parse(&scope)?).await?
+            );
+        }
+        IndexCmd::Verify { scope, against } => {
+            let temp =
+                std::env::temp_dir().join(format!("memstore-verify-{}", uuid::Uuid::new_v4()));
+            let base = against.unwrap_or_else(|| temp.display().to_string());
+            let r = manage::verify(store, &elsewhere(&base), &Scope::parse(&scope)?).await;
+            let _ = std::fs::remove_dir_all(&temp);
+            println!("{}", r?);
+        }
+        IndexCmd::List { scope } => {
+            for i in manage::list(store, &Scope::parse(&scope)?).await? {
+                println!("{i}");
+            }
+        }
+        IndexCmd::Drop { scope, dir } => {
+            manage::drop_dir(store, &Scope::parse(&scope)?, &dir).await?;
+            println!("dropped {dir} of {scope}");
         }
     }
     Ok(())
@@ -716,6 +833,9 @@ async fn workspace(store: &Store, w: WorkspaceCmd) -> Result<()> {
         } => {
             let s = ws::snapshot(store, &owner.user, &name, &branch, label.as_deref()).await?;
             println!("{}", s.id);
+            for gap in ws::unindexed(store, &s).await? {
+                eprintln!("note: {gap}");
+            }
         }
         WorkspaceCmd::Delete { ws: name, confirm } => {
             println!(

@@ -747,11 +747,19 @@ pub struct Session {
     /// The time a session pinned to a snapshot reads as of (when it was taken): "now" in its queries and
     /// the recency its searches rank by, so the same reads give the same answers later.
     at: Option<i64>,
+    /// A pinned session's index versions: its searches rank with the indexes as its snapshot recorded
+    /// them, never with a later update's.
+    index: Option<Arc<search::IndexPin>>,
 }
 
 impl Session {
     pub fn scope(&self) -> &Scope {
         &self.scope
+    }
+
+    /// The index versions a pinned session searches with; none for a session on the current indexes.
+    pub(crate) fn index_pin(&self) -> Option<&search::IndexPin> {
+        self.index.as_deref()
     }
 
     /// The time this session reads as of: its snapshot's, else now (µs since the epoch).
@@ -823,6 +831,7 @@ impl Session {
             store,
             &self.scope,
             &self.vis,
+            self.index.as_deref(),
             who,
             query,
             k,
@@ -849,6 +858,7 @@ impl Session {
             store,
             &self.scope,
             &self.vis,
+            self.index.as_deref(),
             who,
             query,
             k,
@@ -918,6 +928,43 @@ impl Session {
     }
 }
 
+/// What a branch of a scope already holds ([`Store::committed_rows`]): reloading a corpus skips it.
+#[derive(Default, Debug)]
+pub struct Committed {
+    /// Each committed episode's newest ACL, sorted.
+    pub episodes: HashMap<String, Vec<String>>,
+    pub fact_ids: HashSet<String>,
+    /// Each committed fact's entity, predicate, value and sorted evidence.
+    pub fact_keys: HashSet<(String, String, String, Vec<String>)>,
+    /// (fact id, end, episode id) of each committed closure.
+    pub closures: HashSet<(String, i64, String)>,
+}
+
+impl Committed {
+    pub fn fact_key(f: &Fact) -> (String, String, String, Vec<String>) {
+        let mut sources = f.source_episodes.clone();
+        sources.sort();
+        (
+            f.entity.clone(),
+            f.predicate.clone(),
+            f.value.clone(),
+            sources,
+        )
+    }
+
+    /// Whether this fact is committed already: by id, or the same claim from the same evidence.
+    pub fn has_fact(&self, f: &Fact) -> bool {
+        self.fact_ids.contains(&f.fact_id) || self.fact_keys.contains(&Self::fact_key(f))
+    }
+
+    /// Whether this episode is committed already, with this ACL (a changed ACL is a change to load).
+    pub fn has_episode(&self, e: &Episode) -> bool {
+        let mut acl = e.acl.clone();
+        acl.sort();
+        self.episodes.get(&e.episode_id) == Some(&acl)
+    }
+}
+
 /// A commit waiting for the group-commit leader.
 struct PendingCommit {
     scope: Scope,
@@ -969,6 +1016,9 @@ pub struct Store {
     no_side_table: Mutex<HashMap<String, Instant>>,
     clock_offset_us: i64,
     index_base: String,
+    /// How passages are chunked, as (bytes, overlap): `MEMSTORE_CHUNK_BYTES` and `MEMSTORE_CHUNK_OVERLAP`
+    /// (default 1500 and 150). Another chunking is another passage index ([`search::passages`]).
+    chunking: (usize, usize),
     group: Mutex<Group>,
     /// The directory as last folded, and its writes. Shared by the stores a server makes in turn
     /// ([`Store::sharing_directory`]), so a new store neither re-reads the log nor races its own server.
@@ -1026,6 +1076,7 @@ impl Store {
             no_side_table: Mutex::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
+            chunking: search::passages::default_chunking(),
             group: Mutex::default(),
             dir: Arc::default(),
         }
@@ -2191,16 +2242,35 @@ impl Store {
     /// The ledger as it is now, read from the catalog. While an org's rows are removed from it (an org
     /// delete rewrites it) the table is missing for a moment: wait for it rather than fail the commit.
     async fn ledger_now(&self) -> Result<Snapshot> {
-        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), LEDGER.into());
         for attempt in 0u32.. {
             match refresh(&*self.catalog, &self.cache, SYSTEM_NS, LEDGER).await {
-                Err(_) if attempt < 100 && !self.has_table(&ident).await.unwrap_or(true) => {
+                Err(_) if attempt < 100 && self.ledger_aside().await => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 r => return r,
             }
         }
         unreachable!()
+    }
+
+    /// Whether the catalog has a ledger (a fresh one has none until its first scope), or one being rewritten.
+    async fn has_ledger(&self) -> Result<bool> {
+        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), LEDGER.into());
+        Ok(self.has_table(&ident).await? || self.ledger_aside().await)
+    }
+
+    /// Whether the ledger is renamed aside right now: a rewrite ([`Store::rewrite_table`]) is under way.
+    async fn ledger_aside(&self) -> bool {
+        let ns = NamespaceIdent::new(SYSTEM_NS.into());
+        let ident = TableIdent::new(ns.clone(), LEDGER.into());
+        if self.has_table(&ident).await.unwrap_or(true) {
+            return false;
+        }
+        let aside = format!("{LEDGER}__old_");
+        self.catalog
+            .list_tables(&ns)
+            .await
+            .is_ok_and(|ts| ts.iter().any(|t| t.name().starts_with(&aside)))
     }
 
     /// Microseconds since the epoch, shifted by this store's test clock offset.
@@ -2216,6 +2286,17 @@ impl Store {
     /// Keep this store's indexes somewhere else (a local path, `gs://…` or `s3://…`).
     pub fn with_index_base(mut self, base: impl Into<String>) -> Self {
         self.index_base = base.into();
+        self
+    }
+
+    /// How this store chunks passages: (bytes, overlap).
+    pub fn chunking(&self) -> (usize, usize) {
+        self.chunking
+    }
+
+    /// Chunk passages differently: a passage index of its own, beside the one of any other chunking.
+    pub fn with_chunking(mut self, bytes: usize, overlap: usize) -> Self {
+        self.chunking = (bytes, overlap);
         self
     }
 
@@ -2357,12 +2438,15 @@ impl Store {
             scope: scope.clone(),
             vis: self.visibility(scope, branch).await?,
             at: None,
+            index: None,
         })
     }
 
     /// Pin a read session to `heads`, the ledger heads a snapshot (`pin`, taken at `taken_at`) recorded for
     /// the scope's `branch`: it sees exactly the commits reachable from them, whatever is committed later,
     /// and reads as of `taken_at`.
+    /// `index` is the index versions it searches with (none: the current indexes).
+    #[allow(clippy::too_many_arguments)]
     pub async fn pin_at(
         &self,
         scope: &Scope,
@@ -2370,6 +2454,7 @@ impl Store {
         pin: &str,
         heads: &[String],
         taken_at: i64,
+        index: Option<search::IndexPin>,
     ) -> Result<Session> {
         Ok(Session {
             scope: scope.clone(),
@@ -2377,12 +2462,76 @@ impl Store {
                 .visibility_at(scope, branch, Some((pin, heads)))
                 .await?,
             at: Some(taken_at),
+            index: index.map(Arc::new),
         })
+    }
+
+    /// What `branch` of `scope` already holds, for a load to skip: each committed episode's ACL, and the
+    /// committed facts and closures.
+    pub async fn committed_rows(&self, scope: &Scope, branch: &str) -> Result<Committed> {
+        let ns = scope.namespace();
+        let (vis, facts, closures) = tokio::try_join!(
+            self.visibility(scope, branch),
+            self.rows(&ns, FACTS),
+            self.side_rows(&ns, CLOSURES)
+        )?;
+        let mut out = Committed {
+            episodes: vis
+                .acls
+                .iter()
+                .map(|(id, acl)| {
+                    let mut acl = acl.clone();
+                    acl.sort();
+                    (id.clone(), acl)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for b in facts.rows.iter() {
+            for (commit, f) in decode_facts(b, "source_episodes") {
+                if vis.committed.contains(&commit) {
+                    out.fact_ids.insert(f.fact_id.clone());
+                    out.fact_keys.insert(Committed::fact_key(&f));
+                }
+            }
+        }
+        for b in closures.iter() {
+            let (commit, fid, ep) = (
+                strings(b, "commit_id"),
+                strings(b, "fact_id"),
+                strings(b, "episode_id"),
+            );
+            let end = timestamps(b, "valid_to");
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i])
+                    && let Some(t) = end[i]
+                {
+                    out.closures.insert((fid[i].clone(), t, ep[i].clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The commits reachable from `heads` in the scope's ledger, read now.
+    pub(crate) async fn reachable(
+        &self,
+        scope: &Scope,
+        heads: &[String],
+    ) -> Result<HashSet<String>> {
+        if heads.is_empty() || !self.has_ledger().await? {
+            return Ok(HashSet::new());
+        }
+        let snap = self.ledger_now().await?;
+        Ok(Ledger::from_batches(&snap.rows, &scope.namespace()).reachable(heads))
     }
 
     /// Every branch of the scope with its heads, read from the catalog now (main has none before its first
     /// commit).
     pub async fn branch_heads(&self, scope: &Scope) -> Result<BTreeMap<String, Vec<String>>> {
+        if !self.has_ledger().await? {
+            return Ok(BTreeMap::new());
+        }
         let snap = self.ledger_now().await?;
         let ledger = Ledger::from_batches(&snap.rows, &scope.namespace());
         let branches: BTreeSet<&str> = ledger.rows.iter().map(|r| r.branch.as_str()).collect();

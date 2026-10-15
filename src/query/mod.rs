@@ -1686,6 +1686,7 @@ impl Exec<'_> {
             self.store,
             self.session.scope(),
             self.session.vis(),
+            self.session.index_pin(),
             self.who,
             q.text.as_deref(),
             &extra,

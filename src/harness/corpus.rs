@@ -789,7 +789,7 @@ pub async fn load(
     batch: usize,
     only_scope: Option<&str>,
 ) -> Result<String> {
-    load_into(store, dir, batch, only_scope, None, crate::MAIN).await
+    load_into(store, dir, batch, only_scope, None, crate::MAIN, false).await
 }
 
 /// The scope a corpus's scope `name` is loaded into: itself, or in workspace `ws` its counterpart there (the
@@ -822,7 +822,25 @@ async fn target_scope(store: &crate::Store, name: &str, ws: Option<&str>) -> Res
     }
 }
 
+/// The scope [`target_scope`] gives, without making anything.
+fn target_name(name: &str, ws: Option<&str>) -> Result<crate::Scope> {
+    use crate::Scope;
+    Ok(match (ws, Scope::parse(name)?) {
+        (None, s) => s,
+        (Some(ws), Scope::Org) => Scope::org(ws)?,
+        (Some(ws), Scope::Team(t)) if !t.contains('/') => Scope::team(ws, &t)?,
+        (Some(ws), other) => anyhow::bail!(
+            "corpus scope {other} can't go into workspace {ws}: only org and team:<team> map onto one"
+        ),
+    })
+}
+
 /// [`load`] into workspace `ws` (see [`target_scope`]), if given, on `branch`.
+///
+/// Loading is idempotent: an episode already committed on the branch with the same ACL, a fact already
+/// committed (the same id, or the same claim from the same evidence) and a closure already committed are
+/// skipped, so loading a corpus again changes nothing. With `fresh`, the load is refused unless every scope
+/// it would write to (and, into a workspace, every scope of the workspace) holds nothing yet.
 pub async fn load_into(
     store: &crate::Store,
     dir: &std::path::Path,
@@ -830,6 +848,7 @@ pub async fn load_into(
     only_scope: Option<&str>,
     ws: Option<&str>,
     branch: &str,
+    fresh: bool,
 ) -> Result<String> {
     use crate::{Episode, Fact};
     let episodes: Vec<GenEpisode> = read_parts(dir, "episodes")?;
@@ -878,13 +897,46 @@ pub async fn load_into(
     for scope in closures_by_scope.keys() {
         by_scope.entry(scope.clone()).or_default();
     }
+    if fresh {
+        let mut targets: Vec<crate::Scope> = by_scope
+            .keys()
+            .map(|n| target_name(n, ws))
+            .collect::<Result<_>>()?;
+        if let Some(ws) = ws {
+            targets.extend(crate::workspace::scopes(store, ws).await?);
+        }
+        for t in targets {
+            let ns = t.namespace();
+            let (eps, facts) = (
+                store.total_rows(&ns, crate::EPISODES).await?,
+                store.total_rows(&ns, crate::FACTS).await?,
+            );
+            anyhow::ensure!(
+                eps + facts == 0,
+                "--fresh: {t} already holds {eps} episode rows and {facts} fact rows"
+            );
+        }
+    }
     let (mut commits, mut n_eps, mut n_facts, mut n_closures) = (0, 0, 0, 0);
+    let (mut skip_eps, mut skip_facts, mut skip_closures) = (0, 0, 0);
     let t0 = std::time::Instant::now();
     for (name, eps) in &by_scope {
         let scope = target_scope(store, name, ws).await?;
         store.ensure_scope(&scope).await?;
+        // What the branch holds already; grown as this load commits, so a corpus that repeats itself is
+        // committed once too.
+        let mut have = store.committed_rows(&scope, branch).await?;
         for chunk in eps.chunks(batch) {
-            let episodes: Vec<Episode> = chunk.iter().map(to_episode).collect();
+            let all: Vec<Episode> = chunk.iter().map(to_episode).collect();
+            let n = all.len();
+            let mut seen = std::collections::HashSet::new();
+            let episodes: Vec<Episode> = all
+                .into_iter()
+                .filter(|e| {
+                    !have.has_episode(e) && seen.insert((e.episode_id.clone(), e.acl.clone()))
+                })
+                .collect();
+            skip_eps += n - episodes.len();
             let facts: Vec<Fact> = chunk
                 .iter()
                 .flat_map(|e| {
@@ -905,12 +957,31 @@ pub async fn load_into(
                     ..Default::default()
                 })
                 .collect();
+            let n = facts.len();
+            let mut seen = std::collections::HashSet::new();
+            let facts: Vec<Fact> = facts
+                .into_iter()
+                .filter(|f| !have.has_fact(f) && seen.insert(f.fact_id.clone()))
+                .collect();
+            skip_facts += n - facts.len();
+            if episodes.is_empty() && facts.is_empty() {
+                continue;
+            }
             n_eps += episodes.len();
             n_facts += facts.len();
             store
                 .commit_on(&scope, branch, "load", &episodes, &facts)
                 .await?;
             commits += 1;
+            for e in &episodes {
+                let mut acl = e.acl.clone();
+                acl.sort();
+                have.episodes.insert(e.episode_id.clone(), acl);
+            }
+            for f in &facts {
+                have.fact_ids.insert(f.fact_id.clone());
+                have.fact_keys.insert(crate::Committed::fact_key(f));
+            }
         }
         for chunk in closures_by_scope
             .get(name)
@@ -918,7 +989,22 @@ pub async fn load_into(
             .chunks(20_000)
         {
             let mut rows = vec![];
-            for c in chunk {
+            let chunk: Vec<&GenClosure> = chunk
+                .iter()
+                .filter(|c| {
+                    let done = have.closures.contains(&(
+                        c.fact_id.clone(),
+                        c.valid_to,
+                        c.episode_id.clone(),
+                    ));
+                    skip_closures += usize::from(done);
+                    !done
+                })
+                .collect();
+            if chunk.is_empty() {
+                continue;
+            }
+            for c in &chunk {
                 let e = episode_of
                     .get(&(c.scope.clone(), c.episode_id.clone()))
                     .with_context(|| {
@@ -944,9 +1030,16 @@ pub async fn load_into(
         0 => String::new(),
         n => format!(" (and {n} closures)"),
     };
+    let skipped = match (skip_eps, skip_facts, skip_closures) {
+        (0, 0, 0) => String::new(),
+        (e, f, 0) => format!("; skipped {e} episodes and {f} facts already committed"),
+        (e, f, c) => {
+            format!("; skipped {e} episodes, {f} facts and {c} closures already committed")
+        }
+    };
     Ok(format!(
         "loaded {n_eps} episodes and {n_facts} facts{closed} into {} scopes in {commits} commits, \
-         {:.1}s",
+         {:.1}s{skipped}",
         by_scope.len(),
         t0.elapsed().as_secs_f64()
     ))
