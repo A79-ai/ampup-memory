@@ -787,8 +787,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
         | Cmd::Schema(SchemaCmd::List)
-        | Cmd::Schema(SchemaCmd::Check { .. })
-        | Cmd::Goal(GoalCmd::Check { .. }) => {
+        | Cmd::Schema(SchemaCmd::Check { .. }) => {
             unreachable!("handled before the catalog")
         }
     }
