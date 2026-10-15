@@ -78,6 +78,9 @@ const RETENTION: &str = "retention";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
 const DIRECTORY: &str = "directory";
+/// Who owns each connector installation (`people::installations`): registrations and revocations,
+/// append-only in the system namespace, folded into the current state on read.
+const INSTALLATIONS: &str = "installations";
 /// Folded snapshots of the directory (`directory_snapshot`): loading reads the newest plus the changes
 /// after it, not the whole log.
 const DIRECTORY_SNAPSHOT: &str = "directory_snapshot";
@@ -2339,6 +2342,15 @@ impl Store {
             && self.catalog.table_exists(ident).await?)
     }
 
+    /// Whether `memory_system.<name>` exists (see [`Store::has_table`]).
+    async fn system_table_exists(&self, name: &str) -> Result<bool> {
+        self.has_table(&TableIdent::new(
+            NamespaceIdent::new(SYSTEM_NS.into()),
+            name.into(),
+        ))
+        .await
+    }
+
     /// The directory table as it is now; none before the first change.
     async fn directory_table(&self) -> Result<Option<Table>> {
         let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), DIRECTORY.into());
@@ -2572,6 +2584,94 @@ impl Store {
             }
         }
         Ok(events)
+    }
+
+    /// Every installation registration and revocation (`memory_system.installations`), in the order
+    /// they were recorded. Empty before the first. Read fresh, not from the cache: connectors check a
+    /// delivery against it moments after the installation is registered, maybe on another server.
+    pub async fn installation_events(&self) -> Result<Vec<people::installations::Event>> {
+        if !self.system_table_exists(INSTALLATIONS).await? {
+            return Ok(vec![]);
+        }
+        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), INSTALLATIONS.into());
+        let table = self.catalog.load_table(&ident).await?;
+        let mut events = vec![];
+        for b in scan_rows(&table, None, None).await? {
+            events.extend(installation_batch(&b));
+        }
+        events.sort_by_key(|e| e.at);
+        Ok(events)
+    }
+
+    /// Record the installation events `plan` makes from the installations as they stand, as one
+    /// commit that fails if anyone else wrote since they were read; then read again and re-plan, up
+    /// to [`DIRECTORY_ATTEMPTS`] times. Plans are idempotent (registering what is registered makes
+    /// nothing), so a commit whose answer was lost re-plans to nothing. A [`people::installations::Refused`]
+    /// from `plan` comes back as the error, for the caller to downcast. Returns what was written.
+    pub async fn append_installations_with<F>(
+        &self,
+        plan: F,
+    ) -> Result<Vec<people::installations::Event>>
+    where
+        F: Fn(
+            &std::collections::BTreeMap<String, people::installations::Installation>,
+        ) -> Result<Vec<people::installations::Event>, people::installations::Refused>,
+    {
+        self.ensure_table(SYSTEM_NS, INSTALLATIONS, installations_schema()?)
+            .await?;
+        for attempt in 0..DIRECTORY_ATTEMPTS {
+            let table = self
+                .catalog
+                .load_table(&TableIdent::new(
+                    NamespaceIdent::new(SYSTEM_NS.into()),
+                    INSTALLATIONS.into(),
+                ))
+                .await?;
+            let mut current = vec![];
+            for b in scan_rows(&table, None, None).await? {
+                current.extend(installation_batch(&b));
+            }
+            current.sort_by_key(|e| e.at);
+            let mut events = plan(&people::installations::fold(&current))?;
+            if events.is_empty() {
+                return Ok(events);
+            }
+            let start = self.now().max(current.last().map_or(0, |e| e.at) + 1);
+            for (i, e) in events.iter_mut().enumerate() {
+                e.at = start + i as i64;
+            }
+            let col = |f: &dyn Fn(&people::installations::Event) -> Option<&str>| -> ArrayRef {
+                Arc::new(StringArray::from(events.iter().map(f).collect::<Vec<_>>()))
+            };
+            let columns = vec![
+                ("at", ts(events.iter().map(|e| Some(e.at)))),
+                ("actor", col(&|e| Some(e.actor.as_str()))),
+                ("op", col(&|e| Some(e.op.as_str()))),
+                (
+                    "installation_id",
+                    col(&|e| Some(e.installation_id.as_str())),
+                ),
+                ("provider", col(&|e| e.provider.as_deref())),
+                ("group_ref", col(&|e| e.group_ref.as_deref())),
+                ("on_behalf_of", col(&|e| e.on_behalf_of.as_deref())),
+            ];
+            match append(&*self.catalog, &table, columns, OnConflict::Fail).await {
+                Ok(()) => {
+                    self.invalidate(SYSTEM_NS, INSTALLATIONS);
+                    return Ok(events);
+                }
+                Err(e) if is_commit_conflict(&e) => {
+                    let ms = 5
+                        + (uuid::Uuid::new_v4().as_u128() % 40) as u64
+                            * (attempt.min(8) as u64 + 1);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        anyhow::bail!(
+            "the installations kept changing under this change ({DIRECTORY_ATTEMPTS} tries): try again"
+        )
     }
 
     /// Append directory changes as they are, re-stamped after the last change there: for changes made
@@ -3966,6 +4066,18 @@ fn retractions_schema() -> Result<Schema> {
     ])
 }
 
+fn installations_schema() -> Result<Schema> {
+    schema(&[
+        ("at", true, PrimitiveType::Timestamptz),
+        ("actor", true, PrimitiveType::String),
+        ("op", true, PrimitiveType::String),
+        ("installation_id", true, PrimitiveType::String),
+        ("provider", false, PrimitiveType::String),
+        ("group_ref", false, PrimitiveType::String),
+        ("on_behalf_of", false, PrimitiveType::String),
+    ])
+}
+
 fn key_usage_schema() -> Result<Schema> {
     schema(&[
         ("sha256", true, PrimitiveType::String),
@@ -4727,6 +4839,32 @@ async fn scan_rows(
 /// The directory's changes after `after` (none: all of them), in the order they apply: by time, and
 /// changes that share one (only writers from before compare-and-set made such) by their content, so
 /// every server folds them alike.
+/// One batch of `memory_system.installations` as events.
+fn installation_batch(b: &RecordBatch) -> Vec<people::installations::Event> {
+    let (at, actor, op, id) = (
+        timestamps(b, "at"),
+        strings(b, "actor"),
+        strings(b, "op"),
+        strings(b, "installation_id"),
+    );
+    let (provider, group_ref, on_behalf_of) = (
+        optional_strings(b, "provider"),
+        optional_strings(b, "group_ref"),
+        optional_strings(b, "on_behalf_of"),
+    );
+    (0..b.num_rows())
+        .map(|i| people::installations::Event {
+            at: at[i].unwrap_or_default(),
+            actor: actor[i].clone(),
+            op: op[i].clone(),
+            installation_id: id[i].clone(),
+            provider: provider[i].clone(),
+            group_ref: group_ref[i].clone(),
+            on_behalf_of: on_behalf_of[i].clone(),
+        })
+        .collect()
+}
+
 async fn directory_rows(table: &Table, after: Option<i64>) -> Result<Vec<directory::Event>> {
     let filter = after.map(|a| {
         iceberg::expr::Reference::new("at")

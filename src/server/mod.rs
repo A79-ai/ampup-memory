@@ -1479,6 +1479,106 @@ impl std::error::Error for BadRequest {}
 /// `source_prefix` must be at least this long.
 const MIN_PREFIX: usize = 4;
 
+/// `/installations` (public port, an admin API key): who owns each connector installation, kept in
+/// `memory_system.installations`. Body `{"op": ...}`:
+/// - `register` `{installation_id, provider, group_ref}`: `group_ref` is `<org>` or `<org>:<user>`; the
+///   org must be in the directory once it has any. Registering again exactly so changes nothing; an
+///   installation's owner never changes and a revoked one is never registered again (409).
+/// - `revoke` `{installation_id}`: 404 when it was never registered; revoking twice changes nothing.
+/// - `register` and `revoke` take `on_behalf_of`: the person the caller (a service that checked them)
+///   acts for. It is recorded beside the key, never in its place (`registered_for`, not `registered_by`).
+/// - `get` `{installation_id}`: 404 when it was never registered.
+/// - `list` `{org?}`: every installation, or those of one org.
+///
+/// Answers `{"installation": ...}` (`list`: `{"installations": [...]}`), `revoked_at` set once revoked.
+/// Reads are fresh: a registration on one server is seen at once on every other.
+async fn installation_op(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
+    use crate::people::installations::{self as inst, Refused};
+    let req: Value =
+        serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
+    let field = |k: &str| -> Result<String> {
+        req[k]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| BadRequest(format!("{k} is required")).into())
+    };
+    let store = state.store.read().unwrap().clone();
+    let op = req["op"].as_str().unwrap_or_default();
+    let on_behalf_of = match req.get("on_behalf_of") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(who)) if !who.trim().is_empty() && who.len() <= 200 => {
+            Some(who.trim().to_string())
+        }
+        Some(_) => return Err(BadRequest("on_behalf_of is 1 to 200 characters".into()).into()),
+    };
+    match op {
+        "register" | "revoke" => {
+            let id = field("installation_id")?;
+            let (provider, group_ref) = if op == "register" {
+                (field("provider")?, field("group_ref")?)
+            } else {
+                Default::default()
+            };
+            let known_orgs: Option<Vec<String>> = if op == "register" {
+                let dir = crate::people::directory::Directory::load(&store).await?;
+                // Only the default org: this deployment has no directory, and orgs are its callers' own.
+                (dir.orgs.len() > 1).then(|| dir.orgs.keys().cloned().collect())
+            } else {
+                None
+            };
+            store
+                .append_installations_with(|current| {
+                    let mut events = match op {
+                        "register" => inst::plan_register(
+                            current,
+                            known_orgs.as_deref(),
+                            actor,
+                            &id,
+                            &provider,
+                            &group_ref,
+                        ),
+                        _ => inst::plan_revoke(current, actor, &id),
+                    }?;
+                    for e in &mut events {
+                        e.on_behalf_of.clone_from(&on_behalf_of);
+                    }
+                    Ok(events)
+                })
+                .await?;
+            let now = inst::fold(&store.installation_events().await?);
+            // This server's own write is read back at once: `invalidate` dropped its cached rows.
+            let i = now
+                .get(&id)
+                .context("installation written but not read back")?;
+            Ok(json!({"installation": i}))
+        }
+        "get" => {
+            let id = field("installation_id")?;
+            let now = inst::fold(&store.installation_events().await?);
+            match now.get(&id) {
+                Some(i) => Ok(json!({"installation": i})),
+                None => {
+                    Err(Refused::NotFound(format!("installation {id} is not registered")).into())
+                }
+            }
+        }
+        "list" => {
+            let org = req["org"].as_str();
+            let now = inst::fold(&store.installation_events().await?);
+            let list: Vec<_> = now
+                .values()
+                .filter(|i| {
+                    org.is_none_or(|o| {
+                        inst::parse_group_ref(&i.group_ref).is_some_and(|(g, _)| g == o)
+                    })
+                })
+                .collect();
+            Ok(json!({"installations": list}))
+        }
+        _ => Err(BadRequest("op is register, revoke, get or list".into()).into()),
+    }
+}
+
 /// The caller must hold an admin API key (token identity only).
 async fn require_admin(state: &State, token: Option<&str>) -> Result<String> {
     let Some(auth) = state.token_auth() else {
@@ -1960,6 +2060,7 @@ async fn handle(
     let me = !internal && path == "/me";
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
+    let installations = !internal && path == "/installations";
     let ingest = !internal && path == "/ingest";
     let remember_route = !internal && path == "/remember";
     let browse = !internal && path == "/browse";
@@ -2006,6 +2107,7 @@ async fn handle(
         && !me
         && !admin
         && !team_csv
+        && !installations
         && !ingest
         && !remember_route
         && !browse
@@ -2114,6 +2216,41 @@ async fn handle(
                     None => "bad request or change failed".to_string(),
                 };
                 reply(StatusCode::BAD_REQUEST, json!({"error": msg}))
+            }
+        });
+    }
+    if installations {
+        let actor = match require_admin(&state, caller_token.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("installations refused: {e:#}");
+                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
+                return Ok(reply(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}),
+                ));
+            }
+        };
+        return Ok(match installation_op(&state, &actor, &body).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                use crate::people::installations::Refused;
+                let (status, msg) =
+                    match (e.downcast_ref::<Refused>(), e.downcast_ref::<BadRequest>()) {
+                        (Some(Refused::Bad(m)), _) | (None, Some(BadRequest(m))) => {
+                            (StatusCode::BAD_REQUEST, m.clone())
+                        }
+                        (Some(Refused::Conflict(m)), _) => (StatusCode::CONFLICT, m.clone()),
+                        (Some(Refused::NotFound(m)), _) => (StatusCode::NOT_FOUND, m.clone()),
+                        (None, None) => {
+                            eprintln!("installation change by {actor} failed: {e:#}");
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "installation change failed".to_string(),
+                            )
+                        }
+                    };
+                reply(status, json!({"error": msg}))
             }
         });
     }
