@@ -1,20 +1,29 @@
 import "server-only";
 
 import { idToken } from "./auth";
+import { gatewayCall, viaGateway } from "./gateway";
 import { baseUrl, forget, validNamespace } from "./gke";
 
 // The memstores this UI reads, called only from route handlers (the browser never talks to memstore, so
 // memstore needs no CORS):
-// - hosted (`MEMSTORE_URL` set, e.g. on Vercel): that one memstore, as the signed-in person, with their own
-//   Google ID token (./auth.ts);
-// - otherwise the GKE dev loop's, one per `memstore-*` namespace, through port-forwards on this machine
-//   (./gke.ts).
+// - hosted (e.g. on Vercel), as the signed-in person with their own Google ID token (./auth.ts): the memstore
+//   at `MEMSTORE_URL`, and the GKE dev loop's namespaces through the gateway at `MEMSTORE_GATEWAY_URL`
+//   (./gateway.ts), either or both;
+// - otherwise the GKE dev loop's, one per `memstore-*` namespace, through port-forwards from where this runs
+//   (./gke.ts): a laptop, or the gateway itself.
 const HOSTED = process.env.MEMSTORE_URL?.replace(/\/$/, "");
 
 /** How this UI reaches memstore, as the page needs to know it. */
 export function mode(): { hosted: boolean; label: string } {
-  return HOSTED ? { hosted: true, label: process.env.MEMSTORE_LABEL ?? new URL(HOSTED).host } : { hosted: false, label: "GKE" };
+  if (HOSTED) return { hosted: true, label: process.env.MEMSTORE_LABEL ?? new URL(HOSTED).host };
+  return { hosted: viaGateway(), label: "GKE" };
 }
+
+/** The namespace value that names `MEMSTORE_URL`'s memstore, beside the gateway's memstore-* ones. */
+export const hostedLabel = (): string | null => (HOSTED ? mode().label : null);
+
+/** The paths a hosted UI may send through the gateway, and the gateway may forward. */
+export const PATHS = ["/browse", "/me", "/search", "/mcp"];
 
 export type Selection = { scope?: string; org?: string; team?: string };
 
@@ -36,10 +45,14 @@ export async function memstore(
   path: string,
   init: { body?: unknown; sel?: Selection; method?: "GET" | "POST" },
 ): Promise<Response> {
-  if (HOSTED) {
+  if (HOSTED || viaGateway()) {
     const token = await idToken(req).catch(() => null);
     if (!token) return Response.json({ error: "sign in", signIn: true }, { status: 401 });
-    return call(`${HOSTED}${path}${query(init.sel)}`, init, path, HOSTED, token);
+    if (HOSTED && (ns === mode().label || !viaGateway())) {
+      return call(`${HOSTED}${path}${query(init.sel)}`, init, path, HOSTED, token);
+    }
+    if (!validNamespace(ns)) return Response.json({ error: "pick a memstore- namespace" }, { status: 400 });
+    return gatewayCall("/api/raw", token, { ns, path, method: init.method ?? "POST", body: init.body, sel: init.sel });
   }
   if (!validNamespace(ns)) return Response.json({ error: "pick a memstore- namespace" }, { status: 400 });
   // A port-forward dies with its pod: one retry through a fresh one.

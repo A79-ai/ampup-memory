@@ -89,9 +89,9 @@ export function Browser() {
 
   // The memstore- namespaces on GKE; with none picked, the first one serving.
   useEffect(() => {
-    loadNamespaces<{ namespaces: Namespace[]; hosted: boolean }>().then(
+    loadNamespaces<{ namespaces: Namespace[]; hosted: boolean; error?: string }>().then(
       (r) => {
-        setNss({ list: r.namespaces, hosted: r.hosted });
+        setNss({ list: r.namespaces, hosted: r.hosted, error: r.error });
         const first = r.namespaces.find((n) => n.serving);
         if (!new URLSearchParams(window.location.search).get("ns") && first) {
           navigate(`${window.location.pathname}?ns=${first.namespace}`);
@@ -156,7 +156,7 @@ export function Browser() {
           </span>
           memstore
         </div>
-        {nss?.hosted ? (
+        {nss?.hosted && (nss.list?.length ?? 0) <= 1 ? (
           <div className="scope mono" title="The memstore this UI reads">
             {nss.list?.[0]?.namespace}
           </div>

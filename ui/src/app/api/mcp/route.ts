@@ -1,7 +1,10 @@
+import { guard } from "@/lib/gateway";
 import { memstore, selection } from "@/lib/memstore";
 
 // POST {ns, sel?, method, params?}: one MCP JSON-RPC call to the namespace's memstore (tools/list, tools/call).
 export async function POST(req: Request) {
+  const refused = await guard(req);
+  if (refused) return refused;
   const b = await req.json().catch(() => ({}));
   const method = b?.method;
   if (method !== "tools/list" && method !== "tools/call") {

@@ -8,12 +8,16 @@ import { promisify } from "node:util";
 // developer's own credentials: they see the namespaces their GKE access allows, nothing more.
 //
 //   MEMSTORE_KUBE_CONTEXT  default gke_my-project_us-central1_my-cluster
-const CONTEXT = process.env.MEMSTORE_KUBE_CONTEXT ?? "gke_my-project_us-central1_my-cluster";
+// Inside the cluster (the gateway) kubectl uses the pod's service account instead of a context.
+const CONTEXT = process.env.KUBERNETES_SERVICE_HOST
+  ? null
+  : (process.env.MEMSTORE_KUBE_CONTEXT ?? "gke_my-project_us-central1_my-cluster");
+const ctx = (): string[] => (CONTEXT ? ["--context", CONTEXT] : []);
 const PREFIX = "memstore-";
 const run = promisify(execFile);
 
 async function kubectl(args: string[]): Promise<string> {
-  const { stdout } = await run("kubectl", ["--context", CONTEXT, ...args], {
+  const { stdout } = await run("kubectl", [...ctx(), ...args], {
     timeout: 30_000,
     maxBuffer: 16 << 20,
   });
@@ -66,7 +70,7 @@ export function baseUrl(ns: string): Promise<string> {
   if (!f) {
     const proc = spawn(
       "kubectl",
-      ["--context", CONTEXT, "-n", ns, "port-forward", "deployment/memstore-serve", "0:8080"],
+      [...ctx(), "-n", ns, "port-forward", "deployment/memstore-serve", "0:8080"],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     const port = new Promise<number>((resolve, reject) => {
