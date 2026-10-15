@@ -115,7 +115,7 @@ async fn a_reader_browses_sources_and_entities_and_sees_only_what_they_may_read(
         .unwrap();
     // The knowledge base loaded a second time: the same episode and fact, committed again.
     store
-        .commit(&scope, "test", &[doc1.clone()], &[facts[0].clone()])
+        .commit(&scope, "test", std::slice::from_ref(&doc1), &facts[..1])
         .await
         .unwrap();
 
