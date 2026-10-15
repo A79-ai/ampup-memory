@@ -23,9 +23,30 @@ const KEY: &str = "msk_reader_for_load";
 const CLIENTS: usize = 12;
 const SEARCHES: usize = 15;
 const WORDS: [&str; 24] = [
-    "checkout", "payment", "kafka", "latency", "cart", "currency", "email", "shipping", "quote", "frontend",
-    "catalog", "flag", "config", "memory", "error", "trace", "span", "collector", "valkey", "grpc", "image",
-    "recommendation", "ad", "limit",
+    "checkout",
+    "payment",
+    "kafka",
+    "latency",
+    "cart",
+    "currency",
+    "email",
+    "shipping",
+    "quote",
+    "frontend",
+    "catalog",
+    "flag",
+    "config",
+    "memory",
+    "error",
+    "trace",
+    "span",
+    "collector",
+    "valkey",
+    "grpc",
+    "image",
+    "recommendation",
+    "ad",
+    "limit",
 ];
 
 fn free_port() -> u16 {
@@ -63,13 +84,13 @@ async fn call(url: &str, body: &Value) -> (u16, Value) {
 
 /// A fact search with a passage search beside it, as one search: how long both took.
 async fn search(s: &str, q: &str) -> Duration {
+    let (search_url, query_url) = (format!("{s}/search"), format!("{s}/query"));
+    let fact_search = json!({"calls": [[q, 6, -1, 300]]});
+    let passage_search = json!({"calls": [[{"find": "passages", "text": q, "limit": 4}]]});
     let started = Instant::now();
     let (facts, passages) = tokio::join!(
-        call(&format!("{s}/search"), &json!({"calls": [[q, 6, -1, 300]]})),
-        call(
-            &format!("{s}/query"),
-            &json!({"calls": [[{"find": "passages", "text": q, "limit": 4}]]})
-        ),
+        call(&search_url, &fact_search),
+        call(&query_url, &passage_search),
     );
     assert_eq!(facts.0, 200, "/search {q}: {}", facts.1);
     assert_eq!(passages.0, 200, "/query passages {q}: {}", passages.1);
@@ -109,19 +130,31 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
         let lines: Vec<String> = (0..10)
             .map(|f| {
                 let w = |k: usize| WORDS[(d * 3 + f * 7 + k) % WORDS.len()];
-                format!("The {} service reports {} {} at step {f} of doc {d}.", w(0), w(1), w(2))
+                format!(
+                    "The {} service reports {} {} at step {f} of doc {d}.",
+                    w(0),
+                    w(1),
+                    w(2)
+                )
             })
             .collect();
         let ep = Episode::new(&format!("kb:doc-{d}"), lines.join("\n").as_bytes(), &["*"]);
         for (f, line) in lines.iter().enumerate() {
             facts.push(
-                Fact::new(&format!("service:{}", WORDS[(d + f) % WORDS.len()]), "behaviour", line)
-                    .from_episodes(&[&ep]),
+                Fact::new(
+                    &format!("service:{}", WORDS[(d + f) % WORDS.len()]),
+                    "behaviour",
+                    line,
+                )
+                .from_episodes(&[&ep]),
             );
         }
         episodes.push(ep);
     }
-    store.commit(&scope, "load", &episodes, &facts).await.unwrap();
+    store
+        .commit(&scope, "load", &episodes, &facts)
+        .await
+        .unwrap();
 
     let keys = json!([{"id": "reader", "sha256": auth::hex(&sha2::Sha256::digest(KEY.as_bytes())),
                        "user": "reader@load.test", "admin": false}]);

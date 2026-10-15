@@ -136,7 +136,9 @@ impl Metrics {
             &["route"],
         )
         .unwrap();
-        registry.register(Box::new(request_seconds.clone())).unwrap();
+        registry
+            .register(Box::new(request_seconds.clone()))
+            .unwrap();
         let refusals = vec(
             "memstore_auth_refusals_total",
             "Refused requests (401, 403, 429) by reason code",

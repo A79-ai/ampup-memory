@@ -1073,7 +1073,9 @@ impl Store {
             let started = self.plan_generation.lock().unwrap().get(&ns).copied();
             match load_plan(&*self.catalog, &ns).await {
                 // Not over a plan our own write made stale meanwhile.
-                Ok((t, tasks)) if self.plan_generation.lock().unwrap().get(&ns).copied() == started => {
+                Ok((t, tasks))
+                    if self.plan_generation.lock().unwrap().get(&ns).copied() == started =>
+                {
                     self.plans
                         .lock()
                         .unwrap()
@@ -1113,7 +1115,12 @@ impl Store {
             return None;
         }
         if at.elapsed() >= self.max_staleness
-            && self.cache.refreshing.lock().unwrap().insert(key.to_string())
+            && self
+                .cache
+                .refreshing
+                .lock()
+                .unwrap()
+                .insert(key.to_string())
         {
             let (catalog, cache) = (self.catalog.clone(), self.cache.clone());
             let (ns, name) = (ns.to_string(), name.to_string());
@@ -5194,7 +5201,13 @@ mod cache_tests {
         let store = Store::new(catalog.clone());
         store.ensure_scope(&Scope::Org).await.unwrap();
         let eps: Vec<Episode> = (0..5)
-            .map(|i| Episode::new(&format!("kb:doc-{i}"), format!("doc {i}").as_bytes(), &["*"]))
+            .map(|i| {
+                Episode::new(
+                    &format!("kb:doc-{i}"),
+                    format!("doc {i}").as_bytes(),
+                    &["*"],
+                )
+            })
             .collect();
         store.commit(&Scope::Org, "test", &eps, &[]).await.unwrap();
         catalog
@@ -5236,7 +5249,11 @@ mod cache_tests {
         assert_eq!(rows.rows.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
         assert_eq!(fresh.total(), 0);
         next.rewarm().await;
-        assert_eq!(fresh.loads(&key), 1, "reloaded once through the new catalog");
+        assert_eq!(
+            fresh.loads(&key),
+            1,
+            "reloaded once through the new catalog"
+        );
         next.rows(&ns, EPISODES).await.unwrap();
         assert_eq!(fresh.loads(&key), 1);
     }
@@ -5250,7 +5267,11 @@ mod cache_tests {
         let mut store = Store::new(counting.clone());
         store.rows(&ns, EPISODES).await.unwrap();
         store.rows(&ns, EPISODES).await.unwrap();
-        assert_eq!(counting.loads(&key), 1, "within the limit: served from memory");
+        assert_eq!(
+            counting.loads(&key),
+            1,
+            "within the limit: served from memory"
+        );
         store.hard_staleness = Duration::ZERO;
         store.rows(&ns, EPISODES).await.unwrap();
         assert_eq!(counting.loads(&key), 2);
