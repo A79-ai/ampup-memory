@@ -7,6 +7,7 @@ pub mod audit;
 pub mod auth;
 pub mod browse;
 pub mod extract;
+pub mod goal;
 pub mod harness;
 pub mod hook;
 pub mod metrics;
@@ -1058,6 +1059,23 @@ impl Session {
     /// The keys of the documents under `prefix` that `who` sees a version of at `at`, sorted.
     pub fn documents(&self, who: &Principal, prefix: &str, at: Option<i64>) -> Vec<String> {
         self.vis.documents_under(prefix, who, at)
+    }
+
+    /// Every version of document `key` that `who` may read in this session, newest first, as (episode id,
+    /// occurred_at, body): its history, where [`Session::document`] gives one version.
+    pub async fn versions(
+        &self,
+        store: &Store,
+        who: &Principal,
+        key: &str,
+    ) -> Result<Vec<(String, i64, Vec<u8>)>> {
+        let mut out = vec![];
+        for (t, id) in self.vis.documents.versions.get(key).into_iter().flatten() {
+            if let Some(b) = self.episode_body(store, who, id).await? {
+                out.push((id.clone(), *t, b));
+            }
+        }
+        Ok(out)
     }
 
     async fn key(

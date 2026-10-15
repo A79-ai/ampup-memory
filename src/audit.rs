@@ -185,7 +185,7 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 14] = [
+const ROUTES: [&str; 15] = [
     "/search",
     "/query",
     "/episode",
@@ -200,6 +200,7 @@ const ROUTES: [&str; 14] = [
     "/whoami",
     "/metrics",
     "/browse",
+    "/goals",
 ];
 
 /// A request path as it may be stored: one of the server's routes, never the caller's own text.
@@ -208,13 +209,14 @@ pub fn route(path: &str) -> &'static str {
 }
 
 /// The server's MCP tools, and the path a call of each is recorded under.
-const MCP_TOOLS: [(&str, &str); 6] = [
+const MCP_TOOLS: [(&str, &str); 7] = [
     ("query_memory", "/mcp query_memory"),
     ("get_entity", "/mcp get_entity"),
     ("search_memory", "/mcp search_memory"),
     ("get_episode", "/mcp get_episode"),
     ("ask_memory", "/mcp ask_memory"),
     ("remember_memory", "/mcp remember_memory"),
+    ("goals", "/mcp goals"),
 ];
 
 /// The path an MCP tool call is recorded under (`/mcp other` for a tool the server doesn't offer).

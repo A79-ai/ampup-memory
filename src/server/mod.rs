@@ -2138,6 +2138,14 @@ async fn handle(
             json!({"error": "POST {source_prefix | source | episode_id} to /retract"}),
         ));
     }
+    let goals_route = !internal && path == "/goals";
+    if goals_route && req.method() != hyper::Method::GET && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "GET /goals lists the active goals; POST a goal to /goals sets it"}),
+        ));
+    }
+    let goals_write = goals_route && req.method() == hyper::Method::POST;
     let forget_route = !internal && path == "/forget";
     if forget_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2168,6 +2176,7 @@ async fn handle(
         && !browse
         && !retract_route
         && !forget_route
+        && !goals_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2516,6 +2525,78 @@ async fn handle(
             ));
         }
     };
+    if goals_write {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "a goal is set on main as it is now (memstore goal set --branch for a branch)"}),
+            ));
+        }
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_write() || writes != Writes::Scope {
+            let why = if !via.may_write() {
+                format!("{} only reads: it is a reader key", who.user())
+            } else {
+                format!("{scope}'s goals aren't set here: they are set where its memory is written")
+            };
+            eprintln!("refused {path} for {}: {why}", who.user());
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        let goal = match std::str::from_utf8(&body)
+            .map_err(anyhow::Error::from)
+            .and_then(crate::goal::Goal::parse)
+        {
+            Ok(g) => g,
+            Err(e) => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": format!("{e:#}")}),
+                ));
+            }
+        };
+        let store = state.store.read().unwrap().clone();
+        // A slice that doesn't fit the schema is the caller's to fix: a 400, not a failed write.
+        let schema = match store.pin(&scope, crate::MAIN).await {
+            Ok(s) => s.schema(),
+            Err(e) => {
+                eprintln!("goal set failed: {e:#}");
+                return Ok(reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "goal set failed"}),
+                ));
+            }
+        };
+        if let Err(e) = goal.effective_schema(schema.as_deref()) {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": format!("{e:#}")}),
+            ));
+        }
+        return Ok(
+            match crate::goal::set(&store, &scope, crate::MAIN, who.user(), goal).await {
+                Ok(g) => reply(
+                    StatusCode::OK,
+                    json!({"scope": scope.to_string(), "goal": g}),
+                ),
+                Err(e) => {
+                    eprintln!("goal set failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "goal set failed"}),
+                    )
+                }
+            },
+        );
+    }
     if remember_route || forget_route {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
@@ -2676,6 +2757,24 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if goals_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let all = req_query.split('&').any(|p| p == "status=all");
+        return Ok(match crate::goal::list(&session, &store, &who, all).await {
+            Ok(goals) => reply(
+                StatusCode::OK,
+                json!({"scope": scope.to_string(), "goals": goals}),
+            ),
+            Err(e) => {
+                eprintln!("goals failed: {e:#}");
+                reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "goals failed"}),
+                )
+            }
+        });
     }
     if browse {
         let who = who.expect("public port");
@@ -3879,6 +3978,16 @@ async fn mcp(
                     .unwrap()
                     .push(remember_tool(writes, scope));
             }
+            // A scope with no active goal lists the tools it always has.
+            if may_read {
+                let store = state.store.read().unwrap().clone();
+                if crate::goal::list(session, &store, who, false)
+                    .await
+                    .is_ok_and(|g| !g.is_empty())
+                {
+                    tools.as_array_mut().unwrap().push(goals_tool());
+                }
+            }
             // An ingest key calls nothing but remember_memory.
             if may_read && may_write && writes == Writes::Scope {
                 tools.as_array_mut().unwrap().push(json!({
@@ -3967,6 +4076,13 @@ async fn mcp(
                     forget(&store, scope, who, eid).await
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
+                "goals" => {
+                    let all = args["all"].as_bool().unwrap_or(false);
+                    crate::goal::list(session, &store, who, all).await.map(|goals| {
+                        let v: Vec<Value> = goals.iter().map(crate::goal::served).collect();
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    })
+                }
                 _ => return err(-32602, "unknown tool"),
             };
             match result {
@@ -4180,6 +4296,19 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }));
     }
     json!(tools)
+}
+
+/// The `goals` tool, offered when the scope has an active goal.
+fn goals_tool() -> Value {
+    json!({
+        "name": "goals",
+        "description": "What this memory is for: its active goals, each with its statement, the schema slice it \
+            adds (types, predicates and metrics written for it), its named lookups and its budget. Use the slice's \
+            types and metrics in query_memory.",
+        "inputSchema": {"type": "object", "properties": {
+            "all": {"type": "boolean", "description": "Also proposed and closed goals"},
+        }},
+    })
 }
 
 /// `get_episode` with a document key: its version as of `as_of` (a date is the end of that day), or
