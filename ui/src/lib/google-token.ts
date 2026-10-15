@@ -33,3 +33,19 @@ export async function verifyGoogle(
   }
   return { email };
 }
+
+/** How the gateway's door is set up from the environment: checked (an audience and domains), open (not in a
+ * cluster: a laptop, or Vercel), or closed to everyone. Inside a cluster this app only ever runs as the gateway,
+ * so a missing or misspelled setting there closes it instead of opening it. */
+export function door(
+  env: Record<string, string | undefined>,
+): { check: { audience: string; domains: string[] } } | "open" | { closed: string } {
+  const audience = env.GATEWAY_AUDIENCE?.trim();
+  const domains = (env.AUTH_ALLOWED_DOMAINS ?? "")
+    .split(",")
+    .map((d) => d.trim())
+    .filter(Boolean);
+  if (!audience) return env.KUBERNETES_SERVICE_HOST ? { closed: "the gateway has no GATEWAY_AUDIENCE" } : "open";
+  if (!domains.length) return { closed: "the gateway has no AUTH_ALLOWED_DOMAINS" };
+  return { check: { audience, domains } };
+}

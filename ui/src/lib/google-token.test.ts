@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair } from "jose";
-import { verifyGoogle } from "./google-token.ts";
+import { door, verifyGoogle } from "./google-token.ts";
 
 const AUDIENCE = "ui-client.apps.googleusercontent.com";
 const google = await generateKeyPair("RS256");
@@ -66,4 +66,17 @@ test("a valid token whose account isn't allowed: 403", async () => {
     const r = await verifyGoogle(bearer(await token(claims)), opts);
     assert.equal(status(r), 403, JSON.stringify(r));
   }
+});
+
+test("in a cluster the gateway is never open: without its settings it refuses everyone", async () => {
+  const cluster = { KUBERNETES_SERVICE_HOST: "10.0.0.1" };
+  assert.deepEqual(door({ ...cluster, AUTH_ALLOWED_DOMAINS: "example.com" }), { closed: "the gateway has no GATEWAY_AUDIENCE" });
+  // The deploy bug that left it open: the audience under a mangled name.
+  assert.ok("closed" in (door({ ...cluster, "GATEWAY_663026-x.apps.googleusercontent.com": "AUDIENCE" }) as object));
+  assert.ok("closed" in (door({ ...cluster, GATEWAY_AUDIENCE: AUDIENCE }) as object));
+  assert.deepEqual(door({ ...cluster, GATEWAY_AUDIENCE: AUDIENCE, AUTH_ALLOWED_DOMAINS: "example.com, ampup.ai" }), {
+    check: { audience: AUDIENCE, domains: ["example.com", "ampup.ai"] },
+  });
+  // Not in a cluster (a laptop, Vercel) and not configured as the gateway: no door.
+  assert.equal(door({}), "open");
 });

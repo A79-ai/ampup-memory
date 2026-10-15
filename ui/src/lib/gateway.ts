@@ -1,6 +1,6 @@
 import "server-only";
 
-import { verifyGoogle } from "./google-token";
+import { door, verifyGoogle } from "./google-token";
 
 // The GKE gateway: this same app, deployed in the dev cluster, where it reaches
 // every memstore-* namespace through port-forwards as on a laptop. Exposed publicly, so every API call must
@@ -14,16 +14,17 @@ import { verifyGoogle } from "./google-token";
 //   MEMSTORE_GATEWAY_URL  the gateway's public URL: its namespaces are listed next to MEMSTORE_URL's memstore
 
 export const GATEWAY_AUDIENCE = process.env.GATEWAY_AUDIENCE;
-const DOMAINS = (process.env.AUTH_ALLOWED_DOMAINS ?? "")
-  .split(",")
-  .map((d) => d.trim())
-  .filter(Boolean);
 
-/** As the gateway: null when the caller may proceed, else the refusal to send. Not the gateway: always null. */
+/** As the gateway: null when the caller may proceed, else the refusal to send. Not in a cluster and not the
+ * gateway (a laptop, Vercel): always null. In a cluster without its settings: refused, never open. */
 export async function guard(req: Request): Promise<Response | null> {
-  if (!GATEWAY_AUDIENCE) return null;
-  if (!DOMAINS.length) return Response.json({ error: "gateway has no AUTH_ALLOWED_DOMAINS" }, { status: 503 });
-  const r = await verifyGoogle(req.headers.get("authorization"), { audience: GATEWAY_AUDIENCE, domains: DOMAINS });
+  const d = door(process.env);
+  if (d === "open") return null;
+  if ("closed" in d) {
+    console.log(`gateway closed: ${d.closed}`);
+    return Response.json({ error: d.closed }, { status: 503 });
+  }
+  const r = await verifyGoogle(req.headers.get("authorization"), d.check);
   if ("email" in r) return null;
   console.log(`gateway refused: ${r.reason}`);
   return Response.json({ error: r.reason }, { status: r.status });
