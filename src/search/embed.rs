@@ -121,7 +121,11 @@ impl Provider {
                 let (key_var, default_model, default_url) = if api == "openai" {
                     ("OPENAI_API_KEY", DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_URL)
                 } else {
-                    ("OPENROUTER_API_KEY", DEFAULT_OPENROUTER_MODEL, DEFAULT_OPENROUTER_URL)
+                    (
+                        "OPENROUTER_API_KEY",
+                        DEFAULT_OPENROUTER_MODEL,
+                        DEFAULT_OPENROUTER_URL,
+                    )
                 };
                 anyhow::ensure!(
                     own_key || var(key_var).is_some(),
@@ -445,7 +449,11 @@ fn floats(v: &serde_json::Value) -> Vec<f32> {
 /// `texts` through an embeddings API (OpenAI's or OpenRouter's): long texts in pieces, requests
 /// within the input and character budgets, a few requests in flight, replies matched by
 /// `index`, every vector checked against the layout width.
-pub async fn embed_api(provider: &Provider, key: &str, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+pub async fn embed_api(
+    provider: &Provider,
+    key: &str,
+    texts: Vec<String>,
+) -> Result<Vec<Vec<f32>>> {
     let (model, dims, base_url, label, openrouter) = match provider {
         Provider::OpenAI {
             model,
