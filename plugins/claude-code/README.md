@@ -4,8 +4,8 @@ This plugin connects Claude Code to memstore. Sessions are remembered as they go
 
 - **Remembered as you go.** A session is remembered before it compacts, every five prompts, and when it ends. It is condensed to what was asked, what Claude said and the files it changed. Tool output and thinking are left out, and words that look like secrets are redacted. With extraction on (`MEMSTORE_EXTRACT`), the server turns it into facts. A session remembered again as it grows adds only what is new.
 - **Recalled at the start.** When a session starts, the facts the memory holds about the repo are added to Claude's context. The first prompt adds the facts that best match it.
-- **Commands.** `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, and `/memstore:status` says where the memory is and whether sessions are being remembered.
-- **Tools.** The memstore MCP server's tools are available to Claude: `search_memory`, `get_episode`, `query_memory` and `remember_memory`.
+- **Commands.** `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` says where the memory is and whether sessions are being remembered.
+- **Tools.** The memstore MCP server's tools are available to Claude: `search_memory`, `get_episode`, `query_memory`, `remember_memory` and `forget_memory`.
 
 ## Install
 
@@ -37,4 +37,3 @@ To use a team server instead, set `MEMSTORE_URL`, and set `MEMSTORE_TOKEN` to yo
 - **Session end is best-effort.** Claude Code gives all session-end hooks 1.5 seconds together, so that capture can be cut off. The pre-compact and every-five-prompts captures are the ones to rely on.
 - **The transcript format can change.** The session text comes from Claude Code's transcript file, whose format is internal and can change between releases. Lines the hook can't read are skipped, so a change loses detail rather than breaking the session.
 - **Other clients.** Cursor, Codex and other MCP clients use the same server without the hooks: point them at `$MEMSTORE_URL/mcp`.
-- **Not here yet.** `/memstore:forget` needs per-memory routes.

@@ -2187,7 +2187,8 @@ async fn an_ingest_key_only_writes_and_every_agent_write_is_bounded_and_signed()
         !failed && text.contains("remembered in org:globex"),
         "{text}"
     );
-    let source = source_of(s, &writer, &remembered_episode(&text)).await;
+    let hal_ep = remembered_episode(&text);
+    let source = source_of(s, &writer, &hal_ep).await;
     assert_eq!(source, "mcp:remember_memory:hal@globex.com:call:2026-10-14");
 
     // Someone who isn't a member of globex can't write there.
@@ -2237,6 +2238,76 @@ async fn an_ingest_key_only_writes_and_every_agent_write_is_bounded_and_signed()
     assert_eq!(status, 400, "no body");
     let res = reqwest::Client::new()
         .get(format!("{s}/remember"))
+        .bearer_auth(&writer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 405);
+
+    // Only its author forgets a memory. Another writer, a reader key and a non-member are refused, and
+    // learn nothing: someone else's episode answers as one that doesn't exist.
+    let hal_note = json!({"episode_id": hal_ep});
+    let (text, failed) = call_tool(s, &writer, "", "forget_memory", hal_note.clone()).await;
+    assert!(
+        failed && text.contains("no episode") && text.contains("remembered by key:globex/ci"),
+        "{text}"
+    );
+    let (text, failed) = call_tool(s, &reader, "", "forget_memory", hal_note.clone()).await;
+    assert!(failed, "a reader key: {text}");
+    let (status, body) = post(s, "/forget", &reader, hal_note.clone()).await;
+    assert_eq!(status, 403, "a reader key: {body}");
+    let (status, body) = post(s, "/forget?org=globex", nora_token.trim(), hal_note.clone()).await;
+    assert_eq!(status, 403, "not a member: {body}");
+    let (status, body) = post(s, "/forget", &writer, hal_note.clone()).await;
+    assert_eq!(status, 404, "not its author: {body}");
+    assert_eq!(
+        source_of(s, &writer, &hal_ep).await,
+        "mcp:remember_memory:hal@globex.com:call:2026-10-14"
+    );
+    // Nor by remembering the same words: the copy is the copier's own episode, and forgetting it leaves
+    // Hal's alone.
+    let copy = json!({"source": "copy", "body": "hal heard the renewal is at risk"});
+    let (status, body) = post(s, "/remember", &writer, copy).await;
+    assert_eq!(status, 200, "{body}");
+    let copy_ep = body["episode_id"].as_str().unwrap().to_string();
+    let (status, body) = post(s, "/forget", &writer, json!({"episode_id": copy_ep})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(copy_ep, hal_ep, "a copy is its own episode");
+    assert_eq!(
+        source_of(s, &writer, &hal_ep).await,
+        "mcp:remember_memory:hal@globex.com:call:2026-10-14"
+    );
+
+    // Hal forgets it: no one reads it any more, Hal included.
+    let (text, failed) = call_tool(
+        s,
+        hal_token.trim(),
+        "?org=globex",
+        "forget_memory",
+        hal_note.clone(),
+    )
+    .await;
+    assert!(!failed && text.contains("forgot episode"), "{text}");
+    for (who, q) in [
+        (&writer, ""),
+        (&hal_token.trim().to_string(), "?org=globex"),
+    ] {
+        let (text, _) = call_tool(s, who, q, "get_episode", hal_note.clone()).await;
+        assert!(text.contains("no such episode"), "{text}");
+    }
+
+    // `POST /forget` is the same, for the CI key's own note; asking twice is harmless.
+    let (status, body) = post(s, "/forget", &writer, json!({"episode_id": id})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["forgotten"], id.as_str(), "{body}");
+    let (text, _) = call_tool(s, &writer, "", "get_episode", json!({"episode_id": id})).await;
+    assert!(text.contains("no such episode"), "{text}");
+    let (status, body) = post(s, "/forget", &writer, json!({"episode_id": id})).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = post(s, "/forget", &writer, json!({})).await;
+    assert_eq!(status, 400, "no episode id");
+    let res = reqwest::Client::new()
+        .get(format!("{s}/forget"))
         .bearer_auth(&writer)
         .send()
         .await

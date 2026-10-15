@@ -31,7 +31,7 @@ use memstore::audit::{Entry, Kind};
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::people::directory::Event;
 use memstore::server::{Options, serve_with};
-use memstore::{Episode, Fact, Scope, Store, platform};
+use memstore::{AclTarget, Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -381,6 +381,22 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .commit(&acme, "test", &[secret], &[secret_fact])
         .await
         .unwrap();
+    // An acme message, and a fact from it, that its source then deleted: in no export.
+    let deleted = Episode::new("slack:C9:1.0", b"xqdeleted owner note", &["group:acme"]);
+    let deleted_fact = Fact::new("deal:xqdeleted", "owner", "xqdeleted").from_episodes(&[&deleted]);
+    store
+        .commit(
+            &acme,
+            "test",
+            std::slice::from_ref(&deleted),
+            std::slice::from_ref(&deleted_fact),
+        )
+        .await
+        .unwrap();
+    store
+        .retract_episodes(&acme, "test", &AclTarget::Source("slack:C9:1.0".into()))
+        .await
+        .unwrap();
     let carol_team = remember(s, "?org=acme&team=a1", &carol, "xqcarolteam owner note").await;
     let carol_org = remember(s, "?org=acme", &carol, "xqcarolorg owner note").await;
     let bob_org = remember(s, "?org=acme", &bob, "xqbobkeeps owner note").await;
@@ -482,6 +498,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(!everything.contains(t), "globex's {t} exported with acme");
     }
     assert!(
+        !everything.contains("xqdeleted"),
+        "a deleted message exported"
+    );
+    assert!(
         !everything.contains(&a_key_sha) && !everything.contains("msk_"),
         "a key in the export"
     );
@@ -546,6 +566,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             &alice,
             json!({"op": "delete_org", "org": "acme", "confirm": "acme"}),
         ),
+        (&a_key, json!({"op": "purge_retracted", "org": "acme"})),
+        (
+            &ALICE_FILE_KEY.to_string(),
+            json!({"op": "purge_retracted", "org": "acme"}),
+        ),
+        (&gary, json!({"op": "purge_retracted", "org": "acme"})),
+        (&bob, json!({"op": "purge_retracted", "org": "acme"})),
     ];
     for (who, req) in &refusals {
         let (status, body) = admin_as(s, who, req.clone()).await;
@@ -556,6 +583,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for req in [
         json!({"op": "export_org", "org": "nosuchorg"}),
         json!({"op": "forget_user", "user": "carol@acme.com", "org": "nosuchorg"}),
+        json!({"op": "purge_retracted", "org": "nosuchorg"}),
     ] {
         let (status, body) = admin_as(s, &alice, req.clone()).await;
         assert_eq!(status, 403, "{req} should be refused: {body}");
@@ -596,6 +624,49 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in carol_tags {
         assert!(!in_files(t).is_empty(), "{t} gone after refusals");
     }
+
+    assert!(
+        !in_files("xqdeleted").is_empty(),
+        "a retracted message stays stored until a purge"
+    );
+
+    // Acme's admin purges what acme's sources deleted: the message and its fact leave every file, the rest
+    // of acme's memory stays, and running it again finds nothing.
+    let (status, body) = admin_as(s, &alice, json!({"op": "purge_retracted", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    let done: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(done["purged"]["episodes"], 1, "{body}");
+    assert_eq!(done["purged"]["facts"], 1, "{body}");
+    assert_eq!(in_files("xqdeleted"), Vec::<PathBuf>::new());
+    for t in acme_tags.iter().chain(&carol_tags) {
+        assert!(!in_files(t).is_empty(), "{t} went with a purge");
+    }
+    let (status, body) = admin_as(s, &alice, json!({"op": "purge_retracted", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""episodes":0"#), "{body}");
+    // A late retry of the purged message is still retracted.
+    store
+        .commit(
+            &acme,
+            "test",
+            std::slice::from_ref(&deleted),
+            &[deleted_fact],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &[deleted.episode_id.as_str(), org_note.as_str()],
+        "acme after a late retry",
+        |r| {
+            r.as_ref()
+                .is_some_and(|r| !r.contains("xqdeleted") && r.contains("xqorgalpha"))
+        },
+    )
+    .await;
 
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(

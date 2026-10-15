@@ -30,8 +30,9 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, MAIN, QUOTES, SYSTEM_NS, Scope, Store,
-    body_path, optional_strings, read_files, strings, timestamps,
+    CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES, RETENTION,
+    RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files, strings,
+    timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -412,10 +413,9 @@ impl Store {
     /// their author), the facts citing any of those episodes, the backfilled quotes of those facts, the
     /// closures those episodes are evidence for, the episodes' bodies and the namespace's search indexes.
     pub async fn forget_in(&self, ns: &str, user: &str) -> Result<Forgotten> {
-        let mut out = Forgotten::default();
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog.table_exists(&ident).await? {
-            return Ok(out);
+            return Ok(Forgotten::default());
         }
         let prefix = format!("{}:{}:", crate::server::REMEMBER_SOURCE, user_id(user));
         let authored = |source: &str| source.to_lowercase().starts_with(&prefix);
@@ -434,12 +434,72 @@ impl Store {
             }
         }
         if theirs.is_empty() {
-            return Ok(out);
+            return Ok(Forgotten::default());
         }
         // An id another source shares (an episode written before `remember_memory` ids covered their
         // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
         let gone: HashSet<String> = theirs.difference(&others).cloned().collect();
+        let mut out = self
+            .erase_in(ns, &gone, &|_, source| authored(source))
+            .await?;
         out.episodes = theirs.len();
+        Ok(out)
+    }
+
+    /// Delete for good the episodes retracted in one namespace (deleted at their source, `POST /retract`)
+    /// or past its retention policy: their rows and bodies, the facts citing them, those facts' backfilled
+    /// quotes, the closures they are evidence for, and the namespace's search indexes. The retraction rows
+    /// stay (they hold only ids), so a late retry of a purged episode is still retracted. Nothing to purge,
+    /// nothing rewritten.
+    pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
+        let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
+        if !self.catalog.table_exists(&episodes_ident).await? {
+            return Ok(Forgotten::default());
+        }
+        // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
+        let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
+        let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
+        let committed = Ledger::from_batches(&ledger, ns).visible(MAIN);
+        // A side table a scope predates holds nothing.
+        let read = async |name: &str| -> Result<Vec<RecordBatch>> {
+            let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+            if !self.catalog.table_exists(&ident).await? {
+                return Ok(vec![]);
+            }
+            let files = read_files(&self.table(ns, name).await?, HashMap::new()).await?;
+            Ok(files.values().flat_map(|v| v.iter().cloned()).collect())
+        };
+        let (retractions, episodes) = (read(RETRACTIONS).await?, read(EPISODES).await?);
+        let on_main = |c: &str| committed.contains(c);
+        let (mut retracted, _) = crate::retracted(&retractions, &episodes, &on_main);
+        let policy = crate::newest_retention(&read(RETENTION).await?, &on_main)?;
+        let now = chrono::Utc::now().timestamp_micros();
+        retracted.extend(crate::expired(&episodes, &policy, now).0);
+        // Only those still stored: a purge run again finds the rest of what it left, nothing more.
+        let gone: HashSet<String> = episodes
+            .iter()
+            .flat_map(|b| strings(b, "episode_id"))
+            .filter(|id| retracted.contains(id))
+            .collect();
+        if gone.is_empty() {
+            return Ok(Forgotten::default());
+        }
+        let mut out = self.erase_in(ns, &gone, &|id, _| gone.contains(id)).await?;
+        out.episodes = gone.len();
+        Ok(out)
+    }
+
+    /// Delete the episodes `gone` names from one namespace: the facts citing any of them, those facts'
+    /// backfilled quotes, the closures they are evidence for, their bodies, the episode rows `drop`
+    /// marks (by id and source), and the namespace's search indexes. `episodes` is left at 0.
+    async fn erase_in(
+        &self,
+        ns: &str,
+        gone: &HashSet<String>,
+        drop: &(dyn Fn(&str, &str) -> bool + Send + Sync),
+    ) -> Result<Forgotten> {
+        let mut out = Forgotten::default();
+        let episodes = self.table(ns, EPISODES).await?;
         // Facts first, the episodes last: run again after stopping halfway, the same episodes are found.
         let mut dropped_facts: HashSet<String> = HashSet::new();
         out.facts = self
@@ -474,7 +534,7 @@ impl Store {
                     .collect())
             })
             .await?;
-        for id in &gone {
+        for id in gone {
             let path = body_path(&episodes, id);
             let io = episodes.file_io();
             if io.exists(&path).await? {
@@ -487,9 +547,10 @@ impl Store {
         // between the two can't keep them) and after (in case one ran meanwhile).
         crate::search::drop_namespace_index(self, ns).await?;
         self.rewrite_table(ns, EPISODES, &mut |b| {
-            Ok(strings(b, "source")
+            Ok(strings(b, "episode_id")
                 .iter()
-                .map(|s| Some(!authored(s)))
+                .zip(strings(b, "source"))
+                .map(|(id, source)| Some(!drop(id, &source)))
                 .collect())
         })
         .await?;
@@ -669,6 +730,101 @@ pub async fn forget_user(
     Ok(json!({"changes": changes, "forgotten": counts}))
 }
 
+/// `memstore org purge`: delete for good what was retracted in the org (its scope and every team's, deleted
+/// teams' left-over memory included), as [`Store::purge_retracted_in`] does, and record in the org's audit
+/// how much went (never what). Retraction already hid it from every reader; this takes it out of storage, a
+/// table rewrite per table holding such rows, so it runs in batches rather than once per delete. Can be run
+/// again. Returns the counts.
+pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<Value> {
+    if crate::check_name("org", org).is_err() {
+        return Err(refused(format!("invalid org name {org:?}")));
+    }
+    let dir = Directory::load(store).await?;
+    may_manage(&dir, actor, org, "purge memory")?;
+    if org != DEFAULT_ORG && !dir.orgs.contains_key(org) {
+        return Err(refused(format!("no org {org}")));
+    }
+    let mut total = Forgotten::default();
+    for ns in store.org_namespaces(org).await? {
+        total.add(&store.purge_retracted_in(&ns).await?);
+    }
+    let detail = serde_json::to_string(&total)?;
+    store
+        .append_audit(&[crate::audit::Entry {
+            at: chrono::Utc::now().timestamp_micros(),
+            kind: crate::audit::Kind::Change,
+            org: Some(org.to_string()),
+            incarnation: Some(dir.orgs.get(org).map_or(0, |o| o.created_at)),
+            actor: crate::audit::clean(&actor.user),
+            scope: None,
+            path: None,
+            detail: Some(format!("purge retracted memory: {detail}")),
+            status: None,
+            count: 1,
+            reads: 0,
+            writes: 0,
+        }])
+        .await?;
+    Ok(json!({"org": org, "purged": total}))
+}
+
+/// `memstore org retention`: show an org's (or one of its teams') retention policy, or with `rules` set a
+/// new one ([`crate::retention::Retention::parse`]; none keeps everything) and record it in the org's
+/// audit. Episodes past the policy are gone for every reader at once; `org purge` removes them from
+/// storage. Org admins in their org, or the operator.
+pub async fn retention(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    team: Option<&str>,
+    rules: Option<&[String]>,
+) -> Result<Value> {
+    if crate::check_name("org", org).is_err() {
+        return Err(refused(format!("invalid org name {org:?}")));
+    }
+    let dir = Directory::load(store).await?;
+    let what = match rules {
+        Some(_) => "set retention",
+        None => "see retention",
+    };
+    may_manage(&dir, actor, org, what)?;
+    let known = dir.orgs.get(org);
+    if org != DEFAULT_ORG && known.is_none() {
+        return Err(refused(format!("no org {org}")));
+    }
+    let scope = match team {
+        None => Scope::org(org)?,
+        Some(t) => {
+            if !known.is_some_and(|o| o.teams.contains_key(t)) {
+                return Err(refused(format!("no team {t} in org {org}")));
+            }
+            Scope::team(org, t)?
+        }
+    };
+    if let Some(rules) = rules {
+        let policy = crate::retention::Retention::parse(rules)?;
+        store.set_retention(&scope, &actor.user, &policy).await?;
+        store
+            .append_audit(&[crate::audit::Entry {
+                at: chrono::Utc::now().timestamp_micros(),
+                kind: crate::audit::Kind::Change,
+                org: Some(org.to_string()),
+                incarnation: Some(known.map_or(0, |o| o.created_at)),
+                actor: crate::audit::clean(&actor.user),
+                scope: Some(scope.to_string()),
+                path: None,
+                detail: Some(format!("retention: {}", policy.describe().join(" "))),
+                status: None,
+                count: 1,
+                reads: 0,
+                writes: 0,
+            }])
+            .await?;
+    }
+    let policy = store.retention(&scope).await?;
+    Ok(json!({"scope": scope.to_string(), "retention": policy.describe()}))
+}
+
 /// One file of an export: its path under the export directory and its JSON lines.
 pub type ExportFile = (String, Vec<Value>);
 
@@ -742,7 +898,10 @@ async fn export_facts(
     for b in rows.values().flat_map(|v| v.iter()) {
         for (commit, f) in crate::decode_facts(b, "source_episodes") {
             let shown = match reader {
-                None => vis.committed.contains(&commit),
+                None => {
+                    vis.committed.contains(&commit)
+                        && !f.source_episodes.iter().any(|e| vis.is_retracted(e))
+                }
                 Some(who) => vis.allows(&commit, &f, who, None),
             };
             if !shown {
@@ -789,6 +948,7 @@ async fn export_episodes(
         let (acl, about) = (strings(b, "acl"), optional_strings(b, "about"));
         for i in 0..b.num_rows() {
             if !vis.committed.contains(&commit[i])
+                || vis.is_retracted(&id[i])
                 || reader.is_some_and(|who| !vis.can_see_episode(&id[i], who))
             {
                 continue;
