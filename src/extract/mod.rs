@@ -334,23 +334,27 @@ impl Extractor {
             Api::OpenAi => {
                 let mut body = json!({"model": self.model,
                                       "messages": [{"role": "user", "content": prompt}]});
-                // OpenAI's reasoning models (the default, gpt-5-mini, among them) refuse any temperature but
-                // their own.
-                if !reasoning(&self.model) {
+                if takes_temperature(&self.model) {
                     body["temperature"] = json!(0);
                 }
                 (format!("{}/chat/completions", self.url), body)
             }
-            Api::Anthropic => (
-                format!("{}/messages", self.url),
-                json!({"model": self.model, "max_tokens": max_tokens, "temperature": 0,
-                       "messages": [{"role": "user", "content": prompt}]}),
-            ),
-            Api::Bedrock => (
-                format!("{}/model/{}/converse", self.url, self.model),
-                json!({"messages": [{"role": "user", "content": [{"text": prompt}]}],
-                       "inferenceConfig": {"maxTokens": max_tokens, "temperature": 0}}),
-            ),
+            Api::Anthropic => {
+                let mut body = json!({"model": self.model, "max_tokens": max_tokens,
+                                      "messages": [{"role": "user", "content": prompt}]});
+                if takes_temperature(&self.model) {
+                    body["temperature"] = json!(0);
+                }
+                (format!("{}/messages", self.url), body)
+            }
+            Api::Bedrock => {
+                let mut body = json!({"messages": [{"role": "user", "content": [{"text": prompt}]}],
+                                      "inferenceConfig": {"maxTokens": max_tokens}});
+                if takes_temperature(&self.model) {
+                    body["inferenceConfig"]["temperature"] = json!(0);
+                }
+                (format!("{}/model/{}/converse", self.url, self.model), body)
+            }
         };
         let mut req = HTTP
             .post(&url)
@@ -401,15 +405,28 @@ impl Extractor {
         MODEL_TOKENS
             .with_label_values(&["out"])
             .inc_by(wrote.as_u64().unwrap_or(0));
-        let content = match self.api {
-            Api::OpenAi => &v["choices"][0]["message"]["content"],
-            Api::Anthropic => &v["content"][0]["text"],
-            Api::Bedrock => &v["output"]["message"]["content"][0]["text"],
+        // A reply may open with blocks that aren't its answer (a Claude 5 model's thinking): the text is the
+        // text blocks', in order.
+        let blocks = match self.api {
+            Api::OpenAi => {
+                return v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(String::from)
+                    .ok_or_else(|| Refused(format!("{url}: no text in the model's reply")).into());
+            }
+            Api::Anthropic => &v["content"],
+            Api::Bedrock => &v["output"]["message"]["content"],
         };
-        content
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| Refused(format!("{url}: no text in the model's reply")).into())
+        let text: String = blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        if text.is_empty() {
+            return Err(Refused(format!("{url}: no text in the model's reply")).into());
+        }
+        Ok(text)
     }
 
     /// The grounded facts in one episode: each cites it, holds from when it happened, and carries its quote.
@@ -995,12 +1012,26 @@ async fn run_with(
     Ok(done)
 }
 
-/// An OpenAI reasoning model (`gpt-5…`, `o1…`, `o3…`, `o4…`, also behind a router's `openai/` prefix): it takes
-/// no `temperature`.
-fn reasoning(model: &str) -> bool {
-    let m = model.strip_prefix("openai/").unwrap_or(model);
-    m.starts_with("gpt-5")
+/// Whether a model takes `temperature`. OpenAI's reasoning models (`gpt-5…`, `o1…`, `o3…`, `o4…`) refuse any
+/// but their own, and Claude 5 and later (`claude-haiku-5-5`, the default) refuse it outright; also behind a
+/// router's prefix (`anthropic/claude-haiku-5.5`) or as Bedrock names them (`us.anthropic.claude-…`).
+fn takes_temperature(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model);
+    let m = m.rsplit_once("anthropic.").map_or(m, |(_, rest)| rest);
+    let openai_reasoning = m.starts_with("gpt-5")
         || ["o1", "o3", "o4"]
             .iter()
-            .any(|p| m == *p || m.starts_with(&format!("{p}-")))
+            .any(|p| m == *p || m.starts_with(&format!("{p}-")));
+    // `claude-<family>-<major>…`; the older `claude-3-5-sonnet` names put the version first.
+    let claude_5 = m.strip_prefix("claude-").is_some_and(|rest| {
+        let mut parts = rest.split('-');
+        parts
+            .next()
+            .is_some_and(|f| f.chars().all(|c| c.is_ascii_alphabetic()))
+            && parts
+                .next()
+                .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+                .is_some_and(|major| major >= 5)
+    });
+    !(openai_reasoning || claude_5)
 }
