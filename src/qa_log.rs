@@ -60,6 +60,8 @@ pub struct Logged {
     pub episodes: Vec<String>,
     /// When it was first logged (µs).
     pub asked_at: i64,
+    /// `run` for a run's entry (`record_run`); none for an answer.
+    pub kind: Option<String>,
     /// A run's reward, -1 to 1, once its outcome is known (`reward_run`), and why.
     pub reward: Option<f64>,
     pub reward_reason: Option<String>,
@@ -111,6 +113,20 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
             .await?;
         return Ok(id.to_string());
     }
+    let l = checked(store, scope, who, args, rating).await?;
+    store.write_qa(scope, who.user(), &l).await?;
+    Ok(l.answer_id)
+}
+
+/// An entry checked and ready to write: the question, the cited facts (only ones `who` may read), the goal.
+async fn checked(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+    rating: Option<String>,
+) -> Result<Logged> {
+    let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
     let question = args["question"].as_str().unwrap_or_default().trim();
     if question.is_empty() || question.chars().count() > MAX_QUESTION {
         return Err(refuse(format!(
@@ -174,11 +190,53 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         cited: cited.into_iter().collect(),
         episodes: episodes.into_iter().collect(),
         asked_at: now_micros(),
+        kind: None,
         reward: None,
         reward_reason: None,
     };
-    store.write_qa(scope, who.user(), &l).await?;
-    Ok(l.answer_id)
+    Ok(l)
+}
+
+/// Checks an entry as [`log`] would, writing nothing.
+pub async fn check(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<()> {
+    checked(store, scope, who, args, None).await.map(|_| ())
+}
+
+/// Most runs one person may record in a scope in a day.
+const MAX_RUNS_PER_DAY: usize = 100;
+
+/// Logs run `id` of `who` (see [`crate::runs`]): the task as the question, the facts it used (checked like an
+/// answer's), and the run's trace episode among its episodes, so forgetting the trace drops the entry too.
+pub async fn log_run(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    args: &Value,
+    trace_episode: &str,
+) -> Result<()> {
+    let since = now_micros() - 86_400_000_000;
+    let runs = list(store, scope, None)
+        .await?
+        .into_iter()
+        .filter(|l| {
+            l.asker == who.user() && l.kind.as_deref() == Some("run") && l.asked_at >= since
+        })
+        .count();
+    if runs >= MAX_RUNS_PER_DAY {
+        return Err(Refused(format!(
+            "{} has recorded {runs} runs in {scope} today, the most a day",
+            who.user()
+        ))
+        .into());
+    }
+    let mut l = checked(store, scope, who, args, None).await?;
+    l.answer_id = id.to_string();
+    l.kind = Some("run".into());
+    if !l.episodes.iter().any(|e| e == trace_episode) {
+        l.episodes.push(trace_episode.to_string());
+    }
+    store.write_qa(scope, who.user(), &l).await
 }
 
 /// Attaches a reward (-1 to 1) and its reason to an answer or run `who` logged; the newest row is the entry.
@@ -206,7 +264,7 @@ pub async fn reward(
     let Some(was) = list(store, scope, None)
         .await?
         .into_iter()
-        .find(|l| l.answer_id == id && l.asker == who.user())
+        .find(|l| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some("run"))
     else {
         return Err(refuse(format!("no run {id} that you recorded")));
     };
@@ -240,16 +298,15 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
             s("episodes"),
         );
         let (g, answer, rating) = (o("goal"), o("answer"), o("rating"));
-        let (reward, reward_reason) = (optional_f64(b, "reward"), o("reward_reason"));
+        let (reward, reward_reason, kind) =
+            (optional_f64(b, "reward"), o("reward_reason"), o("kind"));
         let (asked, at) = (timestamps(b, "asked_at"), timestamps(b, "recorded_at"));
         for i in 0..b.num_rows() {
             // An answer citing an episode retracted or erased since is gone with it, even one logged while
             // the erasure ran (its rows are swept by the next erasure in the scope), as is one citing a
             // retracted fact.
             if !vis.committed.contains(&commit[i])
-                || split_list(&episodes[i])
-                    .iter()
-                    .any(|e| vis.is_retracted(e) || !vis.acls.contains_key(e))
+                || split_list(&episodes[i]).iter().any(|e| vis.is_gone(e))
                 || split_list(&cited[i])
                     .iter()
                     .any(|f| vis.retracted_facts.contains(f))
@@ -274,6 +331,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                         cited: split_list(&cited[i]),
                         episodes: split_list(&episodes[i]),
                         asked_at: asked[i].unwrap_or_default(),
+                        kind: kind[i].clone(),
                         reward: reward[i],
                         reward_reason: reward_reason[i].clone(),
                     },
@@ -333,6 +391,7 @@ impl Store {
                     Arc::new(Float64Array::from(vec![l.reward])) as ArrayRef,
                 ),
                 ("reward_reason", opt(l.reward_reason.clone())),
+                ("kind", opt(l.kind.clone())),
             ],
             OnConflict::Recommit,
         )

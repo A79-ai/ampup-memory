@@ -702,6 +702,16 @@ impl Documents {
 }
 
 impl Vis {
+    /// Whether an episode is gone for everyone: retracted, erased, or forgotten by its author (re-ACLed to
+    /// [`FORGOTTEN`]). What rests on it (a logged answer, a run, feedback) goes with it.
+    pub(crate) fn is_gone(&self, episode: &str) -> bool {
+        self.is_retracted(episode)
+            || self
+                .acls
+                .get(episode)
+                .is_none_or(|acl| acl.iter().all(|a| a == FORGOTTEN))
+    }
+
     /// Who made a committed commit.
     pub(crate) fn actor(&self, commit: &str) -> Option<&str> {
         self.actors.get(commit).map(String::as_str)
@@ -5136,6 +5146,8 @@ fn qa_log_schema() -> Result<Schema> {
         // A run's reward (`record_run`, `reward_run`), -1 to 1, and why; set when its outcome is known.
         ("reward", false, PrimitiveType::Double),
         ("reward_reason", false, PrimitiveType::String),
+        // `run` for a run's entry; none for an answer.
+        ("kind", false, PrimitiveType::String),
     ])
 }
 

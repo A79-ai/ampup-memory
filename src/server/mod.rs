@@ -5280,8 +5280,10 @@ async fn record_run(
     }
     let acl = if crate::auth::is_acl_id(who.user()) {
         vec![format!("user:{}", who.user())]
-    } else if state.fixed() {
-        vec!["*".to_string()]
+    } else if state.fixed() && !who.groups().is_empty() {
+        // The one caller of a server that identifies no one, by its groups: never `*`, which every reader would
+        // see if the catalog were later served to people.
+        who.groups().iter().map(|g| format!("group:{g}")).collect()
     } else {
         return Err(crate::runs::Refused(format!(
             "{} can't be named in an ACL, so its runs couldn't be kept to it",

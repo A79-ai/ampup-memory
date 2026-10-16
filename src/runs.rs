@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::{Episode, Principal, Scope, Store};
 
 /// Longest trace kept, in characters.
-const MAX_TRACE: usize = 60_000;
+const MAX_TRACE: usize = 20_000;
 /// Longest reward reason kept, in characters.
 const MAX_REASON: usize = 500;
 
@@ -73,12 +73,13 @@ pub async fn record(
         .as_str()
         .map(str::trim)
         .filter(|o| !o.is_empty());
-    // What it used, checked against what the caller may read, logged as an answer: its id is the run's.
+    // What it used must be facts the caller may read: checked before anything is written.
     let entry =
         json!({"question": task, "cited": args["used"], "goal": args["goal"], "answer": outcome});
-    let id = crate::qa_log::log(store, scope, who, &entry)
+    crate::qa_log::check(store, scope, who, &entry)
         .await
         .map_err(relay)?;
+    let id = uuid::Uuid::new_v4().to_string();
     let used: Vec<&str> = args["used"]
         .as_array()
         .into_iter()
@@ -94,7 +95,14 @@ pub async fn record(
     }
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     let ep = Episode::sourced(&format!("{signed}run:{id}"), body.as_bytes(), &entries);
-    store.commit(scope, who.user(), &[ep], &[]).await?;
+    // The trace first, then the log entry naming it: a trace forgotten takes its entry with it, and a trace
+    // that couldn't be written (a cap) leaves no entry behind.
+    store
+        .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
+        .await?;
+    crate::qa_log::log_run(store, scope, who, &id, &entry, &ep.episode_id)
+        .await
+        .map_err(relay)?;
     Ok(id)
 }
 
