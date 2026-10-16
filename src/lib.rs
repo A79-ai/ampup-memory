@@ -1174,6 +1174,8 @@ struct PendingCommit {
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+    /// The deployment cap's write lock, released only once this commit has landed or failed.
+    _capped: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 #[derive(Default)]
@@ -1186,13 +1188,28 @@ struct Group {
 /// batch's callers get an error; anything still queued is committed by the next leader.
 // ponytail: commits queued behind a cancelled leader wait for the next commit on this store;
 // a dedicated committer task would remove that edge if callers get cancelled in practice.
-struct LeaderGuard<'a>(&'a Mutex<Group>);
+/// The group-commit leader's hold on the queue. Disarmed when the leader stops with the queue empty; a
+/// leader that is cancelled instead (its caller went away) drops whatever is still queued, so those writers
+/// hear the leader was cancelled at once rather than waiting for the next commit to lead, and any lock a
+/// queued commit holds (the deployment cap's) is released.
+struct LeaderGuard<'a> {
+    group: &'a Mutex<Group>,
+    armed: bool,
+}
 
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.0.lock() {
-            g.leading = false;
+        if !self.armed {
+            return;
         }
+        let orphans = match self.group.lock() {
+            Ok(mut g) => {
+                g.leading = false;
+                std::mem::take(&mut g.queue)
+            }
+            Err(_) => vec![],
+        };
+        drop(orphans);
     }
 }
 
@@ -2028,7 +2045,9 @@ impl Store {
     ) -> Result<String> {
         validate_write(episodes, facts)?;
         let _capped = match workspace::deployment_cap()? {
-            Some(_) if !episodes.is_empty() => Some(workspace::CAP_WRITES.lock().await),
+            Some(_) if !episodes.is_empty() => {
+                Some(workspace::CAP_WRITES.clone().lock_owned().await)
+            }
             _ => None,
         };
         workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
@@ -2067,16 +2086,22 @@ impl Store {
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
                 done,
+                _capped,
             });
             !std::mem::replace(&mut g.leading, true)
         };
         if lead {
-            let _guard = LeaderGuard(&self.group);
+            let mut guard = LeaderGuard {
+                group: &self.group,
+                armed: true,
+            };
             loop {
                 let batch = {
                     let mut g = self.group.lock().unwrap();
                     if g.queue.is_empty() {
                         g.leading = false;
+                        // Stopped, not cancelled: a newer leader may already own the queue.
+                        guard.armed = false;
                         break;
                     }
                     std::mem::take(&mut g.queue)

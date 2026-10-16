@@ -454,9 +454,11 @@ impl std::fmt::Display for CapReached {
 
 impl std::error::Error for CapReached {}
 
-/// Held from the cap check through the commit while a deployment cap is set, so writes racing each other
-/// can't each pass the check and together go past the cap. (One replica: a trial's engine has one.)
-pub(crate) static CAP_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held from the cap check until the commit has landed while a deployment cap is set, so writes racing
+/// each other can't each pass the check and together go past the cap. The queued commit owns it: a caller
+/// that goes away while its commit is queued doesn't free it early. (One replica: a trial's engine has one.)
+pub(crate) static CAP_WRITES: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The most episodes this deployment holds, across every org and team (`MEMSTORE_MAX_EPISODES`; unset:
 /// no cap). A trial deployment is capped at 1,000.
