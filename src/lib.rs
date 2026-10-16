@@ -12,6 +12,7 @@ pub mod compile;
 pub mod deployment;
 pub mod episode_types;
 pub mod extract;
+pub mod feedback;
 pub mod goal;
 pub mod goal_stats;
 pub mod harness;
@@ -86,6 +87,7 @@ const RETRACTIONS: &str = "episode_retractions";
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 const AGGREGATES: &str = "aggregates";
 const QA_LOG: &str = "qa_log";
+const FEEDBACK: &str = "feedback";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
 /// committed row holds on every branch.
 const RETENTION: &str = "retention";
@@ -1211,8 +1213,8 @@ struct PendingCommit {
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
-    /// The deployment cap's write lock, released only once this commit has landed or failed.
-    _capped: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
+    capped: Option<workspace::CapReservation>,
 }
 
 #[derive(Default)]
@@ -1501,6 +1503,7 @@ impl Store {
         self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
             .await?;
         self.ensure_table(&ns, QA_LOG, qa_log_schema()?).await?;
+        self.ensure_table(&ns, FEEDBACK, feedback_schema()?).await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
@@ -1510,6 +1513,7 @@ impl Store {
             absent.remove(&format!("{ns}.{RETENTION}"));
             absent.remove(&format!("{ns}.{AGGREGATES}"));
             absent.remove(&format!("{ns}.{QA_LOG}"));
+            absent.remove(&format!("{ns}.{FEEDBACK}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -2139,12 +2143,7 @@ impl Store {
         closures: &[Closure],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
-        let _capped = match workspace::deployment_cap()? {
-            Some(_) if !episodes.is_empty() => {
-                Some(workspace::CAP_WRITES.clone().lock_owned().await)
-            }
-            _ => None,
-        };
+        let capped = workspace::reserve(self, episodes.len()).await?;
         workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
             .iter()
@@ -2181,7 +2180,7 @@ impl Store {
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
                 done,
-                _capped,
+                capped,
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -2220,7 +2219,10 @@ impl Store {
                 .commit_batch(&batch, &ids)
                 .await
                 .map_err(|e| format!("{e:#}"));
-            for (p, id) in batch.into_iter().zip(ids) {
+            for (mut p, id) in batch.into_iter().zip(ids) {
+                if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
+                    r.landed();
+                }
                 let _ = p.done.send(result.clone().map(|_| id));
             }
         }
@@ -5126,6 +5128,20 @@ fn qa_log_schema() -> Result<Schema> {
         ("cited", true, PrimitiveType::String),
         ("episodes", true, PrimitiveType::String),
         ("asked_at", true, PrimitiveType::Timestamptz),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn feedback_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("fact_id", true, PrimitiveType::String),
+        ("giver", true, PrimitiveType::String),
+        // positive | negative | very_negative
+        ("signal", true, PrimitiveType::String),
+        ("reason", false, PrimitiveType::String),
+        // The episodes the fact comes from, comma-joined: erasing one erases the feedback.
+        ("episodes", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }

@@ -2440,6 +2440,13 @@ async fn handle(
             json!({"error": "POST {subject} to /brief"}),
         ));
     }
+    let feedback_route = !internal && path == "/feedback";
+    if feedback_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {fact_id, signal: positive|negative|very_negative, reason?} to /feedback"}),
+        ));
+    }
     let log_route = !internal && path == "/log_answer";
     if log_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2496,6 +2503,7 @@ async fn handle(
         && !goals_route
         && !brief_route
         && !log_route
+        && !feedback_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -3207,6 +3215,47 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if feedback_route {
+        let who = who.expect("public port");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_read() || writes != Writes::Scope || !view.is_main() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("feedback on {scope} isn't taken here: give it where its memory is read and written, on main")}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        return Ok(
+            match crate::feedback::give(&store, &scope, &who, via.person || state.fixed(), &args)
+                .await
+            {
+                Ok(id) => reply(StatusCode::OK, json!({"fact_id": id})),
+                Err(e) => match e.downcast_ref::<crate::feedback::Refused>() {
+                    Some(r) if r.0.starts_with("no fact") => {
+                        reply(StatusCode::NOT_FOUND, json!({"error": r.to_string()}))
+                    }
+                    Some(r) if r.0.starts_with("feedback is a person's vote") => {
+                        reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
+                    }
+                    Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+                    None => {
+                        eprintln!("feedback failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "feedback failed"}),
+                        )
+                    }
+                },
+            },
+        );
     }
     if log_route {
         let who = who.expect("public port");
@@ -4515,6 +4564,12 @@ async fn facts(
     };
     let mut snippets: HashMap<String, Option<String>> = HashMap::new();
     let mut hits = Vec::with_capacity(found.len());
+    // Each fact's feedback, as its readers see it (a tally and the reasons, never who).
+    let ids: Vec<(String, Vec<String>)> = found
+        .iter()
+        .map(|h| (h.fact.fact_id.clone(), h.fact.source_episodes.clone()))
+        .collect();
+    let tallies = crate::feedback::tallies(store, session.scope(), who, &ids).await?;
     for h in &found {
         let mut v = json!({
             "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
@@ -4524,6 +4579,9 @@ async fn facts(
         });
         if !h.fact.tags.is_empty() {
             v["tags"] = json!(h.fact.tags);
+        }
+        if let Some(t) = tallies.get(&h.fact.fact_id) {
+            v["feedback"] = t.to_json();
         }
         for (k, x) in [("unit", &h.fact.unit), ("time_basis", &h.fact.time_basis)] {
             if let Some(x) = x {
@@ -4683,6 +4741,7 @@ async fn mcp(
                 // Logging answers, where this memory is written (any reader may log).
                 if writes == Writes::Scope {
                     tools.as_array_mut().unwrap().push(log_answer_tool());
+                    tools.as_array_mut().unwrap().push(feedback_tool());
                 }
             }
             // An ingest key calls nothing but remember_memory.
@@ -4804,6 +4863,15 @@ async fn mcp(
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
+                "feedback_memory" if writes == Writes::Scope => {
+                    crate::feedback::give(&store, scope, who, via.person || state.fixed(), args)
+                        .await
+                        .map(|id| format!("feedback on fact {id} recorded"))
+                        .map_err(|e| match e.downcast_ref::<crate::feedback::Refused>() {
+                            Some(r) => ToolError(r.to_string()).into(),
+                            None => e,
+                        })
+                }
                 "log_answer" if writes == Writes::Scope => {
                     crate::qa_log::log(&store, scope, who, args)
                         .await
@@ -5128,6 +5196,21 @@ fn brief_tool() -> Value {
         "inputSchema": {"type": "object", "required": ["subject"], "properties": {
             "subject": {"type": "string", "description": "The subject's id, such as deal:hs-1234567890"},
         }},
+    })
+}
+
+/// The `feedback_memory` tool, offered where the memory is written.
+fn feedback_tool() -> Value {
+    json!({
+        "name": "feedback_memory",
+        "description": "Say whether a fact helped: positive, or negative / very_negative when it was wrong or \
+            stale, with a short reason. One vote per person per fact (a later one replaces yours). Search shows \
+            each fact's tally and the reasons given, never who gave them.",
+        "inputSchema": {"type": "object", "properties": {
+            "fact_id": {"type": "string"},
+            "signal": {"type": "string", "enum": ["positive", "negative", "very_negative"]},
+            "reason": {"type": "string", "description": "Why, in a sentence"},
+        }, "required": ["fact_id", "signal"]},
     })
 }
 
