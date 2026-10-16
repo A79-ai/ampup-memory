@@ -41,6 +41,8 @@ What the trial is and isn't:
 - **Capped at 1,000 episodes** (`MEMSTORE_MAX_EPISODES`). Past that, writes are refused with a 403, and reads and
   search go on.
 - **Extraction uses Claude Haiku 5.5** (`MEMSTORE_EXTRACT=anthropic`): about $0.30–0.70 for 1,000 episodes.
+  A trial has no goal, so it extracts every episode goal-blind (`MEMSTORE_EXTRACT_GOAL_BLIND=1`); memstore's
+  default is to extract only for an active goal.
   `ask_memory` is off until the answer model can be Haiku too; `search_memory` works.
 - **Labelled `memstore-trial=true`** and `memstore-expires=<date>`: `gcloud run services list --filter
   labels.memstore-trial=true` finds trials. Nothing deletes one on its own yet. To end it:

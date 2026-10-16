@@ -146,16 +146,17 @@ resource "google_cloud_run_v2_service" "engine" {
       }
       dynamic "env" {
         for_each = {
-          MEMSTORE_PLATFORM        = "gcp"
-          GCP_PROJECT              = local.p
-          GCP_REGION               = local.r
-          GCS_BUCKET               = google_storage_bucket.data.name
-          MEMSTORE_SERVE_BIND      = "0.0.0.0"
-          MEMSTORE_INDEX_URI       = "gs://${google_storage_bucket.data.name}/_index"
-          MEMSTORE_CALLER_IDENTITY = "google"
-          MEMSTORE_EXTRACT         = "anthropic"
-          MEMSTORE_EXTRACT_MODEL   = var.extract_model
-          MEMSTORE_MAX_EPISODES    = tostring(var.max_episodes)
+          MEMSTORE_PLATFORM           = "gcp"
+          GCP_PROJECT                 = local.p
+          GCP_REGION                  = local.r
+          GCS_BUCKET                  = google_storage_bucket.data.name
+          MEMSTORE_SERVE_BIND         = "0.0.0.0"
+          MEMSTORE_INDEX_URI          = "gs://${google_storage_bucket.data.name}/_index"
+          MEMSTORE_CALLER_IDENTITY    = "google"
+          MEMSTORE_EXTRACT            = "anthropic"
+          MEMSTORE_EXTRACT_MODEL      = var.extract_model
+          MEMSTORE_EXTRACT_GOAL_BLIND = "1" # a trial has no goal: every episode is extracted
+          MEMSTORE_MAX_EPISODES       = tostring(var.max_episodes)
         }
         content {
           name  = env.key
