@@ -268,6 +268,9 @@ impl Extractor {
     }
 }
 
+/// An episode's grounded facts the schema accepts, and how many it refused.
+type Found = (Vec<Fact>, usize);
+
 /// What reading one episode came to.
 #[derive(Default)]
 struct Read {
@@ -295,28 +298,42 @@ fn audience(acl: &[String]) -> Vec<Principal> {
 }
 
 impl Extractor {
-    /// Read one episode: its grounded facts, those the schema accepts, reconciled with what is known.
-    async fn read(
+    /// One episode's grounded facts that the schema accepts, and how many it refused.
+    async fn found(
         &self,
-        store: &Store,
-        scope: &Scope,
         schema: Option<&crate::query::schema::Schema>,
         ep: &Episode,
-    ) -> Result<Read> {
-        let mut out = Read::default();
-        let facts: Vec<Fact> = self
+    ) -> Result<Found> {
+        let mut refused = 0;
+        let facts = self
             .facts(ep)
             .await?
             .into_iter()
             .filter(|f| match schema.map(|s| s.normalize(&mut f.clone())) {
                 Some(Err(e)) => {
                     eprintln!("extract {}: dropped a fact: {e:#}", ep.episode_id);
-                    out.refused += 1;
+                    refused += 1;
                     false
                 }
                 _ => true,
             })
             .collect();
+        Ok((facts, refused))
+    }
+
+    /// One episode's facts reconciled with what is known (committed) now.
+    async fn reconcile(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        ep: &Episode,
+        facts: Vec<Fact>,
+        refused: usize,
+    ) -> Result<Read> {
+        let mut out = Read {
+            refused,
+            ..Read::default()
+        };
         // The facts every reader of the episode may read, per (entity, predicate), ended ones included.
         let readers = audience(&ep.acl);
         let mut known: Vec<Vec<Fact>> = vec![];
@@ -544,9 +561,10 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
         tried.extend(todo.iter().map(|e| e.episode_id.clone()));
         tried.extend(unreadable.iter().cloned());
         let schema = schema.as_deref();
-        let results: Vec<(Episode, Result<Read>)> = futures::stream::iter(todo)
+        // First every episode's facts, in parallel: the model calls are the slow part.
+        let found: Vec<(Episode, Result<Found>)> = futures::stream::iter(todo)
             .map(|ep| async move {
-                let r = ex.read(store, scope, schema, &ep).await;
+                let r = ex.found(schema, &ep).await;
                 (ep, r)
             })
             .buffer_unordered(PARALLEL)
@@ -557,22 +575,11 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
             extractor: id.clone(),
             facts: FAILED_TRY,
         };
-        let (mut facts, mut read, mut failed, mut closures) = (vec![], vec![], vec![], vec![]);
-        failed.extend(unreadable.into_iter().map(try_failed));
-        for (ep, r) in results {
+        let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
+        let mut ok: Vec<(Episode, Vec<Fact>, usize)> = vec![];
+        for (ep, r) in found {
             match r {
-                Ok(r) => {
-                    done.refused += r.refused;
-                    done.repeats += r.repeats;
-                    done.closed += r.closures.len();
-                    read.push(Extraction {
-                        episode_id: ep.episode_id.clone(),
-                        extractor: id.clone(),
-                        facts: r.facts.len() as i64,
-                    });
-                    facts.extend(r.facts);
-                    closures.extend(r.closures);
-                }
+                Ok((facts, refused)) => ok.push((ep, facts, refused)),
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
                     eprintln!("extract {}: {e:#}", ep.episode_id);
                     failed.push(try_failed(ep.episode_id));
@@ -584,15 +591,83 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
                 }
             }
         }
-        done.failed += failed.len();
-        if !read.is_empty() || !failed.is_empty() {
-            let n = read.len();
-            read.extend(failed);
-            store
-                .commit_extracted(scope, &actor, &facts, &read, &closures)
-                .await?;
-            done.episodes += n;
-            done.facts += facts.len();
+        // Then reconcile and commit in waves, oldest first: an episode goes in the wave after the last one
+        // holding an earlier episode with a fact of the same feature and kind, so it is reconciled against
+        // what that one committed (a new owner in the same batch still ends the old one). Episodes with
+        // nothing in common share a wave and reconcile in parallel.
+        ok.sort_by_key(|(ep, _, _)| ep.occurred_at);
+        let mut wave_of: std::collections::HashMap<(String, String), usize> = Default::default();
+        let mut waves: Vec<Vec<(Episode, Vec<Fact>, usize)>> = vec![];
+        for (ep, facts, refused) in ok {
+            let keys: Vec<(String, String)> = facts
+                .iter()
+                .map(|f| (f.entity.clone(), f.predicate.clone()))
+                .collect();
+            let w = keys
+                .iter()
+                .filter_map(|k| wave_of.get(k).map(|w| w + 1))
+                .max()
+                .unwrap_or(0);
+            for k in keys {
+                wave_of.insert(k, w);
+            }
+            if waves.len() <= w {
+                waves.resize_with(w + 1, Vec::new);
+            }
+            waves[w].push((ep, facts, refused));
+        }
+        if waves.is_empty() {
+            waves.push(vec![]);
+        }
+        let last = waves.len() - 1;
+        for (i, wave) in waves.into_iter().enumerate() {
+            let results: Vec<(Episode, Result<Read>)> = futures::stream::iter(wave)
+                .map(|(ep, facts, refused)| async move {
+                    let r = ex.reconcile(store, scope, &ep, facts, refused).await;
+                    (ep, r)
+                })
+                .buffer_unordered(PARALLEL)
+                .collect()
+                .await;
+            let (mut facts, mut read, mut closures) = (vec![], vec![], vec![]);
+            for (ep, r) in results {
+                match r {
+                    Ok(r) => {
+                        done.refused += r.refused;
+                        done.repeats += r.repeats;
+                        done.closed += r.closures.len();
+                        read.push(Extraction {
+                            episode_id: ep.episode_id.clone(),
+                            extractor: id.clone(),
+                            facts: r.facts.len() as i64,
+                        });
+                        facts.extend(r.facts);
+                        closures.extend(r.closures);
+                    }
+                    Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                        eprintln!("extract {}: {e:#}", ep.episode_id);
+                        failed.push(try_failed(ep.episode_id));
+                    }
+                    Err(e) => {
+                        eprintln!("extract {}: {e:#}", ep.episode_id);
+                        done.failed += 1;
+                        done.unavailable += 1;
+                    }
+                }
+            }
+            // Failed tries are recorded with the last wave.
+            if i == last {
+                done.failed += failed.len();
+                read.append(&mut failed);
+            }
+            if !read.is_empty() {
+                let n = read.iter().filter(|x| x.facts != FAILED_TRY).count();
+                store
+                    .commit_extracted(scope, &actor, &facts, &read, &closures)
+                    .await?;
+                done.episodes += n;
+                done.facts += facts.len();
+            }
         }
     }
     Ok(done)
