@@ -92,6 +92,9 @@ fn corpus(dir: &Path, tags: &[&str]) -> Vec<String> {
             source_episodes: vec![ep.episode_id.clone()],
             supersedes: None,
             quote: None,
+            unit: None,
+            cite: None,
+            time_basis: None,
         };
         eps.push_str(&format!("{}\n", serde_json::to_string(&g).unwrap()));
         facts.push_str(&format!("{}\n", serde_json::to_string(&gf).unwrap()));

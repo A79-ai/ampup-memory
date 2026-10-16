@@ -1394,13 +1394,22 @@ impl Exec<'_> {
             _ => json!(f.value),
         };
         let mut v = json!({"value": value, "valid_from": schema::format_instant(f.valid_from)});
+        if let Some(u) = &f.unit {
+            v["unit"] = json!(u);
+        }
         if let Some(t) = f.valid_to {
             v["valid_to"] = json!(schema::format_instant(t));
+        }
+        if let Some(b) = &f.time_basis {
+            v["time_basis"] = json!(b);
         }
         if evidence {
             v["evidence"] = json!({
                 "fact_id": f.fact_id, "source_episodes": f.source_episodes, "quote": f.quote,
             });
+            if let Some(c) = crate::cite_json(f) {
+                v["evidence"]["cite"] = c;
+            }
         }
         v
     }

@@ -98,6 +98,15 @@ pub struct GenFact {
     /// Verbatim supporting span from extraction; absent in generated corpora and older exports.
     #[serde(default)]
     pub quote: Option<String>,
+    /// A number's unit; a typed scope's schema sets it on write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Where in its episode the fact comes from (an `episode_types::Cite`, as JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cite: Option<serde_json::Value>,
+    /// `stated`, `as_of_source` or `inferred`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_basis: Option<String>,
 }
 
 /// An explicit end of a fact: it stopped being true at `valid_to`, as episode `episode_id` (in
@@ -248,6 +257,9 @@ impl State<'_> {
             source_episodes: vec![ep.into()],
             supersedes: None,
             quote: None,
+            unit: None,
+            cite: None,
+            time_basis: None,
         }))
     }
 
@@ -285,6 +297,9 @@ impl State<'_> {
                 source_episodes: vec![pep],
                 supersedes: prev_supersedes,
                 quote: None,
+                unit: None,
+                cite: None,
+                time_basis: None,
             }))?;
         }
         Ok(())
@@ -486,6 +501,9 @@ pub fn generate(
             source_episodes: vec![ep],
             supersedes: hist.len().checked_sub(2).map(|i| hist[i].3.clone()),
             quote: None,
+            unit: None,
+            cite: None,
+            time_basis: None,
         }))?;
     }
 
@@ -954,6 +972,9 @@ pub async fn load_into(
                     valid_to: f.valid_to,
                     source_episodes: f.source_episodes.clone(),
                     quote: f.quote.clone(),
+                    unit: f.unit.clone(),
+                    cite: f.cite.as_ref().map(|c| c.to_string()),
+                    time_basis: f.time_basis.clone(),
                     ..Default::default()
                 })
                 .collect();

@@ -87,6 +87,9 @@ fn corpus(dir: &Path) {
                 source_episodes: vec![ep.episode_id],
                 supersedes: None,
                 quote: None,
+                unit: None,
+                cite: None,
+                time_basis: None,
             }));
         }
     }

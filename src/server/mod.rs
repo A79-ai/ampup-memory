@@ -4013,6 +4013,14 @@ async fn facts(
             "source_episodes": h.fact.source_episodes, "quote": h.fact.quote, "score": h.score,
             "written_by": h.written_by,
         });
+        for (k, x) in [("unit", &h.fact.unit), ("time_basis", &h.fact.time_basis)] {
+            if let Some(x) = x {
+                v[k] = json!(x);
+            }
+        }
+        if let Some(c) = crate::cite_json(&h.fact) {
+            v["cite"] = c;
+        }
         if explain {
             // Why it ranked here: the keyword score and how many of the query's words it shares, its distance in
             // meaning, the recency scale, and whether it came from the not-yet-indexed tail.
