@@ -2875,16 +2875,24 @@ async fn handle(
             sel_org.as_deref(),
             sel_team.as_deref(),
         );
+        // A branch or snapshot is read-only: no tool writes there.
+        let writes = if view.is_main() { writes } else { Writes::No };
+        // A key's use is recorded only for a call `mcp` will run, never one it refuses: an ingest key writes
+        // only through remember_memory, and forget_memory and close_memory read the memory they change, in
+        // the scope itself rather than an inbox.
         if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await
             && let Some((path, write)) = tool_call(&body)
-            && ((write && via.may_write() && writes != Writes::No) || (!write && via.may_read()))
+            && match (path, write) {
+                (_, false) => via.may_read(),
+                ("/mcp remember_memory", true) => via.may_write() && writes != Writes::No,
+                (_, true) => via.may_write() && via.may_read() && writes == Writes::Scope,
+            }
         {
             state
                 .audit
                 .key_use((&org, i), &key, &scope.to_string(), path, write);
             count_key_use(&state, &via, &org).await;
         }
-        let writes = if view.is_main() { writes } else { Writes::No };
         return Ok(
             match mcp(&state, &session, &who, (writes, &via), &body).await {
                 Some(v) => reply(StatusCode::OK, v),
@@ -3310,7 +3318,7 @@ fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
         return None;
     }
     let path = audit::mcp_path(c["params"]["name"].as_str().unwrap_or_default());
-    Some((path, path == "/mcp remember_memory"))
+    Some((path, audit::MCP_WRITES.contains(&path)))
 }
 
 /// Whether a caller's memory is the directory's to decide (else they read the served scope).
