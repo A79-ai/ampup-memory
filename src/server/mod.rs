@@ -474,7 +474,7 @@ pub async fn serve_with(
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
-    // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5): what an active goal reads turns
+    // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what an active goal reads turns
     // into the goal's facts within a few seconds, read by the model once per episode; the rest too with
     // `MEMSTORE_EXTRACT_GOAL_BLIND=1`.
     let extractor = crate::extract::Extractor::from_env()?;
@@ -485,7 +485,7 @@ pub async fn serve_with(
             if off {
                 "extraction is off (MEMSTORE_EXTRACT=off)"
             } else {
-                "no extraction model (MEMSTORE_EXTRACT, ANTHROPIC_API_KEY or OPENROUTER_API_KEY)"
+                "no extraction model (OPENROUTER_API_KEY, or MEMSTORE_EXTRACT)"
             }
         );
     }
@@ -496,8 +496,13 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!(
-            "extracting facts with {} for active goals{}",
+            "extracting facts with {}{} for active goals{}",
             ex.id(),
+            if ex.batched() {
+                " through OpenRouter's Batch API"
+            } else {
+                ""
+            },
             if crate::extract::goal_blind() {
                 ", and goal-blind for the rest"
             } else {
@@ -563,7 +568,15 @@ pub async fn serve_with(
             .ok()
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(60), Duration::from_secs);
-        eprintln!("compiling goals' skills and AIP graphs with {}", cx.model());
+        eprintln!(
+            "compiling goals' skills and AIP graphs with {}{}",
+            cx.model(),
+            if cx.batched() {
+                " through OpenRouter's Batch API"
+            } else {
+                ""
+            }
+        );
         tokio::spawn(async move {
             let mut wait = every;
             loop {

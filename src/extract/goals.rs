@@ -494,7 +494,7 @@ pub(super) async fn run(
         let k = key(&g.goal.id);
         let sources = &g.goal.sources;
         let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| sources.matches(e);
-        let want = (limit - done.episodes - done.failed).min(50);
+        let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
         let (todo, unreadable) = store.to_extract_where(scope, &k, want, keep).await?;
         // One offer per episode type the goal's episodes are of.
         let mut offers: BTreeMap<&'static str, Result<Arc<Offer>>> = BTreeMap::new();
@@ -526,7 +526,7 @@ pub(super) async fn run(
                 let r = ex.extract_offer(&o, &ep).await;
                 (ep, o, r)
             })
-            .buffer_unordered(PARALLEL)
+            .buffer_unordered(ex.parallel(PARALLEL))
             .collect()
             .await;
         // One commit per episode type: its facts and the episodes they were read from, under its actor.

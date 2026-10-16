@@ -9,10 +9,10 @@ This plugin connects Claude Code to memstore. Sessions are remembered as they go
 
 ## Install
 
-You need the `memstore` binary on your `PATH`, because the hooks run `memstore hook <event>`. You also need a memstore server. On a laptop, run one with goal-blind extraction on (Claude Haiku 5.5, the default model):
+You need the `memstore` binary on your `PATH`, because the hooks run `memstore hook <event>`. You also need a memstore server. On a laptop, run one with goal-blind extraction on (Claude Haiku 5.5 on OpenRouter, the default model):
 
 ```bash
-MEMSTORE_EXTRACT_GOAL_BLIND=1 ANTHROPIC_API_KEY=... memstore serve --local
+MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
 ```
 
 Then add this repository's marketplace and install the plugin from it:

@@ -741,7 +741,7 @@ async fn compile_batch(
     let graphs: Vec<(String, Result<Option<Aip>>, Vec<String>)> =
         futures::stream::iter(written.iter().cloned())
             .map(|(slug, text, srcs)| async move { (slug, cx.aip(&text).await, srcs) })
-            .buffer_unordered(PARALLEL)
+            .buffer_unordered(cx.parallel(PARALLEL))
             .collect()
             .await;
     let mut aip_n = 0;

@@ -169,7 +169,7 @@ enum Cmd {
     /// go to stderr and it exits 0
     Hook { event: String },
     /// Read the episodes an active goal reads that it hasn't read yet, and commit the facts found; with
-    /// MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the model (default Claude Haiku 5.5)
+    /// MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -393,7 +393,7 @@ enum GoalCmd {
     },
     /// Compile a goal's AIP procedures, skills and their step graphs (which subsumes corpus-to-skill), from the
     /// sources it hasn't yet, on a branch; `memstore serve` does this on its own as sources come in. Uses
-    /// MEMSTORE_COMPILE (or MEMSTORE_EXTRACT; default Claude Haiku 5.5)
+    /// MEMSTORE_COMPILE (or MEMSTORE_EXTRACT; default OpenRouter, Claude Haiku 5.5)
     Compile {
         scope: String,
         id: String,
@@ -560,8 +560,8 @@ fn main() -> Result<()> {
 }
 
 /// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
-const NO_MODEL: &str = "set MEMSTORE_EXTRACT (openai, openrouter, anthropic, bedrock, vertex or cortex), or \
-ANTHROPIC_API_KEY or OPENROUTER_API_KEY for the default, Claude Haiku 5.5";
+const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
+MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-batch, openai, anthropic, bedrock, vertex or cortex)";
 
 /// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write, or
 /// with `show` a subject's current aggregates as the operator reads them.
@@ -1332,8 +1332,8 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
                 anyhow::anyhow!(
                     "no compile model: {}",
                     NO_MODEL.replacen(
-                        "MEMSTORE_EXTRACT",
-                        "MEMSTORE_COMPILE or MEMSTORE_EXTRACT",
+                        "set MEMSTORE_EXTRACT (",
+                        "set MEMSTORE_COMPILE or MEMSTORE_EXTRACT (",
                         1
                     )
                 )
