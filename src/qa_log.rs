@@ -74,6 +74,16 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
             )));
         }
     };
+    // A bound on what one person adds a day, ratings included: the log isn't capped like episodes and facts.
+    let today = store
+        .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
+        .await?;
+    if today >= MAX_PER_DAY {
+        return Err(refuse(format!(
+            "{} has logged {today} answers in {scope} today, the most a day",
+            who.user()
+        )));
+    }
     if let Some(id) = args["answer_id"].as_str() {
         // A rating of an earlier answer: the asker's own, and nothing else about it changes.
         let Some(rating) = rating else {
@@ -139,16 +149,6 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         return Err(refuse(format!(
             "not facts you can read in {scope}: {}",
             not_yours.join(", ")
-        )));
-    }
-    // A bound on what one person adds a day: the log isn't capped like episodes and facts.
-    let today = store
-        .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
-        .await?;
-    if today >= MAX_PER_DAY {
-        return Err(refuse(format!(
-            "{} has logged {today} answers in {scope} today, the most a day",
-            who.user()
         )));
     }
     let goal = args["goal"]

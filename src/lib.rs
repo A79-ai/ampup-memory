@@ -3961,9 +3961,8 @@ impl Store {
             .map(|(_, f)| vis.annotate(f, who)))
     }
 
-    /// The facts of `ids` that `who` may read on main, by id, in one pass over the facts. Read from the cached
-    /// table first; only when some id isn't found there is the table refreshed (once) and read again, so a fact
-    /// committed a moment ago is found without every lookup emptying the cache.
+    /// The facts of `ids` that `who` may read on main, by id, in one pass over the facts as cached: a lookup
+    /// never empties the cache other reads depend on, so a fact committed a moment ago may not be found yet.
     pub async fn facts_seen(
         &self,
         scope: &Scope,
@@ -3971,25 +3970,14 @@ impl Store {
         ids: &BTreeSet<String>,
     ) -> Result<HashMap<String, Fact>> {
         let ns = scope.namespace();
-        let mut found = HashMap::new();
-        for fresh in [false, true] {
-            if fresh {
-                if found.len() == ids.len() {
-                    break;
-                }
-                self.invalidate(&ns, FACTS);
-            }
-            let (vis, facts) =
-                tokio::try_join!(self.visibility(scope, MAIN), self.rows(&ns, FACTS))?;
-            found = facts
-                .rows
-                .iter()
-                .flat_map(|b| decode_facts(b, "source_episodes"))
-                .filter(|(c, f)| ids.contains(&f.fact_id) && vis.allows(c, f, who, None))
-                .map(|(_, f)| (f.fact_id.clone(), vis.annotate(f, who)))
-                .collect();
-        }
-        Ok(found)
+        let (vis, facts) = tokio::try_join!(self.visibility(scope, MAIN), self.rows(&ns, FACTS))?;
+        Ok(facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .filter(|(c, f)| ids.contains(&f.fact_id) && vis.allows(c, f, who, None))
+            .map(|(_, f)| (f.fact_id.clone(), vis.annotate(f, who)))
+            .collect())
     }
 
     /// Who wrote each committed fact of `scope` on main: the actor of the commit that added it (`extract:<model>`
