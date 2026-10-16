@@ -2,11 +2,11 @@
 //! caller selecting an org (`MEMSTORE_DIRECTORY=required`), two orgs (`acme`, with team `a1`, and `globex`) and
 //! a workspace with an episode cap (`trial`). A control plane's connector holds each org's own `ingest` key.
 //!
-//! The rule (README, `/ingest`): an org's `ingest` or `writer` key writes into its own org's memory (a team's
-//! key into its team's), and nowhere else: not another org it selects, not its org from a team key, not the
-//! served scope a `?scope=` names. A reader key, a person and an unknown key are refused, and an ingest key
-//! still reads nothing. The operator's admin key writes into the org or team it selects, else the served
-//! scope. Episode ACLs stay as sent, inside the org's memory: naming another org's member there lets them
+//! The rule (README, `/ingest`): an org's `ingest` key writes into its own org's memory (a team's key into
+//! its team's), and nowhere else: not another org it selects, not its org from a team key, not the served
+//! scope a `?scope=` names. A writer key (an agent's, which must not pose as a connector's source), a reader
+//! key, a person and an unknown key are refused, and an ingest key still reads nothing. The operator's admin
+//! key writes into the org or team it selects, else the served scope. Episode ACLs stay as sent, inside the org's memory: naming another org's member there lets them
 //! read nothing. The workspace's episode cap holds for its key's ingests.
 
 use std::time::{Duration, Instant};
@@ -211,7 +211,6 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
             vec![("x-memstore-org", "acme")],
             &acme,
         ),
-        ("acme's writer key", a_writer.as_str(), vec![], &acme),
         ("a1's ingest key", a1_ingest.as_str(), vec![], &a1),
         ("globex's ingest key", b_ingest.as_str(), vec![], &globex),
         (
@@ -253,6 +252,7 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
     // Refused: nothing they sent lands anywhere.
     let bob = id_token(&issuer, "bob@acme.com");
     let refused = [
+        ("acme's writer key", a_writer.as_str(), vec![], "", 403),
         (
             "acme's key, globex selected",
             a_ingest.as_str(),
@@ -367,8 +367,6 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
         ),
     ];
     for (what, body) in &forged {
-        let (status, v) = ingest(&a_writer, &[], "", body).await;
-        assert_eq!(status, 400, "{what}: {v}");
         let (status, v) = ingest(&a_ingest, &[], "", body).await;
         assert_eq!(status, 400, "{what}: {v}");
     }

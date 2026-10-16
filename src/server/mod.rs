@@ -1854,8 +1854,8 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 }
 
 /// `/ingest` (public port): a connector writes source records as episodes into `scope`. The operator's
-/// admin API key writes into the org or team it selects (else the served scope); an org's `ingest` or
-/// `writer` key into its own org's or team's memory. Body:
+/// admin API key writes into the org or team it selects (else the served scope); an org's `ingest` key
+/// into its own org's or team's memory. Body:
 /// `{"episodes": [{"source", "occurred_at" (micros), "acl": [...], "about"?: [...], "index_text"?, "document"?, "body"}]}`,
 /// at most 500. All of them commit together, or none do. Episode ids hash the source and the body
 /// ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see each once,
@@ -2521,8 +2521,8 @@ async fn handle(
         ));
     };
     // `/ingest` with the operator's admin key: into the org or team it selects, else the served scope. Any
-    // other credential goes on to be authenticated like every caller; only an org's ingest or writer key is
-    // let through (below, once its scope is resolved).
+    // other credential goes on to be authenticated like every caller; only an org's ingest key is let
+    // through (below, once its scope is resolved).
     if ingest && let Ok(actor) = require_admin(&state, caller_token.as_deref()).await {
         let done = if !view.is_main() || named_scope(&req_query).is_some() {
             Err(BadRequest(
@@ -2901,10 +2901,11 @@ async fn handle(
             },
         );
     }
-    // `/ingest` with an org's key (the operator's was answered above): an `ingest` or `writer` key writes into
-    // its own org's memory, or its team's, as the directory resolved it for the selection; a key that selected
-    // another org or team was refused there. Nobody else ingests: a reader key, a file key, a person (who
-    // writes through `/remember`, which keeps their ACLs to entries they hold).
+    // `/ingest` with an org's key (the operator's was answered above): an `ingest` key writes into its own
+    // org's memory, or its team's, as the directory resolved it for the selection; a key that selected another
+    // org or team was refused there. Nobody else ingests: a writer key (an agent's: it writes notes under its
+    // own name through `/remember`, never records posing as a connector's source), a reader key, a file key, a
+    // person (who writes through `/remember`, which keeps their ACLs to entries they hold).
     if ingest {
         use crate::people::directory::KeyRole;
         let who = who.as_ref().map_or("-", |w| w.user()).to_string();
@@ -2914,13 +2915,12 @@ async fn handle(
         });
         let refusal = match (&via.key, own) {
             (None, _) => Some(format!(
-                "{who} can't ingest: /ingest takes an org's ingest or writer key, or the operator's admin key"
+                "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
             )),
-            (Some(k), _) if k.role != KeyRole::Ingest && k.role != KeyRole::Writer => {
-                Some(format!(
-                    "{who} only reads: it is a reader key (an ingest or writer key may ingest)"
-                ))
-            }
+            (Some(k), _) if k.role != KeyRole::Ingest => Some(format!(
+                "{who} is a {} key: only an org's ingest key may ingest (a writer key remembers through /remember)",
+                k.role.as_str()
+            )),
             // The key's own memory, and nothing else: never the served scope a `?scope=` names.
             (Some(_), Some(Ok(own)))
                 if own == scope
