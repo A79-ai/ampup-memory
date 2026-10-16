@@ -496,6 +496,54 @@ pub async fn serve_with(
             }
         });
     }
+    // Corpus-to-skill and AIP (`crate::compile`): each active goal's skills and their AIP graphs follow its
+    // sources as they come in, compiled once per episode.
+    if let Some(cx) = crate::extract::Extractor::compile_from_env()? {
+        let st = state.clone();
+        let every = std::env::var("MEMSTORE_COMPILE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::from_secs(60), Duration::from_secs);
+        eprintln!("compiling goals' skills and AIP graphs with {}", cx.model());
+        tokio::spawn(async move {
+            let mut wait = every;
+            loop {
+                tokio::time::sleep(wait).await;
+                let mut scopes = vec![st.scope.clone()];
+                scopes.extend(st.served.lock().unwrap().iter().cloned());
+                scopes.dedup();
+                let store = st.store.read().unwrap().clone();
+                let (mut read, mut down) = (0, 0);
+                for scope in scopes {
+                    match crate::compile::run_goals(&store, &scope, crate::MAIN, &cx, 100).await {
+                        Ok(runs) => {
+                            for (goal, r) in runs {
+                                if r.episodes + r.failed > 0 {
+                                    eprintln!(
+                                        "compiled {scope} goal {goal}: {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
+                                        r.episodes,
+                                        r.skills,
+                                        r.aip,
+                                        r.dropped,
+                                        r.failed,
+                                        r.unavailable
+                                    );
+                                }
+                                read += r.episodes;
+                                down += r.unavailable;
+                            }
+                        }
+                        Err(e) => eprintln!("compiling {scope} failed: {e:#}"),
+                    }
+                }
+                wait = if down > 0 && read == 0 {
+                    (wait * 2).min(Duration::from_secs(600).max(every))
+                } else {
+                    every
+                };
+            }
+        });
+    }
     let every = catalog_refresh();
     tokio::spawn(async move {
         loop {
@@ -4146,6 +4194,15 @@ async fn mcp(
                     .unwrap()
                     .push(remember_tool(writes, scope));
             }
+            // Skills compiled for a goal (`crate::compile`), and their AIP graphs.
+            if may_read
+                && session
+                    .documents(who, crate::goal::PREFIX, None)
+                    .iter()
+                    .any(|k| k.contains("/skills/"))
+            {
+                tools.as_array_mut().unwrap().push(skills_tool());
+            }
             // A scope with no active goal lists the tools it always has.
             if may_read {
                 let store = state.store.read().unwrap().clone();
@@ -4266,6 +4323,7 @@ async fn mcp(
                     forget(&store, scope, who, eid).await
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
+                "skills" => skills_text(session, &store, who, args).await,
                 "goals" => {
                     let all = args["all"].as_bool().unwrap_or(false);
                     crate::goal::list(session, &store, who, all).await.map(|goals| {
@@ -4489,6 +4547,72 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }));
     }
     json!(tools)
+}
+
+/// The `skills` tool, offered when a goal has compiled skills.
+fn skills_tool() -> Value {
+    json!({
+        "name": "skills",
+        "description": "Skills compiled for this memory's goals from its sources: what to do in a situation the \
+            goal meets, as numbered steps with the exact tools, values and checks, and an AIP step graph for each. \
+            With no arguments: each goal's routing index (when to use each skill). With goal and skill: that skill \
+            in full, with its AIP graph.",
+        "inputSchema": {"type": "object", "properties": {
+            "goal": {"type": "string", "description": "A goal id"},
+            "skill": {"type": "string", "description": "A skill's slug, from the index"},
+        }},
+    })
+}
+
+/// The `skills` tool: the routing indexes the caller may read, or one skill with its AIP graph.
+async fn skills_text(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    args: &Value,
+) -> Result<String> {
+    let goal = args["goal"].as_str().filter(|g| !g.is_empty());
+    if let (Some(g), Some(slug)) = (goal, args["skill"].as_str().filter(|s| !s.is_empty())) {
+        let skill = session
+            .document(
+                store,
+                who,
+                &format!("{}{g}/skills/{slug}", crate::goal::PREFIX),
+                None,
+            )
+            .await?;
+        let Some((_, _, body)) = skill else {
+            return Err(ToolError(format!("goal {g} has no skill {slug} you may read")).into());
+        };
+        let text = String::from_utf8_lossy(&body);
+        let text = text.split_once("-->\n").map_or(text.as_ref(), |(_, t)| t);
+        let graph = session
+            .document(
+                store,
+                who,
+                &format!("{}{g}/aip/{slug}", crate::goal::PREFIX),
+                None,
+            )
+            .await?
+            .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|| "(no AIP graph yet)".into());
+        return Ok(format!("{text}\n## AIP step graph\n\n{graph}"));
+    }
+    let mut out = vec![];
+    for key in session.documents(who, crate::goal::PREFIX, None) {
+        let in_goal = goal.is_none_or(|g| key.starts_with(&format!("{}{g}/", crate::goal::PREFIX)));
+        if in_goal
+            && key.contains("/skills/index")
+            && let Some((_, _, body)) = session.document(store, who, &key, None).await?
+        {
+            out.push(String::from_utf8_lossy(&body).into_owned());
+        }
+    }
+    Ok(if out.is_empty() {
+        "no skills compiled yet".into()
+    } else {
+        out.join("\n")
+    })
 }
 
 /// The `goals` tool, offered when the scope has an active goal.
