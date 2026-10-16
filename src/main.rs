@@ -265,6 +265,12 @@ enum DeploymentCmd {
         #[arg(long)]
         credential: Option<PathBuf>,
     },
+    /// Send payloads (JSON lines, `-` for stdin; what `GET /telemetry` shows) to the control plane, signed
+    Send {
+        file: String,
+        #[arg(long)]
+        credential: Option<PathBuf>,
+    },
     /// Ask the control plane who this install is (a signed request)
     Whoami {
         #[arg(long)]
@@ -658,6 +664,25 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 DeploymentCmd::Rotate { credential } => {
                     deployment::rotate(&path(credential)).await?;
                     println!("rotated");
+                }
+                DeploymentCmd::Send { file, credential } => {
+                    let text = if file == "-" {
+                        std::io::read_to_string(std::io::stdin())?
+                    } else {
+                        std::fs::read_to_string(file)?
+                    };
+                    memstore::telemetry::check(&text)?;
+                    let batch: Vec<serde_json::Value> = text
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(serde_json::from_str)
+                        .collect::<Result<_, _>>()?;
+                    let c = Credential::load(&path(credential))?;
+                    let (status, body) = c
+                        .call("POST", "/v1/telemetry", &serde_json::Value::Array(batch))
+                        .await?;
+                    anyhow::ensure!(status == 200, "refused ({status}): {}", body["error"]);
+                    println!("accepted {}", body["accepted"]);
                 }
                 DeploymentCmd::Whoami { credential } => {
                     let c = Credential::load(&path(credential))?;
