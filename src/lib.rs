@@ -7,6 +7,7 @@ pub mod audit;
 pub mod auth;
 pub mod browse;
 pub mod compile;
+pub mod deployment;
 pub mod episode_types;
 pub mod extract;
 pub mod goal;
