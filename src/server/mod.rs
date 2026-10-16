@@ -2994,15 +2994,35 @@ fn named_scope(query: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// `?scope=mine`: the caller's own memory, a user scope beside their org's and teams'. Only a person (or the
-/// one caller of a server that identifies no one) has one, named from a hash of their id, so no one can name
+/// `?scope=mine`: the caller's own memory, a user scope beside their org's and teams'. Only a person signed in
+/// through the deployment's own provider with a verified email, who belongs to an org here (or the one caller
+/// of a server that identifies no one), has one, named from a hash of their id, so no one can name
 /// another's; what is remembered there is readable by them alone.
 async fn mine_scope(state: &State, who: &Principal, via: &SignIn) -> Result<Scope> {
-    anyhow::ensure!(
-        via.person || state.fixed(),
-        "scope=mine is a person's own memory: {} is a key and has none",
-        who.user()
-    );
+    if !state.fixed() {
+        anyhow::ensure!(
+            via.person && via.key.is_none() && via.file_key.is_none(),
+            "scope=mine is a person's own memory: {} is a key and has none",
+            who.user()
+        );
+        // The scope is named from the caller's id, so the id must be one the deployment vouches for: its own
+        // provider, not an org's (which vouches for its own members only, and could name anyone), and an
+        // email the provider says is verified.
+        anyhow::ensure!(
+            via.orgs.is_none() && via.verified_email,
+            "scope=mine needs a sign-in through this deployment's identity provider with a verified email"
+        );
+        // And a person the directory still holds: one removed from every org loses it too.
+        let store = state.store.read().unwrap().clone();
+        let dir = crate::people::directory::Directory::load(&store).await?;
+        anyhow::ensure!(
+            dir.memberships(who.user(), via)
+                .as_object()
+                .is_some_and(|m| !m.is_empty()),
+            "scope=mine is for members of an org here: {} belongs to none",
+            who.user()
+        );
+    }
     let scope = Scope::User(mine_id(who.user()));
     if !state.served.lock().unwrap().contains(&scope) {
         let store = state.store.read().unwrap().clone();
