@@ -268,6 +268,9 @@ const CALLER_TTL: Duration = Duration::from_secs(110);
 /// process, or a test, shares its catalog with the server) and token auth.
 #[derive(Default)]
 pub struct Options {
+    /// The public port already bound (a test binds port 0 and reads the port back): no other process can take
+    /// the port between choosing and binding it. `port` is then only its number, for the logs.
+    pub listener: Option<std::net::TcpListener>,
     pub catalog: Option<Arc<dyn iceberg::Catalog>>,
     pub token_auth: Option<auth::TokenAuth>,
     /// Where disabled users are kept across restarts (`MEMSTORE_DISABLED_FILE` otherwise).
@@ -327,6 +330,7 @@ pub async fn serve_with(
     options: Options,
 ) -> Result<()> {
     let catalog = options.catalog;
+    let public = options.listener;
     let secret_key = match options.secret_key {
         Some(k) => Some(k),
         None => auth::secret::SecretKey::from_env()?,
@@ -551,7 +555,7 @@ pub async fn serve_with(
     {
         let (state, bind) = (state.clone(), bind.clone());
         tokio::spawn(async move {
-            if let Err(e) = listen(state, &bind, fn_port, true).await {
+            if let Err(e) = listen(state, &bind, fn_port, true, None).await {
                 eprintln!("internal port {fn_port} stopped: {e:#}");
             }
         });
@@ -563,7 +567,7 @@ pub async fn serve_with(
         }
     };
     tokio::select! {
-        r = listen(state.clone(), &bind, port, false) => r?,
+        r = listen(state.clone(), &bind, port, false, public) => r?,
         _ = stop => eprintln!("shutting down"),
     }
     let store = state.store.read().unwrap().clone();
@@ -600,8 +604,20 @@ async fn ctrl_c() {
     }
 }
 
-async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+async fn listen(
+    state: Arc<State>,
+    bind: &str,
+    port: u16,
+    internal: bool,
+    bound: Option<std::net::TcpListener>,
+) -> Result<()> {
+    let listener = match bound {
+        Some(l) => {
+            l.set_nonblocking(true)?;
+            tokio::net::TcpListener::from_std(l)?
+        }
+        None => tokio::net::TcpListener::bind((bind, port)).await?,
+    };
     eprintln!(
         "serving {} on {bind}:{port}{}",
         state.scope.namespace(),
