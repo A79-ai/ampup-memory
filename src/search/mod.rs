@@ -1300,6 +1300,9 @@ pub struct Hit {
     pub distance: Option<f32>,
     /// Reciprocal-rank fusion of the keyword and vector rankings; hits are ordered by it.
     pub score: f32,
+    /// Where the fact came from: `extract:<model>` for the engine's extraction, else `posted` (an agent, a
+    /// script, an import); never the poster's identity.
+    pub written_by: Option<String>,
     /// The scale recency gave the fact's scores before ranking (see [`recency_bias`]).
     pub recency: f32,
     pub from_tail: bool,
@@ -1398,7 +1401,14 @@ pub(crate) async fn search_with(
                 return;
             }
             let mut hits = hits.lock().unwrap();
+            // The engine's extraction by model; anyone else only as "posted": a reader learns where a fact
+            // came from, not who (an email, a service key's name) wrote it.
+            let written_by = vis.actor(commit).map(|a| match a.starts_with("extract:") {
+                true => a.to_string(),
+                false => "posted".to_string(),
+            });
             let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
+                written_by,
                 fact: vis.annotate(fact, who),
                 terms_matched: matched,
                 bm25: 0.0,

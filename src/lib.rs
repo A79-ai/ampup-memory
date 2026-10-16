@@ -594,6 +594,9 @@ pub(crate) struct Vis {
     fresh_until: Option<i64>,
     /// The heads this state sees from (sorted): the branch's when it was built, or those it was pinned to.
     heads: Vec<String>,
+    /// Who made each committed commit (the ledger's actor): `extract:<model>` for the engine's extraction,
+    /// the caller for an agent's or a script's write, an import's name.
+    actors: HashMap<String, String>,
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -640,6 +643,11 @@ impl Documents {
 }
 
 impl Vis {
+    /// Who made a committed commit.
+    pub(crate) fn actor(&self, commit: &str) -> Option<&str> {
+        self.actors.get(commit).map(String::as_str)
+    }
+
     /// Whether a committed retraction removed this episode.
     pub(crate) fn is_retracted(&self, episode: &str) -> bool {
         self.retracted.contains(episode)
@@ -3412,6 +3420,19 @@ impl Store {
         let branch = branch.to_string();
         let heads = pinned.map(|(_, h)| h.to_vec());
         let vis = tokio::task::spawn_blocking(move || {
+            let mut actors: HashMap<String, String> = HashMap::new();
+            for b in ledger.rows.iter() {
+                let (commit, actor, sc) = (
+                    strings(b, "commit_id"),
+                    strings(b, "actor"),
+                    strings(b, "scope"),
+                );
+                for i in 0..b.num_rows() {
+                    if sc[i] == ns {
+                        actors.insert(commit[i].clone(), actor[i].clone());
+                    }
+                }
+            }
             let ledger = Ledger::from_batches(&ledger.rows, &ns);
             let pinned_read = heads.is_some();
             let committed = match &heads {
@@ -3513,6 +3534,7 @@ impl Store {
                     (f, rows.into_iter().map(|(_, end, ep)| (end, ep)).collect())
                 })
                 .collect();
+            actors.retain(|c, _| committed.contains(c));
             Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
                 index: auth::AclIndex::build(&acls),
@@ -3526,6 +3548,7 @@ impl Store {
                 retention,
                 fresh_until,
                 heads,
+                actors,
             }))
         })
         .await??;

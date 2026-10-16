@@ -3946,6 +3946,7 @@ async fn facts(
             "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
             "valid_from": h.fact.valid_from, "valid_to": h.fact.valid_to, "fact_id": h.fact.fact_id,
             "source_episodes": h.fact.source_episodes, "quote": h.fact.quote, "score": h.score,
+            "written_by": h.written_by,
         });
         if snippet_chars > 0
             && let Some(src) = h.fact.source_episodes.first()
@@ -4369,7 +4370,9 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                 "name": "search_memory",
                 "description": "Full-text search over the team memory's facts, newer facts ranking \
                     a little higher. Returns the best matches with entity, predicate, value, \
-                    valid_from (microseconds since epoch) and the ids of the episodes each fact cites.",
+                    valid_from (microseconds since epoch), the ids of the episodes each fact cites, \
+                    and written_by: extract:<model> for a fact the engine extracted, else posted \
+                    (an agent, a script or an import wrote it).",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "k": {"type": "integer", "description": "How many facts (default 10, at most 500)"},
