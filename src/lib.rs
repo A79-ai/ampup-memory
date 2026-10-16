@@ -3729,6 +3729,27 @@ impl Store {
             .await
     }
 
+    /// When each of `ids` happened (its `occurred_at`), for those committed on main.
+    pub async fn episode_times(
+        &self,
+        scope: &Scope,
+        ids: &[String],
+    ) -> Result<HashMap<String, i64>> {
+        let ns = scope.namespace();
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut out = HashMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let at = timestamps(b, "occurred_at");
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i]) && ids.contains(&id[i]) {
+                    out.insert(id[i].clone(), at[i].unwrap_or_default());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The fact `fact_id` as `who` reads it on main, ended or not; None when there is none or they may not
     /// read it. A closure from them must name a fact they can see.
     pub async fn fact_seen(
