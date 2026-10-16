@@ -8,7 +8,8 @@
 //! writes `{subject, predicate, value, valid_from?, valid_to?, time_basis?, quote, at}` rows. The engine then:
 //!
 //! - names items: a subject the model opened under a handle (`C1`) becomes `<type>:<episode>#<n>`;
-//! - keeps subjects to the ids the episode is about (and its people and items), when it names any;
+//! - keeps subjects to the ids the episode is about (its `about`, set by the connector, and the people on it)
+//!   and the items it opens; an episode about nothing can only open items, and its body can't add subjects;
 //! - type-checks each fact against the scope's schema with the catalog and the slice added (`normalize`:
 //!   the value parses, a number takes its unit from the predicate); strings are at most 20 words;
 //! - finds the unit the quote comes from and stores it as the fact's citation; a quote in no unit drops it;
@@ -212,15 +213,32 @@ impl Extractor {
             rendered.truncate(i);
         }
         // Ids the facts may be about: what the episode is about, its people, and items it opens.
-        let engine_facts = offer.kind.engine_facts(ep, &units).unwrap_or_default();
+        // What the episode is about is set by whoever wrote it (a connector), not by its body: the engine's
+        // facts must be about one of those ids, and the people they name (a call's participants) widen what
+        // the model may write about only through them. A body can't grant itself subjects.
+        let engine_facts: Vec<_> = offer
+            .kind
+            .engine_facts(ep, &units)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| ep.about.contains(&f.subject))
+            .collect();
         let mut known: Vec<String> = ep.about.clone();
         for f in &engine_facts {
             if f.value.contains(':') && !known.contains(&f.value) {
                 known.push(f.value.clone());
             }
-            if !known.contains(&f.subject) {
-                known.push(f.subject.clone());
-            }
+        }
+        // A type no model reads (a CRM change) is written by the engine alone.
+        if !offer.kind.uses_model() {
+            return Ok(settle(
+                offer,
+                ep,
+                &units,
+                &known,
+                engine_facts,
+                &json!({"facts": []}),
+            ));
         }
         let day = chrono::DateTime::from_timestamp_micros(ep.occurred_at)
             .map(|d| d.format("%Y-%m-%d").to_string())
@@ -257,7 +275,7 @@ impl Extractor {
             instr = offer.kind.instructions(),
             preds = offer.describe(),
             ids = if known.is_empty() {
-                "(any id of a declared type)".to_string()
+                "(none: write facts only about items you open)".to_string()
             } else {
                 known.join(", ")
             },
@@ -361,7 +379,9 @@ fn settle(
             dropped.push(drop(format!("{predicate} is written by the engine")));
             continue;
         }
-        if !is_item && !known.is_empty() && !known.contains(&subject) {
+        // Facts are about what the episode is about (its `about` ids and the people on it) or about items it
+        // opens; an episode about nothing can only open items. Never about an id the text alone names.
+        if !is_item && !known.contains(&subject) {
             dropped.push(drop(format!(
                 "{subject} is not an id this episode is about"
             )));
