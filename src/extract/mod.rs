@@ -401,23 +401,30 @@ impl Extractor {
 
     /// The model's reply to one prompt, in at most `max_tokens` (where the API takes a cap).
     pub(crate) async fn complete_with(&self, prompt: &str, max_tokens: u32) -> Result<String> {
-        match self.complete_once(prompt, max_tokens).await {
+        let temperature = takes_temperature(&self.model);
+        match self.complete_once(prompt, max_tokens, temperature).await {
             // A model that refuses a temperature (newer Claude models deprecate it) is asked again without
-            // one, and isn't sent one again.
-            Err(e) if refuses_temperature(&e) && takes_temperature(&self.model) => {
-                eprintln!(
-                    "extract: {} takes no temperature; asking without one",
-                    self.model
-                );
-                NO_TEMPERATURE.lock().unwrap().insert(self.model.clone());
-                self.complete_once(prompt, max_tokens).await
+            // one, and isn't sent one again. Every call that sent one retries: calls in flight together are
+            // all refused, not only the first.
+            Err(e) if temperature && refuses_temperature(&e) => {
+                if NO_TEMPERATURE.lock().unwrap().insert(self.model.clone()) {
+                    eprintln!(
+                        "extract: {} takes no temperature; asking without one",
+                        self.model
+                    );
+                }
+                self.complete_once(prompt, max_tokens, false).await
             }
             r => r,
         }
     }
 
-    async fn complete_once(&self, prompt: &str, max_tokens: u32) -> Result<String> {
-        let temperature = takes_temperature(&self.model);
+    async fn complete_once(
+        &self,
+        prompt: &str,
+        max_tokens: u32,
+        temperature: bool,
+    ) -> Result<String> {
         let (url, body) = match self.api {
             Api::OpenAi => {
                 let mut body = json!({"model": self.model,
