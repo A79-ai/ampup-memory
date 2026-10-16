@@ -1,0 +1,631 @@
+//! Aggregation (GM4): what a goal's facts add up to, per subject, derived in batches. Extraction writes simple
+//! statements and never a status; this is where status comes from.
+//!
+//! A goal's `aggregates` names the entity type it summarises (`deal`). A subject's batch is every fact of every
+//! episode about it (`about`), of any episode type, so a promise made on a call and its follow-up in Slack are
+//! read together. A subject is summarised again once `every` new episodes about it have come in (default 10),
+//! or once its new episodes have waited `max_wait_minutes` (default 60), or on demand.
+//!
+//! Code does what needs no judgement: a one-valued predicate's newer value supersedes the older, a fact past its
+//! predicate's freshness is stale, a plan whose date has passed is flagged. One model call per batch does the
+//! rest: it links items across episodes (the same commitment restated later), gives each its status, and scores
+//! each element of the goal's methodology, every answer citing the fact ids it rests on (citations outside the
+//! batch are dropped).
+//!
+//! The results are rows of the scope's `aggregates` table, committed through the ledger by the aggregator
+//! (`aggregate:<model>@a1/goal:<id>@v<n>`); a subject's newest run replaces its previous one. A row names every
+//! episode of its batch, and a reader sees it only if they may read all of them: its notes may draw on any of
+//! them. Nothing is rewritten, so a retracted episode or a changed ACL takes effect on the next read.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use arrow_array::{ArrayRef, StringArray};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::extract::Extractor;
+use crate::goal::{Aggregates, Stored};
+use crate::query::schema::Card;
+use crate::{
+    AGGREGATES, EPISODES, FACTS, Fact, Ledger, MAIN, OnConflict, Principal, Scope, Store, append,
+    decode_facts, now_micros, optional_strings, split_list, strings, timestamps, ts,
+};
+
+/// Bumped when the summariser's prompt changes meaning: part of every aggregator's name.
+const PROMPT_VERSION: &str = "a1";
+/// The summariser's reply may be long: a deal has many items and elements.
+const MAX_REPLY_TOKENS: u32 = 16_000;
+
+/// One derived row, as stored and as read.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Row {
+    pub goal: String,
+    pub subject: String,
+    /// `item_status`, `element` or `flag`.
+    pub kind: String,
+    /// The item ids it covers (comma-joined), the element, or the flagged fact.
+    pub key: String,
+    pub value: String,
+    pub note: Option<String>,
+    pub cites: Vec<String>,
+    /// Every episode of the batch it came from.
+    pub episodes: Vec<String>,
+    pub as_of: i64,
+    pub aggregator: String,
+}
+
+/// One (goal, subject)'s runs, by (recorded at, commit).
+type RunsByCommit = BTreeMap<(i64, String), Vec<Row>>;
+
+/// What a run did.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Run {
+    /// Subjects summarised.
+    pub subjects: usize,
+    pub rows: usize,
+    /// Subjects that waited for more episodes.
+    pub waiting: usize,
+    pub failed: usize,
+}
+
+/// An episode, as aggregation reads it.
+#[derive(Clone)]
+struct Ep {
+    id: String,
+    source: String,
+    occurred_at: i64,
+    about: Vec<String>,
+}
+
+/// The engine's view of a scope on main: committed, unretracted episodes, and the facts citing them.
+struct View {
+    episodes: Vec<Ep>,
+    facts: Vec<Fact>,
+}
+
+impl Store {
+    async fn aggregation_view(&self, scope: &Scope) -> Result<View> {
+        let ns = scope.namespace();
+        let (vis, eps, facts) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.rows(&ns, EPISODES),
+            self.rows(&ns, FACTS)
+        )?;
+        let mut episodes: BTreeMap<String, Ep> = BTreeMap::new();
+        for b in eps.rows.iter() {
+            let (commit, id, source) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            let (at, about) = (timestamps(b, "occurred_at"), optional_strings(b, "about"));
+            for i in 0..b.num_rows() {
+                if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
+                    continue;
+                }
+                episodes.entry(id[i].clone()).or_insert_with(|| Ep {
+                    id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: at[i].unwrap_or_default(),
+                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                });
+            }
+        }
+        let mut out = vec![];
+        for b in facts.rows.iter() {
+            for (commit, f) in decode_facts(b, "source_episodes") {
+                if vis.committed.contains(&commit)
+                    && !f.source_episodes.is_empty()
+                    && f.source_episodes.iter().all(|e| episodes.contains_key(e))
+                {
+                    out.push(f);
+                }
+            }
+        }
+        Ok(View {
+            episodes: episodes.into_values().collect(),
+            facts: out,
+        })
+    }
+
+    /// Every committed aggregate row, newest run per (goal, subject).
+    async fn aggregate_runs(
+        &self,
+        scope: &Scope,
+    ) -> Result<HashMap<(String, String), (i64, Vec<Row>)>> {
+        let ns = scope.namespace();
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.side_rows(&ns, AGGREGATES)
+        )?;
+        // Rows of one run share a commit; the newest commit per (goal, subject) is current.
+        let mut runs: HashMap<(String, String), RunsByCommit> = HashMap::new();
+        for b in rows.iter() {
+            let s = |c: &str| strings(b, c);
+            let (commit, goal, subject, kind, key, value) = (
+                s("commit_id"),
+                s("goal"),
+                s("subject"),
+                s("kind"),
+                s("key"),
+                s("value"),
+            );
+            let (note, cites, episodes, aggregator) = (
+                optional_strings(b, "note"),
+                optional_strings(b, "cites"),
+                s("episodes"),
+                s("aggregator"),
+            );
+            let (as_of, at) = (timestamps(b, "as_of"), timestamps(b, "recorded_at"));
+            for i in 0..b.num_rows() {
+                if !vis.committed.contains(&commit[i]) {
+                    continue;
+                }
+                runs.entry((goal[i].clone(), subject[i].clone()))
+                    .or_default()
+                    .entry((at[i].unwrap_or_default(), commit[i].clone()))
+                    .or_default()
+                    .push(Row {
+                        goal: goal[i].clone(),
+                        subject: subject[i].clone(),
+                        kind: kind[i].clone(),
+                        key: key[i].clone(),
+                        value: value[i].clone(),
+                        note: note[i].clone(),
+                        cites: cites[i].as_deref().map(split_list).unwrap_or_default(),
+                        episodes: split_list(&episodes[i]),
+                        as_of: as_of[i].unwrap_or_default(),
+                        aggregator: aggregator[i].clone(),
+                    });
+            }
+        }
+        Ok(runs
+            .into_iter()
+            .filter_map(|(k, by)| {
+                by.into_iter()
+                    .next_back()
+                    .map(|((at, _), rows)| (k, (at, rows)))
+            })
+            .collect())
+    }
+
+    async fn write_aggregates(&self, scope: &Scope, actor: &str, rows: &[Row]) -> Result<String> {
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, AGGREGATES).await?;
+        let col = |f: &dyn Fn(&Row) -> String| -> ArrayRef {
+            Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let opt = |f: &dyn Fn(&Row) -> Option<String>| -> ArrayRef {
+            Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let now = now_micros();
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("commit_id", col(&|_| id.clone())),
+                ("goal", col(&|r| r.goal.clone())),
+                ("subject", col(&|r| r.subject.clone())),
+                ("kind", col(&|r| r.kind.clone())),
+                ("key", col(&|r| r.key.clone())),
+                ("value", col(&|r| r.value.clone())),
+                ("note", opt(&|r| r.note.clone())),
+                (
+                    "cites",
+                    opt(&|r| (!r.cites.is_empty()).then(|| r.cites.join(","))),
+                ),
+                ("episodes", col(&|r| r.episodes.join(","))),
+                ("as_of", ts(rows.iter().map(|r| Some(r.as_of)))),
+                ("aggregator", col(&|r| r.aggregator.clone())),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now), rows.len())),
+                ),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, AGGREGATES);
+        self.append_ledger(&id, scope, MAIN, actor, &|l: &Ledger| Ok(l.heads(MAIN)))
+            .await?;
+        Ok(id)
+    }
+}
+
+/// What `who` may read of `subject`'s current aggregates: each goal's newest run, the rows whose every episode
+/// they may read.
+pub async fn current(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    subject: &str,
+) -> Result<Vec<Row>> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let runs = store.aggregate_runs(scope).await?;
+    let mut out: Vec<Row> = runs
+        .into_iter()
+        .filter(|((_, s), _)| s == subject)
+        .flat_map(|(_, (_, rows))| rows)
+        .filter(|r| r.episodes.iter().all(|e| vis.can_see_episode(e, who)))
+        .collect();
+    out.sort_by(|a, b| (&a.goal, &a.kind, &a.key).cmp(&(&b.goal, &b.kind, &b.key)));
+    Ok(out)
+}
+
+/// A predicate's cardinality: from the scope's schema, else from any episode type's catalog; many if unknown.
+fn card_of(
+    schema: Option<&crate::query::schema::Schema>,
+    catalogs: &[crate::query::schema::Schema],
+    f: &Fact,
+) -> Card {
+    let ty = f.entity.split_once(':').map_or("", |(t, _)| t);
+    schema
+        .and_then(|s| s.predicate(ty, &f.predicate))
+        .or_else(|| catalogs.iter().find_map(|c| c.predicate(ty, &f.predicate)))
+        .map_or(Card::Many, |p| p.card)
+}
+
+fn day(t: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(t)
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+/// Code's part: superseded, stale and passed facts, as flags keyed by fact id.
+fn flags(
+    a: &Aggregates,
+    facts: &[Fact],
+    schema: Option<&crate::query::schema::Schema>,
+    catalogs: &[crate::query::schema::Schema],
+    now: i64,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut newest: HashMap<(String, String), &Fact> = HashMap::new();
+    for f in facts {
+        if card_of(schema, catalogs, f) == Card::One {
+            let k = (f.entity.clone(), f.predicate.clone());
+            if newest
+                .get(&k)
+                .is_none_or(|g| (g.valid_from, &g.fact_id) < (f.valid_from, &f.fact_id))
+            {
+                newest.insert(k, f);
+            }
+        }
+    }
+    let day_us = 86_400_000_000i64;
+    for f in facts {
+        let k = (f.entity.clone(), f.predicate.clone());
+        if newest.get(&k).is_some_and(|g| g.fact_id != f.fact_id) {
+            out.insert(f.fact_id.clone(), "superseded".into());
+        } else if f.valid_to.is_some_and(|t| t <= now) {
+            out.insert(f.fact_id.clone(), "ended".into());
+        } else if a.plans.contains(&f.predicate) && f.value_ts.is_some_and(|t| t < now) {
+            out.insert(f.fact_id.clone(), format!("date passed ({})", f.value));
+        } else if let Some(days) = a.freshness_days.get(&f.predicate) {
+            let age = (now - f.valid_from) / day_us;
+            if age > *days as i64 {
+                out.insert(f.fact_id.clone(), format!("stale: {age} days old"));
+            }
+        }
+    }
+    out
+}
+
+fn fact_line(f: &Fact, eps: &HashMap<&str, &Ep>, flag: Option<&String>) -> String {
+    let when = f
+        .source_episodes
+        .first()
+        .and_then(|e| eps.get(e.as_str()))
+        .map(|e| day(e.occurred_at))
+        .unwrap_or_default();
+    let at = f
+        .cite
+        .as_deref()
+        .and_then(|c| serde_json::from_str::<crate::episode_types::Cite>(c).ok())
+        .map(|c| c.describe())
+        .unwrap_or_default();
+    let v = match &f.unit {
+        Some(u) => format!("{} {u}", f.value),
+        None => f.value.clone(),
+    };
+    let mut s = format!(
+        "{} [{when} {at}] {} {} = {v}",
+        f.fact_id, f.entity, f.predicate
+    );
+    if let Some(fl) = flag {
+        s.push_str(&format!(" ({fl})"));
+    }
+    if let Some(q) = &f.quote {
+        s.push_str(&format!(
+            " — \"{}\"",
+            q.chars().take(200).collect::<String>()
+        ));
+    }
+    s
+}
+
+/// One subject's batch, summarised: code's flags and the model's statuses and scores.
+#[allow(clippy::too_many_arguments)]
+async fn summarise(
+    ex: &Extractor,
+    g: &Stored,
+    a: &Aggregates,
+    subject: &str,
+    eps: &[&Ep],
+    facts: &[Fact],
+    flagged: &BTreeMap<String, String>,
+    now: i64,
+) -> Result<Vec<Row>> {
+    let aggregator = format!(
+        "aggregate:{}@{PROMPT_VERSION}/goal:{}@v{}",
+        ex.model(),
+        g.goal.id,
+        g.version
+    );
+    let episodes: Vec<String> = eps.iter().map(|e| e.id.clone()).collect();
+    let row =
+        |kind: &str, key: String, value: String, note: Option<String>, cites: Vec<String>| Row {
+            goal: g.goal.id.clone(),
+            subject: subject.to_string(),
+            kind: kind.into(),
+            key,
+            value,
+            note,
+            cites,
+            episodes: episodes.clone(),
+            as_of: now,
+            aggregator: aggregator.clone(),
+        };
+    let mut rows: Vec<Row> = flagged
+        .iter()
+        .map(|(fid, why)| row("flag", fid.clone(), why.clone(), None, vec![fid.clone()]))
+        .collect();
+    let by_id: HashMap<&str, &Ep> = eps.iter().map(|e| (e.id.as_str(), *e)).collect();
+    let mut ordered: Vec<&Fact> = facts.iter().collect();
+    ordered.sort_by_key(|f| {
+        (
+            f.source_episodes
+                .first()
+                .and_then(|e| by_id.get(e.as_str()))
+                .map(|e| e.occurred_at),
+            f.fact_id.clone(),
+        )
+    });
+    let lines: Vec<String> = ordered
+        .iter()
+        .map(|f| fact_line(f, &by_id, flagged.get(&f.fact_id)))
+        .collect();
+    let items_of: BTreeSet<String> = facts
+        .iter()
+        .filter(|f| {
+            f.entity
+                .split_once(':')
+                .is_some_and(|(t, _)| a.items.contains_key(t))
+        })
+        .map(|f| f.entity.clone())
+        .collect();
+    let scale = a.scale();
+    let prompt = format!(
+        "You derive the state of {subject} from facts extracted from many episodes (calls, threads, emails) about \
+         it. Goal: {statement} Today is {today}.\n\
+         Facts (id [date, where] subject predicate = value (flag) — quote), oldest first:\n{facts}\n\n\
+         A. Items. Group the items that are the same thing across episodes (one restated or continued later). Give \
+         each group a status as of today from its list, and the fact ids that show it. With no evidence it changed, \
+         an item keeps the first status in its list. Lists: {items}.\n\
+         B. Elements. Score each element on the scale {scale}, in plain words why, and the fact ids it rests on. \
+         Elements and the predicates that feed them: {elements}.\n\
+         Rules: {rules}\n\
+         Cite only fact ids from the list. Reply with JSON only: {{\"items\": [{{\"items\": [\"<item id>\"], \
+         \"status\": \"...\", \"note\": \"...\", \"cites\": []}}], \"elements\": [{{\"element\": \"...\", \"status\": \
+         \"...\", \"note\": \"...\", \"cites\": []}}]}}",
+        statement = g.goal.statement,
+        today = day(now),
+        facts = lines.join("\n"),
+        items = serde_json::to_string(&a.items)?,
+        scale = scale.join(" | "),
+        elements = serde_json::to_string(&a.elements)?,
+        rules = if a.rules.is_empty() {
+            "none".to_string()
+        } else {
+            a.rules.join(" ")
+        },
+    );
+    let reply = ex.complete_with(&prompt, MAX_REPLY_TOKENS).await?;
+    let (Some(s), Some(e)) = (reply.find('{'), reply.rfind('}')) else {
+        anyhow::bail!("the summariser's reply has no JSON");
+    };
+    let v: Value =
+        serde_json::from_str(&reply[s..=e]).context("the summariser's reply doesn't parse")?;
+    let known: HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+    let cites = |x: &Value| -> Vec<String> {
+        x["cites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str())
+            .filter(|c| known.contains(c))
+            .map(String::from)
+            .collect()
+    };
+    let text = |x: &Value, k: &str| {
+        x[k].as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let mut seen_items = HashSet::new();
+    for it in v["items"].as_array().into_iter().flatten() {
+        let ids: Vec<String> = it["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str())
+            .filter(|i| items_of.contains(*i) && seen_items.insert(i.to_string()))
+            .map(String::from)
+            .collect();
+        let Some(ty) = ids.first().and_then(|i| i.split_once(':')).map(|(t, _)| t) else {
+            continue;
+        };
+        let status = text(it, "status").unwrap_or_default();
+        let allowed = &a.items[ty];
+        let status = if allowed.contains(&status) {
+            status
+        } else {
+            allowed[0].clone()
+        };
+        rows.push(row(
+            "item_status",
+            ids.join(","),
+            status,
+            text(it, "note"),
+            cites(it),
+        ));
+    }
+    // Items the model left out keep their first status.
+    for i in &items_of {
+        if !seen_items.contains(i) {
+            let ty = i.split_once(':').map_or("", |(t, _)| t);
+            rows.push(row(
+                "item_status",
+                i.clone(),
+                a.items[ty][0].clone(),
+                Some("no evidence it changed".into()),
+                vec![],
+            ));
+        }
+    }
+    for el in v["elements"].as_array().into_iter().flatten() {
+        let Some(name) = text(el, "element").filter(|n| a.elements.contains_key(n)) else {
+            continue;
+        };
+        let status = text(el, "status")
+            .filter(|s| scale.contains(s))
+            .unwrap_or_else(|| scale[0].clone());
+        rows.push(row("element", name, status, text(el, "note"), cites(el)));
+    }
+    for name in a.elements.keys() {
+        if !rows.iter().any(|r| r.kind == "element" && &r.key == name) {
+            rows.push(row(
+                "element",
+                name.clone(),
+                scale[0].clone(),
+                Some("no facts yet".into()),
+                vec![],
+            ));
+        }
+    }
+    Ok(rows)
+}
+
+/// Summarise the subjects of every active goal with `aggregates` that are due (or all of them, with `force`;
+/// or only `only`). With `report`, commit nothing and describe what would be written.
+pub async fn run(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    force: bool,
+    only: Option<&str>,
+    mut report: Option<&mut Vec<Value>>,
+) -> Result<Run> {
+    let goals: Vec<Stored> = crate::extract::goals::active(store, scope)
+        .await?
+        .into_iter()
+        .filter(|g| g.goal.aggregates.is_some())
+        .collect();
+    let mut done = Run::default();
+    if goals.is_empty() {
+        return Ok(done);
+    }
+    let view = store.aggregation_view(scope).await?;
+    let runs = store.aggregate_runs(scope).await?;
+    let schema = store.schema(scope, MAIN).await?;
+    let catalogs: Vec<_> = crate::episode_types::all()
+        .iter()
+        .filter_map(|t| crate::episode_types::catalog(*t).ok())
+        .collect();
+    let now = now_micros();
+    for g in &goals {
+        let a = g.goal.aggregates.as_ref().expect("filtered");
+        // The goal's episodes, by the subjects they are about.
+        let mut about: BTreeMap<String, Vec<&Ep>> = BTreeMap::new();
+        for e in &view.episodes {
+            let as_episode = crate::Episode {
+                source: e.source.clone(),
+                occurred_at: e.occurred_at,
+                about: e.about.clone(),
+                ..crate::Episode::new(&e.source, b"", &[])
+            };
+            if !g.goal.sources.matches(&as_episode) {
+                continue;
+            }
+            for s in &e.about {
+                if s.split_once(':').is_some_and(|(t, _)| t == a.subject)
+                    && only.is_none_or(|o| o == s)
+                {
+                    about.entry(s.clone()).or_default().push(e);
+                }
+            }
+        }
+        for (subject, eps) in about {
+            let prev = runs.get(&(g.goal.id.clone(), subject.clone()));
+            let had: HashSet<&str> = prev
+                .map(|(_, r)| {
+                    r.first()
+                        .map(|x| x.episodes.iter().map(String::as_str).collect())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            let new: Vec<&&Ep> = eps
+                .iter()
+                .filter(|e| !had.contains(e.id.as_str()))
+                .collect();
+            if new.is_empty() && !force {
+                continue;
+            }
+            let every = a.every.unwrap_or(10) as usize;
+            let wait_us = a.max_wait_minutes.unwrap_or(60) as i64 * 60_000_000;
+            // Waited long enough: since the last run, or (never run) since the newest episode happened.
+            let since = prev
+                .map(|(at, _)| *at)
+                .unwrap_or_else(|| new.iter().map(|e| e.occurred_at).max().unwrap_or(now));
+            let due = force || new.len() >= every || now - since >= wait_us;
+            if !due {
+                done.waiting += 1;
+                continue;
+            }
+            let ids: HashSet<&str> = eps.iter().map(|e| e.id.as_str()).collect();
+            // Only facts all of whose episodes are in the batch: a row names the batch's episodes as what a
+            // reader must see, so nothing may come from an episode outside it.
+            let facts: Vec<Fact> = view
+                .facts
+                .iter()
+                .filter(|f| f.source_episodes.iter().all(|e| ids.contains(e.as_str())))
+                .cloned()
+                .collect();
+            let flagged = flags(a, &facts, schema.as_deref(), &catalogs, now);
+            match summarise(ex, g, a, &subject, &eps, &facts, &flagged, now).await {
+                Ok(rows) => {
+                    if let Some(rep) = report.as_deref_mut() {
+                        rep.push(
+                            json!({"goal": g.goal.id, "subject": subject, "episodes": eps.len(),
+                                        "facts": facts.len(), "rows": rows}),
+                        );
+                    } else if !rows.is_empty() {
+                        let actor = rows[0].aggregator.clone();
+                        store.write_aggregates(scope, &actor, &rows).await?;
+                    }
+                    done.subjects += 1;
+                    done.rows += rows.len();
+                }
+                Err(e) => {
+                    eprintln!("aggregate {subject} for goal {}: {e:#}", g.goal.id);
+                    done.failed += 1;
+                }
+            }
+        }
+    }
+    Ok(done)
+}

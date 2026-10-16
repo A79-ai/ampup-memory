@@ -479,6 +479,14 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!("extracting facts with {}", ex.id());
+        // The summariser may be a stronger model than the extractor (`MEMSTORE_AGGREGATE_MODEL`).
+        let agg = match std::env::var("MEMSTORE_AGGREGATE_MODEL")
+            .ok()
+            .filter(|m| !m.is_empty())
+        {
+            Some(m) => ex.with_model(&m),
+            None => ex.clone(),
+        };
         tokio::spawn(async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
             // each round, up to five minutes, rather than asking it about every episode every few seconds.
@@ -503,6 +511,15 @@ pub async fn serve_with(
                             down += r.unavailable;
                         }
                         Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
+                    }
+                    // Then what the goals' facts add up to, for subjects with a full batch or a long wait.
+                    match crate::aggregate::run(&store, &scope, &agg, false, None, None).await {
+                        Ok(r) if r.subjects + r.failed > 0 => eprintln!(
+                            "aggregated {scope}: {} subjects, {} rows, {} failed",
+                            r.subjects, r.rows, r.failed
+                        ),
+                        Ok(_) => {}
+                        Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
                     }
                 }
                 wait = if down > 0 && read == 0 {

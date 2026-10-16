@@ -182,6 +182,26 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Summarise what active goals' facts add up to, per subject (item statuses, element scores, flags)
+    Aggregate {
+        #[arg(default_value = "org")]
+        scope: String,
+        /// Every subject now, not only those with a full batch or a long wait
+        #[arg(long)]
+        now: bool,
+        /// Only this subject (deal:hs-1234567890)
+        #[arg(long)]
+        subject: Option<String>,
+        /// Print what the run would write, one JSON line per subject, and commit nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the subject's current aggregates instead (needs --subject)
+        #[arg(long)]
+        show: bool,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Fill missing fact quotes from their source episodes
     BackfillQuotes {
         scope: String,
@@ -527,6 +547,62 @@ fn main() -> Result<()> {
         .block_on(Box::pin(run(cli.command, cli.direct)))
 }
 
+/// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write, or
+/// with `show` a subject's current aggregates as the operator reads them.
+async fn aggregate(
+    store: &Store,
+    scope: &str,
+    now: bool,
+    subject: Option<&str>,
+    dry_run: bool,
+    show: bool,
+) -> Result<()> {
+    let scope = Scope::parse(scope)?;
+    if show {
+        let s = subject.ok_or_else(|| anyhow::anyhow!("--show needs --subject"))?;
+        let operator = memstore::Principal::new("operator", &["*"]);
+        for r in memstore::aggregate::current(store, &scope, &operator, s).await? {
+            println!("{}", serde_json::to_string(&r)?);
+        }
+        return Ok(());
+    }
+    let ex = memstore::extract::Extractor::from_env()?
+        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let ex = match std::env::var("MEMSTORE_AGGREGATE_MODEL")
+        .ok()
+        .filter(|m| !m.is_empty())
+    {
+        Some(m) => ex.with_model(&m),
+        None => ex,
+    };
+    store.ensure_scope(&scope).await?;
+    if dry_run {
+        let mut report = vec![];
+        let r =
+            memstore::aggregate::run(store, &scope, &ex, now, subject, Some(&mut report)).await?;
+        for line in report {
+            println!("{line}");
+        }
+        eprintln!(
+            "{}: dry run, nothing committed: {} subjects, {} rows",
+            ex.model(),
+            r.subjects,
+            r.rows
+        );
+        return Ok(());
+    }
+    let r = memstore::aggregate::run(store, &scope, &ex, now, subject, None).await?;
+    println!(
+        "{}: {} subjects summarised, {} rows, {} waiting for a fuller batch, {} failed",
+        ex.model(),
+        r.subjects,
+        r.rows,
+        r.waiting,
+        r.failed
+    );
+    Ok(())
+}
+
 /// `memstore extract`: one run, or with `dry_run` what a run would do.
 async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Result<()> {
     let ex = memstore::extract::Extractor::from_env()?
@@ -599,6 +675,17 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return extract(&store, scope, *limit, *dry_run).await;
+        }
+        Cmd::Aggregate {
+            scope,
+            now,
+            subject,
+            dry_run,
+            show,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return aggregate(&store, scope, *now, subject.as_deref(), *dry_run, *show).await;
         }
         Cmd::Hook { event } => {
             if let Err(e) = memstore::hook::run(event).await {
@@ -938,6 +1025,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             dry_run,
             ..
         } => extract(&store, &scope, limit, dry_run).await?,
+        Cmd::Aggregate {
+            scope,
+            now,
+            subject,
+            dry_run,
+            show,
+            ..
+        } => aggregate(&store, &scope, now, subject.as_deref(), dry_run, show).await?,
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
                 "{}",
