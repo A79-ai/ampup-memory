@@ -1874,8 +1874,22 @@ impl Store {
         extractions: &[Extraction],
         closures: &[Closure],
     ) -> Result<String> {
+        self.commit_extracted_on(scope, MAIN, actor, facts, extractions, closures)
+            .await
+    }
+
+    /// [`Store::commit_extracted`] on `branch`: a goal set on a workspace branch has its facts there.
+    pub async fn commit_extracted_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        facts: &[Fact],
+        extractions: &[Extraction],
+        closures: &[Closure],
+    ) -> Result<String> {
         anyhow::ensure!(!extractions.is_empty(), "nothing extracted");
-        self.commit_full(scope, MAIN, actor, &[], facts, extractions, closures)
+        self.commit_full(scope, branch, actor, &[], facts, extractions, closures)
             .await
     }
 

@@ -179,6 +179,10 @@ enum Cmd {
         /// Print what the run would add and end, one JSON line per episode, and commit nothing
         #[arg(long)]
         dry_run: bool,
+        /// Extract the goals active on this branch (a workspace branch an arm's goal is set on), committing
+        /// their facts there; goal-blind extraction runs on main only
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -640,21 +644,37 @@ async fn aggregate(
 }
 
 /// `memstore extract`: one run, or with `dry_run` what a run would do.
-async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Result<()> {
+async fn extract(
+    store: &Store,
+    scope: &str,
+    branch: &str,
+    limit: usize,
+    dry_run: bool,
+) -> Result<()> {
     let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let scope = Scope::parse(scope)?;
     store.ensure_scope(&scope).await?;
-    if !memstore::extract::goal_blind()
-        && memstore::extract::goals::active(store, &scope)
+    let on_main = branch == memstore::MAIN;
+    anyhow::ensure!(
+        on_main || !memstore::extract::goal_blind(),
+        "goal-blind extraction runs on main only: unset MEMSTORE_EXTRACT_GOAL_BLIND to extract {branch}'s goals"
+    );
+    if !(on_main && memstore::extract::goal_blind())
+        && memstore::extract::goals::active_on(store, &scope, branch)
             .await?
             .is_empty()
     {
         eprintln!(
-            "{scope} has no active goal on main, so nothing is extracted (MEMSTORE_EXTRACT_GOAL_BLIND=1 extracts without one)"
+            "{scope} has no active goal on {branch}, so nothing is extracted{}",
+            if on_main {
+                " (MEMSTORE_EXTRACT_GOAL_BLIND=1 extracts without one)"
+            } else {
+                ""
+            }
         );
     }
     let r = if dry_run {
-        let (r, report) = memstore::extract::dry_run(store, &scope, &ex, limit).await?;
+        let (r, report) = memstore::extract::dry_run_on(store, &scope, branch, &ex, limit).await?;
         for line in report {
             println!("{line}");
         }
@@ -667,7 +687,7 @@ async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Res
         );
         return Ok(());
     } else {
-        memstore::extract::run(store, &scope, &ex, limit).await?
+        memstore::extract::run_on(store, &scope, branch, &ex, limit).await?
     };
     println!(
         "{}: read {} episodes, {} facts, ended {}, {} failed (retried next run)",
@@ -715,10 +735,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope,
             limit,
             dry_run,
+            branch,
             local: Some(dir),
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return extract(&store, scope, *limit, *dry_run).await;
+            return extract(&store, scope, branch, *limit, *dry_run).await;
         }
         Cmd::Brief {
             scope,
@@ -1100,8 +1121,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope,
             limit,
             dry_run,
+            branch,
             ..
-        } => extract(&store, &scope, limit, dry_run).await?,
+        } => extract(&store, &scope, &branch, limit, dry_run).await?,
         Cmd::Aggregate {
             scope,
             now,
