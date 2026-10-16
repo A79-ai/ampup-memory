@@ -117,6 +117,9 @@ enum Cmd {
     /// The episode types (sales_call, slack_thread, email, crm_update, doc): their catalogs and how they cite
     #[command(subcommand)]
     EpisodeType(EpisodeTypeCmd),
+    /// What a deployment may send its control plane (the telemetry contract)
+    #[command(subcommand)]
+    Telemetry(TelemetryCmd),
     /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
     #[command(subcommand)]
     Goal(GoalCmd),
@@ -244,6 +247,14 @@ enum SchemaCmd {
     Check { schema: String },
 }
 
+#[derive(Subcommand)]
+enum TelemetryCmd {
+    /// The contract's JSON schema: every field a payload may hold
+    Schema,
+    /// Check payloads (JSON lines, `-` for stdin) against the contract: refuses any field it lacks
+    Check { file: String },
+}
+
 #[derive(clap::Args)]
 #[command(args_conflicts_with_subcommands = true)]
 struct IndexArgs {
@@ -317,6 +328,17 @@ enum GoalCmd {
         branch: String,
         #[arg(long)]
         history: bool,
+    },
+    /// Compile a goal's skills and their AIP graphs from the sources it hasn't yet (corpus-to-skill), on a
+    /// branch; `memstore serve` does this on its own as sources come in. Uses MEMSTORE_COMPILE (or MEMSTORE_EXTRACT)
+    Compile {
+        scope: String,
+        id: String,
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
+        /// At most this many sources this time
+        #[arg(long, default_value_t = 100_000)]
+        limit: usize,
     },
     /// Close a goal: a new version with status closed, which nothing serves
     Close {
@@ -588,6 +610,26 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                     memstore::query::schema::Schema::load(name)?.summary()
                 );
             }
+            return Ok(());
+        }
+        Cmd::Telemetry(TelemetryCmd::Check { file }) => {
+            let text = if file == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(file)?
+            };
+            let n = memstore::telemetry::check(&text)?;
+            println!(
+                "{n} payloads hold to contract {}",
+                memstore::telemetry::CONTRACT
+            );
+            return Ok(());
+        }
+        Cmd::Telemetry(TelemetryCmd::Schema) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&memstore::telemetry::schema())?
+            );
             return Ok(());
         }
         Cmd::Schema(SchemaCmd::Check { schema }) => {
@@ -869,7 +911,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Dataset(_)
         | Cmd::Schema(SchemaCmd::List)
         | Cmd::Schema(SchemaCmd::Check { .. })
-        | Cmd::EpisodeType(_) => {
+        | Cmd::EpisodeType(_)
+        | Cmd::Telemetry(_) => {
             unreachable!("handled before the catalog")
         }
     }
@@ -1056,6 +1099,42 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             }
         }
         GoalCmd::Check { .. } => unreachable!("handled before the catalog"),
+        GoalCmd::Compile {
+            scope,
+            id,
+            branch,
+            limit,
+        } => {
+            let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
+                anyhow::anyhow!("no compile model: set MEMSTORE_COMPILE (or MEMSTORE_EXTRACT): openai, openrouter or anthropic")
+            })?;
+            let scope_ = Scope::parse(&scope)?;
+            let session = store.pin(&scope_, &branch).await?;
+            let Some(g) = goal::get(&session, store, &who, &id).await? else {
+                anyhow::bail!("{scope} has no goal {id} on {branch}");
+            };
+            anyhow::ensure!(
+                g.goal.status != goal::Status::Closed,
+                "goal {id} is closed: nothing compiles for it"
+            );
+            let r = memstore::compile::run(store, &scope_, &branch, &g, &cx, limit).await?;
+            println!(
+                "{scope} on {branch}: goal {id} with {}: {} sources compiled ({} not its sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down)",
+                cx.model(),
+                r.episodes,
+                r.skipped,
+                r.skills,
+                r.aip,
+                r.dropped,
+                r.failed,
+                r.unavailable
+            );
+            anyhow::ensure!(
+                r.unavailable == 0,
+                "the compile API was down for {} sources; run again",
+                r.unavailable
+            );
+        }
         GoalCmd::Close { scope, id, branch } => {
             let s = goal::close(store, &Scope::parse(&scope)?, &branch, &actor, &id).await?;
             println!(

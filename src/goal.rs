@@ -69,6 +69,10 @@ pub struct Goal {
     /// nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cadence: Option<String>,
+    /// Whether the engine compiles this goal's skills and AIP graphs as episodes come in (`crate::compile`).
+    /// Unset: yes, wherever a compile model is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<bool>,
 }
 
 /// A goal's additive part of a schema.
@@ -184,6 +188,24 @@ impl Goal {
 
     pub fn key(&self) -> String {
         format!("{PREFIX}{}", self.id)
+    }
+
+    /// Whether an episode is one of this goal's sources: its source has one of the goal's prefixes (any,
+    /// when it names none), and it occurred inside the goal's window. Documents (goals, skills, other
+    /// kept-in-versions writes) are never sources.
+    pub fn selects(&self, source: &str, occurred_at: i64, document: Option<&str>) -> bool {
+        if document.is_some() {
+            return false;
+        }
+        let s = &self.sources;
+        let micros = |t: &Option<String>| {
+            t.as_deref()
+                .and_then(parse_time)
+                .map(|d| d.timestamp_micros())
+        };
+        (s.prefixes.is_empty() || s.prefixes.iter().any(|p| source.starts_with(p.as_str())))
+            && micros(&s.from).is_none_or(|f| occurred_at >= f)
+            && micros(&s.to).is_none_or(|t| occurred_at <= t)
     }
 
     /// The id names a document key's last part; the statement says something; times parse.
@@ -326,7 +348,11 @@ pub async fn list(
     all: bool,
 ) -> Result<Vec<Stored>> {
     let mut out = vec![];
+    // `goals/<id>` only: what's compiled for a goal (`crate::compile`) lives under `goals/<id>/`.
     for key in session.documents(who, PREFIX, None) {
+        if key.strip_prefix(PREFIX).is_none_or(|id| id.contains('/')) {
+            continue;
+        }
         if let Some((_, _, body)) = session.document(store, who, &key, None).await? {
             let g = stored(&body)?;
             if all || g.goal.status == Status::Active {

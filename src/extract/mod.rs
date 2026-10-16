@@ -119,7 +119,7 @@ async fn google_token() -> Result<String> {
 /// A failure on the episode itself (the model refused it, or answered without JSON text): retrying it
 /// costs a try. Anything else (no answer, 5xx, 408, 429) is the API being down, and costs none.
 #[derive(Debug)]
-struct Refused(String);
+pub(crate) struct Refused(pub(crate) String);
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -171,11 +171,31 @@ pub struct Extractor {
 impl Extractor {
     /// The extractor the environment configures, if any.
     pub fn from_env() -> Result<Option<Self>> {
+        Self::from_vars("MEMSTORE_EXTRACT", |k| {
+            std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+        })
+    }
+
+    /// The model that compiles goals' skills and AIP graphs (`crate::compile`): `MEMSTORE_COMPILE` and its
+    /// `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's
+    /// (`MEMSTORE_EXTRACT…`). `MEMSTORE_COMPILE=off` turns compiling off; with neither set there is none.
+    pub fn compile_from_env() -> Result<Option<Self>> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let Some(choice) = var("MEMSTORE_EXTRACT") else {
+        if var("MEMSTORE_COMPILE").is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+            return Ok(None);
+        }
+        Self::from_vars("MEMSTORE_COMPILE", |k| {
+            var(k).or_else(|| var(&k.replacen("MEMSTORE_COMPILE", "MEMSTORE_EXTRACT", 1)))
+        })
+    }
+
+    /// The model `prefix` (`MEMSTORE_EXTRACT`, `MEMSTORE_COMPILE`) and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
+    /// and `_KEY_FILE` name.
+    fn from_vars(prefix: &str, var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let Some(choice) = var(prefix) else {
             return Ok(None);
         };
-        let region = var("MEMSTORE_EXTRACT_REGION");
+        let region = var(&format!("{prefix}_REGION"));
         let (api, url, model, auth) = match choice.to_ascii_lowercase().as_str() {
             "openai" => (
                 Api::OpenAi,
@@ -195,7 +215,7 @@ impl Extractor {
                 "claude-haiku-5-5",
                 Auth::Key(var("ANTHROPIC_API_KEY")),
             ),
-            // Converse with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), in `MEMSTORE_EXTRACT_REGION` or
+            // Converse with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), in `<prefix>_REGION` or
             // `AWS_REGION`.
             "bedrock" => {
                 let region = region
@@ -209,10 +229,10 @@ impl Extractor {
                 )
             }
             // Gemini on Vertex AI through its OpenAI-compatible endpoint, in `GCP_PROJECT`, with a Google
-            // access token; `MEMSTORE_EXTRACT_REGION` (default `global`) picks the location.
+            // access token; `<prefix>_REGION` (default `global`) picks the location.
             "vertex" => {
-                let project =
-                    var("GCP_PROJECT").context("MEMSTORE_EXTRACT=vertex needs GCP_PROJECT")?;
+                let project = var("GCP_PROJECT")
+                    .with_context(|| format!("{prefix}=vertex needs GCP_PROJECT"))?;
                 let location = region.unwrap_or_else(|| "global".into());
                 let host = match location.as_str() {
                     "global" => "aiplatform.googleapis.com".to_string(),
@@ -231,7 +251,7 @@ impl Extractor {
             // access token (`SNOWFLAKE_PAT`).
             "cortex" => {
                 let account = var("SNOWFLAKE_ACCOUNT")
-                    .context("MEMSTORE_EXTRACT=cortex needs SNOWFLAKE_ACCOUNT")?
+                    .with_context(|| format!("{prefix}=cortex needs SNOWFLAKE_ACCOUNT"))?
                     .to_ascii_lowercase();
                 (
                     Api::OpenAi,
@@ -241,22 +261,33 @@ impl Extractor {
                 )
             }
             other => bail!(
-                "MEMSTORE_EXTRACT is openai, openrouter, anthropic, bedrock, vertex or cortex, not {other}"
+                "{prefix} is openai, openrouter, anthropic, bedrock, vertex or cortex, not {other}"
             ),
         };
-        let auth = match var("MEMSTORE_EXTRACT_KEY") {
+        // `<prefix>_KEY`, else a file `<prefix>_KEY_FILE` names (a mounted secret), else the vendor's.
+        let key = var(&format!("{prefix}_KEY")).or_else(|| {
+            var(&format!("{prefix}_KEY_FILE"))
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+        });
+        let auth = match key {
             Some(k) => Auth::Key(Some(k)),
             None => auth,
         };
         Ok(Some(Self {
             api,
-            url: var("MEMSTORE_EXTRACT_URL")
+            url: var(&format!("{prefix}_URL"))
                 .unwrap_or(url)
                 .trim_end_matches('/')
                 .to_string(),
             auth,
-            model: var("MEMSTORE_EXTRACT_MODEL").unwrap_or_else(|| model.into()),
+            model: var(&format!("{prefix}_MODEL")).unwrap_or_else(|| model.into()),
         }))
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     /// Who extracted: the model and a hash of the prompt. A new prompt or model reads every episode again.
@@ -270,12 +301,12 @@ impl Extractor {
     }
 
     /// The model's reply to one prompt.
-    async fn complete(&self, prompt: &str) -> Result<String> {
-        self.complete_with(prompt, 4096).await
+    pub(crate) async fn complete(&self, prompt: &str) -> Result<String> {
+        self.complete_with(prompt, 16000).await
     }
 
     /// The model's reply to one prompt, in at most `max_tokens` (where the API takes a cap).
-    async fn complete_with(&self, prompt: &str, max_tokens: u32) -> Result<String> {
+    pub(crate) async fn complete_with(&self, prompt: &str, max_tokens: u32) -> Result<String> {
         let (url, body) = match self.api {
             Api::OpenAi => {
                 let mut body = json!({"model": self.model,
@@ -788,6 +819,12 @@ async fn run_with(
         }
         tried.extend(todo.iter().map(|e| e.episode_id.clone()));
         tried.extend(unreadable.iter().cloned());
+        // Goals and what's compiled for them (`goals/…`) are about the memory, not sources: read, no facts.
+        let (todo, own): (Vec<Episode>, Vec<Episode>) = todo.into_iter().partition(|e| {
+            !e.document
+                .as_deref()
+                .is_some_and(|d| d.starts_with(crate::goal::PREFIX))
+        });
         let schema = schema.as_deref();
         // First every episode's facts, in parallel: the model calls are the slow part.
         let found: Vec<(Episode, Result<Found>)> = futures::stream::iter(todo)
@@ -804,7 +841,8 @@ async fn run_with(
             facts: FAILED_TRY,
         };
         let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
-        let mut ok: Vec<(Episode, Vec<Fact>, usize)> = vec![];
+        let mut ok: Vec<(Episode, Vec<Fact>, usize)> =
+            own.into_iter().map(|e| (e, vec![], 0)).collect();
         for (ep, r) in found {
             match r {
                 Ok((facts, refused)) => ok.push((ep, facts, refused)),

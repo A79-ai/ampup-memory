@@ -385,6 +385,7 @@ pub async fn serve_with(
         "MEMSTORE_FN_PORT needs MEMSTORE_FN_SECRET (16+ chars)"
     );
     let limiter = ratelimit::Limiter::configured(options.rate_limit, options.ingest_rate_limit)?;
+    crate::telemetry::DeploymentId::from_env().context("MEMSTORE_DEPLOYMENT_ID")?;
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
     let recorder = audit::Recorder::new();
@@ -490,6 +491,54 @@ pub async fn serve_with(
                 }
                 wait = if down > 0 && read == 0 {
                     (wait * 2).min(Duration::from_secs(300).max(every))
+                } else {
+                    every
+                };
+            }
+        });
+    }
+    // Corpus-to-skill and AIP (`crate::compile`): each active goal's skills and their AIP graphs follow its
+    // sources as they come in, compiled once per episode.
+    if let Some(cx) = crate::extract::Extractor::compile_from_env()? {
+        let st = state.clone();
+        let every = std::env::var("MEMSTORE_COMPILE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::from_secs(60), Duration::from_secs);
+        eprintln!("compiling goals' skills and AIP graphs with {}", cx.model());
+        tokio::spawn(async move {
+            let mut wait = every;
+            loop {
+                tokio::time::sleep(wait).await;
+                let mut scopes = vec![st.scope.clone()];
+                scopes.extend(st.served.lock().unwrap().iter().cloned());
+                scopes.dedup();
+                let store = st.store.read().unwrap().clone();
+                let (mut read, mut down) = (0, 0);
+                for scope in scopes {
+                    match crate::compile::run_goals(&store, &scope, crate::MAIN, &cx, 100).await {
+                        Ok(runs) => {
+                            for (goal, r) in runs {
+                                if r.episodes + r.failed > 0 {
+                                    eprintln!(
+                                        "compiled {scope} goal {goal}: {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
+                                        r.episodes,
+                                        r.skills,
+                                        r.aip,
+                                        r.dropped,
+                                        r.failed,
+                                        r.unavailable
+                                    );
+                                }
+                                read += r.episodes;
+                                down += r.unavailable;
+                            }
+                        }
+                        Err(e) => eprintln!("compiling {scope} failed: {e:#}"),
+                    }
+                }
+                wait = if down > 0 && read == 0 {
+                    (wait * 2).min(Duration::from_secs(600).max(every))
                 } else {
                     every
                 };
@@ -2125,6 +2174,27 @@ async fn handle(
             }
         });
     }
+    if !internal && path == "/telemetry" && req.method() == hyper::Method::GET {
+        let (_, token, _) = state.pick(req.headers());
+        return Ok(match require_admin(&state, token.as_deref()).await {
+            Ok(_) => match telemetry_state(&state) {
+                Ok(e) => reply(StatusCode::OK, json!({"would_send": [e]})),
+                Err(e) => reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": format!("{e:#}")}),
+                ),
+            },
+            Err(e) => {
+                eprintln!("telemetry refused: {e:#}");
+                let why = match token {
+                    None => audit::Reason::NoCredential,
+                    Some(_) => audit::Reason::of_401(&e.to_string()),
+                };
+                refused(None, "-", 401, why);
+                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+            }
+        });
+    }
     let acl_roles = internal && path == "/acl_roles";
     let closure = !internal && path == "/closure";
     let acl_feed = !internal && path == "/acl";
@@ -2827,16 +2897,24 @@ async fn handle(
             sel_org.as_deref(),
             sel_team.as_deref(),
         );
+        // A branch or snapshot is read-only: no tool writes there.
+        let writes = if view.is_main() { writes } else { Writes::No };
+        // A key's use is recorded only for a call `mcp` will run, never one it refuses: an ingest key writes
+        // only through remember_memory, and forget_memory and close_memory read the memory they change, in
+        // the scope itself rather than an inbox.
         if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await
             && let Some((path, write)) = tool_call(&body)
-            && ((write && via.may_write() && writes != Writes::No) || (!write && via.may_read()))
+            && match (path, write) {
+                (_, false) => via.may_read(),
+                ("/mcp remember_memory", true) => via.may_write() && writes != Writes::No,
+                (_, true) => via.may_write() && via.may_read() && writes == Writes::Scope,
+            }
         {
             state
                 .audit
                 .key_use((&org, i), &key, &scope.to_string(), path, write);
             count_key_use(&state, &via, &org).await;
         }
-        let writes = if view.is_main() { writes } else { Writes::No };
         return Ok(
             match mcp(&state, &session, &who, (writes, &via), &body).await {
                 Some(v) => reply(StatusCode::OK, v),
@@ -3262,7 +3340,7 @@ fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
         return None;
     }
     let path = audit::mcp_path(c["params"]["name"].as_str().unwrap_or_default());
-    Some((path, path == "/mcp remember_memory"))
+    Some((path, audit::MCP_WRITES.contains(&path)))
 }
 
 /// Whether a caller's memory is the directory's to decide (else they read the served scope).
@@ -3740,6 +3818,39 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// The state payload this server would send its control plane now (`crate::telemetry`).
+fn telemetry_state(state: &State) -> Result<crate::telemetry::Envelope> {
+    use crate::telemetry::{CONTRACT, Condition, DeploymentId, Envelope, Payload, Platform};
+    let since = state.index_ok.lock().unwrap().unwrap_or(state.started);
+    let mut conditions = vec![];
+    if state
+        .store
+        .read()
+        .unwrap()
+        .directory_metrics()
+        .blocked
+        .get()
+        != 0
+    {
+        conditions.push(Condition::DirectoryBlocked);
+    }
+    Ok(Envelope {
+        contract: CONTRACT,
+        deployment: DeploymentId::from_env()?,
+        sent_at: chrono::Utc::now(),
+        payload: Payload::State(crate::telemetry::State {
+            engine_version: crate::telemetry::EngineVersion::this(),
+            directory_event_version: crate::people::directory::EVENT_VERSION,
+            platform: Platform::from_env(),
+            uptime_seconds: state.started.elapsed().as_secs(),
+            health: crate::telemetry::State::health_of(&conditions),
+            conditions,
+            index_lag_seconds: since.elapsed().as_secs(),
+            index_failures: state.metrics.index_failures.get(),
+        }),
+    })
+}
+
 /// Whose bucket a request comes out of, and which limit holds it: a service key's own (by its hash), a
 /// file key's (by its hash), or a person's (by the identity verified). None: the operator's admin key
 /// (the deployment's own, which can change anything anyway), or a server that doesn't identify callers.
@@ -4146,6 +4257,15 @@ async fn mcp(
                     .unwrap()
                     .push(remember_tool(writes, scope));
             }
+            // Skills compiled for a goal (`crate::compile`), and their AIP graphs.
+            if may_read
+                && session
+                    .documents(who, crate::goal::PREFIX, None)
+                    .iter()
+                    .any(|k| k.contains("/skills/"))
+            {
+                tools.as_array_mut().unwrap().push(skills_tool());
+            }
             // A scope with no active goal lists the tools it always has.
             if may_read {
                 let store = state.store.read().unwrap().clone();
@@ -4266,6 +4386,7 @@ async fn mcp(
                     forget(&store, scope, who, eid).await
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
+                "skills" => skills_text(session, &store, who, args).await,
                 "goals" => {
                     let all = args["all"].as_bool().unwrap_or(false);
                     crate::goal::list(session, &store, who, all).await.map(|goals| {
@@ -4489,6 +4610,72 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }));
     }
     json!(tools)
+}
+
+/// The `skills` tool, offered when a goal has compiled skills.
+fn skills_tool() -> Value {
+    json!({
+        "name": "skills",
+        "description": "Skills compiled for this memory's goals from its sources: what to do in a situation the \
+            goal meets, as numbered steps with the exact tools, values and checks, and an AIP step graph for each. \
+            With no arguments: each goal's routing index (when to use each skill). With goal and skill: that skill \
+            in full, with its AIP graph.",
+        "inputSchema": {"type": "object", "properties": {
+            "goal": {"type": "string", "description": "A goal id"},
+            "skill": {"type": "string", "description": "A skill's slug, from the index"},
+        }},
+    })
+}
+
+/// The `skills` tool: the routing indexes the caller may read, or one skill with its AIP graph.
+async fn skills_text(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    args: &Value,
+) -> Result<String> {
+    let goal = args["goal"].as_str().filter(|g| !g.is_empty());
+    if let (Some(g), Some(slug)) = (goal, args["skill"].as_str().filter(|s| !s.is_empty())) {
+        let skill = session
+            .document(
+                store,
+                who,
+                &format!("{}{g}/skills/{slug}", crate::goal::PREFIX),
+                None,
+            )
+            .await?;
+        let Some((_, _, body)) = skill else {
+            return Err(ToolError(format!("goal {g} has no skill {slug} you may read")).into());
+        };
+        let text = String::from_utf8_lossy(&body);
+        let text = text.split_once("-->\n").map_or(text.as_ref(), |(_, t)| t);
+        let graph = session
+            .document(
+                store,
+                who,
+                &format!("{}{g}/aip/{slug}", crate::goal::PREFIX),
+                None,
+            )
+            .await?
+            .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|| "(no AIP graph yet)".into());
+        return Ok(format!("{text}\n## AIP step graph\n\n{graph}"));
+    }
+    let mut out = vec![];
+    for key in session.documents(who, crate::goal::PREFIX, None) {
+        let in_goal = goal.is_none_or(|g| key.starts_with(&format!("{}{g}/", crate::goal::PREFIX)));
+        if in_goal
+            && key.contains("/skills/index")
+            && let Some((_, _, body)) = session.document(store, who, &key, None).await?
+        {
+            out.push(String::from_utf8_lossy(&body).into_owned());
+        }
+    }
+    Ok(if out.is_empty() {
+        "no skills compiled yet".into()
+    } else {
+        out.join("\n")
+    })
 }
 
 /// The `goals` tool, offered when the scope has an active goal.
