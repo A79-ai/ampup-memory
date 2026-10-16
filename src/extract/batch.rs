@@ -267,10 +267,13 @@ fn results(id: &str, v: &Value) -> Results {
                 Ok(res["body"].clone())
             } else {
                 let body = res["body"].to_string();
+                // As a synchronous call says it (`400 Bad Request`), so a refusal reads the same either way.
+                let said = reqwest::StatusCode::from_u16(status)
+                    .map_or_else(|_| status.to_string(), |s| s.to_string());
                 Err(classify(
                     status,
                     format!(
-                        "batch {id} {cid}: {status}: {}",
+                        "batch {id} {cid}: {said}: {}",
                         body.chars().take(300).collect::<String>()
                     ),
                 ))
