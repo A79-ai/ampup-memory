@@ -4,7 +4,7 @@ Two Terraform modules:
 
 | Module | For | Engine | Extraction | Cost |
 | --- | --- | --- | --- | --- |
-| [`trial/`](trial) | a developer trying memstore | Cloud Run, scales to zero, 1 vCPU / 2 GiB | in-process, Claude Haiku 5.5 | ~$1–3 a month at light use, plus ~$0.30–0.70 once for 1,000 episodes |
+| [`trial/`](trial) | a developer trying memstore | Cloud Run, scales to zero, 1 vCPU / 2 GiB | in-process, Claude Haiku 5.5 | ~$1–3 a month at light use, plus ~$5–10 once for 1,000 episodes |
 | [`terraform/`](terraform) | production | Cloud Run, always on, 2 vCPU / 4 GiB, plus BigQuery remote functions and scheduled ingest | BigQuery `AI.GENERATE` (Gemini) | ~$111 a month before model use |
 
 ## A trial, step by step
@@ -49,7 +49,10 @@ What the trial is and isn't:
   8 parallel writers gets 429s ("no available instance") and the odd 5xx; retry them with backoff.
 - **Capped at 1,000 episodes** (`MEMSTORE_MAX_EPISODES`). Past that, writes are refused with a 403, and reads and
   search go on.
-- **Extraction uses Claude Haiku 5.5** (`MEMSTORE_EXTRACT=anthropic`): about $0.30–0.70 for 1,000 episodes.
+- **Extraction uses Claude Haiku 5.5** (`MEMSTORE_EXTRACT=anthropic`). Measured on 50 of a trial's notes (about
+  1.9 KB each): 1.8k tokens in and 1.7k out a note, most of the output Haiku's thinking, so about $10 for 1,000
+  episodes at $1/$5 per million tokens. `-var extract_thinking=off` writes 0.7k a note (about $5 for 1,000) and
+  found 12% fewer facts (175 against 199).
   A trial has no goal, so it extracts every episode goal-blind (`MEMSTORE_EXTRACT_GOAL_BLIND=1`); memstore's
   default is to extract only for an active goal.
   `ask_memory` is off until the answer model can be Haiku too; `search_memory` works.
