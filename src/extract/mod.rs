@@ -433,9 +433,19 @@ impl Extractor {
         for f in &facts {
             let mut common: Option<Vec<Fact>> = None;
             for who in &readers {
-                let seen = store
-                    .lookup(scope, MAIN, who, &f.entity, &f.predicate, None)
-                    .await?;
+                // The entity under its name, and under the spellings facts written before names were
+                // canonical may carry (`billing-export`, `billing_export`, `billingexport`).
+                let mut seen: Vec<Fact> = vec![];
+                for name in spellings(&f.entity) {
+                    for k in store
+                        .lookup(scope, MAIN, who, &name, &f.predicate, None)
+                        .await?
+                    {
+                        if !seen.iter().any(|s| s.fact_id == k.fact_id) {
+                            seen.push(k);
+                        }
+                    }
+                }
                 common = Some(match common {
                     None => seen,
                     Some(c) => c
@@ -589,7 +599,7 @@ fn parse(reply: &str, text: &str, ep: &Episode) -> Vec<Fact> {
         {
             continue;
         }
-        let mut f = Fact::new(&feature.to_lowercase(), &kind, &value).from_episodes(&[ep]);
+        let mut f = Fact::new(&entity_name(&feature), &kind, &value).from_episodes(&[ep]);
         f.valid_from = ep.occurred_at;
         f.quote = Some(quote.chars().take(300).collect());
         if !out
@@ -598,6 +608,53 @@ fn parse(reply: &str, text: &str, ep: &Episode) -> Vec<Fact> {
         {
             out.push(f);
         }
+    }
+    out
+}
+
+/// The name an extracted entity is stored under, so one thing named many ways is one entity: lower case,
+/// camelCase and snake_case and kebab-case split into words, punctuation as spaces, and a leading article
+/// dropped. `BillingExport`, `billing-export`, `billing_export` and `the billing export` are all
+/// `billing export`. A typed id (`deal:42`) is left as it is.
+pub fn entity_name(feature: &str) -> String {
+    let feature = feature.trim();
+    if let Some((ty, id)) = feature.split_once(':')
+        && !ty.is_empty()
+        && !id.is_empty()
+        && !ty.contains(' ')
+        && !id.contains(' ')
+    {
+        return feature.to_string();
+    }
+    // A space before each upper-case letter that follows a lower-case one: camelCase.
+    let mut split = String::with_capacity(feature.len() + 8);
+    let mut prev_lower = false;
+    for c in feature.chars() {
+        if c.is_uppercase() && prev_lower {
+            split.push(' ');
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        split.push(c);
+    }
+    let words = squash(&split);
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = words.strip_prefix(article)
+            && !rest.is_empty()
+        {
+            return rest.to_string();
+        }
+    }
+    words
+}
+
+/// The ways facts written before names were canonical may spell an entity named `name`.
+fn spellings(name: &str) -> Vec<String> {
+    let mut out = vec![name.to_string()];
+    if name.contains(' ') {
+        for sep in ["-", "_", ""] {
+            out.push(name.replace(' ', sep));
+        }
+        out.push(format!("the {name}"));
     }
     out
 }
