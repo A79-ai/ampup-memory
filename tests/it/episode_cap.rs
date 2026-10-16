@@ -151,8 +151,10 @@ fn a_cap_that_is_not_a_number_stops_the_server() {
     );
 }
 
-/// A writer whose request goes away while it leads a group commit doesn't strand the writers queued
-/// behind it, nor (with a cap set, which holds a lock per queued commit) every write after them.
+/// A writer whose request goes away while it leads a group commit doesn't take the writers queued behind
+/// it down with it: theirs land (an extraction run's commit queued behind an HTTP write whose client hung
+/// up failed whole before), and (with a cap set, which holds a lock per queued commit) every write after
+/// them goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_commit_leader_strands_no_one() {
     if !crate::own_process("episode_cap::a_cancelled_commit_leader_strands_no_one") {
@@ -167,21 +169,37 @@ async fn a_cancelled_commit_leader_strands_no_one() {
         let ep = memstore::Episode::new("note", format!("note {i}").as_bytes(), &["group:local"]);
         s.commit(&memstore::Scope::Org, "test", &[ep], &[]).await
     };
-    for round in 0..20 {
+    // A commit of facts alone, as an extraction run makes: no episode, so no cap lock to wait on first; it
+    // joins the queue behind whichever write is leading.
+    let base = memstore::Episode::new("note", b"the base note", &["group:local"]);
+    store
+        .commit(
+            &memstore::Scope::Org,
+            "test",
+            std::slice::from_ref(&base),
+            &[],
+        )
+        .await
+        .unwrap();
+    let facts = |s: std::sync::Arc<memstore::Store>, i: usize, base: memstore::Episode| async move {
+        let f = memstore::Fact::new(&format!("e{i}"), "note", "v").from_episodes(&[&base]);
+        s.commit(&memstore::Scope::Org, "test", &[], &[f]).await
+    };
+    // The abort lands at a different point of the leader's commit each round.
+    for round in 0..40 {
         let leader = tokio::spawn(write(store.clone(), round * 10));
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        tokio::time::sleep(Duration::from_millis(1 + round as u64 % 8)).await;
         let queued: Vec<_> = (1..4)
-            .map(|i| tokio::spawn(write(store.clone(), round * 10 + i)))
+            .map(|i| tokio::spawn(facts(store.clone(), round * 10 + i, base.clone())))
             .collect();
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(Duration::from_micros(250 * (round as u64 % 5))).await;
         leader.abort();
         for q in queued {
-            // Landed, or told the leader went away: never left waiting.
             tokio::time::timeout(Duration::from_secs(20), q)
                 .await
                 .expect("a queued writer was stranded by a cancelled leader")
                 .unwrap()
-                .ok();
+                .expect("a queued writer's commit failed with its leader's caller");
         }
         // And the next write isn't held up by a lock a stranded commit kept.
         tokio::time::timeout(

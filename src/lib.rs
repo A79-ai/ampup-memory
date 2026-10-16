@@ -1196,20 +1196,17 @@ struct Group {
     leading: bool,
 }
 
-/// If the leading caller is cancelled mid-batch, let the next caller lead. The cancelled
-/// batch's callers get an error; anything still queued is committed by the next leader.
-// ponytail: commits queued behind a cancelled leader wait for the next commit on this store;
-// a dedicated committer task would remove that edge if callers get cancelled in practice.
-/// The group-commit leader's hold on the queue. Disarmed when the leader stops with the queue empty; a
-/// leader that is cancelled instead (its caller went away) drops whatever is still queued, so those writers
-/// hear the leader was cancelled at once rather than waiting for the next commit to lead, and any lock a
-/// queued commit holds (the deployment cap's) is released.
-struct LeaderGuard<'a> {
-    group: &'a Mutex<Group>,
+/// The group-commit leader's hold on the queue. The leader runs in a task of its own, so a caller that
+/// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it.
+/// Disarmed when the leader stops with the queue empty; a leader that stops otherwise (a panic) drops
+/// whatever is still queued, so those writers hear it at once rather than waiting for the next commit
+/// to lead, and any lock a queued commit holds (the deployment cap's) is released.
+struct LeaderGuard {
+    group: Arc<Mutex<Group>>,
     armed: bool,
 }
 
-impl Drop for LeaderGuard<'_> {
+impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -1225,6 +1222,7 @@ impl Drop for LeaderGuard<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Store {
     /// The catalog, in a slot every store sharing this one's caches also holds: a refreshed catalog (fresh
     /// credentials) reaches work that started on an older store, such as a long extraction run.
@@ -1252,7 +1250,8 @@ pub struct Store {
     /// How passages are chunked, as (bytes, overlap): `MEMSTORE_CHUNK_BYTES` and `MEMSTORE_CHUNK_OVERLAP`
     /// (default 1500 and 150). Another chunking is another passage index ([`search::passages`]).
     chunking: (usize, usize),
-    group: Mutex<Group>,
+    /// Shared by this store's clones: one group commit per store, whichever clone writes.
+    group: Arc<Mutex<Group>>,
     /// The directory as last folded, and its writes. Shared by the stores a server makes in turn
     /// ([`Store::sharing_directory`]), so a new store neither re-reads the log nor races its own server.
     dir: Arc<DirState>,
@@ -1308,7 +1307,7 @@ impl Store {
             clock_offset_us: 0,
             index_base: search::default_index_base(),
             chunking: search::passages::default_chunking(),
-            group: Mutex::default(),
+            group: Arc::default(),
             dir: Arc::default(),
         }
     }
@@ -2162,37 +2161,44 @@ impl Store {
             !std::mem::replace(&mut g.leading, true)
         };
         if lead {
-            let mut guard = LeaderGuard {
-                group: &self.group,
-                armed: true,
-            };
-            loop {
-                let batch = {
-                    let mut g = self.group.lock().unwrap();
-                    if g.queue.is_empty() {
-                        g.leading = false;
-                        // Stopped, not cancelled: a newer leader may already own the queue.
-                        guard.armed = false;
-                        break;
-                    }
-                    std::mem::take(&mut g.queue)
-                };
-                let ids: Vec<String> = batch
-                    .iter()
-                    .map(|_| uuid::Uuid::new_v4().to_string())
-                    .collect();
-                let result = self
-                    .commit_batch(&batch, &ids)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                for (p, id) in batch.into_iter().zip(ids) {
-                    let _ = p.done.send(result.clone().map(|_| id));
-                }
-            }
+            // In a task of its own: the commits it takes on must land even if this caller goes away.
+            let store = self.clone();
+            tokio::spawn(async move { store.lead_commits().await });
         }
         wait.await
-            .map_err(|_| anyhow::anyhow!("the group-commit leader was cancelled"))?
+            .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))?
             .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Commit whatever is queued, batch after batch, until the queue is empty.
+    async fn lead_commits(&self) {
+        let mut guard = LeaderGuard {
+            group: self.group.clone(),
+            armed: true,
+        };
+        loop {
+            let batch = {
+                let mut g = self.group.lock().unwrap();
+                if g.queue.is_empty() {
+                    g.leading = false;
+                    // Stopped, not failed: a newer leader may already own the queue.
+                    guard.armed = false;
+                    break;
+                }
+                std::mem::take(&mut g.queue)
+            };
+            let ids: Vec<String> = batch
+                .iter()
+                .map(|_| uuid::Uuid::new_v4().to_string())
+                .collect();
+            let result = self
+                .commit_batch(&batch, &ids)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            for (p, id) in batch.into_iter().zip(ids) {
+                let _ = p.done.send(result.clone().map(|_| id));
+            }
+        }
     }
 
     /// One batch of commits: rows grouped per scope into one append per table, then one ledger
