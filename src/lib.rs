@@ -4883,6 +4883,9 @@ fn aggregates_schema() -> Result<Schema> {
         ("as_of", true, PrimitiveType::Timestamptz),
         ("aggregator", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        // Who the run was for: `*` (every episode about the subject) or the ACL entry whose episodes it
+        // read. Absent on runs from before audiences: those were for everyone.
+        ("audience", false, PrimitiveType::String),
     ])
 }
 
