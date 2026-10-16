@@ -166,6 +166,12 @@ enum Cmd {
         /// Most episodes to read in this run
         #[arg(long, default_value_t = 1000)]
         limit: usize,
+        /// Print what the run would add and end, one JSON line per episode, and commit nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// Fill missing fact quotes from their source episodes
     BackfillQuotes {
@@ -446,6 +452,39 @@ fn main() -> Result<()> {
         .block_on(Box::pin(run(cli.command, cli.direct)))
 }
 
+/// `memstore extract`: one run, or with `dry_run` what a run would do.
+async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Result<()> {
+    let ex = memstore::extract::Extractor::from_env()?
+        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let scope = Scope::parse(scope)?;
+    store.ensure_scope(&scope).await?;
+    let r = if dry_run {
+        let (r, report) = memstore::extract::dry_run(store, &scope, &ex, limit).await?;
+        for line in report {
+            println!("{line}");
+        }
+        eprintln!(
+            "{}: dry run, nothing committed: {} episodes would add {} facts and end {}",
+            ex.id(),
+            r.episodes,
+            r.facts,
+            r.closed
+        );
+        return Ok(());
+    } else {
+        memstore::extract::run(store, &scope, &ex, limit).await?
+    };
+    println!(
+        "{}: read {} episodes, {} facts, ended {}, {} failed (retried next run)",
+        ex.id(),
+        r.episodes,
+        r.facts,
+        r.closed,
+        r.failed
+    );
+    Ok(())
+}
+
 /// `user` or `user:group1,group2`.
 fn principal(user: &str) -> Principal {
     let (user, groups) = user.split_once(':').unwrap_or((user, ""));
@@ -476,6 +515,15 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = Store::new(catalog.clone());
             println!("{}", check(c.clone(), catalog, &store).await?);
             return Ok(());
+        }
+        Cmd::Extract {
+            scope,
+            limit,
+            dry_run,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return extract(&store, scope, *limit, *dry_run).await;
         }
         Cmd::Hook { event } => {
             if let Err(e) = memstore::hook::run(event).await {
@@ -738,21 +786,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
         }
-        Cmd::Extract { scope, limit } => {
-            let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
-                anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)")
-            })?;
-            let scope = Scope::parse(&scope)?;
-            store.ensure_scope(&scope).await?;
-            let r = memstore::extract::run(&store, &scope, &ex, limit).await?;
-            println!(
-                "{}: read {} episodes, {} facts, {} failed (retried next run)",
-                ex.id(),
-                r.episodes,
-                r.facts,
-                r.failed
-            );
-        }
+        Cmd::Extract {
+            scope,
+            limit,
+            dry_run,
+            ..
+        } => extract(&store, &scope, limit, dry_run).await?,
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
                 "{}",
