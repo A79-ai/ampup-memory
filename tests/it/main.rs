@@ -26,6 +26,7 @@ mod local_serve;
 mod offboarding;
 mod operations;
 mod org_team_flow;
+mod org_wide_reads;
 mod passages;
 mod rest_catalog;
 mod retention;
