@@ -64,8 +64,7 @@ pub async fn brief(
     who: &Principal,
     subject: &str,
 ) -> Result<Value> {
-    let scope = session.scope().clone();
-    let rows = crate::aggregate::current(store, &scope, who, subject).await?;
+    let rows = crate::aggregate::current(session, store, who, subject).await?;
     let facts = session.read(store, who, None).await?;
     let by_id: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let flags: HashMap<&str, &String> = rows
