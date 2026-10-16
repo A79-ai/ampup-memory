@@ -1,0 +1,292 @@
+//! The answer log (GX4): what agents asked a memory and which facts their answers rested on, so a goal can be
+//! tuned on real use (which questions it serves, which facts get cited, which answers were judged unhelpful).
+//!
+//! `log_answer` (MCP, `POST /log_answer`, the same contract as the engineering brain's) records a question,
+//! the fact ids the final answer cited, and optionally the goal it was for, the answer's text and the asker's
+//! rating (`helpful` or `not_helpful`). A caller may cite only facts they can read, so the log never names a
+//! fact its writer couldn't see. Rating an answer later is another `log_answer` naming its `answer_id`; only
+//! the person who logged it may, and the newest row per answer is what the log shows.
+//!
+//! Rows go to the scope's `qa_log` table through the ledger. Each names the episodes its cited facts come
+//! from, so erasing an episode erases the rows that cite it (and an answer logged while it was being erased is
+//! never shown, and is swept by the scope's next erasure), and forgetting a person erases what they asked.
+//! The log is read by whoever owns the catalog (`memstore qa-log`): questions are the askers' own words.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use anyhow::Result;
+use arrow_array::{ArrayRef, StringArray};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{
+    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, append, now_micros,
+    optional_strings, split_list, strings, timestamps, ts,
+};
+
+/// Longest question kept, in characters.
+const MAX_QUESTION: usize = 4_000;
+/// Longest answer kept, in characters.
+const MAX_ANSWER: usize = 20_000;
+/// Most fact ids one answer may cite.
+const MAX_CITED: usize = 100;
+/// Most answers (ratings included) one person may log in a scope in a day.
+const MAX_PER_DAY: usize = 1_000;
+
+/// A caller's mistake, said back to them as is.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// One logged answer, as the log shows it (its newest row).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Logged {
+    pub answer_id: String,
+    pub asker: String,
+    pub goal: Option<String>,
+    pub question: String,
+    pub answer: Option<String>,
+    pub rating: Option<String>,
+    pub cited: Vec<String>,
+    /// The episodes the cited facts come from.
+    pub episodes: Vec<String>,
+    /// When it was first logged (µs).
+    pub asked_at: i64,
+}
+
+/// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
+pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<String> {
+    let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
+    let rating = match args["rating"].as_str() {
+        None => None,
+        Some(r @ ("helpful" | "not_helpful")) => Some(r.to_string()),
+        Some(r) => {
+            return Err(refuse(format!(
+                "rating is helpful or not_helpful, not {r:?}"
+            )));
+        }
+    };
+    // A bound on what one person adds a day, ratings included: the log isn't capped like episodes and facts.
+    let today = store
+        .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
+        .await?;
+    if today >= MAX_PER_DAY {
+        return Err(refuse(format!(
+            "{} has logged {today} answers in {scope} today, the most a day",
+            who.user()
+        )));
+    }
+    if let Some(id) = args["answer_id"].as_str() {
+        // A rating of an earlier answer: the asker's own, and nothing else about it changes.
+        let Some(rating) = rating else {
+            return Err(refuse("rating an answer needs rating".into()));
+        };
+        let Some(was) = list(store, scope, None)
+            .await?
+            .into_iter()
+            .find(|l| l.answer_id == id && l.asker == who.user())
+        else {
+            return Err(refuse(format!("no answer {id} that you logged")));
+        };
+        store
+            .write_qa(
+                scope,
+                who.user(),
+                &Logged {
+                    rating: Some(rating),
+                    ..was
+                },
+            )
+            .await?;
+        return Ok(id.to_string());
+    }
+    let question = args["question"].as_str().unwrap_or_default().trim();
+    if question.is_empty() || question.chars().count() > MAX_QUESTION {
+        return Err(refuse(format!(
+            "question is required, at most {MAX_QUESTION} characters"
+        )));
+    }
+    let answer = args["answer"]
+        .as_str()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    if answer.is_some_and(|a| a.chars().count() > MAX_ANSWER) {
+        return Err(refuse(format!("answer is at most {MAX_ANSWER} characters")));
+    }
+    let cited: BTreeSet<String> = match &args["cited"] {
+        Value::Array(a) => a
+            .iter()
+            .map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| refuse("cited is a list of fact ids".into()))?,
+        Value::Null => BTreeSet::new(),
+        _ => return Err(refuse("cited is a list of fact ids".into())),
+    };
+    if cited.len() > MAX_CITED {
+        return Err(refuse(format!("at most {MAX_CITED} cited facts")));
+    }
+    // Only facts the caller may read: the log never names one its writer couldn't see. Unknown and unreadable
+    // ids are refused alike, so the answer says nothing about facts the caller can't see.
+    let seen = store.facts_seen(scope, who, &cited).await?;
+    let episodes: BTreeSet<String> = seen
+        .values()
+        .flat_map(|f| f.source_episodes.iter().cloned())
+        .collect();
+    let not_yours: Vec<String> = cited
+        .iter()
+        .filter(|id| !seen.contains_key(*id))
+        .cloned()
+        .collect();
+    if !not_yours.is_empty() {
+        return Err(refuse(format!(
+            "not facts you can read in {scope}: {}",
+            not_yours.join(", ")
+        )));
+    }
+    let goal = args["goal"]
+        .as_str()
+        .map(str::trim)
+        .filter(|g| !g.is_empty());
+    if let Some(g) = goal {
+        let session = store.pin(scope, MAIN).await?;
+        if crate::goal::get(&session, store, who, g).await?.is_none() {
+            return Err(refuse(format!("no goal {g} in {scope}")));
+        }
+    }
+    let l = Logged {
+        answer_id: uuid::Uuid::new_v4().to_string(),
+        asker: who.user().to_string(),
+        goal: goal.map(String::from),
+        question: question.to_string(),
+        answer: answer.map(String::from),
+        rating,
+        cited: cited.into_iter().collect(),
+        episodes: episodes.into_iter().collect(),
+        asked_at: now_micros(),
+    };
+    store.write_qa(scope, who.user(), &l).await?;
+    Ok(l.answer_id)
+}
+
+/// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one.
+pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
+    let mut newest: BTreeMap<String, (i64, Logged)> = BTreeMap::new();
+    for b in rows.iter() {
+        let s = |c: &str| strings(b, c);
+        let o = |c: &str| optional_strings(b, c);
+        let (commit, id, asker, question, cited, episodes) = (
+            s("commit_id"),
+            s("answer_id"),
+            s("asker"),
+            s("question"),
+            s("cited"),
+            s("episodes"),
+        );
+        let (g, answer, rating) = (o("goal"), o("answer"), o("rating"));
+        let (asked, at) = (timestamps(b, "asked_at"), timestamps(b, "recorded_at"));
+        for i in 0..b.num_rows() {
+            // An answer citing an episode retracted or erased since is gone with it, even one logged while
+            // the erasure ran (its rows are swept by the next erasure in the scope).
+            if !vis.committed.contains(&commit[i])
+                || split_list(&episodes[i])
+                    .iter()
+                    .any(|e| vis.is_retracted(e) || !vis.acls.contains_key(e))
+            {
+                continue;
+            }
+            let at = at[i].unwrap_or_default();
+            if newest.get(&id[i]).is_some_and(|(t, _)| *t >= at) {
+                continue;
+            }
+            newest.insert(
+                id[i].clone(),
+                (
+                    at,
+                    Logged {
+                        answer_id: id[i].clone(),
+                        asker: asker[i].clone(),
+                        goal: g[i].clone(),
+                        question: question[i].clone(),
+                        answer: answer[i].clone(),
+                        rating: rating[i].clone(),
+                        cited: split_list(&cited[i]),
+                        episodes: split_list(&episodes[i]),
+                        asked_at: asked[i].unwrap_or_default(),
+                    },
+                ),
+            );
+        }
+    }
+    let mut out: Vec<Logged> = newest
+        .into_values()
+        .map(|(_, l)| l)
+        .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)))
+        .collect();
+    out.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
+    Ok(out)
+}
+
+impl Store {
+    /// Rows `asker` added to the log since `since` (µs), ratings included.
+    async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize> {
+        let rows = self.side_rows(&scope.namespace(), QA_LOG).await?;
+        Ok(rows
+            .iter()
+            .map(|b| {
+                strings(b, "asker")
+                    .iter()
+                    .zip(timestamps(b, "recorded_at"))
+                    .filter(|(a, t)| a.as_str() == asker && t.is_some_and(|t| t >= since))
+                    .count()
+            })
+            .sum())
+    }
+
+    async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, QA_LOG).await?;
+        let one = |v: String| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        let opt = |v: Option<String>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog,
+            &table,
+            vec![
+                ("commit_id", one(id.clone())),
+                ("answer_id", one(l.answer_id.clone())),
+                ("asker", one(l.asker.clone())),
+                ("goal", opt(l.goal.clone())),
+                ("question", one(l.question.clone())),
+                ("answer", opt(l.answer.clone())),
+                ("rating", opt(l.rating.clone())),
+                ("cited", one(l.cited.join(","))),
+                ("episodes", one(l.episodes.join(","))),
+                ("asked_at", ts([Some(l.asked_at)].into_iter())),
+                ("recorded_at", ts([Some(now_micros())].into_iter())),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, QA_LOG);
+        self.append_ledger(
+            &id,
+            scope,
+            MAIN,
+            &format!("log_answer:{actor}"),
+            &|l: &Ledger| Ok(l.heads(MAIN)),
+        )
+        .await?;
+        Ok(())
+    }
+}
