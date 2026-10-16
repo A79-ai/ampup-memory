@@ -40,8 +40,9 @@ impl CrmUpdate {
                 .context("crm_update body: not a record change");
         }
         // A synced record: its object and id are in its source, `<provider>:<object>:<id>`.
-        let mut parts = ep.source.splitn(3, ':').skip(1);
-        let (Some(object), Some(id)) = (parts.next(), parts.next()) else {
+        // The last two segments: `hubspot:deal:42`, and `crm:hubspot:deal:42` too.
+        let mut parts = ep.source.rsplitn(3, ':');
+        let (Some(id), Some(object), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
             anyhow::bail!(
                 "crm_update body: a record with no changes needs a source <provider>:<object>:<id>"
             );
