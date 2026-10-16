@@ -875,7 +875,7 @@ pub(crate) async fn search(
     let mut fts: Vec<&str> = q_terms.iter().map(String::as_str).collect();
     fts.sort_unstable();
     let fts = fts.join(" ");
-    let q_vec = Float32Array::from(search::embed(vec![text.to_string()]).await?.remove(0));
+    let q_vec = Float32Array::from(search::embed_text(text).await?);
     // (bm25, distance) per (episode, chunk), and the passage.
     let mut hits: HashMap<(String, i32), Ranked> = HashMap::new();
     let mut fetch = k * search::FETCH_MULTIPLE;

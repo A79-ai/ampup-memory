@@ -150,9 +150,24 @@ pub(crate) async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
     Ok(texts.iter().map(|t| have[t].clone()).collect())
 }
 
-/// The unit-length embedding of one text.
+/// Embeddings of recent search texts, so the next page of a search, or the same question asked again,
+/// doesn't embed it again. Cleared when it passes QUERY_CACHE_MAX texts.
+static QUERY_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
+    std::sync::LazyLock::new(Default::default);
+const QUERY_CACHE_MAX: usize = 1024;
+
+/// The unit-length embedding of one text (a search's), from the cache of recent ones when it is there.
 pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
-    Ok(embed(vec![text.to_string()]).await?.remove(0))
+    if let Some(v) = QUERY_CACHE.lock().unwrap().get(text) {
+        return Ok(v.clone());
+    }
+    let v = embed(vec![text.to_string()]).await?.remove(0);
+    let mut cache = QUERY_CACHE.lock().unwrap();
+    if cache.len() >= QUERY_CACHE_MAX {
+        cache.clear();
+    }
+    cache.insert(text.to_string(), v.clone());
+    Ok(v)
 }
 
 /// Unit-length embeddings of `texts`, from the process's provider (`crate::search::embed`).
@@ -586,6 +601,9 @@ struct OpenIndex {
     open: Option<Dataset>,
     closed: Option<Dataset>,
     held: Arc<HashSet<String>>,
+    /// Hashes of the (entity, predicate) keys with more than one row in `open` and `closed` (see
+    /// [`OpenIndex::multi_keys`]), read on first use.
+    multi: Arc<tokio::sync::OnceCell<Arc<HashSet<u64>>>>,
 }
 
 static OPEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<OpenIndex>>>> =
@@ -600,8 +618,48 @@ impl OpenIndex {
             open: None,
             closed: None,
             held: Arc::default(),
+            multi: Arc::default(),
         }
     }
+
+    /// Hashes of the keys (`ekey`) with more than one row in the index: of the keys it holds, the only ones
+    /// a newer version can supersede. A key with one row and none unindexed has one version. Read once per
+    /// index version; a hash collision only marks a key that has one row as having more.
+    async fn multi_keys(&self) -> Result<Arc<HashSet<u64>>> {
+        let keys = self
+            .multi
+            .get_or_try_init(|| async {
+                let (mut seen, mut multi) = (HashSet::new(), HashSet::new());
+                for ds in [&self.open, &self.closed].into_iter().flatten() {
+                    let batches: Vec<RecordBatch> = ds
+                        .scan()
+                        .project(&["ekey"])?
+                        .try_into_stream()
+                        .await?
+                        .try_collect()
+                        .await?;
+                    for b in &batches {
+                        let a = b.column(0).as_string::<i32>();
+                        for i in 0..a.len() {
+                            let h = key_hash(a.value(i));
+                            if !seen.insert(h) {
+                                multi.insert(h);
+                            }
+                        }
+                    }
+                }
+                anyhow::Ok(Arc::new(multi))
+            })
+            .await?;
+        Ok(keys.clone())
+    }
+}
+
+fn key_hash(ekey: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ekey.hash(&mut h);
+    h.finish()
 }
 
 /// The dataset version of each part of the scope's facts index that reads use now; empty without an index.
@@ -649,6 +707,7 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
         open: checkout(&dir, c, "open").await?,
         closed: checkout(&dir, c, "closed").await?,
         held: Arc::new(held),
+        multi: Arc::default(),
     });
     OPEN.lock().unwrap().insert(key, o.clone());
     Ok(o)
@@ -676,6 +735,7 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         open,
         closed,
         held: Arc::new(held),
+        multi: Arc::default(),
     })
 }
 
@@ -705,6 +765,7 @@ async fn open_cached(
             open: o.open.clone(),
             closed: o.closed.clone(),
             held: o.held.clone(),
+            multi: o.multi.clone(),
         },
         _ => load_index(base, scope).await?,
     });
@@ -955,6 +1016,8 @@ pub enum Col {
     ValueRef,
     ValidFrom,
     ValidTo,
+    /// The (entity, predicate) key column (see [`Key::Entity`]), BTree-indexed.
+    EKey,
 }
 
 impl Col {
@@ -969,6 +1032,7 @@ impl Col {
             Col::ValueRef => "`value_ref`",
             Col::ValidFrom => "`valid_from`",
             Col::ValidTo => "`valid_to`",
+            Col::EKey => "`ekey`",
         }
     }
 
@@ -983,6 +1047,7 @@ impl Col {
             Col::ValueRef => f.value_ref.clone().map(Lit::Str),
             Col::ValidFrom => Some(Lit::Int(f.valid_from)),
             Col::ValidTo => f.valid_to.map(Lit::Int),
+            Col::EKey => Some(Lit::Str(Key::Entity(&f.entity, &f.predicate).text())),
         }
     }
 }
@@ -1098,20 +1163,26 @@ impl Filter {
     }
 
     pub fn matches(&self, f: &Fact) -> bool {
-        self.eval(f) == Some(true)
+        self.matches_with(&|c| c.of(f))
+    }
+
+    /// Whether a row matches, its columns given by `col` (none for a null one), as [`Filter::matches`]
+    /// checks a fact.
+    pub fn matches_with(&self, col: &dyn Fn(Col) -> Option<Lit>) -> bool {
+        self.eval(col) == Some(true)
     }
 
     /// SQL semantics: a comparison with a null column is unknown (None), and NOT unknown is too.
-    fn eval(&self, f: &Fact) -> Option<bool> {
+    fn eval(&self, col: &dyn Fn(Col) -> Option<Lit>) -> Option<bool> {
         use std::cmp::Ordering::*;
         match self {
-            Filter::Eq(c, l) => Some(c.of(f)?.cmp(l)? == Equal),
+            Filter::Eq(c, l) => Some(col(*c)?.cmp(l)? == Equal),
             Filter::In(c, ls) => {
-                let v = c.of(f)?;
+                let v = col(*c)?;
                 Some(ls.iter().any(|l| v.cmp(l) == Some(Equal)))
             }
             Filter::Cmp(c, op, l) => {
-                let o = c.of(f)?.cmp(l)?;
+                let o = col(*c)?.cmp(l)?;
                 Some(match op {
                     Op::Ne => o != Equal,
                     Op::Lt => o == Less,
@@ -1120,16 +1191,16 @@ impl Filter {
                     Op::Ge => o != Less,
                 })
             }
-            Filter::Null(c) => Some(c.of(f).is_none()),
-            Filter::NotNull(c) => Some(c.of(f).is_some()),
-            Filter::Contains(c, s) => match c.of(f)? {
+            Filter::Null(c) => Some(col(*c).is_none()),
+            Filter::NotNull(c) => Some(col(*c).is_some()),
+            Filter::Contains(c, s) => match col(*c)? {
                 Lit::Str(v) => Some(v.to_lowercase().contains(&s.to_lowercase())),
                 _ => None,
             },
             Filter::And(fs) => {
                 let mut unknown = false;
                 for x in fs {
-                    match x.eval(f) {
+                    match x.eval(col) {
                         Some(false) => return Some(false),
                         None => unknown = true,
                         Some(true) => {}
@@ -1140,7 +1211,7 @@ impl Filter {
             Filter::Or(fs) => {
                 let mut unknown = false;
                 for x in fs {
-                    match x.eval(f) {
+                    match x.eval(col) {
                         Some(true) => return Some(true),
                         None => unknown = true,
                         Some(false) => {}
@@ -1148,7 +1219,7 @@ impl Filter {
                 }
                 (!unknown).then_some(false)
             }
-            Filter::Not(x) => x.eval(f).map(|b| !b),
+            Filter::Not(x) => x.eval(col).map(|b| !b),
         }
     }
 }
@@ -1220,6 +1291,21 @@ pub(crate) async fn scan(
     Ok(out)
 }
 
+/// The facts table's current files as a number: what reads of `scope`'s facts would read now, the index
+/// standing in for the files it holds. Something kept from an earlier read holds while this stays the same
+/// (and so does the visibility state it was read under).
+pub(crate) async fn files_stamp(store: &Store, scope: &Scope) -> Result<u64> {
+    use std::hash::{Hash, Hasher};
+    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let (current, _) = store.fact_files(scope, &index.held).await?;
+    let mut keys: Vec<&String> = current.iter().collect();
+    keys.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    scope.namespace().hash(&mut h);
+    keys.hash(&mut h);
+    Ok(h.finish())
+}
+
 /// An (entity, predicate) pair: the key a one-valued attribute's versions share.
 pub(crate) type VersionKey = (String, String);
 
@@ -1228,9 +1314,9 @@ pub(crate) type VersionKey = (String, String);
 /// is superseded by it. Visibility is the reader's own: a newer version they can't see doesn't
 /// count, so it never hides the one they can. Whether the newer version is still valid at `t`
 /// doesn't matter: once a value is replaced, the old one doesn't come back when the new one
-/// ends. History is read (superseded rows live in the closed part), in chunks of keys; when the
-/// keys of one predicate are more than a chunk and their entities are all of type `ty`, in one
-/// scan of that type's versions of the predicate instead.
+/// ends. History is read (superseded rows live in the closed part): when the keys of one predicate
+/// are more than a chunk and their entities are all of type `ty`, in one scan of that type's
+/// versions of the predicate; the other keys, by the key index, a chunk of keys per scan.
 pub(crate) async fn newest_versions(
     store: &Store,
     scope: &Scope,
@@ -1241,49 +1327,59 @@ pub(crate) async fn newest_versions(
     ty: Option<&str>,
 ) -> Result<HashMap<VersionKey, (i64, String)>> {
     const CHUNK: usize = 500;
+    // Only keys with another version can have a newer one: more than one row in the index, or rows it
+    // doesn't hold yet. The rest have one version, which nothing supersedes.
+    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let multi = index.multi_keys().await?;
+    let (_, tail) = store.fact_files(scope, &index.held).await?;
+    let mut unindexed = HashSet::new();
+    for (_, rows) in &tail {
+        for b in rows.iter() {
+            let (e, p) = (crate::strings(b, "entity"), crate::strings(b, "predicate"));
+            for i in 0..b.num_rows() {
+                unindexed.insert(key_hash(&Key::Entity(&e[i], &p[i]).text()));
+            }
+        }
+    }
     let mut by_pred: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
     for (e, p) in keys {
-        by_pred.entry(p.as_str()).or_default().push(e.as_str());
+        let h = key_hash(&Key::Entity(e, p).text());
+        if multi.contains(&h) || unindexed.contains(&h) {
+            by_pred.entry(p.as_str()).or_default().push(e.as_str());
+        }
+    }
+    let mut filters = vec![];
+    let mut rest = vec![];
+    for (pred, of) in by_pred {
+        match ty {
+            Some(ty) if of.len() > CHUNK => filters.push(Filter::And(vec![
+                Filter::Eq(Col::Predicate, Lit::Str(pred.to_string())),
+                of_type(ty),
+            ])),
+            _ => rest.extend(of.into_iter().map(|e| Key::Entity(e, pred).text())),
+        }
+    }
+    for chunk in rest.chunks(CHUNK) {
+        filters.push(Filter::In(
+            Col::EKey,
+            chunk.iter().map(|k| Lit::Str(k.clone())).collect(),
+        ));
     }
     let mut out: HashMap<VersionKey, (i64, String)> = HashMap::new();
-    for (pred, entities) in by_pred {
-        let p = Filter::Eq(Col::Predicate, Lit::Str(pred.to_string()));
-        let (filters, wanted): (Vec<Filter>, Option<HashSet<&str>>) = match ty {
-            Some(ty) if entities.len() > CHUNK => (
-                vec![Filter::And(vec![p, of_type(ty)])],
-                Some(entities.iter().copied().collect()),
-            ),
-            _ => (
-                entities
-                    .chunks(CHUNK)
-                    .map(|chunk| {
-                        Filter::And(vec![
-                            p.clone(),
-                            Filter::In(
-                                Col::Entity,
-                                chunk.iter().map(|e| Lit::Str(e.to_string())).collect(),
-                            ),
-                        ])
-                    })
-                    .collect(),
-                None,
-            ),
-        };
-        for filter in filters {
-            for (commit, f) in scan(store, scope, &filter, true).await? {
-                if f.valid_from > t
-                    || wanted
-                        .as_ref()
-                        .is_some_and(|w| !w.contains(f.entity.as_str()))
-                    || !vis.allows(&commit, &f, who, None)
-                {
-                    continue;
-                }
-                let v = (f.valid_from, f.fact_id);
-                let n = out.entry((f.entity, f.predicate)).or_insert(v.clone());
-                if v > *n {
-                    *n = v;
-                }
+    for filter in filters {
+        for (commit, f) in scan(store, scope, &filter, true).await? {
+            if f.valid_from > t || !vis.allows(&commit, &f, who, None) {
+                continue;
+            }
+            // The type scan reads entities no key names.
+            let key = (f.entity, f.predicate);
+            if !keys.contains(&key) {
+                continue;
+            }
+            let v = (f.valid_from, f.fact_id);
+            let n = out.entry(key).or_insert(v.clone());
+            if v > *n {
+                *n = v;
             }
         }
     }
@@ -1421,7 +1517,7 @@ pub(crate) async fn search_with(
     let mut fts_query: Vec<&str> = q_terms.iter().map(String::as_str).collect();
     fts_query.sort_unstable();
     let fts_query = fts_query.join(" ");
-    let q_vec = Float32Array::from(embed(vec![query.to_string()]).await?.remove(0));
+    let q_vec = Float32Array::from(embed_text(query).await?);
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
     let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
     // A fact the principal may see, found by keyword (with its BM25) or by vector (with its

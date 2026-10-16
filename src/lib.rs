@@ -238,6 +238,11 @@ impl Principal {
         &self.groups
     }
 
+    /// The ACL entries this closure can match: all that decides what it may see.
+    pub(crate) fn tokens(&self) -> &Arc<Vec<String>> {
+        &self.tokens
+    }
+
     /// Adds groups to the closure.
     pub fn add_groups(&mut self, more: impl IntoIterator<Item = String>) {
         self.groups.extend(more);
@@ -949,6 +954,11 @@ impl Session {
     }
 
     pub(crate) fn vis(&self) -> &Vis {
+        &self.vis
+    }
+
+    /// The visibility state itself: the same one for every session pinned to the same ledger state.
+    pub(crate) fn vis_arc(&self) -> &Arc<Vis> {
         &self.vis
     }
 

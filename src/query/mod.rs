@@ -23,6 +23,7 @@
 //! The caller's identity is never a clause: every fact is filtered by what they may see.
 
 pub mod schema;
+mod views;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use serde_json::{Map, Value, json};
 use crate::search::{Col, Filter, Lit, Op};
 use crate::{Fact, Principal, Session, Store};
 use schema::{Card, Schema, ValueType};
+use views::{Cur, View, What};
 
 /// Rel and rel_from sub-queries nest at most this deep.
 const MAX_DEPTH: usize = 2;
@@ -660,6 +662,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         who,
         schema: session.schema(),
         now: q.now,
+        files: Default::default(),
     };
     if q.find != Find::Passages
         && (q.about.is_some() || q.evidence_filter != EvidenceFilter::default())
@@ -779,12 +782,22 @@ fn expand_metric(v: &Value, schema: Option<&Schema>) -> Result<Value> {
     Ok(q)
 }
 
+/// One value of an attribute, as grouping and metrics read it.
+struct Val {
+    entity: String,
+    value: String,
+    value_ref: Option<String>,
+    value_num: Option<f64>,
+}
+
 struct Exec<'a> {
     store: &'a Store,
     session: &'a Session,
     who: &'a Principal,
     schema: Option<Arc<Schema>>,
     now: i64,
+    /// The facts table's files when this query first asked (`crate::search::files_stamp`).
+    files: tokio::sync::OnceCell<u64>,
 }
 
 impl Exec<'_> {
@@ -1043,8 +1056,150 @@ impl Exec<'_> {
         }))
     }
 
+    /// The key of the kept view of `what` for this reader and the state this query reads.
+    async fn view_key(&self, what: What) -> Result<views::Key> {
+        let files = *self
+            .files
+            .get_or_try_init(|| crate::search::files_stamp(self.store, self.session.scope()))
+            .await?;
+        Ok(views::Key::new(
+            self.session.vis_arc(),
+            files,
+            self.who.tokens(),
+            what,
+        ))
+    }
+
+    /// The entities of `ty` the caller may see a fact of now (`universe` under now), kept between queries.
+    async fn universe_now(&self, ty: &str) -> Result<Arc<BTreeSet<String>>> {
+        let key = self.view_key(What::Universe(ty.into())).await?;
+        let view = views::get_or_build(key, self.session.vis_arc(), || async {
+            let filter = Filter::Eq(Col::EntityType, Lit::Str(ty.into()));
+            let set = self
+                .visible(&filter, Time::Now)
+                .await?
+                .into_iter()
+                .map(|f| f.entity)
+                .collect();
+            Ok(View::Universe(Arc::new(set)))
+        })
+        .await?;
+        match view {
+            View::Universe(s) => Ok(s),
+            _ => unreachable!("a universe key holds a universe"),
+        }
+    }
+
+    /// Each entity of `ty`'s current values of `pred` as the caller sees them now (what `facts_of` gives
+    /// under now: the current one of a one-valued attribute, every value of a many-valued one), kept
+    /// between queries. Facts typed `ty`, and untyped ones (written before the scope had a schema) of
+    /// entities of `ty`.
+    async fn values_now(&self, ty: &str, pred: &str) -> Result<Arc<HashMap<String, Vec<Cur>>>> {
+        let key = self.view_key(What::Values(ty.into(), pred.into())).await?;
+        let view = views::get_or_build(key, self.session.vis_arc(), || async {
+            let filter = Filter::And(vec![
+                Filter::Eq(Col::Predicate, Lit::Str(pred.into())),
+                crate::search::of_type(ty),
+            ]);
+            let facts: Vec<Fact> = self
+                .visible(&filter, Time::Now)
+                .await?
+                .into_iter()
+                .filter(|f| {
+                    f.entity_type.as_deref() == Some(ty)
+                        || self.schema.as_ref().and_then(|s| s.entity_type(&f.entity)) == Some(ty)
+                })
+                .collect();
+            let mut by_entity: HashMap<String, Vec<Cur>> = HashMap::new();
+            for f in self.current(facts, Time::Now).await? {
+                by_entity.entry(f.entity).or_default().push(Cur {
+                    typed: f.entity_type.as_deref() == Some(ty),
+                    value: f.value,
+                    value_ref: f.value_ref,
+                    value_num: f.value_num,
+                    value_ts: f.value_ts,
+                });
+            }
+            Ok(View::Values(Arc::new(by_entity)))
+        })
+        .await?;
+        match view {
+            View::Values(m) => Ok(m),
+            _ => unreachable!("a values key holds values"),
+        }
+    }
+
+    /// `ids`' values of `pred` under `time`, as `facts_of` gives them, for grouping and metrics: under now,
+    /// for ids of one type, from the kept view (built if need be).
+    async fn values_of(&self, ids: &BTreeSet<String>, pred: &str, time: Time) -> Result<Vec<Val>> {
+        if let (Time::Now, Some(ty)) = (time, self.one_type(ids)) {
+            let values = self.values_now(&ty, pred).await?;
+            let mut out = vec![];
+            for id in ids {
+                for c in values.get(id).into_iter().flatten() {
+                    out.push(Val {
+                        entity: id.clone(),
+                        value: c.value.clone(),
+                        value_ref: c.value_ref.clone(),
+                        value_num: c.value_num,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+        Ok(self
+            .facts_of(ids, Some(&[pred.to_string()]), time)
+            .await?
+            .into_iter()
+            .map(|f| Val {
+                entity: f.entity,
+                value: f.value,
+                value_ref: f.value_ref,
+                value_num: f.value_num,
+            })
+            .collect())
+    }
+
+    /// The names of every entity with an alias the caller may see now, kept between queries.
+    async fn names_now(&self) -> Result<Arc<BTreeMap<String, Vec<String>>>> {
+        let key = self.view_key(What::Names).await?;
+        let view = views::get_or_build(key, self.session.vis_arc(), || async {
+            let aliased: BTreeSet<String> = self
+                .visible(
+                    &Filter::Eq(Col::Predicate, Lit::Str(schema::ALIAS.into())),
+                    Time::Now,
+                )
+                .await?
+                .into_iter()
+                .map(|f| f.entity)
+                .collect();
+            let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if !aliased.is_empty() {
+                for f in self
+                    .facts_of(
+                        &aliased,
+                        Some(&[schema::NAME.to_string(), schema::ALIAS.to_string()]),
+                        Time::Now,
+                    )
+                    .await?
+                {
+                    names.entry(f.entity).or_default().push(f.value);
+                }
+            }
+            Ok(View::Names(Arc::new(names)))
+        })
+        .await?;
+        match view {
+            View::Names(m) => Ok(m),
+            _ => unreachable!("a names key holds names"),
+        }
+    }
+
     /// Every entity (of `ty`) with any fact the caller may see under `time`.
     async fn universe(&self, ty: Option<&str>, time: Time) -> Result<BTreeSet<String>> {
+        if let (Some(t), Time::Now) = (ty, time) {
+            return Ok((*self.universe_now(t).await?).clone());
+        }
         let filter = match ty {
             Some(t) => Filter::Eq(Col::EntityType, Lit::Str(t.into())),
             None => Filter::And(vec![]),
@@ -1197,11 +1352,8 @@ impl Exec<'_> {
         match attr.split_once('.') {
             None => {
                 self.check_attr(ty, &alias_name(attr))?;
-                for f in self
-                    .facts_of(ids, Some(&[alias_name(attr)]), q.time)
-                    .await?
-                {
-                    out.entry(f.entity).or_default().push(f.value);
+                for v in self.values_of(ids, &alias_name(attr), q.time).await? {
+                    out.entry(v.entity).or_default().push(v.value);
                 }
             }
             Some((head, tail)) => {
@@ -1218,20 +1370,16 @@ impl Exec<'_> {
                     self.check_attr(Some(&target), &alias_name(tail))?;
                 }
                 let mut targets_of: HashMap<String, Vec<String>> = HashMap::new();
-                for f in self
-                    .facts_of(ids, Some(&[head.to_string()]), q.time)
-                    .await?
-                {
-                    let target = f.value_ref.clone().unwrap_or(f.value);
-                    targets_of.entry(f.entity).or_default().push(target);
+                for v in self.values_of(ids, head, q.time).await? {
+                    targets_of
+                        .entry(v.entity)
+                        .or_default()
+                        .push(v.value_ref.unwrap_or(v.value));
                 }
                 let targets: BTreeSet<String> = targets_of.values().flatten().cloned().collect();
                 let mut value_of: HashMap<String, Vec<String>> = HashMap::new();
-                for f in self
-                    .facts_of(&targets, Some(&[alias_name(tail)]), q.time)
-                    .await?
-                {
-                    value_of.entry(f.entity).or_default().push(f.value);
+                for v in self.values_of(&targets, &alias_name(tail), q.time).await? {
+                    value_of.entry(v.entity).or_default().push(v.value);
                 }
                 for (entity, targets) in targets_of {
                     let values = out.entry(entity).or_default();
@@ -1280,6 +1428,36 @@ impl Exec<'_> {
             }
             let other = Box::pin(self.attr(ty, attr, &rest, time)).await?;
             return Ok(missing.intersection(&other).cloned().collect());
+        }
+        // Now, on a type: the kept view of each entity's current values (the current one of a one-valued
+        // attribute, any of a many-valued one's), its facts typed `ty`.
+        if let (Some(t), Time::Now) = (ty, time) {
+            let mut check = vec![];
+            let mut refs: Option<&BTreeSet<String>> = None;
+            for c in conds {
+                match c {
+                    // A resolved rel can name thousands of targets: looked up, not compared one by one.
+                    Cond::RefIn(set) => refs = Some(set),
+                    c => check.extend(self.cond_filter(vt, c, reference)?),
+                }
+            }
+            let check = Filter::and(check);
+            let held = |c: &Cur| match refs {
+                None => true,
+                Some(set) if vt == Some(ValueType::Ref) => {
+                    c.value_ref.as_ref().is_some_and(|r| set.contains(r))
+                }
+                Some(set) => set.contains(&c.value),
+            };
+            let values = self.values_now(t, attr).await?;
+            return Ok(values
+                .iter()
+                .filter(|(_, cs)| {
+                    cs.iter()
+                        .any(|c| c.typed && held(c) && check.matches_with(&|col| c.col(col)))
+                })
+                .map(|(e, _)| e.clone())
+                .collect());
         }
         let mut base = vec![Filter::Eq(Col::Predicate, Lit::Str(attr.into()))];
         if let Some(t) = ty {
@@ -2021,28 +2199,9 @@ impl Exec<'_> {
     /// them, so a passage that spells a name another way (an alias) still matches. A name that
     /// only adds words to the one used is left out, since its extra words match too widely.
     async fn variants(&self, text: &str) -> Result<BTreeMap<String, Vec<String>>> {
-        let aliased: BTreeSet<String> = self
-            .visible(
-                &Filter::Eq(Col::Predicate, Lit::Str(schema::ALIAS.into())),
-                Time::Now,
-            )
-            .await?
-            .into_iter()
-            .map(|f| f.entity)
-            .collect();
-        if aliased.is_empty() {
+        let names = self.names_now().await?;
+        if names.is_empty() {
             return Ok(BTreeMap::new());
-        }
-        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for f in self
-            .facts_of(
-                &aliased,
-                Some(&[schema::NAME.to_string(), schema::ALIAS.to_string()]),
-                Time::Now,
-            )
-            .await?
-        {
-            names.entry(f.entity).or_default().push(f.value);
         }
         let words = |s: &str| -> Vec<String> {
             s.split(|c: char| !c.is_alphanumeric())
@@ -2211,12 +2370,11 @@ impl Exec<'_> {
                 return bad(format!("{a} is not a number or money attribute"));
             }
         }
-        let numeric_preds: Vec<String> = numeric.iter().cloned().collect();
         let mut nums: HashMap<(String, String), f64> = HashMap::new();
-        if !numeric_preds.is_empty() {
-            for f in self.facts_of(&ids, Some(&numeric_preds), q.time).await? {
-                if let Some(n) = f.value_num {
-                    nums.insert((f.entity.clone(), f.predicate.clone()), n);
+        for a in &numeric {
+            for v in self.values_of(&ids, a, q.time).await? {
+                if let Some(n) = v.value_num {
+                    nums.insert((v.entity, a.clone()), n);
                 }
             }
         }
@@ -2227,28 +2385,33 @@ impl Exec<'_> {
         }
         // An entity with several values (a many-valued attribute) counts in each of its groups;
         // one with none counts under "(none)".
-        let mut buckets: BTreeMap<Vec<String>, Vec<&String>> = BTreeMap::new();
+        let none = ["(none)".to_string()];
+        let mut buckets: BTreeMap<Vec<&str>, Vec<&String>> = BTreeMap::new();
         for id in &ids {
-            let mut keys: Vec<Vec<String>> = vec![vec![]];
+            let mut keys: Vec<Vec<&str>> = vec![vec![]];
             for values in &group_values {
                 let vals = values
                     .get(id)
                     .filter(|v| !v.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| vec!["(none)".to_string()]);
+                    .map_or(&none[..], Vec::as_slice);
                 keys = keys
                     .into_iter()
                     .flat_map(|k| {
                         vals.iter().map(move |v| {
                             let mut k = k.clone();
-                            k.push(v.clone());
+                            k.push(v.as_str());
                             k
                         })
                     })
                     .collect();
             }
             for k in keys {
-                buckets.entry(k).or_default().push(id);
+                match buckets.get_mut(&k) {
+                    Some(b) => b.push(id),
+                    None => {
+                        buckets.insert(k, vec![id]);
+                    }
+                }
             }
         }
         let stat = |members: &[&String], m: &Metric| -> (String, Value) {
