@@ -16,6 +16,7 @@ mod documents;
 mod episode_cap;
 mod extraction;
 mod gateway_and_keys;
+mod goal_flow;
 mod iap_flow;
 mod ingest_keys;
 mod installations;

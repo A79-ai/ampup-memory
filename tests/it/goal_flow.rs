@@ -1,0 +1,580 @@
+//! Goal-oriented extraction end to end: recorded calls about a deal are read by a goal into cited facts,
+//! summarised per audience (a rep on both calls, a teammate on one, an outsider on none), read back in a brief,
+//! backfilled when the goal's next version adds a predicate (asking only that), costed per episode type, rolled
+//! back by withdrawing the extractor, and cited by logged answers only where the caller may read the facts.
+//!
+//! A real `memstore serve --local` reads and summarises; the model is a fake OpenAI-compatible server that
+//! answers extraction and summary prompts from what they contain, and reports what each reply cost.
+
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use memstore::{Episode, MAIN, Scope};
+use serde_json::{Value, json};
+
+const CALL_A: &str = "Dana: our pain is that call scoring is manual and nobody trusts it.";
+const CALL_B: &str = "Mark: we also looked at Gong, and the budget is 50k for the year.";
+const REP: &str = "rep@acme.com";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Every prompt the fake model was sent.
+#[derive(Default)]
+struct Model {
+    prompts: Vec<String>,
+}
+
+/// The fake model's answer to one prompt: facts for an extraction (only the predicates it was offered), a
+/// scorecard for a summary that says which calls' facts it was shown.
+fn answer(prompt: &str) -> Value {
+    if prompt.contains("You derive the state of") {
+        let saw_b = prompt.contains("Gong");
+        let ids: Vec<String> = prompt
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|w| w.len() == 36 && w.matches('-').count() == 4)
+            .map(String::from)
+            .collect();
+        let note = if saw_b { "both calls" } else { "call A only" };
+        return json!({"items": [], "elements": [
+            {"element": "pain", "status": "confirmed", "note": note, "cites": ids},
+            {"element": "competition", "status": if saw_b { "identified" } else { "none" }, "note": note, "cites": []},
+        ]});
+    }
+    if !prompt.contains("Predicates by subject") {
+        return json!({"rows": []});
+    }
+    let offered = |p: &str| prompt.contains(&format!("  - {p}:"));
+    let mut facts = vec![];
+    if prompt.contains("call scoring is manual") && offered("pain") {
+        facts.push(
+            json!({"subject": "deal:D1", "predicate": "pain", "value": "manual call scoring",
+                          "quote": "call scoring is manual and nobody trusts it", "at": 0}),
+        );
+    }
+    if prompt.contains("looked at Gong") {
+        if offered("competitor") {
+            facts.push(
+                json!({"subject": "deal:D1", "predicate": "competitor", "value": "Gong",
+                              "quote": "we also looked at Gong", "at": 0}),
+            );
+        }
+        if offered("budget_note") {
+            facts.push(json!({"subject": "deal:D1", "predicate": "budget_note", "value": "50k for the year",
+                              "quote": "the budget is 50k for the year", "at": 0}));
+        }
+    }
+    json!({"facts": facts})
+}
+
+/// An OpenAI-compatible `/v1/chat/completions` on a free port; every reply costs 1000 tokens in and 50 out.
+async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let model = model.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let model = model.clone();
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let prompt = v["messages"][0]["content"].as_str().unwrap().to_string();
+                        let reply = answer(&prompt);
+                        model.lock().unwrap().prompts.push(prompt);
+                        let content = format!("```json\n{reply}\n```");
+                        let out = json!({"choices": [{"message": {"role": "assistant", "content": content}}],
+                                         "usage": {"prompt_tokens": 1000, "completion_tokens": 50}});
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(out.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+/// The goal: deals, scored on pain and competition, summarised as soon as a call comes in.
+fn goal(version_adds_budget: bool) -> memstore::goal::Goal {
+    let mut g = json!({
+        "id": "deals", "statement": "Know where every deal stands.", "status": "active",
+        "sources": {"prefixes": ["ampup:meeting:"]},
+        "aggregates": {"subject": "deal", "every": 1,
+                       "elements": {"pain": ["pain"], "competition": ["competitor"]}},
+    });
+    if version_adds_budget {
+        g["schema"] = json!({"types": {"deal": {"predicates": {
+            "budget_note": {"type": "string", "description": "the budget as stated"}}}}});
+    }
+    memstore::goal::Goal::parse(&g.to_string()).unwrap()
+}
+
+/// Two calls about deal D1: A is the team's (the local caller's group) and the rep's; B is the rep's alone.
+async fn fill(dir: &std::path::Path) {
+    let store = crate::local_store(dir).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    memstore::goal::set(&store, &scope, MAIN, "admin", goal(false))
+        .await
+        .unwrap();
+    let call = |id: &str, said: &str, acl: &[&str]| {
+        let body = json!({"meeting": format!("meeting:{id}"),
+                          "participants": [{"id": format!("rep:{REP}"), "name": "Rep"}],
+                          "turns": [{"speaker": said.split(':').next().unwrap(), "start_time": 1.0,
+                                     "text": said.split_once(": ").unwrap().1}]});
+        let mut e = Episode::sourced(
+            &format!("ampup:meeting:{id}"),
+            body.to_string().as_bytes(),
+            acl,
+        );
+        e.about = vec![format!("meeting:{id}"), "deal:D1".into()];
+        e
+    };
+    let a = call("A", CALL_A, &["group:local", &format!("user:{REP}")]);
+    let b = call("B", CALL_B, &[&format!("user:{REP}")]);
+    store
+        .commit(&scope, "connector", &[a, b], &[])
+        .await
+        .unwrap();
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn memstore(dir: &std::path::Path, model_port: u16) -> Command {
+    let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
+    let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
+    c.env("HOME", dir.with_extension("home"))
+        .env(
+            "MEMSTORE_MODEL_DIR",
+            std::env::var("MEMSTORE_MODEL_DIR").unwrap_or(models),
+        )
+        .env("MEMSTORE_EXTRACT", "openai")
+        .env(
+            "MEMSTORE_EXTRACT_URL",
+            format!("http://127.0.0.1:{model_port}/v1"),
+        )
+        .env("MEMSTORE_EXTRACT_MODEL", "fake-model")
+        .env("MEMSTORE_EXTRACT_SECS", "1")
+        .env("MEMSTORE_EXTRACT_PRICE", "3,15")
+        .env_remove("MEMSTORE_AGGREGATE_MODEL")
+        .env_remove("MEMSTORE_EXTRACT_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("MEMSTORE_CALLER_IDENTITY")
+        .env_remove("MEMSTORE_SERVE_BIND");
+    c
+}
+
+async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
+    let child = memstore(dir, model_port)
+        .args(["serve", "--local"])
+        .arg(dir)
+        .args(["org", &port.to_string()])
+        .env("MEMSTORE_METRICS_PORT", free_port().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let server = Server(child);
+    let up = Instant::now();
+    while reqwest::get(format!("http://127.0.0.1:{port}/"))
+        .await
+        .is_err()
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(60),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    server
+}
+
+/// A `memstore` command on the stopped server's directory, its stdout as JSON (or text).
+fn cli(dir: &std::path::Path, model_port: u16, args: &[&str]) -> (bool, String) {
+    let out = memstore(dir, model_port)
+        .args(args)
+        .arg("--local")
+        .arg(dir)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), text)
+}
+
+fn json_of(text: &str) -> Value {
+    let start = text
+        .find('{')
+        .unwrap_or_else(|| panic!("no JSON in {text}"));
+    let end = text.rfind('}').unwrap();
+    serde_json::from_str(&text[start..=end]).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+async fn mcp(port: u16, tool: &str, args: Value) -> (bool, String) {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool, "arguments": args}});
+    let v: Value = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .body(call.to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r = &v["result"];
+    (
+        r["isError"].as_bool() != Some(true) && v.get("error").is_none(),
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+/// Serve until the local caller's brief on D1 is summarised, then stop.
+async fn read_and_summarise(dir: &std::path::Path, model_port: u16) {
+    let port = free_port();
+    let _server = serve(dir, port, model_port).await;
+    let start = Instant::now();
+    loop {
+        let (ok, text) = mcp(port, "get_brief", json!({"subject": "deal:D1"})).await;
+        if ok && text.contains("\"summarised\": true") {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "D1 was never summarised: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+fn brief(dir: &std::path::Path, model_port: u16, reader: &str) -> Value {
+    let (ok, text) = cli(dir, model_port, &["brief", "org", reader, "deal:D1"]);
+    assert!(ok, "{text}");
+    json_of(&text)
+}
+
+fn note_of(b: &Value, element: &str) -> String {
+    b["scorecard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["element"] == element)
+        .map(|e| e["note"].as_str().unwrap_or_default().to_string())
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_become_cited_facts_and_each_reader_gets_the_widest_summary_they_may_read() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path()).await;
+    read_and_summarise(dir.path(), model_port).await;
+
+    // The rep was on both calls: the summary over both, and both calls' facts, each citing its turn.
+    let rep = brief(dir.path(), model_port, REP);
+    assert_eq!(rep["summarised"], true, "{rep}");
+    assert_eq!(note_of(&rep, "pain"), "both calls", "{rep}");
+    let says: Vec<&str> = rep["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["says"].as_str().unwrap())
+        .collect();
+    assert!(says.contains(&"pain = manual call scoring"), "{rep}");
+    assert!(says.contains(&"competitor = Gong"), "{rep}");
+    assert!(
+        rep["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["at"].is_string() && f["quote"].is_string()),
+        "every fact cites where it was said: {rep}"
+    );
+
+    // A teammate on call A only: a summary of call A, never one drawing on B; only A's fact.
+    let mate = brief(dir.path(), model_port, "amy@acme.com:local");
+    assert_eq!(mate["summarised"], true, "{mate}");
+    assert_eq!(note_of(&mate, "pain"), "call A only", "{mate}");
+    assert!(!mate.to_string().contains("Gong"), "{mate}");
+
+    // Refused: someone on neither call reads nothing about D1.
+    let outsider = brief(dir.path(), model_port, "eve@other.com");
+    assert_eq!(outsider["summarised"], false, "{outsider}");
+    assert_eq!(outsider["facts"], json!([]), "{outsider}");
+    assert_eq!(outsider["scorecard"], json!([]), "{outsider}");
+
+    // The summary for the teammate was made from call A's facts alone: the model never saw B for it.
+    let prompts = model.lock().unwrap().prompts.clone();
+    let summaries: Vec<&String> = prompts
+        .iter()
+        .filter(|p| p.contains("You derive the state of"))
+        .collect();
+    assert_eq!(summaries.len(), 2, "one summary per audience");
+    assert!(summaries.iter().any(|p| !p.contains("Gong")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_goal_version_backfills_only_what_it_adds_and_can_be_withdrawn_and_rerun() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path()).await;
+    read_and_summarise(dir.path(), model_port).await;
+
+    // Version 2 adds deal.budget_note.
+    {
+        let store = crate::local_store(dir.path()).await;
+        memstore::goal::set(&store, &Scope::Org, MAIN, "admin", goal(true))
+            .await
+            .unwrap();
+    }
+    let backfill = |args: &[&str]| {
+        let mut a = vec!["goal", "backfill", "org", "deals"];
+        a.extend_from_slice(args);
+        let (ok, text) = cli(dir.path(), model_port, &a);
+        assert!(ok, "{text}");
+        json_of(&text)
+    };
+    let dry = backfill(&["--dry-run"]);
+    assert_eq!(
+        (dry["read_whole"].clone(), dry["read_since"].clone()),
+        (json!(0), json!(2)),
+        "{dry}"
+    );
+    assert_eq!(dry["estimated"], true);
+    let before = model.lock().unwrap().prompts.len();
+    assert_eq!(
+        before,
+        model.lock().unwrap().prompts.len(),
+        "a dry run asks the model nothing"
+    );
+
+    let run = backfill(&[]);
+    assert_eq!(run["read_since"], 2, "{run}");
+    assert_eq!(run["facts"], 1, "only B states a budget: {run}");
+    assert_eq!(
+        (run["input_tokens"].clone(), run["output_tokens"].clone()),
+        (json!(2000), json!(100))
+    );
+    // Each call was asked only what version 2 adds.
+    let asked: Vec<String> = model.lock().unwrap().prompts[before..].to_vec();
+    assert_eq!(asked.len(), 2);
+    for p in &asked {
+        assert!(p.contains("  - budget_note:"), "{p}");
+        assert!(
+            !p.contains("  - pain:") && !p.contains("  - competitor:"),
+            "asked again: {p}"
+        );
+    }
+    // A second run reads nothing.
+    let again = backfill(&[]);
+    assert_eq!(
+        (again["read_since"].clone(), again["read_whole"].clone()),
+        (json!(0), json!(0)),
+        "{again}"
+    );
+
+    // What the goal's reads cost, by episode type: two first reads and two backfill reads of sales calls.
+    let (ok, text) = cli(dir.path(), model_port, &["goal", "stats", "org", "deals"]);
+    assert!(ok, "{text}");
+    let stats = json_of(&text);
+    let calls = &stats["cost_by_episode_type"]["sales_call"];
+    assert_eq!(calls["reads"], 4, "{stats}");
+    assert_eq!(calls["input_tokens"], 4000, "{stats}");
+    assert_eq!(calls["output_tokens"], 200, "{stats}");
+    assert_eq!(calls["usd_per_read"], json!(0.0038), "{stats}");
+    assert_eq!(
+        (
+            stats["episodes"].clone(),
+            stats["read"].clone(),
+            stats["pending"].clone()
+        ),
+        (json!(2), json!(2), json!(0))
+    );
+    assert_eq!(stats["facts"]["v2"], 1, "{stats}");
+
+    // Withdrawing version 2's extractor takes its facts and its reads back: the backfill is owed again.
+    let refused = cli(
+        dir.path(),
+        model_port,
+        &["retract-facts", "org", "--extractor", "goal:deals"],
+    );
+    assert!(!refused.0, "only an extractor is withdrawn: {}", refused.1);
+    let none = cli(
+        dir.path(),
+        model_port,
+        &[
+            "retract-facts",
+            "org",
+            "--extractor",
+            "extract:fake-model@g1/goal:deals@v",
+        ],
+    );
+    assert!(
+        none.1.contains(" 0 facts"),
+        "a prefix takes whole actors only: {}",
+        none.1
+    );
+    let (ok, text) = cli(
+        dir.path(),
+        model_port,
+        &[
+            "retract-facts",
+            "org",
+            "--extractor",
+            "extract:fake-model@g1/goal:deals@v2",
+        ],
+    );
+    assert!(ok && text.contains(" 1 facts"), "{text}");
+    let rep = brief(dir.path(), model_port, REP);
+    assert!(!rep.to_string().contains("budget_note"), "{rep}");
+    assert_eq!(
+        backfill(&["--dry-run"])["read_since"],
+        2,
+        "the withdrawn reads are owed again"
+    );
+    let rerun = backfill(&[]);
+    assert_eq!(rerun["facts"], 1, "{rerun}");
+    assert!(
+        brief(dir.path(), model_port, REP)
+            .to_string()
+            .contains("budget_note = 50k for the year")
+    );
+
+    // One fact retracted by id: no reader sees it.
+    let pain = rep["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["says"] == "pain = manual call scoring")
+        .unwrap()["fact_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (ok, text) = cli(
+        dir.path(),
+        model_port,
+        &["retract-facts", "org", "--fact", &pain],
+    );
+    assert!(ok && text.contains(" 1 facts"), "{text}");
+    assert!(
+        !brief(dir.path(), model_port, REP)
+            .to_string()
+            .contains(&pain)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_are_logged_only_with_facts_the_caller_may_read() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path()).await;
+    read_and_summarise(dir.path(), model_port).await;
+    let rep = brief(dir.path(), model_port, REP);
+    let fact = |says: &str| -> String {
+        rep["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["says"] == says)
+            .unwrap()["fact_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (on_a, on_b) = (
+        fact("pain = manual call scoring"),
+        fact("competitor = Gong"),
+    );
+
+    let port = free_port();
+    {
+        let _server = serve(dir.path(), port, model_port).await;
+        let (ok, text) = mcp(port, "log_answer", json!({"question": "What hurts at D1?", "cited": [on_a],
+                                                         "goal": "deals", "answer": "Manual call scoring."})).await;
+        assert!(ok, "{text}");
+        let id = json_of(&text)["answer_id"].as_str().unwrap().to_string();
+        // Refused: citing a fact from call B, which the local caller can't read, alone or beside A's; and an
+        // id that isn't a fact, with the same words.
+        for cited in [json!([on_b]), json!([on_a, on_b]), json!(["not-a-fact"])] {
+            let (ok, text) =
+                mcp(port, "log_answer", json!({"question": "q", "cited": cited})).await;
+            assert!(!ok && text.contains("not facts you can read"), "{text}");
+        }
+        let (ok, text) = mcp(
+            port,
+            "log_answer",
+            json!({"question": "q", "cited": [], "goal": "nope"}),
+        )
+        .await;
+        assert!(!ok, "{text}");
+        let (ok, text) = mcp(
+            port,
+            "log_answer",
+            json!({"answer_id": id, "rating": "helpful"}),
+        )
+        .await;
+        assert!(ok, "{text}");
+        let (ok, _) = mcp(
+            port,
+            "log_answer",
+            json!({"answer_id": "someone-elses", "rating": "helpful"}),
+        )
+        .await;
+        assert!(!ok);
+    }
+    let log = |dir: &std::path::Path| -> Vec<Value> {
+        let (ok, text) = cli(dir, model_port, &["qa-log", "org", "--goal", "deals"]);
+        assert!(ok, "{text}");
+        text.lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let logged = log(dir.path());
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0]["rating"], "helpful");
+    assert_eq!(logged[0]["cited"], json!([on_a]));
+
+    // The fact it cited is retracted: the answer goes with it.
+    let (ok, text) = cli(
+        dir.path(),
+        model_port,
+        &["retract-facts", "org", "--fact", &on_a],
+    );
+    assert!(ok, "{text}");
+    assert!(log(dir.path()).is_empty());
+}
