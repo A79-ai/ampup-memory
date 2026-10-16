@@ -1910,6 +1910,33 @@ impl Store {
         extractor: &str,
         limit: usize,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
+        self.to_extract_where_on(scope, branch, extractor, limit, &|_| true)
+            .await
+    }
+
+    /// [`Store::to_extract`], of the episodes `keep` takes (judged on their source, time and subjects,
+    /// before any body is read): each extraction path picks its own episodes before the limit applies, so
+    /// one path never starves on episodes another owns.
+    pub async fn to_extract_where(
+        &self,
+        scope: &Scope,
+        extractor: &str,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
+        self.to_extract_where_on(scope, MAIN, extractor, limit, keep)
+            .await
+    }
+
+    /// [`Store::to_extract_where`] on `branch`.
+    pub async fn to_extract_where_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
         let ns = scope.namespace();
         let done = self.extracted_on(scope, branch, extractor).await?;
         let vis = self.visibility(scope, branch).await?;
@@ -1922,6 +1949,7 @@ impl Store {
                 strings(b, "source"),
             );
             let at = timestamps(b, "occurred_at");
+            let about = optional_strings(b, "about");
             let docs = optional_strings(b, "document");
             for i in 0..b.num_rows() {
                 if !vis.committed.contains(&commit[i])
@@ -1936,7 +1964,7 @@ impl Store {
                     source: source[i].clone(),
                     occurred_at: at[i].unwrap_or_default(),
                     acl,
-                    about: vec![],
+                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
                     index_text: true,
                     body: vec![],
                     recorded_at: None,
@@ -1944,7 +1972,7 @@ impl Store {
                 });
             }
         }
-        let mut todo: Vec<Episode> = todo.into_values().collect();
+        let mut todo: Vec<Episode> = todo.into_values().filter(|e| keep(e)).collect();
         todo.sort_by_key(|e| e.occurred_at);
         todo.truncate(limit);
         let table = snap.table.clone();

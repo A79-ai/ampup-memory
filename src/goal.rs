@@ -116,6 +116,30 @@ impl Sources {
     pub fn is_empty(&self) -> bool {
         self == &Sources::default()
     }
+
+    /// Whether the goal reads this episode: its source starts with one of the prefixes, it is about an
+    /// entity of one of the types, and it occurred in the window (each check passes when unset). A goal's
+    /// own document is never one of its sources.
+    pub fn matches(&self, ep: &Episode) -> bool {
+        let micros = |t: &Option<String>| {
+            t.as_deref()
+                .and_then(parse_time)
+                .map(|t| t.timestamp_micros())
+        };
+        !ep.source.starts_with("goal:")
+            && (self.prefixes.is_empty()
+                || self
+                    .prefixes
+                    .iter()
+                    .any(|p| ep.source.starts_with(p.as_str())))
+            && (self.about.is_empty()
+                || ep.about.iter().any(|a| {
+                    a.split_once(':')
+                        .is_some_and(|(t, _)| self.about.iter().any(|x| x == t))
+                }))
+            && micros(&self.from).is_none_or(|t| ep.occurred_at >= t)
+            && micros(&self.to).is_none_or(|t| ep.occurred_at <= t)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
