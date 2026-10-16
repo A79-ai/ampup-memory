@@ -323,19 +323,70 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
             "{who}"
         );
     }
-    // A source an agent's note has: with the note's text, the key would re-ACL a person's note.
-    let (status, v) = ingest(
-        &a_ingest,
-        &[],
-        "",
-        &batch(
-            "mcp:remember_memory:bob@acme.com:notes",
-            "bob's note",
-            &["group:sales"],
+    // What the server writes and reads back as its own, an org's key may not write: its source families
+    // (agents' notes and closures, goals, compiled skills; with the same body the key's episode would be the
+    // server's, under the key's ACL), its document keys (a goal, a goal's skills: agents are served the newest
+    // version), or a record dated far ahead (it would outrank every later version of its document).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    let one = |source: &str, document: Option<&str>, at: i64| {
+        json!({"episodes": [{"source": source, "occurred_at": at, "acl": ["group:sales"],
+                             "body": format!("forged {source} {document:?}"), "document": document}]})
+    };
+    let year = 365 * 24 * 3600 * 1_000_000i64;
+    let forged = [
+        (
+            "an agent's note",
+            one("mcp:remember_memory:bob@acme.com:notes", None, now),
         ),
-    )
-    .await;
-    assert_eq!(status, 400, "{v}");
+        (
+            "another mcp tool's source",
+            one("mcp:close_memory:x", None, now),
+        ),
+        ("a goal", one("goal:win-rate", None, now)),
+        ("a goal, upper case", one("GOAL:win-rate", None, now)),
+        ("a compiled skill", one("compile:win-rate", None, now)),
+        (
+            "a goal's document",
+            one("crm:1", Some("goals/win-rate"), now),
+        ),
+        (
+            "a skill's document",
+            one("crm:1", Some("goals/win-rate/skills/triage"), now),
+        ),
+        (
+            "an AIP's document",
+            one("crm:1", Some("goals/win-rate/aip/triage"), now),
+        ),
+        ("the goals root", one("crm:1", Some("goals"), now)),
+        (
+            "a record a year ahead",
+            one("crm:1", Some("crm/deal-42"), now + year),
+        ),
+    ];
+    for (what, body) in &forged {
+        let (status, v) = ingest(&a_writer, &[], "", body).await;
+        assert_eq!(status, 400, "{what}: {v}");
+        let (status, v) = ingest(&a_ingest, &[], "", body).await;
+        assert_eq!(status, 400, "{what}: {v}");
+    }
+    // A connector's own sources and documents go through.
+    for (what, body) in [
+        ("a Slack record", one("slack:C01:1.0", None, now)),
+        (
+            "a document of the connector's own",
+            one("crm:2", Some("crm/deal-42"), now),
+        ),
+        (
+            "a source named like a family",
+            one("goalkeeper:7", None, now),
+        ),
+    ] {
+        let (status, v) = ingest(&a_ingest, &[], "", &body).await;
+        assert_eq!(status, 200, "{what}: {v}");
+    }
 
     // An ingest key still reads nothing.
     let (status, v) = post(

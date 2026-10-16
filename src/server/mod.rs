@@ -1860,8 +1860,8 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
 /// at most 500. All of them commit together, or none do. Episode ids hash the source and the body
 /// ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see each once,
 /// while the same text from two sources stays two episodes with their own ACLs. An org's key may not
-/// write a source an agent's note has (`mcp:remember_memory...`): with that note's text it would be the
-/// note's episode, and its ACL would replace the author's. Answers `{"committed": n, "episode_ids": [...]}`
+/// write a source or a document key the server owns ([`RESERVED_SOURCES`], [`RESERVED_DOCUMENTS`]): it would
+/// replace the server's own episode, or a goal's document. The operator's key may. Answers `{"committed": n, "episode_ids": [...]}`
 /// in request order.
 async fn ingest_episodes(
     state: &State,
@@ -1899,9 +1899,10 @@ async fn ingest_episodes(
         if source.is_empty() || text.is_empty() {
             return Err(bad(format!("episodes[{i}] needs a source and a body")));
         }
-        if org_key && source.starts_with(REMEMBER_SOURCE) {
+        if org_key && reserved_source(source) {
             return Err(bad(format!(
-                "episodes[{i}].source: {REMEMBER_SOURCE} sources are agents' notes, written through /remember"
+                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills)",
+                RESERVED_SOURCES.join(", ")
             )));
         }
         let occurred_at = e["occurred_at"]
@@ -1912,6 +1913,13 @@ async fn ingest_episodes(
                     "episodes[{i}].occurred_at is microseconds since the epoch"
                 ))
             })?;
+        // An org's key can't date a record far ahead: the newest version of a document is the one read, so
+        // one dated years out would outrank every later write of it.
+        if org_key && occurred_at > crate::now_micros() + MAX_INGEST_AHEAD_US {
+            return Err(bad(format!(
+                "episodes[{i}].occurred_at is in the future: at most a day ahead"
+            )));
+        }
         let acl = strings(&e["acl"], "acl", i)?;
         // A source names its own readers: never nobody, and never everyone.
         if acl.is_empty() || acl.iter().any(|a| a == "*") {
@@ -1930,6 +1938,12 @@ async fn ingest_episodes(
             Value::String(d) if !d.is_empty() => Some(d.clone()),
             _ => return Err(bad(format!("episodes[{i}].document is a non-empty string"))),
         };
+        if org_key && ep.document.as_deref().is_some_and(reserved_document) {
+            return Err(bad(format!(
+                "episodes[{i}].document: documents under {} are the server's own (goals, their skills)",
+                RESERVED_DOCUMENTS.join(", ")
+            )));
+        }
         episodes.push(ep);
     }
     let store = state.store.read().unwrap().clone();
@@ -1958,6 +1972,40 @@ async fn ingest_episodes(
         "committed": episodes.len(),
         "episode_ids": episodes.iter().map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
     }))
+}
+
+/// How far ahead of now an org's key may date an episode: clock skew and time zones, not years.
+const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
+
+/// Source families the server writes itself and reads back as its own: agents' notes and closures
+/// (`mcp:remember_memory:<author>:...`), goals (`goal:<id>`) and compiled skills (`compile:<goal>`). An org's
+/// key may not ingest under them: with the same body its episode would be the server's (ids hash source and
+/// body, and the newest ACL row wins), and the server would take it for its own. Any `mcp:` source is
+/// refused, not just the tool it names today.
+const RESERVED_SOURCES: [&str; 3] = ["mcp:", "goal:", "compile:"];
+
+/// Document keys the server writes itself: goals and their compiled skills and AIPs ([`crate::goal::PREFIX`]).
+const RESERVED_DOCUMENTS: [&str; 1] = [crate::goal::PREFIX];
+
+/// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
+fn reserved_source(source: &str) -> bool {
+    let family = source
+        .split_once(':')
+        .map(|(f, _)| f.trim().to_ascii_lowercase());
+    family.is_some_and(|f| {
+        RESERVED_SOURCES
+            .iter()
+            .any(|r| r.trim_end_matches(':') == f)
+    })
+}
+
+/// Whether `document` is a key under one of the server's own document prefixes (case aside), or the prefix's
+/// root itself.
+fn reserved_document(document: &str) -> bool {
+    let d = document.trim().to_ascii_lowercase();
+    RESERVED_DOCUMENTS
+        .iter()
+        .any(|p| d.starts_with(p) || d == p.trim_end_matches('/'))
 }
 
 /// The scope the operator's admin key ingests into: the org (or its team) it selects, if the directory
