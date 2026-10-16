@@ -1224,7 +1224,9 @@ impl Drop for LeaderGuard<'_> {
 }
 
 pub struct Store {
-    catalog: Arc<dyn Catalog>,
+    /// The catalog, in a slot every store sharing this one's caches also holds: a refreshed catalog (fresh
+    /// credentials) reaches work that started on an older store, such as a long extraction run.
+    catalog: Arc<std::sync::RwLock<Arc<dyn Catalog>>>,
     cache: Arc<Cache>,
     max_staleness: Duration,
     /// Never serve cached rows or plans older than this without blocking on a refresh, even if
@@ -1292,7 +1294,7 @@ impl Store {
     /// (default 60000); this store's own writes are always visible to its next read.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
         Store {
-            catalog,
+            catalog: Arc::new(std::sync::RwLock::new(catalog)),
             cache: Arc::default(),
             max_staleness: env_millis("MEMSTORE_MAX_STALENESS_MS", 1000),
             hard_staleness: env_millis("MEMSTORE_HARD_STALENESS_MS", 60_000),
@@ -1316,11 +1318,22 @@ impl Store {
         self
     }
 
+    /// The current catalog: the newest one a store sharing these caches came in with.
+    pub(crate) fn catalog(&self) -> Arc<dyn Catalog> {
+        self.catalog.read().unwrap().clone()
+    }
+
     /// This store, reading through `other`'s caches (table rows, fact plans, decoded files,
     /// visibility): for a store that replaces `other` on a fresh catalog connection, so the switch
     /// doesn't send every read back to the catalog. Cached tables are reloaded through this store's
-    /// catalog as they pass the staleness window, as always.
+    /// catalog as they pass the staleness window, as always. `other`, and work still running on it
+    /// (an extraction run, an index build), goes on through this store's catalog from now on: the old
+    /// one's credentials expire.
     pub fn sharing_caches(mut self, other: &Store) -> Self {
+        // This store's catalog goes into the slot `other` (and every store before it) reads from.
+        let fresh = self.catalog();
+        self.catalog = other.catalog.clone();
+        *self.catalog.write().unwrap() = fresh;
         self.cache = other.cache.clone();
         self.plans = other.plans.clone();
         self.plan_generation = other.plan_generation.clone();
@@ -1342,7 +1355,7 @@ impl Store {
             if !self.cache.refreshing.lock().unwrap().insert(key.clone()) {
                 continue;
             }
-            if let Err(e) = refresh(&*self.catalog, &self.cache, ns, name).await {
+            if let Err(e) = refresh(&*self.catalog(), &self.cache, ns, name).await {
                 eprintln!("memstore: reloading {key} failed (serving the cached copy): {e:#}");
             }
             self.cache.refreshing.lock().unwrap().remove(&key);
@@ -1350,7 +1363,7 @@ impl Store {
         let planned: Vec<String> = self.plans.lock().unwrap().keys().cloned().collect();
         for ns in planned {
             let started = self.plan_generation.lock().unwrap().get(&ns).copied();
-            match load_plan(&*self.catalog, &ns).await {
+            match load_plan(&*self.catalog(), &ns).await {
                 // Not over a plan our own write made stale meanwhile.
                 Ok((t, tasks))
                     if self.plan_generation.lock().unwrap().get(&ns).copied() == started =>
@@ -1382,7 +1395,7 @@ impl Store {
         if let Some(snap) = self.cached_rows(ns, name, &key) {
             return Ok(snap);
         }
-        refresh(&*self.catalog, &self.cache, ns, name).await
+        refresh(&*self.catalog(), &self.cache, ns, name).await
     }
 
     /// A table's cached rows, if fresh enough to serve without blocking; past the staleness window
@@ -1401,7 +1414,7 @@ impl Store {
                 .unwrap()
                 .insert(key.to_string())
         {
-            let (catalog, cache) = (self.catalog.clone(), self.cache.clone());
+            let (catalog, cache) = (self.catalog(), self.cache.clone());
             let (ns, name) = (ns.to_string(), name.to_string());
             tokio::spawn(async move {
                 if let Err(e) = refresh(&*catalog, &cache, &ns, &name).await {
@@ -1522,7 +1535,7 @@ impl Store {
         let table = self.write_target(&ns, SCHEMAS).await?;
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("commit_id", s(&id)),
@@ -1666,7 +1679,7 @@ impl Store {
         let table = self.write_target(ns, CLOSURES).await?;
         let strs = |v: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(v)) };
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("commit_id", strs(rows.iter().map(|r| r.0).collect())),
@@ -1759,7 +1772,7 @@ impl Store {
             tx.update_table_properties()
                 .set(key.into(), "0".into())
                 .apply(tx)?
-                .commit(&*self.catalog)
+                .commit(&*self.catalog())
                 .await
                 .context("turn off automatic commit retry on the ledger")?;
             self.invalidate(SYSTEM_NS, LEDGER);
@@ -1771,32 +1784,32 @@ impl Store {
         let ns_ident = NamespaceIdent::new(ns.into());
         // Two processes starting at once both see "missing" and both create: losing that race is
         // fine as long as the object exists afterwards.
-        if !self.catalog.namespace_exists(&ns_ident).await?
+        if !self.catalog().namespace_exists(&ns_ident).await?
             && let Err(e) = self
-                .catalog
+                .catalog()
                 .create_namespace(&ns_ident, HashMap::new())
                 .await
-            && !self.catalog.namespace_exists(&ns_ident).await?
+            && !self.catalog().namespace_exists(&ns_ident).await?
         {
             return Err(e).with_context(|| format!("create namespace {ns}"));
         }
         let ident = TableIdent::new(ns_ident.clone(), name.into());
-        if !self.catalog.table_exists(&ident).await? {
+        if !self.catalog().table_exists(&ident).await? {
             let creation = TableCreation::builder()
                 .name(name.into())
                 .schema(schema.clone())
                 // Snowflake Horizon accepts external writes on v2 tables only.
                 .format_version(FormatVersion::V2)
                 .build();
-            match self.catalog.create_table(&ns_ident, creation).await {
+            match self.catalog().create_table(&ns_ident, creation).await {
                 Ok(_) => return Ok(()),
                 // created concurrently: fall through to the schema check on what is there
-                Err(_) if self.catalog.table_exists(&ident).await? => {}
+                Err(_) if self.catalog().table_exists(&ident).await? => {}
                 Err(e) => return Err(e).with_context(|| format!("create table {ns}.{name}")),
             }
         }
         // Additive evolution: add any optional column the engine knows and the table lacks.
-        let table = self.catalog.load_table(&ident).await?;
+        let table = self.catalog().load_table(&ident).await?;
         let current = table.metadata().current_schema().clone();
         let missing: Vec<_> = schema
             .as_struct()
@@ -1817,7 +1830,7 @@ impl Store {
             }
             action
                 .apply(tx)?
-                .commit(&*self.catalog)
+                .commit(&*self.catalog())
                 .await
                 .with_context(|| format!("evolve schema of {ns}.{name}"))?;
             self.invalidate(ns, name);
@@ -2263,7 +2276,7 @@ impl Store {
                 ("recorded_at", ts(times)),
                 ("parents", s(parents)),
             ];
-            match append(&*self.catalog, &snap.table, columns, OnConflict::Fail).await {
+            match append(&*self.catalog(), &snap.table, columns, OnConflict::Fail).await {
                 Ok(()) => {
                     self.invalidate(SYSTEM_NS, LEDGER);
                     return Ok(());
@@ -2517,7 +2530,7 @@ impl Store {
                     )),
                 ),
             ];
-            append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
+            append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, EPISODES);
         }
         Ok(())
@@ -2548,7 +2561,7 @@ impl Store {
                 ts(std::iter::repeat_n(Some(now_micros()), rows.len())),
             ),
         ];
-        append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
+        append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
         self.invalidate(ns, EXTRACTIONS);
         Ok(())
     }
@@ -2597,7 +2610,7 @@ impl Store {
                 ("cite", opt(|f| f.cite.clone())),
                 ("time_basis", opt(|f| f.time_basis.clone())),
             ];
-            append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
+            append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, FACTS);
         }
         Ok(())
@@ -2653,7 +2666,7 @@ impl Store {
                 ("recorded_at", ts([Some(recorded)])),
                 ("parents", s(&parents.join(","))),
             ];
-            match append(&*self.catalog, &snap.table, columns, OnConflict::Fail).await {
+            match append(&*self.catalog(), &snap.table, columns, OnConflict::Fail).await {
                 Ok(()) => {
                     self.invalidate(SYSTEM_NS, LEDGER);
                     return Ok(());
@@ -2675,7 +2688,7 @@ impl Store {
     /// delete rewrites it) the table is missing for a moment: wait for it rather than fail the commit.
     async fn ledger_now(&self) -> Result<Snapshot> {
         for attempt in 0u32.. {
-            match refresh(&*self.catalog, &self.cache, SYSTEM_NS, LEDGER).await {
+            match refresh(&*self.catalog(), &self.cache, SYSTEM_NS, LEDGER).await {
                 Err(_) if attempt < 100 && self.ledger_aside().await => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -2699,7 +2712,7 @@ impl Store {
             return false;
         }
         let aside = format!("{LEDGER}__old_");
-        self.catalog
+        self.catalog()
             .list_tables(&ns)
             .await
             .is_ok_and(|ts| ts.iter().any(|t| t.name().starts_with(&aside)))
@@ -2832,7 +2845,7 @@ impl Store {
                     .expire_older_than_ms(chrono::Utc::now().timestamp_millis())
                     .retain_last(keep)
                     .apply(tx)?
-                    .commit(&*self.catalog)
+                    .commit(&*self.catalog())
                     .await;
                 match result {
                     Ok(_) => break,
@@ -2996,8 +3009,8 @@ impl Store {
     /// Whether a table exists: not when its namespace doesn't (a fresh catalog has none of the
     /// system tables, nor their namespace, and some catalogs answer that with an error).
     async fn has_table(&self, ident: &TableIdent) -> Result<bool> {
-        Ok(self.catalog.namespace_exists(ident.namespace()).await?
-            && self.catalog.table_exists(ident).await?)
+        Ok(self.catalog().namespace_exists(ident.namespace()).await?
+            && self.catalog().table_exists(ident).await?)
     }
 
     /// Whether `memory_system.<name>` exists (see [`Store::has_table`]).
@@ -3012,7 +3025,7 @@ impl Store {
     /// The directory table as it is now; none before the first change.
     async fn directory_table(&self) -> Result<Option<Table>> {
         let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), DIRECTORY.into());
-        match with_retries(|| async { Ok(self.catalog.load_table(&ident).await?) }).await {
+        match with_retries(|| async { Ok(self.catalog().load_table(&ident).await?) }).await {
             Ok(t) => Ok(Some(t)),
             Err(_) if !self.has_table(&ident).await? => Ok(None),
             Err(e) => Err(e).context("load table memory_system.directory"),
@@ -3179,7 +3192,7 @@ impl Store {
                 e.at = start + i as i64;
             }
             match append(
-                &*self.catalog,
+                &*self.catalog(),
                 &table,
                 directory_columns(&events),
                 OnConflict::Fail,
@@ -3252,7 +3265,7 @@ impl Store {
             return Ok(vec![]);
         }
         let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), INSTALLATIONS.into());
-        let table = self.catalog.load_table(&ident).await?;
+        let table = self.catalog().load_table(&ident).await?;
         let mut events = vec![];
         for b in scan_rows(&table, None, None).await? {
             events.extend(installation_batch(&b));
@@ -3279,7 +3292,7 @@ impl Store {
             .await?;
         for attempt in 0..DIRECTORY_ATTEMPTS {
             let table = self
-                .catalog
+                .catalog()
                 .load_table(&TableIdent::new(
                     NamespaceIdent::new(SYSTEM_NS.into()),
                     INSTALLATIONS.into(),
@@ -3313,7 +3326,7 @@ impl Store {
                 ("group_ref", col(&|e| e.group_ref.as_deref())),
                 ("on_behalf_of", col(&|e| e.on_behalf_of.as_deref())),
             ];
-            match append(&*self.catalog, &table, columns, OnConflict::Fail).await {
+            match append(&*self.catalog(), &table, columns, OnConflict::Fail).await {
                 Ok(()) => {
                     self.invalidate(SYSTEM_NS, INSTALLATIONS);
                     return Ok(events);
@@ -3351,7 +3364,7 @@ impl Store {
                 .update_table_properties()
                 .set(key.into(), "0".into())
                 .apply(tx)?
-                .commit(&*self.catalog)
+                .commit(&*self.catalog())
                 .await;
             // Another server setting it at the same time is as good.
             if let Err(e) = r {
@@ -3392,7 +3405,7 @@ impl Store {
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         let n = |v: i64| -> ArrayRef { Arc::new(Int64Array::from(vec![v])) };
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("at", ts([Some(snap.at)])),
@@ -3525,7 +3538,7 @@ impl Store {
         };
         let table = self.table(SYSTEM_NS, KEY_USAGE).await?;
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("sha256", col(&|u| u.0.as_str())),
@@ -3797,7 +3810,7 @@ impl Store {
                         .insert(format!("plan:{ns}"))
                 {
                     let (catalog, plans, generations, cache) = (
-                        self.catalog.clone(),
+                        self.catalog(),
                         self.plans.clone(),
                         self.plan_generation.clone(),
                         self.cache.clone(),
@@ -3830,7 +3843,7 @@ impl Store {
             }
             _ => {
                 let started = self.plan_generation.lock().unwrap().get(&ns).copied();
-                let (table, tasks) = load_plan(&*self.catalog, &ns).await?;
+                let (table, tasks) = load_plan(&*self.catalog(), &ns).await?;
                 // Our own write landed meanwhile: use this plan once, but don't cache it.
                 if self.plan_generation.lock().unwrap().get(&ns).copied() == started {
                     self.plans
@@ -4296,7 +4309,7 @@ impl Store {
             ))
         };
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 (
@@ -4339,7 +4352,7 @@ impl Store {
         let table = self.write_target(&ns, RETENTION).await?;
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("commit_id", s(&id)),
@@ -4437,7 +4450,7 @@ impl Store {
                     ts(std::iter::repeat_n(Some(now_micros()), chunk.len())),
                 ),
             ];
-            append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
+            append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
             self.invalidate(&ns, QUOTES);
             self.append_ledger(&id, scope, MAIN, actor, &|l: &Ledger| Ok(l.heads(MAIN)))
                 .await?;
@@ -4515,7 +4528,7 @@ impl Store {
 
     async fn table(&self, ns: &str, name: &str) -> Result<Table> {
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
-        self.catalog
+        self.catalog()
             .load_table(&ident)
             .await
             .with_context(|| format!("load table {ns}.{name}"))

@@ -735,7 +735,7 @@ impl Store {
         };
         let table = self.table(SYSTEM_NS, AUDIT).await?;
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("at", ts(rows.iter().map(|e| Some(e.at)))),
