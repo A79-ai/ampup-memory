@@ -5268,6 +5268,7 @@ dependencies = [
  "lance",
  "lance-index",
  "lance-linalg",
+ "lance-tokenizer",
  "opendal 0.57.0",
  "p256",
  "parking_lot",
