@@ -603,7 +603,7 @@ fn parse(reply: &str, text: &str, ep: &Episode) -> Vec<Fact> {
 }
 
 /// Lower case, runs of anything but letters and digits as one space: how quotes are matched to the text.
-fn squash(s: &str) -> String {
+pub(crate) fn squash(s: &str) -> String {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())

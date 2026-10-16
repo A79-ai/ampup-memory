@@ -2146,6 +2146,13 @@ async fn handle(
         ));
     }
     let goals_write = goals_route && req.method() == hyper::Method::POST;
+    let facts_route = !internal && path == "/facts";
+    if facts_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]} to /facts"}),
+        ));
+    }
     let forget_route = !internal && path == "/forget";
     if forget_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2184,6 +2191,7 @@ async fn handle(
         && !retract_route
         && !forget_route
         && !close_route
+        && !facts_route
         && !goals_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
@@ -2605,7 +2613,7 @@ async fn handle(
             },
         );
     }
-    if remember_route || forget_route || close_route {
+    if remember_route || forget_route || close_route || facts_route {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
@@ -2636,14 +2644,52 @@ async fn handle(
                 (&org, i),
                 &key,
                 &scope.to_string(),
-                match (forget_route, close_route) {
-                    (true, _) => "/forget",
-                    (_, true) => "/close",
+                match (forget_route, close_route, facts_route) {
+                    (true, _, _) => "/forget",
+                    (_, true, _) => "/close",
+                    (_, _, true) => "/facts",
                     _ => "/remember",
                 },
                 true,
             );
             count_key_use(&state, &via, &org).await;
+        }
+        // These read what they write about (the fact, the cited text): an ingest key, which writes only,
+        // may not use them, or their answers would tell it about text it may not read.
+        if (close_route || facts_route) && !via.may_read() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{} only writes: it is an ingest key", who.user())}),
+            ));
+        }
+        if facts_route {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let store = state.store.read().unwrap().clone();
+            return Ok(match writes {
+                Writes::Scope => match post_facts(&store, &scope, &who, &args).await {
+                    Ok(ids) => reply(
+                        StatusCode::OK,
+                        json!({"committed": ids.len(), "fact_ids": ids}),
+                    ),
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) if m.0.starts_with("no episode") => {
+                            reply(StatusCode::NOT_FOUND, json!({"error": m.0}))
+                        }
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("facts failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "facts failed"}),
+                            )
+                        }
+                    },
+                },
+                _ => reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory is written through a queue: post facts to it there"}),
+                ),
+            });
         }
         if close_route {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -4464,8 +4510,6 @@ fn provenance(who: &Principal, source: &str) -> String {
 /// The tool every `remember_memory` episode's source starts with.
 pub(crate) const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 
-/// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
-/// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories.
 /// `close_memory` and `/close`: end a fact the caller can see, with their reason as the closure's evidence,
 /// remembered as their own episode (signed like `remember_memory`, and readable by `acl`, default everyone
 /// who reads the scope). The fact ends for those who may read the reason. Answers (fact id, episode id).
@@ -4485,9 +4529,17 @@ async fn close(
         Some(w) => query::schema::parse_instant(w).map_err(|e| ToolError(format!("when: {e}")))?,
         None => crate::now_micros(),
     };
+    if end > crate::now_micros() + SKEW {
+        return Err(ToolError("when: a fact can't be ended in the future".into()).into());
+    }
     let Some(fact) = store.fact_seen(scope, who, fact_id).await? else {
         return Err(ToolError(format!("no fact {fact_id} you can read in {scope}")).into());
     };
+    // One end per fact as the caller sees it: a later closure would otherwise replace an earlier one (the
+    // newest a reader can see wins), re-opening a fact someone else ended.
+    if fact.valid_to.is_some() {
+        return Err(ToolError(format!("{fact_id} has already ended")).into());
+    }
     if end <= fact.valid_from {
         return Err(ToolError(format!(
             "a fact ends after it began: {fact_id} holds from {}",
@@ -4511,6 +4563,145 @@ async fn close(
     Ok((fact_id.to_string(), ep.episode_id))
 }
 
+/// Most facts one `/facts` request may carry.
+const MAX_FACTS: usize = 500;
+
+/// How far ahead of this server's clock a caller-given time may be (clock skew), in microseconds.
+const SKEW: i64 = 5 * 60 * 1_000_000;
+
+/// Words that ground nothing: a fact's entity and value must each match a cited text in their other words.
+const STOPWORDS: [&str; 24] = [
+    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "has", "have",
+    "not", "but", "its", "our", "your", "their", "into", "onto", "over", "under", "per", "via",
+];
+
+/// `/facts`: facts extracted outside the engine, about episodes the scope already has.
+/// - Each cites only episodes the caller may read; any other answers as missing, so nothing is learned of it.
+/// - Each carries a quote of at least 12 characters that a cited episode contains, and every content word
+///   of its entity and value occurs in the cited text: a caller can't pin a claim on text that doesn't make it.
+/// - Its `valid_from` lies between the oldest cited episode and now (default now): no fact dated into the
+///   future can outrank every real value, and none can be planted in history before its source.
+///
+/// Readers see a fact only if they may read every episode it cites. Committed together; answers the new ids.
+async fn post_facts(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<Vec<String>> {
+    let rows = args["facts"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            ToolError(
+            "body is {facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]}"
+                .into(),
+        )
+        })?;
+    if rows.len() > MAX_FACTS {
+        return Err(ToolError(format!("at most {MAX_FACTS} facts a request")).into());
+    }
+    let session = store.pin(scope, MAIN).await?;
+    let schema = store.schema(scope, MAIN).await?;
+    // Each cited episode's text, squashed, and its words: read once a request.
+    let mut texts: HashMap<String, (String, std::collections::HashSet<String>)> = HashMap::new();
+    let mut facts = Vec::with_capacity(rows.len());
+    let now = crate::now_micros();
+    for (i, r) in rows.iter().enumerate() {
+        let field = |k: &str| r[k].as_str().unwrap_or_default().trim().to_string();
+        let (entity, predicate, value, quote) = (
+            field("entity"),
+            field("predicate"),
+            field("value"),
+            field("quote"),
+        );
+        if entity.is_empty() || predicate.is_empty() || value.is_empty() {
+            return Err(ToolError(format!(
+                "fact {i}: entity, predicate and value are required"
+            ))
+            .into());
+        }
+        let cited: Vec<String> = r["source_episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().map(String::from))
+            .collect();
+        if cited.is_empty() {
+            return Err(ToolError(format!(
+                "fact {i}: source_episodes names the episodes it comes from"
+            ))
+            .into());
+        }
+        for id in &cited {
+            if !texts.contains_key(id) {
+                let Some(b) = session.episode_body(store, who, id).await? else {
+                    return Err(
+                        ToolError(format!("no episode {id} you can read in {scope}")).into(),
+                    );
+                };
+                let text = crate::extract::squash(&String::from_utf8_lossy(&b));
+                let words = text.split(' ').map(String::from).collect();
+                texts.insert(id.clone(), (text, words));
+            }
+        }
+        let needle = crate::extract::squash(&quote);
+        if needle.len() < 12 || !cited.iter().any(|id| texts[id].0.contains(&needle)) {
+            return Err(ToolError(format!(
+                "fact {i}: quote must be at least 12 characters of a cited episode's text"
+            ))
+            .into());
+        }
+        let grounded = |s: &str| {
+            let content: Vec<String> = crate::extract::squash(s)
+                .split(' ')
+                .filter(|w| !w.is_empty() && !STOPWORDS.contains(w))
+                .map(String::from)
+                .collect();
+            !content.is_empty()
+                && content
+                    .iter()
+                    .all(|w| cited.iter().any(|id| texts[id].1.contains(w)))
+        };
+        if !grounded(&entity) || !grounded(&value) {
+            return Err(ToolError(format!(
+                "fact {i}: every word of the entity and the value must occur in a cited episode's text"
+            ))
+            .into());
+        }
+        let valid_from = match &r["valid_from"] {
+            Value::Null => now,
+            Value::Number(n) => n
+                .as_i64()
+                .ok_or_else(|| ToolError(format!("fact {i}: valid_from")))?,
+            Value::String(t) => query::schema::parse_instant(t)
+                .map_err(|e| ToolError(format!("fact {i}: valid_from: {e}")))?,
+            _ => return Err(ToolError(format!("fact {i}: valid_from is µs or a date")).into()),
+        };
+        let times = store.episode_times(scope, &cited).await?;
+        let oldest = times.values().copied().min().unwrap_or(now);
+        if valid_from > now + SKEW || valid_from < oldest {
+            return Err(ToolError(format!(
+                "fact {i}: valid_from must lie between its oldest cited episode and now"
+            ))
+            .into());
+        }
+        let mut f = crate::Fact::new(&entity, &predicate, &value);
+        f.source_episodes = cited;
+        f.quote = Some(quote.chars().take(300).collect());
+        f.valid_from = valid_from;
+        if let Some(s) = &schema {
+            s.normalize(&mut f.clone())
+                .map_err(|e| ToolError(format!("fact {i}: {e:#}")))?;
+        }
+        facts.push(f);
+    }
+    store.commit(scope, who.user(), &[], &facts).await?;
+    Ok(facts.into_iter().map(|f| f.fact_id).collect())
+}
+
+/// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
+/// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories.
 async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str) -> Result<String> {
     if episode_id.trim().is_empty() {
         return Err(ToolError("episode_id is required".into()).into());
