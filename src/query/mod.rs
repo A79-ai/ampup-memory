@@ -660,7 +660,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         store,
         session,
         who,
-        schema: session.schema(),
+        schema: crate::goal::served_schema(session, store, who).await?,
         now: q.now,
         files: Default::default(),
     };
@@ -707,7 +707,12 @@ pub async fn run_json(
     who: &Principal,
     v: &Value,
 ) -> Result<Value> {
-    let v = expand_metric(v, session.schema().as_deref())?;
+    let v = expand_metric(
+        v,
+        crate::goal::served_schema(session, store, who)
+            .await?
+            .as_deref(),
+    )?;
     // A cursor carries what its first page read: a later page reads that again, whatever landed since.
     // The first page pins what it reads the same way, so its cursor names exactly that.
     let pin = match cursor_pin(&v)? {

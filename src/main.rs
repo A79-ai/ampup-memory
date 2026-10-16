@@ -98,6 +98,9 @@ enum Cmd {
         /// Refuse unless every scope it writes to (every scope of --workspace) is empty
         #[arg(long)]
         fresh: bool,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// Answer a corpus's gold questions through the fact-key API
     Eval {
@@ -390,7 +393,7 @@ enum IndexCmd {
     Drop { scope: String, dir: String },
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum GoalCmd {
     /// Check a goal file without a catalog: against a schema (a built-in name or a JSON file), or an
     /// untyped scope; prints what its slice adds and the schema its writer would extract with
@@ -405,6 +408,9 @@ enum GoalCmd {
         file: String,
         #[arg(long, default_value = memstore::MAIN)]
         branch: String,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// The active goals (with --all, every goal), newest version of each
     List {
@@ -820,6 +826,42 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return extract(&store, scope, branch, *limit, *dry_run).await;
+        }
+        Cmd::Load {
+            dir: corpus_dir,
+            episodes_per_commit,
+            only,
+            workspace,
+            branch,
+            fresh,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            if let Some(ws) = &workspace {
+                memstore::workspace::get(&store, ws).await?;
+            }
+            println!(
+                "{}",
+                corpus::load_into(
+                    &store,
+                    corpus_dir,
+                    *episodes_per_commit,
+                    only.as_deref(),
+                    workspace.as_deref(),
+                    branch,
+                    *fresh
+                )
+                .await?
+            );
+            return Ok(());
+        }
+        Cmd::Goal(
+            g @ GoalCmd::Set {
+                local: Some(dir), ..
+            },
+        ) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return goal(&store, g.clone()).await;
         }
         Cmd::QaLog {
             scope,
@@ -1259,6 +1301,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             workspace,
             branch,
             fresh,
+            local: _,
         } => {
             if let Some(ws) = &workspace {
                 memstore::workspace::get(&store, ws).await?;
@@ -1472,6 +1515,7 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             scope,
             file,
             branch,
+            local: _,
         } => {
             let s = goal::set(
                 store,
