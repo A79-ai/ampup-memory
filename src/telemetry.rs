@@ -58,12 +58,23 @@ struct DeploymentIdSchema(#[schemars(regex(pattern = r"^[a-z0-9-]{1,64}$"))] Str
 impl DeploymentId {
     pub const UNENROLLED: &str = "unenrolled";
 
-    /// `MEMSTORE_DEPLOYMENT_ID`, or `unenrolled`.
+    /// The id in `MEMSTORE_DEPLOYMENT_CREDENTIAL` (what `memstore deployment enroll` wrote), else
+    /// `MEMSTORE_DEPLOYMENT_ID`, else `unenrolled`. Both set: they must agree.
     pub fn from_env() -> anyhow::Result<Self> {
-        match std::env::var("MEMSTORE_DEPLOYMENT_ID") {
-            Ok(v) => Self::try_from(v),
-            Err(_) => Ok(Self(Self::UNENROLLED.into())),
-        }
+        let named = std::env::var("MEMSTORE_DEPLOYMENT_ID")
+            .ok()
+            .map(Self::try_from)
+            .transpose()?;
+        let Ok(path) = std::env::var("MEMSTORE_DEPLOYMENT_CREDENTIAL") else {
+            return Ok(named.unwrap_or_else(|| Self(Self::UNENROLLED.into())));
+        };
+        let enrolled = crate::deployment::Credential::load(path.as_ref())?.deployment;
+        anyhow::ensure!(
+            named.is_none_or(|n| n == enrolled),
+            "MEMSTORE_DEPLOYMENT_ID isn't the id enrolled in MEMSTORE_DEPLOYMENT_CREDENTIAL ({})",
+            enrolled.0
+        );
+        Ok(enrolled)
     }
 }
 

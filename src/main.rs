@@ -120,6 +120,9 @@ enum Cmd {
     /// What a deployment may send its control plane (the telemetry contract)
     #[command(subcommand)]
     Telemetry(TelemetryCmd),
+    /// This install's identity with its control plane: enroll, rotate its key, check it
+    #[command(subcommand)]
+    Deployment(DeploymentCmd),
     /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
     #[command(subcommand)]
     Goal(GoalCmd),
@@ -246,6 +249,29 @@ enum SchemaCmd {
     /// Check a schema (a built-in name or a JSON file) without a catalog; prints its summary
     Check { schema: String },
 }
+
+#[derive(Subcommand)]
+enum DeploymentCmd {
+    /// Trade a one-time enrollment token for this install's id; the new private key stays here
+    Enroll {
+        control_plane: String,
+        token: String,
+        /// Where to keep the credential (MEMSTORE_DEPLOYMENT_CREDENTIAL, else ~/.memstore/deployment.json)
+        #[arg(long)]
+        credential: Option<PathBuf>,
+    },
+    /// Replace the key, registering the new one with a request the old one signs
+    Rotate {
+        #[arg(long)]
+        credential: Option<PathBuf>,
+    },
+    /// Ask the control plane who this install is (a signed request)
+    Whoami {
+        #[arg(long)]
+        credential: Option<PathBuf>,
+    },
+}
+
 
 #[derive(Subcommand)]
 enum TelemetryCmd {
@@ -612,6 +638,37 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::Deployment(d) => {
+            use memstore::deployment::{self, Credential};
+            let path = |c: &Option<PathBuf>| c.clone().unwrap_or_else(Credential::default_path);
+            match d {
+                DeploymentCmd::Enroll {
+                    control_plane,
+                    token,
+                    credential,
+                } => {
+                    let p = path(credential);
+                    let c = deployment::enroll(control_plane, token, &p).await?;
+                    println!(
+                        "enrolled as {} (credential in {})",
+                        String::from(c.deployment),
+                        p.display()
+                    );
+                }
+                DeploymentCmd::Rotate { credential } => {
+                    deployment::rotate(&path(credential)).await?;
+                    println!("rotated");
+                }
+                DeploymentCmd::Whoami { credential } => {
+                    let c = Credential::load(&path(credential))?;
+                    let (status, body) =
+                        c.call("GET", "/v1/whoami", &serde_json::json!({})).await?;
+                    anyhow::ensure!(status == 200, "refused ({status}): {}", body["error"]);
+                    println!("{}", body["deployment"].as_str().unwrap_or_default());
+                }
+            }
+            return Ok(());
+        }
         Cmd::Telemetry(TelemetryCmd::Check { file }) => {
             let text = if file == "-" {
                 std::io::read_to_string(std::io::stdin())?
@@ -912,7 +969,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Schema(SchemaCmd::List)
         | Cmd::Schema(SchemaCmd::Check { .. })
         | Cmd::EpisodeType(_)
-        | Cmd::Telemetry(_) => {
+        | Cmd::Telemetry(_)
+        | Cmd::Deployment(_) => {
             unreachable!("handled before the catalog")
         }
     }
