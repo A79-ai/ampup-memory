@@ -28,6 +28,139 @@ fn secret(var: &str) -> Option<String> {
 }
 
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
+    if env("MEMSTORE_PLATFORM")? == "local" {
+        return open_from_env().await;
+    }
+    Ok(Arc::new(Fresh {
+        held: tokio::sync::Mutex::new((open_from_env().await?, std::time::Instant::now())),
+    }))
+}
+
+/// How long an opened catalog is used before it is opened again: its credentials (the REST catalog's OAuth
+/// token, vended storage credentials, a gcloud token) last about an hour.
+const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
+/// The environment's catalog, opened again once [`FRESH_FOR`] has passed, so a command that runs longer than
+/// its tokens last still commits (a run on OpenRouter's Batch API waits for its batch, often over an hour).
+/// `serve` replaces its whole store on a timer as well.
+#[derive(Debug)]
+struct Fresh {
+    held: tokio::sync::Mutex<(Arc<dyn Catalog>, std::time::Instant)>,
+}
+
+impl Fresh {
+    async fn get(&self) -> iceberg::Result<Arc<dyn Catalog>> {
+        let mut held = self.held.lock().await;
+        if held.1.elapsed() >= fresh_for() {
+            let c = open_from_env().await.map_err(|e| {
+                iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    format!("opening the catalog again for fresh credentials: {e:#}"),
+                )
+            })?;
+            *held = (c, std::time::Instant::now());
+        }
+        Ok(held.0.clone())
+    }
+}
+
+/// [`FRESH_FOR`], or `MEMSTORE_CATALOG_FRESH_SECS`.
+fn fresh_for() -> std::time::Duration {
+    std::env::var("MEMSTORE_CATALOG_FRESH_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(FRESH_FOR, std::time::Duration::from_secs)
+}
+
+#[async_trait::async_trait]
+impl Catalog for Fresh {
+    async fn list_namespaces(
+        &self,
+        parent: Option<&iceberg::NamespaceIdent>,
+    ) -> iceberg::Result<Vec<iceberg::NamespaceIdent>> {
+        self.get().await?.list_namespaces(parent).await
+    }
+    async fn create_namespace(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.get().await?.create_namespace(ns, props).await
+    }
+    async fn get_namespace(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.get().await?.get_namespace(ns).await
+    }
+    async fn namespace_exists(&self, ns: &iceberg::NamespaceIdent) -> iceberg::Result<bool> {
+        self.get().await?.namespace_exists(ns).await
+    }
+    async fn update_namespace(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+        props: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.get().await?.update_namespace(ns, props).await
+    }
+    async fn drop_namespace(&self, ns: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
+        self.get().await?.drop_namespace(ns).await
+    }
+    async fn list_tables(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+    ) -> iceberg::Result<Vec<iceberg::TableIdent>> {
+        self.get().await?.list_tables(ns).await
+    }
+    async fn create_table(
+        &self,
+        ns: &iceberg::NamespaceIdent,
+        creation: iceberg::TableCreation,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.get().await?.create_table(ns, creation).await
+    }
+    async fn load_table(
+        &self,
+        ident: &iceberg::TableIdent,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.get().await?.load_table(ident).await
+    }
+    async fn drop_table(&self, ident: &iceberg::TableIdent) -> iceberg::Result<()> {
+        self.get().await?.drop_table(ident).await
+    }
+    async fn purge_table(&self, ident: &iceberg::TableIdent) -> iceberg::Result<()> {
+        self.get().await?.purge_table(ident).await
+    }
+    async fn table_exists(&self, ident: &iceberg::TableIdent) -> iceberg::Result<bool> {
+        self.get().await?.table_exists(ident).await
+    }
+    async fn rename_table(
+        &self,
+        src: &iceberg::TableIdent,
+        dest: &iceberg::TableIdent,
+    ) -> iceberg::Result<()> {
+        self.get().await?.rename_table(src, dest).await
+    }
+    async fn register_table(
+        &self,
+        ident: &iceberg::TableIdent,
+        metadata_location: String,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.get()
+            .await?
+            .register_table(ident, metadata_location)
+            .await
+    }
+    async fn update_table(
+        &self,
+        commit: iceberg::TableCommit,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.get().await?.update_table(commit).await
+    }
+}
+
+/// The catalog `MEMSTORE_PLATFORM` names, opened now.
+async fn open_from_env() -> Result<Arc<dyn Catalog>> {
     let platform = env("MEMSTORE_PLATFORM")?;
     if platform == "local" {
         // The local catalog lives in this process's memory: a new one would know none of the tables
