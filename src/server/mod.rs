@@ -4070,7 +4070,7 @@ async fn directory_change(
 fn renew_store(state: &State) {
     let fresh = {
         let current = state.store.read().unwrap().clone();
-        Arc::new(Store::new(current.catalog.clone()).sharing_directory(&current))
+        Arc::new(Store::new(current.catalog()).sharing_directory(&current))
     };
     *state.store.write().unwrap() = fresh;
 }
