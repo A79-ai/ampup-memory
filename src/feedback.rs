@@ -153,9 +153,7 @@ pub async fn tallies(
         for i in 0..b.num_rows() {
             if !wanted.contains_key(fact[i].as_str())
                 || !vis.committed.contains(&commit[i])
-                || split_list(&episodes[i])
-                    .iter()
-                    .any(|e| vis.is_retracted(e) || !vis.acls.contains_key(e))
+                || split_list(&episodes[i]).iter().any(|e| vis.is_gone(e))
             {
                 continue;
             }
