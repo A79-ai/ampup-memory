@@ -422,6 +422,7 @@ impl Extractor {
         ep: &Episode,
         facts: Vec<Fact>,
         refused: usize,
+        engine: &std::collections::HashSet<String>,
     ) -> Result<Read> {
         let mut out = Read {
             refused,
@@ -452,7 +453,12 @@ impl Extractor {
         // re-states its old owner, who mustn't come back after a newer one ended them.
         let mut ask: Vec<(Fact, Vec<Fact>)> = vec![];
         for (f, mut k) in facts.into_iter().zip(known) {
-            if k.iter().any(|k| squash(&k.value) == squash(&f.value)) {
+            // An ended fact counts only if the engine extracted it: a value someone posted and closed must
+            // not keep a later text that states it from being remembered.
+            if k.iter().any(|k| {
+                squash(&k.value) == squash(&f.value)
+                    && (k.valid_to.is_none() || engine.contains(&k.fact_id))
+            }) {
                 out.repeats += 1;
                 continue;
             }
@@ -659,6 +665,14 @@ async fn run_with(
     let id = ex.id();
     let actor = format!("extract:{id}");
     let schema = store.schema(scope, MAIN).await?;
+    // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.
+    let mut engine: std::collections::HashSet<String> = store
+        .fact_authors(scope)
+        .await?
+        .into_iter()
+        .filter(|(_, a)| a.starts_with("extract:"))
+        .map(|(f, _)| f)
+        .collect();
     let mut done = Run::default();
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
@@ -739,9 +753,10 @@ async fn run_with(
         }
         let last = waves.len() - 1;
         for (i, wave) in waves.into_iter().enumerate() {
+            let known = &engine;
             let results: Vec<(Episode, Result<Read>)> = futures::stream::iter(wave)
                 .map(|(ep, facts, refused)| async move {
-                    let r = ex.reconcile(store, scope, &ep, facts, refused).await;
+                    let r = ex.reconcile(store, scope, &ep, facts, refused, known).await;
                     (ep, r)
                 })
                 .buffer_unordered(PARALLEL)
@@ -798,6 +813,7 @@ async fn run_with(
                     store
                         .commit_extracted(scope, &actor, &facts, &read, &closures)
                         .await?;
+                    engine.extend(facts.iter().map(|f| f.fact_id.clone()));
                 }
                 done.episodes += n;
                 done.facts += facts.len();

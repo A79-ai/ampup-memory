@@ -3769,6 +3769,42 @@ impl Store {
             .map(|(_, f)| vis.annotate(f, who)))
     }
 
+    /// Who wrote each committed fact of `scope` on main: the actor of the commit that added it (`extract:<model>`
+    /// for the engine's extraction, the caller for `/facts`, an import's name for an import).
+    pub async fn fact_authors(&self, scope: &Scope) -> Result<HashMap<String, String>> {
+        let ns = scope.namespace();
+        let (snap, vis, facts) = tokio::try_join!(
+            self.ledger_now(),
+            self.visibility(scope, MAIN),
+            self.rows(&ns, FACTS)
+        )?;
+        let mut actor_of: HashMap<String, String> = HashMap::new();
+        for b in snap.rows.iter() {
+            let (commit, actor, sc) = (
+                strings(b, "commit_id"),
+                strings(b, "actor"),
+                strings(b, "scope"),
+            );
+            for i in 0..b.num_rows() {
+                if sc[i] == ns {
+                    actor_of.insert(commit[i].clone(), actor[i].clone());
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        for b in facts.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "fact_id"));
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i])
+                    && let Some(a) = actor_of.get(&commit[i])
+                {
+                    out.insert(id[i].clone(), a.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Episodes whose committed rows come from more than one source, each with its rows (source, ACL,
     /// recorded at), oldest first. Before remembered notes hashed their author into the id, the same text
     /// remembered by someone else (or already in memory from elsewhere) became a new row of the same
