@@ -3413,15 +3413,18 @@ impl Store {
         let heads = pinned.map(|(_, h)| h.to_vec());
         let vis = tokio::task::spawn_blocking(move || {
             let ledger = Ledger::from_batches(&ledger.rows, &ns);
+            let pinned_read = heads.is_some();
             let committed = match &heads {
                 None => ledger.visible(&branch),
                 Some(h) => ledger.reachable(h),
             };
             let mut heads = heads.unwrap_or_else(|| ledger.heads(&branch));
             heads.sort();
-            // A delete at the source is made on main and holds on every branch: a branch made before it
-            // must not keep what was deleted.
-            let on_main = match branch == MAIN {
+            // Who may read what is main's current word, whatever is pinned: a delete at the source, an ACL
+            // narrowed, a memory forgotten are made on main and hold on every branch and every pinned
+            // read. A branch made before them, or a `/query` cursor minted (or replayed, or forged) from
+            // older heads, must not read through them.
+            let on_main = match branch == MAIN && !pinned_read {
                 true => None,
                 false => Some(ledger.visible(MAIN)),
             };
@@ -3433,7 +3436,17 @@ impl Store {
             let retention = newest_retention(&retention, &deleted)?;
             let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
             retracted.extend(aged);
-            let mut acls = Self::episode_acls(&episodes.rows, &committed);
+            // Each episode this view holds, under its newest ACL here or on main.
+            let mut acls = match &on_main {
+                None => Self::episode_acls(&episodes.rows, &committed),
+                Some(main) => {
+                    let held = Self::episode_acls(&episodes.rows, &committed);
+                    let governing: HashSet<String> = committed.union(main).cloned().collect();
+                    let mut now = Self::episode_acls(&episodes.rows, &governing);
+                    now.retain(|e, _| held.contains_key(e));
+                    now
+                }
+            };
             acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
