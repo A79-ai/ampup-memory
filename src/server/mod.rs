@@ -3837,6 +3837,7 @@ async fn search_rows(
                 valid_at,
                 snippet_chars,
                 page,
+                false,
             )
             .await?;
             match page {
@@ -3870,6 +3871,7 @@ async fn facts(
     valid_at: Option<i64>,
     snippet_chars: usize,
     page: &Value,
+    explain: bool,
 ) -> Result<(Vec<Value>, Option<String>)> {
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) that reads what its first page read.
     let fingerprint = {
@@ -3948,6 +3950,14 @@ async fn facts(
             "source_episodes": h.fact.source_episodes, "quote": h.fact.quote, "score": h.score,
             "written_by": h.written_by,
         });
+        if explain {
+            // Why it ranked here: the keyword score and how many of the query's words it shares, its distance in
+            // meaning, the recency scale, and whether it came from the not-yet-indexed tail.
+            v["explain"] = json!({
+                "bm25": h.bm25, "terms_matched": h.terms_matched, "distance": h.distance,
+                "recency": h.recency, "from_tail": h.from_tail, "score": h.score,
+            });
+        }
         if snippet_chars > 0
             && let Some(src) = h.fact.source_episodes.first()
         {
@@ -4124,7 +4134,8 @@ async fn mcp(
                         (_, Value::Number(_)) => args["offset"].clone(),
                         _ => Value::Null,
                     };
-                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page)
+                    let explain = args["explain"].as_bool().unwrap_or(false);
+                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page, explain)
                         .await
                         .map(|(hits, next)| {
                             let v = match page {
@@ -4378,6 +4389,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     "k": {"type": "integer", "description": "How many facts (default 10, at most 500)"},
                     "offset": {"type": "integer", "description": "Skip this many of the best matches (a later page); the answer is then {hits, cursor}"},
                     "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
+                    "explain": {"type": "boolean", "description": "Also say why each fact ranked where it did (keyword score, words matched, distance in meaning, recency)"},
                 }, "required": ["query"]},
         }),
         json!({
@@ -4874,7 +4886,18 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     if q.trim().is_empty() {
         return Err(ToolError("question is required".into()).into());
     }
-    let (hits, _) = facts(session, store, who, q, 15, Some(i64::MAX), 0, &Value::Null).await?;
+    let (hits, _) = facts(
+        session,
+        store,
+        who,
+        q,
+        15,
+        Some(i64::MAX),
+        0,
+        &Value::Null,
+        false,
+    )
+    .await?;
     let mut sources = String::new();
     if args["use_sources"].as_bool().unwrap_or(true) {
         let mut seen = Vec::new();
