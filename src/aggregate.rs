@@ -218,7 +218,7 @@ impl Store {
         };
         let now = now_micros();
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("commit_id", col(&|_| id.clone())),

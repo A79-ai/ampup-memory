@@ -482,7 +482,7 @@ impl Store {
     /// summaries.
     pub async fn deployment_episodes(&self) -> Result<u64> {
         let mut n = 0;
-        for ns in self.catalog.list_namespaces(None).await? {
+        for ns in self.catalog().list_namespaces(None).await? {
             let ns = ns.to_url_string();
             if ns.starts_with("memory_") && ns != "memory_system" {
                 n += self.total_rows(&ns, EPISODES).await?;
@@ -596,7 +596,7 @@ impl Store {
         if !self.has_table(&ident).await? {
             return Ok(0);
         }
-        let table = self.catalog.load_table(&ident).await?;
+        let table = self.catalog().load_table(&ident).await?;
         Ok(table
             .metadata()
             .current_snapshot()
@@ -616,7 +616,7 @@ impl Store {
         if !self.has_table(&ident).await? {
             return Ok(vec![]);
         }
-        let table = self.catalog.load_table(&ident).await?;
+        let table = self.catalog().load_table(&ident).await?;
         let mut out = vec![];
         for b in crate::scan_rows(&table, None, None).await? {
             for body in crate::strings(&b, "body") {
@@ -641,7 +641,7 @@ impl Store {
         let table = self.table(&ns, SNAPSHOTS).await?;
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         crate::append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("snapshot_id", s(&snap.id)),

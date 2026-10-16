@@ -30,9 +30,9 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES,
-    RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files,
-    strings, timestamps,
+    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG,
+    QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings,
+    read_files, strings, timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -75,7 +75,7 @@ impl Store {
             ),
         };
         let mut out: Vec<String> = self
-            .catalog
+            .catalog()
             .list_namespaces(None)
             .await?
             .into_iter()
@@ -92,11 +92,11 @@ impl Store {
     pub async fn purge_namespace(&self, ns: &str) -> Result<usize> {
         let ident = NamespaceIdent::new(ns.into());
         let mut tables = 0;
-        if self.catalog.namespace_exists(&ident).await? {
-            for t in self.catalog.list_tables(&ident).await? {
-                let table = match self.catalog.load_table(&t).await {
+        if self.catalog().namespace_exists(&ident).await? {
+            for t in self.catalog().list_tables(&ident).await? {
+                let table = match self.catalog().load_table(&t).await {
                     Ok(t) => t,
-                    Err(_) if !self.catalog.table_exists(&t).await? => continue,
+                    Err(_) if !self.catalog().table_exists(&t).await? => continue,
                     Err(e) => return Err(e).with_context(|| format!("load {ns}.{}", t.name())),
                 };
                 let io = table.file_io().clone();
@@ -111,7 +111,7 @@ impl Store {
                         .await
                         .with_context(|| format!("delete {loc}/{dir}"))?;
                 }
-                self.catalog
+                self.catalog()
                     .purge_table(&t)
                     .await
                     .with_context(|| format!("purge {ns}.{}", t.name()))?;
@@ -121,7 +121,7 @@ impl Store {
                 self.forget_cached(ns, t.name());
                 tables += 1;
             }
-            self.catalog
+            self.catalog()
                 .drop_namespace(&ident)
                 .await
                 .with_context(|| format!("drop namespace {ns}"))?;
@@ -181,11 +181,11 @@ impl Store {
     ) -> Result<usize> {
         let nsi = NamespaceIdent::new(ns.into());
         let ident = TableIdent::new(nsi.clone(), name.into());
-        if !self.catalog.namespace_exists(&nsi).await? {
+        if !self.catalog().namespace_exists(&nsi).await? {
             return Ok(0);
         }
         self.recover_rewrite(ns, name).await?;
-        if !self.catalog.table_exists(&ident).await? {
+        if !self.catalog().table_exists(&ident).await? {
             return Ok(0);
         }
         let old = self.table(ns, name).await?;
@@ -199,7 +199,7 @@ impl Store {
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
         let old_ident = TableIdent::new(nsi.clone(), old_name.clone());
-        self.catalog
+        self.catalog()
             .rename_table(&ident, &old_ident)
             .await
             .with_context(|| format!("rename {ns}.{name} aside"))?;
@@ -213,13 +213,13 @@ impl Store {
             .format_version(old.metadata().format_version())
             .build();
         let new = self
-            .catalog
+            .catalog()
             .create_table(&nsi, creation)
             .await
             .with_context(|| format!("create the rewritten {ns}.{name}"))?;
         append_batches(self, &new, &kept).await?;
         // Whatever writers committed to the old table between our read and the rename.
-        let old_now = self.catalog.load_table(&old_ident).await?;
+        let old_now = self.catalog().load_table(&old_ident).await?;
         let now = read_files(&old_now, before.clone()).await?;
         let late: Vec<&Arc<Vec<RecordBatch>>> = now
             .iter()
@@ -228,14 +228,14 @@ impl Store {
             .collect();
         let (late_kept, late_removed) = filter_files(late.into_iter(), keep)?;
         removed += late_removed;
-        let new = self.catalog.load_table(&ident).await?;
+        let new = self.catalog().load_table(&ident).await?;
         append_batches(self, &new, &late_kept).await?;
-        let new = self.catalog.load_table(&ident).await?;
+        let new = self.catalog().load_table(&ident).await?;
         let tx = Transaction::new(&new);
         tx.update_table_properties()
             .remove(REWRITE_PROP.into())
             .apply(tx)?
-            .commit(&*self.catalog)
+            .commit(&*self.catalog())
             .await
             .with_context(|| format!("finish the rewrite of {ns}.{name}"))?;
         self.purge_old(ns, &old_ident).await?;
@@ -251,25 +251,25 @@ impl Store {
         let ident = TableIdent::new(nsi.clone(), name.into());
         let prefix = format!("{name}{OLD_TAG}");
         let olds: Vec<TableIdent> = self
-            .catalog
+            .catalog()
             .list_tables(&nsi)
             .await?
             .into_iter()
             .filter(|t| t.name().starts_with(&prefix))
             .collect();
         for old in olds {
-            if self.catalog.table_exists(&ident).await? {
-                let current = self.catalog.load_table(&ident).await?;
+            if self.catalog().table_exists(&ident).await? {
+                let current = self.catalog().load_table(&ident).await?;
                 let marked = current.metadata().properties().get(REWRITE_PROP);
                 if marked.map(String::as_str) == Some(old.name()) {
                     // Incomplete: its files are its own (the old table's are untouched), so purge it.
-                    self.catalog.purge_table(&ident).await?;
-                    self.catalog.rename_table(&old, &ident).await?;
+                    self.catalog().purge_table(&ident).await?;
+                    self.catalog().rename_table(&old, &ident).await?;
                 } else {
                     self.purge_old(ns, &old).await?;
                 }
             } else {
-                self.catalog.rename_table(&old, &ident).await?;
+                self.catalog().rename_table(&old, &ident).await?;
             }
             self.forget_cached(ns, name);
         }
@@ -290,13 +290,13 @@ impl Store {
         // Whatever the probe left goes (best effort: a catalog that can't purge gets a plain drop).
         let mut left = None;
         for t in [&ident, &aside] {
-            if let Ok(table) = self.catalog.load_table(t).await {
+            if let Ok(table) = self.catalog().load_table(t).await {
                 left.get_or_insert_with(|| {
                     let loc = table.metadata().location().trim_end_matches('/');
                     (table.file_io().clone(), loc.to_string())
                 });
-                if self.catalog.purge_table(t).await.is_err() {
-                    let _ = self.catalog.drop_table(t).await;
+                if self.catalog().purge_table(t).await.is_err() {
+                    let _ = self.catalog().drop_table(t).await;
                 }
             }
         }
@@ -327,13 +327,13 @@ impl Store {
             .await
             .map_err(at("create a table"))?;
         let table = self
-            .catalog
+            .catalog()
             .load_table(ident)
             .await
             .map_err(at("create a table"))?;
         let column: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["probe"]));
         crate::append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![("x", column)],
             crate::OnConflict::Recommit,
@@ -341,7 +341,7 @@ impl Store {
         .await
         .map_err(at("append to a table"))?;
         let table = self
-            .catalog
+            .catalog()
             .load_table(ident)
             .await
             .map_err(at("append to a table"))?;
@@ -359,7 +359,7 @@ impl Store {
             .into_iter()
             .map(|t| t.data_file_path)
             .collect();
-        self.catalog
+        self.catalog()
             .rename_table(ident, aside)
             .await
             .map_err(at("rename a table"))?;
@@ -369,11 +369,11 @@ impl Store {
             .location(table.metadata().location().to_string())
             .format_version(table.metadata().format_version())
             .build();
-        self.catalog
+        self.catalog()
             .create_table(&ident.namespace, creation)
             .await
             .map_err(at("create a table at the location another table holds"))?;
-        self.catalog
+        self.catalog()
             .purge_table(aside)
             .await
             .map_err(at("drop a table with purge"))?;
@@ -403,7 +403,7 @@ impl Store {
     /// Purge a table renamed aside by a rewrite. It shares its location with the new table, so only the
     /// files it references go (`purge_table`), never the location.
     async fn purge_old(&self, ns: &str, old: &TableIdent) -> Result<()> {
-        self.catalog
+        self.catalog()
             .purge_table(old)
             .await
             .with_context(|| format!("purge {ns}.{}", old.name()))
@@ -414,9 +414,18 @@ impl Store {
     /// closures those episodes are evidence for, the episodes' bodies and the namespace's search indexes.
     pub async fn forget_in(&self, ns: &str, user: &str) -> Result<Forgotten> {
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
-        if !self.catalog.table_exists(&ident).await? {
+        if !self.catalog().table_exists(&ident).await? {
             return Ok(Forgotten::default());
         }
+        // What they asked the memory is theirs too.
+        let asked = self
+            .rewrite_table(ns, QA_LOG, &mut |b| {
+                Ok(strings(b, "asker")
+                    .iter()
+                    .map(|a| Some(user_id(a) != user_id(user)))
+                    .collect())
+            })
+            .await?;
         let prefix = format!("{}:{}:", crate::server::REMEMBER_SOURCE, user_id(user));
         let authored = |source: &str| source.to_lowercase().starts_with(&prefix);
         let episodes = self.table(ns, EPISODES).await?;
@@ -434,7 +443,10 @@ impl Store {
             }
         }
         if theirs.is_empty() {
-            return Ok(Forgotten::default());
+            return Ok(Forgotten {
+                answers: asked,
+                ..Default::default()
+            });
         }
         // An id another source shares (an episode written before `remember_memory` ids covered their
         // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
@@ -443,6 +455,7 @@ impl Store {
             .erase_in(ns, &gone, &|_, source| authored(source))
             .await?;
         out.episodes = theirs.len();
+        out.answers += asked;
         Ok(out)
     }
 
@@ -453,7 +466,7 @@ impl Store {
     /// nothing rewritten.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
         let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
-        if !self.catalog.table_exists(&episodes_ident).await? {
+        if !self.catalog().table_exists(&episodes_ident).await? {
             return Ok(Forgotten::default());
         }
         // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
@@ -463,7 +476,7 @@ impl Store {
         // A side table a scope predates holds nothing.
         let read = async |name: &str| -> Result<Vec<RecordBatch>> {
             let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
-            if !self.catalog.table_exists(&ident).await? {
+            if !self.catalog().table_exists(&ident).await? {
                 return Ok(vec![]);
             }
             let files = read_files(&self.table(ns, name).await?, HashMap::new()).await?;
@@ -543,6 +556,25 @@ impl Store {
                 .collect())
         })
         .await?;
+        // A logged answer cited facts of its episodes: it goes with them, as does one citing an episode no
+        // longer stored at all (logged while an earlier erasure ran).
+        let stored: HashSet<String> = read_files(&episodes, HashMap::new())
+            .await?
+            .values()
+            .flat_map(|v| v.iter())
+            .flat_map(|b| strings(b, "episode_id"))
+            .collect();
+        out.answers = self
+            .rewrite_table(ns, QA_LOG, &mut |b| {
+                Ok(strings(b, "episodes")
+                    .iter()
+                    .map(|eps| {
+                        let mut cited = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
+                        Some(!cited.any(|e| gone.contains(e) || !stored.contains(e)))
+                    })
+                    .collect())
+            })
+            .await?;
         for id in gone {
             let path = body_path(&episodes, id);
             let io = episodes.file_io();
@@ -602,7 +634,13 @@ async fn append_batches(
         .zip(all.columns())
         .map(|(f, c)| (f.name().as_str(), c.clone()))
         .collect();
-    crate::append(&*store.catalog, table, columns, crate::OnConflict::Recommit).await
+    crate::append(
+        &*store.catalog(),
+        table,
+        columns,
+        crate::OnConflict::Recommit,
+    )
+    .await
 }
 
 /// Purge every namespace of `org` (its own and its teams') with its search indexes: (namespaces,
@@ -881,7 +919,7 @@ pub async fn export_org(
     for (name, scope) in scopes {
         let ns = scope.namespace();
         let facts_ident = TableIdent::new(NamespaceIdent::new(ns.clone()), FACTS.into());
-        if !store.catalog.table_exists(&facts_ident).await? {
+        if !store.catalog().table_exists(&facts_ident).await? {
             continue;
         }
         let vis = store.visibility(&scope, MAIN).await?;

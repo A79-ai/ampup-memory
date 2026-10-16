@@ -309,7 +309,7 @@ impl Store {
     /// `__`, so each namespace names one scope.
     pub async fn scopes(&self) -> Result<Vec<Scope>> {
         let mut out: Vec<Scope> = self
-            .catalog
+            .catalog()
             .list_namespaces(None)
             .await?
             .into_iter()

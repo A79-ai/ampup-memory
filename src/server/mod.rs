@@ -2440,6 +2440,13 @@ async fn handle(
             json!({"error": "POST {subject} to /brief"}),
         ));
     }
+    let log_route = !internal && path == "/log_answer";
+    if log_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {question, cited: [fact ids], goal?, answer?, rating?} to /log_answer"}),
+        ));
+    }
     let facts_route = !internal && path == "/facts";
     if facts_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2488,6 +2495,7 @@ async fn handle(
         && !facts_route
         && !goals_route
         && !brief_route
+        && !log_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -3199,6 +3207,39 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if log_route {
+        let who = who.expect("public port");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_read() || writes != Writes::Scope || !view.is_main() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("answers to {scope} aren't logged here: log them where its memory is read and written, on main")}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        return Ok(
+            match crate::qa_log::log(&store, &scope, &who, &args).await {
+                Ok(id) => reply(StatusCode::OK, json!({"answer_id": id})),
+                Err(e) => match e.downcast_ref::<crate::qa_log::Refused>() {
+                    Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+                    None => {
+                        eprintln!("log_answer failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "log_answer failed"}),
+                        )
+                    }
+                },
+            },
+        );
     }
     if brief_route {
         let who = who.expect("public port");
@@ -4070,7 +4111,7 @@ async fn directory_change(
 fn renew_store(state: &State) {
     let fresh = {
         let current = state.store.read().unwrap().clone();
-        Arc::new(Store::new(current.catalog.clone()).sharing_directory(&current))
+        Arc::new(Store::new(current.catalog()).sharing_directory(&current))
     };
     *state.store.write().unwrap() = fresh;
 }
@@ -4619,6 +4660,10 @@ async fn mcp(
                 if goals.iter().any(|g| g.goal.aggregates.is_some()) {
                     tools.as_array_mut().unwrap().push(brief_tool());
                 }
+                // Logging answers, where this memory is written (any reader may log).
+                if writes == Writes::Scope {
+                    tools.as_array_mut().unwrap().push(log_answer_tool());
+                }
             }
             // An ingest key calls nothing but remember_memory.
             if may_read && may_write && writes == Writes::Scope {
@@ -4731,6 +4776,15 @@ async fn mcp(
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
+                "log_answer" if writes == Writes::Scope => {
+                    crate::qa_log::log(&store, scope, who, args)
+                        .await
+                        .map(|id| json!({"answer_id": id}).to_string())
+                        .map_err(|e| match e.downcast_ref::<crate::qa_log::Refused>() {
+                            Some(r) => ToolError(r.to_string()).into(),
+                            None => e,
+                        })
+                }
                 "get_brief" => {
                     let subject = args["subject"].as_str().unwrap_or_default();
                     if !subject.contains(':') {
@@ -5044,6 +5098,25 @@ fn brief_tool() -> Value {
         "description": "Where a subject (a deal) stands, in one read: each element of the goal's methodology with             its score and the facts behind it, the gaps, the open and closed items (commitments, objections) with             what was said about them, and the subject's current facts, each citing the moment it comes from. Use             it first to prep a call or answer how a deal is going; search or query for anything it leaves out.",
         "inputSchema": {"type": "object", "required": ["subject"], "properties": {
             "subject": {"type": "string", "description": "The subject's id, such as deal:hs-1234567890"},
+        }},
+    })
+}
+
+/// The `log_answer` tool, offered where the memory is written.
+fn log_answer_tool() -> Value {
+    json!({
+        "name": "log_answer",
+        "description": "After answering from this memory, record the question and the fact ids the final answer \
+            cited (only facts you read here), and optionally the goal it was for, the answer and a rating. This is \
+            how the memory learns which questions it serves. Answers with the answer_id; to rate it later, call \
+            again with answer_id and rating.",
+        "inputSchema": {"type": "object", "properties": {
+            "question": {"type": "string"},
+            "cited": {"type": "array", "items": {"type": "string"}, "description": "Fact ids the answer cited"},
+            "goal": {"type": "string", "description": "The goal id the question was for, if any"},
+            "answer": {"type": "string"},
+            "rating": {"type": "string", "enum": ["helpful", "not_helpful"]},
+            "answer_id": {"type": "string", "description": "Rate an answer you logged before"},
         }},
     })
 }
