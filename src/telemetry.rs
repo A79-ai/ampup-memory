@@ -332,8 +332,48 @@ impl Outbox {
         Ok(self.spooled()?.len())
     }
 
-    /// Send the spool, oldest first, in batches; the number sent. A batch the control plane refuses
-    /// as malformed (400) is dropped (sending it again can't help), anything else stops the round.
+    /// Send `batch`; the number the control plane took. A batch refused as malformed (400) is sent again
+    /// one by one, so only the payloads it refuses are dropped; any other answer is an error, and
+    /// nothing is dropped.
+    async fn send(
+        &self,
+        cred: &crate::deployment::Credential,
+        batch: &[Envelope],
+    ) -> anyhow::Result<usize> {
+        let post = |b: &[Envelope]| {
+            let v = serde_json::to_value(b);
+            async move { cred.call("POST", "/v1/telemetry", &v?).await }
+        };
+        let (status, body) = post(batch).await?;
+        match status {
+            200 => return Ok(batch.len()),
+            400 if batch.len() > 1 => {}
+            400 => {
+                eprintln!(
+                    "telemetry: the control plane refused a payload ({}); dropped",
+                    body["error"]
+                );
+                return Ok(0);
+            }
+            _ => anyhow::bail!("control plane answered {status}: {}", body["error"]),
+        }
+        let mut took = 0;
+        for e in batch {
+            let (status, body) = post(std::slice::from_ref(e)).await?;
+            match status {
+                200 => took += 1,
+                400 => eprintln!(
+                    "telemetry: the control plane refused a payload ({}); dropped",
+                    body["error"]
+                ),
+                _ => anyhow::bail!("control plane answered {status}: {}", body["error"]),
+            }
+        }
+        Ok(took)
+    }
+
+    /// Send the spool, oldest first, in batches; the number sent. Anything but a payload the control
+    /// plane refuses as malformed stops the round and stays spooled.
     pub async fn flush(&self) -> anyhow::Result<usize> {
         let cred = crate::deployment::Credential::load(&self.credential)?;
         let mut sent = 0;
@@ -343,20 +383,19 @@ impl Outbox {
                 return Ok(sent);
             }
             let n = lines.len().min(100);
-            let batch: Vec<serde_json::Value> = lines[..n]
+            // Only what holds to the contract leaves, whatever the spool file was made to hold.
+            let batch: Vec<Envelope> = lines[..n]
                 .iter()
-                .filter_map(|l| serde_json::from_str(l).ok())
+                .filter_map(|l| match serde_json::from_str(l) {
+                    Ok(e) => Some(e),
+                    Err(err) => {
+                        eprintln!("telemetry: a spooled line outside the contract, dropped: {err}");
+                        None
+                    }
+                })
                 .collect();
-            let (status, body) = cred
-                .call("POST", "/v1/telemetry", &serde_json::Value::Array(batch))
-                .await?;
-            match status {
-                200 => sent += n,
-                400 => eprintln!(
-                    "telemetry: the control plane refused {n} payloads ({}); dropped",
-                    body["error"]
-                ),
-                _ => anyhow::bail!("control plane answered {status}: {}", body["error"]),
+            if !batch.is_empty() {
+                sent += self.send(&cred, &batch).await?;
             }
             // Re-read: a payload recorded while this batch was in flight stays.
             let now = self.spooled()?;

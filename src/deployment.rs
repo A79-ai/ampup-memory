@@ -110,7 +110,7 @@ impl Credential {
     ) -> Result<(u16, serde_json::Value)> {
         let bytes = serde_json::to_vec(body)?;
         let url = format!("{}{path}", checked_url(&self.control_plane)?);
-        let mut req = reqwest::Client::new()
+        let mut req = client()
             .request(method.parse()?, &url)
             .header("content-type", "application/json")
             .body(bytes.clone());
@@ -121,6 +121,15 @@ impl Credential {
         let status = resp.status().as_u16();
         Ok((status, resp.json().await.unwrap_or_default()))
     }
+}
+
+/// Bounded: a control plane that accepts and then stalls can't hang the exporter.
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("an http client")
 }
 
 fn open_private(path: &Path) -> Result<std::fs::File> {
@@ -250,7 +259,7 @@ pub async fn enroll(control_plane: &str, token: &str, out: &Path) -> Result<Cred
     let (secret, public) = new_key();
     let proof = sign_with(&secret, &possession_text("enroll", token))?;
     let url = format!("{control_plane}/v1/enroll");
-    let resp = reqwest::Client::new()
+    let resp = client()
         .post(&url)
         .json(&serde_json::json!({"token": token, "public_key": public, "proof": proof}))
         .send()
