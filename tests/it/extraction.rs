@@ -96,7 +96,9 @@ async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
                         };
                         // The model wraps its JSON in prose, as models do.
                         let content = format!("Here you go:\n```json\n{rows}\n```");
-                        let reply = json!({"choices": [{"message": {"role": "assistant", "content": content}}]});
+                        // Every reply says what it cost, as OpenAI-compatible APIs do.
+                        let reply = json!({"choices": [{"message": {"role": "assistant", "content": content}}],
+                                           "usage": {"prompt_tokens": 1000, "completion_tokens": 50}});
                         Ok::<_, hyper::Error>(
                             Response::builder()
                                 .status(status)
@@ -115,7 +117,8 @@ async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
     port
 }
 
-struct Server(Child);
+/// A `memstore serve`, killed when dropped, and the port its `/metrics` is on.
+struct Server(Child, u16);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -132,6 +135,8 @@ async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
 /// As [`serve`], asking for the model named `model`.
 async fn serve_model(dir: &std::path::Path, port: u16, model_port: u16, model: &str) -> Server {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
+    // A free port of its own: the one after `port` may be anyone's.
+    let metrics = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_memstore"))
         .args(["serve", "--local"])
         .arg(dir)
@@ -148,6 +153,7 @@ async fn serve_model(dir: &std::path::Path, port: u16, model_port: u16, model: &
         )
         .env("MEMSTORE_EXTRACT_MODEL", model)
         .env("MEMSTORE_EXTRACT_SECS", "1")
+        .env("MEMSTORE_METRICS_PORT", metrics.to_string())
         .env_remove("MEMSTORE_EXTRACT_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("MEMSTORE_CALLER_IDENTITY")
@@ -156,7 +162,7 @@ async fn serve_model(dir: &std::path::Path, port: u16, model_port: u16, model: &
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let server = Server(child);
+    let server = Server(child, metrics);
     let up = Instant::now();
     while reqwest::get(format!("http://127.0.0.1:{port}/"))
         .await
@@ -290,6 +296,18 @@ async fn a_remembered_note_becomes_cited_facts_read_once_and_only_as_the_text_sa
     // Each note was read once, and stays read across a restart.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(Model::asked(&model, "Priya owns the billing export"), 1);
+
+    // What it cost, as the model's replies counted it: two answered calls (the failed one isn't billed).
+    let metrics = reqwest::get(format!("http://127.0.0.1:{}/metrics", server.1))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for (direction, want) in [("in", 2000), ("out", 100)] {
+        let line = format!("memstore_model_tokens_total{{direction=\"{direction}\"}} {want}");
+        assert!(metrics.contains(&line), "{line} in:\n{metrics}");
+    }
     drop(server);
     let port = free_port();
     let _server = serve(dir.path(), port, model_port).await;

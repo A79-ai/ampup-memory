@@ -401,6 +401,26 @@ enum GoalCmd {
         #[arg(long, default_value_t = 100_000)]
         limit: usize,
     },
+    /// Read the history a goal's sources name with what its current version offers: episodes no version read
+    /// are read whole, those an earlier version read are asked only what was added since. Newest first,
+    /// resumable; a second run reads nothing. Uses MEMSTORE_EXTRACT; MEMSTORE_EXTRACT_PRICE=<$/M in>,<$/M out>
+    /// turns tokens into dollars
+    Backfill {
+        scope: String,
+        id: String,
+        /// Count the episodes and estimate tokens and dollars; read nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// At most this many episodes this run
+        #[arg(long, default_value_t = 1000)]
+        max_episodes: usize,
+        /// Stop once this many dollars are spent (needs MEMSTORE_EXTRACT_PRICE)
+        #[arg(long)]
+        max_usd: Option<f64>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Close a goal: a new version with status closed, which nothing serves
     Close {
         scope: String,
@@ -577,8 +597,11 @@ async fn aggregate(
         }
         return Ok(());
     }
-    let ex = memstore::extract::Extractor::from_env()?
-        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "set MEMSTORE_EXTRACT (openai, openrouter, anthropic, bedrock, vertex or cortex)"
+        )
+    })?;
     let ex = match std::env::var("MEMSTORE_AGGREGATE_MODEL")
         .ok()
         .filter(|m| !m.is_empty())
@@ -616,8 +639,11 @@ async fn aggregate(
 
 /// `memstore extract`: one run, or with `dry_run` what a run would do.
 async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Result<()> {
-    let ex = memstore::extract::Extractor::from_env()?
-        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "set MEMSTORE_EXTRACT (openai, openrouter, anthropic, bedrock, vertex or cortex)"
+        )
+    })?;
     let scope = Scope::parse(scope)?;
     store.ensure_scope(&scope).await?;
     let r = if dry_run {
@@ -832,6 +858,17 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::Goal(GoalCmd::Check { file, schema }) => {
             return goal_check(file, schema.as_deref());
+        }
+        Cmd::Goal(GoalCmd::Backfill {
+            scope,
+            id,
+            dry_run,
+            max_episodes,
+            max_usd,
+            local: Some(dir),
+        }) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return goal_backfill(&store, scope, id, *dry_run, *max_episodes, *max_usd).await;
         }
         Cmd::EpisodeType(e) => return episode_type(e),
         Cmd::Dataset(d) => return dataset(d).await,
@@ -1261,6 +1298,38 @@ fn goal_check(file: &str, schema: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `memstore goal backfill`: read a goal's history with its current version, within the limits given.
+async fn goal_backfill(
+    store: &Store,
+    scope: &str,
+    id: &str,
+    dry_run: bool,
+    max_episodes: usize,
+    max_usd: Option<f64>,
+) -> Result<()> {
+    let ex = memstore::extract::Extractor::from_env()?
+        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let price = match std::env::var("MEMSTORE_EXTRACT_PRICE") {
+        Ok(p) if !p.trim().is_empty() => {
+            let (i, o) = p.split_once(',').ok_or_else(|| {
+                anyhow::anyhow!("MEMSTORE_EXTRACT_PRICE is <$ per M input>,<$ per M output>")
+            })?;
+            Some((i.trim().parse::<f64>()?, o.trim().parse::<f64>()?))
+        }
+        _ => None,
+    };
+    let opts = memstore::extract::goals::Backfill {
+        dry_run,
+        max_episodes,
+        max_usd,
+        price,
+    };
+    let r =
+        memstore::extract::goals::backfill(store, &Scope::parse(scope)?, &ex, id, &opts).await?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
 async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
     use memstore::goal;
     // Reaching the catalog directly is owning it; goals are readable by everyone who reads the scope.
@@ -1316,7 +1385,7 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             limit,
         } => {
             let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
-                anyhow::anyhow!("no compile model: set MEMSTORE_COMPILE (or MEMSTORE_EXTRACT): openai, openrouter or anthropic")
+                anyhow::anyhow!("no compile model: set MEMSTORE_COMPILE (or MEMSTORE_EXTRACT): openai, openrouter, anthropic, bedrock, vertex or cortex")
             })?;
             let scope_ = Scope::parse(&scope)?;
             let session = store.pin(&scope_, &branch).await?;
@@ -1345,6 +1414,14 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
                 r.unavailable
             );
         }
+        GoalCmd::Backfill {
+            scope,
+            id,
+            dry_run,
+            max_episodes,
+            max_usd,
+            ..
+        } => goal_backfill(store, &scope, &id, dry_run, max_episodes, max_usd).await?,
         GoalCmd::Close { scope, id, branch } => {
             let s = goal::close(store, &Scope::parse(&scope)?, &branch, &actor, &id).await?;
             println!(

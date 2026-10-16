@@ -34,6 +34,8 @@
 
 use std::sync::LazyLock;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -121,6 +123,21 @@ async fn google_token() -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
+/// Tokens the extraction model read (`in`) and wrote (`out`) since the server started, from each reply's
+/// `usage` (extraction and aggregation; not `ask_memory`'s answers, which go through Vertex). Served on
+/// `/metrics` as `memstore_model_tokens_total`.
+pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_model_tokens_total",
+                "Tokens the extraction model read (in) and wrote (out), as each reply counted them",
+            ),
+            &["direction"],
+        )
+        .unwrap()
+    });
+
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -166,6 +183,29 @@ pub struct Extractor {
     url: String,
     auth: Auth,
     model: String,
+    /// Tokens its replies reported using, shared by its clones (not by [`Extractor::with_model`]'s).
+    usage: Arc<Usage>,
+}
+
+/// Tokens a model's replies reported, as its API counts them.
+#[derive(Debug, Default)]
+pub struct Usage {
+    input: std::sync::atomic::AtomicU64,
+    output: std::sync::atomic::AtomicU64,
+}
+
+impl Usage {
+    /// Input and output tokens so far.
+    pub fn tokens(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.input.load(Relaxed), self.output.load(Relaxed))
+    }
+
+    fn add(&self, input: u64, output: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.input.fetch_add(input, Relaxed);
+        self.output.fetch_add(output, Relaxed);
+    }
 }
 
 impl Extractor {
@@ -173,6 +213,7 @@ impl Extractor {
     pub fn with_model(&self, model: &str) -> Self {
         Extractor {
             model: model.to_string(),
+            usage: Arc::default(),
             ..self.clone()
         }
     }
@@ -291,11 +332,17 @@ impl Extractor {
                 .to_string(),
             auth,
             model: var(&format!("{prefix}_MODEL")).unwrap_or_else(|| model.into()),
+            usage: Arc::default(),
         }))
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Tokens its replies have reported so far.
+    pub fn usage(&self) -> (u64, u64) {
+        self.usage.tokens()
     }
 
     /// Who extracted: the model and a hash of the prompt. A new prompt or model reads every episode again.
@@ -371,6 +418,20 @@ impl Extractor {
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?;
+        // What the reply cost, as the API counted it: what a model run costs, and later its credits.
+        let (read, wrote) = match self.api {
+            Api::OpenAi => (
+                &v["usage"]["prompt_tokens"],
+                &v["usage"]["completion_tokens"],
+            ),
+            Api::Anthropic => (&v["usage"]["input_tokens"], &v["usage"]["output_tokens"]),
+            Api::Bedrock => (&v["usage"]["inputTokens"], &v["usage"]["outputTokens"]),
+        };
+        let (read, wrote) = (read.as_u64().unwrap_or(0), wrote.as_u64().unwrap_or(0));
+        MODEL_TOKENS.with_label_values(&["in"]).inc_by(read);
+        MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
+        // And this extractor's own count, for what one run (a backfill) spends.
+        self.usage.add(read, wrote);
         let content = match self.api {
             Api::OpenAi => &v["choices"][0]["message"]["content"],
             Api::Anthropic => &v["content"][0]["text"],
