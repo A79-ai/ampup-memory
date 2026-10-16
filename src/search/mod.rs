@@ -229,15 +229,15 @@ pub fn default_index_base() -> String {
 
 /// The facts index's directory name under the scope's index location.
 pub fn dir_name() -> String {
-    // v7: open/closed parts with the fact's quote, embedding, typed columns (filterable), unit,
-    // citation and time basis, plus a files marker; older layouts are ignored (the next `update`
+    // v8: open/closed parts with the fact's quote, embedding, typed columns (filterable), unit,
+    // citation, time basis and tags, plus a files marker; older layouts are ignored (the next `update`
     // rebuilds the index from the facts table).
     // The default local model keeps the original path, so existing indexes stay valid; any other
     // embedding provider or model gets its own (see `crate::search::embed`).
     format!("{LAYOUT}{}", crate::search::embed::provider().layout_tag())
 }
 
-const LAYOUT: &str = "v7";
+const LAYOUT: &str = "v8";
 
 fn base_uri(base: &str, scope: &Scope) -> String {
     format!(
@@ -493,6 +493,7 @@ fn lance_schema() -> Arc<Schema> {
         Field::new("unit", DataType::Utf8, true),
         Field::new("cite", DataType::Utf8, true),
         Field::new("time_basis", DataType::Utf8, true),
+        Field::new("tags", DataType::Utf8, true),
     ]))
 }
 
@@ -580,6 +581,7 @@ async fn to_lance(
             Arc::new(StringArray::from(crate::optional_strings(b, "unit"))),
             Arc::new(StringArray::from(crate::optional_strings(b, "cite"))),
             Arc::new(StringArray::from(crate::optional_strings(b, "time_basis"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "tags"))),
         ],
     )?)
 }
@@ -1018,6 +1020,8 @@ pub enum Col {
     ValidTo,
     /// The (entity, predicate) key column (see [`Key::Entity`]), BTree-indexed.
     EKey,
+    /// The fact's tags as `,a,b,`: a tag is matched whole with `Contains(Tags, ",tag,")`.
+    Tags,
 }
 
 impl Col {
@@ -1033,6 +1037,7 @@ impl Col {
             Col::ValidFrom => "`valid_from`",
             Col::ValidTo => "`valid_to`",
             Col::EKey => "`ekey`",
+            Col::Tags => "`tags`",
         }
     }
 
@@ -1048,6 +1053,7 @@ impl Col {
             Col::ValidFrom => Some(Lit::Int(f.valid_from)),
             Col::ValidTo => f.valid_to.map(Lit::Int),
             Col::EKey => Some(Lit::Str(Key::Entity(&f.entity, &f.predicate).text())),
+            Col::Tags => crate::tags_column(&f.tags).map(Lit::Str),
         }
     }
 }
@@ -1244,6 +1250,7 @@ const FACT_COLUMNS: &[&str] = &[
     "unit",
     "cite",
     "time_basis",
+    "tags",
 ];
 
 /// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the

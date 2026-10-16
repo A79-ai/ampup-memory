@@ -4393,6 +4393,7 @@ async fn search_rows(
                 snippet_chars,
                 page,
                 false,
+                &[],
             )
             .await?;
             match page {
@@ -4427,11 +4428,12 @@ async fn facts(
     snippet_chars: usize,
     page: &Value,
     explain: bool,
+    tags: &[String],
 ) -> Result<(Vec<Value>, Option<String>)> {
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
-        let h = sha2::Sha256::digest(json!([query, valid_at]).to_string().as_bytes());
+        let h = sha2::Sha256::digest(json!([query, valid_at, tags]).to_string().as_bytes());
         crate::auth::hex(&h)[..16].to_string()
     };
     let (offset, pin) = match page {
@@ -4482,9 +4484,24 @@ async fn facts(
         as_of: Some(valid_at.filter(|&t| t < i64::MAX).unwrap_or(now)),
         diverse: false,
     };
-    let mut found = session
-        .search(store, who, query, offset + k + 1, valid_at, rank)
-        .await?;
+    // Only facts carrying every tag asked for, before ranking.
+    let mut found = match tags {
+        [] => {
+            session
+                .search(store, who, query, offset + k + 1, valid_at, rank)
+                .await?
+        }
+        _ => {
+            let filter = search::Filter::And(
+                tags.iter()
+                    .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
+                    .collect(),
+            );
+            session
+                .search_filtered(store, who, query, offset + k + 1, valid_at, &filter, rank)
+                .await?
+        }
+    };
     let more = found.len() > offset + k;
     let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
     let next = match (more, pin) {
@@ -4505,6 +4522,9 @@ async fn facts(
             "source_episodes": h.fact.source_episodes, "quote": h.fact.quote, "score": h.score,
             "written_by": h.written_by,
         });
+        if !h.fact.tags.is_empty() {
+            v["tags"] = json!(h.fact.tags);
+        }
         for (k, x) in [("unit", &h.fact.unit), ("time_basis", &h.fact.time_basis)] {
             if let Some(x) = x {
                 v[k] = json!(x);
@@ -4715,7 +4735,15 @@ async fn mcp(
                         _ => Value::Null,
                     };
                     let explain = args["explain"].as_bool().unwrap_or(false);
-                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page, explain)
+                    let tags: Vec<String> = args["tags"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t.as_str())
+                        .map(|t| t.trim().to_lowercase())
+                        .filter(|t| crate::valid_tag(t))
+                        .collect();
+                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page, explain, &tags)
                         .await
                         .map(|(hits, next)| {
                             let v = match page {
@@ -4995,6 +5023,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     "offset": {"type": "integer", "description": "Skip this many of the best matches (a later page); the answer is then {hits, cursor}"},
                     "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
                     "explain": {"type": "boolean", "description": "Also say why each fact ranked where it did (keyword score, words matched, distance in meaning, recency)"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Only facts carrying every one of these tags"},
                 }, "required": ["query"]},
         }),
         json!({
@@ -5402,7 +5431,23 @@ async fn post_facts(
             ))
             .into());
         }
+        let tags: Vec<String> = match &r["tags"] {
+            Value::Null => vec![],
+            Value::Array(a) => a
+                .iter()
+                .map(|t| t.as_str().map(|t| t.trim().to_lowercase()))
+                .collect::<Option<Vec<_>>>()
+                .filter(|ts| ts.len() <= crate::MAX_TAGS && ts.iter().all(|t| crate::valid_tag(t)))
+                .ok_or_else(|| {
+                    ToolError(format!(
+                        "fact {i}: tags is a list of at most {} tags, each lower-case letters, digits, _ and -",
+                        crate::MAX_TAGS
+                    ))
+                })?,
+            _ => return Err(ToolError(format!("fact {i}: tags is a list")).into()),
+        };
         let mut f = crate::Fact::new(&entity, &predicate, &value);
+        f.tags = tags;
         f.source_episodes = cited;
         f.quote = Some(quote.chars().take(300).collect());
         f.valid_from = valid_from;
@@ -5614,6 +5659,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         0,
         &Value::Null,
         false,
+        &[],
     )
     .await?;
     let mut sources = String::new();
