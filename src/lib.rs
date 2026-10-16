@@ -446,6 +446,24 @@ pub struct Fact {
     /// How its valid time is known: `stated` (the source gives the date), `as_of_source` (true as
     /// of when the source happened) or `inferred` (resolved from a relative date such as "next week").
     pub time_basis: Option<String>,
+    /// Labels a writer gives the fact (`billing`, `incident`), lower case: what search filters on (`tags`).
+    pub tags: Vec<String>,
+}
+
+/// Most tags one fact carries.
+pub const MAX_TAGS: usize = 10;
+
+/// A tag as stored: lower-case letters, digits, `_` and `-`, at most 32.
+pub fn valid_tag(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 32
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Tags as the `tags` column holds them: `,a,b,` (each wrapped in commas, so a tag matches whole), or none.
+pub(crate) fn tags_column(tags: &[String]) -> Option<String> {
+    (!tags.is_empty()).then(|| format!(",{},", tags.join(",")))
 }
 
 /// A fact's citation as JSON, when it has one.
@@ -2643,6 +2661,7 @@ impl Store {
                 ("unit", opt(|f| f.unit.clone())),
                 ("cite", opt(|f| f.cite.clone())),
                 ("time_basis", opt(|f| f.time_basis.clone())),
+                ("tags", opt(|f| tags_column(&f.tags))),
             ];
             append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, FACTS);
@@ -5294,6 +5313,8 @@ fn facts_schema() -> Result<Schema> {
         ("unit", false, PrimitiveType::String),
         ("cite", false, PrimitiveType::String),
         ("time_basis", false, PrimitiveType::String),
+        // `,a,b,`: see `tags_column`.
+        ("tags", false, PrimitiveType::String),
     ])
 }
 
@@ -5785,6 +5806,7 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
         optional_strings(b, "cite"),
         optional_strings(b, "time_basis"),
     );
+    let tags = optional_strings(b, "tags");
     (0..b.num_rows())
         .map(|i| {
             (
@@ -5806,6 +5828,7 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
                     unit: unit[i].clone(),
                     cite: cite[i].clone(),
                     time_basis: basis[i].clone(),
+                    tags: tags[i].as_deref().map(split_list).unwrap_or_default(),
                 },
             )
         })
@@ -5885,6 +5908,11 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
                 TIME_BASES.join(", ")
             );
         }
+        anyhow::ensure!(
+            f.tags.len() <= MAX_TAGS && f.tags.iter().all(|t| valid_tag(t)),
+            "fact {}: at most {MAX_TAGS} tags, each lower-case letters, digits, _ and - (at most 32)",
+            f.fact_id
+        );
     }
     Ok(())
 }
