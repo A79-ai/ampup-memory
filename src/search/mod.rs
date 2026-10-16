@@ -1300,6 +1300,8 @@ pub struct Hit {
     pub distance: Option<f32>,
     /// Reciprocal-rank fusion of the keyword and vector rankings; hits are ordered by it.
     pub score: f32,
+    /// Who wrote the fact: its commit's actor (`extract:<model>`, a caller, an import).
+    pub written_by: Option<String>,
     /// The scale recency gave the fact's scores before ranking (see [`recency_bias`]).
     pub recency: f32,
     pub from_tail: bool,
@@ -1398,7 +1400,9 @@ pub(crate) async fn search_with(
                 return;
             }
             let mut hits = hits.lock().unwrap();
+            let written_by = vis.actor(commit).map(String::from);
             let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
+                written_by,
                 fact: vis.annotate(fact, who),
                 terms_matched: matched,
                 bm25: 0.0,
