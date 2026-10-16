@@ -365,7 +365,7 @@ enum DatasetCmd {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 enum CheckCmd {
     /// Many writers commit at once: no lost or double commits, one ledger chain
     Concurrent {
@@ -396,6 +396,15 @@ enum CheckCmd {
         writers: usize,
         commits: usize,
         skew_secs: u64,
+    },
+    /// Episodes written by more than one source (the same text remembered twice before PR 53): each one's
+    /// rows, so an operator can re-ACL any that a later copy widened
+    Collisions {
+        #[arg(default_value = "org")]
+        scope: String,
+        /// A `serve --local` directory, instead of the catalog the environment names
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// A write becomes visible to another warm reader within NFR-3's 5 minutes
     Freshness { scope: String, samples: usize },
@@ -457,6 +466,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
             return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
+        }
+        Cmd::Check(
+            c @ CheckCmd::Collisions {
+                local: Some(dir), ..
+            },
+        ) => {
+            let catalog = memstore::platform::local_dir(dir).await?;
+            let store = Store::new(catalog.clone());
+            println!("{}", check(c.clone(), catalog, &store).await?);
+            return Ok(());
         }
         Cmd::Hook { event } => {
             if let Err(e) = memstore::hook::run(event).await {
@@ -1074,6 +1093,22 @@ async fn check(
         } => {
             checks::concurrent_commits(catalog, &Scope::parse(&scope)?, writers, commits, shared)
                 .await?
+        }
+        CheckCmd::Collisions { scope, .. } => {
+            let shared = store.shared_episodes(&Scope::parse(&scope)?).await?;
+            let mut out = format!(
+                "{} episode(s) with rows from more than one source\n",
+                shared.len()
+            );
+            for (id, rows) in shared {
+                out.push_str(&format!("{id}\n"));
+                for (source, acl, at) in rows {
+                    let when = chrono::DateTime::from_timestamp_micros(at)
+                        .map_or(at.to_string(), |t| t.to_rfc3339());
+                    out.push_str(&format!("  {when}\t{source}\t{}\n", acl.join(",")));
+                }
+            }
+            out.trim_end().to_string()
         }
         CheckCmd::Pinning { scope, writes } => {
             checks::snapshot_pinning(store, &Scope::parse(&scope)?, writes).await?

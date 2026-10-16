@@ -3716,6 +3716,48 @@ impl Store {
             .await
     }
 
+    /// Episodes whose committed rows come from more than one source, each with its rows (source, ACL,
+    /// recorded at), oldest first. Before remembered notes hashed their author into the id, the same text
+    /// remembered by someone else (or already in memory from elsewhere) became a new row of the same
+    /// episode, and the newest row's ACL wins: such an episode may now be readable more widely than its
+    /// first writer chose. `memstore check collisions` lists them for an operator to re-ACL.
+    pub async fn shared_episodes(
+        &self,
+        scope: &Scope,
+    ) -> Result<Vec<(String, Vec<(String, Vec<String>, i64)>)>> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, LEDGER);
+        self.invalidate(&ns, EPISODES);
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut rows: BTreeMap<String, Vec<(String, Vec<String>, i64)>> = BTreeMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id, source, acl) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+                strings(b, "acl"),
+            );
+            let at = timestamps(b, "recorded_at");
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i]) {
+                    rows.entry(id[i].clone()).or_default().push((
+                        source[i].clone(),
+                        split_list(&acl[i]),
+                        at[i].unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .filter(|(_, r)| r.iter().any(|x| x.0 != r[0].0))
+            .map(|(id, mut r)| {
+                r.sort_by_key(|x| x.2);
+                (id, r)
+            })
+            .collect())
+    }
+
     /// Forget an episode its author wants gone: its ACL becomes [`FORGOTTEN`], an entry nobody holds, so
     /// no one reads it or the facts that cite it from the next read on (as a source's ACL change does).
     /// Nothing is deleted: the ledger keeps the change and an operator can restore the episode with
