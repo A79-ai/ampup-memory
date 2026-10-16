@@ -391,6 +391,7 @@ pub async fn serve_with(
     }
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
+    metrics.register(Box::new(crate::extract::MODEL_TOKENS.clone()));
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
     let metrics_port = match options.metrics_port {
