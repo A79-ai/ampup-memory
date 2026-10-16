@@ -16,12 +16,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Result;
-use arrow_array::{ArrayRef, StringArray};
+use arrow_array::{ArrayRef, Float64Array, StringArray};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, append, now_micros,
+    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, append, now_micros, optional_f64,
     optional_strings, split_list, strings, timestamps, ts,
 };
 
@@ -60,6 +60,9 @@ pub struct Logged {
     pub episodes: Vec<String>,
     /// When it was first logged (µs).
     pub asked_at: i64,
+    /// A run's reward, -1 to 1, once its outcome is known (`reward_run`), and why.
+    pub reward: Option<f64>,
+    pub reward_reason: Option<String>,
 }
 
 /// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
@@ -171,9 +174,53 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         cited: cited.into_iter().collect(),
         episodes: episodes.into_iter().collect(),
         asked_at: now_micros(),
+        reward: None,
+        reward_reason: None,
     };
     store.write_qa(scope, who.user(), &l).await?;
     Ok(l.answer_id)
+}
+
+/// Attaches a reward (-1 to 1) and its reason to an answer or run `who` logged; the newest row is the entry.
+pub async fn reward(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    reward: f64,
+    reason: Option<&str>,
+) -> Result<()> {
+    let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
+    if !(-1.0..=1.0).contains(&reward) {
+        return Err(refuse(format!("reward is from -1 to 1, not {reward}")));
+    }
+    let today = store
+        .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
+        .await?;
+    if today >= MAX_PER_DAY {
+        return Err(refuse(format!(
+            "{} has logged {today} entries in {scope} today, the most a day",
+            who.user()
+        )));
+    }
+    let Some(was) = list(store, scope, None)
+        .await?
+        .into_iter()
+        .find(|l| l.answer_id == id && l.asker == who.user())
+    else {
+        return Err(refuse(format!("no run {id} that you recorded")));
+    };
+    store
+        .write_qa(
+            scope,
+            who.user(),
+            &Logged {
+                reward: Some(reward),
+                reward_reason: reason.map(String::from),
+                ..was
+            },
+        )
+        .await
 }
 
 /// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one.
@@ -193,6 +240,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
             s("episodes"),
         );
         let (g, answer, rating) = (o("goal"), o("answer"), o("rating"));
+        let (reward, reward_reason) = (optional_f64(b, "reward"), o("reward_reason"));
         let (asked, at) = (timestamps(b, "asked_at"), timestamps(b, "recorded_at"));
         for i in 0..b.num_rows() {
             // An answer citing an episode retracted or erased since is gone with it, even one logged while
@@ -226,6 +274,8 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                         cited: split_list(&cited[i]),
                         episodes: split_list(&episodes[i]),
                         asked_at: asked[i].unwrap_or_default(),
+                        reward: reward[i],
+                        reward_reason: reward_reason[i].clone(),
                     },
                 ),
             );
@@ -278,6 +328,11 @@ impl Store {
                 ("episodes", one(l.episodes.join(","))),
                 ("asked_at", ts([Some(l.asked_at)].into_iter())),
                 ("recorded_at", ts([Some(now_micros())].into_iter())),
+                (
+                    "reward",
+                    Arc::new(Float64Array::from(vec![l.reward])) as ArrayRef,
+                ),
+                ("reward_reason", opt(l.reward_reason.clone())),
             ],
             OnConflict::Recommit,
         )

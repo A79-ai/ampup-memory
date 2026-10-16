@@ -1,0 +1,121 @@
+//! Runs (G11, GM11): an agent's task run kept so its outcome can teach the memory later. `record_run` (MCP)
+//! and `POST /runs {task, trace, used, goal?, outcome?}` keep:
+//!
+//! - what the run used: an entry in the answer log ([`crate::qa_log`]) naming the facts it read, checked
+//!   against what the caller may read; its id is the run's id;
+//! - its trace: an episode of the caller's own, readable by them alone (a teammate never sees another
+//!   person's runs), signed like `remember_memory` with the source `run:<id>`.
+//!
+//! `reward_run {run_id, reward, reason?}` (`POST /runs/reward`) attaches the outcome later, from -1 to 1: only
+//! the person who recorded the run may. Only a person records runs: a service key has no ACL id of its own, so
+//! its trace couldn't be kept to itself.
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::{Episode, Principal, Scope, Store};
+
+/// Longest trace kept, in characters.
+const MAX_TRACE: usize = 60_000;
+/// Longest reward reason kept, in characters.
+const MAX_REASON: usize = 500;
+
+/// A caller's mistake, said back to them as is.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refuse(m: String) -> anyhow::Error {
+    Refused(m).into()
+}
+
+/// The answer log's refusals as this module's.
+fn relay(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<crate::qa_log::Refused>() {
+        Some(r) => refuse(r.0.clone()),
+        None => e,
+    }
+}
+
+/// Records a run. `signed` prefixes the trace episode's source (`mcp:remember_memory:<caller>:`, so it is
+/// signed like a remembered note; `run:<id>` follows) and `acl` keeps it to the caller. Returns the run id.
+pub async fn record(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    person: bool,
+    acl: &[String],
+    signed: &str,
+    args: &Value,
+) -> Result<String> {
+    if !person {
+        return Err(refuse(format!(
+            "a run is a person's: {} is a key",
+            who.user()
+        )));
+    }
+    let task = args["task"].as_str().unwrap_or_default().trim();
+    let trace = args["trace"].as_str().unwrap_or_default().trim();
+    if task.is_empty() || trace.is_empty() {
+        return Err(refuse("task and trace are required".into()));
+    }
+    if trace.chars().count() > MAX_TRACE {
+        return Err(refuse(format!("trace is at most {MAX_TRACE} characters")));
+    }
+    let outcome = args["outcome"]
+        .as_str()
+        .map(str::trim)
+        .filter(|o| !o.is_empty());
+    // What it used, checked against what the caller may read, logged as an answer: its id is the run's.
+    let entry =
+        json!({"question": task, "cited": args["used"], "goal": args["goal"], "answer": outcome});
+    let id = crate::qa_log::log(store, scope, who, &entry)
+        .await
+        .map_err(relay)?;
+    let used: Vec<&str> = args["used"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut body = format!("Run {id}\n\nTask: {task}\n\nTrace:\n{trace}\n");
+    if !used.is_empty() {
+        body.push_str(&format!("\nUsed facts: {}\n", used.join(", ")));
+    }
+    if let Some(o) = outcome {
+        body.push_str(&format!("\nOutcome: {o}\n"));
+    }
+    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
+    let ep = Episode::sourced(&format!("{signed}run:{id}"), body.as_bytes(), &entries);
+    store.commit(scope, who.user(), &[ep], &[]).await?;
+    Ok(id)
+}
+
+/// Rewards a run the caller recorded.
+pub async fn reward(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<String> {
+    let id = args["run_id"].as_str().unwrap_or_default().trim();
+    if id.is_empty() {
+        return Err(refuse("run_id is required".into()));
+    }
+    let Some(r) = args["reward"].as_f64() else {
+        return Err(refuse("reward is a number from -1 to 1".into()));
+    };
+    let reason = args["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| r.chars().count() > MAX_REASON) {
+        return Err(refuse(format!("reason is at most {MAX_REASON} characters")));
+    }
+    crate::qa_log::reward(store, scope, who, id, r, reason)
+        .await
+        .map_err(relay)?;
+    Ok(id.to_string())
+}

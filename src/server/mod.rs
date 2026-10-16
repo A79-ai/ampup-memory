@@ -2440,6 +2440,13 @@ async fn handle(
             json!({"error": "POST {subject} to /brief"}),
         ));
     }
+    let runs_route = !internal && (path == "/runs" || path == "/runs/reward");
+    if runs_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {task, trace, used, goal?, outcome?} to /runs, {run_id, reward, reason?} to /runs/reward"}),
+        ));
+    }
     let feedback_route = !internal && path == "/feedback";
     if feedback_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2504,6 +2511,7 @@ async fn handle(
         && !brief_route
         && !log_route
         && !feedback_route
+        && !runs_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -3215,6 +3223,49 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if runs_route {
+        let who = who.expect("public port");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_read() || writes != Writes::Scope || !view.is_main() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("runs on {scope} aren't recorded here: record them where its memory is read and written, on main")}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let done = match path.as_str() {
+            "/runs/reward" => crate::runs::reward(&store, &scope, &who, &args).await,
+            _ => record_run(&state, &store, &scope, &who, &via, &args).await,
+        };
+        return Ok(match done {
+            Ok(id) => reply(StatusCode::OK, json!({"run_id": id})),
+            Err(e) => match e.downcast_ref::<crate::runs::Refused>() {
+                Some(r) if r.0.contains("is a key") => {
+                    reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
+                }
+                Some(r)
+                    if r.0.starts_with("no run") || r.0.starts_with("not facts you can read") =>
+                {
+                    reply(StatusCode::NOT_FOUND, json!({"error": r.to_string()}))
+                }
+                Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+                None => {
+                    eprintln!("runs failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "runs failed"}),
+                    )
+                }
+            },
+        });
     }
     if feedback_route {
         let who = who.expect("public port");
@@ -4742,6 +4793,7 @@ async fn mcp(
                 if writes == Writes::Scope {
                     tools.as_array_mut().unwrap().push(log_answer_tool());
                     tools.as_array_mut().unwrap().push(feedback_tool());
+                    tools.as_array_mut().unwrap().extend(runs_tools());
                 }
             }
             // An ingest key calls nothing but remember_memory.
@@ -4863,6 +4915,18 @@ async fn mcp(
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
+                "record_run" if writes == Writes::Scope => {
+                    record_run(state, &store, scope, who, via, args)
+                        .await
+                        .map(|id| json!({"run_id": id}).to_string())
+                        .map_err(runs_error)
+                }
+                "reward_run" if writes == Writes::Scope => {
+                    crate::runs::reward(&store, scope, who, args)
+                        .await
+                        .map(|id| format!("reward recorded on run {id}"))
+                        .map_err(runs_error)
+                }
                 "feedback_memory" if writes == Writes::Scope => {
                     crate::feedback::give(&store, scope, who, via.person || state.fixed(), args)
                         .await
@@ -5197,6 +5261,80 @@ fn brief_tool() -> Value {
             "subject": {"type": "string", "description": "The subject's id, such as deal:hs-1234567890"},
         }},
     })
+}
+
+/// `record_run`: the run's trace is the caller's own episode, readable by them alone (a server that identifies no
+/// one has one caller, so `*` there).
+async fn record_run(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    args: &Value,
+) -> Result<String> {
+    if !(via.person || state.fixed()) {
+        return Err(
+            crate::runs::Refused(format!("a run is a person's: {} is a key", who.user())).into(),
+        );
+    }
+    let acl = if crate::auth::is_acl_id(who.user()) {
+        vec![format!("user:{}", who.user())]
+    } else if state.fixed() {
+        vec!["*".to_string()]
+    } else {
+        return Err(crate::runs::Refused(format!(
+            "{} can't be named in an ACL, so its runs couldn't be kept to it",
+            who.user()
+        ))
+        .into());
+    };
+    crate::runs::record(
+        store,
+        scope,
+        who,
+        via.person || state.fixed(),
+        &acl,
+        &provenance(who, ""),
+        args,
+    )
+    .await
+}
+
+fn runs_error(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<crate::runs::Refused>() {
+        Some(r) => ToolError(r.to_string()).into(),
+        None => e,
+    }
+}
+
+/// `record_run` and `reward_run`, offered where the memory is written.
+fn runs_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "record_run",
+            "description": "After a task, record the run: the task, a condensed trace of what you did, the fact \
+                ids you used (only facts you read here), and the outcome if known. The trace is kept for you alone; \
+                attach a reward later with reward_run. Answers with the run_id.",
+            "inputSchema": {"type": "object", "properties": {
+                "task": {"type": "string"},
+                "trace": {"type": "string", "description": "What was done, step by step, condensed"},
+                "used": {"type": "array", "items": {"type": "string"}, "description": "Fact ids the run relied on"},
+                "goal": {"type": "string", "description": "The goal id it served, if any"},
+                "outcome": {"type": "string"},
+            }, "required": ["task", "trace"]},
+        }),
+        json!({
+            "name": "reward_run",
+            "description": "Once a run's outcome is known, score it from -1 (it went wrong) to 1 (it worked), with a \
+                short reason. Only for runs you recorded.",
+            "inputSchema": {"type": "object", "properties": {
+                "run_id": {"type": "string"},
+                "reward": {"type": "number", "minimum": -1, "maximum": 1},
+                "reason": {"type": "string"},
+            }, "required": ["run_id", "reward"]},
+        }),
+    ]
 }
 
 /// The `feedback_memory` tool, offered where the memory is written.

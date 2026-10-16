@@ -24,6 +24,7 @@ pub mod platform;
 pub mod qa_log;
 pub mod query;
 pub mod retention;
+pub mod runs;
 pub mod search;
 pub mod server;
 pub mod telemetry;
@@ -5129,6 +5130,9 @@ fn qa_log_schema() -> Result<Schema> {
         ("episodes", true, PrimitiveType::String),
         ("asked_at", true, PrimitiveType::Timestamptz),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        // A run's reward (`record_run`, `reward_run`), -1 to 1, and why; set when its outcome is known.
+        ("reward", false, PrimitiveType::Double),
+        ("reward_reason", false, PrimitiveType::String),
     ])
 }
 
