@@ -31,14 +31,6 @@ use sha2::Digest;
 const CLIENT_ID: &str = "memstore-cli";
 const ADMIN_KEY: &str = "msk_platform_admin_for_isolation";
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A person's ID token from the stand-in identity provider (as `tests/it/org_team_flow.rs` mints them).
 fn id_token(issuer: &str, user: &str) -> String {
     let now = std::time::SystemTime::now()
@@ -314,7 +306,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 .await
                 .unwrap(),
         );
-    let port = free_port();
+    // Bound here and handed over: a port picked and bound later could be taken in between by a test of
+    // another run, whose server would then answer this one's requests.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     // Callers may select nothing (the operator then reads the served scope); people and keys never fall
     // back to it.
     tokio::spawn(serve_with(
@@ -322,6 +317,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         Scope::Org,
         vec![],
         Options {
+            listener: Some(listener),
             catalog: Some(catalog),
             token_auth: Some(auth),
             ..Default::default()

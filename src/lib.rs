@@ -7,6 +7,7 @@ pub mod audit;
 pub mod auth;
 pub mod browse;
 pub mod compile;
+pub mod episode_types;
 pub mod extract;
 pub mod goal;
 pub mod harness;
@@ -418,7 +419,23 @@ pub struct Fact {
     pub value_ts: Option<i64>,
     /// A ref value: the id of the entity it names.
     pub value_ref: Option<String>,
+    /// A number's unit (`%`, `USD`, `reps`), from the schema's predicate on a typed write.
+    pub unit: Option<String>,
+    /// Where in its episode the fact comes from: the key moment it cites, as JSON of
+    /// [`episode_types::Cite`] (a call's turn and offset, a message, a paragraph, a field).
+    pub cite: Option<String>,
+    /// How its valid time is known: `stated` (the source gives the date), `as_of_source` (true as
+    /// of when the source happened) or `inferred` (resolved from a relative date such as "next week").
+    pub time_basis: Option<String>,
 }
+
+/// A fact's citation as JSON, when it has one.
+pub(crate) fn cite_json(f: &Fact) -> Option<serde_json::Value> {
+    f.cite.as_deref().and_then(|c| serde_json::from_str(c).ok())
+}
+
+/// The values `Fact::time_basis` may take.
+pub const TIME_BASES: [&str; 3] = ["stated", "as_of_source", "inferred"];
 
 impl Fact {
     pub fn new(entity: &str, predicate: &str, value: &str) -> Self {
@@ -595,6 +612,9 @@ pub(crate) struct Vis {
     fresh_until: Option<i64>,
     /// The heads this state sees from (sorted): the branch's when it was built, or those it was pinned to.
     heads: Vec<String>,
+    /// Who made each committed commit (the ledger's actor): `extract:<model>` for the engine's extraction,
+    /// the caller for an agent's or a script's write, an import's name.
+    actors: HashMap<String, String>,
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -641,6 +661,11 @@ impl Documents {
 }
 
 impl Vis {
+    /// Who made a committed commit.
+    pub(crate) fn actor(&self, commit: &str) -> Option<&str> {
+        self.actors.get(commit).map(String::as_str)
+    }
+
     /// Whether a committed retraction removed this episode.
     pub(crate) fn is_retracted(&self, episode: &str) -> bool {
         self.retracted.contains(episode)
@@ -2447,6 +2472,9 @@ impl Store {
                 ),
                 ("value_ts", ts(facts.iter().map(|f| f.value_ts))),
                 ("value_ref", opt(|f| f.value_ref.clone())),
+                ("unit", opt(|f| f.unit.clone())),
+                ("cite", opt(|f| f.cite.clone())),
+                ("time_basis", opt(|f| f.time_basis.clone())),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, FACTS);
@@ -3450,16 +3478,32 @@ impl Store {
         let branch = branch.to_string();
         let heads = pinned.map(|(_, h)| h.to_vec());
         let vis = tokio::task::spawn_blocking(move || {
+            let mut actors: HashMap<String, String> = HashMap::new();
+            for b in ledger.rows.iter() {
+                let (commit, actor, sc) = (
+                    strings(b, "commit_id"),
+                    strings(b, "actor"),
+                    strings(b, "scope"),
+                );
+                for i in 0..b.num_rows() {
+                    if sc[i] == ns {
+                        actors.insert(commit[i].clone(), actor[i].clone());
+                    }
+                }
+            }
             let ledger = Ledger::from_batches(&ledger.rows, &ns);
+            let pinned_read = heads.is_some();
             let committed = match &heads {
                 None => ledger.visible(&branch),
                 Some(h) => ledger.reachable(h),
             };
             let mut heads = heads.unwrap_or_else(|| ledger.heads(&branch));
             heads.sort();
-            // A delete at the source is made on main and holds on every branch: a branch made before it
-            // must not keep what was deleted.
-            let on_main = match branch == MAIN {
+            // Who may read what is main's current word, whatever is pinned: a delete at the source, an ACL
+            // narrowed, a memory forgotten are made on main and hold on every branch and every pinned
+            // read. A branch made before them, or a `/query` cursor minted (or replayed, or forged) from
+            // older heads, must not read through them.
+            let on_main = match branch == MAIN && !pinned_read {
                 true => None,
                 false => Some(ledger.visible(MAIN)),
             };
@@ -3471,7 +3515,17 @@ impl Store {
             let retention = newest_retention(&retention, &deleted)?;
             let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
             retracted.extend(aged);
-            let mut acls = Self::episode_acls(&episodes.rows, &committed);
+            // Each episode this view holds, under its newest ACL here or on main.
+            let mut acls = match &on_main {
+                None => Self::episode_acls(&episodes.rows, &committed),
+                Some(main) => {
+                    let held = Self::episode_acls(&episodes.rows, &committed);
+                    let governing: HashSet<String> = committed.union(main).cloned().collect();
+                    let mut now = Self::episode_acls(&episodes.rows, &governing);
+                    now.retain(|e, _| held.contains_key(e));
+                    now
+                }
+            };
             acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
@@ -3538,6 +3592,7 @@ impl Store {
                     (f, rows.into_iter().map(|(_, end, ep)| (end, ep)).collect())
                 })
                 .collect();
+            actors.retain(|c, _| committed.contains(c));
             Ok::<_, anyhow::Error>(Arc::new(Vis {
                 committed,
                 index: auth::AclIndex::build(&acls),
@@ -3551,6 +3606,7 @@ impl Store {
                 retention,
                 fresh_until,
                 heads,
+                actors,
             }))
         })
         .await??;
@@ -3752,6 +3808,124 @@ impl Store {
             .await?
             .episode_body(self, who, episode_id)
             .await
+    }
+
+    /// When each of `ids` happened (its `occurred_at`), for those committed on main.
+    pub async fn episode_times(
+        &self,
+        scope: &Scope,
+        ids: &[String],
+    ) -> Result<HashMap<String, i64>> {
+        let ns = scope.namespace();
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut out = HashMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let at = timestamps(b, "occurred_at");
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i]) && ids.contains(&id[i]) {
+                    out.insert(id[i].clone(), at[i].unwrap_or_default());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The fact `fact_id` as `who` reads it on main, ended or not; None when there is none or they may not
+    /// read it. A closure from them must name a fact they can see.
+    pub async fn fact_seen(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        fact_id: &str,
+    ) -> Result<Option<Fact>> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, FACTS);
+        let (vis, facts) = tokio::try_join!(self.visibility(scope, MAIN), self.rows(&ns, FACTS))?;
+        Ok(facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .find(|(c, f)| f.fact_id == fact_id && vis.allows(c, f, who, None))
+            .map(|(_, f)| vis.annotate(f, who)))
+    }
+
+    /// Who wrote each committed fact of `scope` on main: the actor of the commit that added it (`extract:<model>`
+    /// for the engine's extraction, the caller for `/facts`, an import's name for an import).
+    pub async fn fact_authors(&self, scope: &Scope) -> Result<HashMap<String, String>> {
+        let ns = scope.namespace();
+        let (snap, vis, facts) = tokio::try_join!(
+            self.ledger_now(),
+            self.visibility(scope, MAIN),
+            self.rows(&ns, FACTS)
+        )?;
+        let mut actor_of: HashMap<String, String> = HashMap::new();
+        for b in snap.rows.iter() {
+            let (commit, actor, sc) = (
+                strings(b, "commit_id"),
+                strings(b, "actor"),
+                strings(b, "scope"),
+            );
+            for i in 0..b.num_rows() {
+                if sc[i] == ns {
+                    actor_of.insert(commit[i].clone(), actor[i].clone());
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        for b in facts.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "fact_id"));
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i])
+                    && let Some(a) = actor_of.get(&commit[i])
+                {
+                    out.insert(id[i].clone(), a.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Episodes whose committed rows come from more than one source, each with its rows (source, ACL,
+    /// recorded at), oldest first. Before remembered notes hashed their author into the id, the same text
+    /// remembered by someone else (or already in memory from elsewhere) became a new row of the same
+    /// episode, and the newest row's ACL wins: such an episode may now be readable more widely than its
+    /// first writer chose. `memstore check collisions` lists them for an operator to re-ACL.
+    pub async fn shared_episodes(
+        &self,
+        scope: &Scope,
+    ) -> Result<Vec<(String, Vec<(String, Vec<String>, i64)>)>> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, LEDGER);
+        self.invalidate(&ns, EPISODES);
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut rows: BTreeMap<String, Vec<(String, Vec<String>, i64)>> = BTreeMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id, source, acl) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+                strings(b, "acl"),
+            );
+            let at = timestamps(b, "recorded_at");
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i]) {
+                    rows.entry(id[i].clone()).or_default().push((
+                        source[i].clone(),
+                        split_list(&acl[i]),
+                        at[i].unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .filter(|(_, r)| r.iter().any(|x| x.0 != r[0].0))
+            .map(|(id, mut r)| {
+                r.sort_by_key(|x| x.2);
+                (id, r)
+            })
+            .collect())
     }
 
     /// Forget an episode its author wants gone: its ACL becomes [`FORGOTTEN`], an entry nobody holds, so
@@ -4739,6 +4913,10 @@ fn facts_schema() -> Result<Schema> {
         ("value_num", false, PrimitiveType::Double),
         ("value_ts", false, PrimitiveType::Timestamptz),
         ("value_ref", false, PrimitiveType::String),
+        // Where the fact comes from and how its time is known; older rows read them as null.
+        ("unit", false, PrimitiveType::String),
+        ("cite", false, PrimitiveType::String),
+        ("time_basis", false, PrimitiveType::String),
     ])
 }
 
@@ -5225,6 +5403,11 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
     );
     let vnum = optional_f64(b, "value_num");
     let vts = optional_micros(b, "value_ts");
+    let (unit, cite, basis) = (
+        optional_strings(b, "unit"),
+        optional_strings(b, "cite"),
+        optional_strings(b, "time_basis"),
+    );
     (0..b.num_rows())
         .map(|i| {
             (
@@ -5243,6 +5426,9 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
                     value_num: vnum[i],
                     value_ts: vts[i],
                     value_ref: vref[i].clone(),
+                    unit: unit[i].clone(),
+                    cite: cite[i].clone(),
+                    time_basis: basis[i].clone(),
                 },
             )
         })
@@ -5307,6 +5493,19 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
             anyhow::ensure!(
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "source episode id must be a sha256 hex digest, got {id:?}"
+            );
+        }
+        if let Some(c) = &f.cite {
+            serde_json::from_str::<episode_types::Cite>(c).map_err(|e| {
+                anyhow::anyhow!("fact {}: cite is not a citation ({e}): {c}", f.fact_id)
+            })?;
+        }
+        if let Some(t) = &f.time_basis {
+            anyhow::ensure!(
+                TIME_BASES.contains(&t.as_str()),
+                "fact {}: time_basis must be one of {}, got {t:?}",
+                f.fact_id,
+                TIME_BASES.join(", ")
             );
         }
     }

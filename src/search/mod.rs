@@ -214,15 +214,15 @@ pub fn default_index_base() -> String {
 
 /// The facts index's directory name under the scope's index location.
 pub fn dir_name() -> String {
-    // v6: open/closed parts with the fact's quote, embedding and typed columns (filterable),
-    // plus a files marker; older layouts are ignored (the next `update` rebuilds the index from
-    // the facts table).
+    // v7: open/closed parts with the fact's quote, embedding, typed columns (filterable), unit,
+    // citation and time basis, plus a files marker; older layouts are ignored (the next `update`
+    // rebuilds the index from the facts table).
     // The default local model keeps the original path, so existing indexes stay valid; any other
     // embedding provider or model gets its own (see `crate::search::embed`).
     format!("{LAYOUT}{}", crate::search::embed::provider().layout_tag())
 }
 
-const LAYOUT: &str = "v6";
+const LAYOUT: &str = "v7";
 
 fn base_uri(base: &str, scope: &Scope) -> String {
     format!(
@@ -474,6 +474,10 @@ fn lance_schema() -> Arc<Schema> {
         Field::new("value_num", DataType::Float64, true),
         Field::new("value_ts", DataType::Int64, true),
         Field::new("value_ref", DataType::Utf8, true),
+        // Where the fact comes from and how its time is known.
+        Field::new("unit", DataType::Utf8, true),
+        Field::new("cite", DataType::Utf8, true),
+        Field::new("time_basis", DataType::Utf8, true),
     ]))
 }
 
@@ -558,6 +562,9 @@ async fn to_lance(
             ))),
             Arc::new(Int64Array::from(crate::optional_micros(b, "value_ts"))),
             Arc::new(StringArray::from(crate::optional_strings(b, "value_ref"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "unit"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "cite"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "time_basis"))),
         ],
     )?)
 }
@@ -1163,6 +1170,9 @@ const FACT_COLUMNS: &[&str] = &[
     "value_num",
     "value_ts",
     "value_ref",
+    "unit",
+    "cite",
+    "time_basis",
 ];
 
 /// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the
@@ -1300,6 +1310,9 @@ pub struct Hit {
     pub distance: Option<f32>,
     /// Reciprocal-rank fusion of the keyword and vector rankings; hits are ordered by it.
     pub score: f32,
+    /// Where the fact came from: `extract:<model>` for the engine's extraction, else `posted` (an agent, a
+    /// script, an import); never the poster's identity.
+    pub written_by: Option<String>,
     /// The scale recency gave the fact's scores before ranking (see [`recency_bias`]).
     pub recency: f32,
     pub from_tail: bool,
@@ -1310,6 +1323,33 @@ pub(crate) fn terms(s: &str) -> HashSet<String> {
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+/// `s`'s words as the full-text index holds them: its own analyzer (lower case, English stemming, stop words
+/// removed, ASCII folding), so a match here is a match there.
+pub(crate) fn stems(s: &str) -> HashSet<String> {
+    use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
+    use lance_tokenizer::TokenStream;
+    thread_local! {
+        static ANALYZER: std::cell::RefCell<Option<Box<dyn LanceTokenizer>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    ANALYZER.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = InvertedIndexParams::default().build().ok();
+        }
+        // The default analyzer always builds; were it not to, plain words are the next best thing.
+        let Some(t) = cell.as_mut() else {
+            return terms(s);
+        };
+        let mut out = HashSet::new();
+        let mut stream = t.token_stream_for_doc(s);
+        while stream.advance() {
+            out.insert(stream.token().text.clone());
+        }
+        out
+    })
 }
 
 /// Words that carry no topic: question words, articles, auxiliaries, and pure digits (date parts
@@ -1375,6 +1415,9 @@ pub(crate) async fn search_with(
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
+    // The query's words as the full-text index holds them (stemmed, stop words out), to tell which facts the
+    // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
+    let q_stems: HashSet<String> = stems(&q_terms.iter().cloned().collect::<Vec<_>>().join(" "));
     let mut fts_query: Vec<&str> = q_terms.iter().map(String::as_str).collect();
     fts_query.sort_unstable();
     let fts_query = fts_query.join(" ");
@@ -1390,15 +1433,22 @@ pub(crate) async fn search_with(
             {
                 return;
             }
-            let matched = terms(&fact_text(&fact.entity, &fact.predicate, &fact.value))
-                .intersection(&q_terms)
+            let matched = stems(&fact_text(&fact.entity, &fact.predicate, &fact.value))
+                .intersection(&q_stems)
                 .count();
             let bm25 = bm25.filter(|_| matched > 0);
             if bm25.is_none() && distance.is_none() {
                 return;
             }
             let mut hits = hits.lock().unwrap();
+            // The engine's extraction by model; anyone else only as "posted": a reader learns where a fact
+            // came from, not who (an email, a service key's name) wrote it.
+            let written_by = vis.actor(commit).map(|a| match a.starts_with("extract:") {
+                true => a.to_string(),
+                false => "posted".to_string(),
+            });
             let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
+                written_by,
                 fact: vis.annotate(fact, who),
                 terms_matched: matched,
                 bm25: 0.0,

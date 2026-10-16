@@ -268,6 +268,9 @@ const CALLER_TTL: Duration = Duration::from_secs(110);
 /// process, or a test, shares its catalog with the server) and token auth.
 #[derive(Default)]
 pub struct Options {
+    /// The public port already bound (a test binds port 0 and reads the port back): no other process can take
+    /// the port between choosing and binding it. `port` is then only its number, for the logs.
+    pub listener: Option<std::net::TcpListener>,
     pub catalog: Option<Arc<dyn iceberg::Catalog>>,
     pub token_auth: Option<auth::TokenAuth>,
     /// Where disabled users are kept across restarts (`MEMSTORE_DISABLED_FILE` otherwise).
@@ -327,6 +330,7 @@ pub async fn serve_with(
     options: Options,
 ) -> Result<()> {
     let catalog = options.catalog;
+    let public = options.listener;
     let secret_key = match options.secret_key {
         Some(k) => Some(k),
         None => auth::secret::SecretKey::from_env()?,
@@ -599,7 +603,7 @@ pub async fn serve_with(
     {
         let (state, bind) = (state.clone(), bind.clone());
         tokio::spawn(async move {
-            if let Err(e) = listen(state, &bind, fn_port, true).await {
+            if let Err(e) = listen(state, &bind, fn_port, true, None).await {
                 eprintln!("internal port {fn_port} stopped: {e:#}");
             }
         });
@@ -611,7 +615,7 @@ pub async fn serve_with(
         }
     };
     tokio::select! {
-        r = listen(state.clone(), &bind, port, false) => r?,
+        r = listen(state.clone(), &bind, port, false, public) => r?,
         _ = stop => eprintln!("shutting down"),
     }
     let store = state.store.read().unwrap().clone();
@@ -648,8 +652,20 @@ async fn ctrl_c() {
     }
 }
 
-async fn listen(state: Arc<State>, bind: &str, port: u16, internal: bool) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+async fn listen(
+    state: Arc<State>,
+    bind: &str,
+    port: u16,
+    internal: bool,
+    bound: Option<std::net::TcpListener>,
+) -> Result<()> {
+    let listener = match bound {
+        Some(l) => {
+            l.set_nonblocking(true)?;
+            tokio::net::TcpListener::from_std(l)?
+        }
+        None => tokio::net::TcpListener::bind((bind, port)).await?,
+    };
     eprintln!(
         "serving {} on {bind}:{port}{}",
         state.scope.namespace(),
@@ -2194,11 +2210,25 @@ async fn handle(
         ));
     }
     let goals_write = goals_route && req.method() == hyper::Method::POST;
+    let facts_route = !internal && path == "/facts";
+    if facts_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]} to /facts"}),
+        ));
+    }
     let forget_route = !internal && path == "/forget";
     if forget_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
             json!({"error": "POST {episode_id} to /forget"}),
+        ));
+    }
+    let close_route = !internal && path == "/close";
+    if close_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {fact_id, reason, when?, acl?} to /close"}),
         ));
     }
     if ingest && req.method() != hyper::Method::POST {
@@ -2224,6 +2254,8 @@ async fn handle(
         && !browse
         && !retract_route
         && !forget_route
+        && !close_route
+        && !facts_route
         && !goals_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
@@ -2507,6 +2539,7 @@ async fn handle(
     // Which memory: the org or team the caller selected, if they belong to it; on the dev loop's server, any
     // scope a request names.
     let scope = match (&who, named_scope(&req_query)) {
+        (Some(w), Some(named)) if named == "mine" => mine_scope(&state, w, &via).await,
         (_, Some(named)) => any_scope(&state, &named).await,
         (None, None) => Ok(state.scope.clone()),
         (Some(w), None) => {
@@ -2645,7 +2678,7 @@ async fn handle(
             },
         );
     }
-    if remember_route || forget_route {
+    if remember_route || forget_route || close_route || facts_route {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
@@ -2676,10 +2709,80 @@ async fn handle(
                 (&org, i),
                 &key,
                 &scope.to_string(),
-                if forget_route { "/forget" } else { "/remember" },
+                match (forget_route, close_route, facts_route) {
+                    (true, _, _) => "/forget",
+                    (_, true, _) => "/close",
+                    (_, _, true) => "/facts",
+                    _ => "/remember",
+                },
                 true,
             );
             count_key_use(&state, &via, &org).await;
+        }
+        // These read what they write about (the fact, the cited text): an ingest key, which writes only,
+        // may not use them, or their answers would tell it about text it may not read.
+        if (close_route || facts_route) && !via.may_read() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{} only writes: it is an ingest key", who.user())}),
+            ));
+        }
+        if facts_route {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let store = state.store.read().unwrap().clone();
+            return Ok(match writes {
+                Writes::Scope => match post_facts(&store, &scope, &who, &args).await {
+                    Ok(ids) => reply(
+                        StatusCode::OK,
+                        json!({"committed": ids.len(), "fact_ids": ids}),
+                    ),
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) if m.0.starts_with("no episode") => {
+                            reply(StatusCode::NOT_FOUND, json!({"error": m.0}))
+                        }
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("facts failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "facts failed"}),
+                            )
+                        }
+                    },
+                },
+                _ => reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory is written through a queue: post facts to it there"}),
+                ),
+            });
+        }
+        if close_route {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let store = state.store.read().unwrap().clone();
+            return Ok(match writes {
+                Writes::Scope => match close(&state, &store, &scope, &who, &args).await {
+                    Ok((fact, ep)) => {
+                        reply(StatusCode::OK, json!({"closed": fact, "episode_id": ep}))
+                    }
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) if m.0.starts_with("no fact") => {
+                            reply(StatusCode::NOT_FOUND, json!({"error": m.0}))
+                        }
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("close failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "close failed"}),
+                            )
+                        }
+                    },
+                },
+                _ => reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory is written through a queue: nothing to close here"}),
+                ),
+            });
         }
         if forget_route {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -2953,6 +3056,52 @@ fn named_scope(query: &str) -> Option<String> {
                 .replace("%2f", "/")
         })
         .filter(|v| !v.is_empty())
+}
+
+/// `?scope=mine`: the caller's own memory, a user scope beside their org's and teams'. Only a person signed in
+/// through the deployment's own provider with a verified email, who belongs to an org here (or the one caller
+/// of a server that identifies no one), has one, named from a hash of their id, so no one can name
+/// another's; what is remembered there is readable by them alone.
+async fn mine_scope(state: &State, who: &Principal, via: &SignIn) -> Result<Scope> {
+    if !state.fixed() {
+        anyhow::ensure!(
+            via.person && via.key.is_none() && via.file_key.is_none(),
+            "scope=mine is a person's own memory: {} is a key and has none",
+            who.user()
+        );
+        // The scope is named from the caller's id, so the id must be one the deployment vouches for: its own
+        // provider, not an org's (which vouches for its own members only, and could name anyone), and an
+        // email the provider says is verified.
+        anyhow::ensure!(
+            via.orgs.is_none() && via.verified_email,
+            "scope=mine needs a sign-in through this deployment's identity provider with a verified email"
+        );
+        // And a person the directory still holds: one removed from every org loses it too.
+        let store = state.store.read().unwrap().clone();
+        let dir = crate::people::directory::Directory::load(&store).await?;
+        anyhow::ensure!(
+            dir.memberships(who.user(), via)
+                .as_object()
+                .is_some_and(|m| !m.is_empty()),
+            "scope=mine is for members of an org here: {} belongs to none",
+            who.user()
+        );
+    }
+    let scope = Scope::User(mine_id(who.user()));
+    if !state.served.lock().unwrap().contains(&scope) {
+        let store = state.store.read().unwrap().clone();
+        store.ensure_scope(&scope).await?;
+        state.served.lock().unwrap().insert(scope.clone());
+    }
+    Ok(scope)
+}
+
+/// The name of a person's own scope: `u` and the first 16 hex digits of the sha256 of their id, which is a
+/// valid scope name and keeps their email out of table names.
+fn mine_id(user: &str) -> String {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(crate::auth::norm_id(user).as_bytes());
+    format!("u{}", &crate::auth::hex(&h)[..16])
 }
 
 /// A scope a request named: only the dev loop's server ([`Options::any_scope`]) reads one other than its own,
@@ -3799,6 +3948,7 @@ async fn search_rows(
                 valid_at,
                 snippet_chars,
                 page,
+                false,
             )
             .await?;
             match page {
@@ -3832,6 +3982,7 @@ async fn facts(
     valid_at: Option<i64>,
     snippet_chars: usize,
     page: &Value,
+    explain: bool,
 ) -> Result<(Vec<Value>, Option<String>)> {
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) that reads what its first page read.
     let fingerprint = {
@@ -3908,7 +4059,24 @@ async fn facts(
             "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
             "valid_from": h.fact.valid_from, "valid_to": h.fact.valid_to, "fact_id": h.fact.fact_id,
             "source_episodes": h.fact.source_episodes, "quote": h.fact.quote, "score": h.score,
+            "written_by": h.written_by,
         });
+        for (k, x) in [("unit", &h.fact.unit), ("time_basis", &h.fact.time_basis)] {
+            if let Some(x) = x {
+                v[k] = json!(x);
+            }
+        }
+        if let Some(c) = crate::cite_json(&h.fact) {
+            v["cite"] = c;
+        }
+        if explain {
+            // Why it ranked here: the keyword score and how many of the query's words it shares, its distance in
+            // meaning, the recency scale, and whether it came from the not-yet-indexed tail.
+            v["explain"] = json!({
+                "bm25": h.bm25, "terms_matched": h.terms_matched, "distance": h.distance,
+                "recency": h.recency, "from_tail": h.from_tail, "score": h.score,
+            });
+        }
         if snippet_chars > 0
             && let Some(src) = h.fact.source_episodes.first()
         {
@@ -4055,6 +4223,19 @@ async fn mcp(
                         "episode_id": {"type": "string"},
                     }, "required": ["episode_id"]},
                 }));
+                tools.as_array_mut().unwrap().push(json!({
+                    "name": "close_memory",
+                    "description": "End a fact that stopped being true (an owner left, a decision was reversed), by \
+                        the fact_id search_memory shows, with the reason as evidence. The fact keeps its history \
+                        (as_of still shows it); it ends for those who may read the reason. `when` (RFC 3339 or \
+                        YYYY-MM-DD) defaults to now; `acl` narrows who reads the reason to entries you hold.",
+                    "inputSchema": {"type": "object", "properties": {
+                        "fact_id": {"type": "string"},
+                        "reason": {"type": "string", "description": "Why it stopped being true"},
+                        "when": {"type": "string"},
+                        "acl": {"type": "array", "items": {"type": "string"}},
+                    }, "required": ["fact_id", "reason"]},
+                }));
             }
             ok(json!({"tools": tools}))
         }
@@ -4081,7 +4262,8 @@ async fn mcp(
                         (_, Value::Number(_)) => args["offset"].clone(),
                         _ => Value::Null,
                     };
-                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page)
+                    let explain = args["explain"].as_bool().unwrap_or(false);
+                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page, explain)
                         .await
                         .map(|(hits, next)| {
                             let v = match page {
@@ -4128,6 +4310,14 @@ async fn mcp(
                     who.user()
                 ))
                 .into()),
+                "close_memory" if !may_write => Err(ToolError(format!(
+                    "{} only reads: it is a reader key",
+                    who.user()
+                ))
+                .into()),
+                "close_memory" if writes == Writes::Scope => close(state, &store, scope, who, args)
+                    .await
+                    .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}")),
                 "forget_memory" if writes == Writes::Scope => {
                     let eid = args["episode_id"].as_str().unwrap_or_default();
                     forget(&store, scope, who, eid).await
@@ -4320,12 +4510,15 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                 "name": "search_memory",
                 "description": "Full-text search over the team memory's facts, newer facts ranking \
                     a little higher. Returns the best matches with entity, predicate, value, \
-                    valid_from (microseconds since epoch) and the ids of the episodes each fact cites.",
+                    valid_from (microseconds since epoch), the ids of the episodes each fact cites, \
+                    and written_by: extract:<model> for a fact the engine extracted, else posted \
+                    (an agent, a script or an import wrote it).",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "k": {"type": "integer", "description": "How many facts (default 10, at most 500)"},
                     "offset": {"type": "integer", "description": "Skip this many of the best matches (a later page); the answer is then {hits, cursor}"},
                     "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
+                    "explain": {"type": "boolean", "description": "Also say why each fact ranked where it did (keyword score, words matched, distance in meaning, recency)"},
                 }, "required": ["query"]},
         }),
         json!({
@@ -4527,6 +4720,196 @@ fn provenance(who: &Principal, source: &str) -> String {
 /// The tool every `remember_memory` episode's source starts with.
 pub(crate) const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 
+/// `close_memory` and `/close`: end a fact the caller can see, with their reason as the closure's evidence,
+/// remembered as their own episode (signed like `remember_memory`, and readable by `acl`, default everyone
+/// who reads the scope). The fact ends for those who may read the reason. Answers (fact id, episode id).
+async fn close(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<(String, String)> {
+    let fact_id = args["fact_id"].as_str().unwrap_or_default().trim();
+    let reason = args["reason"].as_str().unwrap_or_default();
+    if fact_id.is_empty() || reason.trim().is_empty() {
+        return Err(ToolError("fact_id and reason are required".into()).into());
+    }
+    let end = match args["when"].as_str() {
+        Some(w) => query::schema::parse_instant(w).map_err(|e| ToolError(format!("when: {e}")))?,
+        None => crate::now_micros(),
+    };
+    if end > crate::now_micros() + SKEW {
+        return Err(ToolError("when: a fact can't be ended in the future".into()).into());
+    }
+    let Some(fact) = store.fact_seen(scope, who, fact_id).await? else {
+        return Err(ToolError(format!("no fact {fact_id} you can read in {scope}")).into());
+    };
+    // One end per fact as the caller sees it: a later closure would otherwise replace an earlier one (the
+    // newest a reader can see wins), re-opening a fact someone else ended.
+    if fact.valid_to.is_some() {
+        return Err(ToolError(format!("{fact_id} has already ended")).into());
+    }
+    if end <= fact.valid_from {
+        return Err(ToolError(format!(
+            "a fact ends after it began: {fact_id} holds from {}",
+            fact.valid_from
+        ))
+        .into());
+    }
+    let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
+        Some(a) => remember_acl(&state.groups, who, Some(a))?,
+        None => vec!["*".to_string()],
+    };
+    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
+    let ep = crate::Episode::sourced(
+        &provenance(who, &format!("close:{fact_id}")),
+        reason.as_bytes(),
+        &entries,
+    );
+    store
+        .close_facts(scope, MAIN, who.user(), &[(fact_id, end, &ep)])
+        .await?;
+    Ok((fact_id.to_string(), ep.episode_id))
+}
+
+/// Most facts one `/facts` request may carry.
+const MAX_FACTS: usize = 500;
+
+/// How far ahead of this server's clock a caller-given time may be (clock skew), in microseconds.
+const SKEW: i64 = 5 * 60 * 1_000_000;
+
+/// Words that ground nothing: a fact's entity and value must each match a cited text in their other words.
+const STOPWORDS: [&str; 24] = [
+    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "has", "have",
+    "not", "but", "its", "our", "your", "their", "into", "onto", "over", "under", "per", "via",
+];
+
+/// `/facts`: facts extracted outside the engine, about episodes the scope already has.
+/// - Each cites only episodes the caller may read; any other answers as missing, so nothing is learned of it.
+/// - Each carries a quote of at least 12 characters that a cited episode contains, and every content word
+///   of its entity and value occurs in the cited text: a caller can't pin a claim on text that doesn't make it.
+/// - Its `valid_from` lies between the oldest cited episode and now (default now): no fact dated into the
+///   future can outrank every real value, and none can be planted in history before its source.
+///
+/// Readers see a fact only if they may read every episode it cites. Committed together; answers the new ids.
+async fn post_facts(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<Vec<String>> {
+    let rows = args["facts"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            ToolError(
+            "body is {facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]}"
+                .into(),
+        )
+        })?;
+    if rows.len() > MAX_FACTS {
+        return Err(ToolError(format!("at most {MAX_FACTS} facts a request")).into());
+    }
+    let session = store.pin(scope, MAIN).await?;
+    let schema = store.schema(scope, MAIN).await?;
+    // Each cited episode's text, squashed, and its words: read once a request.
+    let mut texts: HashMap<String, (String, std::collections::HashSet<String>)> = HashMap::new();
+    let mut facts = Vec::with_capacity(rows.len());
+    let now = crate::now_micros();
+    for (i, r) in rows.iter().enumerate() {
+        let field = |k: &str| r[k].as_str().unwrap_or_default().trim().to_string();
+        let (entity, predicate, value, quote) = (
+            field("entity"),
+            field("predicate"),
+            field("value"),
+            field("quote"),
+        );
+        if entity.is_empty() || predicate.is_empty() || value.is_empty() {
+            return Err(ToolError(format!(
+                "fact {i}: entity, predicate and value are required"
+            ))
+            .into());
+        }
+        let cited: Vec<String> = r["source_episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().map(String::from))
+            .collect();
+        if cited.is_empty() {
+            return Err(ToolError(format!(
+                "fact {i}: source_episodes names the episodes it comes from"
+            ))
+            .into());
+        }
+        for id in &cited {
+            if !texts.contains_key(id) {
+                let Some(b) = session.episode_body(store, who, id).await? else {
+                    return Err(
+                        ToolError(format!("no episode {id} you can read in {scope}")).into(),
+                    );
+                };
+                let text = crate::extract::squash(&String::from_utf8_lossy(&b));
+                let words = text.split(' ').map(String::from).collect();
+                texts.insert(id.clone(), (text, words));
+            }
+        }
+        let needle = crate::extract::squash(&quote);
+        if needle.len() < 12 || !cited.iter().any(|id| texts[id].0.contains(&needle)) {
+            return Err(ToolError(format!(
+                "fact {i}: quote must be at least 12 characters of a cited episode's text"
+            ))
+            .into());
+        }
+        let grounded = |s: &str| {
+            let content: Vec<String> = crate::extract::squash(s)
+                .split(' ')
+                .filter(|w| !w.is_empty() && !STOPWORDS.contains(w))
+                .map(String::from)
+                .collect();
+            !content.is_empty()
+                && content
+                    .iter()
+                    .all(|w| cited.iter().any(|id| texts[id].1.contains(w)))
+        };
+        if !grounded(&entity) || !grounded(&value) {
+            return Err(ToolError(format!(
+                "fact {i}: every word of the entity and the value must occur in a cited episode's text"
+            ))
+            .into());
+        }
+        let valid_from = match &r["valid_from"] {
+            Value::Null => now,
+            Value::Number(n) => n
+                .as_i64()
+                .ok_or_else(|| ToolError(format!("fact {i}: valid_from")))?,
+            Value::String(t) => query::schema::parse_instant(t)
+                .map_err(|e| ToolError(format!("fact {i}: valid_from: {e}")))?,
+            _ => return Err(ToolError(format!("fact {i}: valid_from is µs or a date")).into()),
+        };
+        let times = store.episode_times(scope, &cited).await?;
+        let oldest = times.values().copied().min().unwrap_or(now);
+        if valid_from > now + SKEW || valid_from < oldest {
+            return Err(ToolError(format!(
+                "fact {i}: valid_from must lie between its oldest cited episode and now"
+            ))
+            .into());
+        }
+        let mut f = crate::Fact::new(&entity, &predicate, &value);
+        f.source_episodes = cited;
+        f.quote = Some(quote.chars().take(300).collect());
+        f.valid_from = valid_from;
+        if let Some(s) = &schema {
+            s.normalize(&mut f.clone())
+                .map_err(|e| ToolError(format!("fact {i}: {e:#}")))?;
+        }
+        facts.push(f);
+    }
+    store.commit(scope, who.user(), &[], &facts).await?;
+    Ok(facts.into_iter().map(|f| f.fact_id).collect())
+}
+
 /// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
 /// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories.
 async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str) -> Result<String> {
@@ -4598,9 +4981,22 @@ async fn commit_remembered(
     args: &Value,
 ) -> Result<(String, String)> {
     let (source, body) = remember_args(args)?;
-    let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
-        Some(a) => remember_acl(&state.groups, who, Some(a))?,
-        None => vec!["*".to_string()],
+    let acl = match (scope, args["acl"].as_array().filter(|a| !a.is_empty())) {
+        // A person's own memory is theirs alone, whatever was asked. A server that identifies no one has one
+        // caller, the only one who reaches this scope.
+        (Scope::User(_), _) if crate::auth::is_acl_id(who.user()) => {
+            vec![format!("user:{}", who.user())]
+        }
+        (Scope::User(_), _) if state.fixed() => vec!["*".to_string()],
+        (Scope::User(_), _) => {
+            return Err(ToolError(format!(
+                "{} can't be named in an ACL, so it has no own memory here",
+                who.user()
+            ))
+            .into());
+        }
+        (_, Some(a)) => remember_acl(&state.groups, who, Some(a))?,
+        (_, None) => vec!["*".to_string()],
     };
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     // The id covers the source, and with it the author: the same text from someone else is another
@@ -4627,7 +5023,11 @@ fn writes_for(
     sel_org: Option<&str>,
     sel_team: Option<&str>,
 ) -> Writes {
-    if inbox_table().is_some() {
+    // A person's own scope (`?scope=mine`, the only way a person reaches a user scope but on the dev
+    // loop's server) takes their writes directly, whatever else this server writes to.
+    if matches!(scope, Scope::User(_)) && (via.person || state.fixed()) {
+        Writes::Scope
+    } else if inbox_table().is_some() {
         Writes::Inbox
     } else if state.writes_here
         || (through_directory(state, via, sel_org, sel_team)
@@ -4698,7 +5098,18 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     if q.trim().is_empty() {
         return Err(ToolError("question is required".into()).into());
     }
-    let (hits, _) = facts(session, store, who, q, 15, Some(i64::MAX), 0, &Value::Null).await?;
+    let (hits, _) = facts(
+        session,
+        store,
+        who,
+        q,
+        15,
+        Some(i64::MAX),
+        0,
+        &Value::Null,
+        false,
+    )
+    .await?;
     let mut sources = String::new();
     if args["use_sources"].as_bool().unwrap_or(true) {
         let mut seen = Vec::new();

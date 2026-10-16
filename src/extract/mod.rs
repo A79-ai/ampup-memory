@@ -98,6 +98,22 @@ certain way. When unsure, answer new.
 /// model round than reporting news; past this its facts are kept as new and nothing more is ended.
 const MAX_CLOSURES: usize = 3;
 
+/// A Google access token, reused for 45 minutes (they last an hour): fetching one may run gcloud.
+async fn google_token() -> Result<String> {
+    static HELD: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+    if let Some((t, at)) = HELD.lock().unwrap().as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(45 * 60)
+    {
+        return Ok(t.clone());
+    }
+    let t = tokio::task::spawn_blocking(crate::platform::google_token)
+        .await?
+        .context("a Google access token for Vertex AI")?;
+    *HELD.lock().unwrap() = Some((t.clone(), std::time::Instant::now()));
+    Ok(t)
+}
+
 /// A failure on the episode itself (the model refused it, or answered without JSON text): retrying it
 /// costs a try. Anything else (no answer, 5xx, 408, 429) is the API being down, and costs none.
 #[derive(Debug)]
@@ -127,6 +143,18 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 enum Api {
     OpenAi,
     Anthropic,
+    /// Amazon Bedrock's Converse API.
+    Bedrock,
+}
+
+/// How a request proves who sends it.
+#[derive(Clone, Debug)]
+enum Auth {
+    /// A fixed key (none for a local server).
+    Key(Option<String>),
+    /// A Google access token, fetched as needed: gcloud's application default credentials, or the
+    /// metadata server on Cloud Run and GKE (`platform::google_token`).
+    Google,
 }
 
 /// A model behind an API, and the prompt it is given.
@@ -134,7 +162,7 @@ enum Api {
 pub struct Extractor {
     api: Api,
     url: String,
-    key: Option<String>,
+    auth: Auth,
     model: String,
 }
 
@@ -146,9 +174,9 @@ impl Extractor {
         })
     }
 
-    /// The model that compiles goals' skills and AIP graphs (`crate::compile`): `MEMSTORE_COMPILE`,
-    /// `_MODEL`, `_URL` and `_KEY`, each falling back to the extractor's (`MEMSTORE_EXTRACT…`).
-    /// `MEMSTORE_COMPILE=off` turns compiling off; with neither set there is none.
+    /// The model that compiles goals' skills and AIP graphs (`crate::compile`): `MEMSTORE_COMPILE` and its
+    /// `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's
+    /// (`MEMSTORE_EXTRACT…`). `MEMSTORE_COMPILE=off` turns compiling off; with neither set there is none.
     pub fn compile_from_env() -> Result<Option<Self>> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         if var("MEMSTORE_COMPILE").is_some_and(|v| v.eq_ignore_ascii_case("off")) {
@@ -159,47 +187,99 @@ impl Extractor {
         })
     }
 
-    /// The model `prefix` (`MEMSTORE_EXTRACT`, `MEMSTORE_COMPILE`) and its `_MODEL`, `_URL` and `_KEY` name.
+    /// The model `prefix` (`MEMSTORE_EXTRACT`, `MEMSTORE_COMPILE`) and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
+    /// and `_KEY_FILE` name.
     fn from_vars(prefix: &str, var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
         let Some(choice) = var(prefix) else {
             return Ok(None);
         };
-        let (api, url, model, key_var) = match choice.to_ascii_lowercase().as_str() {
+        let region = var(&format!("{prefix}_REGION"));
+        let (api, url, model, auth) = match choice.to_ascii_lowercase().as_str() {
             "openai" => (
                 Api::OpenAi,
-                "https://api.openai.com/v1",
+                "https://api.openai.com/v1".to_string(),
                 "gpt-5-mini",
-                "OPENAI_API_KEY",
+                Auth::Key(var("OPENAI_API_KEY")),
             ),
             "openrouter" => (
                 Api::OpenAi,
-                "https://openrouter.ai/api/v1",
+                "https://openrouter.ai/api/v1".to_string(),
                 "google/gemini-2.5-flash",
-                "OPENROUTER_API_KEY",
+                Auth::Key(var("OPENROUTER_API_KEY")),
             ),
             "anthropic" => (
                 Api::Anthropic,
-                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1".to_string(),
                 "claude-haiku-5-5",
-                "ANTHROPIC_API_KEY",
+                Auth::Key(var("ANTHROPIC_API_KEY")),
             ),
-            other => bail!("{prefix} is openai, openrouter or anthropic, not {other}"),
+            // Converse with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), in `<prefix>_REGION` or
+            // `AWS_REGION`.
+            "bedrock" => {
+                let region = region
+                    .or_else(|| var("AWS_REGION"))
+                    .unwrap_or_else(|| "us-east-1".into());
+                (
+                    Api::Bedrock,
+                    format!("https://bedrock-runtime.{region}.amazonaws.com"),
+                    "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                    Auth::Key(var("AWS_BEARER_TOKEN_BEDROCK")),
+                )
+            }
+            // Gemini on Vertex AI through its OpenAI-compatible endpoint, in `GCP_PROJECT`, with a Google
+            // access token; `<prefix>_REGION` (default `global`) picks the location.
+            "vertex" => {
+                let project = var("GCP_PROJECT")
+                    .with_context(|| format!("{prefix}=vertex needs GCP_PROJECT"))?;
+                let location = region.unwrap_or_else(|| "global".into());
+                let host = match location.as_str() {
+                    "global" => "aiplatform.googleapis.com".to_string(),
+                    l => format!("{l}-aiplatform.googleapis.com"),
+                };
+                (
+                    Api::OpenAi,
+                    format!(
+                        "https://{host}/v1/projects/{project}/locations/{location}/endpoints/openapi"
+                    ),
+                    "google/gemini-2.5-flash",
+                    Auth::Google,
+                )
+            }
+            // Snowflake Cortex's OpenAI-compatible endpoint on `SNOWFLAKE_ACCOUNT`, with a programmatic
+            // access token (`SNOWFLAKE_PAT`).
+            "cortex" => {
+                let account = var("SNOWFLAKE_ACCOUNT")
+                    .with_context(|| format!("{prefix}=cortex needs SNOWFLAKE_ACCOUNT"))?
+                    .to_ascii_lowercase();
+                (
+                    Api::OpenAi,
+                    format!("https://{account}.snowflakecomputing.com/api/v2/cortex/v1"),
+                    "claude-sonnet-4-5",
+                    Auth::Key(crate::platform::snowflake_pat()),
+                )
+            }
+            other => bail!(
+                "{prefix} is openai, openrouter, anthropic, bedrock, vertex or cortex, not {other}"
+            ),
+        };
+        // `<prefix>_KEY`, else a file `<prefix>_KEY_FILE` names (a mounted secret), else the vendor's.
+        let key = var(&format!("{prefix}_KEY")).or_else(|| {
+            var(&format!("{prefix}_KEY_FILE"))
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+        });
+        let auth = match key {
+            Some(k) => Auth::Key(Some(k)),
+            None => auth,
         };
         Ok(Some(Self {
             api,
             url: var(&format!("{prefix}_URL"))
-                .unwrap_or_else(|| url.into())
+                .unwrap_or(url)
                 .trim_end_matches('/')
                 .to_string(),
-            // The key: `<prefix>_KEY`, else a file `<prefix>_KEY_FILE` names (a mounted secret), else the vendor's.
-            key: var(&format!("{prefix}_KEY"))
-                .or_else(|| {
-                    var(&format!("{prefix}_KEY_FILE"))
-                        .and_then(|f| std::fs::read_to_string(f).ok())
-                        .map(|k| k.trim().to_string())
-                        .filter(|k| !k.is_empty())
-                })
-                .or_else(|| std::env::var(key_var).ok().filter(|v| !v.trim().is_empty())),
+            auth,
             model: var(&format!("{prefix}_MODEL")).unwrap_or_else(|| model.into()),
         }))
     }
@@ -236,14 +316,24 @@ impl Extractor {
                 json!({"model": self.model, "max_tokens": 16000, "temperature": 0,
                        "messages": [{"role": "user", "content": prompt}]}),
             ),
+            Api::Bedrock => (
+                format!("{}/model/{}/converse", self.url, self.model),
+                json!({"messages": [{"role": "user", "content": [{"text": prompt}]}],
+                       "inferenceConfig": {"maxTokens": 16000, "temperature": 0}}),
+            ),
         };
         let mut req = HTTP
             .post(&url)
             .header("content-type", "application/json")
             .body(body.to_string());
-        if let Some(k) = &self.key {
+        let key = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            // A token-fetch failure is the API being unreachable for now, not the episode's fault.
+            Auth::Google => Some(google_token().await?),
+        };
+        if let Some(k) = &key {
             req = match self.api {
-                Api::OpenAi => req.bearer_auth(k),
+                Api::OpenAi | Api::Bedrock => req.bearer_auth(k),
                 Api::Anthropic => req
                     .header("x-api-key", k)
                     .header("anthropic-version", "2023-06-01"),
@@ -269,6 +359,7 @@ impl Extractor {
         let content = match self.api {
             Api::OpenAi => &v["choices"][0]["message"]["content"],
             Api::Anthropic => &v["content"][0]["text"],
+            Api::Bedrock => &v["output"]["message"]["content"][0]["text"],
         };
         content
             .as_str()
@@ -299,11 +390,16 @@ impl Extractor {
     }
 }
 
+/// An episode's grounded facts the schema accepts, and how many it refused.
+type Found = (Vec<Fact>, usize);
+
 /// What reading one episode came to.
 #[derive(Default)]
 struct Read {
     facts: Vec<Fact>,
     closures: Vec<Closure>,
+    /// The known facts the closures end, in the same order.
+    ended: Vec<Fact>,
     /// Dropped: refused by the schema, or already known.
     refused: usize,
     repeats: usize,
@@ -326,37 +422,62 @@ fn audience(acl: &[String]) -> Vec<Principal> {
 }
 
 impl Extractor {
-    /// Read one episode: its grounded facts, those the schema accepts, reconciled with what is known.
-    async fn read(
+    /// One episode's grounded facts that the schema accepts, and how many it refused.
+    async fn found(
         &self,
-        store: &Store,
-        scope: &Scope,
         schema: Option<&crate::query::schema::Schema>,
         ep: &Episode,
-    ) -> Result<Read> {
-        let mut out = Read::default();
-        let facts: Vec<Fact> = self
+    ) -> Result<Found> {
+        let mut refused = 0;
+        let facts = self
             .facts(ep)
             .await?
             .into_iter()
             .filter(|f| match schema.map(|s| s.normalize(&mut f.clone())) {
                 Some(Err(e)) => {
                     eprintln!("extract {}: dropped a fact: {e:#}", ep.episode_id);
-                    out.refused += 1;
+                    refused += 1;
                     false
                 }
                 _ => true,
             })
             .collect();
+        Ok((facts, refused))
+    }
+
+    /// One episode's facts reconciled with what is known (committed) now.
+    async fn reconcile(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        ep: &Episode,
+        facts: Vec<Fact>,
+        refused: usize,
+        engine: &std::collections::HashSet<String>,
+    ) -> Result<Read> {
+        let mut out = Read {
+            refused,
+            ..Read::default()
+        };
         // The facts every reader of the episode may read, per (entity, predicate), ended ones included.
         let readers = audience(&ep.acl);
         let mut known: Vec<Vec<Fact>> = vec![];
         for f in &facts {
             let mut common: Option<Vec<Fact>> = None;
             for who in &readers {
-                let seen = store
-                    .lookup(scope, MAIN, who, &f.entity, &f.predicate, None)
-                    .await?;
+                // The entity under its name, and under the spellings facts written before names were
+                // canonical may carry (`billing-export`, `billing_export`, `billingexport`).
+                let mut seen: Vec<Fact> = vec![];
+                for name in spellings(&f.entity) {
+                    for k in store
+                        .lookup(scope, MAIN, who, &name, &f.predicate, None)
+                        .await?
+                    {
+                        if !seen.iter().any(|s| s.fact_id == k.fact_id) {
+                            seen.push(k);
+                        }
+                    }
+                }
                 common = Some(match common {
                     None => seen,
                     Some(c) => c
@@ -373,7 +494,12 @@ impl Extractor {
         // re-states its old owner, who mustn't come back after a newer one ended them.
         let mut ask: Vec<(Fact, Vec<Fact>)> = vec![];
         for (f, mut k) in facts.into_iter().zip(known) {
-            if k.iter().any(|k| squash(&k.value) == squash(&f.value)) {
+            // An ended fact counts only if the engine extracted it: a value someone posted and closed must
+            // not keep a later text that states it from being remembered.
+            if k.iter().any(|k| {
+                squash(&k.value) == squash(&f.value)
+                    && (k.valid_to.is_none() || engine.contains(&k.fact_id))
+            }) {
                 out.repeats += 1;
                 continue;
             }
@@ -446,6 +572,7 @@ impl Extractor {
                             valid_to: ep.occurred_at,
                             episode_id: ep.episode_id.clone(),
                         });
+                        out.ended.push(old.clone());
                     }
                     out.facts.push(f);
                 }
@@ -509,7 +636,7 @@ fn parse(reply: &str, text: &str, ep: &Episode) -> Vec<Fact> {
         {
             continue;
         }
-        let mut f = Fact::new(&feature.to_lowercase(), &kind, &value).from_episodes(&[ep]);
+        let mut f = Fact::new(&entity_name(&feature), &kind, &value).from_episodes(&[ep]);
         f.valid_from = ep.occurred_at;
         f.quote = Some(quote.chars().take(300).collect());
         if !out
@@ -522,8 +649,55 @@ fn parse(reply: &str, text: &str, ep: &Episode) -> Vec<Fact> {
     out
 }
 
+/// The name an extracted entity is stored under, so one thing named many ways is one entity: lower case,
+/// camelCase and snake_case and kebab-case split into words, punctuation as spaces, and a leading article
+/// dropped. `BillingExport`, `billing-export`, `billing_export` and `the billing export` are all
+/// `billing export`. A typed id (`deal:42`) is left as it is.
+pub fn entity_name(feature: &str) -> String {
+    let feature = feature.trim();
+    if let Some((ty, id)) = feature.split_once(':')
+        && !ty.is_empty()
+        && !id.is_empty()
+        && !ty.contains(' ')
+        && !id.contains(' ')
+    {
+        return feature.to_string();
+    }
+    // A space before each upper-case letter that follows a lower-case one: camelCase.
+    let mut split = String::with_capacity(feature.len() + 8);
+    let mut prev_lower = false;
+    for c in feature.chars() {
+        if c.is_uppercase() && prev_lower {
+            split.push(' ');
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        split.push(c);
+    }
+    let words = squash(&split);
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = words.strip_prefix(article)
+            && !rest.is_empty()
+        {
+            return rest.to_string();
+        }
+    }
+    words
+}
+
+/// The ways facts written before names were canonical may spell an entity named `name`.
+fn spellings(name: &str) -> Vec<String> {
+    let mut out = vec![name.to_string()];
+    if name.contains(' ') {
+        for sep in ["-", "_", ""] {
+            out.push(name.replace(' ', sep));
+        }
+        out.push(format!("the {name}"));
+    }
+    out
+}
+
 /// Lower case, runs of anything but letters and digits as one space: how quotes are matched to the text.
-fn squash(s: &str) -> String {
+pub(crate) fn squash(s: &str) -> String {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -552,9 +726,41 @@ pub struct Run {
 
 /// Read up to `limit` episodes of `scope` that `ex` hasn't, and commit what it finds, a batch at a time.
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
+    run_with(store, scope, ex, limit, None).await
+}
+
+/// What a run would commit, without committing it: per episode, the facts it would add and the known facts
+/// it would end. Episodes are reconciled against what is committed now, so in a dry run an episode is not
+/// compared with an earlier one in the same run (a real run commits that one first).
+pub async fn dry_run(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    limit: usize,
+) -> Result<(Run, Vec<Value>)> {
+    let mut report = vec![];
+    let r = run_with(store, scope, ex, limit, Some(&mut report)).await?;
+    Ok((r, report))
+}
+
+async fn run_with(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    limit: usize,
+    mut dry: Option<&mut Vec<Value>>,
+) -> Result<Run> {
     let id = ex.id();
     let actor = format!("extract:{id}");
     let schema = store.schema(scope, MAIN).await?;
+    // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.
+    let mut engine: std::collections::HashSet<String> = store
+        .fact_authors(scope)
+        .await?
+        .into_iter()
+        .filter(|(_, a)| a.starts_with("extract:"))
+        .map(|(f, _)| f)
+        .collect();
     let mut done = Run::default();
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
@@ -581,9 +787,10 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
                 .is_some_and(|d| d.starts_with(crate::goal::PREFIX))
         });
         let schema = schema.as_deref();
-        let results: Vec<(Episode, Result<Read>)> = futures::stream::iter(todo)
+        // First every episode's facts, in parallel: the model calls are the slow part.
+        let found: Vec<(Episode, Result<Found>)> = futures::stream::iter(todo)
             .map(|ep| async move {
-                let r = ex.read(store, scope, schema, &ep).await;
+                let r = ex.found(schema, &ep).await;
                 (ep, r)
             })
             .buffer_unordered(PARALLEL)
@@ -594,27 +801,12 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
             extractor: id.clone(),
             facts: FAILED_TRY,
         };
-        let (mut facts, mut read, mut failed, mut closures) = (vec![], vec![], vec![], vec![]);
-        failed.extend(unreadable.into_iter().map(try_failed));
-        read.extend(own.into_iter().map(|e| Extraction {
-            episode_id: e.episode_id,
-            extractor: id.clone(),
-            facts: 0,
-        }));
-        for (ep, r) in results {
+        let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
+        let mut ok: Vec<(Episode, Vec<Fact>, usize)> =
+            own.into_iter().map(|e| (e, vec![], 0)).collect();
+        for (ep, r) in found {
             match r {
-                Ok(r) => {
-                    done.refused += r.refused;
-                    done.repeats += r.repeats;
-                    done.closed += r.closures.len();
-                    read.push(Extraction {
-                        episode_id: ep.episode_id.clone(),
-                        extractor: id.clone(),
-                        facts: r.facts.len() as i64,
-                    });
-                    facts.extend(r.facts);
-                    closures.extend(r.closures);
-                }
+                Ok((facts, refused)) => ok.push((ep, facts, refused)),
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
                     eprintln!("extract {}: {e:#}", ep.episode_id);
                     failed.push(try_failed(ep.episode_id));
@@ -626,15 +818,101 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
                 }
             }
         }
-        done.failed += failed.len();
-        if !read.is_empty() || !failed.is_empty() {
-            let n = read.len();
-            read.extend(failed);
-            store
-                .commit_extracted(scope, &actor, &facts, &read, &closures)
-                .await?;
-            done.episodes += n;
-            done.facts += facts.len();
+        // Then reconcile and commit in waves, oldest first: an episode goes in the wave after the last one
+        // holding an earlier episode with a fact of the same feature and kind, so it is reconciled against
+        // what that one committed (a new owner in the same batch still ends the old one). Episodes with
+        // nothing in common share a wave and reconcile in parallel.
+        ok.sort_by_key(|(ep, _, _)| ep.occurred_at);
+        let mut wave_of: std::collections::HashMap<(String, String), usize> = Default::default();
+        let mut waves: Vec<Vec<(Episode, Vec<Fact>, usize)>> = vec![];
+        for (ep, facts, refused) in ok {
+            let keys: Vec<(String, String)> = facts
+                .iter()
+                .map(|f| (f.entity.clone(), f.predicate.clone()))
+                .collect();
+            let w = keys
+                .iter()
+                .filter_map(|k| wave_of.get(k).map(|w| w + 1))
+                .max()
+                .unwrap_or(0);
+            for k in keys {
+                wave_of.insert(k, w);
+            }
+            if waves.len() <= w {
+                waves.resize_with(w + 1, Vec::new);
+            }
+            waves[w].push((ep, facts, refused));
+        }
+        if waves.is_empty() {
+            waves.push(vec![]);
+        }
+        let last = waves.len() - 1;
+        for (i, wave) in waves.into_iter().enumerate() {
+            let known = &engine;
+            let results: Vec<(Episode, Result<Read>)> = futures::stream::iter(wave)
+                .map(|(ep, facts, refused)| async move {
+                    let r = ex.reconcile(store, scope, &ep, facts, refused, known).await;
+                    (ep, r)
+                })
+                .buffer_unordered(PARALLEL)
+                .collect()
+                .await;
+            let (mut facts, mut read, mut closures) = (vec![], vec![], vec![]);
+            for (ep, r) in results {
+                match r {
+                    Ok(r) => {
+                        done.refused += r.refused;
+                        done.repeats += r.repeats;
+                        done.closed += r.closures.len();
+                        if let Some(report) = dry.as_deref_mut() {
+                            let fact = |f: &Fact| {
+                                json!({"entity": f.entity, "kind": f.predicate, "value": f.value,
+                                       "quote": f.quote, "fact_id": f.fact_id})
+                            };
+                            report.push(json!({
+                                "episode_id": ep.episode_id,
+                                "source": ep.source,
+                                "adds": r.facts.iter().map(fact).collect::<Vec<_>>(),
+                                "ends": r.ended.iter().map(fact).collect::<Vec<_>>(),
+                                "repeats": r.repeats,
+                                "refused": r.refused,
+                            }));
+                        }
+                        read.push(Extraction {
+                            episode_id: ep.episode_id.clone(),
+                            extractor: id.clone(),
+                            facts: r.facts.len() as i64,
+                        });
+                        facts.extend(r.facts);
+                        closures.extend(r.closures);
+                    }
+                    Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                        eprintln!("extract {}: {e:#}", ep.episode_id);
+                        failed.push(try_failed(ep.episode_id));
+                    }
+                    Err(e) => {
+                        eprintln!("extract {}: {e:#}", ep.episode_id);
+                        done.failed += 1;
+                        done.unavailable += 1;
+                    }
+                }
+            }
+            // Failed tries are recorded with the last wave.
+            if i == last {
+                done.failed += failed.len();
+                read.append(&mut failed);
+            }
+            if !read.is_empty() {
+                let n = read.iter().filter(|x| x.facts != FAILED_TRY).count();
+                if dry.is_none() {
+                    store
+                        .commit_extracted(scope, &actor, &facts, &read, &closures)
+                        .await?;
+                    engine.extend(facts.iter().map(|f| f.fact_id.clone()));
+                }
+                done.episodes += n;
+                done.facts += facts.len();
+            }
         }
     }
     Ok(done)

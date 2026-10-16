@@ -14,7 +14,7 @@ use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFact
 const SPCS_TOKEN: &str = "/snowflake/session/token";
 
 /// `SNOWFLAKE_PAT`, or the file `SNOWFLAKE_PAT_FILE` names (SPCS mounts secret references as files).
-fn snowflake_pat() -> Option<String> {
+pub fn snowflake_pat() -> Option<String> {
     secret("SNOWFLAKE_PAT")
 }
 

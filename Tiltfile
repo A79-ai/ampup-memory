@@ -1,14 +1,14 @@
 # Local dev loop: the harness stack (Polaris + SeaweedFS in Docker), the engine built on every
 # source change, a corpus loaded into one scope and `memstore serve` with MCP at /mcp.
 #
-#   tilt up                                   # synthetic corpus (memstore gen), scope org
+#   tilt up                                   # an empty memory: no corpus is loaded
 #   tilt up -- --corpus ~/Downloads/corpus     # a corpus of your own (episodes.jsonl, facts.jsonl)
 #   tilt down                                 # stops the stack; it keeps no volumes, so data goes too
 #
 # Locally there is no caller identity: every request reads as group --group, so serve stays on
 # 127.0.0.1 (see README, "Engineering brain on a laptop").
 
-config.define_string('corpus', usage='corpus dir with episodes.jsonl and facts.jsonl; default: a generated one')
+config.define_string('corpus', usage='corpus dir with episodes.jsonl and facts.jsonl; default: none, nothing is loaded')
 config.define_string('scope', usage='scope to index and serve (default org)')
 config.define_string('port', usage='serve port (default 8080)')
 config.define_string('group', usage='group every request reads as (default local)')
@@ -44,17 +44,19 @@ local_resource(
     labels=['engine'],
 )
 
+# No corpus, nothing is loaded: a dev memory never fills with synthetic data by default (a synthetic one is
+# `memstore gen 42 1000 <dir>`, passed with --corpus).
 if corpus:
-    seed = 'C=%s' % corpus
+    load_cmd = (engine + 'set -e; C=%s; rm -rf $MEMSTORE_INDEX_URI; ' % corpus +
+            B + ' load $C; ' + B + ' index ' + scope)
 else:
-    seed = 'C=%s/corpus; [ -f $C/episodes.jsonl ] || %s gen 42 1000 $C' % (state, B)
+    load_cmd = 'echo "no corpus given (tilt up -- --corpus <dir>): nothing loaded"'
 
 # The stack keeps no volumes, so after the stack restarts trigger `load` again (the index is
 # rebuilt with it).
 local_resource(
     'load',
-    engine + 'set -e; ' + seed + '; rm -rf $MEMSTORE_INDEX_URI; ' +
-        B + ' load $C; ' + B + ' index ' + scope,
+    load_cmd,
     resource_deps=['build', 'polaris-init'],
     trigger_mode=TRIGGER_MODE_MANUAL,
     labels=['data'],

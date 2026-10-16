@@ -114,6 +114,9 @@ enum Cmd {
     /// Schemas: list the built-in ones, read or set a scope's
     #[command(subcommand)]
     Schema(SchemaCmd),
+    /// The episode types (sales_call, slack_thread, email, crm_update, doc): their catalogs and how they cite
+    #[command(subcommand)]
+    EpisodeType(EpisodeTypeCmd),
     /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
     #[command(subcommand)]
     Goal(GoalCmd),
@@ -166,6 +169,12 @@ enum Cmd {
         /// Most episodes to read in this run
         #[arg(long, default_value_t = 1000)]
         limit: usize,
+        /// Print what the run would add and end, one JSON line per episode, and commit nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// Fill missing fact quotes from their source episodes
     BackfillQuotes {
@@ -193,6 +202,25 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum EpisodeTypeCmd {
+    /// Every episode type: its format, the sources it claims, its catalog's size
+    List,
+    /// One type's catalog (checked like a schema), its item types and the predicates the engine writes
+    Show { name: String },
+    /// Split a body file into the units a model reads and facts cite; with --quote, the unit a quote cites
+    Units {
+        /// The episode type, or `auto` to pick it from --source
+        name: String,
+        file: String,
+        /// The episode's source (used by `auto`)
+        #[arg(long, default_value = "")]
+        source: String,
+        #[arg(long)]
+        quote: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
 enum SchemaCmd {
     /// The built-in schemas
     List,
@@ -376,7 +404,7 @@ enum DatasetCmd {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 enum CheckCmd {
     /// Many writers commit at once: no lost or double commits, one ledger chain
     Concurrent {
@@ -407,6 +435,15 @@ enum CheckCmd {
         writers: usize,
         commits: usize,
         skew_secs: u64,
+    },
+    /// Episodes written by more than one source (the same text remembered twice before PR 53): each one's
+    /// rows, so an operator can re-ACL any that a later copy widened
+    Collisions {
+        #[arg(default_value = "org")]
+        scope: String,
+        /// A `serve --local` directory, instead of the catalog the environment names
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// A write becomes visible to another warm reader within NFR-3's 5 minutes
     Freshness { scope: String, samples: usize },
@@ -448,6 +485,39 @@ fn main() -> Result<()> {
         .block_on(Box::pin(run(cli.command, cli.direct)))
 }
 
+/// `memstore extract`: one run, or with `dry_run` what a run would do.
+async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Result<()> {
+    let ex = memstore::extract::Extractor::from_env()?
+        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let scope = Scope::parse(scope)?;
+    store.ensure_scope(&scope).await?;
+    let r = if dry_run {
+        let (r, report) = memstore::extract::dry_run(store, &scope, &ex, limit).await?;
+        for line in report {
+            println!("{line}");
+        }
+        eprintln!(
+            "{}: dry run, nothing committed: {} episodes would add {} facts and end {}",
+            ex.id(),
+            r.episodes,
+            r.facts,
+            r.closed
+        );
+        return Ok(());
+    } else {
+        memstore::extract::run(store, &scope, &ex, limit).await?
+    };
+    println!(
+        "{}: read {} episodes, {} facts, ended {}, {} failed (retried next run)",
+        ex.id(),
+        r.episodes,
+        r.facts,
+        r.closed,
+        r.failed
+    );
+    Ok(())
+}
+
 /// `user` or `user:group1,group2`.
 fn principal(user: &str) -> Principal {
     let (user, groups) = user.split_once(':').unwrap_or((user, ""));
@@ -468,6 +538,25 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
             return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
+        }
+        Cmd::Check(
+            c @ CheckCmd::Collisions {
+                local: Some(dir), ..
+            },
+        ) => {
+            let catalog = memstore::platform::local_dir(dir).await?;
+            let store = Store::new(catalog.clone());
+            println!("{}", check(c.clone(), catalog, &store).await?);
+            return Ok(());
+        }
+        Cmd::Extract {
+            scope,
+            limit,
+            dry_run,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return extract(&store, scope, *limit, *dry_run).await;
         }
         Cmd::Hook { event } => {
             if let Err(e) = memstore::hook::run(event).await {
@@ -522,6 +611,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Goal(GoalCmd::Check { file, schema }) => {
             return goal_check(file, schema.as_deref());
         }
+        Cmd::EpisodeType(e) => return episode_type(e),
         Cmd::Dataset(d) => return dataset(d).await,
         _ => {}
     }
@@ -730,21 +820,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             println!("{} hits in {} ms", hits.len(), t.elapsed().as_millis());
         }
-        Cmd::Extract { scope, limit } => {
-            let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
-                anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)")
-            })?;
-            let scope = Scope::parse(&scope)?;
-            store.ensure_scope(&scope).await?;
-            let r = memstore::extract::run(&store, &scope, &ex, limit).await?;
-            println!(
-                "{}: read {} episodes, {} facts, {} failed (retried next run)",
-                ex.id(),
-                r.episodes,
-                r.facts,
-                r.failed
-            );
-        }
+        Cmd::Extract {
+            scope,
+            limit,
+            dry_run,
+            ..
+        } => extract(&store, &scope, limit, dry_run).await?,
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
                 "{}",
@@ -798,8 +879,94 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
         | Cmd::Schema(SchemaCmd::List)
-        | Cmd::Schema(SchemaCmd::Check { .. }) => {
+        | Cmd::Schema(SchemaCmd::Check { .. })
+        | Cmd::EpisodeType(_) => {
             unreachable!("handled before the catalog")
+        }
+    }
+    Ok(())
+}
+
+/// `episode-type`: the episode types, their catalogs, and how a body splits into the units facts cite.
+fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
+    use memstore::episode_types as et;
+    match cmd {
+        EpisodeTypeCmd::List => {
+            for t in et::all() {
+                let c = et::catalog(*t)?;
+                let preds: usize = c.types.values().map(|d| d.predicates.len()).sum();
+                let prefixes = match t.source_prefixes() {
+                    [] => "(every source no other type claims)".to_string(),
+                    p => p.join(" "),
+                };
+                println!(
+                    "{:13} {:11} {:3} predicates  model: {:3}  sources: {prefixes}",
+                    t.name(),
+                    format!("{:?}", t.format()).to_lowercase(),
+                    preds,
+                    if t.uses_model() { "yes" } else { "no" },
+                );
+            }
+        }
+        EpisodeTypeCmd::Show { name } => {
+            let t = et::by_name(name)?;
+            println!("{}\n", et::catalog(t)?.summary());
+            println!(
+                "items (named <type>:<episode>#<n> by the engine): {}",
+                t.items().join(", ")
+            );
+            println!(
+                "written by the engine, not the model: {}",
+                t.engine_predicates().join(", ")
+            );
+            println!("instructions: {}", t.instructions());
+        }
+        EpisodeTypeCmd::Units {
+            name,
+            file,
+            source,
+            quote,
+        } => {
+            let body = std::fs::read(file).map_err(|e| anyhow::anyhow!("read {file}: {e}"))?;
+            let mut ep = memstore::Episode::new(source, &body, &["*"]);
+            ep.source = source.clone();
+            let t = if name == "auto" {
+                et::of(&ep)
+            } else {
+                et::by_name(name)?
+            };
+            let units = t.units(&ep)?;
+            println!("{} ({:?}): {} units", t.name(), t.format(), units.len());
+            match quote {
+                None => {
+                    for u in units.iter().take(20) {
+                        println!(
+                            "  {:>4}  {:28}  {}",
+                            u.index,
+                            u.cite.describe(),
+                            u.text.chars().take(90).collect::<String>()
+                        );
+                    }
+                    for f in t.engine_facts(&ep, &units)? {
+                        println!(
+                            "  engine fact: {} {} = {}  ({})",
+                            f.subject,
+                            f.predicate,
+                            f.value,
+                            f.cite.describe()
+                        );
+                    }
+                }
+                Some(q) => match et::locate(&units, q, None) {
+                    Some(u) => println!(
+                        "cites unit {}: {}  {}",
+                        u.index,
+                        u.cite.describe(),
+                        serde_json::to_string(&u.cite)?
+                    ),
+                    None => anyhow::bail!("the quote is in no unit"),
+                },
+            }
         }
     }
     Ok(())
@@ -1121,6 +1288,22 @@ async fn check(
         } => {
             checks::concurrent_commits(catalog, &Scope::parse(&scope)?, writers, commits, shared)
                 .await?
+        }
+        CheckCmd::Collisions { scope, .. } => {
+            let shared = store.shared_episodes(&Scope::parse(&scope)?).await?;
+            let mut out = format!(
+                "{} episode(s) with rows from more than one source\n",
+                shared.len()
+            );
+            for (id, rows) in shared {
+                out.push_str(&format!("{id}\n"));
+                for (source, acl, at) in rows {
+                    let when = chrono::DateTime::from_timestamp_micros(at)
+                        .map_or(at.to_string(), |t| t.to_rfc3339());
+                    out.push_str(&format!("  {when}\t{source}\t{}\n", acl.join(",")));
+                }
+            }
+            out.trim_end().to_string()
         }
         CheckCmd::Pinning { scope, writes } => {
             checks::snapshot_pinning(store, &Scope::parse(&scope)?, writes).await?

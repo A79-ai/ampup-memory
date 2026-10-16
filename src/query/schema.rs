@@ -487,6 +487,7 @@ impl Schema {
                     .with_context(|| format!("{}: not a number", what()))?;
                 f.value = format_number(n);
                 f.value_num = Some(n);
+                f.unit = pd.unit.clone();
             }
             ValueType::Date => {
                 let d = parse_day(&f.value).with_context(|| format!("{}: not a date", what()))?;

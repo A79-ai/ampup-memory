@@ -917,6 +917,7 @@ async fn export_facts(
                 "valid_from": f.valid_from, "valid_to": f.valid_to, "source_episodes": f.source_episodes,
                 "quote": f.quote, "entity_type": f.entity_type, "value_type": f.value_type,
                 "value_num": f.value_num, "value_ts": f.value_ts, "value_ref": f.value_ref,
+                "unit": f.unit, "cite": crate::cite_json(&f), "time_basis": f.time_basis,
                 "commit_id": commit,
             }));
         }
