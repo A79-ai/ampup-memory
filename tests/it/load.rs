@@ -1,8 +1,9 @@
 //! Search latency under parallel load: 12 clients search one `memstore serve` at once, the way the ORCA-bench
 //! gateway does: each search is a fact search (`/search`) with a passage search (`/query` passages) beside it,
 //! each call on a new connection, with a short pause between searches. The server's catalog is rebuilt every
-//! 3 s and its tables pass the hard staleness limit after 2 s, so the run crosses both several times: the cache
-//! must carry over a rebuild, and readers that do block on one table must share one catalog load.
+//! 3 s and its tables pass the hard staleness limit after 2 s. Each client searches at least 15 times and for
+//! at least 7 s, however fast the machine, so the run crosses both several times: the cache must carry over a
+//! rebuild, and readers that do block on one table must share one catalog load.
 //!
 //! p99 of a search (both calls) must stay under 1 s, and no call may fail.
 //!
@@ -22,7 +23,10 @@ use sha2::Digest;
 
 const KEY: &str = "msk_reader_for_load";
 const CLIENTS: usize = 12;
+/// Each client's searches, at least.
 const SEARCHES: usize = 15;
+/// How long each client keeps searching, at least: more than two of the catalog's 3 s rebuilds.
+const RUN: Duration = Duration::from_secs(7);
 const WORDS: [&str; 24] = [
     "checkout",
     "payment",
@@ -208,7 +212,10 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
         let s = s.clone();
         tokio::spawn(async move {
             let mut took = vec![];
-            for j in 0..SEARCHES {
+            for j in 0.. {
+                if j >= SEARCHES && run.elapsed() >= RUN {
+                    break;
+                }
                 took.push(search(&s, &query(i, j)).await);
                 tokio::time::sleep(Duration::from_millis(((i * 131 + j * 197) % 600) as u64)).await;
             }
@@ -231,10 +238,6 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
         at(0.9),
         at(0.99),
         took[took.len() - 1]
-    );
-    assert!(
-        run.elapsed() > Duration::from_secs(6),
-        "the run must cross the 3 s catalog rebuild more than once"
     );
     assert!(at(0.99) < Duration::from_secs(1), "p99 {:?}", at(0.99));
 
