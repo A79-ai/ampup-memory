@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod offboard;
 pub mod people;
 pub mod platform;
+pub mod qa_log;
 pub mod query;
 pub mod retention;
 pub mod search;
@@ -83,6 +84,7 @@ const RETRACTIONS: &str = "episode_retractions";
 /// What a goal's summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 const AGGREGATES: &str = "aggregates";
+const QA_LOG: &str = "qa_log";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
 /// committed row holds on every branch.
 const RETENTION: &str = "retention";
@@ -1461,6 +1463,7 @@ impl Store {
             .await?;
         self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
             .await?;
+        self.ensure_table(&ns, QA_LOG, qa_log_schema()?).await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
@@ -1469,6 +1472,7 @@ impl Store {
             absent.remove(&format!("{ns}.{RETRACTIONS}"));
             absent.remove(&format!("{ns}.{RETENTION}"));
             absent.remove(&format!("{ns}.{AGGREGATES}"));
+            absent.remove(&format!("{ns}.{QA_LOG}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -3957,6 +3961,37 @@ impl Store {
             .map(|(_, f)| vis.annotate(f, who)))
     }
 
+    /// The facts of `ids` that `who` may read on main, by id, in one pass over the facts. Read from the cached
+    /// table first; only when some id isn't found there is the table refreshed (once) and read again, so a fact
+    /// committed a moment ago is found without every lookup emptying the cache.
+    pub async fn facts_seen(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        ids: &BTreeSet<String>,
+    ) -> Result<HashMap<String, Fact>> {
+        let ns = scope.namespace();
+        let mut found = HashMap::new();
+        for fresh in [false, true] {
+            if fresh {
+                if found.len() == ids.len() {
+                    break;
+                }
+                self.invalidate(&ns, FACTS);
+            }
+            let (vis, facts) =
+                tokio::try_join!(self.visibility(scope, MAIN), self.rows(&ns, FACTS))?;
+            found = facts
+                .rows
+                .iter()
+                .flat_map(|b| decode_facts(b, "source_episodes"))
+                .filter(|(c, f)| ids.contains(&f.fact_id) && vis.allows(c, f, who, None))
+                .map(|(_, f)| (f.fact_id.clone(), vis.annotate(f, who)))
+                .collect();
+        }
+        Ok(found)
+    }
+
     /// Who wrote each committed fact of `scope` on main: the actor of the commit that added it (`extract:<model>`
     /// for the engine's extraction, the caller for `/facts`, an import's name for an import).
     pub async fn fact_authors(&self, scope: &Scope) -> Result<HashMap<String, String>> {
@@ -4886,6 +4921,25 @@ fn aggregates_schema() -> Result<Schema> {
         // Who the run was for: `*` (every episode about the subject) or the ACL entry whose episodes it
         // read. Absent on runs from before audiences: those were for everyone.
         ("audience", false, PrimitiveType::String),
+    ])
+}
+
+fn qa_log_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        // One answer's rows share it; the newest is the answer as it stands (a later rating).
+        ("answer_id", true, PrimitiveType::String),
+        ("asker", true, PrimitiveType::String),
+        ("goal", false, PrimitiveType::String),
+        ("question", true, PrimitiveType::String),
+        ("answer", false, PrimitiveType::String),
+        // helpful | not_helpful
+        ("rating", false, PrimitiveType::String),
+        // The fact ids the answer cited, comma-joined, and the episodes they come from.
+        ("cited", true, PrimitiveType::String),
+        ("episodes", true, PrimitiveType::String),
+        ("asked_at", true, PrimitiveType::Timestamptz),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }
 

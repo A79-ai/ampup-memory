@@ -193,6 +193,17 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// The answer log: what agents asked this memory and the facts their answers cited (`log_answer`), newest
+    /// first, as JSON lines
+    QaLog {
+        scope: String,
+        /// Only answers logged for this goal
+        #[arg(long)]
+        goal: Option<String>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Summarise what active goals' facts add up to, per subject (item statuses, element scores, flags)
     Aggregate {
         #[arg(default_value = "org")]
@@ -583,6 +594,14 @@ fn main() -> Result<()> {
 const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
 MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-batch, openai, anthropic, bedrock, vertex or cortex)";
 
+/// `memstore qa-log`: the answer log, as JSON lines.
+async fn qa_log(store: &Store, scope: &str, goal: Option<&str>) -> Result<()> {
+    for l in memstore::qa_log::list(store, &Scope::parse(scope)?, goal).await? {
+        println!("{}", serde_json::to_string(&l)?);
+    }
+    Ok(())
+}
+
 /// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write, or
 /// with `show` a subject's current aggregates as the operator reads them.
 async fn aggregate(
@@ -719,6 +738,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return extract(&store, scope, *limit, *dry_run).await;
+        }
+        Cmd::QaLog {
+            scope,
+            goal,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return qa_log(&store, scope, goal.as_deref()).await;
         }
         Cmd::Brief {
             scope,
@@ -991,6 +1018,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let v = memstore::brief::brief(&session, &store, &principal(&user), &subject).await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
+        Cmd::QaLog { scope, goal, .. } => qa_log(&store, &scope, goal.as_deref()).await?,
         Cmd::Query { scope, user, query } => {
             let text = match query.strip_prefix('@') {
                 Some(path) => std::fs::read_to_string(path)?,

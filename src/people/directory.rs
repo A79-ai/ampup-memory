@@ -209,10 +209,14 @@ pub struct Forgotten {
     pub quotes: usize,
     /// Closures whose evidence was one of them.
     pub closures: usize,
+    /// Answers they logged (`log_answer`): their questions.
+    #[serde(default)]
+    pub answers: usize,
 }
 
 impl Forgotten {
     pub fn add(&mut self, o: &Forgotten) {
+        self.answers += o.answers;
         self.episodes += o.episodes;
         self.facts += o.facts;
         self.quotes += o.quotes;

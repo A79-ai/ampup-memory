@@ -30,9 +30,9 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES,
-    RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files,
-    strings, timestamps,
+    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG,
+    QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings,
+    read_files, strings, timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -417,6 +417,15 @@ impl Store {
         if !self.catalog.table_exists(&ident).await? {
             return Ok(Forgotten::default());
         }
+        // What they asked the memory is theirs too.
+        let asked = self
+            .rewrite_table(ns, QA_LOG, &mut |b| {
+                Ok(strings(b, "asker")
+                    .iter()
+                    .map(|a| Some(user_id(a) != user_id(user)))
+                    .collect())
+            })
+            .await?;
         let prefix = format!("{}:{}:", crate::server::REMEMBER_SOURCE, user_id(user));
         let authored = |source: &str| source.to_lowercase().starts_with(&prefix);
         let episodes = self.table(ns, EPISODES).await?;
@@ -434,7 +443,10 @@ impl Store {
             }
         }
         if theirs.is_empty() {
-            return Ok(Forgotten::default());
+            return Ok(Forgotten {
+                answers: asked,
+                ..Default::default()
+            });
         }
         // An id another source shares (an episode written before `remember_memory` ids covered their
         // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
@@ -443,6 +455,7 @@ impl Store {
             .erase_in(ns, &gone, &|_, source| authored(source))
             .await?;
         out.episodes = theirs.len();
+        out.answers += asked;
         Ok(out)
     }
 
@@ -543,6 +556,25 @@ impl Store {
                 .collect())
         })
         .await?;
+        // A logged answer cited facts of its episodes: it goes with them, as does one citing an episode no
+        // longer stored at all (logged while an earlier erasure ran).
+        let stored: HashSet<String> = read_files(&episodes, HashMap::new())
+            .await?
+            .values()
+            .flat_map(|v| v.iter())
+            .flat_map(|b| strings(b, "episode_id"))
+            .collect();
+        out.answers = self
+            .rewrite_table(ns, QA_LOG, &mut |b| {
+                Ok(strings(b, "episodes")
+                    .iter()
+                    .map(|eps| {
+                        let mut cited = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
+                        Some(!cited.any(|e| gone.contains(e) || !stored.contains(e)))
+                    })
+                    .collect())
+            })
+            .await?;
         for id in gone {
             let path = body_path(&episodes, id);
             let io = episodes.file_io();
