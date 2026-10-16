@@ -239,3 +239,129 @@ pub fn check(jsonl: &str) -> anyhow::Result<usize> {
 pub fn schema() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(Envelope)).expect("a schema serializes")
 }
+
+/// Where payloads wait to be sent, and the customer's own copy of each.
+///
+/// Every payload is appended to the mirror (`telemetry.jsonl`, the customer's record of everything
+/// that leaves) and to the spool before any attempt to send it. The spool is sent in batches and
+/// keeps what the control plane hasn't taken, so an unreachable control plane loses nothing and stops
+/// nothing: the server goes on serving, and the spool drains when it's back.
+pub struct Outbox {
+    credential: std::path::PathBuf,
+    mirror: std::path::PathBuf,
+    spool: std::path::PathBuf,
+}
+
+/// Most payloads the spool keeps (the oldest go first): a day of heartbeats a minute apart.
+pub const SPOOL_MAX: usize = 1440;
+/// The mirror is rolled over to `.1` past this size.
+pub const MIRROR_MAX_BYTES: u64 = 10 << 20;
+
+impl Outbox {
+    /// Exporting: on when `MEMSTORE_DEPLOYMENT_CREDENTIAL` is set, unless `MEMSTORE_TELEMETRY=off`.
+    /// The mirror is `MEMSTORE_TELEMETRY_MIRROR`, else `telemetry.jsonl` beside the credential.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        let Ok(credential) = std::env::var("MEMSTORE_DEPLOYMENT_CREDENTIAL") else {
+            return Ok(None);
+        };
+        match std::env::var("MEMSTORE_TELEMETRY").as_deref() {
+            Ok("off") => return Ok(None),
+            Ok("on") | Err(_) => {}
+            Ok(v) => anyhow::bail!("MEMSTORE_TELEMETRY is on or off, not {v}"),
+        }
+        let credential = std::path::PathBuf::from(credential);
+        let dir = credential
+            .parent()
+            .map_or_else(|| std::path::PathBuf::from("."), |d| d.to_path_buf());
+        let mirror = std::env::var("MEMSTORE_TELEMETRY_MIRROR")
+            .map_or_else(|_| dir.join("telemetry.jsonl"), Into::into);
+        Ok(Some(Outbox {
+            spool: dir.join("telemetry.spool.jsonl"),
+            credential,
+            mirror,
+        }))
+    }
+
+    pub fn mirror(&self) -> &std::path::Path {
+        &self.mirror
+    }
+
+    /// Queue `e`: into the mirror, then the spool.
+    pub fn record(&self, e: &Envelope) -> anyhow::Result<()> {
+        use std::io::Write;
+        let line = serde_json::to_string(e)? + "\n";
+        if std::fs::metadata(&self.mirror).is_ok_and(|m| m.len() > MIRROR_MAX_BYTES) {
+            std::fs::rename(&self.mirror, self.mirror.with_extension("jsonl.1"))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.mirror)?
+            .write_all(line.as_bytes())?;
+        let mut lines = self.spooled()?;
+        lines.push(line.trim_end().to_string());
+        let keep = lines.len().saturating_sub(SPOOL_MAX);
+        self.write_spool(&lines[keep..])
+    }
+
+    fn spooled(&self) -> anyhow::Result<Vec<String>> {
+        match std::fs::read_to_string(&self.spool) {
+            Ok(t) => Ok(t
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(String::from)
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn write_spool(&self, lines: &[String]) -> anyhow::Result<()> {
+        let tmp = self.spool.with_extension("jsonl.tmp");
+        let mut text = lines.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &self.spool)?;
+        Ok(())
+    }
+
+    /// Payloads waiting to be sent.
+    pub fn pending(&self) -> anyhow::Result<usize> {
+        Ok(self.spooled()?.len())
+    }
+
+    /// Send the spool, oldest first, in batches; the number sent. A batch the control plane refuses
+    /// as malformed (400) is dropped (sending it again can't help), anything else stops the round.
+    pub async fn flush(&self) -> anyhow::Result<usize> {
+        let cred = crate::deployment::Credential::load(&self.credential)?;
+        let mut sent = 0;
+        loop {
+            let lines = self.spooled()?;
+            if lines.is_empty() {
+                return Ok(sent);
+            }
+            let n = lines.len().min(100);
+            let batch: Vec<serde_json::Value> = lines[..n]
+                .iter()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            let (status, body) = cred
+                .call("POST", "/v1/telemetry", &serde_json::Value::Array(batch))
+                .await?;
+            match status {
+                200 => sent += n,
+                400 => eprintln!(
+                    "telemetry: the control plane refused {n} payloads ({}); dropped",
+                    body["error"]
+                ),
+                _ => anyhow::bail!("control plane answered {status}: {}", body["error"]),
+            }
+            // Re-read: a payload recorded while this batch was in flight stays.
+            let now = self.spooled()?;
+            let done = now.iter().take_while(|l| lines[..n].contains(l)).count();
+            self.write_spool(&now[done..])?;
+        }
+    }
+}

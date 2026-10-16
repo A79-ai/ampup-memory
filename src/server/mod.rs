@@ -450,6 +450,22 @@ pub async fn serve_with(
         }
     }
     tokio::spawn(flush_key_uses(state.clone()));
+    if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
+        let every = match std::env::var("MEMSTORE_TELEMETRY_INTERVAL_SECS") {
+            Ok(v) => Duration::from_secs(
+                v.parse::<u64>()
+                    .context("MEMSTORE_TELEMETRY_INTERVAL_SECS")?
+                    .max(5),
+            ),
+            Err(_) => Duration::from_secs(60),
+        };
+        eprintln!(
+            "telemetry: state every {}s to the control plane; a copy of each payload in {}",
+            every.as_secs(),
+            outbox.mirror().display()
+        );
+        tokio::spawn(export_telemetry(state.clone(), outbox, every));
+    }
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -3816,6 +3832,59 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
         .header("content-type", "text/plain; version=0.0.4")
         .body(Full::new(Bytes::from(state.metrics.render())))
         .unwrap()
+}
+
+/// Send this server's state to its control plane: every `every`, and as soon as its conditions change.
+/// It runs apart from serving, which an unreachable control plane never touches: payloads wait in the
+/// spool, and sending backs off to once a minute until it answers again.
+async fn export_telemetry(state: Arc<State>, outbox: crate::telemetry::Outbox, every: Duration) {
+    use crate::telemetry::Payload;
+    let tick = Duration::from_secs(5).min(every);
+    let mut last: Option<(std::time::Instant, Vec<crate::telemetry::Condition>)> = None;
+    let mut retry_at = std::time::Instant::now();
+    let mut failing = false;
+    loop {
+        match telemetry_state(&state) {
+            Ok(e) => {
+                let Payload::State(s) = &e.payload;
+                let due = last
+                    .as_ref()
+                    .is_none_or(|(at, c)| at.elapsed() >= every || *c != s.conditions);
+                if due {
+                    let changed = last.as_ref().is_some_and(|(_, c)| *c != s.conditions);
+                    last = Some((std::time::Instant::now(), s.conditions.clone()));
+                    if let Err(err) = outbox.record(&e) {
+                        eprintln!("telemetry: not recorded: {err:#}");
+                    }
+                    // A change of health is sent now, not at the next retry.
+                    if changed {
+                        retry_at = std::time::Instant::now();
+                    }
+                }
+            }
+            Err(err) => eprintln!("telemetry: no state: {err:#}"),
+        }
+        if std::time::Instant::now() >= retry_at && outbox.pending().unwrap_or(0) > 0 {
+            match outbox.flush().await {
+                Ok(_) => {
+                    if failing {
+                        eprintln!("telemetry: the control plane answers again; spool sent");
+                    }
+                    failing = false;
+                }
+                Err(err) => {
+                    if !failing {
+                        eprintln!(
+                            "telemetry: can't reach the control plane ({err:#}); keeping payloads, retrying each minute"
+                        );
+                    }
+                    failing = true;
+                    retry_at = std::time::Instant::now() + Duration::from_secs(60);
+                }
+            }
+        }
+        tokio::time::sleep(tick).await;
+    }
 }
 
 /// The state payload this server would send its control plane now (`crate::telemetry`).
