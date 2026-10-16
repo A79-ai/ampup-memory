@@ -28,6 +28,7 @@ To use a team server instead, set `MEMSTORE_URL`, and set `MEMSTORE_TOKEN` to yo
 |---|---|---|
 | `MEMSTORE_URL` | `http://127.0.0.1:8080` | Where the memory is. |
 | `MEMSTORE_TOKEN` | none | A bearer token for a server with token auth. |
+| `MEMSTORE_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |
 | `MEMSTORE_CAPTURE` | on | Set it to `off` to stop sessions being remembered. Recall still works. |
 
 ## Notes
