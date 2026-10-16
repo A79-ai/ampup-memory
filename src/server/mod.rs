@@ -386,6 +386,9 @@ pub async fn serve_with(
     );
     let limiter = ratelimit::Limiter::configured(options.rate_limit, options.ingest_rate_limit)?;
     crate::telemetry::DeploymentId::from_env().context("MEMSTORE_DEPLOYMENT_ID")?;
+    if let Some(cap) = crate::workspace::deployment_cap()? {
+        eprintln!("memstore: capped at {cap} episodes (MEMSTORE_MAX_EPISODES)");
+    }
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
     let recorder = audit::Recorder::new();
@@ -2365,6 +2368,13 @@ async fn handle(
         };
         return Ok(match ingest_episodes(&state, &actor, &body).await {
             Ok(v) => reply(StatusCode::OK, v),
+            Err(ref e) if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() => {
+                // Not retried: a connector that resends gets the same answer until the cap moves.
+                reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": c.0, "cap_reached": true}),
+                )
+            }
             Err(e) => match e.downcast_ref::<BadRequest>() {
                 Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
                 None => {
@@ -2896,6 +2906,10 @@ async fn handle(
         };
         return Ok(match done {
             Ok(v) => reply(StatusCode::OK, v),
+            Err(ref e) if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() => reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": c.0, "cap_reached": true}),
+            ),
             Err(e) => match e.downcast_ref::<ToolError>() {
                 Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
                 None => {
@@ -4535,9 +4549,14 @@ async fn mcp(
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");
                     // Only messages written for the caller (bad arguments) are shown; the rest stay in the log.
-                    let msg = e
-                        .downcast_ref::<ToolError>()
-                        .map_or("tool failed".into(), |m| m.0.clone());
+                    let msg = match (
+                        e.downcast_ref::<ToolError>(),
+                        e.downcast_ref::<crate::workspace::CapReached>(),
+                    ) {
+                        (Some(m), _) => m.0.clone(),
+                        (None, Some(c)) => c.0.clone(),
+                        (None, None) => "tool failed".into(),
+                    };
                     ok(text(msg, true))
                 }
             }

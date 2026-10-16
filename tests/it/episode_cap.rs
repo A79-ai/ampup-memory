@@ -1,0 +1,140 @@
+//! A trial deployment is capped (`MEMSTORE_MAX_EPISODES`): writes past the cap are refused with a 403 the
+//! caller can act on, over HTTP and MCP alike, while reads go on; and a cap that isn't a number stops the
+//! server from starting.
+
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn serve(dir: &std::path::Path, port: u16, cap: &str) -> Command {
+    let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
+    let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
+    c.env("HOME", dir.with_extension("home"))
+        .env(
+            "MEMSTORE_MODEL_DIR",
+            std::env::var("MEMSTORE_MODEL_DIR").unwrap_or(models),
+        )
+        .env("MEMSTORE_MAX_EPISODES", cap)
+        .args(["serve", "--local"])
+        .arg(dir)
+        .args(["org", &port.to_string()])
+        .env_remove("MEMSTORE_CALLER_IDENTITY")
+        .env_remove("MEMSTORE_SERVE_BIND")
+        .env_remove("MEMSTORE_PLATFORM")
+        .env_remove("MEMSTORE_DEPLOYMENT_CREDENTIAL");
+    c
+}
+
+async fn remember(port: u16, body: &str) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/remember"))
+        .json(&json!({"source": "notes", "body": body}))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+async fn mcp(port: u16, tool: &str, args: Value) -> Value {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool, "arguments": args}});
+    reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&call)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["result"]
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_deployment_refuses_writes_past_its_cap_and_still_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let child = serve(dir.path(), port, "3")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let _server = Server(child);
+    let up = Instant::now();
+    while reqwest::get(format!("http://127.0.0.1:{port}/"))
+        .await
+        .is_err()
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(60),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    for i in 0..3 {
+        let (status, body) = remember(
+            port,
+            &format!("trial note {i}: the Acme renewal is owned by Priya"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    // Over the cap, over HTTP: a 403 that says what the cap is and what to do.
+    let (status, body) = remember(port, "one note too many").await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["cap_reached"], true);
+    let msg = body["error"].as_str().unwrap();
+    assert!(
+        msg.contains("capped at 3 episodes") && msg.contains("it has 3"),
+        "{msg}"
+    );
+
+    // And over MCP: the agent is told the same, not "tool failed".
+    let r = mcp(
+        port,
+        "remember_memory",
+        json!({"source": "agent", "body": "and another"}),
+    )
+    .await;
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("capped at 3 episodes"), "{text}");
+
+    // Reads go on.
+    let r = mcp(port, "search_memory", json!({"query": "Acme renewal"})).await;
+    assert_ne!(r["isError"], true, "{r}");
+}
+
+#[test]
+fn a_cap_that_is_not_a_number_stops_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = serve(dir.path(), free_port(), "a thousand")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("MEMSTORE_MAX_EPISODES is a whole number"),
+        "{err}"
+    );
+}

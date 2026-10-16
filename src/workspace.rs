@@ -441,14 +441,71 @@ pub async fn index_bytes(store: &Store, ws: &str) -> Result<u64> {
     Ok(n)
 }
 
-/// Refuse a write that would take the workspace `scope` belongs to past its episode or fact cap. Scopes of
-/// the default org and of orgs that aren't workspaces are never capped.
+/// A write refused because it would pass a cap: the deployment's (`MEMSTORE_MAX_EPISODES`, a trial's)
+/// or a workspace's. Its message is for the caller: what the cap is, what is there, and what to do.
+#[derive(Debug)]
+pub struct CapReached(pub String);
+
+impl std::fmt::Display for CapReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CapReached {}
+
+/// The most episodes this deployment holds, across every org and team (`MEMSTORE_MAX_EPISODES`; unset:
+/// no cap). A trial deployment is capped at 1,000.
+pub fn deployment_cap() -> Result<Option<u64>> {
+    match std::env::var("MEMSTORE_MAX_EPISODES") {
+        Err(_) => Ok(None),
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!("MEMSTORE_MAX_EPISODES is a whole number above 0, not {v:?}")
+            }),
+    }
+}
+
+impl Store {
+    /// The episodes this deployment holds: every memory namespace's (not the system's), from snapshot
+    /// summaries.
+    pub async fn deployment_episodes(&self) -> Result<u64> {
+        let mut n = 0;
+        for ns in self.catalog.list_namespaces(None).await? {
+            let ns = ns.to_url_string();
+            if ns.starts_with("memory_") && ns != "memory_system" {
+                n += self.total_rows(&ns, EPISODES).await?;
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Refuse a write that would take the deployment past `MEMSTORE_MAX_EPISODES`, or the workspace `scope`
+/// belongs to past its episode or fact cap. Scopes of the default org and of orgs that aren't
+/// workspaces have no workspace cap.
 pub(crate) async fn check_write(
     store: &Store,
     scope: &Scope,
     episodes: usize,
     facts: usize,
 ) -> Result<()> {
+    if episodes > 0
+        && let Some(cap) = deployment_cap()?
+    {
+        let have = store.deployment_episodes().await?;
+        if have + episodes as u64 > cap {
+            return Err(CapReached(format!(
+                "this deployment is capped at {cap} episodes (MEMSTORE_MAX_EPISODES): it has {have}, and this write adds {episodes}. Reads still work; raise or remove the cap to write more"
+            ))
+            .into());
+        }
+    }
     let Some(ws) = scope.org_name().filter(|o| *o != DEFAULT_ORG) else {
         return Ok(());
     };
@@ -475,11 +532,13 @@ pub(crate) async fn check_write(
         ("episodes", have_eps, episodes as u64, limits.max_episodes),
         ("facts", have_facts, facts as u64, limits.max_facts),
     ] {
-        if let Some(cap) = cap {
-            anyhow::ensure!(
-                have + adding <= cap,
+        if let Some(cap) = cap
+            && have + adding > cap
+        {
+            return Err(CapReached(format!(
                 "workspace {ws} is capped at {cap} {what}: it has {have}, and this write adds {adding}"
-            );
+            ))
+            .into());
         }
     }
     Ok(())
