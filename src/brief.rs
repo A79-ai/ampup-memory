@@ -6,9 +6,10 @@
 //! Everything in it is what the caller may read: aggregate rows whose every episode they may read, and facts
 //! whose every episode they may read. Facts aggregation marked superseded are left out; stale facts and passed
 //! plans keep their flag. A goal's `budget.read` (tokens, about four characters each; 4000 when no goal sets
-//! one) caps the brief: the subject's facts are cut first, then closed items, and the brief says how much was
-//! left out. Each fact is one compact line (its statement, where it was said, a short quote); its id leads
-//! back to the rest.
+//! one) caps the brief. The subject's own facts always get a quarter of it (newest first); the summary fits in
+//! the rest, losing closed items first, then evidence beyond the first behind each row. The brief says how
+//! much was left out. Each fact is one compact line (its statement, where it was said, a short quote); its id
+//! leads back to the rest.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -22,6 +23,8 @@ use crate::{Fact, Principal, Session, Store};
 const DEFAULT_BUDGET: usize = 4000;
 /// Facts shown behind each score or item; the rest are counted.
 const EVIDENCE: usize = 3;
+/// The share of the budget (one part in this many) always left for the subject's own facts.
+const FACT_SHARE: usize = 4;
 /// Words of a quote the brief keeps.
 const QUOTE_WORDS: usize = 24;
 
@@ -199,17 +202,61 @@ pub async fn brief(
     let size = |v: &Value| v.to_string().len();
     let mut omitted = 0;
     if let Some(cap) = budget {
-        while !own.is_empty() && size(&out) + own.iter().map(size).sum::<usize>() > cap {
-            own.pop();
-            omitted += 1;
-        }
-        while size(&out) + own.iter().map(size).sum::<usize>() > cap
+        // The subject's own facts get what the summary leaves, and never less than a share of the
+        // budget, so a full scorecard can't crowd out every fact. Newest are kept.
+        let reserve = (cap / FACT_SHARE).max(cap.saturating_sub(size(&out)));
+        let mut used = 0;
+        let keep = own
+            .iter()
+            .take_while(|f| {
+                used += size(f) + 1;
+                used <= reserve
+            })
+            .count();
+        omitted += own.len() - keep;
+        let all = own.clone();
+        own.truncate(keep);
+        let room = cap.saturating_sub(own.iter().map(|f| size(f) + 1).sum::<usize>());
+        // Then the summary fits in the rest: closed items go first, then evidence beyond the first
+        // behind each score and item (counted in its `more_evidence`).
+        while size(&out) > room
             && out["closed_items"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
         {
             out["closed_items"].as_array_mut().unwrap().pop();
             omitted += 1;
+        }
+        // A row at a time, down to two pieces of evidence and then one, until the summary fits.
+        'trim: for keep in (1..EVIDENCE).rev() {
+            for list in ["scorecard", "open_items"] {
+                let n = out[list].as_array().map_or(0, Vec::len);
+                for i in 0..n {
+                    if size(&out) <= room {
+                        break 'trim;
+                    }
+                    let row = &mut out[list][i];
+                    let Some(ev) = row.get_mut("evidence").and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    if ev.len() > keep {
+                        let cut = ev.len() - keep;
+                        ev.truncate(keep);
+                        let more = row["more_evidence"].as_u64().unwrap_or(0) + cut as u64;
+                        row["more_evidence"] = json!(more);
+                    }
+                }
+            }
+        }
+        // Whatever room the summary left goes back to facts.
+        let mut total = size(&out) + own.iter().map(|f| size(f) + 1).sum::<usize>();
+        while let Some(f) = all.get(own.len()) {
+            if total + size(f) + 1 > cap {
+                break;
+            }
+            total += size(f) + 1;
+            own.push(f.clone());
+            omitted -= 1;
         }
     }
     out["facts"] = json!(own);
