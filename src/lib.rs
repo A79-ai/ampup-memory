@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod auth;
 pub mod browse;
+pub mod compile;
 pub mod extract;
 pub mod goal;
 pub mod harness;
@@ -1788,6 +1789,21 @@ impl Store {
 
     /// Commit the facts an extractor read from committed episodes, with one [`Extraction`] row per episode
     /// it read (also those it found nothing in), on main. Both land in one commit or neither does.
+    /// Commit what a compile wrote (skill, AIP and index documents) with the record of the episodes it read
+    /// (`extractions` rows under the compiler's id), on `branch`, in one commit.
+    pub(crate) async fn commit_compiled(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        documents: &[Episode],
+        read: &[Extraction],
+    ) -> Result<String> {
+        anyhow::ensure!(!read.is_empty(), "nothing compiled");
+        self.commit_full(scope, branch, actor, documents, &[], read, &[])
+            .await
+    }
+
     pub async fn commit_extracted(
         &self,
         scope: &Scope,
@@ -1803,9 +1819,19 @@ impl Store {
 
     /// The episodes `extractor` has already read on main, or given up on.
     pub async fn extracted(&self, scope: &Scope, extractor: &str) -> Result<HashSet<String>> {
+        self.extracted_on(scope, MAIN, extractor).await
+    }
+
+    /// [`Store::extracted`] as `branch` sees it: the reads its commits record.
+    pub async fn extracted_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+    ) -> Result<HashSet<String>> {
         let ns = scope.namespace();
         let (vis, rows) = tokio::try_join!(
-            self.visibility(scope, MAIN),
+            self.visibility(scope, branch),
             self.side_rows(&ns, EXTRACTIONS)
         )?;
         let mut done = HashSet::new();
@@ -1847,9 +1873,20 @@ impl Store {
         extractor: &str,
         limit: usize,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
+        self.to_extract_on(scope, MAIN, extractor, limit).await
+    }
+
+    /// [`Store::to_extract`] on `branch`. Each episode carries its document key, if it is a version of one.
+    pub async fn to_extract_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        limit: usize,
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
         let ns = scope.namespace();
-        let done = self.extracted(scope, extractor).await?;
-        let vis = self.visibility(scope, MAIN).await?;
+        let done = self.extracted_on(scope, branch, extractor).await?;
+        let vis = self.visibility(scope, branch).await?;
         let snap = self.rows(&ns, EPISODES).await?;
         let mut todo: BTreeMap<String, Episode> = BTreeMap::new();
         for b in snap.rows.iter() {
@@ -1859,6 +1896,7 @@ impl Store {
                 strings(b, "source"),
             );
             let at = timestamps(b, "occurred_at");
+            let docs = optional_strings(b, "document");
             for i in 0..b.num_rows() {
                 if !vis.committed.contains(&commit[i])
                     || done.contains(&id[i])
@@ -1876,7 +1914,7 @@ impl Store {
                     index_text: true,
                     body: vec![],
                     recorded_at: None,
-                    document: None,
+                    document: docs[i].clone(),
                 });
             }
         }
