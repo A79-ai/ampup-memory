@@ -209,15 +209,24 @@ pub fn route(path: &str) -> &'static str {
 }
 
 /// The server's MCP tools, and the path a call of each is recorded under.
-const MCP_TOOLS: [(&str, &str); 8] = [
+const MCP_TOOLS: [(&str, &str); 10] = [
     ("query_memory", "/mcp query_memory"),
     ("get_entity", "/mcp get_entity"),
     ("search_memory", "/mcp search_memory"),
     ("get_episode", "/mcp get_episode"),
     ("ask_memory", "/mcp ask_memory"),
     ("remember_memory", "/mcp remember_memory"),
+    ("forget_memory", "/mcp forget_memory"),
+    ("close_memory", "/mcp close_memory"),
     ("goals", "/mcp goals"),
     ("skills", "/mcp skills"),
+];
+
+/// The MCP tools that write: a call of one counts as a write where a key's use is recorded.
+pub const MCP_WRITES: [&str; 3] = [
+    "/mcp remember_memory",
+    "/mcp forget_memory",
+    "/mcp close_memory",
 ];
 
 /// The path an MCP tool call is recorded under (`/mcp other` for a tool the server doesn't offer).
