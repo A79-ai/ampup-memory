@@ -30,9 +30,9 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES, RETENTION,
-    RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files, strings,
-    timestamps,
+    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QUOTES,
+    RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings, read_files,
+    strings, timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -534,6 +534,15 @@ impl Store {
                     .collect())
             })
             .await?;
+        // Aggregates paraphrase every episode of their batch: a row drawn from one of them goes too (the
+        // subject's next aggregation rebuilds what is left).
+        self.rewrite_table(ns, AGGREGATES, &mut |b| {
+            Ok(strings(b, "episodes")
+                .iter()
+                .map(|eps| Some(!eps.split(',').any(|e| gone.contains(e.trim()))))
+                .collect())
+        })
+        .await?;
         for id in gone {
             let path = body_path(&episodes, id);
             let io = episodes.file_io();

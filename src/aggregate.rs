@@ -597,10 +597,12 @@ pub async fn run(
                 continue;
             }
             let ids: HashSet<&str> = eps.iter().map(|e| e.id.as_str()).collect();
+            // Only facts all of whose episodes are in the batch: a row names the batch's episodes as what a
+            // reader must see, so nothing may come from an episode outside it.
             let facts: Vec<Fact> = view
                 .facts
                 .iter()
-                .filter(|f| f.source_episodes.iter().any(|e| ids.contains(e.as_str())))
+                .filter(|f| f.source_episodes.iter().all(|e| ids.contains(e.as_str())))
                 .cloned()
                 .collect();
             let flagged = flags(a, &facts, schema.as_deref(), &catalogs, now);
