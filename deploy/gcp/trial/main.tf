@@ -44,6 +44,11 @@ variable "extract_model" {
   type    = string
   default = "claude-haiku-5-5"
 }
+variable "min_instances" {
+  description = "1 keeps the engine up (about $55 a month), so extraction drains a backlog with no one calling it."
+  type        = number
+  default     = 0
+}
 variable "max_episodes" {
   type    = number
   default = 1000
@@ -132,7 +137,7 @@ resource "google_cloud_run_v2_service" "engine" {
     labels          = local.labels
     scaling {
       # Scales to zero: billed only while an instance is up, about 15 minutes after the last request.
-      min_instance_count = 0
+      min_instance_count = var.min_instances
       max_instance_count = 1
     }
     containers {
