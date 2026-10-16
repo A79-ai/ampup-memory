@@ -1216,6 +1216,8 @@ struct PendingCommit {
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
     capped: Option<workspace::CapReservation>,
+    /// Its room under its workspace's caps, held until it settles.
+    _workspace: Option<workspace::WsReservation>,
 }
 
 #[derive(Default)]
@@ -2145,7 +2147,7 @@ impl Store {
     ) -> Result<String> {
         validate_write(episodes, facts)?;
         let capped = workspace::reserve(self, episodes.len()).await?;
-        workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
+        let _workspace = workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
             .iter()
             .map(|c| (c.fact_id.as_str(), c.valid_to))
@@ -2182,6 +2184,7 @@ impl Store {
                 closures: closures.to_vec(),
                 done,
                 capped,
+                _workspace,
             });
             !std::mem::replace(&mut g.leading, true)
         };

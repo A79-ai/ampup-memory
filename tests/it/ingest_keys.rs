@@ -447,17 +447,25 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
     let (status, v) = post(&format!("{s}/episode"), &erin, &[], &episode(&erin_id)).await;
     assert!(status == 200 && !v.to_string().contains("xerinonly"), "{v}");
 
-    // The workspace's cap holds for its own key: two episodes fit, a third doesn't.
-    for i in 0..2 {
-        let (status, v) = ingest(
-            &t_ingest,
-            &[],
-            "",
-            &batch("crm:trial", &format!("trial {i}"), &["group:t"]),
-        )
-        .await;
-        assert_eq!(status, 200, "{v}");
+    // The workspace's cap holds for its own key: of six writes at once, two fit and the rest are refused
+    // (racing writes can't each pass the check), and a write after them is refused too.
+    let burst = (0..6).map(|i| {
+        let (s, k) = (s.clone(), t_ingest.clone());
+        tokio::spawn(async move {
+            let body = batch("crm:trial", &format!("trial {i}"), &["group:t"]);
+            post(&format!("{s}/ingest"), &k, &[], &body).await
+        })
+    });
+    let mut landed = 0;
+    for b in burst.collect::<Vec<_>>() {
+        let (status, v) = b.await.unwrap();
+        match status {
+            200 => landed += 1,
+            403 => assert_eq!(v["cap_reached"], true, "{v}"),
+            _ => panic!("{status}: {v}"),
+        }
     }
+    assert_eq!(landed, 2, "a burst of writes went past the workspace's cap");
     let (status, v) = ingest(
         &t_ingest,
         &[],
