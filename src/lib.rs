@@ -13,6 +13,7 @@ pub mod deployment;
 pub mod episode_types;
 pub mod extract;
 pub mod goal;
+pub mod goal_stats;
 pub mod harness;
 pub mod hook;
 pub mod metrics;
@@ -286,11 +287,13 @@ impl Principal {
 /// facts in it, committed with those facts by [`Store::commit_extracted`]. `facts` is [`FAILED_TRY`] for a
 /// try that failed on the episode itself (the model refused it, its body can't be read): after
 /// [`EXTRACT_TRIES`] of those the episode is given up on rather than paid for on every run.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Extraction {
     pub episode_id: String,
     pub extractor: String,
     pub facts: i64,
+    /// The input and output tokens the read cost, where it was counted (once per read: one of its rows).
+    pub tokens: Option<(i64, i64)>,
 }
 
 /// `fact_id` stopped being true at `valid_to`, as committed episode `episode_id` shows: a closure
@@ -618,6 +621,9 @@ pub(crate) struct Vis {
     documents: Documents,
     /// Committed retracted episodes. They are left out of `acls` and `index`, so no reader sees them.
     retracted: HashSet<String>,
+    /// Facts retracted by id: no reader sees them. (A withdrawn extractor's commits are left out of
+    /// `committed` instead, with everything they wrote.)
+    pub(crate) retracted_facts: HashSet<String>,
     /// What committed retractions name (`id:` or `source:` and the name).
     retraction_targets: HashSet<String>,
     /// The scope's retention policy. Episodes past it are in `retracted`.
@@ -790,14 +796,15 @@ impl Vis {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> bool {
-        self.allows_parts(
-            commit,
-            Some(f.valid_from),
-            self.valid_to(f, who),
-            &f.source_episodes,
-            who,
-            valid_at,
-        )
+        !self.retracted_facts.contains(&f.fact_id)
+            && self.allows_parts(
+                commit,
+                Some(f.valid_from),
+                self.valid_to(f, who),
+                &f.source_episodes,
+                who,
+                valid_at,
+            )
     }
 
     fn allows_parts(
@@ -2570,6 +2577,18 @@ impl Store {
                 "recorded_at",
                 ts(std::iter::repeat_n(Some(now_micros()), rows.len())),
             ),
+            (
+                "input_tokens",
+                Arc::new(Int64Array::from_iter(
+                    rows.iter().map(|r| r.1.tokens.map(|t| t.0)),
+                )),
+            ),
+            (
+                "output_tokens",
+                Arc::new(Int64Array::from_iter(
+                    rows.iter().map(|r| r.1.tokens.map(|t| t.1)),
+                )),
+            ),
         ];
         append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
         self.invalidate(ns, EXTRACTIONS);
@@ -3637,7 +3656,7 @@ impl Store {
             }
             let ledger = Ledger::from_batches(&ledger.rows, &ns);
             let pinned_read = heads.is_some();
-            let committed = match &heads {
+            let mut committed = match &heads {
                 None => ledger.visible(&branch),
                 Some(h) => ledger.reachable(h),
             };
@@ -3655,8 +3674,25 @@ impl Store {
                 |c: &str| committed.contains(c) || on_main.as_ref().is_some_and(|m| m.contains(c));
             let (mut retracted, retraction_targets) =
                 retracted(&retractions, &episodes.rows, &deleted);
+            // Facts retracted by id, and extractors withdrawn: like a delete, main's word holds everywhere. A
+            // withdrawal takes back every commit the extractor made before it, so a re-run after it stands.
+            let (retracted_facts, withdrawals) = retracted_writes(&retractions, &deleted);
+            // A withdrawal takes the extractor's commits that came before it: its ancestors in the ledger,
+            // whatever the writers' clocks said.
+            let mut withdrawn: HashSet<String> = HashSet::new();
+            for (prefix, at_commit) in &withdrawals {
+                for c in ledger.reachable(std::slice::from_ref(at_commit)) {
+                    if c != *at_commit
+                        && committed.contains(&c)
+                        && actors.get(&c).is_some_and(|a| withdraws(prefix, a))
+                    {
+                        withdrawn.insert(c);
+                    }
+                }
+            }
             // Retention is the scope's, set on main: it holds on every branch.
             let retention = newest_retention(&retention, &deleted)?;
+            committed.retain(|c| !withdrawn.contains(c));
             let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
             retracted.extend(aged);
             // Each episode this view holds, under its newest ACL here or on main.
@@ -3746,6 +3782,7 @@ impl Store {
                 closures,
                 documents,
                 retracted,
+                retracted_facts,
                 retraction_targets,
                 retention,
                 fresh_until,
@@ -4364,6 +4401,76 @@ impl Store {
         Ok(ids)
     }
 
+    /// Retract one fact by id, or withdraw every commit an extractor (an actor prefix such as
+    /// `extract:anthropic/claude-sonnet-5.5@g1/goal:deal_qualification@v2`) has made so far, on main and so
+    /// for every reader. A withdrawn extractor's facts and its records of what it read go with its commits, so
+    /// the episodes are read again by the next extraction; its summaries go too. Returns how many facts no
+    /// reader sees any more.
+    pub async fn retract_facts(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        fact_id: Option<&str>,
+        actor_prefix: Option<&str>,
+    ) -> Result<usize> {
+        anyhow::ensure!(
+            fact_id.is_some() != actor_prefix.is_some(),
+            "retract one fact or one extractor"
+        );
+        if let Some(p) = actor_prefix {
+            anyhow::ensure!(
+                WITHDRAWABLE
+                    .iter()
+                    .any(|w| p.starts_with(w) && p.len() > w.len()),
+                "only an extractor's commits are withdrawn (an actor starting extract:, backfill: or aggregate:, \
+                 and more than that)"
+            );
+        }
+        // First: a table read before its schema evolves is held stale by the write that follows.
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let before = self.visibility(scope, MAIN).await?;
+        let facts = self.rows(&ns, FACTS).await?;
+        let gone = |vis: &Vis| -> usize {
+            facts
+                .rows
+                .iter()
+                .flat_map(|b| decode_facts(b, "source_episodes"))
+                .filter(|(c, f)| {
+                    vis.committed.contains(c) && !vis.retracted_facts.contains(&f.fact_id)
+                })
+                .count()
+        };
+        let n_before = gone(&before);
+        let commit_id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, RETRACTIONS).await?;
+        let opt = |v: Option<&str>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog(),
+            &table,
+            vec![
+                (
+                    "commit_id",
+                    Arc::new(StringArray::from(vec![commit_id.as_str()])) as ArrayRef,
+                ),
+                ("episode_id", opt(None)),
+                ("source", opt(None)),
+                ("recorded_at", ts([Some(now_micros())].into_iter())),
+                ("fact_id", opt(fact_id)),
+                ("actor_prefix", opt(actor_prefix)),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, RETRACTIONS);
+        self.append_ledger(&commit_id, scope, MAIN, actor, &|l: &Ledger| {
+            Ok(l.heads(MAIN))
+        })
+        .await?;
+        let after = self.visibility(scope, MAIN).await?;
+        Ok(n_before.saturating_sub(gone(&after)))
+    }
+
     /// Set the scope's retention policy, on main, for every branch: episodes older than their source's
     /// rule are gone for every reader from the next read, with the facts citing them, and the rest go as
     /// they age out. The newest policy wins, so loosening it brings back what a purge hasn't yet removed.
@@ -4819,6 +4926,46 @@ fn closures_schema() -> Result<Schema> {
 /// name). An episode is removed when a retraction names its id or the exact source of any of its rows,
 /// whenever it was written: a delete that overtook its record still removes the record. `committed` says
 /// which retraction commits count.
+/// Whether withdrawing `prefix` takes a commit by `actor`: the whole actor, or the actor up to a `/` (so
+/// `…@v2` takes `…@v2/sales_call@ab12` and never `…@v20`).
+fn withdraws(prefix: &str, actor: &str) -> bool {
+    actor
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/'))
+}
+
+/// The facts retracted by id, and the extractors withdrawn (actor prefix, the withdrawal's commit) by
+/// committed rows.
+fn retracted_writes(
+    retractions: &[RecordBatch],
+    committed: &dyn Fn(&str) -> bool,
+) -> (HashSet<String>, Vec<(String, String)>) {
+    let (mut facts, mut withdrawn) = (HashSet::new(), vec![]);
+    for b in retractions {
+        let commit = strings(b, "commit_id");
+        let (fact, prefix) = (
+            optional_strings(b, "fact_id"),
+            optional_strings(b, "actor_prefix"),
+        );
+        for i in 0..b.num_rows() {
+            if !committed(&commit[i]) {
+                continue;
+            }
+            if let Some(f) = &fact[i] {
+                facts.insert(f.clone());
+            }
+            if let Some(p) = &prefix[i] {
+                withdrawn.push((p.clone(), commit[i].clone()));
+            }
+        }
+    }
+    (facts, withdrawn)
+}
+
+/// The actors whose commits may be withdrawn: the engine's derived writes (facts and their reads, summaries),
+/// never a commit that holds episodes.
+pub const WITHDRAWABLE: [&str; 3] = ["extract:", "backfill:", "aggregate:"];
+
 pub(crate) fn retracted(
     retractions: &[RecordBatch],
     episodes: &[RecordBatch],
@@ -4967,10 +5114,13 @@ fn qa_log_schema() -> Result<Schema> {
 fn retractions_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
-        // Exactly one of these two per row.
+        // Exactly one of these per row: an episode (by id or source), a fact, or every commit an extractor
+        // (an actor prefix: `extract:<model>@g1/goal:<id>@v2`) made before the row was recorded.
         ("episode_id", false, PrimitiveType::String),
         ("source", false, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        ("fact_id", false, PrimitiveType::String),
+        ("actor_prefix", false, PrimitiveType::String),
     ])
 }
 
@@ -5039,6 +5189,9 @@ fn extractions_schema() -> Result<Schema> {
         ("extractor", true, PrimitiveType::String),
         ("facts", true, PrimitiveType::Long),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        // What the read cost, as the model's API counted it (goal reads since costs were kept).
+        ("input_tokens", false, PrimitiveType::Long),
+        ("output_tokens", false, PrimitiveType::Long),
     ])
 }
 
@@ -5897,6 +6050,14 @@ async fn live_rows(table: &Table) -> Result<Option<u64>> {
         return Ok(None);
     }
     Ok(tasks.iter().map(|t| t.record_count).sum())
+}
+
+/// A column a table may predate: all none when it does.
+pub(crate) fn optional_longs(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(_) => longs(b, col),
+    }
 }
 
 pub(crate) fn longs(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {

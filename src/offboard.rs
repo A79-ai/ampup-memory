@@ -947,6 +947,7 @@ async fn export_facts(
             let shown = match reader {
                 None => {
                     vis.committed.contains(&commit)
+                        && !vis.retracted_facts.contains(&f.fact_id)
                         && !f.source_episodes.iter().any(|e| vis.is_retracted(e))
                 }
                 Some(who) => vis.allows(&commit, &f, who, None),

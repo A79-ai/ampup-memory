@@ -199,6 +199,12 @@ pub struct Extractor {
     usage: Arc<Usage>,
 }
 
+tokio::task_local! {
+    /// The tokens the replies in one scope reported (a read's calls, retries included), for what each read
+    /// cost: set by whoever wants the count, untouched elsewhere.
+    pub(crate) static CALL_TOKENS: std::cell::Cell<(u64, u64)>;
+}
+
 /// Tokens a model's replies reported, as its API counts them.
 #[derive(Debug, Default)]
 pub struct Usage {
@@ -521,6 +527,10 @@ impl Extractor {
         MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
         // And this extractor's own count, for what one run (a backfill) spends.
         self.usage.add(read, wrote);
+        let _ = CALL_TOKENS.try_with(|t| {
+            let (i, o) = t.get();
+            t.set((i + read, o + wrote));
+        });
         // A reply may open with blocks that aren't its answer (a Claude 5 model's thinking): the text is the
         // text blocks', in order.
         let blocks = match self.api {
@@ -1039,6 +1049,7 @@ async fn run_with(
             episode_id,
             extractor: id.clone(),
             facts: FAILED_TRY,
+            tokens: None,
         };
         let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
         let mut ok: Vec<(Episode, Vec<Fact>, usize)> =
@@ -1121,6 +1132,7 @@ async fn run_with(
                             episode_id: ep.episode_id.clone(),
                             extractor: id.clone(),
                             facts: r.facts.len() as i64,
+                            tokens: None,
                         });
                         facts.extend(r.facts);
                         closures.extend(r.closures);
