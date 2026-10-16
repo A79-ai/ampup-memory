@@ -234,7 +234,7 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
     ];
     let mut landed = vec![];
     for (i, (who, bearer, sel, home)) in accepted.iter().enumerate() {
-        let (source, text) = (format!("crm:{i}"), format!("record {i} from {who}"));
+        let (source, text) = (format!("note:crm:{i}"), format!("record {i} from {who}"));
         let (status, v) = ingest(bearer, sel, "", &batch(&source, &text, &["group:sales"])).await;
         assert_eq!(status, 200, "{who}: {v}");
         let id = id_of(&source, &text);
@@ -312,7 +312,10 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
         ),
     ];
     for (i, (who, bearer, sel, query, want)) in refused.iter().enumerate() {
-        let (source, text) = (format!("crm:refused:{i}"), format!("refused record {i}"));
+        let (source, text) = (
+            format!("note:crm:refused:{i}"),
+            format!("refused record {i}"),
+        );
         let (status, v) =
             ingest(bearer, sel, query, &batch(&source, &text, &["group:sales"])).await;
         assert_eq!(status, *want, "{who}: {v}");
@@ -350,36 +353,41 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
         ("a compiled skill", one("compile:win-rate", None, now)),
         (
             "a goal's document",
-            one("crm:1", Some("goals/win-rate"), now),
+            one("note:crm:1", Some("goals/win-rate"), now),
         ),
         (
             "a skill's document",
-            one("crm:1", Some("goals/win-rate/skills/triage"), now),
+            one("note:crm:1", Some("goals/win-rate/skills/triage"), now),
         ),
         (
             "an AIP's document",
-            one("crm:1", Some("goals/win-rate/aip/triage"), now),
+            one("note:crm:1", Some("goals/win-rate/aip/triage"), now),
         ),
-        ("the goals root", one("crm:1", Some("goals"), now)),
+        ("the goals root", one("note:crm:1", Some("goals"), now)),
         (
             "a record a year ahead",
-            one("crm:1", Some("crm/deal-42"), now + year),
+            one("note:crm:1", Some("crm/deal-42"), now + year),
         ),
     ];
     for (what, body) in &forged {
         let (status, v) = ingest(&a_ingest, &[], "", body).await;
         assert_eq!(status, 400, "{what}: {v}");
+        assert!(
+            !v.to_string().contains("no episode type"),
+            "{what} is refused as the server's own, not for its type: {v}"
+        );
     }
+    // A source merely named like a family isn't one of the server's: it is refused only for being of no
+    // episode type, as any untyped source is.
+    let (status, v) = ingest(&a_ingest, &[], "", &one("goalkeeper:7", None, now)).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("no episode type"), "{v}");
     // A connector's own sources and documents go through.
     for (what, body) in [
         ("a Slack record", one("slack:C01:1.0", None, now)),
         (
             "a document of the connector's own",
-            one("crm:2", Some("crm/deal-42"), now),
-        ),
-        (
-            "a source named like a family",
-            one("goalkeeper:7", None, now),
+            one("note:crm:2", Some("crm/deal-42"), now),
         ),
     ] {
         let (status, v) = ingest(&a_ingest, &[], "", &body).await;
@@ -403,10 +411,13 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
         (for_bob, "user:bob@acme.com"),
         (for_erin, "user:erin@globex.com"),
     ] {
-        let (status, v) = ingest(&a_ingest, &[], "", &batch("crm:acl", text, &[acl])).await;
+        let (status, v) = ingest(&a_ingest, &[], "", &batch("note:crm:acl", text, &[acl])).await;
         assert_eq!(status, 200, "{v}");
     }
-    let (bob_id, erin_id) = (id_of("crm:acl", for_bob), id_of("crm:acl", for_erin));
+    let (bob_id, erin_id) = (
+        id_of("note:crm:acl", for_bob),
+        id_of("note:crm:acl", for_erin),
+    );
     let erin = id_token(&issuer, "erin@globex.com");
     let episode = |id: &str| json!({"calls": [[id]]});
     let t = Instant::now();
@@ -452,7 +463,7 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
     let burst = (0..6).map(|i| {
         let (s, k) = (s.clone(), t_ingest.clone());
         tokio::spawn(async move {
-            let body = batch("crm:trial", &format!("trial {i}"), &["group:t"]);
+            let body = batch("note:crm:trial", &format!("trial {i}"), &["group:t"]);
             post(&format!("{s}/ingest"), &k, &[], &body).await
         })
     });
@@ -470,7 +481,7 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
         &t_ingest,
         &[],
         "",
-        &batch("crm:trial", "trial 2", &["group:t"]),
+        &batch("note:crm:trial", "trial 2", &["group:t"]),
     )
     .await;
     assert_eq!(status, 403, "{v}");

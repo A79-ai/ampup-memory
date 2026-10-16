@@ -1,5 +1,6 @@
 //! A change to a CRM record. The body is JSON: the record (`object`, `id`) and its `changes` (`field`, `value`,
-//! `changed_at`). No model reads it: each change is written by the engine as a fact on `<object>:hs-<id>`, citing
+//! `changed_at`), or a synced record (`hubspot:deal:42`, `dynamicsCRM:account:7`) whose body is its fields as one
+//! JSON object, read as a change to each field. No model reads it: each change is written by the engine as a fact on `<object>:hs-<id>`, citing
 //! the field. Its catalog types the fields the engine writes.
 
 use anyhow::{Context, Result};
@@ -26,8 +27,43 @@ struct Change {
 }
 
 impl CrmUpdate {
+    /// The change: `{object, id, changes}`, or a record as a connector syncs it (`hubspot:deal:42` with the
+    /// record's fields as one JSON object), read as a change to each of its fields.
     fn body(ep: &Episode) -> Result<Body> {
-        serde_json::from_slice(&ep.body).context("crm_update body: not a record change")
+        let v: serde_json::Value =
+            serde_json::from_slice(&ep.body).context("crm_update body: not JSON")?;
+        let serde_json::Value::Object(fields) = v else {
+            anyhow::bail!("crm_update body: not a record (a JSON object)");
+        };
+        if fields.contains_key("changes") {
+            return serde_json::from_value(serde_json::Value::Object(fields))
+                .context("crm_update body: not a record change");
+        }
+        // A synced record: its object and id are in its source, `<provider>:<object>:<id>`.
+        // The last two segments: `hubspot:deal:42`, and `crm:hubspot:deal:42` too.
+        let mut parts = ep.source.rsplitn(3, ':');
+        let (Some(id), Some(object), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+            anyhow::bail!(
+                "crm_update body: a record with no changes needs a source <provider>:<object>:<id>"
+            );
+        };
+        anyhow::ensure!(
+            !object.is_empty() && !id.is_empty(),
+            "crm_update body: a record with no changes needs a source <provider>:<object>:<id>"
+        );
+        Ok(Body {
+            object: object.to_string(),
+            id: id.to_string(),
+            changes: fields
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(field, value)| Change {
+                    field,
+                    value,
+                    changed_at: None,
+                })
+                .collect(),
+        })
     }
 }
 
@@ -39,7 +75,7 @@ impl EpisodeType for CrmUpdate {
         Format::Record
     }
     fn source_prefixes(&self) -> &'static [&'static str] {
-        &["hubspot:", "salesforce:", "crm:"]
+        &["hubspot:", "salesforce:", "dynamicsCRM:", "crm:"]
     }
     fn catalog_json(&self) -> &'static str {
         include_str!("catalog.json")

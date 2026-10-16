@@ -253,7 +253,7 @@ fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
 /// entity and value carry it. Returns the episode id.
 async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
     store.ensure_scope(scope).await.unwrap();
-    let ep = Episode::new("note", format!("{tag} owner note").as_bytes(), &["*"]);
+    let ep = Episode::new("note:owner", format!("{tag} owner note").as_bytes(), &["*"]);
     let id = ep.episode_id.clone();
     let f = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&ep]);
     store.commit(scope, "test", &[ep], &[f]).await.unwrap();
@@ -376,7 +376,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let team_note = seed(&store, &a1, "xqteamalpha").await;
     let b_note = seed(&store, &globex, "xqorgbeta").await;
     // An acme episode only Bob may read (its ACL names him alone), and a fact from it.
-    let secret = Episode::new("note", b"xqbobsecret owner note", &["user:bob@acme.com"]);
+    let secret = Episode::new(
+        "note:owner",
+        b"xqbobsecret owner note",
+        &["user:bob@acme.com"],
+    );
     let secret_fact =
         Fact::new("deal:xqbobsecret", "owner", "xqbobsecret").from_episodes(&[&secret]);
     store

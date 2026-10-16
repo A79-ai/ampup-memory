@@ -651,7 +651,8 @@ pub(super) async fn run(
             }
             let k = key(&g.goal.id);
             let sources = &g.goal.sources;
-            let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| sources.matches(e);
+            let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
+                &|e| sources.matches(e) && super::typed(scope, e);
             let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
             let (todo, unreadable) = store
                 .to_extract_where_on(scope, branch, &k, want + tried.len(), keep)
@@ -672,8 +673,8 @@ pub(super) async fn run(
             tried.extend(unreadable.iter().cloned());
             // One offer per episode type the goal's episodes are of.
             let mut offers: BTreeMap<&'static str, Result<Arc<Offer>>> = BTreeMap::new();
-            for ep in &todo {
-                let kind = episode_types::of(ep);
+            // `keep` took only typed episodes.
+            for kind in todo.iter().filter_map(episode_types::of) {
                 offers
                     .entry(kind.name())
                     .or_insert_with(|| Offer::new(ex, base.as_deref(), g, kind).map(Arc::new));
@@ -687,14 +688,16 @@ pub(super) async fn run(
             let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
             let jobs: Vec<(Episode, Arc<Offer>)> = todo
                 .into_iter()
-                .filter_map(|ep| match offers.get(episode_types::of(&ep).name()) {
-                    Some(Ok(o)) => Some((ep, o.clone())),
-                    Some(Err(e)) => {
-                        eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
-                        None
-                    }
-                    None => None,
-                })
+                .filter_map(
+                    |ep| match episode_types::of(&ep).and_then(|t| offers.get(t.name())) {
+                        Some(Ok(o)) => Some((ep, o.clone())),
+                        Some(Err(e)) => {
+                            eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                            None
+                        }
+                        None => None,
+                    },
+                )
                 .collect();
             let results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
                 .map(|(ep, o)| async move {
@@ -872,7 +875,8 @@ pub async fn backfill(
     };
     let (in0, out0) = ex.usage();
     let sources = &g.goal.sources;
-    let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| sources.matches(e);
+    let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
+        &|e| sources.matches(e) && super::typed(scope, e);
     let mut offers: HashMap<(u32, &'static str), Arc<Offer>> = HashMap::new();
     let mut left = opts.max_episodes;
     let mut budget = None;
@@ -903,7 +907,10 @@ pub async fn backfill(
         out.failed += reads.len();
         let mut jobs: Vec<(Episode, Arc<Offer>)> = vec![];
         for ep in todo {
-            let kind = episode_types::of(&ep);
+            // `keep` took only typed episodes.
+            let Some(kind) = episode_types::of(&ep) else {
+                continue;
+            };
             let mut offer_for = |v: &Stored| -> Result<Arc<Offer>> {
                 if let Some(o) = offers.get(&(v.version, kind.name())) {
                     return Ok(o.clone());

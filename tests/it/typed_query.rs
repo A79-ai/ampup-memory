@@ -50,9 +50,9 @@ fn ids(v: &Value) -> Vec<String> {
 /// Seed a small sales org: two accounts, three deals (one with a stage history), contacts,
 /// a competitor, a commitment, and one fact only Ana may see.
 async fn seed(store: &Store, scope: &Scope) {
-    let crm = Episode::new("crm:hubspot", b"crm sync 2026-10-07", &["group:sales"]);
+    let crm = Episode::new("note:crm-hubspot", b"crm sync 2026-10-07", &["group:sales"]);
     let call = Episode::new(
-        "call:2026-10-08",
+        "meeting:2026-10-08",
         b"Dana: we are also looking at Gong. Ana: I will send the security review by Oct 20.",
         &["group:sales"],
     );
@@ -686,7 +686,7 @@ async fn sales_schema() {
     seed(&store, &scope).await;
 
     // Writes are checked against the schema.
-    let ep = Episode::new("crm", b"bad writes", &["group:sales"]);
+    let ep = Episode::new("note:crm", b"bad writes", &["group:sales"]);
     for (e, p, v, why) in [
         ("deal:42", "amount", "lots", "not a number"),
         ("deal:42", "account", "contact:3", "expected account"),
@@ -755,8 +755,8 @@ async fn many_entities() {
         .set_schema(&scope, MAIN, "test", &Schema::load("sales").unwrap(), false)
         .await
         .unwrap();
-    let crm = Episode::new("crm:a", b"crm sync", &["group:sales"]);
-    let later = Episode::new("crm:b", b"crm sync, later", &["group:sales"]);
+    let crm = Episode::new("note:crm-a", b"crm sync", &["group:sales"]);
+    let later = Episode::new("note:crm-b", b"crm sync, later", &["group:sales"]);
     let private = Episode::new("note:ana", b"ana's own notes", &["user:ana"]);
     let n = 1200;
     let mut facts = vec![];

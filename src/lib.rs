@@ -1643,6 +1643,7 @@ impl Store {
             }
         }
         validate_write(&episodes, &[])?;
+        episode_types::check_stored(&episodes)?;
         self.ensure_scope(scope).await?;
         self.check_about(scope, branch, &episodes).await?;
         let ns = scope.namespace();
@@ -1883,7 +1884,8 @@ impl Store {
         self.commit_on(scope, MAIN, actor, episodes, facts).await
     }
 
-    /// Same as [`Store::commit`], on a named branch.
+    /// Same as [`Store::commit`], on a named branch. Every episode must be of an episode type
+    /// ([`episode_types::check`]), but for the engine's own documents: nothing untyped is committed.
     pub async fn commit_on(
         &self,
         scope: &Scope,
@@ -1892,6 +1894,7 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
+        episode_types::check_stored(episodes)?;
         self.commit_full(scope, branch, actor, episodes, facts, &[], &[])
             .await
     }
@@ -2493,6 +2496,7 @@ impl Store {
         facts: &[Fact],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        episode_types::check_stored(episodes)?;
         let facts = &self.typed(scope, MAIN, facts).await?;
         self.check_about(scope, MAIN, episodes).await?;
         let commit_id = uuid::Uuid::new_v4().to_string();
@@ -4338,7 +4342,10 @@ impl Store {
                     ..e.clone()
                 });
             }
-            self.commit_on(scope, MAIN, actor, &eps, &[]).await?;
+            // Not `commit_on`: these are stored episodes under a new ACL, typed or not (one written before
+            // every write was typed must still be re-ACL'd).
+            self.commit_full(scope, MAIN, actor, &eps, &[], &[], &[])
+                .await?;
             changed += eps.len();
         }
         Ok(changed)
@@ -4724,17 +4731,17 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
     store.ensure_scope(scope).await?;
     let tag = uuid::Uuid::new_v4().to_string();
     let chat = Episode::new(
-        "chat",
+        "slack:smoke",
         format!("[{tag}] Acme moved renewal to Dec 1").as_bytes(),
         &["user:riley"],
     );
     let crm = Episode::new(
-        "crm",
+        "note:crm-smoke",
         format!("[{tag}] Acme ARR 1.2M").as_bytes(),
         &["group:sales"],
     );
     ensure!(
-        Episode::new("chat", &chat.body, &[]).episode_id == chat.episode_id,
+        Episode::new("slack:smoke", &chat.body, &[]).episode_id == chat.episode_id,
         "episode ids are not content-addressed"
     );
     let renewal = Fact::new("acme", "renewal_date", "2026-12-01").from_episodes(&[&chat]);
@@ -4750,7 +4757,7 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
 
     // A crash between the data write and the ledger append must leave nothing visible.
     let orphan = Fact::new("acme", "renewal_date", "ORPHAN-never-committed");
-    let orphan_ep = Episode::new("chat", format!("[{tag}] orphan").as_bytes(), &["*"]);
+    let orphan_ep = Episode::new("slack:smoke", format!("[{tag}] orphan").as_bytes(), &["*"]);
     store
         .write_pending(
             scope,
@@ -4828,7 +4835,11 @@ async fn smoke_branches(store: &Store, scope: &Scope) -> Result<()> {
     let tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let ent = |s: &str| format!("acme_{tag}_{s}");
     let who = Principal::new("anyone", &[]);
-    let ep = Episode::new("chat", format!("[{tag}] branch test").as_bytes(), &["*"]);
+    let ep = Episode::new(
+        "slack:smoke",
+        format!("[{tag}] branch test").as_bytes(),
+        &["*"],
+    );
     let fact = |e: &str, p: &str, v: &str| Fact::new(&ent(e), p, v).from_episodes(&[&ep]);
     let keys = |facts: Vec<Fact>| -> HashSet<String> {
         facts

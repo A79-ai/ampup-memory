@@ -50,7 +50,7 @@ const CALL: &str = "Call with Acme, Aug 20.";
 async fn seed(store: &Store, scope: &Scope) {
     // A CRM record's JSON isn't prose: stored and cited, but left out of passage search.
     let mut crm = Episode::new(
-        "crm:hubspot",
+        "crm:deal:hubspot",
         br#"{"record": "crm sync", "marker": "zanzibar"}"#,
         &["group:sales"],
     )
@@ -95,7 +95,7 @@ async fn seed(store: &Store, scope: &Scope) {
             "2026-09-15",
         ),
         episode(
-            "call:2026-08-20",
+            "meeting:2026-08-20",
             &call,
             &["group:sales"],
             &["deal:42"],
@@ -154,7 +154,7 @@ async fn seed(store: &Store, scope: &Scope) {
             "2026-10-06",
         ),
         episode(
-            "call:2026-10-07",
+            "meeting:2026-10-07",
             "Initech's CFO walked through the board calendar, the audit timeline and her travel, \
              and said a discount on pricing might come up with procurement later.",
             &["group:sales"],
@@ -163,7 +163,7 @@ async fn seed(store: &Store, scope: &Scope) {
         ),
         // Freshness: a meeting booked for later is dated when it will be held.
         episode(
-            "calendar:initech-qbr",
+            "doc:calendar-initech-qbr",
             r#"{"meeting": "Initech QBR", "status": "scheduled"}"#,
             &["group:sales"],
             &["deal:44"],
@@ -226,7 +226,7 @@ async fn passages_hold(store: &Store, scope: &Scope) {
         "{r}"
     );
     assert_eq!(
-        got.iter().filter(|s| *s == "call:2026-08-20").count(),
+        got.iter().filter(|s| *s == "meeting:2026-08-20").count(),
         1,
         "one hit per episode, though the call has several chunks: {r}"
     );
@@ -303,7 +303,7 @@ async fn passages_hold(store: &Store, scope: &Scope) {
         json!({"find": "passages", "about": "deal:44", "limit": 1}),
     )
     .await;
-    assert_eq!(sources(&r), ["call:2026-10-07"], "{r}");
+    assert_eq!(sources(&r), ["meeting:2026-10-07"], "{r}");
     assert_eq!(r["newest_source"], "2026-10-07T00:00:00Z", "{r}");
     // A reader who may see nothing learns nothing about when anything happened.
     let cy = Principal::new("cy", &["ops"]);
@@ -325,7 +325,7 @@ async fn passages_hold(store: &Store, scope: &Scope) {
         json!({"find": "passages", "text": "zanzibar crm sync record"}),
     )
     .await;
-    assert!(sources(&r).iter().all(|s| s != "crm:hubspot"), "{r}");
+    assert!(sources(&r).iter().all(|s| s != "crm:deal:hubspot"), "{r}");
     let r = q(
         store,
         scope,
@@ -356,7 +356,7 @@ async fn passages_hold(store: &Store, scope: &Scope) {
     )
     .await;
     let hit = &r["results"][0];
-    assert_eq!(hit["source"], "call:2026-08-20", "{r}");
+    assert_eq!(hit["source"], "meeting:2026-08-20", "{r}");
     assert_eq!(hit["title"], CALL, "{r}");
     let id = hit["id"].as_str().unwrap();
     let (episode, chunk) = id.split_once('#').unwrap();
@@ -576,7 +576,7 @@ async fn diversity_holds(store: &Store, scope: &Scope) {
     let got = sources(&r);
     assert_eq!(got.len(), 3, "{r}");
     assert!(got[0].starts_with("slack:"), "{r}");
-    assert_eq!(got[1], "call:2026-10-07", "{r}");
+    assert_eq!(got[1], "meeting:2026-10-07", "{r}");
     assert!(
         got.iter().filter(|s| s.starts_with("slack:")).count() < 3,
         "{r}"

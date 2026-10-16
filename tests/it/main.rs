@@ -32,6 +32,7 @@ mod retention;
 mod security_review;
 mod supersession;
 mod team_pilot;
+mod typed_episodes;
 mod typed_query;
 mod workspaces;
 

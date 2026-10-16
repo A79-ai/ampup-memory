@@ -171,8 +171,8 @@ enum Cmd {
     /// status, reading the hook's JSON on stdin and talking to MEMSTORE_URL. Never fails the session: errors
     /// go to stderr and it exits 0
     Hook { event: String },
-    /// Read the episodes an active goal reads that it hasn't read yet, and commit the facts found; with
-    /// MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
+    /// Read the episodes an active goal reads that it hasn't read yet, and commit the facts found;
+    /// then the rest (MEMSTORE_EXTRACT_GOAL_BLIND=0 skips them). MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -741,10 +741,7 @@ async fn extract(
     let scope = Scope::parse(scope)?;
     store.ensure_scope(&scope).await?;
     let on_main = branch == memstore::MAIN;
-    anyhow::ensure!(
-        on_main || !memstore::extract::goal_blind(),
-        "goal-blind extraction runs on main only: unset MEMSTORE_EXTRACT_GOAL_BLIND to extract {branch}'s goals"
-    );
+    // Goal-blind extraction reads main only (it reconciles with main's facts): on a branch, goals alone.
     if !(on_main && memstore::extract::goal_blind())
         && memstore::extract::goals::active_on(store, &scope, branch)
             .await?
@@ -753,9 +750,9 @@ async fn extract(
         eprintln!(
             "{scope} has no active goal on {branch}, so nothing is extracted{}",
             if on_main {
-                " (MEMSTORE_EXTRACT_GOAL_BLIND=1 extracts without one)"
+                " (MEMSTORE_EXTRACT_GOAL_BLIND=0 turned off extracting without one)"
             } else {
-                ""
+                " (goal-blind extraction reads main only)"
             }
         );
     }
@@ -1065,7 +1062,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             store.ensure_scope(&scope).await?;
             let acl: Vec<&str> = acl.split(',').collect();
             let claim = format!("cli claim: {entity} {predicate} {value}");
-            let ep = Episode::new("cli", claim.as_bytes(), &acl);
+            let ep = Episode::new("note:cli:claim", claim.as_bytes(), &acl);
+            memstore::episode_types::check_all(std::slice::from_ref(&ep))?;
             let fact = Fact::new(&entity, &predicate, &value).from_episodes(&[&ep]);
             let id = store.commit(&scope, "cli", &[ep], &[fact]).await?;
             println!("committed {id}");
@@ -1080,6 +1078,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             store.ensure_scope(&scope).await?;
             let acl: Vec<&str> = acl.split(',').collect();
             let ep = Episode::new(&source, body.as_bytes(), &acl);
+            memstore::episode_types::check_all(std::slice::from_ref(&ep))?;
             store
                 .commit(&scope, "cli", std::slice::from_ref(&ep), &[])
                 .await?;
@@ -1096,7 +1095,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let end = memstore::query::schema::parse_instant(&when)?;
             let acl: Vec<&str> = acl.split(',').collect();
             let body = format!("cli closure of {fact_id} at {when}: {}", reason.join(" "));
-            let ep = Episode::new("cli", body.as_bytes(), &acl);
+            let ep = Episode::new("note:cli:close", body.as_bytes(), &acl);
+            memstore::episode_types::check_all(std::slice::from_ref(&ep))?;
             let id = store
                 .close_facts(
                     &scope,
@@ -1358,10 +1358,7 @@ fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
             for t in et::all() {
                 let c = et::catalog(*t)?;
                 let preds: usize = c.types.values().map(|d| d.predicates.len()).sum();
-                let prefixes = match t.source_prefixes() {
-                    [] => "(every source no other type claims)".to_string(),
-                    p => p.join(" "),
-                };
+                let prefixes = t.source_prefixes().join(" ");
                 println!(
                     "{:13} {:11} {:3} predicates  model: {:3}  sources: {prefixes}",
                     t.name(),
@@ -1394,7 +1391,9 @@ fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
             let mut ep = memstore::Episode::new(source, &body, &["*"]);
             ep.source = source.clone();
             let t = if name == "auto" {
-                et::of(&ep)
+                et::of(&ep).ok_or_else(|| {
+                    anyhow::anyhow!("source {source:?} is of no episode type: {}", et::known())
+                })?
             } else {
                 et::by_name(name)?
             };
@@ -1897,7 +1896,7 @@ async fn bench(store: &Store, scope: &Scope, n: usize, gap: u64) -> Result<()> {
     let mut fact = None;
     for _ in 0..3 {
         let ep = Episode::new(
-            "bench",
+            "note:bench",
             format!("bench probe {:?}", std::time::SystemTime::now()).as_bytes(),
             &["*"],
         );

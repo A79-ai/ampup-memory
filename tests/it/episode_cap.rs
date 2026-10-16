@@ -166,12 +166,16 @@ async fn a_cancelled_commit_leader_strands_no_one() {
     let store = std::sync::Arc::new(crate::local_store(dir.path()).await);
     store.ensure_scope(&memstore::Scope::Org).await.unwrap();
     let write = |s: std::sync::Arc<memstore::Store>, i: usize| async move {
-        let ep = memstore::Episode::new("note", format!("note {i}").as_bytes(), &["group:local"]);
+        let ep = memstore::Episode::new(
+            "note:owner",
+            format!("note {i}").as_bytes(),
+            &["group:local"],
+        );
         s.commit(&memstore::Scope::Org, "test", &[ep], &[]).await
     };
     // A commit of facts alone, as an extraction run makes: no episode, so no cap lock to wait on first; it
     // joins the queue behind whichever write is leading.
-    let base = memstore::Episode::new("note", b"the base note", &["group:local"]);
+    let base = memstore::Episode::new("note:base", b"the base note", &["group:local"]);
     store
         .commit(
             &memstore::Scope::Org,

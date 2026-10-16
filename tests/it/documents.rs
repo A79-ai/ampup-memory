@@ -21,7 +21,7 @@ fn version(key: &str, body: &str, acl: &[&str], day: &str) -> Episode {
 }
 
 fn segment(body: &str, day: &str) -> Episode {
-    let mut e = Episode::sourced("call:standup", body.as_bytes(), &["group:eng"]);
+    let mut e = Episode::sourced("meeting:standup", body.as_bytes(), &["group:eng"]);
     e.occurred_at = at(day);
     e
 }
@@ -137,7 +137,7 @@ async fn versions_hold(store: &Store, scope: &Scope) {
         "{r:?}"
     );
     assert_eq!(
-        r.iter().filter(|(s, _)| s == "call:standup").count(),
+        r.iter().filter(|(s, _)| s == "meeting:standup").count(),
         2,
         "{r:?}"
     );

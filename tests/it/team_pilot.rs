@@ -159,7 +159,7 @@ impl Server {
 }
 
 async fn write(store: &Store, text: &str, acl: &str) -> String {
-    let ep = Episode::new("notes", text.as_bytes(), &[acl]);
+    let ep = Episode::new("note:notes", text.as_bytes(), &[acl]);
     let fact = Fact::new("acme", "note", text).from_episodes(&[&ep]);
     store
         .commit(&Scope::Org, "writer", std::slice::from_ref(&ep), &[fact])

@@ -747,7 +747,7 @@ async fn until(
 /// entity and value carry it. Returns the episode id.
 async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
     store.ensure_scope(scope).await.unwrap();
-    let ep = Episode::new("note", format!("{tag} owner note").as_bytes(), &["*"]);
+    let ep = Episode::new("note:owner", format!("{tag} owner note").as_bytes(), &["*"]);
     let id = ep.episode_id.clone();
     let f = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&ep]);
     store.commit(scope, "test", &[ep], &[f]).await.unwrap();

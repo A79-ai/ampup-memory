@@ -32,7 +32,7 @@ fn tag() -> String {
 
 fn claim(tag: &str, i: usize, entity: &str, predicate: &str, value: &str) -> (Episode, Fact) {
     let ep = Episode::new(
-        "check",
+        "note:check",
         format!("[{tag}#{i}] {entity} {predicate} {value}").as_bytes(),
         &["*"],
     );
