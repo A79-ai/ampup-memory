@@ -569,30 +569,71 @@ impl Store {
 /// Refuse a write that would take the deployment past `MEMSTORE_MAX_EPISODES`, or the workspace `scope`
 /// belongs to past its episode or fact cap. Scopes of the default org and of orgs that aren't
 /// workspaces have no workspace cap.
+/// Per capped workspace: one check at a time, and the episodes and facts let through whose commits haven't
+/// settled, so writes racing each other can't each pass the check and together go past the cap.
+#[derive(Default)]
+struct WsPending {
+    check: std::sync::Arc<tokio::sync::Mutex<()>>,
+    episodes: u64,
+    facts: u64,
+}
+
+static WS_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, WsPending>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A write's room under its workspace's caps, given back when its commit has landed (the catalog counts it
+/// from then on) or failed. The queued commit owns it.
+pub(crate) struct WsReservation {
+    ws: String,
+    episodes: u64,
+    facts: u64,
+}
+
+impl Drop for WsReservation {
+    fn drop(&mut self) {
+        if let Some(p) = WS_PENDING.lock().unwrap().get_mut(&self.ws) {
+            p.episodes -= self.episodes;
+            p.facts -= self.facts;
+        }
+    }
+}
+
 pub(crate) async fn check_write(
     store: &Store,
     scope: &Scope,
     episodes: usize,
     facts: usize,
-) -> Result<()> {
+) -> Result<Option<WsReservation>> {
     let Some(ws) = scope.org_name().filter(|o| *o != DEFAULT_ORG) else {
-        return Ok(());
+        return Ok(None);
     };
     let limits = match store.directory().await {
         Ok(f) => match spec_of(&f.dir, ws) {
             Some(s) => s.limits,
-            None => return Ok(()),
+            None => return Ok(None),
         },
         // Caps guard resources, not access: a directory that can't be read doesn't stop writes.
         Err(e) => {
             eprintln!("memstore: workspace limits of {ws} unchecked: {e:#}");
-            return Ok(());
+            return Ok(None);
         }
     };
     if limits.max_episodes.is_none() && limits.max_facts.is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    let (mut have_eps, mut have_facts) = (0, 0);
+    let check = WS_PENDING
+        .lock()
+        .unwrap()
+        .entry(ws.to_string())
+        .or_default()
+        .check
+        .clone();
+    let _check = check.lock().await;
+    let (mut have_eps, mut have_facts) = {
+        let p = WS_PENDING.lock().unwrap();
+        let p = &p[ws];
+        (p.episodes, p.facts)
+    };
     for ns in store.org_namespaces(ws).await? {
         have_eps += store.total_rows(&ns, EPISODES).await?;
         have_facts += store.total_rows(&ns, FACTS).await?;
@@ -610,7 +651,15 @@ pub(crate) async fn check_write(
             .into());
         }
     }
-    Ok(())
+    let mut p = WS_PENDING.lock().unwrap();
+    let p = p.get_mut(ws).expect("entered above");
+    p.episodes += episodes as u64;
+    p.facts += facts as u64;
+    Ok(Some(WsReservation {
+        ws: ws.to_string(),
+        episodes: episodes as u64,
+        facts: facts as u64,
+    }))
 }
 
 /// Refuse an index update of a workspace scope whose workspace's indexes are at their byte cap already.
