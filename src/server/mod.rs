@@ -517,41 +517,53 @@ pub async fn serve_with(
             Some(m) => ex.with_model(&m),
             None => ex.clone(),
         };
+        let parallel = background_parallel()?;
         tokio::spawn(async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
             // each round, up to five minutes, rather than asking it about every episode every few seconds.
             let mut wait = every;
+            let mut walk = ScopeWalk::default();
             loop {
                 tokio::time::sleep(wait).await;
-                let mut scopes = vec![st.scope.clone()];
-                scopes.extend(st.served.lock().unwrap().iter().cloned());
-                scopes.dedup();
                 let store = st.store.read().unwrap().clone();
-                let (mut read, mut down) = (0, 0);
-                for scope in scopes {
-                    match crate::extract::run(&store, &scope, &ex, 200).await {
-                        Ok(r) => {
-                            if r.episodes + r.failed > 0 {
-                                eprintln!(
-                                    "extracted {scope}: {} episodes, {} facts ({} refused by the schema), {} failed ({} with the API down)",
-                                    r.episodes, r.facts, r.refused, r.failed, r.unavailable
-                                );
+                let scopes = walk.next(&st, &store).await;
+                let (ex, agg, store) = (&ex, &agg, &store);
+                // A few scopes at a time, each with its own budget of episodes per round: an org with a
+                // backlog holds one slot while the others go on in the rest.
+                use futures::StreamExt;
+                let done: Vec<(usize, usize)> = futures::stream::iter(scopes)
+                    .map(|scope| async move {
+                        let (mut read, mut down) = (0, 0);
+                        match crate::extract::run(store, &scope, ex, 200).await {
+                            Ok(r) => {
+                                if r.episodes + r.failed > 0 {
+                                    eprintln!(
+                                        "extracted {scope}: {} episodes, {} facts ({} refused by the schema), {} failed ({} with the API down)",
+                                        r.episodes, r.facts, r.refused, r.failed, r.unavailable
+                                    );
+                                }
+                                read += r.episodes;
+                                down += r.unavailable;
                             }
-                            read += r.episodes;
-                            down += r.unavailable;
+                            Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
                         }
-                        Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
-                    }
-                    // Then what the goals' facts add up to, for subjects with a full batch or a long wait.
-                    match crate::aggregate::run(&store, &scope, &agg, false, None, None).await {
-                        Ok(r) if r.subjects + r.failed > 0 => eprintln!(
-                            "aggregated {scope}: {} subjects, {} rows, {} failed",
-                            r.subjects, r.rows, r.failed
-                        ),
-                        Ok(_) => {}
-                        Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
-                    }
-                }
+                        // Then what the goals' facts add up to, for subjects with a full batch or a long wait.
+                        match crate::aggregate::run(store, &scope, agg, false, None, None).await {
+                            Ok(r) if r.subjects + r.failed > 0 => eprintln!(
+                                "aggregated {scope}: {} subjects, {} rows, {} failed",
+                                r.subjects, r.rows, r.failed
+                            ),
+                            Ok(_) => {}
+                            Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
+                        }
+                        (read, down)
+                    })
+                    .buffer_unordered(parallel)
+                    .collect()
+                    .await;
+                let (read, down) = done
+                    .iter()
+                    .fold((0, 0), |(r, d), (r2, d2)| (r + r2, d + d2));
                 wait = if down > 0 && read == 0 {
                     (wait * 2).min(Duration::from_secs(300).max(every))
                 } else {
@@ -579,12 +591,11 @@ pub async fn serve_with(
         );
         tokio::spawn(async move {
             let mut wait = every;
+            let mut walk = ScopeWalk::default();
             loop {
                 tokio::time::sleep(wait).await;
-                let mut scopes = vec![st.scope.clone()];
-                scopes.extend(st.served.lock().unwrap().iter().cloned());
-                scopes.dedup();
                 let store = st.store.read().unwrap().clone();
+                let scopes = walk.next(&st, &store).await;
                 let (mut read, mut down) = (0, 0);
                 for scope in scopes {
                     match crate::compile::run_goals(&store, &scope, crate::MAIN, &cx, 100).await {
@@ -2006,6 +2017,117 @@ fn reserved_document(document: &str) -> bool {
     RESERVED_DOCUMENTS
         .iter()
         .any(|p| d.starts_with(p) || d == p.trim_end_matches('/'))
+}
+
+/// How many scopes the background extraction works on at once (`MEMSTORE_EXTRACT_SCOPES`, default 4). Each
+/// makes its own model calls in parallel, so this multiplies what is in flight at the model's API.
+fn background_parallel() -> Result<usize> {
+    match std::env::var("MEMSTORE_EXTRACT_SCOPES") {
+        Err(_) => Ok(4),
+        Ok(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                anyhow::anyhow!("MEMSTORE_EXTRACT_SCOPES is a whole number above 0, not {v:?}")
+            }),
+    }
+}
+
+/// The scopes a background loop (extraction, compiling) goes over each round. Not only those requests
+/// selected since this server started (`served`, which a restart empties): every org and team in the
+/// directory that holds memory, so an org nobody has selected since still gets its new episodes read.
+/// Workspaces past their time to live and orgs being purged are left out. A server that identifies no one
+/// takes nothing from the directory (it serves its own scope), except its live workspaces with
+/// `--workspaces`. Each round starts one scope further along, so no org is always last.
+#[derive(Default)]
+struct ScopeWalk {
+    /// Scopes from the directory whose tables this walk has completed (`ensure_scope`): a scope written by
+    /// an older engine may lack a table added since.
+    ready: std::collections::BTreeSet<Scope>,
+    round: usize,
+}
+
+impl ScopeWalk {
+    async fn next(&mut self, state: &State, store: &Store) -> Vec<Scope> {
+        let mut scopes = std::collections::BTreeSet::from([state.scope.clone()]);
+        scopes.extend(state.served.lock().unwrap().iter().cloned());
+        if !state.fixed() || state.workspaces {
+            match crate::people::directory::Directory::load(store).await {
+                Ok(dir) => {
+                    let now = crate::now_micros();
+                    let mut live = std::collections::BTreeSet::new();
+                    for (name, org) in &dir.orgs {
+                        let ws = crate::workspace::spec_of(&dir, name);
+                        if dir.purging.contains(name)
+                            || ws.as_ref().is_some_and(|w| w.expired(now))
+                            || (state.fixed() && ws.is_none())
+                        {
+                            continue;
+                        }
+                        let mut own: Vec<Scope> = Scope::org(name).into_iter().collect();
+                        for t in org.teams.keys() {
+                            own.extend(Scope::team(name, t));
+                        }
+                        for scope in own {
+                            live.insert(scope.clone());
+                            if self.ready.contains(&scope) || scopes.contains(&scope) {
+                                scopes.insert(scope);
+                                continue;
+                            }
+                            // Never tables for a scope nobody has written to: only one that holds memory.
+                            match store.has_episodes(&scope).await {
+                                Ok(true) => match store.ensure_scope(&scope).await {
+                                    Ok(()) if !org_live(store, name).await => {
+                                        // Deleted meanwhile: the purge may have dropped the tables
+                                        // just made again. Leave nothing of the org behind.
+                                        if let Err(e) =
+                                            store.purge_namespace(&scope.namespace()).await
+                                        {
+                                            eprintln!("background: {scope} left behind: {e:#}");
+                                        }
+                                    }
+                                    Ok(()) => {
+                                        self.ready.insert(scope.clone());
+                                        scopes.insert(scope);
+                                    }
+                                    Err(e) => eprintln!("background: {scope} skipped: {e:#}"),
+                                },
+                                Ok(false) => {}
+                                Err(e) => eprintln!("background: {scope} skipped: {e:#}"),
+                            }
+                        }
+                    }
+                    // A scope whose org went (deleted, expired) is forgotten: a new org of the name starts over.
+                    // So is a served one: selected before its org was deleted or its workspace expired.
+                    self.ready.retain(|s| live.contains(s));
+                    scopes.retain(|s| {
+                        s.org_name().is_none_or(|o| o == crate::DEFAULT_ORG) || live.contains(s)
+                    });
+                    scopes.insert(state.scope.clone());
+                }
+                Err(e) => eprintln!(
+                    "background: directory unreadable; this round, only the scopes served since start: {e:#}"
+                ),
+            }
+        }
+        let mut scopes: Vec<Scope> = scopes.into_iter().collect();
+        if !scopes.is_empty() {
+            let n = self.round % scopes.len();
+            scopes.rotate_left(n);
+        }
+        self.round = self.round.wrapping_add(1);
+        scopes
+    }
+}
+
+/// Whether the directory, as this server has it now, still holds `org` (not deleted, nor being purged).
+async fn org_live(store: &Store, org: &str) -> bool {
+    store
+        .directory()
+        .await
+        .is_ok_and(|f| f.dir.orgs.contains_key(org) && !f.dir.purging.contains(org))
 }
 
 /// The scope the operator's admin key ingests into: the org (or its team) it selects, if the directory
