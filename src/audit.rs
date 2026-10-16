@@ -185,7 +185,7 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 18] = [
+const ROUTES: [&str; 19] = [
     "/search",
     "/query",
     "/episode",
@@ -204,6 +204,7 @@ const ROUTES: [&str; 18] = [
     "/telemetry",
     "/brief",
     "/ingest",
+    "/log_answer",
 ];
 
 /// A request path as it may be stored: one of the server's routes, never the caller's own text.
@@ -212,7 +213,7 @@ pub fn route(path: &str) -> &'static str {
 }
 
 /// The server's MCP tools, and the path a call of each is recorded under.
-const MCP_TOOLS: [(&str, &str); 11] = [
+const MCP_TOOLS: [(&str, &str); 12] = [
     ("query_memory", "/mcp query_memory"),
     ("get_entity", "/mcp get_entity"),
     ("search_memory", "/mcp search_memory"),
@@ -224,6 +225,7 @@ const MCP_TOOLS: [(&str, &str); 11] = [
     ("goals", "/mcp goals"),
     ("skills", "/mcp skills"),
     ("get_brief", "/mcp get_brief"),
+    ("log_answer", "/mcp log_answer"),
 ];
 
 /// The MCP tools that write: a call of one counts as a write where a key's use is recorded.
