@@ -9,7 +9,9 @@ Two Terraform modules:
 
 ## A trial, step by step
 
-You need a GCP project you may create resources in, an engine image, and an Anthropic API key. In Cloud Shell or
+You need a GCP project in which you may create resources and grant IAM roles (Owner, or Editor plus Project IAM
+Admin: Editor alone is refused when the module binds the engine's service account), an engine image, and an
+Anthropic API key. In Cloud Shell or
 any terminal with `gcloud` and `terraform`:
 
 ```bash
@@ -25,19 +27,26 @@ cd deploy/gcp/trial
 terraform init
 terraform apply -var project=$P -var bucket=$P-memstore-trial -var image=<engine image> \
   -var anthropic_key_secret=memstore-anthropic -var expires=$(date -v+30d +%F 2>/dev/null || date -d +30days +%F)
+# A first apply can fail with a 403 from BigLake while the new IAM bindings propagate: apply again a minute later.
+# The engine then refuses callers for up to 5 minutes, until it has confirmed Cloud Run IAM verifies them.
 
 gcloud secrets create memstore-deployment --data-file=./deployment.json && rm ./deployment.json
 terraform apply ... -var deployment_credential_secret=memstore-deployment   # the same -var flags as step 2
 
-# 4. Connect an agent: the engine is private; callers need roles/run.invoker on it.
+# 4. An org to write to (episodes sent to the deployment's default org come only from ingest), then connect an
+#    agent: the engine is private; callers need roles/run.invoker on it, and send `x-memstore-org: <org>`.
+MEMSTORE_PLATFORM=gcp GCP_PROJECT=$P GCS_BUCKET=$P-memstore-trial memstore org create <org> --admin <you> --direct
 terraform output mcp
 ```
 
 What the trial is and isn't:
 
 - **Scales to zero.** The first request after an idle spell takes 5–15 s while the search index and embedding model
-  load. An instance stays up about 15 minutes after the last request, with CPU on, so extraction finishes; you are
-  billed only while one is up.
+  load. An instance stays up about 15 minutes after the last request, with CPU on, and you are billed only while
+  one is up. Extraction runs only while an instance is up: a backlog bigger than 15 minutes of extraction (a bulk
+  load) waits for the next request. `-var min_instances=1` keeps one up until it drains (about $55 a month).
+- **One instance, 1 vCPU.** It embeds each write and extracts in the background on the same CPU: a bulk load from
+  8 parallel writers gets 429s ("no available instance") and the odd 5xx; retry them with backoff.
 - **Capped at 1,000 episodes** (`MEMSTORE_MAX_EPISODES`). Past that, writes are refused with a 403, and reads and
   search go on.
 - **Extraction uses Claude Haiku 5.5** (`MEMSTORE_EXTRACT=anthropic`): about $0.30–0.70 for 1,000 episodes.
