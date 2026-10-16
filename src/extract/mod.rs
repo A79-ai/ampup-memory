@@ -121,6 +121,21 @@ async fn google_token() -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
+/// Tokens the extraction model read (`in`) and wrote (`out`) since the server started, from each reply's
+/// `usage` (extraction and aggregation; not `ask_memory`'s answers, which go through Vertex). Served on
+/// `/metrics` as `memstore_model_tokens_total`.
+pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_model_tokens_total",
+                "Tokens the extraction model read (in) and wrote (out), as each reply counted them",
+            ),
+            &["direction"],
+        )
+        .unwrap()
+    });
+
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -371,6 +386,21 @@ impl Extractor {
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?;
+        // What the reply cost, as the API counted it: what a model run costs, and later its credits.
+        let (read, wrote) = match self.api {
+            Api::OpenAi => (
+                &v["usage"]["prompt_tokens"],
+                &v["usage"]["completion_tokens"],
+            ),
+            Api::Anthropic => (&v["usage"]["input_tokens"], &v["usage"]["output_tokens"]),
+            Api::Bedrock => (&v["usage"]["inputTokens"], &v["usage"]["outputTokens"]),
+        };
+        MODEL_TOKENS
+            .with_label_values(&["in"])
+            .inc_by(read.as_u64().unwrap_or(0));
+        MODEL_TOKENS
+            .with_label_values(&["out"])
+            .inc_by(wrote.as_u64().unwrap_or(0));
         let content = match self.api {
             Api::OpenAi => &v["choices"][0]["message"]["content"],
             Api::Anthropic => &v["content"][0]["text"],
