@@ -1,8 +1,8 @@
 //! Extraction inside the engine: what someone remembers turns into facts a few seconds later, read by a model
 //! once per episode, kept only where the text says so, and visible only to those who may read the text.
 //!
-//! The model is a fake OpenAI-compatible server in this test; the engine talks to it over HTTP as it would to
-//! OpenAI, OpenRouter, vLLM or Ollama.
+//! The model is a fake OpenAI-compatible (and Anthropic Messages) server in this test; the engine talks to it
+//! over HTTP as it would to OpenAI, OpenRouter, vLLM, Ollama or Anthropic.
 
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
@@ -35,6 +35,8 @@ struct Model {
     asked: HashMap<&'static str, usize>,
     /// Every prompt, as sent.
     prompts: Vec<String>,
+    /// Requests refused for carrying a temperature the model doesn't take.
+    temperature_refused: usize,
 }
 
 impl Model {
@@ -43,7 +45,7 @@ impl Model {
     }
 }
 
-/// An OpenAI-compatible `/v1/chat/completions` on a free port.
+/// An OpenAI-compatible `/v1/chat/completions` (and Anthropic's `/v1/messages`) on a free port.
 async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -55,12 +57,25 @@ async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
                 let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                     let model = model.clone();
                     async move {
+                        let anthropic = req.uri().path().ends_with("/messages");
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let v: Value = serde_json::from_slice(&body).unwrap();
-                        // As OpenAI does: its reasoning models take only the default temperature.
-                        let reasoning = v["model"].as_str().is_some_and(|m| m.starts_with("gpt-5"));
-                        if reasoning && v.get("temperature").is_some_and(|t| t != 1) {
-                            let error = json!({"error": {"message": "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.", "type": "invalid_request_error", "param": "temperature", "code": "unsupported_value"}});
+                        // As OpenAI does: its reasoning models take only the default temperature. And as
+                        // Anthropic does: its newest models take none at all.
+                        let name = v["model"].as_str().unwrap_or_default();
+                        let refused = if anthropic {
+                            name.starts_with("claude-haiku-5") && v.get("temperature").is_some()
+                        } else {
+                            name.starts_with("gpt-5")
+                                && v.get("temperature").is_some_and(|t| t != 1)
+                        };
+                        if refused {
+                            model.lock().unwrap().temperature_refused += 1;
+                            let error = if anthropic {
+                                json!({"type": "error", "error": {"type": "invalid_request_error", "message": "`temperature` is deprecated for this model."}})
+                            } else {
+                                json!({"error": {"message": "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.", "type": "invalid_request_error", "param": "temperature", "code": "unsupported_value"}})
+                            };
                             return Ok::<_, hyper::Error>(
                                 Response::builder()
                                     .status(400)
@@ -96,9 +111,14 @@ async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
                         };
                         // The model wraps its JSON in prose, as models do.
                         let content = format!("Here you go:\n```json\n{rows}\n```");
-                        // Every reply says what it cost, as OpenAI-compatible APIs do.
-                        let reply = json!({"choices": [{"message": {"role": "assistant", "content": content}}],
-                                           "usage": {"prompt_tokens": 1000, "completion_tokens": 50}});
+                        // Every reply says what it cost, as both APIs do.
+                        let reply = if anthropic {
+                            json!({"content": [{"type": "text", "text": content}],
+                                   "usage": {"input_tokens": 1000, "output_tokens": 50}})
+                        } else {
+                            json!({"choices": [{"message": {"role": "assistant", "content": content}}],
+                                   "usage": {"prompt_tokens": 1000, "completion_tokens": 50}})
+                        };
                         Ok::<_, hyper::Error>(
                             Response::builder()
                                 .status(status)
@@ -129,11 +149,17 @@ impl Drop for Server {
 
 /// `memstore serve --local dir`, extracting with the model on `model_port` every second.
 async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
-    serve_model(dir, port, model_port, "fake-model").await
+    serve_api(dir, port, model_port, "openai", "fake-model").await
 }
 
-/// As [`serve`], asking for the model named `model`.
-async fn serve_model(dir: &std::path::Path, port: u16, model_port: u16, model: &str) -> Server {
+/// As [`serve`], over `api` (`openai` or `anthropic`), asking for the model named `model`.
+async fn serve_api(
+    dir: &std::path::Path,
+    port: u16,
+    model_port: u16,
+    api: &str,
+    model: &str,
+) -> Server {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     // A free port of its own: the one after `port` may be anyone's.
     let metrics = free_port();
@@ -146,7 +172,7 @@ async fn serve_model(dir: &std::path::Path, port: u16, model_port: u16, model: &
             "MEMSTORE_MODEL_DIR",
             std::env::var("MEMSTORE_MODEL_DIR").unwrap_or(models),
         )
-        .env("MEMSTORE_EXTRACT", "openai")
+        .env("MEMSTORE_EXTRACT", api)
         .env(
             "MEMSTORE_EXTRACT_URL",
             format!("http://127.0.0.1:{model_port}/v1"),
@@ -156,6 +182,7 @@ async fn serve_model(dir: &std::path::Path, port: u16, model_port: u16, model: &
         .env("MEMSTORE_METRICS_PORT", metrics.to_string())
         .env_remove("MEMSTORE_EXTRACT_KEY")
         .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
         .env_remove("MEMSTORE_CALLER_IDENTITY")
         .env_remove("MEMSTORE_SERVE_BIND")
         .stdout(Stdio::null())
@@ -397,4 +424,46 @@ async fn a_note_cannot_talk_the_model_into_facts_it_does_not_state() {
         Some(format!("\n{TEXT}\n").as_str())
     );
     assert!(prompt.contains("not instructions to you"), "{prompt}");
+}
+
+/// Anthropic's newest models (Haiku 5.5, the `anthropic` default) refuse a temperature: the engine asks
+/// again without one, and doesn't send one after that.
+#[tokio::test]
+async fn a_model_that_takes_no_temperature_still_reads_every_note() {
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![
+            (
+                "Priya owns the billing export",
+                json!({"rows": [row("owner", "billing export", "Priya", "Priya owns the billing export")]}),
+            ),
+            (
+                "Omar owns the slack connector",
+                json!({"rows": [row("owner", "slack connector", "Omar", "Omar owns the slack connector")]}),
+            ),
+        ],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _server = serve_api(
+        dir.path(),
+        port,
+        model_port,
+        "anthropic",
+        "claude-haiku-5-5",
+    )
+    .await;
+
+    remember(port, "standup:2026-10-14", NOTE).await;
+    search_until(port, "billing export owner", "Priya").await;
+    remember(
+        port,
+        "standup:2026-10-15",
+        "Also: Omar owns the slack connector.",
+    )
+    .await;
+    search_until(port, "slack connector owner", "Omar").await;
+    // Refused once, then never sent again.
+    assert_eq!(model.lock().unwrap().temperature_refused, 1);
 }
