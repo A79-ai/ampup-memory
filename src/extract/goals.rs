@@ -61,7 +61,12 @@ pub fn version_key(goal_id: &str, version: u32) -> String {
 /// The active goals of a scope on main, as the engine reads them (goals are readable by everyone who reads
 /// the scope).
 pub async fn active(store: &Store, scope: &Scope) -> Result<Vec<Stored>> {
-    let session = store.pin(scope, MAIN).await?;
+    active_on(store, scope, MAIN).await
+}
+
+/// The active goals of a scope on `branch` (a workspace branch an arm's goal is set on).
+pub async fn active_on(store: &Store, scope: &Scope, branch: &str) -> Result<Vec<Stored>> {
+    let session = store.pin(scope, branch).await?;
     goal::list(&session, store, &Principal::new("extract", &[]), false).await
 }
 
@@ -544,17 +549,19 @@ fn settle(
     Found { facts, dropped }
 }
 
-/// Extract, with each active goal, up to `limit` episodes in all that the goal reads and hasn't yet. With
-/// `report`, commit nothing and describe what would be written.
+/// Extract, with each active goal, up to `limit` episodes in all that the goal reads and hasn't yet, on
+/// `branch`: its schema, its reads and its commits. With `report`, commit nothing and describe what would be
+/// written.
 pub(super) async fn run(
     store: &Store,
     scope: &Scope,
+    branch: &str,
     ex: &Extractor,
     goals: &[Stored],
     limit: usize,
     mut report: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
-    let base = store.schema(scope, MAIN).await?;
+    let base = store.schema(scope, branch).await?;
     let mut done = Run::default();
     for g in goals {
         if done.episodes + done.failed >= limit {
@@ -564,7 +571,9 @@ pub(super) async fn run(
         let sources = &g.goal.sources;
         let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| sources.matches(e);
         let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
-        let (todo, unreadable) = store.to_extract_where(scope, &k, want, keep).await?;
+        let (todo, unreadable) = store
+            .to_extract_where_on(scope, branch, &k, want, keep)
+            .await?;
         // One offer per episode type the goal's episodes are of.
         let mut offers: BTreeMap<&'static str, Result<Arc<Offer>>> = BTreeMap::new();
         for ep in &todo {
@@ -656,7 +665,7 @@ pub(super) async fn run(
                 .count();
             if report.is_none() {
                 store
-                    .commit_extracted(scope, &actor, &facts, &read, &[])
+                    .commit_extracted_on(scope, branch, &actor, &facts, &read, &[])
                     .await?;
             }
             done.episodes += n;

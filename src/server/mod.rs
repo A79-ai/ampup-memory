@@ -1853,13 +1853,23 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
     Ok(json!({"changed": changed}))
 }
 
-/// `/ingest` (public port, an admin API key): a connector writes source records as episodes. Body:
+/// `/ingest` (public port): a connector writes source records as episodes into `scope`. The operator's
+/// admin API key writes into the org or team it selects (else the served scope); an org's `ingest` key
+/// into its own org's or team's memory. Body:
 /// `{"episodes": [{"source", "occurred_at" (micros), "acl": [...], "about"?: [...], "index_text"?, "document"?, "body"}]}`,
-/// at most 500. All of them commit together, to the served scope, or none do. Episode ids hash the source
-/// and the body ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see
-/// each once, while the same text from two sources stays two episodes with their own ACLs. Answers
-/// `{"committed": n, "episode_ids": [...]}` in request order.
-async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
+/// at most 500. All of them commit together, or none do. Episode ids hash the source and the body
+/// ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see each once,
+/// while the same text from two sources stays two episodes with their own ACLs. An org's key may not
+/// write a source or a document key the server owns ([`RESERVED_SOURCES`], [`RESERVED_DOCUMENTS`]): it would
+/// replace the server's own episode, or a goal's document. The operator's key may. Answers `{"committed": n, "episode_ids": [...]}`
+/// in request order.
+async fn ingest_episodes(
+    state: &State,
+    scope: &Scope,
+    actor: &str,
+    body: &[u8],
+    org_key: bool,
+) -> Result<Value> {
     let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
     let req: Value = serde_json::from_slice(body).map_err(|_| bad("body is not JSON".into()))?;
     let items = req["episodes"]
@@ -1889,6 +1899,12 @@ async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Valu
         if source.is_empty() || text.is_empty() {
             return Err(bad(format!("episodes[{i}] needs a source and a body")));
         }
+        if org_key && reserved_source(source) {
+            return Err(bad(format!(
+                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills)",
+                RESERVED_SOURCES.join(", ")
+            )));
+        }
         let occurred_at = e["occurred_at"]
             .as_i64()
             .filter(|t| *t > 0)
@@ -1897,6 +1913,13 @@ async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Valu
                     "episodes[{i}].occurred_at is microseconds since the epoch"
                 ))
             })?;
+        // An org's key can't date a record far ahead: the newest version of a document is the one read, so
+        // one dated years out would outrank every later write of it.
+        if org_key && occurred_at > crate::now_micros() + MAX_INGEST_AHEAD_US {
+            return Err(bad(format!(
+                "episodes[{i}].occurred_at is in the future: at most a day ahead"
+            )));
+        }
         let acl = strings(&e["acl"], "acl", i)?;
         // A source names its own readers: never nobody, and never everyone.
         if acl.is_empty() || acl.iter().any(|a| a == "*") {
@@ -1915,27 +1938,134 @@ async fn ingest_episodes(state: &State, actor: &str, body: &[u8]) -> Result<Valu
             Value::String(d) if !d.is_empty() => Some(d.clone()),
             _ => return Err(bad(format!("episodes[{i}].document is a non-empty string"))),
         };
+        if org_key && ep.document.as_deref().is_some_and(reserved_document) {
+            return Err(bad(format!(
+                "episodes[{i}].document: documents under {} are the server's own (goals, their skills)",
+                RESERVED_DOCUMENTS.join(", ")
+            )));
+        }
         episodes.push(ep);
     }
     let store = state.store.read().unwrap().clone();
-    // The first write to a fresh deployment creates its tables; a failure is retried on the next one.
-    state
-        .scope_ready
-        .get_or_try_init(|| store.ensure_scope(&state.scope))
-        .await?;
-    // An entry the engine doesn't accept is the caller's mistake; anything else is ours.
+    // The first write to a fresh deployment creates its tables; a failure is retried on the next one. An
+    // org's or team's scope was made when the request resolved it.
+    if *scope == state.scope {
+        state
+            .scope_ready
+            .get_or_try_init(|| store.ensure_scope(&state.scope))
+            .await?;
+    }
+    // An entry the engine doesn't accept is the caller's mistake; anything else is ours. The episode cap
+    // (`workspace::check_write`) is the commit's, on this scope.
     store
-        .commit(&state.scope, actor, &episodes, &[])
+        .commit(scope, actor, &episodes, &[])
         .await
         .map_err(|e| match e.to_string().starts_with("invalid ACL entry") {
             true => bad(e.to_string()),
             false => e,
         })?;
-    eprintln!("ingest by {actor}: {} episodes", episodes.len());
+    eprintln!(
+        "ingest by {actor} into {scope}: {} episodes",
+        episodes.len()
+    );
     Ok(json!({
         "committed": episodes.len(),
         "episode_ids": episodes.iter().map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
     }))
+}
+
+/// How far ahead of now an org's key may date an episode: clock skew and time zones, not years.
+const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
+
+/// Source families the server writes itself and reads back as its own: agents' notes and closures
+/// (`mcp:remember_memory:<author>:...`), goals (`goal:<id>`) and compiled skills (`compile:<goal>`). An org's
+/// key may not ingest under them: with the same body its episode would be the server's (ids hash source and
+/// body, and the newest ACL row wins), and the server would take it for its own. Any `mcp:` source is
+/// refused, not just the tool it names today.
+const RESERVED_SOURCES: [&str; 3] = ["mcp:", "goal:", "compile:"];
+
+/// Document keys the server writes itself: goals and their compiled skills and AIPs ([`crate::goal::PREFIX`]).
+const RESERVED_DOCUMENTS: [&str; 1] = [crate::goal::PREFIX];
+
+/// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
+fn reserved_source(source: &str) -> bool {
+    let family = source
+        .split_once(':')
+        .map(|(f, _)| f.trim().to_ascii_lowercase());
+    family.is_some_and(|f| {
+        RESERVED_SOURCES
+            .iter()
+            .any(|r| r.trim_end_matches(':') == f)
+    })
+}
+
+/// Whether `document` is a key under one of the server's own document prefixes (case aside), or the prefix's
+/// root itself.
+fn reserved_document(document: &str) -> bool {
+    let d = document.trim().to_ascii_lowercase();
+    RESERVED_DOCUMENTS
+        .iter()
+        .any(|p| d.starts_with(p) || d == p.trim_end_matches('/'))
+}
+
+/// The scope the operator's admin key ingests into: the org (or its team) it selects, if the directory
+/// holds it (and, for a workspace, while it lives); else the served scope.
+async fn operator_ingest_scope(
+    state: &State,
+    org: Option<&str>,
+    team: Option<&str>,
+) -> Result<Scope> {
+    let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
+    let Some(org) = org else {
+        return match team {
+            None => Ok(state.scope.clone()),
+            Some(_) => Err(bad("select the team's org too (x-memstore-org)".into())),
+        };
+    };
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store).await?;
+    let Some(o) = dir.orgs.get(org) else {
+        return Err(bad(format!("no org {org} in the directory")));
+    };
+    if let Some(ws) = crate::workspace::spec_of(&dir, org)
+        && ws.expired(crate::now_micros())
+    {
+        return Err(bad(format!("workspace {org} is past its time to live")));
+    }
+    let scope = match team {
+        None => Scope::org(org),
+        Some(t) if o.teams.contains_key(t) => Scope::team(org, t),
+        Some(t) => return Err(bad(format!("no team {t} in org {org}"))),
+    }
+    .map_err(|e| bad(format!("{e:#}")))?;
+    if !state.served.lock().unwrap().contains(&scope) {
+        store.ensure_scope(&scope).await?;
+        state.served.lock().unwrap().insert(scope.clone());
+    }
+    Ok(scope)
+}
+
+/// What `/ingest` answers for a batch's outcome.
+fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
+    match done {
+        Ok(v) => (StatusCode::OK, v),
+        // Not retried: a connector that resends gets the same answer until the cap moves.
+        Err(ref e) if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() => (
+            StatusCode::FORBIDDEN,
+            json!({"error": c.0, "cap_reached": true}),
+        ),
+        Err(e) => match e.downcast_ref::<BadRequest>() {
+            Some(b) => (StatusCode::BAD_REQUEST, json!({"error": b.0})),
+            None => {
+                // Details stay in the log; the connector retries a 5xx.
+                eprintln!("ingest failed: {e:#}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "ingest failed"}),
+                )
+            }
+        },
+    }
 }
 
 /// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
@@ -2398,38 +2528,23 @@ async fn handle(
             json!({"error": "request too large"}),
         ));
     };
-    if ingest {
-        let actor = match require_admin(&state, caller_token.as_deref()).await {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("ingest refused: {e:#}");
-                return Ok(reply(
-                    StatusCode::UNAUTHORIZED,
-                    json!({"error": "unauthorized"}),
-                ));
+    // `/ingest` with the operator's admin key: into the org or team it selects, else the served scope. Any
+    // other credential goes on to be authenticated like every caller; only an org's ingest key is let
+    // through (below, once its scope is resolved).
+    if ingest && let Ok(actor) = require_admin(&state, caller_token.as_deref()).await {
+        let done = if !view.is_main() || named_scope(&req_query).is_some() {
+            Err(BadRequest(
+                "ingest writes to main as it is now, in the org or team selected (x-memstore-org, x-memstore-team): drop the branch, snapshot and scope".into(),
+            )
+            .into())
+        } else {
+            match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
+                Ok(scope) => ingest_episodes(&state, &scope, &actor, &body, false).await,
+                Err(e) => Err(e),
             }
         };
-        return Ok(match ingest_episodes(&state, &actor, &body).await {
-            Ok(v) => reply(StatusCode::OK, v),
-            Err(ref e) if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() => {
-                // Not retried: a connector that resends gets the same answer until the cap moves.
-                reply(
-                    StatusCode::FORBIDDEN,
-                    json!({"error": c.0, "cap_reached": true}),
-                )
-            }
-            Err(e) => match e.downcast_ref::<BadRequest>() {
-                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
-                None => {
-                    // Details stay in the log; the connector retries a 5xx.
-                    eprintln!("ingest failed: {e:#}");
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "ingest failed"}),
-                    )
-                }
-            },
-        });
+        let (status, v) = ingest_reply(done);
+        return Ok(reply(status, v));
     }
     if retract_route {
         let actor = match require_admin(&state, caller_token.as_deref()).await {
@@ -2793,6 +2908,62 @@ async fn handle(
                 }
             },
         );
+    }
+    // `/ingest` with an org's key (the operator's was answered above): an `ingest` key writes into its own
+    // org's memory, or its team's, as the directory resolved it for the selection; a key that selected another
+    // org or team was refused there. Nobody else ingests: a writer key (an agent's: it writes notes under its
+    // own name through `/remember`, never records posing as a connector's source), a reader key, a file key, a
+    // person (who writes through `/remember`, which keeps their ACLs to entries they hold).
+    if ingest {
+        use crate::people::directory::KeyRole;
+        let who = who.as_ref().map_or("-", |w| w.user()).to_string();
+        let own = via.key.as_ref().map(|k| match &k.team {
+            Some(t) => Scope::team(&k.org, t),
+            None => Scope::org(&k.org),
+        });
+        let refusal = match (&via.key, own) {
+            (None, _) => Some(format!(
+                "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
+            )),
+            (Some(k), _) if k.role != KeyRole::Ingest => Some(format!(
+                "{who} is a {} key: only an org's ingest key may ingest (a writer key remembers through /remember)",
+                k.role.as_str()
+            )),
+            // The key's own memory, and nothing else: never the served scope a `?scope=` names.
+            (Some(_), Some(Ok(own)))
+                if own == scope
+                    && named_scope(&req_query).is_none()
+                    && !matches!(scope, Scope::Org | Scope::User(_)) =>
+            {
+                None
+            }
+            (Some(_), _) => Some(format!("{who} ingests into its own org's memory only")),
+        };
+        if let Some(why) = refusal {
+            eprintln!("refused {path} for {who}: {why}");
+            let mine = member_org(&state, None, &via, None).await;
+            let reason = match &via.key {
+                Some(k) if k.role == KeyRole::Reader => audit::Reason::NotAdminKey,
+                Some(_) => audit::Reason::NotMember,
+                None => audit::Reason::NotAdminKey,
+            };
+            refused(mine, &who, 403, reason);
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "ingest writes to main as it is now: drop the branch and snapshot (at)"}),
+            ));
+        }
+        if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await {
+            state
+                .audit
+                .key_use((&org, i), &key, &scope.to_string(), "/ingest", true);
+            count_key_use(&state, &via, &org).await;
+        }
+        let (status, v) = ingest_reply(ingest_episodes(&state, &scope, &who, &body, true).await);
+        return Ok(reply(status, v));
     }
     if remember_route || forget_route || close_route || facts_route {
         let Some(who) = who else {
