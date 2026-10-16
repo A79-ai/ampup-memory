@@ -1315,6 +1315,33 @@ pub(crate) fn terms(s: &str) -> HashSet<String> {
         .collect()
 }
 
+/// `s`'s words as the full-text index holds them: its own analyzer (lower case, English stemming, stop words
+/// removed, ASCII folding), so a match here is a match there.
+pub(crate) fn stems(s: &str) -> HashSet<String> {
+    use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
+    use lance_tokenizer::TokenStream;
+    thread_local! {
+        static ANALYZER: std::cell::RefCell<Option<Box<dyn LanceTokenizer>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    ANALYZER.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = InvertedIndexParams::default().build().ok();
+        }
+        // The default analyzer always builds; were it not to, plain words are the next best thing.
+        let Some(t) = cell.as_mut() else {
+            return terms(s);
+        };
+        let mut out = HashSet::new();
+        let mut stream = t.token_stream_for_doc(s);
+        while stream.advance() {
+            out.insert(stream.token().text.clone());
+        }
+        out
+    })
+}
+
 /// Words that carry no topic: question words, articles, auxiliaries, and pure digits (date parts
 /// like 2026 / 04 / 02 match half the corpus; time is answered by valid-time, not by text).
 pub(crate) fn informative(t: &str) -> bool {
@@ -1378,6 +1405,9 @@ pub(crate) async fn search_with(
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
+    // The query's words as the full-text index holds them (stemmed, stop words out), to tell which facts the
+    // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
+    let q_stems: HashSet<String> = stems(&q_terms.iter().cloned().collect::<Vec<_>>().join(" "));
     let mut fts_query: Vec<&str> = q_terms.iter().map(String::as_str).collect();
     fts_query.sort_unstable();
     let fts_query = fts_query.join(" ");
@@ -1393,8 +1423,8 @@ pub(crate) async fn search_with(
             {
                 return;
             }
-            let matched = terms(&fact_text(&fact.entity, &fact.predicate, &fact.value))
-                .intersection(&q_terms)
+            let matched = stems(&fact_text(&fact.entity, &fact.predicate, &fact.value))
+                .intersection(&q_stems)
                 .count();
             let bm25 = bm25.filter(|_| matched > 0);
             if bm25.is_none() && distance.is_none() {

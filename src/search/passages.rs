@@ -936,9 +936,11 @@ pub(crate) async fn search(
     } else {
         None
     };
-    let matched = |t: &str| terms(t).intersection(&q_terms).count();
+    // Matched as the index would match it: stemmed, stop words out.
+    let q_stems = search::stems(&q_terms.iter().cloned().collect::<Vec<_>>().join(" "));
+    let matched = |t: &str| search::stems(t).intersection(&q_stems).count();
     let top = hits.values().filter_map(|h| h.1).fold(1.0_f32, f32::max);
-    let n_terms = q_terms.len().max(1) as f32;
+    let n_terms = q_stems.len().max(1) as f32;
     for (i, p) in tail.into_iter().enumerate() {
         let m = matched(&p.text);
         let d = tail_vecs.as_ref().map(|v| {
