@@ -16,6 +16,10 @@
 //! (`aggregate:<model>@a1/goal:<id>@v<n>`); a subject's newest run replaces its previous one. A row names every
 //! episode of its batch, and a reader sees it only if they may read all of them: its notes may draw on any of
 //! them. Nothing is rewritten, so a retracted episode or a changed ACL takes effect on the next read.
+//!
+//! A subject is summarised per audience: once over all its episodes (`*`), and once for each ACL entry that
+//! may read only some of them, over those (at most six runs, widest first). A reader gets the widest run they
+//! may read whole, so a rep on one call of a two-call deal gets a summary of that call rather than none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -52,11 +56,18 @@ pub struct Row {
     pub cites: Vec<String>,
     /// Every episode of the batch it came from.
     pub episodes: Vec<String>,
+    /// Who the run was for: `*` for every episode about the subject, or the ACL entry whose episodes it read.
+    pub audience: String,
     pub as_of: i64,
     pub aggregator: String,
 }
 
-/// One (goal, subject)'s runs, by (recorded at, commit).
+/// The most runs a subject gets per goal: its widest audiences, the whole subject first.
+const MAX_AUDIENCES: usize = 6;
+/// The audience that reads every episode about the subject (and every run written before audiences).
+const EVERYONE: &str = "*";
+
+/// One (goal, subject, audience)'s runs, by (recorded at, commit).
 type RunsByCommit = BTreeMap<(i64, String), Vec<Row>>;
 
 /// What a run did.
@@ -77,6 +88,8 @@ struct Ep {
     source: String,
     occurred_at: i64,
     about: Vec<String>,
+    /// Who may read it.
+    acl: Vec<String>,
 }
 
 /// The engine's view of a scope on main: committed, unretracted episodes, and the facts citing them.
@@ -110,6 +123,7 @@ impl Store {
                     source: source[i].clone(),
                     occurred_at: at[i].unwrap_or_default(),
                     about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                    acl: vis.acls.get(&id[i]).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -130,15 +144,15 @@ impl Store {
         })
     }
 
-    /// Every committed aggregate row, newest run per (goal, subject).
+    /// Every committed aggregate row, newest run per (goal, subject, audience).
     async fn aggregate_runs(
         &self,
         scope: &Scope,
         vis: &Vis,
-    ) -> Result<HashMap<(String, String), (i64, Vec<Row>)>> {
+    ) -> Result<HashMap<(String, String, String), (i64, Vec<Row>)>> {
         let rows = self.side_rows(&scope.namespace(), AGGREGATES).await?;
         // Rows of one run share a commit; the newest commit per (goal, subject) is current.
-        let mut runs: HashMap<(String, String), RunsByCommit> = HashMap::new();
+        let mut runs: HashMap<(String, String, String), RunsByCommit> = HashMap::new();
         for b in rows.iter() {
             let s = |c: &str| strings(b, c);
             let (commit, goal, subject, kind, key, value) = (
@@ -156,11 +170,13 @@ impl Store {
                 s("aggregator"),
             );
             let (as_of, at) = (timestamps(b, "as_of"), timestamps(b, "recorded_at"));
+            let audience = optional_strings(b, "audience");
             for i in 0..b.num_rows() {
                 if !vis.committed.contains(&commit[i]) {
                     continue;
                 }
-                runs.entry((goal[i].clone(), subject[i].clone()))
+                let audience = audience[i].clone().unwrap_or_else(|| EVERYONE.into());
+                runs.entry((goal[i].clone(), subject[i].clone(), audience.clone()))
                     .or_default()
                     .entry((at[i].unwrap_or_default(), commit[i].clone()))
                     .or_default()
@@ -173,6 +189,7 @@ impl Store {
                         note: note[i].clone(),
                         cites: cites[i].as_deref().map(split_list).unwrap_or_default(),
                         episodes: split_list(&episodes[i]),
+                        audience,
                         as_of: as_of[i].unwrap_or_default(),
                         aggregator: aggregator[i].clone(),
                     });
@@ -216,6 +233,7 @@ impl Store {
                     opt(&|r| (!r.cites.is_empty()).then(|| r.cites.join(","))),
                 ),
                 ("episodes", col(&|r| r.episodes.join(","))),
+                ("audience", opt(&|r| Some(r.audience.clone()))),
                 ("as_of", ts(rows.iter().map(|r| Some(r.as_of)))),
                 ("aggregator", col(&|r| r.aggregator.clone())),
                 (
@@ -243,14 +261,74 @@ pub async fn current(
 ) -> Result<Vec<Row>> {
     let vis = session.vis();
     let runs = store.aggregate_runs(session.scope(), vis).await?;
-    let mut out: Vec<Row> = runs
-        .into_iter()
-        .filter(|((_, s), _)| s == subject)
-        .flat_map(|(_, (_, rows))| rows)
-        .filter(|r| r.episodes.iter().all(|e| vis.can_see_episode(e, who)))
-        .collect();
+    // Per goal, the widest run the reader may read whole: the one over the most episodes, all of them theirs.
+    let mut best: BTreeMap<String, (usize, i64, Vec<Row>)> = BTreeMap::new();
+    for ((goal, s, _), (at, rows)) in runs {
+        let Some(first) = rows.first() else { continue };
+        if s != subject || !first.episodes.iter().all(|e| vis.can_see_episode(e, who)) {
+            continue;
+        }
+        let n = first.episodes.len();
+        if best.get(&goal).is_none_or(|(m, t, _)| (n, at) > (*m, *t)) {
+            best.insert(goal, (n, at, rows));
+        }
+    }
+    let mut out: Vec<Row> = best.into_values().flat_map(|(_, _, rows)| rows).collect();
     out.sort_by(|a, b| (&a.goal, &a.kind, &a.key).cmp(&(&b.goal, &b.kind, &b.key)));
     Ok(out)
+}
+
+/// Who a subject's episodes are summarised for: everyone who may read all of them (`*`), and, for each ACL
+/// entry that may read only some, those it may read; the same set of episodes once, under the first entry
+/// that names it. At most [`MAX_AUDIENCES`], widest first. A reader sees the widest run they may read whole,
+/// so someone on one call of a deal still gets that call's summary, and never one that draws on the other.
+fn audiences<'a>(eps: &[&'a Ep]) -> Vec<(String, Vec<&'a Ep>)> {
+    let mut out: Vec<(String, Vec<&'a Ep>)> = vec![(EVERYONE.into(), eps.to_vec())];
+    let mut seen: HashSet<Vec<&str>> = HashSet::from([eps.iter().map(|e| e.id.as_str()).collect()]);
+    // Entries as readers are matched against them (an email's case doesn't make another reader).
+    let norm = |e: &Ep| -> Vec<String> {
+        e.acl
+            .iter()
+            .map(|a| crate::auth::acl::norm_entry(a))
+            .collect()
+    };
+    let acls: HashMap<&str, Vec<String>> = eps.iter().map(|e| (e.id.as_str(), norm(e))).collect();
+    let entries: BTreeSet<&str> = acls
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .filter(|a| *a != EVERYONE)
+        .collect();
+    let mut partial: Vec<(String, Vec<&'a Ep>)> = vec![];
+    for entry in entries {
+        let some: Vec<&'a Ep> = eps
+            .iter()
+            .copied()
+            .filter(|e| {
+                acls[e.id.as_str()]
+                    .iter()
+                    .any(|a| a == entry || a == EVERYONE)
+            })
+            .collect();
+        if some.is_empty() || !seen.insert(some.iter().map(|e| e.id.as_str()).collect()) {
+            continue;
+        }
+        partial.push((entry.to_string(), some));
+    }
+    partial.sort_by_key(|(_, some)| std::cmp::Reverse(some.len()));
+    if partial.len() >= MAX_AUDIENCES {
+        let left: Vec<&str> = partial[MAX_AUDIENCES - 1..]
+            .iter()
+            .map(|(a, _)| a.as_str())
+            .collect();
+        eprintln!(
+            "aggregate: {} narrower audiences get no summary of their own (at most {MAX_AUDIENCES} runs): {}",
+            left.len(),
+            left.join(", ")
+        );
+    }
+    out.extend(partial.into_iter().take(MAX_AUDIENCES - 1));
+    out
 }
 
 /// A predicate's cardinality: from the scope's schema, else from any episode type's catalog; many if unknown.
@@ -352,6 +430,7 @@ async fn summarise(
     g: &Stored,
     a: &Aggregates,
     subject: &str,
+    audience: &str,
     eps: &[&Ep],
     facts: &[Fact],
     flagged: &BTreeMap<String, String>,
@@ -374,6 +453,7 @@ async fn summarise(
             note,
             cites,
             episodes: episodes.clone(),
+            audience: audience.to_string(),
             as_of: now,
             aggregator: aggregator.clone(),
         };
@@ -569,59 +649,67 @@ pub async fn run(
             }
         }
         for (subject, eps) in about {
-            let prev = runs.get(&(g.goal.id.clone(), subject.clone()));
-            let had: HashSet<&str> = prev
-                .map(|(_, r)| {
-                    r.first()
-                        .map(|x| x.episodes.iter().map(String::as_str).collect())
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            let new: Vec<&&Ep> = eps
-                .iter()
-                .filter(|e| !had.contains(e.id.as_str()))
-                .collect();
-            if new.is_empty() && !force {
-                continue;
-            }
-            let every = a.every.unwrap_or(10) as usize;
-            let wait_us = a.max_wait_minutes.unwrap_or(60) as i64 * 60_000_000;
-            // Waited long enough: since the last run, or (never run) since the newest episode happened.
-            let since = prev
-                .map(|(at, _)| *at)
-                .unwrap_or_else(|| new.iter().map(|e| e.occurred_at).max().unwrap_or(now));
-            let due = force || new.len() >= every || now - since >= wait_us;
-            if !due {
-                done.waiting += 1;
-                continue;
-            }
-            let ids: HashSet<&str> = eps.iter().map(|e| e.id.as_str()).collect();
-            // Only facts all of whose episodes are in the batch: a row names the batch's episodes as what a
-            // reader must see, so nothing may come from an episode outside it.
-            let facts: Vec<Fact> = view
-                .facts
-                .iter()
-                .filter(|f| f.source_episodes.iter().all(|e| ids.contains(e.as_str())))
-                .cloned()
-                .collect();
-            let flagged = flags(a, &facts, schema.as_deref(), &catalogs, now);
-            match summarise(ex, g, a, &subject, &eps, &facts, &flagged, now).await {
-                Ok(rows) => {
-                    if let Some(rep) = report.as_deref_mut() {
-                        rep.push(
-                            json!({"goal": g.goal.id, "subject": subject, "episodes": eps.len(),
-                                        "facts": facts.len(), "rows": rows}),
-                        );
-                    } else if !rows.is_empty() {
-                        let actor = rows[0].aggregator.clone();
-                        store.write_aggregates(scope, &actor, &rows).await?;
-                    }
-                    done.subjects += 1;
-                    done.rows += rows.len();
+            for (audience, eps) in audiences(&eps) {
+                let prev = runs.get(&(g.goal.id.clone(), subject.clone(), audience.clone()));
+                let had: HashSet<&str> = prev
+                    .map(|(_, r)| {
+                        r.first()
+                            .map(|x| x.episodes.iter().map(String::as_str).collect())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                let new: Vec<&&Ep> = eps
+                    .iter()
+                    .filter(|e| !had.contains(e.id.as_str()))
+                    .collect();
+                // An episode gone from the batch (retracted, or its ACL narrowed) also calls for a new run:
+                // the old one names it, so the readers it was for can no longer read it whole.
+                let ids_now: HashSet<&str> = eps.iter().map(|e| e.id.as_str()).collect();
+                let lost = had.iter().any(|h| !ids_now.contains(h));
+                if new.is_empty() && !lost && !force {
+                    continue;
                 }
-                Err(e) => {
-                    eprintln!("aggregate {subject} for goal {}: {e:#}", g.goal.id);
-                    done.failed += 1;
+                let every = a.every.unwrap_or(10) as usize;
+                let wait_us = a.max_wait_minutes.unwrap_or(60) as i64 * 60_000_000;
+                // Waited long enough: since the last run, or (never run) since the newest episode happened.
+                let since = prev
+                    .map(|(at, _)| *at)
+                    .unwrap_or_else(|| new.iter().map(|e| e.occurred_at).max().unwrap_or(now));
+                let due = force || lost || new.len() >= every || now - since >= wait_us;
+                if !due {
+                    done.waiting += 1;
+                    continue;
+                }
+                let ids: HashSet<&str> = eps.iter().map(|e| e.id.as_str()).collect();
+                // Only facts all of whose episodes are in the batch: a row names the batch's episodes as what
+                // a reader must see, so nothing may come from an episode outside it.
+                let facts: Vec<Fact> = view
+                    .facts
+                    .iter()
+                    .filter(|f| f.source_episodes.iter().all(|e| ids.contains(e.as_str())))
+                    .cloned()
+                    .collect();
+                let flagged = flags(a, &facts, schema.as_deref(), &catalogs, now);
+                match summarise(ex, g, a, &subject, &audience, &eps, &facts, &flagged, now).await {
+                    Ok(rows) => {
+                        if let Some(rep) = report.as_deref_mut() {
+                            rep.push(json!({"goal": g.goal.id, "subject": subject,
+                                            "audience": audience, "episodes": eps.len(),
+                                            "facts": facts.len(), "rows": rows}));
+                        } else if !rows.is_empty() {
+                            let actor = rows[0].aggregator.clone();
+                            store.write_aggregates(scope, &actor, &rows).await?;
+                        }
+                        done.subjects += 1;
+                        done.rows += rows.len();
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "aggregate {subject} for {audience}, goal {}: {e:#}",
+                            g.goal.id
+                        );
+                        done.failed += 1;
+                    }
                 }
             }
         }
