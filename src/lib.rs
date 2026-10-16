@@ -1174,6 +1174,8 @@ struct PendingCommit {
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+    /// The deployment cap's write lock, released only once this commit has landed or failed.
+    _capped: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 #[derive(Default)]
@@ -2028,7 +2030,7 @@ impl Store {
     ) -> Result<String> {
         validate_write(episodes, facts)?;
         let _capped = match workspace::deployment_cap()? {
-            Some(_) if !episodes.is_empty() => Some(workspace::CAP_WRITES.lock().await),
+            Some(_) if !episodes.is_empty() => Some(workspace::CAP_WRITES.clone().lock_owned().await),
             _ => None,
         };
         workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
@@ -2067,6 +2069,7 @@ impl Store {
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
                 done,
+                _capped,
             });
             !std::mem::replace(&mut g.leading, true)
         };
