@@ -148,7 +148,7 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
                 )
             })
             .collect();
-        let ep = Episode::new(&format!("kb:doc-{d}"), lines.join("\n").as_bytes(), &["*"]);
+        let ep = Episode::new(&format!("doc:kb-{d}"), lines.join("\n").as_bytes(), &["*"]);
         for (f, line) in lines.iter().enumerate() {
             facts.push(
                 Fact::new(

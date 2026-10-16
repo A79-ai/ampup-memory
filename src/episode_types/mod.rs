@@ -173,12 +173,11 @@ static ALL: LazyLock<Vec<&'static dyn EpisodeType>> = LazyLock::new(|| {
         &slack_thread::SlackThread,
         &email::Email,
         &crm_update::CrmUpdate,
-        // Last: it claims what no other type does.
         &doc::Doc,
     ]
 });
 
-/// Every episode type, the catch-all `doc` last.
+/// Every episode type. None is a catch-all: each claims its own sources.
 pub fn all() -> &'static [&'static dyn EpisodeType] {
     &ALL
 }
@@ -197,13 +196,75 @@ pub fn by_name(name: &str) -> Result<&'static dyn EpisodeType> {
     }
 }
 
-/// The type an episode is: the first that claims it (`doc` claims the rest).
-pub fn of(ep: &Episode) -> &'static dyn EpisodeType {
-    *all()
-        .iter()
-        .find(|t| t.claims(ep))
-        .unwrap_or(&all()[all().len() - 1])
+/// The type an episode is: the first that claims it. None for an episode no type claims: there is no
+/// fallback, so such an episode is refused on write ([`check`]), and extraction skips one already stored.
+pub fn of(ep: &Episode) -> Option<&'static dyn EpisodeType> {
+    all().iter().find(|t| t.claims(ep)).copied()
 }
+
+/// Sources the engine writes itself, never a caller: goals (`goal:`) and what is compiled for them
+/// (`compile:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
+/// facts from them.
+pub const ENGINE_SOURCES: [&str; 2] = ["goal:", "compile:"];
+
+/// Whether `source` is one the engine writes itself ([`ENGINE_SOURCES`]).
+pub fn engine_source(source: &str) -> bool {
+    ENGINE_SOURCES.iter().any(|p| source.starts_with(p))
+}
+
+/// The episode types and the source prefixes each claims: `sales_call (meeting:, gong:, …); …`.
+pub fn known() -> String {
+    all()
+        .iter()
+        .map(|t| format!("{} ({})", t.name(), t.source_prefixes().join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether an episode may be written: a type claims its source, and its body reads as that type, in at least
+/// one unit. Every path that writes episodes calls this before anything is committed. The error names the
+/// source and either the types there are (with the prefixes each claims) or why the body doesn't read.
+pub fn check(ep: &Episode) -> Result<&'static dyn EpisodeType> {
+    let Some(t) = of(ep) else {
+        bail!(
+            "source {:?} is of no episode type: a source starts with a prefix its type claims: {}",
+            ep.source,
+            known()
+        );
+    };
+    let units = t
+        .units(ep)
+        .map_err(|e| anyhow::anyhow!("source {:?} is a {}, but {e:#}", ep.source, t.name()))?;
+    anyhow::ensure!(
+        !units.is_empty(),
+        "source {:?} is a {}, but its body holds nothing a {} reads",
+        ep.source,
+        t.name(),
+        t.name()
+    );
+    Ok(t)
+}
+
+/// [`check`] on each episode of a write, in order: the first refused, as `episodes[i]: why`.
+pub fn check_all(episodes: &[Episode]) -> Result<()> {
+    check_where(episodes, |_| true)
+}
+
+/// [`check_all`] as the store applies it to every commit of new episodes, whoever wrote them: the engine's own
+/// documents ([`ENGINE_SOURCES`]) aside.
+pub(crate) fn check_stored(episodes: &[Episode]) -> Result<()> {
+    check_where(episodes, |ep| !engine_source(&ep.source))
+}
+
+fn check_where(episodes: &[Episode], checked: impl Fn(&Episode) -> bool) -> Result<()> {
+    for (i, ep) in episodes.iter().enumerate().filter(|(_, ep)| checked(ep)) {
+        check(ep).map_err(|e| anyhow::anyhow!("{REFUSED}episodes[{i}]: {e:#}"))?;
+    }
+    Ok(())
+}
+
+/// What a refusal by [`check_all`] starts with, so a server can answer it as the caller's mistake (400).
+pub const REFUSED: &str = "untyped episode: ";
 
 /// A type's catalog, parsed and checked like any schema; its item and engine predicates must be in it.
 pub fn catalog(t: &dyn EpisodeType) -> Result<Schema> {

@@ -335,7 +335,7 @@ async fn org_admins_see_who_changed_access_signed_in_was_refused_and_used_keys()
     // The operator snapshots the directory: the audit still shows every change, from the whole log.
     admin(url, ADMIN_KEY, json!({"op": "snapshot"})).await;
     // A memory in acme, which the audit must never repeat.
-    let ep = Episode::new("note", b"xsecretmemo owner note", &["*"]);
+    let ep = Episode::new("note:owner", b"xsecretmemo owner note", &["*"]);
     let f = Fact::new("deal:xsecretmemo", "owner", "xsecretmemo").from_episodes(&[&ep]);
     let acme = Scope::org("acme").unwrap();
     s.store.ensure_scope(&acme).await.unwrap();

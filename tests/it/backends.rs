@@ -57,7 +57,7 @@ async fn concurrent_commits_all_land(store: &Store, scope: &Scope) -> anyhow::Re
     let episodes: Vec<Episode> = (0..WRITERS)
         .map(|i| {
             Episode::new(
-                "ci",
+                "note:ci",
                 format!("[{tag}] writer {i}").as_bytes(),
                 &["group:ci"],
             )

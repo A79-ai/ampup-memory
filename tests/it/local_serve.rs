@@ -92,7 +92,7 @@ async fn remember(dir: &std::path::Path, entity: &str, value: &str) {
     let store = crate::local_store(dir).await;
     store.ensure_scope(&Scope::Org).await.unwrap();
     let ep = Episode::new(
-        "note",
+        "note:owner",
         format!("{entity} is owned by {value}").as_bytes(),
         &["group:local"],
     );

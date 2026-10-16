@@ -475,8 +475,8 @@ pub async fn serve_with(
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
     // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what an active goal reads turns
-    // into the goal's facts within a few seconds, read by the model once per episode; the rest too with
-    // `MEMSTORE_EXTRACT_GOAL_BLIND=1`.
+    // into the goal's facts within a few seconds, read by the model once per episode; the rest too, goal-blind, unless
+    // `MEMSTORE_EXTRACT_GOAL_BLIND=0`.
     let extractor = crate::extract::Extractor::from_env()?;
     if extractor.is_none() {
         let off = std::env::var("MEMSTORE_EXTRACT").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
@@ -506,7 +506,7 @@ pub async fn serve_with(
             if crate::extract::goal_blind() {
                 ", and goal-blind for the rest"
             } else {
-                ""
+                " only (MEMSTORE_EXTRACT_GOAL_BLIND=0)"
             }
         );
         // The summariser may be a stronger model than the extractor (`MEMSTORE_AGGREGATE_MODEL`).
@@ -1944,6 +1944,9 @@ async fn ingest_episodes(
                 RESERVED_DOCUMENTS.join(", ")
             )));
         }
+        // Every episode is of a type that claims its source and reads its body; one that isn't refuses the
+        // whole batch, before anything is committed.
+        crate::episode_types::check(&ep).map_err(|e| bad(format!("episodes[{i}]: {e:#}")))?;
         episodes.push(ep);
     }
     let store = state.store.read().unwrap().clone();
@@ -1960,9 +1963,13 @@ async fn ingest_episodes(
     store
         .commit(scope, actor, &episodes, &[])
         .await
-        .map_err(|e| match e.to_string().starts_with("invalid ACL entry") {
-            true => bad(e.to_string()),
-            false => e,
+        .map_err(|e| {
+            let m = e.to_string();
+            match m.starts_with("invalid ACL entry") || m.starts_with(crate::episode_types::REFUSED)
+            {
+                true => bad(m),
+                false => e,
+            }
         })?;
     eprintln!(
         "ingest by {actor} into {scope}: {} episodes",
@@ -5385,6 +5392,7 @@ async fn close(
         reason.as_bytes(),
         &entries,
     );
+    crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
     store
         .close_facts(scope, MAIN, who.user(), &[(fact_id, end, &ep)])
         .await?;
@@ -5637,6 +5645,7 @@ async fn commit_remembered(
     // episode, so nobody can re-ACL (hide or widen) or take over an episode another author wrote by
     // writing its body again. The newest ACL row of an id wins (`Store::episode_acls`).
     let ep = crate::Episode::sourced(&provenance(who, source), body.as_bytes(), &entries);
+    crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
     let id = ep.episode_id.clone();
     store.commit(scope, who.user(), &[ep], &[]).await?;
     let readers = match entries.as_slice() {
@@ -5678,6 +5687,13 @@ fn writes_for(
 async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String> {
     let (source, body) = remember_args(args)?;
     let acl = remember_acl(&state.groups, who, args["acl"].as_array())?;
+    // Queued only if the load would take it: of an episode type, its body read as that type.
+    crate::episode_types::check(&crate::Episode::sourced(
+        &provenance(who, source),
+        body.as_bytes(),
+        &[],
+    ))
+    .map_err(|e| ToolError(format!("{e:#}")))?;
     let table = inbox_table().ok_or_else(|| anyhow::anyhow!("no inbox"))?;
     platform::bigquery_dml(
         &format!("INSERT `{table}` (source, body, occurred_at, acl) VALUES (@source, @body, CURRENT_TIMESTAMP(), @acl)"),

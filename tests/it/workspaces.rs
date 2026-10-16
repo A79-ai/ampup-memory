@@ -63,10 +63,10 @@ fn corpus(dir: &Path, tags: &[&str]) -> Vec<String> {
     let (mut eps, mut facts, mut ids) = (String::new(), String::new(), vec![]);
     for tag in tags {
         let body = format!("incident note: {tag} checkout latency rose after the deploy");
-        let ep = Episode::new("pagerduty", body.as_bytes(), &["*"]);
+        let ep = Episode::new("doc:pagerduty", body.as_bytes(), &["*"]);
         let g = GenEpisode {
             episode_id: ep.episode_id.clone(),
-            source: "pagerduty".into(),
+            source: "doc:pagerduty".into(),
             occurred_at: 1_790_000_000_000_000,
             scope: "org".into(),
             acl: vec!["*".into()],
@@ -108,7 +108,7 @@ fn corpus(dir: &Path, tags: &[&str]) -> Vec<String> {
 /// A memory committed straight to `scope` on `branch`: an episode and a fact carrying `tag`.
 async fn seed(store: &Store, scope: &Scope, branch: &str, tag: &str) -> String {
     let ep = Episode::new(
-        "pagerduty",
+        "doc:pagerduty",
         format!("incident note: {tag} checkout latency").as_bytes(),
         &["*"],
     );
@@ -339,7 +339,7 @@ async fn two_workspaces_are_loaded_snapshotted_served_side_by_side_and_deleted()
     let capped = Scope::org("capped").unwrap();
     seed(&store, &capped, MAIN, "one").await;
     seed(&store, &capped, MAIN, "two").await;
-    let ep = Episode::new("pagerduty", b"three", &["*"]);
+    let ep = Episode::new("doc:pagerduty", b"three", &["*"]);
     let over = store
         .commit(
             &capped,

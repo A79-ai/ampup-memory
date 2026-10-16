@@ -39,6 +39,20 @@ const NOTES: &[&str] = &[
 ];
 const SOURCES: &[&str] = &["chat", "call", "crm", "code", "ticket"];
 
+/// The source a generated episode is written under: every episode is of an episode type
+/// (`crate::episode_types`), so each kind of generated record gets a source its type claims. A CRM line is
+/// generated as prose, not a record change, so it is a note.
+fn typed_source(kind: &str) -> &'static str {
+    match kind {
+        "chat" => "slack:gen",
+        "call" => "meeting:gen",
+        "code" => "github:gen",
+        "crm" => "note:crm",
+        "hr" => "doc:hr",
+        _ => "doc:ticket",
+    }
+}
+
 /// Warehouse JSON exports write INT64 as a string (BigQuery does, to keep 64-bit precision).
 fn int_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
     #[derive(Deserialize)]
@@ -216,7 +230,7 @@ impl State<'_> {
         self.episodes += 1;
         (self.out)(Line::Episode(GenEpisode {
             episode_id: id.clone(),
-            source: source.into(),
+            source: typed_source(source).into(),
             occurred_at: self.t,
             scope: scope.into(),
             acl: acl.to_vec(),

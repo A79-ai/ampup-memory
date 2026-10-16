@@ -70,7 +70,7 @@ async fn card(
 }
 
 async fn seed(store: &Store, scope: &Scope) {
-    let crm = Episode::new("crm:hubspot", b"crm export", &["group:sales"]);
+    let crm = Episode::new("note:crm-hubspot", b"crm export", &["group:sales"]);
     let ana_only = Episode::new("note:ana", b"deal 5 moved on", &["user:ana"]);
     let start = at("2026-01-01");
     let mut facts = vec![];
@@ -146,7 +146,7 @@ async fn seed(store: &Store, scope: &Scope) {
     };
     // The sponsor left: deal 6's next step ends with no successor, and so does deal 7's newer one.
     let left = Episode::new(
-        "call:2026-06-01",
+        "meeting:2026-06-01",
         b"the exec sponsor left; the proposal review is off",
         &["group:sales"],
     );

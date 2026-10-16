@@ -1,9 +1,10 @@
 //! Fact extraction inside the engine: an LLM reads committed episodes and the facts it finds are committed
 //! with a record of what it read ([`crate::Extraction`]), so every episode is read once per extractor.
 //!
-//! Memory is built for goals. By default only the episodes an active goal reads are extracted, each with
-//! what the goal asks for ([`goals`]). The goal-blind prompt below reads the episodes no active goal reads,
-//! and only with `MEMSTORE_EXTRACT_GOAL_BLIND=1` ([`goal_blind`]).
+//! Facts are extracted from every episode. The episodes an active goal reads are extracted with what the goal
+//! asks for ([`goals`]); the rest, no active goal reads, with the goal-blind prompt below ([`goal_blind`], on
+//! unless `MEMSTORE_EXTRACT_GOAL_BLIND=0`). No episode is read by both. An episode of no episode type (stored
+//! before every write was typed) is skipped ([`typed`]).
 //!
 //! The prompt and the grounding rule are the GCP ingest's (`deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
@@ -41,7 +42,8 @@
 //! - `MEMSTORE_EXTRACT_THINKING=off`: Claude models answer without thinking first. Thinking is billed as
 //!   output: on 50 trial notes, Haiku 5.5 wrote 1.7k tokens a note with it and 0.7k without, and found 12%
 //!   fewer facts without.
-//! - `MEMSTORE_EXTRACT_GOAL_BLIND=1`: also extract the episodes no active goal reads, with the prompt below.
+//! - `MEMSTORE_EXTRACT_GOAL_BLIND=0` (or `off`, `false`): extract only what active goals read. Unset, the
+//!   episodes no active goal reads are extracted too, with the prompt below.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -933,10 +935,37 @@ impl Run {
     }
 }
 
-/// Whether the episodes no active goal reads are extracted too, with the goal-blind prompt
-/// (`MEMSTORE_EXTRACT_GOAL_BLIND=1`). By default memory is built for goals, and only theirs are read.
+/// Whether the episodes no active goal reads are extracted too, with the goal-blind prompt: by default they
+/// are, so facts are extracted from every episode. `MEMSTORE_EXTRACT_GOAL_BLIND=0` (or `off`, `false`) turns
+/// it off, leaving only what goals read.
 pub fn goal_blind() -> bool {
-    std::env::var("MEMSTORE_EXTRACT_GOAL_BLIND").is_ok_and(|v| v == "1")
+    std::env::var("MEMSTORE_EXTRACT_GOAL_BLIND").map_or(true, |v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Whether extraction reads `ep`: one of an episode type. An episode no type claims (stored before every
+/// write was typed) is skipped, judged on its source before its body is read, so it never holds up a batch;
+/// it is said once per scope. The engine's own documents (goals, what is compiled for them) are skipped
+/// silently: nothing extracts them.
+pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
+    if crate::episode_types::of(ep).is_some() {
+        return true;
+    }
+    if !crate::episode_types::engine_source(&ep.source) {
+        static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+        if SAID.lock().unwrap().insert(scope.namespace()) {
+            eprintln!(
+                "extract {scope}: skipping episodes of no episode type (the first: source {:?}); types: {}",
+                ep.source,
+                crate::episode_types::known()
+            );
+        }
+    }
+    false
 }
 
 /// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
@@ -1005,7 +1034,7 @@ async fn run_with(
     // Episodes an active goal reads are the goal's to extract.
     // A goal's own document is a goal, not memory: nothing reads it for facts.
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
-        &|e| !goals::claimed(active, e) && !e.source.starts_with("goal:");
+        &|e| !goals::claimed(active, e) && !e.source.starts_with("goal:") && typed(scope, e);
     let actor = format!("extract:{id}");
     let schema = store.schema(scope, MAIN).await?;
     // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.

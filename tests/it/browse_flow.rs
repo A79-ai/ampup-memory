@@ -1,8 +1,8 @@
 //! Browsing memory as a file tree (`/browse`), as the memory UI does it. A real `memstore serve` over HTTP on
-//! a local catalog holds episodes from a knowledge base (`kb:doc-1`, `kb:doc-2`) and Slack (`slack:C09:…`,
+//! a local catalog holds episodes from a knowledge base (`doc:kb-1`, `doc:kb-2`) and Slack (`slack:C09:…`,
 //! plus one in private channel `C11` only bob may read), and facts drawn from them.
 //!
-//! Alice walks both trees from the root: `sources/kb`, `sources/slack/C09` and an episode with the facts
+//! Alice walks both trees from the root: `sources/doc`, `sources/slack/C09` and an episode with the facts
 //! citing it, then `entities/deal/42` and its facts with their evidence, a page at a time where she asks for
 //! one. Bob's private episode is nowhere in what she gets: no folder, no count, no fact, and reading it by
 //! path or id is 404, as for something that doesn't exist. Bob, who may read it, finds it.
@@ -87,8 +87,8 @@ async fn a_reader_browses_sources_and_entities_and_sees_only_what_they_may_read(
     store.ensure_scope(&scope).await.unwrap();
 
     // The memory: a knowledge base, a public channel and bob's private channel.
-    let doc1 = Episode::new("kb:doc-1", b"Refunds are accepted within 30 days.", &["*"]);
-    let doc2 = Episode::new("kb:doc-2", b"Shipping takes 5 business days.", &["*"]);
+    let doc1 = Episode::new("doc:kb-1", b"Refunds are accepted within 30 days.", &["*"]);
+    let doc2 = Episode::new("doc:kb-2", b"Shipping takes 5 business days.", &["*"]);
     let m1 = Episode::new("slack:C09:1712.1", b"deal 42 is in negotiation", &["*"]);
     let m2 = Episode::new("slack:C09:1712.2", b"we won deal 42", &["*"]);
     let secret = Episode::new(
@@ -166,8 +166,8 @@ async fn a_reader_browses_sources_and_entities_and_sees_only_what_they_may_read(
 
     // sources/: one folder per source kind, then per segment.
     let sources = ls(s, ALICE_KEY, &["sources"]).await;
-    assert_eq!(names(&sources), ["kb", "slack"]);
-    assert_eq!(child(&sources, "kb")["count"], 2);
+    assert_eq!(names(&sources), ["doc", "slack"]);
+    assert_eq!(child(&sources, "doc")["count"], 2);
     assert_eq!(
         child(&sources, "slack")["count"],
         2,
@@ -203,20 +203,20 @@ async fn a_reader_browses_sources_and_entities_and_sees_only_what_they_may_read(
     let p1 = ls_page(
         s,
         ALICE_KEY,
-        json!({"op": "ls", "path": ["sources", "kb"], "limit": 1}),
+        json!({"op": "ls", "path": ["sources", "doc"], "limit": 1}),
     )
     .await;
-    assert_eq!(names(&p1), ["doc-1"]);
-    assert_eq!(p1["next"], "doc-1");
+    assert_eq!(names(&p1), ["kb-1"]);
+    assert_eq!(p1["next"], "kb-1");
     let p2 = ls_page(
         s,
         ALICE_KEY,
-        json!({"op": "ls", "path": ["sources", "kb"], "limit": 1, "after": "doc-1"}),
+        json!({"op": "ls", "path": ["sources", "doc"], "limit": 1, "after": "kb-1"}),
     )
     .await;
-    assert_eq!(names(&p2), ["doc-2"]);
+    assert_eq!(names(&p2), ["kb-2"]);
     assert_eq!(p2["next"], Value::Null);
-    assert_eq!(child(&p2, "doc-2")["episode_id"], doc2.episode_id);
+    assert_eq!(child(&p2, "kb-2")["episode_id"], doc2.episode_id);
 
     // entities/: types, then keys, then an entity's facts with their evidence.
     let types = ls(s, ALICE_KEY, &["entities"]).await;
@@ -278,7 +278,7 @@ async fn a_reader_browses_sources_and_entities_and_sees_only_what_they_may_read(
 
     // A request the caller got wrong is told so.
     for req in [
-        json!({"op": "ls", "path": "sources/kb"}),
+        json!({"op": "ls", "path": "sources/doc"}),
         json!({"op": "rm"}),
         json!(["ls"]),
     ] {
@@ -357,8 +357,8 @@ async fn fixed_server(any_scope: bool, scopes: &[(Scope, &str)]) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dev_loops_server_browses_every_scope_in_its_catalog_and_no_other_server_does() {
     let scopes = [
-        (Scope::Org, "crm:1"),
-        (Scope::Team("taubank".into()), "kb:doc-1"),
+        (Scope::Org, "note:crm-1"),
+        (Scope::Team("taubank".into()), "doc:kb-1"),
         (Scope::User("p1".into()), "note:1"),
     ];
     let scopes_req = json!({"op": "scopes"});
@@ -387,7 +387,7 @@ async fn the_dev_loops_server_browses_every_scope_in_its_catalog_and_no_other_se
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    assert_eq!(names(&kb), ["kb"]);
+    assert_eq!(names(&kb), ["doc"]);
     let (status, me) = post(&format!("{s}/me?scope=user:p1"), None, &json!({})).await;
     assert_eq!(
         (status, me["scope"].as_str()),

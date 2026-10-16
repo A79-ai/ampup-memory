@@ -436,7 +436,11 @@ impl Person {
 
 async fn remember(store: &Store, scope: &Scope, entity: &str, value: &str) {
     store.ensure_scope(scope).await.unwrap();
-    let ep = Episode::new("note", format!("{entity} owner {value}").as_bytes(), &["*"]);
+    let ep = Episode::new(
+        "note:owner",
+        format!("{entity} owner {value}").as_bytes(),
+        &["*"],
+    );
     let f = Fact::new(entity, "owner", value).from_episodes(&[&ep]);
     store.commit(scope, "test", &[ep], &[f]).await.unwrap();
 }

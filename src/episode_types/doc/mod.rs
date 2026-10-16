@@ -1,6 +1,7 @@
-//! Running text: a note, a doc, a pull request, anything no other type claims. Facts cite a paragraph (its byte
-//! offset and the heading above it). Its catalog is the built-in `engineering` schema, the nine kinds the
-//! extractor has always written, so episodes of no other type are read as before.
+//! Running text: an agent's note, a doc, a pull request. It claims its own sources like every other type (it
+//! is no catch-all: a source no type claims is refused). Facts cite a paragraph (its byte offset and the
+//! heading above it). Its catalog is the built-in `engineering` schema, the nine kinds the extractor has
+//! always written, so notes and docs are read as before.
 
 use anyhow::Result;
 
@@ -16,12 +17,17 @@ impl EpisodeType for Doc {
     fn format(&self) -> Format {
         Format::Text
     }
+    /// Running text, by where it comes from: an agent's note (`/remember`, MCP `remember_memory` and
+    /// `close_memory`, all signed `mcp:remember_memory:<who>:…`), a GitHub issue or pull request, a Granola
+    /// meeting note (summary and transcript as markdown), a document, a note.
     fn source_prefixes(&self) -> &'static [&'static str] {
-        &[]
-    }
-    /// The catch-all: every episode no other type claims.
-    fn claims(&self, _ep: &Episode) -> bool {
-        true
+        &[
+            "mcp:remember_memory:",
+            "github:",
+            "granola:",
+            "doc:",
+            "note:",
+        ]
     }
     fn catalog_json(&self) -> &'static str {
         include_str!("../../../schemas/engineering.json")

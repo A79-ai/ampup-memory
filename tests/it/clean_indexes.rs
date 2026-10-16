@@ -54,11 +54,11 @@ fn corpus(dir: &Path) {
                 "incident {i}-{j}: {svc} service {symptom} after the deploy; the on-call engineer rolled back \
                  the {svc} release and the {symptom} alert cleared."
             );
-            let ep = Episode::new("pagerduty", body.as_bytes(), &["*"]);
+            let ep = Episode::new("doc:pagerduty", body.as_bytes(), &["*"]);
             let at = 1_790_000_000_000_000 + (i * 10 + j) as i64 * 3_600_000_000;
             eps.push_str(&line(&GenEpisode {
                 episode_id: ep.episode_id.clone(),
-                source: "pagerduty".into(),
+                source: "doc:pagerduty".into(),
                 occurred_at: at,
                 scope: "org".into(),
                 acl: vec!["*".into()],
@@ -95,10 +95,10 @@ fn corpus(dir: &Path) {
     }
     // One fact ended later, as an episode of its own shows.
     let body = "postmortem: the checkout latency alert was a dashboard bug, closed";
-    let ep = Episode::new("pagerduty", body.as_bytes(), &["*"]);
+    let ep = Episode::new("doc:pagerduty", body.as_bytes(), &["*"]);
     eps.push_str(&line(&GenEpisode {
         episode_id: ep.episode_id.clone(),
-        source: "pagerduty".into(),
+        source: "doc:pagerduty".into(),
         occurred_at: 1_790_500_000_000_000,
         scope: "org".into(),
         acl: vec!["*".into()],
@@ -171,7 +171,11 @@ async fn facts_for(s: &str, headers: &[(&str, &str)], query: &str) -> Value {
 
 /// A note in its own episode: `entity` says `value`.
 fn note(entity: &str, value: &str) -> (Episode, Fact) {
-    let ep = Episode::new("notes", format!("{entity}: {value}").as_bytes(), &["*"]);
+    let ep = Episode::new(
+        "note:notes",
+        format!("{entity}: {value}").as_bytes(),
+        &["*"],
+    );
     let f = Fact::new(entity, "says", value).from_episodes(&[&ep]);
     (ep, f)
 }
@@ -320,7 +324,7 @@ async fn indexes_are_pinned_verifiable_rebuilt_per_configuration_and_loads_are_i
 
     // One more commit: not covered until indexed; --wait gives up while nothing indexes.
     let ep = Episode::new(
-        "pagerduty",
+        "doc:pagerduty",
         b"incident 9-9: inventory service latency rose; rolled back the inventory release",
         &["*"],
     );
@@ -415,7 +419,7 @@ async fn indexes_are_pinned_verifiable_rebuilt_per_configuration_and_loads_are_i
         .iter()
         .map(|svc| {
             let ep = Episode::new(
-                "pagerduty",
+                "doc:pagerduty",
                 format!("incident 7: {svc} service latency rose again; rolled back the {svc} release again")
                     .as_bytes(),
                 &["*"],

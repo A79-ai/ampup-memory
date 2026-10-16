@@ -197,21 +197,21 @@ async fn a_users_access_follows_their_token_their_slack_channels_and_their_sourc
     let env = start().await;
     let general = env
         .ingest(
-            "slack",
+            "slack:C00",
             "#general: renewal is on track",
             &slack::episode_acl(ORG, "C01", false),
         )
         .await;
     let deal_room = env
         .ingest(
-            "slack",
+            "slack:C00",
             "#deal-room: legal wants a discount",
             &slack::episode_acl(ORG, "C09", true),
         )
         .await;
     let acme_call = env
         .ingest(
-            "call",
+            "meeting:acme",
             "acme call: champion is leaving",
             &["group:o1.acct.acme".to_string()],
         )
@@ -307,7 +307,7 @@ async fn a_users_access_follows_their_token_their_slack_channels_and_their_sourc
     // Acme's call arrives again from its source with Amy's team revoked: the newest ACL wins.
     assert!(env.can_read(&amy, &acme_call.episode_id).await);
     let revoked = Episode::new(
-        "call",
+        "meeting:acme",
         b"acme call: champion is leaving",
         &["group:o1.acct.acme-execs"],
     );
@@ -955,7 +955,7 @@ async fn jwks_keys_rotate_and_bad_tokens_do_not_hammer_the_issuer() {
     )
     .await;
     let doc = env
-        .ingest("doc", "org-wide plan", &[format!("group:{ORG}")])
+        .ingest("doc:plan", "org-wide plan", &[format!("group:{ORG}")])
         .await;
     let read = async |t: &str| {
         env.post("/episode", Some(t), json!({"data": [[0, doc.episode_id]]}))
@@ -1029,16 +1029,16 @@ async fn lookalike_emails_and_odd_group_names_from_an_idp_grant_nothing() {
     let env = start().await;
     let victim = env
         .ingest(
-            "note",
+            "note:kent",
             "kent's private note",
             &["user:kent@x.com".to_string()],
         )
         .await;
     let role = env
-        .ingest("report", "pipeline report", &["role:SALES".to_string()])
+        .ingest("doc:report", "pipeline report", &["role:SALES".to_string()])
         .await;
     let eng = env
-        .ingest("doc", "engineering plan", &["group:eng".to_string()])
+        .ingest("doc:plan", "engineering plan", &["group:eng".to_string()])
         .await;
     let real = jwt("KENT@x.com", &[ORG], ORG, 3600);
     env.eventually(&real, &victim.episode_id, true).await;
@@ -1120,32 +1120,32 @@ async fn ingest_refuses_batches_that_would_widen_or_smuggle_access() {
     let refused = [
         (
             "readable by everyone",
-            json!({"episodes": [wire("s:1", "b", &["*"])]}),
+            json!({"episodes": [wire("note:1", "b", &["*"])]}),
         ),
         (
             "readable by nobody",
-            json!({"episodes": [wire("s:1", "b", &[])]}),
+            json!({"episodes": [wire("note:1", "b", &[])]}),
         ),
         (
             "a second entry smuggled in by a comma",
-            json!({"episodes": [wire("s:1", "b", &["group:o1,*"])]}),
+            json!({"episodes": [wire("note:1", "b", &["group:o1,*"])]}),
         ),
         (
             "an entry the engine doesn't know",
-            json!({"episodes": [wire("s:1", "b", &["team:o1"])]}),
+            json!({"episodes": [wire("note:1", "b", &["team:o1"])]}),
         ),
         (
             "no body",
-            json!({"episodes": [wire("s:1", "", &["group:o1"])]}),
+            json!({"episodes": [wire("note:1", "", &["group:o1"])]}),
         ),
         (
             "no time",
-            json!({"episodes": [{"source": "s:1", "body": "b", "acl": ["group:o1"]}]}),
+            json!({"episodes": [{"source": "note:1", "body": "b", "acl": ["group:o1"]}]}),
         ),
         ("empty", json!({"episodes": []})),
         (
             "too many",
-            json!({"episodes": vec![wire("s:1", "b", &["group:o1"]); 501]}),
+            json!({"episodes": vec![wire("note:1", "b", &["group:o1"]); 501]}),
         ),
         ("not a list", json!({"episodes": "nope"})),
     ];
@@ -1154,12 +1154,12 @@ async fn ingest_refuses_batches_that_would_widen_or_smuggle_access() {
         assert_eq!(status, 400, "{why}: {reply}");
     }
     // One bad episode refuses the whole batch: the good one beside it isn't committed either.
-    let good = Episode::sourced("s:good", b"good", &[]).episode_id;
+    let good = Episode::sourced("note:good", b"good", &[]).episode_id;
     let (status, _) = env
         .post(
             "/ingest",
             Some(OPS_KEY),
-            json!({"episodes": [wire("s:good", "good", &["group:o1"]), wire("s:bad", "bad", &["*"])]}),
+            json!({"episodes": [wire("note:good", "good", &["group:o1"]), wire("note:bad", "bad", &["*"])]}),
         )
         .await;
     assert_eq!(status, 400);
@@ -1183,7 +1183,7 @@ async fn the_same_text_from_another_source_cannot_take_over_an_episodes_acl() {
     let env = start().await;
     // A private DM, written the way the app's writer does (body-only id)...
     let dm = env
-        .ingest("slack", "ok, ship it", &["user:amy@x.com".to_string()])
+        .ingest("slack:C00", "ok, ship it", &["user:amy@x.com".to_string()])
         .await;
     // ...then a connector ingests a public record with the very same text, readable by the whole org.
     let (status, body) = env
