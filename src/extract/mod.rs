@@ -32,7 +32,8 @@
 //! - `MEMSTORE_EXTRACT_KEY`: the API key; else `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`.
 //!   None is sent when there is none (a local server).
 
-use std::sync::LazyLock;
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 
 use std::sync::Arc;
 
@@ -362,27 +363,48 @@ impl Extractor {
 
     /// The model's reply to one prompt, in at most `max_tokens` (where the API takes a cap).
     pub(crate) async fn complete_with(&self, prompt: &str, max_tokens: u32) -> Result<String> {
+        match self.complete_once(prompt, max_tokens).await {
+            // A model that refuses a temperature (newer Claude models deprecate it) is asked again without
+            // one, and isn't sent one again.
+            Err(e) if refuses_temperature(&e) && takes_temperature(&self.model) => {
+                eprintln!(
+                    "extract: {} takes no temperature; asking without one",
+                    self.model
+                );
+                NO_TEMPERATURE.lock().unwrap().insert(self.model.clone());
+                self.complete_once(prompt, max_tokens).await
+            }
+            r => r,
+        }
+    }
+
+    async fn complete_once(&self, prompt: &str, max_tokens: u32) -> Result<String> {
+        let temperature = takes_temperature(&self.model);
         let (url, body) = match self.api {
             Api::OpenAi => {
                 let mut body = json!({"model": self.model,
                                       "messages": [{"role": "user", "content": prompt}]});
-                // OpenAI's reasoning models (the default, gpt-5-mini, among them) refuse any temperature but
-                // their own.
-                if !reasoning(&self.model) {
+                if temperature {
                     body["temperature"] = json!(0);
                 }
                 (format!("{}/chat/completions", self.url), body)
             }
-            Api::Anthropic => (
-                format!("{}/messages", self.url),
-                json!({"model": self.model, "max_tokens": max_tokens, "temperature": 0,
-                       "messages": [{"role": "user", "content": prompt}]}),
-            ),
-            Api::Bedrock => (
-                format!("{}/model/{}/converse", self.url, self.model),
-                json!({"messages": [{"role": "user", "content": [{"text": prompt}]}],
-                       "inferenceConfig": {"maxTokens": max_tokens, "temperature": 0}}),
-            ),
+            Api::Anthropic => {
+                let mut body = json!({"model": self.model, "max_tokens": max_tokens,
+                                      "messages": [{"role": "user", "content": prompt}]});
+                if temperature {
+                    body["temperature"] = json!(0);
+                }
+                (format!("{}/messages", self.url), body)
+            }
+            Api::Bedrock => {
+                let mut body = json!({"messages": [{"role": "user", "content": [{"text": prompt}]}],
+                                      "inferenceConfig": {"maxTokens": max_tokens}});
+                if temperature {
+                    body["inferenceConfig"]["temperature"] = json!(0);
+                }
+                (format!("{}/model/{}/converse", self.url, self.model), body)
+            }
         };
         let mut req = HTTP
             .post(&url)
@@ -1028,6 +1050,21 @@ async fn run_with(
 
 /// An OpenAI reasoning model (`gpt-5…`, `o1…`, `o3…`, `o4…`, also behind a router's `openai/` prefix): it takes
 /// no `temperature`.
+/// Models that refused a temperature since the server started.
+static NO_TEMPERATURE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Whether to ask `model` for temperature 0. OpenAI's reasoning models (the default, gpt-5-mini, among
+/// them) refuse any temperature but their own, as do models that have refused one this run.
+fn takes_temperature(model: &str) -> bool {
+    !reasoning(model) && !NO_TEMPERATURE.lock().unwrap().contains(model)
+}
+
+/// A 400 that names the temperature.
+fn refuses_temperature(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refused>()
+        .is_some_and(|r| r.0.contains(": 400 ") && r.0.contains("temperature"))
+}
+
 fn reasoning(model: &str) -> bool {
     let m = model.strip_prefix("openai/").unwrap_or(model);
     m.starts_with("gpt-5")
