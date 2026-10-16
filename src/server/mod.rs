@@ -2265,6 +2265,13 @@ async fn handle(
         ));
     }
     let goals_write = goals_route && req.method() == hyper::Method::POST;
+    let brief_route = !internal && path == "/brief";
+    if brief_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {subject} to /brief"}),
+        ));
+    }
     let facts_route = !internal && path == "/facts";
     if facts_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2312,6 +2319,7 @@ async fn handle(
         && !close_route
         && !facts_route
         && !goals_route
+        && !brief_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2971,6 +2979,32 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if brief_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let subject = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v["subject"].as_str().map(String::from))
+            .filter(|s| s.contains(':') && !s.trim().is_empty());
+        let Some(subject) = subject else {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "POST {subject: \"deal:<id>\"} to /brief"}),
+            ));
+        };
+        return Ok(
+            match crate::brief::brief(&session, &store, &who, &subject).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => {
+                    eprintln!("brief failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "brief failed"}),
+                    )
+                }
+            },
+        );
     }
     if goals_route {
         let who = who.expect("public port");
@@ -4355,11 +4389,15 @@ async fn mcp(
             // A scope with no active goal lists the tools it always has.
             if may_read {
                 let store = state.store.read().unwrap().clone();
-                if crate::goal::list(session, &store, who, false)
+                let goals = crate::goal::list(session, &store, who, false)
                     .await
-                    .is_ok_and(|g| !g.is_empty())
-                {
+                    .unwrap_or_default();
+                if !goals.is_empty() {
                     tools.as_array_mut().unwrap().push(goals_tool());
+                }
+                // The brief, once a goal summarises its subjects.
+                if goals.iter().any(|g| g.goal.aggregates.is_some()) {
+                    tools.as_array_mut().unwrap().push(brief_tool());
                 }
             }
             // An ingest key calls nothing but remember_memory.
@@ -4473,6 +4511,16 @@ async fn mcp(
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
+                "get_brief" => {
+                    let subject = args["subject"].as_str().unwrap_or_default();
+                    if !subject.contains(':') {
+                        Err(ToolError("subject is an id such as deal:hs-1234567890".into()).into())
+                    } else {
+                        crate::brief::brief(session, &store, who, subject)
+                            .await
+                            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                    }
+                }
                 "goals" => {
                     let all = args["all"].as_bool().unwrap_or(false);
                     crate::goal::list(session, &store, who, all).await.map(|goals| {
@@ -4761,6 +4809,17 @@ async fn skills_text(
         "no skills compiled yet".into()
     } else {
         out.join("\n")
+    })
+}
+
+/// The `get_brief` tool, offered when an active goal summarises its subjects.
+fn brief_tool() -> Value {
+    json!({
+        "name": "get_brief",
+        "description": "Where a subject (a deal) stands, in one read: each element of the goal's methodology with             its score and the facts behind it, the gaps, the open and closed items (commitments, objections) with             what was said about them, and the subject's current facts, each citing the moment it comes from. Use             it first to prep a call or answer how a deal is going; search or query for anything it leaves out.",
+        "inputSchema": {"type": "object", "required": ["subject"], "properties": {
+            "subject": {"type": "string", "description": "The subject's id, such as deal:hs-1234567890"},
+        }},
     })
 }
 

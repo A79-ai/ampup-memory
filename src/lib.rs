@@ -6,6 +6,7 @@
 pub mod aggregate;
 pub mod audit;
 pub mod auth;
+pub mod brief;
 pub mod browse;
 pub mod compile;
 pub mod deployment;

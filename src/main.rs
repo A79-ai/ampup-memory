@@ -182,6 +182,16 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Where a subject stands, as a caller reads it: scores, gaps, items, current facts, each cited
+    Brief {
+        scope: String,
+        /// Who reads it, as `query` takes it
+        user: String,
+        subject: String,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Summarise what active goals' facts add up to, per subject (item statuses, element scores, flags)
     Aggregate {
         #[arg(default_value = "org")]
@@ -676,6 +686,18 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return extract(&store, scope, *limit, *dry_run).await;
         }
+        Cmd::Brief {
+            scope,
+            user,
+            subject,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let session = store.pin(&Scope::parse(scope)?, memstore::MAIN).await?;
+            let v = memstore::brief::brief(&session, &store, &principal(user), subject).await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            return Ok(());
+        }
         Cmd::Aggregate {
             scope,
             now,
@@ -913,6 +935,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 "{scope} on {branch} now uses schema {} v{} (commit {id})",
                 s.name, s.version
             );
+        }
+        Cmd::Brief {
+            scope,
+            user,
+            subject,
+            ..
+        } => {
+            let session = store.pin(&Scope::parse(&scope)?, memstore::MAIN).await?;
+            let v = memstore::brief::brief(&session, &store, &principal(&user), &subject).await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::Query { scope, user, query } => {
             let text = match query.strip_prefix('@') {
