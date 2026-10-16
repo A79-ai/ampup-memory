@@ -578,3 +578,68 @@ async fn answers_are_logged_only_with_facts_the_caller_may_read() {
     assert!(ok, "{text}");
     assert!(log(dir.path()).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_pinned_to_a_branch_reads_that_branchs_summary() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path()).await;
+    read_and_summarise(dir.path(), model_port).await;
+    // A branch from main as summarised so far; then a third call lands on main and is summarised.
+    {
+        let store = crate::local_store(dir.path()).await;
+        store
+            .create_branch(&Scope::Org, "before", "admin")
+            .await
+            .unwrap();
+        let body = json!({"meeting": "meeting:C", "participants": [],
+                          "turns": [{"speaker": "Dana", "start_time": 1.0,
+                                     "text": "we also looked at Gong for the team"}]});
+        let mut c = Episode::sourced(
+            "ampup:meeting:C",
+            body.to_string().as_bytes(),
+            &["group:local"],
+        );
+        c.about = vec!["meeting:C".into(), "deal:D1".into()];
+        store
+            .commit(&Scope::Org, "connector", &[c], &[])
+            .await
+            .unwrap();
+    }
+    let port = free_port();
+    let _server = serve(dir.path(), port, model_port).await;
+    let brief_on = |branch: Option<&'static str>| async move {
+        let url = match branch {
+            Some(b) => format!("http://127.0.0.1:{port}/brief?branch={b}"),
+            None => format!("http://127.0.0.1:{port}/brief"),
+        };
+        let v: Value = reqwest::Client::new()
+            .post(url)
+            .body(json!({"subject": "deal:D1"}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v
+    };
+    // Main's summary for the local caller comes to draw on call C (it saw Gong); the branch's never does.
+    let start = Instant::now();
+    loop {
+        let main = brief_on(None).await;
+        if note_of(&main, "pain") == "both calls" {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "main was never summarised again: {main}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let before = brief_on(Some("before")).await;
+    assert_eq!(before["summarised"], true, "{before}");
+    assert_eq!(note_of(&before, "pain"), "call A only", "{before}");
+    assert!(!before.to_string().contains("Gong"), "{before}");
+}
