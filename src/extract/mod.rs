@@ -38,6 +38,9 @@
 //! - `MEMSTORE_EXTRACT_URL`: the API's base URL (defaults to the vendor's).
 //! - `MEMSTORE_EXTRACT_KEY`: the API key; else `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`.
 //!   None is sent when there is none (a local server).
+//! - `MEMSTORE_EXTRACT_THINKING=off`: Claude models answer without thinking first. Thinking is billed as
+//!   output: on 50 trial notes, Haiku 5.5 wrote 1.7k tokens a note with it and 0.7k without, and found 12%
+//!   fewer facts without.
 //! - `MEMSTORE_EXTRACT_GOAL_BLIND=1`: also extract the episodes no active goal reads, with the prompt below.
 
 use std::collections::HashSet;
@@ -197,6 +200,12 @@ pub struct Extractor {
     batch: bool,
     /// Tokens its replies reported using, shared by its clones (not by [`Extractor::with_model`]'s).
     usage: Arc<Usage>,
+}
+
+tokio::task_local! {
+    /// The tokens the replies in one scope reported (a read's calls, retries included), for what each read
+    /// cost: set by whoever wants the count, untouched elsewhere.
+    pub(crate) static CALL_TOKENS: std::cell::Cell<(u64, u64)>;
 }
 
 /// Tokens a model's replies reported, as its API counts them.
@@ -440,6 +449,11 @@ impl Extractor {
                 if temperature {
                     body["temperature"] = json!(0);
                 }
+                // Claude 5 models think before answering unless told not to, and the thinking is billed as
+                // output: `MEMSTORE_EXTRACT_THINKING=off` turns it off.
+                if !thinks() {
+                    body["thinking"] = json!({"type": "disabled"});
+                }
                 (format!("{}/messages", self.url), body)
             }
             Api::Bedrock => {
@@ -521,6 +535,10 @@ impl Extractor {
         MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
         // And this extractor's own count, for what one run (a backfill) spends.
         self.usage.add(read, wrote);
+        let _ = CALL_TOKENS.try_with(|t| {
+            let (i, o) = t.get();
+            t.set((i + read, o + wrote));
+        });
         // A reply may open with blocks that aren't its answer (a Claude 5 model's thinking): the text is the
         // text blocks', in order.
         let blocks = match self.api {
@@ -1039,6 +1057,7 @@ async fn run_with(
             episode_id,
             extractor: id.clone(),
             facts: FAILED_TRY,
+            tokens: None,
         };
         let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
         let mut ok: Vec<(Episode, Vec<Fact>, usize)> =
@@ -1121,6 +1140,7 @@ async fn run_with(
                             episode_id: ep.episode_id.clone(),
                             extractor: id.clone(),
                             facts: r.facts.len() as i64,
+                            tokens: None,
                         });
                         facts.extend(r.facts);
                         closures.extend(r.closures);
@@ -1159,6 +1179,11 @@ async fn run_with(
 
 /// An OpenAI reasoning model (`gpt-5…`, `o1…`, `o3…`, `o4…`, also behind a router's `openai/` prefix): it takes
 /// no `temperature`.
+/// Whether the model may think before it answers (`MEMSTORE_EXTRACT_THINKING`, default on).
+fn thinks() -> bool {
+    std::env::var("MEMSTORE_EXTRACT_THINKING").map_or(true, |v| v != "off")
+}
+
 /// Models that refused a temperature since the server started.
 static NO_TEMPERATURE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 

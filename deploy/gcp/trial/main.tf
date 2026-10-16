@@ -1,6 +1,6 @@
 # A trial memstore on GCP, sized for a developer to try it: one engine on Cloud Run that scales to zero, a private
 # bucket with a BigLake Iceberg catalog, facts extracted in-process by Claude Haiku 5.5, and at most 1,000 episodes.
-# About $1–3 a month at light use, plus about $0.30–0.70 once to extract 1,000 episodes (see deploy/gcp/README.md).
+# About $1–3 a month at light use, plus about $5–10 once to extract 1,000 episodes (see deploy/gcp/README.md).
 # The production module is ../terraform; this one leaves out its BigQuery surface and scheduled ingest.
 #
 #   terraform apply -var project=<id> -var bucket=<globally unique> -var image=<engine image> \
@@ -43,6 +43,11 @@ variable "anthropic_key_secret" {
 variable "extract_model" {
   type    = string
   default = "claude-haiku-5-5"
+}
+variable "extract_thinking" {
+  description = "off: Haiku answers without thinking first, about half the extraction cost, for about 12% fewer facts."
+  type        = string
+  default     = "on"
 }
 variable "min_instances" {
   description = "1 keeps the engine up (about $55 a month), so extraction drains a backlog with no one calling it."
@@ -160,6 +165,7 @@ resource "google_cloud_run_v2_service" "engine" {
           MEMSTORE_CALLER_IDENTITY    = "google"
           MEMSTORE_EXTRACT            = "anthropic"
           MEMSTORE_EXTRACT_MODEL      = var.extract_model
+          MEMSTORE_EXTRACT_THINKING   = var.extract_thinking
           MEMSTORE_EXTRACT_GOAL_BLIND = "1" # a trial has no goal: every episode is extracted
           MEMSTORE_MAX_EPISODES       = tostring(var.max_episodes)
         }

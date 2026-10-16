@@ -454,11 +454,85 @@ impl std::fmt::Display for CapReached {
 
 impl std::error::Error for CapReached {}
 
-/// Held from the cap check until the commit has landed while a deployment cap is set, so writes racing
-/// each other can't each pass the check and together go past the cap. The queued commit owns it: a caller
-/// that goes away while its commit is queued doesn't free it early. (One replica: a trial's engine has one.)
-pub(crate) static CAP_WRITES: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(Default::default);
+/// The deployment's episodes as the cap sees them: counted from the catalog (every org's episodes table,
+/// seconds on a remote catalog), plus what this process has written since, plus what it has let through
+/// and not yet landed. Counted again only when nothing is in flight and the count is a minute old, so a
+/// write checks against memory rather than the catalog. (One replica: a trial's engine has one.)
+struct CapCount {
+    counted: Option<(u64, std::time::Instant)>,
+    pending: u64,
+}
+
+static CAP_COUNT: std::sync::Mutex<CapCount> = std::sync::Mutex::new(CapCount {
+    counted: None,
+    pending: 0,
+});
+
+/// One check at a time, so writes racing each other can't each pass it and together go past the cap.
+static CAP_CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const CAP_RECOUNT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Room for a commit's episodes under the deployment cap, held until it lands (and then counted) or fails
+/// (and then given back). The queued commit owns it: a caller that goes away doesn't give it back early.
+pub(crate) struct CapReservation {
+    episodes: u64,
+    landed: bool,
+}
+
+impl CapReservation {
+    pub(crate) fn landed(mut self) {
+        self.landed = true;
+    }
+}
+
+impl Drop for CapReservation {
+    fn drop(&mut self) {
+        let mut c = CAP_COUNT.lock().unwrap();
+        c.pending -= self.episodes;
+        if self.landed
+            && let Some((n, _)) = &mut c.counted
+        {
+            *n += self.episodes;
+        }
+    }
+}
+
+/// Refuse a write that would take the deployment past `MEMSTORE_MAX_EPISODES`; else reserve its room.
+pub(crate) async fn reserve(store: &Store, episodes: usize) -> Result<Option<CapReservation>> {
+    let Some(cap) = deployment_cap()? else {
+        return Ok(None);
+    };
+    if episodes == 0 {
+        return Ok(None);
+    }
+    let _check = CAP_CHECK.lock().await;
+    let recount = {
+        let c = CAP_COUNT.lock().unwrap();
+        c.pending == 0 && c.counted.is_none_or(|(_, at)| at.elapsed() >= CAP_RECOUNT)
+    };
+    if recount {
+        let n = store.deployment_episodes().await?;
+        CAP_COUNT.lock().unwrap().counted = Some((n, std::time::Instant::now()));
+    }
+    let mut c = CAP_COUNT.lock().unwrap();
+    let have = c.counted.map_or(0, |(n, _)| n) + c.pending;
+    if have + episodes as u64 > cap {
+        // The count spans every org here: it stays in the log, not in what a caller of one org sees.
+        eprintln!(
+            "memstore: episode cap {cap} reached: {have} held, a write of {episodes} refused"
+        );
+        return Err(CapReached(format!(
+            "this deployment is capped at {cap} episodes (MEMSTORE_MAX_EPISODES) and has reached it. Reads still work; raise or remove the cap to write more"
+        ))
+        .into());
+    }
+    c.pending += episodes as u64;
+    Ok(Some(CapReservation {
+        episodes: episodes as u64,
+        landed: false,
+    }))
+}
 
 /// The most episodes this deployment holds, across every org and team (`MEMSTORE_MAX_EPISODES`; unset:
 /// no cap). A trial deployment is capped at 1,000.
@@ -501,21 +575,6 @@ pub(crate) async fn check_write(
     episodes: usize,
     facts: usize,
 ) -> Result<()> {
-    if episodes > 0
-        && let Some(cap) = deployment_cap()?
-    {
-        let have = store.deployment_episodes().await?;
-        if have + episodes as u64 > cap {
-            // The count spans every org here: it stays in the log, not in what a caller of one org sees.
-            eprintln!(
-                "memstore: episode cap {cap} reached: {have} held, a write of {episodes} refused"
-            );
-            return Err(CapReached(format!(
-                "this deployment is capped at {cap} episodes (MEMSTORE_MAX_EPISODES) and has reached it. Reads still work; raise or remove the cap to write more"
-            ))
-            .into());
-        }
-    }
     let Some(ws) = scope.org_name().filter(|o| *o != DEFAULT_ORG) else {
         return Ok(());
     };

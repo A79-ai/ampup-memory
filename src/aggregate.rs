@@ -131,6 +131,7 @@ impl Store {
         for b in facts.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
                 if vis.committed.contains(&commit)
+                    && !vis.retracted_facts.contains(&f.fact_id)
                     && !f.source_episodes.is_empty()
                     && f.source_episodes.iter().all(|e| episodes.contains_key(e))
                 {
@@ -276,6 +277,31 @@ pub async fn current(
     let mut out: Vec<Row> = best.into_values().flat_map(|(_, _, rows)| rows).collect();
     out.sort_by(|a, b| (&a.goal, &a.kind, &a.key).cmp(&(&b.goal, &b.kind, &b.key)));
     Ok(out)
+}
+
+/// Every current run's rows on main, each with when the newest episode about its subject happened (µs): what
+/// `goal stats` measures a summary's lag by.
+pub async fn all_current(store: &Store, scope: &Scope) -> Result<Vec<(Row, i64)>> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let (runs, view) = tokio::try_join!(
+        store.aggregate_runs(scope, &vis),
+        store.aggregation_view(scope)
+    )?;
+    let mut newest: HashMap<&str, i64> = HashMap::new();
+    for e in &view.episodes {
+        for s in &e.about {
+            let n = newest.entry(s.as_str()).or_default();
+            *n = (*n).max(e.occurred_at);
+        }
+    }
+    Ok(runs
+        .into_values()
+        .flat_map(|(_, rows)| rows)
+        .map(|r| {
+            let n = newest.get(r.subject.as_str()).copied().unwrap_or(r.as_of);
+            (r, n)
+        })
+        .collect())
 }
 
 /// Who a subject's episodes are summarised for: everyone who may read all of them (`*`), and, for each ACL
@@ -626,6 +652,7 @@ pub async fn run(
         .filter_map(|t| crate::episode_types::catalog(*t).ok())
         .collect();
     let now = now_micros();
+    let fact_ids: HashSet<&str> = view.facts.iter().map(|f| f.fact_id.as_str()).collect();
     for g in &goals {
         let a = g.goal.aggregates.as_ref().expect("filtered");
         // The goal's episodes, by the subjects they are about.
@@ -665,7 +692,13 @@ pub async fn run(
                 // An episode gone from the batch (retracted, or its ACL narrowed) also calls for a new run:
                 // the old one names it, so the readers it was for can no longer read it whole.
                 let ids_now: HashSet<&str> = eps.iter().map(|e| e.id.as_str()).collect();
-                let lost = had.iter().any(|h| !ids_now.contains(h));
+                // So does a fact it cited that is gone (retracted, or its extractor withdrawn).
+                let lost = had.iter().any(|h| !ids_now.contains(h))
+                    || prev.is_some_and(|(_, r)| {
+                        r.iter()
+                            .flat_map(|x| &x.cites)
+                            .any(|c| !fact_ids.contains(c.as_str()))
+                    });
                 if new.is_empty() && !lost && !force {
                     continue;
                 }

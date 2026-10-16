@@ -260,6 +260,8 @@ impl Offer {
 struct Found {
     facts: Vec<Fact>,
     dropped: Vec<Value>,
+    /// The input and output tokens the read cost (none when no model was asked).
+    tokens: Option<(i64, i64)>,
 }
 
 impl Extractor {
@@ -281,13 +283,23 @@ impl Extractor {
                 &json!({"facts": []}),
             ));
         };
-        let reply = self.complete_with(&prompt, MAX_REPLY_TOKENS).await?;
+        // What this read costs, counted apart from the reads running beside it.
+        let (reply, (i, o)) = super::CALL_TOKENS
+            .scope(std::cell::Cell::new((0, 0)), async {
+                let r = self.complete_with(&prompt, MAX_REPLY_TOKENS).await;
+                (r, super::CALL_TOKENS.with(|t| t.get()))
+            })
+            .await;
+        let reply = reply?;
         let v: Value = match (reply.find('{'), reply.rfind('}')) {
             (Some(a), Some(b)) => serde_json::from_str(&reply[a..=b])
                 .map_err(|_| Refused("the reply's JSON doesn't parse".into()))?,
             _ => return Err(Refused("no JSON in the reply".into()).into()),
         };
-        Ok(settle(offer, ep, &p.units, &p.known, engine, &v))
+        Ok(Found {
+            tokens: Some((i as i64, o as i64)),
+            ..settle(offer, ep, &p.units, &p.known, engine, &v)
+        })
     }
 }
 
@@ -608,7 +620,11 @@ fn settle(
         f.time_basis = Some("as_of_source".into());
         facts.push(f);
     }
-    Found { facts, dropped }
+    Found {
+        facts,
+        dropped,
+        tokens: None,
+    }
 }
 
 /// Extract, with each active goal, up to `limit` episodes in all that the goal reads and hasn't yet, on
@@ -666,6 +682,7 @@ pub(super) async fn run(
                 episode_id,
                 extractor: k.clone(),
                 facts: FAILED_TRY,
+                tokens: None,
             };
             let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
             let jobs: Vec<(Episode, Arc<Offer>)> = todo
@@ -707,11 +724,14 @@ pub(super) async fn run(
                         }
                         done.refused += found.dropped.len();
                         let e = by_actor.entry(o.actor.clone()).or_default();
+                        // The read's cost goes on one of its two rows: the goal's.
                         for extractor in [k.clone(), version_key(&g.goal.id, g.version)] {
+                            let tokens = found.tokens.filter(|_| extractor == k);
                             e.1.push(Extraction {
                                 episode_id: ep.episode_id.clone(),
                                 extractor,
                                 facts: found.facts.len() as i64,
+                                tokens,
                             });
                         }
                         e.0.extend(found.facts);
@@ -877,6 +897,7 @@ pub async fn backfill(
                 episode_id,
                 extractor: vk.clone(),
                 facts: FAILED_TRY,
+                tokens: None,
             })
             .collect();
         out.failed += reads.len();
@@ -914,6 +935,7 @@ pub async fn backfill(
                             episode_id: ep.episode_id.clone(),
                             extractor: vk.clone(),
                             facts: 0,
+                            tokens: None,
                         });
                         continue;
                     }
@@ -948,10 +970,12 @@ pub async fn backfill(
                 Ok(found) => {
                     let e = by_actor.entry(o.actor.clone()).or_default();
                     let n = found.facts.len() as i64;
+                    // The read's cost goes on one row: the version's.
                     e.1.push(Extraction {
                         episode_id: ep.episode_id.clone(),
                         extractor: vk.clone(),
                         facts: n,
+                        tokens: found.tokens,
                     });
                     // Read whole: the goal has read it, and its everyday extraction leaves it be.
                     if o.delta_from.is_none() {
@@ -959,6 +983,7 @@ pub async fn backfill(
                             episode_id: ep.episode_id.clone(),
                             extractor: key(goal_id),
                             facts: n,
+                            tokens: None,
                         });
                     }
                     out.facts += found.facts.len();
@@ -971,6 +996,7 @@ pub async fn backfill(
                         episode_id: ep.episode_id,
                         extractor: vk.clone(),
                         facts: FAILED_TRY,
+                        tokens: None,
                     });
                 }
                 Err(e) => {

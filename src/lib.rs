@@ -12,7 +12,9 @@ pub mod compile;
 pub mod deployment;
 pub mod episode_types;
 pub mod extract;
+pub mod feedback;
 pub mod goal;
+pub mod goal_stats;
 pub mod harness;
 pub mod hook;
 pub mod metrics;
@@ -85,6 +87,7 @@ const RETRACTIONS: &str = "episode_retractions";
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 const AGGREGATES: &str = "aggregates";
 const QA_LOG: &str = "qa_log";
+const FEEDBACK: &str = "feedback";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
 /// committed row holds on every branch.
 const RETENTION: &str = "retention";
@@ -286,11 +289,13 @@ impl Principal {
 /// facts in it, committed with those facts by [`Store::commit_extracted`]. `facts` is [`FAILED_TRY`] for a
 /// try that failed on the episode itself (the model refused it, its body can't be read): after
 /// [`EXTRACT_TRIES`] of those the episode is given up on rather than paid for on every run.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Extraction {
     pub episode_id: String,
     pub extractor: String,
     pub facts: i64,
+    /// The input and output tokens the read cost, where it was counted (once per read: one of its rows).
+    pub tokens: Option<(i64, i64)>,
 }
 
 /// `fact_id` stopped being true at `valid_to`, as committed episode `episode_id` shows: a closure
@@ -618,6 +623,9 @@ pub(crate) struct Vis {
     documents: Documents,
     /// Committed retracted episodes. They are left out of `acls` and `index`, so no reader sees them.
     retracted: HashSet<String>,
+    /// Facts retracted by id: no reader sees them. (A withdrawn extractor's commits are left out of
+    /// `committed` instead, with everything they wrote.)
+    pub(crate) retracted_facts: HashSet<String>,
     /// What committed retractions name (`id:` or `source:` and the name).
     retraction_targets: HashSet<String>,
     /// The scope's retention policy. Episodes past it are in `retracted`.
@@ -790,14 +798,15 @@ impl Vis {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> bool {
-        self.allows_parts(
-            commit,
-            Some(f.valid_from),
-            self.valid_to(f, who),
-            &f.source_episodes,
-            who,
-            valid_at,
-        )
+        !self.retracted_facts.contains(&f.fact_id)
+            && self.allows_parts(
+                commit,
+                Some(f.valid_from),
+                self.valid_to(f, who),
+                &f.source_episodes,
+                who,
+                valid_at,
+            )
     }
 
     fn allows_parts(
@@ -1186,8 +1195,8 @@ struct PendingCommit {
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
-    /// The deployment cap's write lock, released only once this commit has landed or failed.
-    _capped: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
+    capped: Option<workspace::CapReservation>,
 }
 
 #[derive(Default)]
@@ -1196,20 +1205,17 @@ struct Group {
     leading: bool,
 }
 
-/// If the leading caller is cancelled mid-batch, let the next caller lead. The cancelled
-/// batch's callers get an error; anything still queued is committed by the next leader.
-// ponytail: commits queued behind a cancelled leader wait for the next commit on this store;
-// a dedicated committer task would remove that edge if callers get cancelled in practice.
-/// The group-commit leader's hold on the queue. Disarmed when the leader stops with the queue empty; a
-/// leader that is cancelled instead (its caller went away) drops whatever is still queued, so those writers
-/// hear the leader was cancelled at once rather than waiting for the next commit to lead, and any lock a
-/// queued commit holds (the deployment cap's) is released.
-struct LeaderGuard<'a> {
-    group: &'a Mutex<Group>,
+/// The group-commit leader's hold on the queue. The leader runs in a task of its own, so a caller that
+/// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it.
+/// Disarmed when the leader stops with the queue empty; a leader that stops otherwise (a panic) drops
+/// whatever is still queued, so those writers hear it at once rather than waiting for the next commit
+/// to lead, and any lock a queued commit holds (the deployment cap's) is released.
+struct LeaderGuard {
+    group: Arc<Mutex<Group>>,
     armed: bool,
 }
 
-impl Drop for LeaderGuard<'_> {
+impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -1225,6 +1231,7 @@ impl Drop for LeaderGuard<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Store {
     /// The catalog, in a slot every store sharing this one's caches also holds: a refreshed catalog (fresh
     /// credentials) reaches work that started on an older store, such as a long extraction run.
@@ -1252,7 +1259,8 @@ pub struct Store {
     /// How passages are chunked, as (bytes, overlap): `MEMSTORE_CHUNK_BYTES` and `MEMSTORE_CHUNK_OVERLAP`
     /// (default 1500 and 150). Another chunking is another passage index ([`search::passages`]).
     chunking: (usize, usize),
-    group: Mutex<Group>,
+    /// Shared by this store's clones: one group commit per store, whichever clone writes.
+    group: Arc<Mutex<Group>>,
     /// The directory as last folded, and its writes. Shared by the stores a server makes in turn
     /// ([`Store::sharing_directory`]), so a new store neither re-reads the log nor races its own server.
     dir: Arc<DirState>,
@@ -1308,7 +1316,7 @@ impl Store {
             clock_offset_us: 0,
             index_base: search::default_index_base(),
             chunking: search::passages::default_chunking(),
-            group: Mutex::default(),
+            group: Arc::default(),
             dir: Arc::default(),
         }
     }
@@ -1477,6 +1485,7 @@ impl Store {
         self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
             .await?;
         self.ensure_table(&ns, QA_LOG, qa_log_schema()?).await?;
+        self.ensure_table(&ns, FEEDBACK, feedback_schema()?).await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
@@ -1486,6 +1495,7 @@ impl Store {
             absent.remove(&format!("{ns}.{RETENTION}"));
             absent.remove(&format!("{ns}.{AGGREGATES}"));
             absent.remove(&format!("{ns}.{QA_LOG}"));
+            absent.remove(&format!("{ns}.{FEEDBACK}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -2115,12 +2125,7 @@ impl Store {
         closures: &[Closure],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
-        let _capped = match workspace::deployment_cap()? {
-            Some(_) if !episodes.is_empty() => {
-                Some(workspace::CAP_WRITES.clone().lock_owned().await)
-            }
-            _ => None,
-        };
+        let capped = workspace::reserve(self, episodes.len()).await?;
         workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
             .iter()
@@ -2157,42 +2162,52 @@ impl Store {
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
                 done,
-                _capped,
+                capped,
             });
             !std::mem::replace(&mut g.leading, true)
         };
         if lead {
-            let mut guard = LeaderGuard {
-                group: &self.group,
-                armed: true,
-            };
-            loop {
-                let batch = {
-                    let mut g = self.group.lock().unwrap();
-                    if g.queue.is_empty() {
-                        g.leading = false;
-                        // Stopped, not cancelled: a newer leader may already own the queue.
-                        guard.armed = false;
-                        break;
-                    }
-                    std::mem::take(&mut g.queue)
-                };
-                let ids: Vec<String> = batch
-                    .iter()
-                    .map(|_| uuid::Uuid::new_v4().to_string())
-                    .collect();
-                let result = self
-                    .commit_batch(&batch, &ids)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                for (p, id) in batch.into_iter().zip(ids) {
-                    let _ = p.done.send(result.clone().map(|_| id));
-                }
-            }
+            // In a task of its own: the commits it takes on must land even if this caller goes away.
+            let store = self.clone();
+            tokio::spawn(async move { store.lead_commits().await });
         }
         wait.await
-            .map_err(|_| anyhow::anyhow!("the group-commit leader was cancelled"))?
+            .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))?
             .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Commit whatever is queued, batch after batch, until the queue is empty.
+    async fn lead_commits(&self) {
+        let mut guard = LeaderGuard {
+            group: self.group.clone(),
+            armed: true,
+        };
+        loop {
+            let batch = {
+                let mut g = self.group.lock().unwrap();
+                if g.queue.is_empty() {
+                    g.leading = false;
+                    // Stopped, not failed: a newer leader may already own the queue.
+                    guard.armed = false;
+                    break;
+                }
+                std::mem::take(&mut g.queue)
+            };
+            let ids: Vec<String> = batch
+                .iter()
+                .map(|_| uuid::Uuid::new_v4().to_string())
+                .collect();
+            let result = self
+                .commit_batch(&batch, &ids)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            for (mut p, id) in batch.into_iter().zip(ids) {
+                if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
+                    r.landed();
+                }
+                let _ = p.done.send(result.clone().map(|_| id));
+            }
+        }
     }
 
     /// One batch of commits: rows grouped per scope into one append per table, then one ledger
@@ -2563,6 +2578,18 @@ impl Store {
             (
                 "recorded_at",
                 ts(std::iter::repeat_n(Some(now_micros()), rows.len())),
+            ),
+            (
+                "input_tokens",
+                Arc::new(Int64Array::from_iter(
+                    rows.iter().map(|r| r.1.tokens.map(|t| t.0)),
+                )),
+            ),
+            (
+                "output_tokens",
+                Arc::new(Int64Array::from_iter(
+                    rows.iter().map(|r| r.1.tokens.map(|t| t.1)),
+                )),
             ),
         ];
         append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
@@ -3631,7 +3658,7 @@ impl Store {
             }
             let ledger = Ledger::from_batches(&ledger.rows, &ns);
             let pinned_read = heads.is_some();
-            let committed = match &heads {
+            let mut committed = match &heads {
                 None => ledger.visible(&branch),
                 Some(h) => ledger.reachable(h),
             };
@@ -3649,8 +3676,25 @@ impl Store {
                 |c: &str| committed.contains(c) || on_main.as_ref().is_some_and(|m| m.contains(c));
             let (mut retracted, retraction_targets) =
                 retracted(&retractions, &episodes.rows, &deleted);
+            // Facts retracted by id, and extractors withdrawn: like a delete, main's word holds everywhere. A
+            // withdrawal takes back every commit the extractor made before it, so a re-run after it stands.
+            let (retracted_facts, withdrawals) = retracted_writes(&retractions, &deleted);
+            // A withdrawal takes the extractor's commits that came before it: its ancestors in the ledger,
+            // whatever the writers' clocks said.
+            let mut withdrawn: HashSet<String> = HashSet::new();
+            for (prefix, at_commit) in &withdrawals {
+                for c in ledger.reachable(std::slice::from_ref(at_commit)) {
+                    if c != *at_commit
+                        && committed.contains(&c)
+                        && actors.get(&c).is_some_and(|a| withdraws(prefix, a))
+                    {
+                        withdrawn.insert(c);
+                    }
+                }
+            }
             // Retention is the scope's, set on main: it holds on every branch.
             let retention = newest_retention(&retention, &deleted)?;
+            committed.retain(|c| !withdrawn.contains(c));
             let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
             retracted.extend(aged);
             // Each episode this view holds, under its newest ACL here or on main.
@@ -3740,6 +3784,7 @@ impl Store {
                 closures,
                 documents,
                 retracted,
+                retracted_facts,
                 retraction_targets,
                 retention,
                 fresh_until,
@@ -4358,6 +4403,76 @@ impl Store {
         Ok(ids)
     }
 
+    /// Retract one fact by id, or withdraw every commit an extractor (an actor prefix such as
+    /// `extract:anthropic/claude-sonnet-5.5@g1/goal:deal_qualification@v2`) has made so far, on main and so
+    /// for every reader. A withdrawn extractor's facts and its records of what it read go with its commits, so
+    /// the episodes are read again by the next extraction; its summaries go too. Returns how many facts no
+    /// reader sees any more.
+    pub async fn retract_facts(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        fact_id: Option<&str>,
+        actor_prefix: Option<&str>,
+    ) -> Result<usize> {
+        anyhow::ensure!(
+            fact_id.is_some() != actor_prefix.is_some(),
+            "retract one fact or one extractor"
+        );
+        if let Some(p) = actor_prefix {
+            anyhow::ensure!(
+                WITHDRAWABLE
+                    .iter()
+                    .any(|w| p.starts_with(w) && p.len() > w.len()),
+                "only an extractor's commits are withdrawn (an actor starting extract:, backfill: or aggregate:, \
+                 and more than that)"
+            );
+        }
+        // First: a table read before its schema evolves is held stale by the write that follows.
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let before = self.visibility(scope, MAIN).await?;
+        let facts = self.rows(&ns, FACTS).await?;
+        let gone = |vis: &Vis| -> usize {
+            facts
+                .rows
+                .iter()
+                .flat_map(|b| decode_facts(b, "source_episodes"))
+                .filter(|(c, f)| {
+                    vis.committed.contains(c) && !vis.retracted_facts.contains(&f.fact_id)
+                })
+                .count()
+        };
+        let n_before = gone(&before);
+        let commit_id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, RETRACTIONS).await?;
+        let opt = |v: Option<&str>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog(),
+            &table,
+            vec![
+                (
+                    "commit_id",
+                    Arc::new(StringArray::from(vec![commit_id.as_str()])) as ArrayRef,
+                ),
+                ("episode_id", opt(None)),
+                ("source", opt(None)),
+                ("recorded_at", ts([Some(now_micros())].into_iter())),
+                ("fact_id", opt(fact_id)),
+                ("actor_prefix", opt(actor_prefix)),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, RETRACTIONS);
+        self.append_ledger(&commit_id, scope, MAIN, actor, &|l: &Ledger| {
+            Ok(l.heads(MAIN))
+        })
+        .await?;
+        let after = self.visibility(scope, MAIN).await?;
+        Ok(n_before.saturating_sub(gone(&after)))
+    }
+
     /// Set the scope's retention policy, on main, for every branch: episodes older than their source's
     /// rule are gone for every reader from the next read, with the facts citing them, and the rest go as
     /// they age out. The newest policy wins, so loosening it brings back what a purge hasn't yet removed.
@@ -4813,6 +4928,46 @@ fn closures_schema() -> Result<Schema> {
 /// name). An episode is removed when a retraction names its id or the exact source of any of its rows,
 /// whenever it was written: a delete that overtook its record still removes the record. `committed` says
 /// which retraction commits count.
+/// Whether withdrawing `prefix` takes a commit by `actor`: the whole actor, or the actor up to a `/` (so
+/// `…@v2` takes `…@v2/sales_call@ab12` and never `…@v20`).
+fn withdraws(prefix: &str, actor: &str) -> bool {
+    actor
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/'))
+}
+
+/// The facts retracted by id, and the extractors withdrawn (actor prefix, the withdrawal's commit) by
+/// committed rows.
+fn retracted_writes(
+    retractions: &[RecordBatch],
+    committed: &dyn Fn(&str) -> bool,
+) -> (HashSet<String>, Vec<(String, String)>) {
+    let (mut facts, mut withdrawn) = (HashSet::new(), vec![]);
+    for b in retractions {
+        let commit = strings(b, "commit_id");
+        let (fact, prefix) = (
+            optional_strings(b, "fact_id"),
+            optional_strings(b, "actor_prefix"),
+        );
+        for i in 0..b.num_rows() {
+            if !committed(&commit[i]) {
+                continue;
+            }
+            if let Some(f) = &fact[i] {
+                facts.insert(f.clone());
+            }
+            if let Some(p) = &prefix[i] {
+                withdrawn.push((p.clone(), commit[i].clone()));
+            }
+        }
+    }
+    (facts, withdrawn)
+}
+
+/// The actors whose commits may be withdrawn: the engine's derived writes (facts and their reads, summaries),
+/// never a commit that holds episodes.
+pub const WITHDRAWABLE: [&str; 3] = ["extract:", "backfill:", "aggregate:"];
+
 pub(crate) fn retracted(
     retractions: &[RecordBatch],
     episodes: &[RecordBatch],
@@ -4958,13 +5113,30 @@ fn qa_log_schema() -> Result<Schema> {
     ])
 }
 
+fn feedback_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("fact_id", true, PrimitiveType::String),
+        ("giver", true, PrimitiveType::String),
+        // positive | negative | very_negative
+        ("signal", true, PrimitiveType::String),
+        ("reason", false, PrimitiveType::String),
+        // The episodes the fact comes from, comma-joined: erasing one erases the feedback.
+        ("episodes", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
 fn retractions_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
-        // Exactly one of these two per row.
+        // Exactly one of these per row: an episode (by id or source), a fact, or every commit an extractor
+        // (an actor prefix: `extract:<model>@g1/goal:<id>@v2`) made before the row was recorded.
         ("episode_id", false, PrimitiveType::String),
         ("source", false, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        ("fact_id", false, PrimitiveType::String),
+        ("actor_prefix", false, PrimitiveType::String),
     ])
 }
 
@@ -5033,6 +5205,9 @@ fn extractions_schema() -> Result<Schema> {
         ("extractor", true, PrimitiveType::String),
         ("facts", true, PrimitiveType::Long),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        // What the read cost, as the model's API counted it (goal reads since costs were kept).
+        ("input_tokens", false, PrimitiveType::Long),
+        ("output_tokens", false, PrimitiveType::Long),
     ])
 }
 
@@ -5891,6 +6066,14 @@ async fn live_rows(table: &Table) -> Result<Option<u64>> {
         return Ok(None);
     }
     Ok(tasks.iter().map(|t| t.record_count).sum())
+}
+
+/// A column a table may predate: all none when it does.
+pub(crate) fn optional_longs(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(_) => longs(b, col),
+    }
 }
 
 pub(crate) fn longs(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {

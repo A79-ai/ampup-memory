@@ -532,6 +532,7 @@ pub async fn run(
             episode_id,
             extractor: id.clone(),
             facts: n,
+            tokens: None,
         };
         // Not this goal's sources (or documents): recorded, so later runs don't look at them again.
         let (mine, other): (Vec<Episode>, Vec<Episode>) = todo.into_iter().partition(|e| {

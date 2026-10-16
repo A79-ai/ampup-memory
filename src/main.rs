@@ -208,6 +208,23 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Take back facts, for every reader: one by id, or every commit an extractor made so far (an actor prefix
+    /// from the ledger, such as extract:<model>@g1/goal:<id>@v2). A withdrawn extractor's episodes are read
+    /// again by the next extraction, and summaries citing its facts are redone by the next aggregation
+    RetractFacts {
+        scope: String,
+        #[arg(
+            long,
+            conflicts_with = "extractor",
+            required_unless_present = "extractor"
+        )]
+        fact: Option<String>,
+        #[arg(long)]
+        extractor: Option<String>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Summarise what active goals' facts add up to, per subject (item statuses, element scores, flags)
     Aggregate {
         #[arg(default_value = "org")]
@@ -438,6 +455,15 @@ enum GoalCmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// How a goal is doing: episodes its sources hold and how many it has read, failures, facts by version,
+    /// summaries and their lag, and answers logged for it (JSON)
+    Stats {
+        scope: String,
+        id: String,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Close a goal: a new version with status closed, which nothing serves
     Close {
         scope: String,
@@ -603,6 +629,41 @@ async fn qa_log(store: &Store, scope: &str, goal: Option<&str>) -> Result<()> {
     for l in memstore::qa_log::list(store, &Scope::parse(scope)?, goal).await? {
         println!("{}", serde_json::to_string(&l)?);
     }
+    Ok(())
+}
+
+/// MEMSTORE_EXTRACT_PRICE: dollars per million input and output tokens (`3,15`), if set.
+fn extract_price() -> Result<Option<(f64, f64)>> {
+    match std::env::var("MEMSTORE_EXTRACT_PRICE") {
+        Ok(p) if !p.trim().is_empty() => {
+            let (i, o) = p.split_once(',').ok_or_else(|| {
+                anyhow::anyhow!("MEMSTORE_EXTRACT_PRICE is <$ per M input>,<$ per M output>")
+            })?;
+            Ok(Some((i.trim().parse::<f64>()?, o.trim().parse::<f64>()?)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `memstore goal stats`.
+async fn goal_stats(store: &Store, scope: &str, id: &str) -> Result<()> {
+    let s = memstore::goal_stats::stats(store, &Scope::parse(scope)?, id, extract_price()?).await?;
+    println!("{}", serde_json::to_string_pretty(&s)?);
+    Ok(())
+}
+
+/// `memstore retract-facts`: as the catalog's owner.
+async fn retract_facts(
+    store: &Store,
+    scope: &str,
+    fact: Option<&str>,
+    extractor: Option<&str>,
+) -> Result<()> {
+    let actor = memstore::people::cli::owner().user;
+    let n = store
+        .retract_facts(&Scope::parse(scope)?, &actor, fact, extractor)
+        .await?;
+    println!("{scope}: {n} facts no reader sees any more");
     Ok(())
 }
 
@@ -914,6 +975,23 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Goal(GoalCmd::Check { file, schema }) => {
             return goal_check(file, schema.as_deref());
         }
+        Cmd::Goal(GoalCmd::Stats {
+            scope,
+            id,
+            local: Some(dir),
+        }) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return goal_stats(&store, scope, id).await;
+        }
+        Cmd::RetractFacts {
+            scope,
+            fact,
+            extractor,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return retract_facts(&store, scope, fact.as_deref(), extractor.as_deref()).await;
+        }
         Cmd::Goal(GoalCmd::Backfill {
             scope,
             id,
@@ -1040,6 +1118,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::QaLog { scope, goal, .. } => qa_log(&store, &scope, goal.as_deref()).await?,
+        Cmd::RetractFacts {
+            scope,
+            fact,
+            extractor,
+            ..
+        } => retract_facts(&store, &scope, fact.as_deref(), extractor.as_deref()).await?,
         Cmd::Query { scope, user, query } => {
             let text = match query.strip_prefix('@') {
                 Some(path) => std::fs::read_to_string(path)?,
@@ -1365,15 +1449,7 @@ async fn goal_backfill(
     max_usd: Option<f64>,
 ) -> Result<()> {
     let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
-    let price = match std::env::var("MEMSTORE_EXTRACT_PRICE") {
-        Ok(p) if !p.trim().is_empty() => {
-            let (i, o) = p.split_once(',').ok_or_else(|| {
-                anyhow::anyhow!("MEMSTORE_EXTRACT_PRICE is <$ per M input>,<$ per M output>")
-            })?;
-            Some((i.trim().parse::<f64>()?, o.trim().parse::<f64>()?))
-        }
-        _ => None,
-    };
+    let price = extract_price()?;
     let opts = memstore::extract::goals::Backfill {
         dry_run,
         max_episodes,
@@ -1485,6 +1561,7 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             max_usd,
             ..
         } => goal_backfill(store, &scope, &id, dry_run, max_episodes, max_usd).await?,
+        GoalCmd::Stats { scope, id, .. } => goal_stats(store, &scope, &id).await?,
         GoalCmd::Close { scope, id, branch } => {
             let s = goal::close(store, &Scope::parse(&scope)?, &branch, &actor, &id).await?;
             println!(
