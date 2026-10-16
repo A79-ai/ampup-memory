@@ -3729,6 +3729,25 @@ impl Store {
             .await
     }
 
+    /// The fact `fact_id` as `who` reads it on main, ended or not; None when there is none or they may not
+    /// read it. A closure from them must name a fact they can see.
+    pub async fn fact_seen(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        fact_id: &str,
+    ) -> Result<Option<Fact>> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, FACTS);
+        let (vis, facts) = tokio::try_join!(self.visibility(scope, MAIN), self.rows(&ns, FACTS))?;
+        Ok(facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .find(|(c, f)| f.fact_id == fact_id && vis.allows(c, f, who, None))
+            .map(|(_, f)| vis.annotate(f, who)))
+    }
+
     /// Episodes whose committed rows come from more than one source, each with its rows (source, ACL,
     /// recorded at), oldest first. Before remembered notes hashed their author into the id, the same text
     /// remembered by someone else (or already in memory from elsewhere) became a new row of the same
