@@ -626,56 +626,74 @@ pub(super) async fn run(
     let base = store.schema(scope, branch).await?;
     let mut done = Run::default();
     for g in goals {
-        if done.episodes + done.failed >= limit {
-            break;
-        }
-        let k = key(&g.goal.id);
-        let sources = &g.goal.sources;
-        let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| sources.matches(e);
-        let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
-        let (todo, unreadable) = store
-            .to_extract_where_on(scope, branch, &k, want, keep)
-            .await?;
-        // One offer per episode type the goal's episodes are of.
-        let mut offers: BTreeMap<&'static str, Result<Arc<Offer>>> = BTreeMap::new();
-        for ep in &todo {
-            let kind = episode_types::of(ep);
-            offers
-                .entry(kind.name())
-                .or_insert_with(|| Offer::new(ex, base.as_deref(), g, kind).map(Arc::new));
-        }
-        let try_failed = |episode_id: String| Extraction {
-            episode_id,
-            extractor: k.clone(),
-            facts: FAILED_TRY,
-        };
-        let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
-        let jobs: Vec<(Episode, Arc<Offer>)> = todo
-            .into_iter()
-            .filter_map(|ep| match offers.get(episode_types::of(&ep).name()) {
-                Some(Ok(o)) => Some((ep, o.clone())),
-                Some(Err(e)) => {
-                    eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
-                    None
-                }
-                None => None,
-            })
-            .collect();
-        let results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
-            .map(|(ep, o)| async move {
-                let r = ex.extract_offer(&o, &ep).await;
-                (ep, o, r)
-            })
-            .buffer_unordered(ex.parallel(PARALLEL))
-            .collect()
-            .await;
-        // One commit per episode type: its facts and the episodes they were read from, under its actor.
-        let mut by_actor: BTreeMap<String, (Vec<Fact>, Vec<Extraction>)> = BTreeMap::new();
-        for (ep, o, r) in results {
-            match r {
-                Ok(found) => {
-                    if let Some(rep) = report.as_deref_mut() {
-                        rep.push(json!({
+        // A goal reads its episodes a batch at a time until the run's limit, or until none is left that this run
+        // hasn't tried: a dry run commits nothing, and an episode the API was down for is tried again next run.
+        let mut tried: HashSet<String> = HashSet::new();
+        loop {
+            if done.episodes + done.failed >= limit {
+                break;
+            }
+            let k = key(&g.goal.id);
+            let sources = &g.goal.sources;
+            let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| sources.matches(e);
+            let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
+            let (todo, unreadable) = store
+                .to_extract_where_on(scope, branch, &k, want + tried.len(), keep)
+                .await?;
+            let todo: Vec<Episode> = todo
+                .into_iter()
+                .filter(|e| !tried.contains(&e.episode_id))
+                .take(want)
+                .collect();
+            let unreadable: Vec<String> = unreadable
+                .into_iter()
+                .filter(|e| !tried.contains(e))
+                .collect();
+            if todo.is_empty() && unreadable.is_empty() {
+                break;
+            }
+            tried.extend(todo.iter().map(|e| e.episode_id.clone()));
+            tried.extend(unreadable.iter().cloned());
+            // One offer per episode type the goal's episodes are of.
+            let mut offers: BTreeMap<&'static str, Result<Arc<Offer>>> = BTreeMap::new();
+            for ep in &todo {
+                let kind = episode_types::of(ep);
+                offers
+                    .entry(kind.name())
+                    .or_insert_with(|| Offer::new(ex, base.as_deref(), g, kind).map(Arc::new));
+            }
+            let try_failed = |episode_id: String| Extraction {
+                episode_id,
+                extractor: k.clone(),
+                facts: FAILED_TRY,
+            };
+            let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
+            let jobs: Vec<(Episode, Arc<Offer>)> = todo
+                .into_iter()
+                .filter_map(|ep| match offers.get(episode_types::of(&ep).name()) {
+                    Some(Ok(o)) => Some((ep, o.clone())),
+                    Some(Err(e)) => {
+                        eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                        None
+                    }
+                    None => None,
+                })
+                .collect();
+            let results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
+                .map(|(ep, o)| async move {
+                    let r = ex.extract_offer(&o, &ep).await;
+                    (ep, o, r)
+                })
+                .buffer_unordered(ex.parallel(PARALLEL))
+                .collect()
+                .await;
+            // One commit per episode type: its facts and the episodes they were read from, under its actor.
+            let mut by_actor: BTreeMap<String, (Vec<Fact>, Vec<Extraction>)> = BTreeMap::new();
+            for (ep, o, r) in results {
+                match r {
+                    Ok(found) => {
+                        if let Some(rep) = report.as_deref_mut() {
+                            rep.push(json!({
                             "goal": g.goal.id, "episode_id": ep.episode_id, "source": ep.source,
                             "episode_type": o.kind.name(), "actor": o.actor,
                             "facts": found.facts.iter().map(|f| json!({
@@ -686,52 +704,53 @@ pub(super) async fn run(
                             })).collect::<Vec<_>>(),
                             "dropped": found.dropped,
                         }));
+                        }
+                        done.refused += found.dropped.len();
+                        let e = by_actor.entry(o.actor.clone()).or_default();
+                        for extractor in [k.clone(), version_key(&g.goal.id, g.version)] {
+                            e.1.push(Extraction {
+                                episode_id: ep.episode_id.clone(),
+                                extractor,
+                                facts: found.facts.len() as i64,
+                            });
+                        }
+                        e.0.extend(found.facts);
                     }
-                    done.refused += found.dropped.len();
-                    let e = by_actor.entry(o.actor.clone()).or_default();
-                    for extractor in [k.clone(), version_key(&g.goal.id, g.version)] {
-                        e.1.push(Extraction {
-                            episode_id: ep.episode_id.clone(),
-                            extractor,
-                            facts: found.facts.len() as i64,
-                        });
+                    Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                        eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                        failed.push(try_failed(ep.episode_id));
                     }
-                    e.0.extend(found.facts);
-                }
-                Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                    eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
-                    failed.push(try_failed(ep.episode_id));
-                }
-                Err(e) => {
-                    eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
-                    done.failed += 1;
-                    done.unavailable += 1;
+                    Err(e) => {
+                        eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                        done.failed += 1;
+                        done.unavailable += 1;
+                    }
                 }
             }
-        }
-        done.failed += failed.len();
-        if !failed.is_empty() {
-            by_actor
-                .entry(format!(
-                    "extract:{}@{PROMPT_VERSION}/goal:{}",
-                    ex.model, g.goal.id
-                ))
-                .or_default()
-                .1
-                .append(&mut failed);
-        }
-        for (actor, (facts, read)) in by_actor {
-            let n = read
-                .iter()
-                .filter(|x| x.facts != FAILED_TRY && x.extractor == k)
-                .count();
-            if report.is_none() {
-                store
-                    .commit_extracted_on(scope, branch, &actor, &facts, &read, &[])
-                    .await?;
+            done.failed += failed.len();
+            if !failed.is_empty() {
+                by_actor
+                    .entry(format!(
+                        "extract:{}@{PROMPT_VERSION}/goal:{}",
+                        ex.model, g.goal.id
+                    ))
+                    .or_default()
+                    .1
+                    .append(&mut failed);
             }
-            done.episodes += n;
-            done.facts += facts.len();
+            for (actor, (facts, read)) in by_actor {
+                let n = read
+                    .iter()
+                    .filter(|x| x.facts != FAILED_TRY && x.extractor == k)
+                    .count();
+                if report.is_none() {
+                    store
+                        .commit_extracted_on(scope, branch, &actor, &facts, &read, &[])
+                        .await?;
+                }
+                done.episodes += n;
+                done.facts += facts.len();
+            }
         }
     }
     Ok(done)

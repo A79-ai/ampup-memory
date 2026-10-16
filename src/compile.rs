@@ -528,8 +528,6 @@ pub async fn run(
         if todo.is_empty() && unreadable.is_empty() {
             break;
         }
-        tried.extend(todo.iter().map(|e| e.episode_id.clone()));
-        tried.extend(unreadable.iter().cloned());
         let row = |episode_id: String, n: i64| Extraction {
             episode_id,
             extractor: id.clone(),
@@ -540,13 +538,18 @@ pub async fn run(
             goal.goal
                 .selects(&e.source, e.occurred_at, e.document.as_deref())
         });
+        // This round compiles `want` of the goal's sources; the rest wait for the next round, so only what this
+        // round handles counts as tried.
+        let mine: Vec<Episode> = mine.into_iter().take(want).collect();
+        tried.extend(mine.iter().chain(&other).map(|e| e.episode_id.clone()));
+        tried.extend(unreadable.iter().cloned());
         let mut pending: Vec<Extraction> =
             other.into_iter().map(|e| row(e.episode_id, 0)).collect();
         pending.extend(unreadable.into_iter().map(|e| row(e, FAILED_TRY)));
         done.skipped += pending.iter().filter(|r| r.facts == 0).count();
         // Audiences apart, oldest first, in batches.
         let mut groups: BTreeMap<Vec<String>, Vec<Episode>> = BTreeMap::new();
-        for e in mine.into_iter().take(want) {
+        for e in mine {
             let mut acl = e.acl.clone();
             acl.sort();
             groups.entry(acl).or_default().push(e);
