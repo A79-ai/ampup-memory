@@ -150,3 +150,46 @@ fn a_cap_that_is_not_a_number_stops_the_server() {
         "{err}"
     );
 }
+
+/// A writer whose request goes away while it leads a group commit doesn't strand the writers queued
+/// behind it, nor (with a cap set, which holds a lock per queued commit) every write after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_commit_leader_strands_no_one() {
+    if !crate::own_process("episode_cap::a_cancelled_commit_leader_strands_no_one") {
+        return;
+    }
+    // Set before any write, in a process of its own.
+    unsafe { std::env::set_var("MEMSTORE_MAX_EPISODES", "1000") };
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(crate::local_store(dir.path()).await);
+    store.ensure_scope(&memstore::Scope::Org).await.unwrap();
+    let write = |s: std::sync::Arc<memstore::Store>, i: usize| async move {
+        let ep = memstore::Episode::new("note", format!("note {i}").as_bytes(), &["group:local"]);
+        s.commit(&memstore::Scope::Org, "test", &[ep], &[]).await
+    };
+    for round in 0..20 {
+        let leader = tokio::spawn(write(store.clone(), round * 10));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let queued: Vec<_> = (1..4)
+            .map(|i| tokio::spawn(write(store.clone(), round * 10 + i)))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        leader.abort();
+        for q in queued {
+            // Landed, or told the leader went away: never left waiting.
+            tokio::time::timeout(Duration::from_secs(20), q)
+                .await
+                .expect("a queued writer was stranded by a cancelled leader")
+                .unwrap()
+                .ok();
+        }
+        // And the next write isn't held up by a lock a stranded commit kept.
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            write(store.clone(), round * 10 + 9),
+        )
+        .await
+        .expect("a write after a cancelled leader deadlocked")
+        .unwrap();
+    }
+}
