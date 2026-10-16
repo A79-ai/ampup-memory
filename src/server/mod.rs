@@ -4371,8 +4371,8 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                 "description": "Full-text search over the team memory's facts, newer facts ranking \
                     a little higher. Returns the best matches with entity, predicate, value, \
                     valid_from (microseconds since epoch), the ids of the episodes each fact cites, \
-                    and written_by: who wrote the fact (extract:<model> for the engine's extraction, \
-                    else the caller or import that posted it).",
+                    and written_by: extract:<model> for a fact the engine extracted, else posted \
+                    (an agent, a script or an import wrote it).",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "k": {"type": "integer", "description": "How many facts (default 10, at most 500)"},
