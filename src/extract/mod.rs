@@ -276,6 +276,8 @@ type Found = (Vec<Fact>, usize);
 struct Read {
     facts: Vec<Fact>,
     closures: Vec<Closure>,
+    /// The known facts the closures end, in the same order.
+    ended: Vec<Fact>,
     /// Dropped: refused by the schema, or already known.
     refused: usize,
     repeats: usize,
@@ -432,6 +434,7 @@ impl Extractor {
                             valid_to: ep.occurred_at,
                             episode_id: ep.episode_id.clone(),
                         });
+                        out.ended.push(old.clone());
                     }
                     out.facts.push(f);
                 }
@@ -538,6 +541,30 @@ pub struct Run {
 
 /// Read up to `limit` episodes of `scope` that `ex` hasn't, and commit what it finds, a batch at a time.
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
+    run_with(store, scope, ex, limit, None).await
+}
+
+/// What a run would commit, without committing it: per episode, the facts it would add and the known facts
+/// it would end. Episodes are reconciled against what is committed now, so in a dry run an episode is not
+/// compared with an earlier one in the same run (a real run commits that one first).
+pub async fn dry_run(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    limit: usize,
+) -> Result<(Run, Vec<Value>)> {
+    let mut report = vec![];
+    let r = run_with(store, scope, ex, limit, Some(&mut report)).await?;
+    Ok((r, report))
+}
+
+async fn run_with(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    limit: usize,
+    mut dry: Option<&mut Vec<Value>>,
+) -> Result<Run> {
     let id = ex.id();
     let actor = format!("extract:{id}");
     let schema = store.schema(scope, MAIN).await?;
@@ -636,6 +663,20 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
                         done.refused += r.refused;
                         done.repeats += r.repeats;
                         done.closed += r.closures.len();
+                        if let Some(report) = dry.as_deref_mut() {
+                            let fact = |f: &Fact| {
+                                json!({"entity": f.entity, "kind": f.predicate, "value": f.value,
+                                       "quote": f.quote, "fact_id": f.fact_id})
+                            };
+                            report.push(json!({
+                                "episode_id": ep.episode_id,
+                                "source": ep.source,
+                                "adds": r.facts.iter().map(fact).collect::<Vec<_>>(),
+                                "ends": r.ended.iter().map(fact).collect::<Vec<_>>(),
+                                "repeats": r.repeats,
+                                "refused": r.refused,
+                            }));
+                        }
                         read.push(Extraction {
                             episode_id: ep.episode_id.clone(),
                             extractor: id.clone(),
@@ -662,9 +703,11 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
             }
             if !read.is_empty() {
                 let n = read.iter().filter(|x| x.facts != FAILED_TRY).count();
-                store
-                    .commit_extracted(scope, &actor, &facts, &read, &closures)
-                    .await?;
+                if dry.is_none() {
+                    store
+                        .commit_extracted(scope, &actor, &facts, &read, &closures)
+                        .await?;
+                }
                 done.episodes += n;
                 done.facts += facts.len();
             }
