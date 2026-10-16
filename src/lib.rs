@@ -3,6 +3,7 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+pub mod aggregate;
 pub mod audit;
 pub mod auth;
 pub mod browse;
@@ -78,6 +79,9 @@ const EXTRACTIONS: &str = "extractions";
 /// its delete. A retracted episode is gone for every reader, on every branch and at every time, with the
 /// facts that cite it. The rows stay until a purge rewrites the tables.
 const RETRACTIONS: &str = "episode_retractions";
+/// What a goal's summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
+/// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
+const AGGREGATES: &str = "aggregates";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
 /// committed row holds on every branch.
 const RETENTION: &str = "retention";
@@ -1427,6 +1431,8 @@ impl Store {
             .await?;
         self.ensure_table(&ns, RETENTION, retention_schema()?)
             .await?;
+        self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
+            .await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
@@ -1434,6 +1440,7 @@ impl Store {
             absent.remove(&format!("{ns}.{EXTRACTIONS}"));
             absent.remove(&format!("{ns}.{RETRACTIONS}"));
             absent.remove(&format!("{ns}.{RETENTION}"));
+            absent.remove(&format!("{ns}.{AGGREGATES}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -4785,6 +4792,26 @@ fn retention_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
         ("body", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn aggregates_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("goal", true, PrimitiveType::String),
+        ("subject", true, PrimitiveType::String),
+        // item_status | element | flag
+        ("kind", true, PrimitiveType::String),
+        ("key", true, PrimitiveType::String),
+        ("value", true, PrimitiveType::String),
+        ("note", false, PrimitiveType::String),
+        // The fact ids it rests on, comma-joined.
+        ("cites", false, PrimitiveType::String),
+        // Every episode of the batch it was derived from: a reader must see them all to see the row.
+        ("episodes", true, PrimitiveType::String),
+        ("as_of", true, PrimitiveType::Timestamptz),
+        ("aggregator", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }

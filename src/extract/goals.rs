@@ -311,6 +311,23 @@ fn settle(
             && s.chars().all(|x| x.is_ascii_alphanumeric())
             && !s.contains(':')
     };
+    // Item ids are always the engine's. Whatever the model writes for an item is a label, local to this
+    // reply: a handle (`C1`), a handle with its type in front (`commitment:C1`), or any id it made up or copied
+    // (`commitment:9ec42a3a#1`, `commitment:send-deck`). Each distinct label gets `<type>:<episode>#<n>`.
+    let label_of = |s: &str| -> Option<String> {
+        if is_handle(s) {
+            return Some(s.to_string());
+        }
+        let (t, rest) = s.split_once(':')?;
+        if !items.contains(t) || rest.is_empty() {
+            return None;
+        }
+        Some(if is_handle(rest) {
+            rest.to_string()
+        } else {
+            s.to_string()
+        })
+    };
     // Items are named in the order the model opened them.
     let rows: Vec<&Value> = v["facts"]
         .as_array()
@@ -321,18 +338,24 @@ fn settle(
             r["subject"].as_str().unwrap_or_default(),
             r["predicate"].as_str().unwrap_or_default(),
         );
-        if is_handle(s)
-            && !handles.contains_key(s)
-            && let Some(ty) = items.iter().find(|t| {
-                offer
-                    .offered
-                    .types
-                    .get(**t)
-                    .is_some_and(|d| d.predicates.contains_key(p))
-            })
+        if let Some(h) = label_of(s)
+            && !handles.contains_key(&h)
+            && let Some(ty) = s
+                .split_once(':')
+                .map(|(t, _)| t)
+                .filter(|t| items.contains(t))
+                .or_else(|| {
+                    items.iter().copied().find(|t| {
+                        offer
+                            .offered
+                            .types
+                            .get(*t)
+                            .is_some_and(|d| d.predicates.contains_key(p))
+                    })
+                })
         {
             let n = handles.len() + 1;
-            handles.insert(s.to_string(), format!("{ty}:{ep8}#{n}"));
+            handles.insert(h, format!("{ty}:{ep8}#{n}"));
         }
     }
     let cap = offer
@@ -355,16 +378,15 @@ fn settle(
             str_of("value"),
             str_of("quote"),
         );
-        if let Some(h) = handles.get(&subject) {
-            subject = h.clone();
-        } else if is_handle(&subject) {
-            dropped.push(drop(format!(
-                "handle {subject} opens no item with {predicate}"
-            )));
-            continue;
+        if let Some(h) = label_of(&subject) {
+            let Some(id) = handles.get(&h) else {
+                dropped.push(drop(format!("{subject} opens no item with {predicate}")));
+                continue;
+            };
+            subject = id.clone();
         }
-        if let Some(h) = handles.get(&value) {
-            value = h.clone();
+        if let Some(id) = label_of(&value).and_then(|h| handles.get(&h)) {
+            value = id.clone();
         }
         // A doubled type prefix (account:account:hs-1) names the same subject.
         if let Some((a, rest)) = subject.split_once(':')
@@ -375,6 +397,7 @@ fn settle(
         let is_item = subject
             .split_once(':')
             .is_some_and(|(t, _)| items.contains(t));
+
         if engine.contains(predicate.as_str()) {
             dropped.push(drop(format!("{predicate} is written by the engine")));
             continue;

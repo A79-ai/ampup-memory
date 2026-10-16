@@ -169,6 +169,14 @@ pub struct Extractor {
 }
 
 impl Extractor {
+    /// The same API and credentials with another model (a stronger one to summarise, say).
+    pub fn with_model(&self, model: &str) -> Self {
+        Extractor {
+            model: model.to_string(),
+            ..self.clone()
+        }
+    }
+
     /// The extractor the environment configures, if any.
     pub fn from_env() -> Result<Option<Self>> {
         Self::from_vars("MEMSTORE_EXTRACT", |k| {
