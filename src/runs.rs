@@ -79,6 +79,10 @@ pub async fn record(
     crate::qa_log::check(store, scope, who, &entry)
         .await
         .map_err(relay)?;
+    // The day's cap before anything is written: a refused run leaves no trace behind.
+    crate::qa_log::runs_cap(store, scope, who)
+        .await
+        .map_err(relay)?;
     let id = uuid::Uuid::new_v4().to_string();
     let used: Vec<&str> = args["used"]
         .as_array()

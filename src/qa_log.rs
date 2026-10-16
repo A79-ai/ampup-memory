@@ -202,6 +202,39 @@ pub async fn check(store: &Store, scope: &Scope, who: &Principal, args: &Value) 
     checked(store, scope, who, args, None).await.map(|_| ())
 }
 
+/// Refused once `who` has recorded [`MAX_RUNS_PER_DAY`] runs in the scope in the last day. Counted from every
+/// row ever written, forgotten and erased runs included: forgetting a run must not free its place.
+pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<()> {
+    let since = now_micros() - 86_400_000_000;
+    let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
+    let mut ids = BTreeSet::new();
+    for b in rows.iter() {
+        let (id, asker, kind, asked) = (
+            strings(b, "answer_id"),
+            strings(b, "asker"),
+            optional_strings(b, "kind"),
+            timestamps(b, "asked_at"),
+        );
+        for i in 0..b.num_rows() {
+            if asker[i] == who.user()
+                && kind[i].as_deref() == Some("run")
+                && asked[i].is_some_and(|t| t >= since)
+            {
+                ids.insert(id[i].clone());
+            }
+        }
+    }
+    if ids.len() >= MAX_RUNS_PER_DAY {
+        return Err(Refused(format!(
+            "{} has recorded {} runs in {scope} today, the most a day",
+            who.user(),
+            ids.len()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Most runs one person may record in a scope in a day.
 const MAX_RUNS_PER_DAY: usize = 100;
 
@@ -215,21 +248,7 @@ pub async fn log_run(
     args: &Value,
     trace_episode: &str,
 ) -> Result<()> {
-    let since = now_micros() - 86_400_000_000;
-    let runs = list(store, scope, None)
-        .await?
-        .into_iter()
-        .filter(|l| {
-            l.asker == who.user() && l.kind.as_deref() == Some("run") && l.asked_at >= since
-        })
-        .count();
-    if runs >= MAX_RUNS_PER_DAY {
-        return Err(Refused(format!(
-            "{} has recorded {runs} runs in {scope} today, the most a day",
-            who.user()
-        ))
-        .into());
-    }
+    runs_cap(store, scope, who).await?;
     let mut l = checked(store, scope, who, args, None).await?;
     l.answer_id = id.to_string();
     l.kind = Some("run".into());
