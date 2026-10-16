@@ -34,6 +34,8 @@
 
 use std::sync::LazyLock;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -181,6 +183,29 @@ pub struct Extractor {
     url: String,
     auth: Auth,
     model: String,
+    /// Tokens its replies reported using, shared by its clones (not by [`Extractor::with_model`]'s).
+    usage: Arc<Usage>,
+}
+
+/// Tokens a model's replies reported, as its API counts them.
+#[derive(Debug, Default)]
+pub struct Usage {
+    input: std::sync::atomic::AtomicU64,
+    output: std::sync::atomic::AtomicU64,
+}
+
+impl Usage {
+    /// Input and output tokens so far.
+    pub fn tokens(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.input.load(Relaxed), self.output.load(Relaxed))
+    }
+
+    fn add(&self, input: u64, output: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.input.fetch_add(input, Relaxed);
+        self.output.fetch_add(output, Relaxed);
+    }
 }
 
 impl Extractor {
@@ -188,6 +213,7 @@ impl Extractor {
     pub fn with_model(&self, model: &str) -> Self {
         Extractor {
             model: model.to_string(),
+            usage: Arc::default(),
             ..self.clone()
         }
     }
@@ -306,11 +332,17 @@ impl Extractor {
                 .to_string(),
             auth,
             model: var(&format!("{prefix}_MODEL")).unwrap_or_else(|| model.into()),
+            usage: Arc::default(),
         }))
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Tokens its replies have reported so far.
+    pub fn usage(&self) -> (u64, u64) {
+        self.usage.tokens()
     }
 
     /// Who extracted: the model and a hash of the prompt. A new prompt or model reads every episode again.
@@ -395,12 +427,11 @@ impl Extractor {
             Api::Anthropic => (&v["usage"]["input_tokens"], &v["usage"]["output_tokens"]),
             Api::Bedrock => (&v["usage"]["inputTokens"], &v["usage"]["outputTokens"]),
         };
-        MODEL_TOKENS
-            .with_label_values(&["in"])
-            .inc_by(read.as_u64().unwrap_or(0));
-        MODEL_TOKENS
-            .with_label_values(&["out"])
-            .inc_by(wrote.as_u64().unwrap_or(0));
+        let (read, wrote) = (read.as_u64().unwrap_or(0), wrote.as_u64().unwrap_or(0));
+        MODEL_TOKENS.with_label_values(&["in"]).inc_by(read);
+        MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
+        // And this extractor's own count, for what one run (a backfill) spends.
+        self.usage.add(read, wrote);
         let content = match self.api {
             Api::OpenAi => &v["choices"][0]["message"]["content"],
             Api::Anthropic => &v["content"][0]["text"],
