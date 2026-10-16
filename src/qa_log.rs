@@ -260,7 +260,7 @@ impl Store {
         let one = |v: String| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         let opt = |v: Option<String>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         append(
-            &*self.catalog,
+            &*self.catalog(),
             &table,
             vec![
                 ("commit_id", one(id.clone())),
