@@ -1973,6 +1973,30 @@ impl Store {
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<(Vec<Episode>, Vec<String>)> {
+        self.unread(scope, branch, extractor, limit, keep, false)
+            .await
+    }
+
+    /// [`Store::to_extract_where`], newest first: a backfill reads recent history before old.
+    pub async fn to_backfill(
+        &self,
+        scope: &Scope,
+        extractor: &str,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
+        self.unread(scope, MAIN, extractor, limit, keep, true).await
+    }
+
+    async fn unread(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+        newest_first: bool,
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
         let ns = scope.namespace();
         let done = self.extracted_on(scope, branch, extractor).await?;
         let vis = self.visibility(scope, branch).await?;
@@ -2010,6 +2034,9 @@ impl Store {
         }
         let mut todo: Vec<Episode> = todo.into_values().filter(|e| keep(e)).collect();
         todo.sort_by_key(|e| e.occurred_at);
+        if newest_first {
+            todo.reverse();
+        }
         todo.truncate(limit);
         let table = snap.table.clone();
         let reads = todo.into_iter().map(|e| {
@@ -2039,6 +2066,9 @@ impl Store {
             }
         }
         read.sort_by_key(|e: &Episode| e.occurred_at);
+        if newest_first {
+            read.reverse();
+        }
         Ok((read, unreadable))
     }
 
