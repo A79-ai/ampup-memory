@@ -103,9 +103,9 @@ pub async fn stats(
             if (by[i] == goal_key || by[i].starts_with(&version_keys))
                 && let (Some(a), Some(z)) = (tin[i], tout[i])
             {
-                let kind = episodes
-                    .get(&ep[i])
-                    .map_or("unknown", |e| crate::episode_types::of(e).name());
+                let kind = episodes.get(&ep[i]).map_or("unknown", |e| {
+                    crate::episode_types::of(e).map_or("untyped", |t| t.name())
+                });
                 let c = cost.entry(kind.to_string()).or_default();
                 c.reads += 1;
                 c.input_tokens += a;
