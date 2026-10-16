@@ -2027,6 +2027,10 @@ impl Store {
         closures: &[Closure],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        let _capped = match workspace::deployment_cap()? {
+            Some(_) if !episodes.is_empty() => Some(workspace::CAP_WRITES.lock().await),
+            _ => None,
+        };
         workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
             .iter()
