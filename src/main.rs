@@ -114,6 +114,9 @@ enum Cmd {
     /// Schemas: list the built-in ones, read or set a scope's
     #[command(subcommand)]
     Schema(SchemaCmd),
+    /// The episode types (sales_call, slack_thread, email, crm_update, doc): their catalogs and how they cite
+    #[command(subcommand)]
+    EpisodeType(EpisodeTypeCmd),
     /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
     #[command(subcommand)]
     Goal(GoalCmd),
@@ -193,6 +196,25 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum EpisodeTypeCmd {
+    /// Every episode type: its format, the sources it claims, its catalog's size
+    List,
+    /// One type's catalog (checked like a schema), its item types and the predicates the engine writes
+    Show { name: String },
+    /// Split a body file into the units a model reads and facts cite; with --quote, the unit a quote cites
+    Units {
+        /// The episode type, or `auto` to pick it from --source
+        name: String,
+        file: String,
+        /// The episode's source (used by `auto`)
+        #[arg(long, default_value = "")]
+        source: String,
+        #[arg(long)]
+        quote: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
 enum SchemaCmd {
     /// The built-in schemas
     List,
@@ -511,6 +533,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Goal(GoalCmd::Check { file, schema }) => {
             return goal_check(file, schema.as_deref());
         }
+        Cmd::EpisodeType(e) => return episode_type(e),
         Cmd::Dataset(d) => return dataset(d).await,
         _ => {}
     }
@@ -787,8 +810,94 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
         | Cmd::Schema(SchemaCmd::List)
-        | Cmd::Schema(SchemaCmd::Check { .. }) => {
+        | Cmd::Schema(SchemaCmd::Check { .. })
+        | Cmd::EpisodeType(_) => {
             unreachable!("handled before the catalog")
+        }
+    }
+    Ok(())
+}
+
+/// `episode-type`: the episode types, their catalogs, and how a body splits into the units facts cite.
+fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
+    use memstore::episode_types as et;
+    match cmd {
+        EpisodeTypeCmd::List => {
+            for t in et::all() {
+                let c = et::catalog(*t)?;
+                let preds: usize = c.types.values().map(|d| d.predicates.len()).sum();
+                let prefixes = match t.source_prefixes() {
+                    [] => "(every source no other type claims)".to_string(),
+                    p => p.join(" "),
+                };
+                println!(
+                    "{:13} {:11} {:3} predicates  model: {:3}  sources: {prefixes}",
+                    t.name(),
+                    format!("{:?}", t.format()).to_lowercase(),
+                    preds,
+                    if t.uses_model() { "yes" } else { "no" },
+                );
+            }
+        }
+        EpisodeTypeCmd::Show { name } => {
+            let t = et::by_name(name)?;
+            println!("{}\n", et::catalog(t)?.summary());
+            println!(
+                "items (named <type>:<episode>#<n> by the engine): {}",
+                t.items().join(", ")
+            );
+            println!(
+                "written by the engine, not the model: {}",
+                t.engine_predicates().join(", ")
+            );
+            println!("instructions: {}", t.instructions());
+        }
+        EpisodeTypeCmd::Units {
+            name,
+            file,
+            source,
+            quote,
+        } => {
+            let body = std::fs::read(file).map_err(|e| anyhow::anyhow!("read {file}: {e}"))?;
+            let mut ep = memstore::Episode::new(source, &body, &["*"]);
+            ep.source = source.clone();
+            let t = if name == "auto" {
+                et::of(&ep)
+            } else {
+                et::by_name(name)?
+            };
+            let units = t.units(&ep)?;
+            println!("{} ({:?}): {} units", t.name(), t.format(), units.len());
+            match quote {
+                None => {
+                    for u in units.iter().take(20) {
+                        println!(
+                            "  {:>4}  {:28}  {}",
+                            u.index,
+                            u.cite.describe(),
+                            u.text.chars().take(90).collect::<String>()
+                        );
+                    }
+                    for f in t.engine_facts(&ep, &units)? {
+                        println!(
+                            "  engine fact: {} {} = {}  ({})",
+                            f.subject,
+                            f.predicate,
+                            f.value,
+                            f.cite.describe()
+                        );
+                    }
+                }
+                Some(q) => match et::locate(&units, q, None) {
+                    Some(u) => println!(
+                        "cites unit {}: {}  {}",
+                        u.index,
+                        u.cite.describe(),
+                        serde_json::to_string(&u.cite)?
+                    ),
+                    None => anyhow::bail!("the quote is in no unit"),
+                },
+            }
         }
     }
     Ok(())

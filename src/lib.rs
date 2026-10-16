@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod auth;
 pub mod browse;
+pub mod episode_types;
 pub mod extract;
 pub mod goal;
 pub mod harness;
