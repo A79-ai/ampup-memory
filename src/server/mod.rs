@@ -4443,6 +4443,7 @@ async fn search_rows(
                 page,
                 false,
                 &[],
+                None,
             )
             .await?;
             match page {
@@ -4478,11 +4479,16 @@ async fn facts(
     page: &Value,
     explain: bool,
     tags: &[String],
+    filter: Option<&search::Filter>,
 ) -> Result<(Vec<Value>, Option<String>)> {
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
-        let h = sha2::Sha256::digest(json!([query, valid_at, tags]).to_string().as_bytes());
+        let h = sha2::Sha256::digest(
+            json!([query, valid_at, tags, filter.map(|f| format!("{f:?}"))])
+                .to_string()
+                .as_bytes(),
+        );
         crate::auth::hex(&h)[..16].to_string()
     };
     let (offset, pin) = match page {
@@ -4533,21 +4539,22 @@ async fn facts(
         as_of: Some(valid_at.filter(|&t| t < i64::MAX).unwrap_or(now)),
         diverse: false,
     };
-    // Only facts carrying every tag asked for, before ranking.
-    let mut found = match tags {
-        [] => {
+    // Only facts carrying every tag asked for, and matching `filter`, before ranking.
+    let mut only: Vec<search::Filter> = tags
+        .iter()
+        .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
+        .collect();
+    only.extend(filter.cloned());
+    let mut found = match only.is_empty() {
+        false => {
+            let f = search::Filter::And(only);
             session
-                .search(store, who, query, offset + k + 1, valid_at, rank)
+                .search_filtered(store, who, query, offset + k + 1, valid_at, &f, rank)
                 .await?
         }
-        _ => {
-            let filter = search::Filter::And(
-                tags.iter()
-                    .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
-                    .collect(),
-            );
+        true => {
             session
-                .search_filtered(store, who, query, offset + k + 1, valid_at, &filter, rank)
+                .search(store, who, query, offset + k + 1, valid_at, rank)
                 .await?
         }
     };
@@ -4706,7 +4713,12 @@ async fn mcp(
         "ping" => ok(json!({})),
         "tools/list" => {
             let mut tools = if may_read {
-                tools(session.schema().as_deref())
+                // The schema with every active goal's predicates, so an agent can ask for them by name.
+                let store = state.store.read().unwrap().clone();
+                let served = crate::goal::served_schema(session, &store, who)
+                    .await
+                    .unwrap_or_else(|_| session.schema());
+                tools(served.as_deref())
             } else {
                 json!([])
             };
@@ -4802,8 +4814,43 @@ async fn mcp(
                         .map(|t| t.trim().to_lowercase())
                         .filter(|t| crate::valid_tag(t))
                         .collect();
-                    facts(session, &store, who, query, k, Some(i64::MAX), 0, &page, explain, &tags)
-                        .await
+                    // Only these predicates, or only facts about this type's entities.
+                    let mut only = vec![];
+                    let names = |v: &Value| -> Vec<search::Lit> {
+                        match v {
+                            Value::String(p) => vec![search::Lit::Str(p.clone())],
+                            Value::Array(a) => a
+                                .iter()
+                                .filter_map(|p| p.as_str().map(|p| search::Lit::Str(p.into())))
+                                .collect(),
+                            _ => vec![],
+                        }
+                    };
+                    let preds = names(&args["predicates"]);
+                    if !preds.is_empty() {
+                        only.push(search::Filter::In(search::Col::Predicate, preds));
+                    }
+                    if let Some(t) = args["type"].as_str().filter(|t| !t.is_empty()) {
+                        only.push(search::Filter::Eq(
+                            search::Col::EntityType,
+                            search::Lit::Str(t.into()),
+                        ));
+                    }
+                    let only = (!only.is_empty()).then(|| search::Filter::and(only));
+                    facts(
+                        session,
+                        &store,
+                        who,
+                        query,
+                        k,
+                        Some(i64::MAX),
+                        0,
+                        &page,
+                        explain,
+                        &tags,
+                        only.as_ref(),
+                    )
+                    .await
                         .map(|(hits, next)| {
                             let v = match page {
                                 Value::Null => json!(hits),
@@ -5087,6 +5134,8 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     (an agent, a script or an import wrote it).",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
+                    "predicates": {"type": "array", "items": {"type": "string"}, "description": "Only facts with these predicates (the schema in query_memory lists them)"},
+                    "type": {"type": "string", "description": "Only facts about entities of this type"},
                     "k": {"type": "integer", "description": "How many facts (default 10, at most 500)"},
                     "offset": {"type": "integer", "description": "Skip this many of the best matches (a later page); the answer is then {hits, cursor}"},
                     "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
@@ -5743,6 +5792,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         &Value::Null,
         false,
         &[],
+        None,
     )
     .await?;
     let mut sources = String::new();

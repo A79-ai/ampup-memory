@@ -15,7 +15,8 @@
 //! memstore ships no goals of its own, as it ships schemas but no data: in production people propose and
 //! approve them, and an experiment's goals are files in its own repo, set on a workspace branch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -513,3 +514,60 @@ pub fn served(g: &Stored) -> Value {
         "budget": g.goal.budget,
     })
 }
+
+/// The schema a reader queries with: the branch's schema plus the slice of every active goal they see, in id
+/// order. A goal whose slice no longer fits (a later schema took its predicate) is left out, as extraction would
+/// refuse it. With no goal documents this is the branch's schema, without a read.
+pub async fn served_schema(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+) -> Result<Option<Arc<Schema>>> {
+    let base = session.schema();
+    let keys: Vec<String> = session
+        .documents(who, PREFIX, None)
+        .into_iter()
+        .filter(|k| k.strip_prefix(PREFIX).is_some_and(|id| !id.contains('/')))
+        .collect();
+    if keys.is_empty() {
+        return Ok(base);
+    }
+    // Keyed by the versions read: a new goal version, or a new base schema, is a new entry.
+    let mut cache_key = base
+        .as_ref()
+        .map(|s| format!("{}@{}", s.name, s.version))
+        .unwrap_or_default();
+    for k in &keys {
+        if let Some((_, id)) = session.vis().version_at(k, who, None) {
+            cache_key.push(' ');
+            cache_key.push_str(id);
+        }
+    }
+    if let Some(s) = SERVED.lock().unwrap().get(&cache_key) {
+        return Ok(s.clone());
+    }
+    let mut merged = base.as_deref().cloned();
+    for g in list(session, store, who, false).await? {
+        match g.goal.effective_schema(merged.as_ref()) {
+            Ok(s) => merged = s,
+            Err(e) => eprintln!("goal {} left out of the served schema: {e:#}", g.goal.id),
+        }
+    }
+    // An untyped scope's schema is its goals' slices: named for all of them, not the first.
+    if base.is_none()
+        && let Some(s) = merged.as_mut()
+    {
+        s.name = "goals".into();
+    }
+    let merged = merged.map(Arc::new);
+    let mut cache = SERVED.lock().unwrap();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(cache_key, merged.clone());
+    Ok(merged)
+}
+
+/// Served schemas by the base schema and goal versions they merge.
+static SERVED: LazyLock<Mutex<HashMap<String, Option<Arc<Schema>>>>> =
+    LazyLock::new(Default::default);
