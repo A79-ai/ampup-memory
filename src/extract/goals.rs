@@ -688,14 +688,16 @@ pub(super) async fn run(
             let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
             let jobs: Vec<(Episode, Arc<Offer>)> = todo
                 .into_iter()
-                .filter_map(|ep| match episode_types::of(&ep).and_then(|t| offers.get(t.name())) {
-                    Some(Ok(o)) => Some((ep, o.clone())),
-                    Some(Err(e)) => {
-                        eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
-                        None
-                    }
-                    None => None,
-                })
+                .filter_map(
+                    |ep| match episode_types::of(&ep).and_then(|t| offers.get(t.name())) {
+                        Some(Ok(o)) => Some((ep, o.clone())),
+                        Some(Err(e)) => {
+                            eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                            None
+                        }
+                        None => None,
+                    },
+                )
                 .collect();
             let results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
                 .map(|(ep, o)| async move {
