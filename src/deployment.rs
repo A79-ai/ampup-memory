@@ -124,7 +124,7 @@ impl Credential {
 }
 
 /// Bounded: a control plane that accepts and then stalls can't hang the exporter.
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(15))
@@ -186,7 +186,7 @@ pub fn check_possession(public: &str, text: &str, proof: &str) -> Result<()> {
 }
 
 /// A control-plane URL: https, or http to this machine only.
-fn checked_url(u: &str) -> Result<String> {
+pub(crate) fn checked_url(u: &str) -> Result<String> {
     let url = url::Url::parse(u).with_context(|| format!("control plane URL {u}"))?;
     let local = matches!(
         url.host_str(),
