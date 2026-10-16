@@ -278,7 +278,6 @@ enum DeploymentCmd {
     },
 }
 
-
 #[derive(Subcommand)]
 enum TelemetryCmd {
     /// The contract's JSON schema: every field a payload may hold
