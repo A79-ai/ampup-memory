@@ -418,7 +418,23 @@ pub struct Fact {
     pub value_ts: Option<i64>,
     /// A ref value: the id of the entity it names.
     pub value_ref: Option<String>,
+    /// A number's unit (`%`, `USD`, `reps`), from the schema's predicate on a typed write.
+    pub unit: Option<String>,
+    /// Where in its episode the fact comes from: the key moment it cites, as JSON of
+    /// [`episode_types::Cite`] (a call's turn and offset, a message, a paragraph, a field).
+    pub cite: Option<String>,
+    /// How its valid time is known: `stated` (the source gives the date), `as_of_source` (true as
+    /// of when the source happened) or `inferred` (resolved from a relative date such as "next week").
+    pub time_basis: Option<String>,
 }
+
+/// A fact's citation as JSON, when it has one.
+pub(crate) fn cite_json(f: &Fact) -> Option<serde_json::Value> {
+    f.cite.as_deref().and_then(|c| serde_json::from_str(c).ok())
+}
+
+/// The values `Fact::time_basis` may take.
+pub const TIME_BASES: [&str; 3] = ["stated", "as_of_source", "inferred"];
 
 impl Fact {
     pub fn new(entity: &str, predicate: &str, value: &str) -> Self {
@@ -2418,6 +2434,9 @@ impl Store {
                 ),
                 ("value_ts", ts(facts.iter().map(|f| f.value_ts))),
                 ("value_ref", opt(|f| f.value_ref.clone())),
+                ("unit", opt(|f| f.unit.clone())),
+                ("cite", opt(|f| f.cite.clone())),
+                ("time_basis", opt(|f| f.time_basis.clone())),
             ];
             append(&*self.catalog, &table, columns, OnConflict::Recommit).await?;
             self.invalidate(ns, FACTS);
@@ -4856,6 +4875,10 @@ fn facts_schema() -> Result<Schema> {
         ("value_num", false, PrimitiveType::Double),
         ("value_ts", false, PrimitiveType::Timestamptz),
         ("value_ref", false, PrimitiveType::String),
+        // Where the fact comes from and how its time is known; older rows read them as null.
+        ("unit", false, PrimitiveType::String),
+        ("cite", false, PrimitiveType::String),
+        ("time_basis", false, PrimitiveType::String),
     ])
 }
 
@@ -5342,6 +5365,11 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
     );
     let vnum = optional_f64(b, "value_num");
     let vts = optional_micros(b, "value_ts");
+    let (unit, cite, basis) = (
+        optional_strings(b, "unit"),
+        optional_strings(b, "cite"),
+        optional_strings(b, "time_basis"),
+    );
     (0..b.num_rows())
         .map(|i| {
             (
@@ -5360,6 +5388,9 @@ pub(crate) fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)
                     value_num: vnum[i],
                     value_ts: vts[i],
                     value_ref: vref[i].clone(),
+                    unit: unit[i].clone(),
+                    cite: cite[i].clone(),
+                    time_basis: basis[i].clone(),
                 },
             )
         })
@@ -5424,6 +5455,19 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
             anyhow::ensure!(
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "source episode id must be a sha256 hex digest, got {id:?}"
+            );
+        }
+        if let Some(c) = &f.cite {
+            serde_json::from_str::<episode_types::Cite>(c).map_err(|e| {
+                anyhow::anyhow!("fact {}: cite is not a citation ({e}): {c}", f.fact_id)
+            })?;
+        }
+        if let Some(t) = &f.time_basis {
+            anyhow::ensure!(
+                TIME_BASES.contains(&t.as_str()),
+                "fact {}: time_basis must be one of {}, got {t:?}",
+                f.fact_id,
+                TIME_BASES.join(", ")
             );
         }
     }

@@ -272,6 +272,9 @@ pub async fn verify(inc: &Store, full: &Store, scope: &Scope) -> Result<String> 
         "value_num",
         "value_ts",
         "value_ref",
+        "unit",
+        "cite",
+        "time_basis",
     ];
     let (mut held_n, mut tail_n) = (0, 0);
     // Facts: open and closed parts, by file.

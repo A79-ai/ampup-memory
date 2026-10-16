@@ -238,9 +238,18 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
 }
 
 fn fact_json(f: &Fact) -> Value {
-    json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value,
+    let mut v = json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value,
            "valid_from": f.valid_from, "valid_to": f.valid_to, "source_episodes": f.source_episodes,
-           "quote": f.quote})
+           "quote": f.quote});
+    for (k, x) in [("unit", &f.unit), ("time_basis", &f.time_basis)] {
+        if let Some(x) = x {
+            v[k] = json!(x);
+        }
+    }
+    if let Some(c) = crate::cite_json(f) {
+        v["cite"] = c;
+    }
+    v
 }
 
 /// An entity id's type and key: `deal:42` is (`deal`, `42`); an id without a type has type `_`.

@@ -214,15 +214,15 @@ pub fn default_index_base() -> String {
 
 /// The facts index's directory name under the scope's index location.
 pub fn dir_name() -> String {
-    // v6: open/closed parts with the fact's quote, embedding and typed columns (filterable),
-    // plus a files marker; older layouts are ignored (the next `update` rebuilds the index from
-    // the facts table).
+    // v7: open/closed parts with the fact's quote, embedding, typed columns (filterable), unit,
+    // citation and time basis, plus a files marker; older layouts are ignored (the next `update`
+    // rebuilds the index from the facts table).
     // The default local model keeps the original path, so existing indexes stay valid; any other
     // embedding provider or model gets its own (see `crate::search::embed`).
     format!("{LAYOUT}{}", crate::search::embed::provider().layout_tag())
 }
 
-const LAYOUT: &str = "v6";
+const LAYOUT: &str = "v7";
 
 fn base_uri(base: &str, scope: &Scope) -> String {
     format!(
@@ -474,6 +474,10 @@ fn lance_schema() -> Arc<Schema> {
         Field::new("value_num", DataType::Float64, true),
         Field::new("value_ts", DataType::Int64, true),
         Field::new("value_ref", DataType::Utf8, true),
+        // Where the fact comes from and how its time is known.
+        Field::new("unit", DataType::Utf8, true),
+        Field::new("cite", DataType::Utf8, true),
+        Field::new("time_basis", DataType::Utf8, true),
     ]))
 }
 
@@ -558,6 +562,9 @@ async fn to_lance(
             ))),
             Arc::new(Int64Array::from(crate::optional_micros(b, "value_ts"))),
             Arc::new(StringArray::from(crate::optional_strings(b, "value_ref"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "unit"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "cite"))),
+            Arc::new(StringArray::from(crate::optional_strings(b, "time_basis"))),
         ],
     )?)
 }
@@ -1163,6 +1170,9 @@ const FACT_COLUMNS: &[&str] = &[
     "value_num",
     "value_ts",
     "value_ref",
+    "unit",
+    "cite",
+    "time_basis",
 ];
 
 /// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the
