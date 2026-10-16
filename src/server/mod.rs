@@ -2078,16 +2078,9 @@ impl ScopeWalk {
                             }
                             // Never tables for a scope nobody has written to: only one that holds memory.
                             match store.has_episodes(&scope).await {
+                                // Only ever creates missing tables: this walk never drops or deletes
+                                // anything (purging is the org delete's alone).
                                 Ok(true) => match store.ensure_scope(&scope).await {
-                                    Ok(()) if !org_live(store, name).await => {
-                                        // Deleted meanwhile: the purge may have dropped the tables
-                                        // just made again. Leave nothing of the org behind.
-                                        if let Err(e) =
-                                            store.purge_namespace(&scope.namespace()).await
-                                        {
-                                            eprintln!("background: {scope} left behind: {e:#}");
-                                        }
-                                    }
                                     Ok(()) => {
                                         self.ready.insert(scope.clone());
                                         scopes.insert(scope);
@@ -2107,9 +2100,11 @@ impl ScopeWalk {
                     });
                     scopes.insert(state.scope.clone());
                 }
-                Err(e) => eprintln!(
-                    "background: directory unreadable; this round, only the scopes served since start: {e:#}"
-                ),
+                // Nothing is known for sure this round: skip it, and touch nothing.
+                Err(e) => {
+                    eprintln!("background: directory unreadable, round skipped: {e:#}");
+                    return vec![];
+                }
             }
         }
         let mut scopes: Vec<Scope> = scopes.into_iter().collect();
@@ -2120,14 +2115,6 @@ impl ScopeWalk {
         self.round = self.round.wrapping_add(1);
         scopes
     }
-}
-
-/// Whether the directory, as this server has it now, still holds `org` (not deleted, nor being purged).
-async fn org_live(store: &Store, org: &str) -> bool {
-    store
-        .directory()
-        .await
-        .is_ok_and(|f| f.dir.orgs.contains_key(org) && !f.dir.purging.contains(org))
 }
 
 /// The scope the operator's admin key ingests into: the org (or its team) it selects, if the directory

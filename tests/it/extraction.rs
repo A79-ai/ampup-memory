@@ -469,3 +469,160 @@ async fn a_model_that_takes_no_temperature_still_reads_every_note() {
     // Refused once, then never sent again.
     assert_eq!(model.lock().unwrap().temperature_refused, 1);
 }
+
+/// On the multi-org engine, an org's episodes are extracted after a restart though nobody has selected the org
+/// since, and the background walk over the directory's orgs deletes nothing: not with a directory
+/// it can't fully read (a change from a newer engine stops the fold there), not ever. Every org's memory and
+/// the episode the walk read are still there afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_orgs_episodes_are_extracted_after_a_restart_and_the_walk_deletes_nothing() {
+    if !crate::own_process(
+        "extraction::every_orgs_episodes_are_extracted_after_a_restart_and_the_walk_deletes_nothing",
+    ) {
+        return;
+    }
+    use memstore::auth::{TokenAuth, hex};
+    use memstore::people::directory;
+    use memstore::server::{Options, serve_with};
+    use sha2::Digest;
+    const ADMIN: &str = "msk_operator_for_the_extraction_walk";
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = memstore::platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = memstore::Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let start = async |extract: bool| {
+        // SAFETY: this test runs in a process of its own (`own_process` above).
+        unsafe {
+            std::env::set_var("MEMSTORE_INDEX_URI", dir.path().join("index"));
+            std::env::set_var("MEMSTORE_EXTRACT", if extract { "openai" } else { "off" });
+        }
+        let keys = json!([{"id": "op", "sha256": hex(&sha2::Sha256::digest(ADMIN.as_bytes())),
+                           "user": "svc:operator", "admin": true}]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_with(
+            port,
+            Scope::Org,
+            vec![],
+            Options {
+                listener: Some(listener),
+                catalog: Some(catalog.clone()),
+                token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
+                directory_only: true,
+                ..Default::default()
+            },
+        ));
+        let s = format!("http://127.0.0.1:{port}");
+        let up = Instant::now();
+        while reqwest::get(&s).await.is_err() {
+            assert!(
+                up.elapsed() < Duration::from_secs(30),
+                "server never came up"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        (s, server)
+    };
+    let post = async |url: String, sel: &[(&str, &str)], body: Value| {
+        let mut r = reqwest::Client::new()
+            .post(url)
+            .bearer_auth(ADMIN)
+            .body(body.to_string());
+        for (k, v) in sel {
+            r = r.header(*k, *v);
+        }
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+
+    // Before the restart: two orgs, and an episode the operator ingested into one, unread (extraction off).
+    let (s, before) = start(false).await;
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+    ] {
+        let (status, body) = post(format!("{s}/admin"), &[], change).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let text = "TAG-acme-before-restart: standup notes.";
+    let (status, body) = post(
+        format!("{s}/ingest"),
+        &[("x-memstore-org", "acme")],
+        json!({"episodes": [{"source": "crm:1", "occurred_at": 1_760_000_000_000_000i64,
+                              "acl": ["group:sales"], "body": text}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    before.abort();
+    let acme = Scope::org("acme").unwrap();
+    let id = Episode::sourced("crm:1", text.as_bytes(), &[]).episode_id;
+
+    // A change from a newer engine: this one stops folding there, and must still delete nothing.
+    store
+        .append_directory(&[directory::Event {
+            at: 0,
+            actor: "newer-engine".into(),
+            op: "org.something_new".into(),
+            org: "globex".into(),
+            team: None,
+            user: None,
+            role: None,
+            detail: None,
+            version: directory::EVENT_VERSION + 1,
+        }])
+        .await
+        .unwrap();
+
+    // The restart: a server that extracts. Nobody selects acme, and its episode is read anyway.
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![("TAG-acme-before-restart", json!({"rows": []}))],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    // SAFETY: as above.
+    unsafe {
+        std::env::set_var(
+            "MEMSTORE_EXTRACT_URL",
+            format!("http://127.0.0.1:{model_port}/v1"),
+        );
+        std::env::set_var("MEMSTORE_EXTRACT_MODEL", "fake-model");
+        std::env::set_var("MEMSTORE_EXTRACT_SECS", "1");
+        std::env::set_var("MEMSTORE_EXTRACT_GOAL_BLIND", "1");
+        std::env::remove_var("MEMSTORE_EXTRACT_KEY");
+        std::env::remove_var("OPENAI_API_KEY");
+        std::env::remove_var("OPENROUTER_API_KEY");
+    }
+    let (_s, _after) = start(true).await;
+    let t = Instant::now();
+    while Model::asked(&model, "TAG-acme-before-restart") == 0 {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "acme's episode was never extracted after the restart"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // A few more rounds of the walk, then everything is where it was.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        Model::asked(&model, "TAG-acme-before-restart"),
+        1,
+        "read once"
+    );
+    for org in ["acme", "globex"] {
+        let ns = iceberg::NamespaceIdent::new(Scope::org(org).unwrap().namespace());
+        assert!(
+            catalog.namespace_exists(&ns).await.unwrap(),
+            "{org}'s memory is gone"
+        );
+    }
+    assert!(
+        memstore::Store::new(catalog.clone())
+            .episode_times(&acme, std::slice::from_ref(&id))
+            .await
+            .unwrap()
+            .contains_key(&id),
+        "acme's episode is gone"
+    );
+}
