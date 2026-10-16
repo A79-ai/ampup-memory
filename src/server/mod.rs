@@ -474,15 +474,41 @@ pub async fn serve_with(
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
-    // Engine extraction (`MEMSTORE_EXTRACT`): what's remembered or ingested turns into facts within a few
-    // seconds, read by the model once per episode.
-    if let Some(ex) = crate::extract::Extractor::from_env()? {
+    // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what an active goal reads turns
+    // into the goal's facts within a few seconds, read by the model once per episode; the rest too with
+    // `MEMSTORE_EXTRACT_GOAL_BLIND=1`.
+    let extractor = crate::extract::Extractor::from_env()?;
+    if extractor.is_none() {
+        let off = std::env::var("MEMSTORE_EXTRACT").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
+        eprintln!(
+            "{}: goals' facts aren't extracted",
+            if off {
+                "extraction is off (MEMSTORE_EXTRACT=off)"
+            } else {
+                "no extraction model (OPENROUTER_API_KEY, or MEMSTORE_EXTRACT)"
+            }
+        );
+    }
+    if let Some(ex) = extractor {
         let st = state.clone();
         let every = std::env::var("MEMSTORE_EXTRACT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
-        eprintln!("extracting facts with {}", ex.id());
+        eprintln!(
+            "extracting facts with {}{} for active goals{}",
+            ex.id(),
+            if ex.batched() {
+                " through OpenRouter's Batch API"
+            } else {
+                ""
+            },
+            if crate::extract::goal_blind() {
+                ", and goal-blind for the rest"
+            } else {
+                ""
+            }
+        );
         // The summariser may be a stronger model than the extractor (`MEMSTORE_AGGREGATE_MODEL`).
         let agg = match std::env::var("MEMSTORE_AGGREGATE_MODEL")
             .ok()
@@ -534,15 +560,23 @@ pub async fn serve_with(
             }
         });
     }
-    // Corpus-to-skill and AIP (`crate::compile`): each active goal's skills and their AIP graphs follow its
-    // sources as they come in, compiled once per episode.
+    // AIP (`crate::compile`), which subsumes corpus-to-skill: each active goal's skills and their AIP graphs
+    // follow its sources as they come in, compiled once per episode.
     if let Some(cx) = crate::extract::Extractor::compile_from_env()? {
         let st = state.clone();
         let every = std::env::var("MEMSTORE_COMPILE_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(60), Duration::from_secs);
-        eprintln!("compiling goals' skills and AIP graphs with {}", cx.model());
+        eprintln!(
+            "compiling goals' skills and AIP graphs with {}{}",
+            cx.model(),
+            if cx.batched() {
+                " through OpenRouter's Batch API"
+            } else {
+                ""
+            }
+        );
         tokio::spawn(async move {
             let mut wait = every;
             loop {

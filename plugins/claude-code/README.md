@@ -2,17 +2,17 @@
 
 This plugin connects Claude Code to memstore. Sessions are remembered as they go, and what the memory knows comes back into new sessions:
 
-- **Remembered as you go.** A session is remembered before it compacts, every five prompts, and when it ends. It is condensed to what was asked, what Claude said and the files it changed. Tool output and thinking are left out, and words that look like secrets are redacted. With extraction on (`MEMSTORE_EXTRACT`), the server turns it into facts. A session remembered again as it grows adds only what is new.
+- **Remembered as you go.** A session is remembered before it compacts, every five prompts, and when it ends. It is condensed to what was asked, what Claude said and the files it changed. Tool output and thinking are left out, and words that look like secrets are redacted. With goal-blind extraction on (`MEMSTORE_EXTRACT_GOAL_BLIND=1`), the server turns it into facts; a session is read by no goal, so memstore's default extracts nothing from it. A session remembered again as it grows adds only what is new.
 - **Recalled at the start.** When a session starts, the facts the memory holds about the repo are added to Claude's context. The first prompt adds the facts that best match it.
 - **Commands.** `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` says where the memory is and whether sessions are being remembered.
 - **Tools.** The memstore MCP server's tools are available to Claude: `search_memory`, `get_episode`, `query_memory`, `remember_memory` and `forget_memory`.
 
 ## Install
 
-You need the `memstore` binary on your `PATH`, because the hooks run `memstore hook <event>`. You also need a memstore server. On a laptop, run one with extraction on:
+You need the `memstore` binary on your `PATH`, because the hooks run `memstore hook <event>`. You also need a memstore server. On a laptop, run one with goal-blind extraction on (Claude Haiku 5.5 on OpenRouter, the default model):
 
 ```bash
-MEMSTORE_EXTRACT=anthropic ANTHROPIC_API_KEY=... memstore serve --local
+MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
 ```
 
 Then add this repository's marketplace and install the plugin from it:

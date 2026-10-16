@@ -179,6 +179,8 @@ async fn serve_api(
         )
         .env("MEMSTORE_EXTRACT_MODEL", model)
         .env("MEMSTORE_EXTRACT_SECS", "1")
+        // These notes are read by no goal: the goal-blind prompt is what's under test.
+        .env("MEMSTORE_EXTRACT_GOAL_BLIND", "1")
         .env("MEMSTORE_METRICS_PORT", metrics.to_string())
         .env_remove("MEMSTORE_EXTRACT_KEY")
         .env_remove("OPENAI_API_KEY")

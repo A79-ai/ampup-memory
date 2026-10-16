@@ -168,7 +168,8 @@ enum Cmd {
     /// status, reading the hook's JSON on stdin and talking to MEMSTORE_URL. Never fails the session: errors
     /// go to stderr and it exits 0
     Hook { event: String },
-    /// Read episodes no extractor run has read yet and commit the facts found (MEMSTORE_EXTRACT picks the model)
+    /// Read the episodes an active goal reads that it hasn't read yet, and commit the facts found; with
+    /// MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -390,8 +391,9 @@ enum GoalCmd {
         #[arg(long)]
         history: bool,
     },
-    /// Compile a goal's skills and their AIP graphs from the sources it hasn't yet (corpus-to-skill), on a
-    /// branch; `memstore serve` does this on its own as sources come in. Uses MEMSTORE_COMPILE (or MEMSTORE_EXTRACT)
+    /// Compile a goal's AIP procedures, skills and their step graphs (which subsumes corpus-to-skill), from the
+    /// sources it hasn't yet, on a branch; `memstore serve` does this on its own as sources come in. Uses
+    /// MEMSTORE_COMPILE (or MEMSTORE_EXTRACT; default OpenRouter, Claude Haiku 5.5)
     Compile {
         scope: String,
         id: String,
@@ -577,6 +579,10 @@ fn main() -> Result<()> {
         .block_on(Box::pin(run(cli.command, cli.direct)))
 }
 
+/// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
+const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
+MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-batch, openai, anthropic, bedrock, vertex or cortex)";
+
 /// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write, or
 /// with `show` a subject's current aggregates as the operator reads them.
 async fn aggregate(
@@ -597,11 +603,7 @@ async fn aggregate(
         }
         return Ok(());
     }
-    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "set MEMSTORE_EXTRACT (openai, openrouter, anthropic, bedrock, vertex or cortex)"
-        )
-    })?;
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let ex = match std::env::var("MEMSTORE_AGGREGATE_MODEL")
         .ok()
         .filter(|m| !m.is_empty())
@@ -639,13 +641,18 @@ async fn aggregate(
 
 /// `memstore extract`: one run, or with `dry_run` what a run would do.
 async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Result<()> {
-    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "set MEMSTORE_EXTRACT (openai, openrouter, anthropic, bedrock, vertex or cortex)"
-        )
-    })?;
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let scope = Scope::parse(scope)?;
     store.ensure_scope(&scope).await?;
+    if !memstore::extract::goal_blind()
+        && memstore::extract::goals::active(store, &scope)
+            .await?
+            .is_empty()
+    {
+        eprintln!(
+            "{scope} has no active goal on main, so nothing is extracted (MEMSTORE_EXTRACT_GOAL_BLIND=1 extracts without one)"
+        );
+    }
     let r = if dry_run {
         let (r, report) = memstore::extract::dry_run(store, &scope, &ex, limit).await?;
         for line in report {
@@ -1307,8 +1314,7 @@ async fn goal_backfill(
     max_episodes: usize,
     max_usd: Option<f64>,
 ) -> Result<()> {
-    let ex = memstore::extract::Extractor::from_env()?
-        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let price = match std::env::var("MEMSTORE_EXTRACT_PRICE") {
         Ok(p) if !p.trim().is_empty() => {
             let (i, o) = p.split_once(',').ok_or_else(|| {
@@ -1385,7 +1391,14 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             limit,
         } => {
             let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
-                anyhow::anyhow!("no compile model: set MEMSTORE_COMPILE (or MEMSTORE_EXTRACT): openai, openrouter, anthropic, bedrock, vertex or cortex")
+                anyhow::anyhow!(
+                    "no compile model: {}",
+                    NO_MODEL.replacen(
+                        "set MEMSTORE_EXTRACT (",
+                        "set MEMSTORE_COMPILE or MEMSTORE_EXTRACT (",
+                        1
+                    )
+                )
             })?;
             let scope_ = Scope::parse(&scope)?;
             let session = store.pin(&scope_, &branch).await?;

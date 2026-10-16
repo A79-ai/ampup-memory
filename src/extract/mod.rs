@@ -1,6 +1,10 @@
 //! Fact extraction inside the engine: an LLM reads committed episodes and the facts it finds are committed
 //! with a record of what it read ([`crate::Extraction`]), so every episode is read once per extractor.
 //!
+//! Memory is built for goals. By default only the episodes an active goal reads are extracted, each with
+//! what the goal asks for ([`goals`]). The goal-blind prompt below reads the episodes no active goal reads,
+//! and only with `MEMSTORE_EXTRACT_GOAL_BLIND=1` ([`goal_blind`]).
+//!
 //! The prompt and the grounding rule are the GCP ingest's (`deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
 //! text. A fact whose quote isn't in the text, or whose feature or value shares no word with it, is
@@ -24,13 +28,17 @@
 //! refuses is dropped on its own, so it can't hold up the rest of its batch.
 //!
 //! Configured from the environment:
-//! - `MEMSTORE_EXTRACT`: `openai` (any OpenAI-compatible chat API: OpenAI, vLLM, Ollama), `openrouter` or
-//!   `anthropic`. Unset: no extraction.
-//! - `MEMSTORE_EXTRACT_MODEL`: the model (defaults: `gpt-5-mini`, `google/gemini-2.5-flash`,
-//!   `claude-haiku-5-5`).
+//! - `MEMSTORE_EXTRACT`: `openrouter`, `openrouter-batch` (OpenRouter's Batch API, for experiments: half the
+//!   price, answers in minutes; [`batch`]), `openai` (any OpenAI-compatible chat API: OpenAI, vLLM, Ollama),
+//!   `anthropic`, `bedrock`, `vertex` or `cortex`, or `off`. Unset: OpenRouter, with `OPENROUTER_API_KEY`; with
+//!   no key, no extraction. OpenRouter runs any model, through the organization's own provider keys where its
+//!   account holds them (BYOK). An OpenRouter model named with its `:batch` suffix goes through the Batch API too.
+//! - `MEMSTORE_EXTRACT_MODEL`: the model (defaults: `anthropic/claude-haiku-5.5` on OpenRouter, `gpt-5-mini`,
+//!   `claude-haiku-5-5`, and the rest below).
 //! - `MEMSTORE_EXTRACT_URL`: the API's base URL (defaults to the vendor's).
 //! - `MEMSTORE_EXTRACT_KEY`: the API key; else `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`.
 //!   None is sent when there is none (a local server).
+//! - `MEMSTORE_EXTRACT_GOAL_BLIND=1`: also extract the episodes no active goal reads, with the prompt below.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -42,6 +50,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod batch;
 pub mod goals;
 
 use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
@@ -184,6 +193,8 @@ pub struct Extractor {
     url: String,
     auth: Auth,
     model: String,
+    /// Through OpenRouter's Batch API ([`batch`]) rather than one call at a time.
+    batch: bool,
     /// Tokens its replies reported using, shared by its clones (not by [`Extractor::with_model`]'s).
     usage: Arc<Usage>,
 }
@@ -226,24 +237,27 @@ impl Extractor {
         })
     }
 
-    /// The model that compiles goals' skills and AIP graphs (`crate::compile`): `MEMSTORE_COMPILE` and its
-    /// `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's
-    /// (`MEMSTORE_EXTRACT…`). `MEMSTORE_COMPILE=off` turns compiling off; with neither set there is none.
+    /// The model that compiles goals' AIP procedures, skills and their step graphs (`crate::compile`):
+    /// `MEMSTORE_COMPILE` and its `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the
+    /// extractor's (`MEMSTORE_EXTRACT…`), then to the same default. `MEMSTORE_COMPILE=off` turns compiling off.
     pub fn compile_from_env() -> Result<Option<Self>> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        if var("MEMSTORE_COMPILE").is_some_and(|v| v.eq_ignore_ascii_case("off")) {
-            return Ok(None);
-        }
         Self::from_vars("MEMSTORE_COMPILE", |k| {
             var(k).or_else(|| var(&k.replacen("MEMSTORE_COMPILE", "MEMSTORE_EXTRACT", 1)))
         })
     }
 
     /// The model `prefix` (`MEMSTORE_EXTRACT`, `MEMSTORE_COMPILE`) and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
-    /// and `_KEY_FILE` name.
+    /// and `_KEY_FILE` name. Unset, OpenRouter (Claude Haiku 5.5, or any model `_MODEL` names) when there is
+    /// an OpenRouter key; `off`, none.
     fn from_vars(prefix: &str, var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
-        let Some(choice) = var(prefix) else {
-            return Ok(None);
+        let own_key =
+            var(&format!("{prefix}_KEY")).is_some() || var(&format!("{prefix}_KEY_FILE")).is_some();
+        let choice = match var(prefix) {
+            Some(c) if c.eq_ignore_ascii_case("off") => return Ok(None),
+            Some(c) => c,
+            None if own_key || var("OPENROUTER_API_KEY").is_some() => "openrouter".into(),
+            None => return Ok(None),
         };
         let region = var(&format!("{prefix}_REGION"));
         let (api, url, model, auth) = match choice.to_ascii_lowercase().as_str() {
@@ -253,10 +267,10 @@ impl Extractor {
                 "gpt-5-mini",
                 Auth::Key(var("OPENAI_API_KEY")),
             ),
-            "openrouter" => (
+            "openrouter" | "openrouter-batch" => (
                 Api::OpenAi,
                 "https://openrouter.ai/api/v1".to_string(),
-                "google/gemini-2.5-flash",
+                "anthropic/claude-haiku-5.5",
                 Auth::Key(var("OPENROUTER_API_KEY")),
             ),
             "anthropic" => (
@@ -311,7 +325,7 @@ impl Extractor {
                 )
             }
             other => bail!(
-                "{prefix} is openai, openrouter, anthropic, bedrock, vertex or cortex, not {other}"
+                "{prefix} is openrouter, openrouter-batch, openai, anthropic, bedrock, vertex, cortex or off, not {other}"
             ),
         };
         // `<prefix>_KEY`, else a file `<prefix>_KEY_FILE` names (a mounted secret), else the vendor's.
@@ -325,6 +339,13 @@ impl Extractor {
             Some(k) => Auth::Key(Some(k)),
             None => auth,
         };
+        let model = var(&format!("{prefix}_MODEL")).unwrap_or_else(|| model.into());
+        // OpenRouter names a model's batch endpoint `<model>:batch`; a batch is submitted under the model's own name.
+        let openrouter = choice.to_ascii_lowercase().starts_with("openrouter");
+        let (model, batch) = match model.strip_suffix(":batch") {
+            Some(m) if openrouter => (m.to_string(), true),
+            _ => (model, choice.eq_ignore_ascii_case("openrouter-batch")),
+        };
         Ok(Some(Self {
             api,
             url: var(&format!("{prefix}_URL"))
@@ -332,13 +353,30 @@ impl Extractor {
                 .trim_end_matches('/')
                 .to_string(),
             auth,
-            model: var(&format!("{prefix}_MODEL")).unwrap_or_else(|| model.into()),
+            model,
+            batch,
             usage: Arc::default(),
         }))
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Whether requests go through OpenRouter's Batch API.
+    pub fn batched(&self) -> bool {
+        self.batch
+    }
+
+    /// How many requests to have in flight: `n` one call at a time; on the Batch API all of them, so that a run's
+    /// requests go out in as few batches as its limits allow.
+    pub(crate) fn parallel(&self, n: usize) -> usize {
+        if self.batch { usize::MAX } else { n }
+    }
+
+    /// How many episodes to read before committing: `n` one call at a time; on the Batch API, a run's worth.
+    pub(crate) fn chunk(&self, n: usize) -> usize {
+        if self.batch { 5_000 } else { n }
     }
 
     /// Tokens its replies have reported so far.
@@ -406,16 +444,34 @@ impl Extractor {
                 (format!("{}/model/{}/converse", self.url, self.model), body)
             }
         };
-        let mut req = HTTP
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body.to_string());
         let key = match &self.auth {
             Auth::Key(k) => k.clone(),
             // A token-fetch failure is the API being unreachable for now, not the episode's fault.
             Auth::Google => Some(google_token().await?),
         };
-        if let Some(k) = &key {
+        let v = if self.batch {
+            let mut body = body;
+            body["max_tokens"] = json!(max_tokens);
+            batch::ask(&self.url, key.as_deref(), &self.model, body).await?
+        } else {
+            self.send(&url, &body, key.as_deref()).await?
+        };
+        self.reply_text(&url, &v)
+    }
+
+    /// One synchronous call: the reply's JSON.
+    async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<Value> {
+        let mut req = HTTP
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        // OpenRouter attributes the spend on a shared key to the app that names itself.
+        if url.starts_with("https://openrouter.ai/") {
+            req = req
+                .header("X-Title", "memstore")
+                .header("HTTP-Referer", "https://github.com/A79-ai/ampup-memory");
+        }
+        if let Some(k) = key {
             req = match self.api {
                 Api::OpenAi | Api::Bedrock => req.bearer_auth(k),
                 Api::Anthropic => req
@@ -438,8 +494,12 @@ impl Extractor {
                 Refused(msg).into()
             });
         }
-        let v: Value = serde_json::from_str(&text)
-            .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?;
+        Ok(serde_json::from_str(&text)
+            .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?)
+    }
+
+    /// The text of a reply, counting what it cost.
+    fn reply_text(&self, url: &str, v: &Value) -> Result<String> {
         // What the reply cost, as the API counted it: what a model run costs, and later its credits.
         let (read, wrote) = match self.api {
             Api::OpenAi => (
@@ -454,15 +514,28 @@ impl Extractor {
         MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
         // And this extractor's own count, for what one run (a backfill) spends.
         self.usage.add(read, wrote);
-        let content = match self.api {
-            Api::OpenAi => &v["choices"][0]["message"]["content"],
-            Api::Anthropic => &v["content"][0]["text"],
-            Api::Bedrock => &v["output"]["message"]["content"][0]["text"],
+        // A reply may open with blocks that aren't its answer (a Claude 5 model's thinking): the text is the
+        // text blocks', in order.
+        let blocks = match self.api {
+            Api::OpenAi => {
+                return v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(String::from)
+                    .ok_or_else(|| Refused(format!("{url}: no text in the model's reply")).into());
+            }
+            Api::Anthropic => &v["content"],
+            Api::Bedrock => &v["output"]["message"]["content"],
         };
-        content
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| Refused(format!("{url}: no text in the model's reply")).into())
+        let text: String = blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        if text.is_empty() {
+            return Err(Refused(format!("{url}: no text in the model's reply")).into());
+        }
+        Ok(text)
     }
 
     /// The grounded facts in one episode: each cites it, holds from when it happened, and carries its quote.
@@ -835,13 +908,19 @@ impl Run {
     }
 }
 
+/// Whether the episodes no active goal reads are extracted too, with the goal-blind prompt
+/// (`MEMSTORE_EXTRACT_GOAL_BLIND=1`). By default memory is built for goals, and only theirs are read.
+pub fn goal_blind() -> bool {
+    std::env::var("MEMSTORE_EXTRACT_GOAL_BLIND").is_ok_and(|v| v == "1")
+}
+
 /// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
-/// first those an active goal reads, with the goal ([`goals`]), then the rest as before.
+/// those an active goal reads, with the goal ([`goals`]), then, with [`goal_blind`], the rest.
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
     let active = goals::active(store, scope).await?;
     let mut done = goals::run(store, scope, ex, &active, limit, None).await?;
     let rest = limit.saturating_sub(done.episodes + done.failed);
-    if rest > 0 {
+    if rest > 0 && goal_blind() {
         done.add(&run_with(store, scope, ex, rest, &active, None).await?);
     }
     Ok(done)
@@ -860,7 +939,7 @@ pub async fn dry_run(
     let active = goals::active(store, scope).await?;
     let mut r = goals::run(store, scope, ex, &active, limit, Some(&mut report)).await?;
     let rest = limit.saturating_sub(r.episodes + r.failed);
-    if rest > 0 {
+    if rest > 0 && goal_blind() {
         r.add(&run_with(store, scope, ex, rest, &active, Some(&mut report)).await?);
     }
     Ok((r, report))
@@ -892,7 +971,7 @@ async fn run_with(
     let mut done = Run::default();
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
-        let want = (limit - done.episodes - done.failed).min(50);
+        let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
         let (todo, unreadable) = store
             .to_extract_where(scope, &id, want + tried.len(), keep)
             .await?;
@@ -923,7 +1002,7 @@ async fn run_with(
                 let r = ex.found(schema, &ep).await;
                 (ep, r)
             })
-            .buffer_unordered(PARALLEL)
+            .buffer_unordered(ex.parallel(PARALLEL))
             .collect()
             .await;
         let try_failed = |episode_id: String| Extraction {
@@ -984,7 +1063,7 @@ async fn run_with(
                     let r = ex.reconcile(store, scope, &ep, facts, refused, known).await;
                     (ep, r)
                 })
-                .buffer_unordered(PARALLEL)
+                .buffer_unordered(ex.parallel(PARALLEL))
                 .collect()
                 .await;
             let (mut facts, mut read, mut closures) = (vec![], vec![], vec![]);

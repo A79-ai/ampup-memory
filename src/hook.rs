@@ -3,8 +3,8 @@
 //!
 //! - `session-end` (PreCompact, SessionEnd) and `stop` (Stop, every [`EVERY`] prompts): the session so far, condensed to what was asked, what Claude
 //!   said and the files it changed, with secret-looking words redacted, is remembered with `POST /remember`
-//!   under the source `claude-code:<repo>:<session id>`. With extraction on, `serve` turns it into facts; a
-//!   session remembered again as it grows adds only what is new (reconcile on write).
+//!   under the source `claude-code:<repo>:<session id>`. With goal-blind extraction on, `serve` turns it into
+//!   facts; a session remembered again as it grows adds only what is new (reconcile on write).
 //! - `session-start` (SessionStart): what the memory holds about the repo is added to Claude's context.
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it are added.
 //! - `status`: where the memory is and whether it answers.
