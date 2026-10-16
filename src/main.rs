@@ -571,7 +571,8 @@ async fn aggregate(
     if show {
         let s = subject.ok_or_else(|| anyhow::anyhow!("--show needs --subject"))?;
         let operator = memstore::Principal::new("operator", &["*"]);
-        for r in memstore::aggregate::current(store, &scope, &operator, s).await? {
+        let session = store.pin(&scope, memstore::MAIN).await?;
+        for r in memstore::aggregate::current(&session, store, &operator, s).await? {
             println!("{}", serde_json::to_string(&r)?);
         }
         return Ok(());

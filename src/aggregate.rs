@@ -29,8 +29,8 @@ use crate::extract::Extractor;
 use crate::goal::{Aggregates, Stored};
 use crate::query::schema::Card;
 use crate::{
-    AGGREGATES, EPISODES, FACTS, Fact, Ledger, MAIN, OnConflict, Principal, Scope, Store, append,
-    decode_facts, now_micros, optional_strings, split_list, strings, timestamps, ts,
+    AGGREGATES, EPISODES, FACTS, Fact, Ledger, MAIN, OnConflict, Principal, Scope, Session, Store,
+    Vis, append, decode_facts, now_micros, optional_strings, split_list, strings, timestamps, ts,
 };
 
 /// Bumped when the summariser's prompt changes meaning: part of every aggregator's name.
@@ -134,12 +134,9 @@ impl Store {
     async fn aggregate_runs(
         &self,
         scope: &Scope,
+        vis: &Vis,
     ) -> Result<HashMap<(String, String), (i64, Vec<Row>)>> {
-        let ns = scope.namespace();
-        let (vis, rows) = tokio::try_join!(
-            self.visibility(scope, MAIN),
-            self.side_rows(&ns, AGGREGATES)
-        )?;
+        let rows = self.side_rows(&scope.namespace(), AGGREGATES).await?;
         // Rows of one run share a commit; the newest commit per (goal, subject) is current.
         let mut runs: HashMap<(String, String), RunsByCommit> = HashMap::new();
         for b in rows.iter() {
@@ -236,16 +233,16 @@ impl Store {
     }
 }
 
-/// What `who` may read of `subject`'s current aggregates: each goal's newest run, the rows whose every episode
-/// they may read.
+/// What `who` may read of `subject`'s current aggregates as `session` sees them (its branch, or the snapshot it is
+/// pinned to): each goal's newest run there, the rows whose every episode they may read.
 pub async fn current(
+    session: &Session,
     store: &Store,
-    scope: &Scope,
     who: &Principal,
     subject: &str,
 ) -> Result<Vec<Row>> {
-    let vis = store.visibility(scope, MAIN).await?;
-    let runs = store.aggregate_runs(scope).await?;
+    let vis = session.vis();
+    let runs = store.aggregate_runs(session.scope(), vis).await?;
     let mut out: Vec<Row> = runs
         .into_iter()
         .filter(|((_, s), _)| s == subject)
@@ -540,7 +537,9 @@ pub async fn run(
         return Ok(done);
     }
     let view = store.aggregation_view(scope).await?;
-    let runs = store.aggregate_runs(scope).await?;
+    let runs = store
+        .aggregate_runs(scope, &*store.visibility(scope, MAIN).await?)
+        .await?;
     let schema = store.schema(scope, MAIN).await?;
     let catalogs: Vec<_> = crate::episode_types::all()
         .iter()
