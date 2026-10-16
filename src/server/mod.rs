@@ -2153,6 +2153,13 @@ async fn handle(
             json!({"error": "POST {episode_id} to /forget"}),
         ));
     }
+    let close_route = !internal && path == "/close";
+    if close_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {fact_id, reason, when?, acl?} to /close"}),
+        ));
+    }
     if ingest && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -2176,6 +2183,7 @@ async fn handle(
         && !browse
         && !retract_route
         && !forget_route
+        && !close_route
         && !goals_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
@@ -2597,7 +2605,7 @@ async fn handle(
             },
         );
     }
-    if remember_route || forget_route {
+    if remember_route || forget_route || close_route {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
@@ -2628,10 +2636,42 @@ async fn handle(
                 (&org, i),
                 &key,
                 &scope.to_string(),
-                if forget_route { "/forget" } else { "/remember" },
+                match (forget_route, close_route) {
+                    (true, _) => "/forget",
+                    (_, true) => "/close",
+                    _ => "/remember",
+                },
                 true,
             );
             count_key_use(&state, &via, &org).await;
+        }
+        if close_route {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let store = state.store.read().unwrap().clone();
+            return Ok(match writes {
+                Writes::Scope => match close(&state, &store, &scope, &who, &args).await {
+                    Ok((fact, ep)) => {
+                        reply(StatusCode::OK, json!({"closed": fact, "episode_id": ep}))
+                    }
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) if m.0.starts_with("no fact") => {
+                            reply(StatusCode::NOT_FOUND, json!({"error": m.0}))
+                        }
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("close failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "close failed"}),
+                            )
+                        }
+                    },
+                },
+                _ => reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory is written through a queue: nothing to close here"}),
+                ),
+            });
         }
         if forget_route {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -3998,6 +4038,19 @@ async fn mcp(
                         "episode_id": {"type": "string"},
                     }, "required": ["episode_id"]},
                 }));
+                tools.as_array_mut().unwrap().push(json!({
+                    "name": "close_memory",
+                    "description": "End a fact that stopped being true (an owner left, a decision was reversed), by \
+                        the fact_id search_memory shows, with the reason as evidence. The fact keeps its history \
+                        (as_of still shows it); it ends for those who may read the reason. `when` (RFC 3339 or \
+                        YYYY-MM-DD) defaults to now; `acl` narrows who reads the reason to entries you hold.",
+                    "inputSchema": {"type": "object", "properties": {
+                        "fact_id": {"type": "string"},
+                        "reason": {"type": "string", "description": "Why it stopped being true"},
+                        "when": {"type": "string"},
+                        "acl": {"type": "array", "items": {"type": "string"}},
+                    }, "required": ["fact_id", "reason"]},
+                }));
             }
             ok(json!({"tools": tools}))
         }
@@ -4071,6 +4124,14 @@ async fn mcp(
                     who.user()
                 ))
                 .into()),
+                "close_memory" if !may_write => Err(ToolError(format!(
+                    "{} only reads: it is a reader key",
+                    who.user()
+                ))
+                .into()),
+                "close_memory" if writes == Writes::Scope => close(state, &store, scope, who, args)
+                    .await
+                    .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}")),
                 "forget_memory" if writes == Writes::Scope => {
                     let eid = args["episode_id"].as_str().unwrap_or_default();
                     forget(&store, scope, who, eid).await
@@ -4405,6 +4466,51 @@ pub(crate) const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 
 /// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
 /// that isn't theirs as for one that doesn't exist, so it says nothing of others' memories.
+/// `close_memory` and `/close`: end a fact the caller can see, with their reason as the closure's evidence,
+/// remembered as their own episode (signed like `remember_memory`, and readable by `acl`, default everyone
+/// who reads the scope). The fact ends for those who may read the reason. Answers (fact id, episode id).
+async fn close(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<(String, String)> {
+    let fact_id = args["fact_id"].as_str().unwrap_or_default().trim();
+    let reason = args["reason"].as_str().unwrap_or_default();
+    if fact_id.is_empty() || reason.trim().is_empty() {
+        return Err(ToolError("fact_id and reason are required".into()).into());
+    }
+    let end = match args["when"].as_str() {
+        Some(w) => query::schema::parse_instant(w).map_err(|e| ToolError(format!("when: {e}")))?,
+        None => crate::now_micros(),
+    };
+    let Some(fact) = store.fact_seen(scope, who, fact_id).await? else {
+        return Err(ToolError(format!("no fact {fact_id} you can read in {scope}")).into());
+    };
+    if end <= fact.valid_from {
+        return Err(ToolError(format!(
+            "a fact ends after it began: {fact_id} holds from {}",
+            fact.valid_from
+        ))
+        .into());
+    }
+    let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
+        Some(a) => remember_acl(&state.groups, who, Some(a))?,
+        None => vec!["*".to_string()],
+    };
+    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
+    let ep = crate::Episode::sourced(
+        &provenance(who, &format!("close:{fact_id}")),
+        reason.as_bytes(),
+        &entries,
+    );
+    store
+        .close_facts(scope, MAIN, who.user(), &[(fact_id, end, &ep)])
+        .await?;
+    Ok((fact_id.to_string(), ep.episode_id))
+}
+
 async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str) -> Result<String> {
     if episode_id.trim().is_empty() {
         return Err(ToolError("episode_id is required".into()).into());
