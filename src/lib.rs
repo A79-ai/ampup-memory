@@ -12,6 +12,7 @@ pub mod compile;
 pub mod deployment;
 pub mod episode_types;
 pub mod extract;
+pub mod feedback;
 pub mod goal;
 pub mod goal_stats;
 pub mod harness;
@@ -86,6 +87,7 @@ const RETRACTIONS: &str = "episode_retractions";
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 const AGGREGATES: &str = "aggregates";
 const QA_LOG: &str = "qa_log";
+const FEEDBACK: &str = "feedback";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
 /// committed row holds on every branch.
 const RETENTION: &str = "retention";
@@ -1483,6 +1485,7 @@ impl Store {
         self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
             .await?;
         self.ensure_table(&ns, QA_LOG, qa_log_schema()?).await?;
+        self.ensure_table(&ns, FEEDBACK, feedback_schema()?).await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
@@ -1492,6 +1495,7 @@ impl Store {
             absent.remove(&format!("{ns}.{RETENTION}"));
             absent.remove(&format!("{ns}.{AGGREGATES}"));
             absent.remove(&format!("{ns}.{QA_LOG}"));
+            absent.remove(&format!("{ns}.{FEEDBACK}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -5107,6 +5111,20 @@ fn qa_log_schema() -> Result<Schema> {
         ("cited", true, PrimitiveType::String),
         ("episodes", true, PrimitiveType::String),
         ("asked_at", true, PrimitiveType::Timestamptz),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn feedback_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("fact_id", true, PrimitiveType::String),
+        ("giver", true, PrimitiveType::String),
+        // positive | negative | very_negative
+        ("signal", true, PrimitiveType::String),
+        ("reason", false, PrimitiveType::String),
+        // The episodes the fact comes from, comma-joined: erasing one erases the feedback.
+        ("episodes", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }
