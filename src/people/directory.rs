@@ -212,11 +212,15 @@ pub struct Forgotten {
     /// Answers they logged (`log_answer`): their questions.
     #[serde(default)]
     pub answers: usize,
+    /// Feedback they gave on facts (`feedback_memory`).
+    #[serde(default)]
+    pub feedback: usize,
 }
 
 impl Forgotten {
     pub fn add(&mut self, o: &Forgotten) {
         self.answers += o.answers;
+        self.feedback += o.feedback;
         self.episodes += o.episodes;
         self.facts += o.facts;
         self.quotes += o.quotes;

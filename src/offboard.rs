@@ -30,8 +30,8 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG,
-    QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings,
+    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, FEEDBACK, KEY_USAGE, LEDGER, Ledger, MAIN,
+    QA_LOG, QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings,
     read_files, strings, timestamps,
 };
 
@@ -426,6 +426,15 @@ impl Store {
                     .collect())
             })
             .await?;
+        // So is the feedback they gave.
+        let voted = self
+            .rewrite_table(ns, FEEDBACK, &mut |b| {
+                Ok(strings(b, "giver")
+                    .iter()
+                    .map(|g| Some(user_id(g) != user_id(user)))
+                    .collect())
+            })
+            .await?;
         let prefix = format!("{}:{}:", crate::server::REMEMBER_SOURCE, user_id(user));
         let authored = |source: &str| source.to_lowercase().starts_with(&prefix);
         let episodes = self.table(ns, EPISODES).await?;
@@ -445,6 +454,7 @@ impl Store {
         if theirs.is_empty() {
             return Ok(Forgotten {
                 answers: asked,
+                feedback: voted,
                 ..Default::default()
             });
         }
@@ -456,6 +466,7 @@ impl Store {
             .await?;
         out.episodes = theirs.len();
         out.answers += asked;
+        out.feedback += voted;
         Ok(out)
     }
 
@@ -575,6 +586,17 @@ impl Store {
                     .collect())
             })
             .await?;
+        // Feedback on a fact goes with the fact's episodes.
+        self.rewrite_table(ns, FEEDBACK, &mut |b| {
+            Ok(strings(b, "episodes")
+                .iter()
+                .map(|eps| {
+                    let mut of = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
+                    Some(!of.any(|e| gone.contains(e) || !stored.contains(e)))
+                })
+                .collect())
+        })
+        .await?;
         for id in gone {
             let path = body_path(&episodes, id);
             let io = episodes.file_io();
