@@ -175,7 +175,7 @@ async fn a_cancelled_commit_leader_strands_no_one() {
     };
     // A commit of facts alone, as an extraction run makes: no episode, so no cap lock to wait on first; it
     // joins the queue behind whichever write is leading.
-    let base = memstore::Episode::new("note", b"the base note", &["group:local"]);
+    let base = memstore::Episode::new("note:base", b"the base note", &["group:local"]);
     store
         .commit(
             &memstore::Scope::Org,
