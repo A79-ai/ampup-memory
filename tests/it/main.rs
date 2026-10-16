@@ -13,6 +13,7 @@ mod browse_flow;
 mod claude_code_plugin;
 mod clean_indexes;
 mod documents;
+mod episode_cap;
 mod extraction;
 mod gateway_and_keys;
 mod iap_flow;

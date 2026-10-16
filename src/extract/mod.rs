@@ -39,6 +39,8 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub mod goals;
+
 use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
 
 /// The kinds of fact extracted, as the GCP ingest names them.
@@ -167,6 +169,14 @@ pub struct Extractor {
 }
 
 impl Extractor {
+    /// The same API and credentials with another model (a stronger one to summarise, say).
+    pub fn with_model(&self, model: &str) -> Self {
+        Extractor {
+            model: model.to_string(),
+            ..self.clone()
+        }
+    }
+
     /// The extractor the environment configures, if any.
     pub fn from_env() -> Result<Option<Self>> {
         Self::from_vars("MEMSTORE_EXTRACT", |k| {
@@ -300,6 +310,11 @@ impl Extractor {
 
     /// The model's reply to one prompt.
     pub(crate) async fn complete(&self, prompt: &str) -> Result<String> {
+        self.complete_with(prompt, 16000).await
+    }
+
+    /// The model's reply to one prompt, in at most `max_tokens` (where the API takes a cap).
+    pub(crate) async fn complete_with(&self, prompt: &str, max_tokens: u32) -> Result<String> {
         let (url, body) = match self.api {
             Api::OpenAi => {
                 let mut body = json!({"model": self.model,
@@ -313,13 +328,13 @@ impl Extractor {
             }
             Api::Anthropic => (
                 format!("{}/messages", self.url),
-                json!({"model": self.model, "max_tokens": 16000, "temperature": 0,
+                json!({"model": self.model, "max_tokens": max_tokens, "temperature": 0,
                        "messages": [{"role": "user", "content": prompt}]}),
             ),
             Api::Bedrock => (
                 format!("{}/model/{}/converse", self.url, self.model),
                 json!({"messages": [{"role": "user", "content": [{"text": prompt}]}],
-                       "inferenceConfig": {"maxTokens": 16000, "temperature": 0}}),
+                       "inferenceConfig": {"maxTokens": max_tokens, "temperature": 0}}),
             ),
         };
         let mut req = HTTP
@@ -724,9 +739,29 @@ pub struct Run {
     pub closed: usize,
 }
 
-/// Read up to `limit` episodes of `scope` that `ex` hasn't, and commit what it finds, a batch at a time.
+impl Run {
+    /// Add another run's counts to this one.
+    pub fn add(&mut self, o: &Run) {
+        self.episodes += o.episodes;
+        self.facts += o.facts;
+        self.failed += o.failed;
+        self.unavailable += o.unavailable;
+        self.refused += o.refused;
+        self.repeats += o.repeats;
+        self.closed += o.closed;
+    }
+}
+
+/// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
+/// first those an active goal reads, with the goal ([`goals`]), then the rest as before.
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
-    run_with(store, scope, ex, limit, None).await
+    let active = goals::active(store, scope).await?;
+    let mut done = goals::run(store, scope, ex, &active, limit, None).await?;
+    let rest = limit.saturating_sub(done.episodes + done.failed);
+    if rest > 0 {
+        done.add(&run_with(store, scope, ex, rest, &active, None).await?);
+    }
+    Ok(done)
 }
 
 /// What a run would commit, without committing it: per episode, the facts it would add and the known facts
@@ -739,7 +774,12 @@ pub async fn dry_run(
     limit: usize,
 ) -> Result<(Run, Vec<Value>)> {
     let mut report = vec![];
-    let r = run_with(store, scope, ex, limit, Some(&mut report)).await?;
+    let active = goals::active(store, scope).await?;
+    let mut r = goals::run(store, scope, ex, &active, limit, Some(&mut report)).await?;
+    let rest = limit.saturating_sub(r.episodes + r.failed);
+    if rest > 0 {
+        r.add(&run_with(store, scope, ex, rest, &active, Some(&mut report)).await?);
+    }
     Ok((r, report))
 }
 
@@ -748,9 +788,14 @@ async fn run_with(
     scope: &Scope,
     ex: &Extractor,
     limit: usize,
+    active: &[crate::goal::Stored],
     mut dry: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
     let id = ex.id();
+    // Episodes an active goal reads are the goal's to extract.
+    // A goal's own document is a goal, not memory: nothing reads it for facts.
+    let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
+        &|e| !goals::claimed(active, e) && !e.source.starts_with("goal:");
     let actor = format!("extract:{id}");
     let schema = store.schema(scope, MAIN).await?;
     // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.
@@ -765,7 +810,9 @@ async fn run_with(
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
         let want = (limit - done.episodes - done.failed).min(50);
-        let (todo, unreadable) = store.to_extract(scope, &id, want + tried.len()).await?;
+        let (todo, unreadable) = store
+            .to_extract_where(scope, &id, want + tried.len(), keep)
+            .await?;
         let todo: Vec<Episode> = todo
             .into_iter()
             .filter(|e| !tried.contains(&e.episode_id))

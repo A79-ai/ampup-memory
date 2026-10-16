@@ -386,6 +386,9 @@ pub async fn serve_with(
     );
     let limiter = ratelimit::Limiter::configured(options.rate_limit, options.ingest_rate_limit)?;
     crate::telemetry::DeploymentId::from_env().context("MEMSTORE_DEPLOYMENT_ID")?;
+    if let Some(cap) = crate::workspace::deployment_cap()? {
+        eprintln!("memstore: capped at {cap} episodes (MEMSTORE_MAX_EPISODES)");
+    }
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
     let recorder = audit::Recorder::new();
@@ -450,6 +453,22 @@ pub async fn serve_with(
         }
     }
     tokio::spawn(flush_key_uses(state.clone()));
+    if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
+        let every = match std::env::var("MEMSTORE_TELEMETRY_INTERVAL_SECS") {
+            Ok(v) => Duration::from_secs(
+                v.parse::<u64>()
+                    .context("MEMSTORE_TELEMETRY_INTERVAL_SECS")?
+                    .max(5),
+            ),
+            Err(_) => Duration::from_secs(60),
+        };
+        eprintln!(
+            "telemetry: state every {}s to the control plane; a copy of each payload in {}",
+            every.as_secs(),
+            outbox.mirror().display()
+        );
+        tokio::spawn(export_telemetry(state.clone(), outbox, every));
+    }
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -463,6 +482,14 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!("extracting facts with {}", ex.id());
+        // The summariser may be a stronger model than the extractor (`MEMSTORE_AGGREGATE_MODEL`).
+        let agg = match std::env::var("MEMSTORE_AGGREGATE_MODEL")
+            .ok()
+            .filter(|m| !m.is_empty())
+        {
+            Some(m) => ex.with_model(&m),
+            None => ex.clone(),
+        };
         tokio::spawn(async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
             // each round, up to five minutes, rather than asking it about every episode every few seconds.
@@ -487,6 +514,15 @@ pub async fn serve_with(
                             down += r.unavailable;
                         }
                         Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
+                    }
+                    // Then what the goals' facts add up to, for subjects with a full batch or a long wait.
+                    match crate::aggregate::run(&store, &scope, &agg, false, None, None).await {
+                        Ok(r) if r.subjects + r.failed > 0 => eprintln!(
+                            "aggregated {scope}: {} subjects, {} rows, {} failed",
+                            r.subjects, r.rows, r.failed
+                        ),
+                        Ok(_) => {}
+                        Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
                     }
                 }
                 wait = if down > 0 && read == 0 {
@@ -2232,6 +2268,13 @@ async fn handle(
         ));
     }
     let goals_write = goals_route && req.method() == hyper::Method::POST;
+    let brief_route = !internal && path == "/brief";
+    if brief_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {subject} to /brief"}),
+        ));
+    }
     let facts_route = !internal && path == "/facts";
     if facts_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2279,6 +2322,7 @@ async fn handle(
         && !close_route
         && !facts_route
         && !goals_route
+        && !brief_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -2324,6 +2368,13 @@ async fn handle(
         };
         return Ok(match ingest_episodes(&state, &actor, &body).await {
             Ok(v) => reply(StatusCode::OK, v),
+            Err(ref e) if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() => {
+                // Not retried: a connector that resends gets the same answer until the cap moves.
+                reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": c.0, "cap_reached": true}),
+                )
+            }
             Err(e) => match e.downcast_ref::<BadRequest>() {
                 Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
                 None => {
@@ -2855,6 +2906,10 @@ async fn handle(
         };
         return Ok(match done {
             Ok(v) => reply(StatusCode::OK, v),
+            Err(ref e) if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() => reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": c.0, "cap_reached": true}),
+            ),
             Err(e) => match e.downcast_ref::<ToolError>() {
                 Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
                 None => {
@@ -2938,6 +2993,32 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if brief_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let subject = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v["subject"].as_str().map(String::from))
+            .filter(|s| s.contains(':') && !s.trim().is_empty());
+        let Some(subject) = subject else {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "POST {subject: \"deal:<id>\"} to /brief"}),
+            ));
+        };
+        return Ok(
+            match crate::brief::brief(&session, &store, &who, &subject).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => {
+                    eprintln!("brief failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "brief failed"}),
+                    )
+                }
+            },
+        );
     }
     if goals_route {
         let who = who.expect("public port");
@@ -3818,6 +3899,59 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// Send this server's state to its control plane: every `every`, and as soon as its conditions change.
+/// It runs apart from serving, which an unreachable control plane never touches: payloads wait in the
+/// spool, and sending backs off to once a minute until it answers again.
+async fn export_telemetry(state: Arc<State>, outbox: crate::telemetry::Outbox, every: Duration) {
+    use crate::telemetry::Payload;
+    let tick = Duration::from_secs(5).min(every);
+    let mut last: Option<(std::time::Instant, Vec<crate::telemetry::Condition>)> = None;
+    let mut retry_at = std::time::Instant::now();
+    let mut failing = false;
+    loop {
+        match telemetry_state(&state) {
+            Ok(e) => {
+                let Payload::State(s) = &e.payload;
+                let due = last
+                    .as_ref()
+                    .is_none_or(|(at, c)| at.elapsed() >= every || *c != s.conditions);
+                if due {
+                    let changed = last.as_ref().is_some_and(|(_, c)| *c != s.conditions);
+                    last = Some((std::time::Instant::now(), s.conditions.clone()));
+                    if let Err(err) = outbox.record(&e) {
+                        eprintln!("telemetry: not recorded: {err:#}");
+                    }
+                    // A change of health is sent now, not at the next retry.
+                    if changed {
+                        retry_at = std::time::Instant::now();
+                    }
+                }
+            }
+            Err(err) => eprintln!("telemetry: no state: {err:#}"),
+        }
+        if std::time::Instant::now() >= retry_at && outbox.pending().unwrap_or(0) > 0 {
+            match outbox.flush().await {
+                Ok(_) => {
+                    if failing {
+                        eprintln!("telemetry: the control plane answers again; spool sent");
+                    }
+                    failing = false;
+                }
+                Err(err) => {
+                    if !failing {
+                        eprintln!(
+                            "telemetry: can't reach the control plane ({err:#}); keeping payloads, retrying each minute"
+                        );
+                    }
+                    failing = true;
+                    retry_at = std::time::Instant::now() + Duration::from_secs(60);
+                }
+            }
+        }
+        tokio::time::sleep(tick).await;
+    }
+}
+
 /// The state payload this server would send its control plane now (`crate::telemetry`).
 fn telemetry_state(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, Condition, DeploymentId, Envelope, Payload, Platform};
@@ -4269,11 +4403,15 @@ async fn mcp(
             // A scope with no active goal lists the tools it always has.
             if may_read {
                 let store = state.store.read().unwrap().clone();
-                if crate::goal::list(session, &store, who, false)
+                let goals = crate::goal::list(session, &store, who, false)
                     .await
-                    .is_ok_and(|g| !g.is_empty())
-                {
+                    .unwrap_or_default();
+                if !goals.is_empty() {
                     tools.as_array_mut().unwrap().push(goals_tool());
+                }
+                // The brief, once a goal summarises its subjects.
+                if goals.iter().any(|g| g.goal.aggregates.is_some()) {
+                    tools.as_array_mut().unwrap().push(brief_tool());
                 }
             }
             // An ingest key calls nothing but remember_memory.
@@ -4387,6 +4525,16 @@ async fn mcp(
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
+                "get_brief" => {
+                    let subject = args["subject"].as_str().unwrap_or_default();
+                    if !subject.contains(':') {
+                        Err(ToolError("subject is an id such as deal:hs-1234567890".into()).into())
+                    } else {
+                        crate::brief::brief(session, &store, who, subject)
+                            .await
+                            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                    }
+                }
                 "goals" => {
                     let all = args["all"].as_bool().unwrap_or(false);
                     crate::goal::list(session, &store, who, all).await.map(|goals| {
@@ -4401,9 +4549,14 @@ async fn mcp(
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");
                     // Only messages written for the caller (bad arguments) are shown; the rest stay in the log.
-                    let msg = e
-                        .downcast_ref::<ToolError>()
-                        .map_or("tool failed".into(), |m| m.0.clone());
+                    let msg = match (
+                        e.downcast_ref::<ToolError>(),
+                        e.downcast_ref::<crate::workspace::CapReached>(),
+                    ) {
+                        (Some(m), _) => m.0.clone(),
+                        (None, Some(c)) => c.0.clone(),
+                        (None, None) => "tool failed".into(),
+                    };
                     ok(text(msg, true))
                 }
             }
@@ -4675,6 +4828,17 @@ async fn skills_text(
         "no skills compiled yet".into()
     } else {
         out.join("\n")
+    })
+}
+
+/// The `get_brief` tool, offered when an active goal summarises its subjects.
+fn brief_tool() -> Value {
+    json!({
+        "name": "get_brief",
+        "description": "Where a subject (a deal) stands, in one read: each element of the goal's methodology with             its score and the facts behind it, the gaps, the open and closed items (commitments, objections) with             what was said about them, and the subject's current facts, each citing the moment it comes from. Use             it first to prep a call or answer how a deal is going; search or query for anything it leaves out.",
+        "inputSchema": {"type": "object", "required": ["subject"], "properties": {
+            "subject": {"type": "string", "description": "The subject's id, such as deal:hs-1234567890"},
+        }},
     })
 }
 

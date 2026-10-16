@@ -3,10 +3,13 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+pub mod aggregate;
 pub mod audit;
 pub mod auth;
+pub mod brief;
 pub mod browse;
 pub mod compile;
+pub mod deployment;
 pub mod episode_types;
 pub mod extract;
 pub mod goal;
@@ -77,6 +80,9 @@ const EXTRACTIONS: &str = "extractions";
 /// its delete. A retracted episode is gone for every reader, on every branch and at every time, with the
 /// facts that cite it. The rows stay until a purge rewrites the tables.
 const RETRACTIONS: &str = "episode_retractions";
+/// What a goal's summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
+/// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
+const AGGREGATES: &str = "aggregates";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
 /// committed row holds on every branch.
 const RETENTION: &str = "retention";
@@ -1178,6 +1184,8 @@ struct PendingCommit {
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+    /// The deployment cap's write lock, released only once this commit has landed or failed.
+    _capped: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 #[derive(Default)]
@@ -1190,13 +1198,28 @@ struct Group {
 /// batch's callers get an error; anything still queued is committed by the next leader.
 // ponytail: commits queued behind a cancelled leader wait for the next commit on this store;
 // a dedicated committer task would remove that edge if callers get cancelled in practice.
-struct LeaderGuard<'a>(&'a Mutex<Group>);
+/// The group-commit leader's hold on the queue. Disarmed when the leader stops with the queue empty; a
+/// leader that is cancelled instead (its caller went away) drops whatever is still queued, so those writers
+/// hear the leader was cancelled at once rather than waiting for the next commit to lead, and any lock a
+/// queued commit holds (the deployment cap's) is released.
+struct LeaderGuard<'a> {
+    group: &'a Mutex<Group>,
+    armed: bool,
+}
 
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.0.lock() {
-            g.leading = false;
+        if !self.armed {
+            return;
         }
+        let orphans = match self.group.lock() {
+            Ok(mut g) => {
+                g.leading = false;
+                std::mem::take(&mut g.queue)
+            }
+            Err(_) => vec![],
+        };
+        drop(orphans);
     }
 }
 
@@ -1436,6 +1459,8 @@ impl Store {
             .await?;
         self.ensure_table(&ns, RETENTION, retention_schema()?)
             .await?;
+        self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
+            .await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
@@ -1443,6 +1468,7 @@ impl Store {
             absent.remove(&format!("{ns}.{EXTRACTIONS}"));
             absent.remove(&format!("{ns}.{RETRACTIONS}"));
             absent.remove(&format!("{ns}.{RETENTION}"));
+            absent.remove(&format!("{ns}.{AGGREGATES}"));
         }
         self.ensure_table(&ns, FACTS, facts_schema()?).await
     }
@@ -1920,6 +1946,33 @@ impl Store {
         extractor: &str,
         limit: usize,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
+        self.to_extract_where_on(scope, branch, extractor, limit, &|_| true)
+            .await
+    }
+
+    /// [`Store::to_extract`], of the episodes `keep` takes (judged on their source, time and subjects,
+    /// before any body is read): each extraction path picks its own episodes before the limit applies, so
+    /// one path never starves on episodes another owns.
+    pub async fn to_extract_where(
+        &self,
+        scope: &Scope,
+        extractor: &str,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
+        self.to_extract_where_on(scope, MAIN, extractor, limit, keep)
+            .await
+    }
+
+    /// [`Store::to_extract_where`] on `branch`.
+    pub async fn to_extract_where_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
         let ns = scope.namespace();
         let done = self.extracted_on(scope, branch, extractor).await?;
         let vis = self.visibility(scope, branch).await?;
@@ -1932,6 +1985,7 @@ impl Store {
                 strings(b, "source"),
             );
             let at = timestamps(b, "occurred_at");
+            let about = optional_strings(b, "about");
             let docs = optional_strings(b, "document");
             for i in 0..b.num_rows() {
                 if !vis.committed.contains(&commit[i])
@@ -1946,7 +2000,7 @@ impl Store {
                     source: source[i].clone(),
                     occurred_at: at[i].unwrap_or_default(),
                     acl,
-                    about: vec![],
+                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
                     index_text: true,
                     body: vec![],
                     recorded_at: None,
@@ -1954,7 +2008,7 @@ impl Store {
                 });
             }
         }
-        let mut todo: Vec<Episode> = todo.into_values().collect();
+        let mut todo: Vec<Episode> = todo.into_values().filter(|e| keep(e)).collect();
         todo.sort_by_key(|e| e.occurred_at);
         todo.truncate(limit);
         let table = snap.table.clone();
@@ -2000,6 +2054,12 @@ impl Store {
         closures: &[Closure],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        let _capped = match workspace::deployment_cap()? {
+            Some(_) if !episodes.is_empty() => {
+                Some(workspace::CAP_WRITES.clone().lock_owned().await)
+            }
+            _ => None,
+        };
         workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
             .iter()
@@ -2036,16 +2096,22 @@ impl Store {
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
                 done,
+                _capped,
             });
             !std::mem::replace(&mut g.leading, true)
         };
         if lead {
-            let _guard = LeaderGuard(&self.group);
+            let mut guard = LeaderGuard {
+                group: &self.group,
+                armed: true,
+            };
             loop {
                 let batch = {
                     let mut g = self.group.lock().unwrap();
                     if g.queue.is_empty() {
                         g.leading = false;
+                        // Stopped, not cancelled: a newer leader may already own the queue.
+                        guard.armed = false;
                         break;
                     }
                     std::mem::take(&mut g.queue)
@@ -4766,6 +4832,26 @@ fn retention_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
         ("body", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+fn aggregates_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("goal", true, PrimitiveType::String),
+        ("subject", true, PrimitiveType::String),
+        // item_status | element | flag
+        ("kind", true, PrimitiveType::String),
+        ("key", true, PrimitiveType::String),
+        ("value", true, PrimitiveType::String),
+        ("note", false, PrimitiveType::String),
+        // The fact ids it rests on, comma-joined.
+        ("cites", false, PrimitiveType::String),
+        // Every episode of the batch it was derived from: a reader must see them all to see the row.
+        ("episodes", true, PrimitiveType::String),
+        ("as_of", true, PrimitiveType::Timestamptz),
+        ("aggregator", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }

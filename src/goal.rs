@@ -57,6 +57,10 @@ pub struct Goal {
     pub sources: Sources,
     #[serde(default, skip_serializing_if = "Budget::is_empty")]
     pub budget: Budget,
+    /// How the goal's facts are summarised per subject (GM4): which predicates feed which elements of a
+    /// methodology, what statuses items take, when facts go stale. Status is derived here, never extracted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregates: Option<Aggregates>,
     /// Named fixed lookups (`review`: the queries a reviewer runs, how many facts and episodes each), served
     /// by default search (GM10); kept as written until then.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -116,6 +120,30 @@ impl Sources {
     pub fn is_empty(&self) -> bool {
         self == &Sources::default()
     }
+
+    /// Whether the goal reads this episode: its source starts with one of the prefixes, it is about an
+    /// entity of one of the types, and it occurred in the window (each check passes when unset). A goal's
+    /// own document is never one of its sources.
+    pub fn matches(&self, ep: &Episode) -> bool {
+        let micros = |t: &Option<String>| {
+            t.as_deref()
+                .and_then(parse_time)
+                .map(|t| t.timestamp_micros())
+        };
+        !ep.source.starts_with("goal:")
+            && (self.prefixes.is_empty()
+                || self
+                    .prefixes
+                    .iter()
+                    .any(|p| ep.source.starts_with(p.as_str())))
+            && (self.about.is_empty()
+                || ep.about.iter().any(|a| {
+                    a.split_once(':')
+                        .is_some_and(|(t, _)| self.about.iter().any(|x| x == t))
+                }))
+            && micros(&self.from).is_none_or(|t| ep.occurred_at >= t)
+            && micros(&self.to).is_none_or(|t| ep.occurred_at <= t)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +163,52 @@ pub struct Budget {
 impl Budget {
     pub fn is_empty(&self) -> bool {
         self == &Budget::default()
+    }
+}
+
+/// How a goal's facts are summarised, per subject, in batches (GM4, [`crate::aggregate`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Aggregates {
+    /// The entity type summarised per subject (`deal`): a batch is every fact of every episode about one.
+    pub subject: String,
+    /// Scored elements (`meddpicc.metrics`) and the predicates that feed each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub elements: BTreeMap<String, Vec<String>>,
+    /// Scale an element is scored on; default `none | identified | partial | confirmed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scale: Vec<String>,
+    /// Item types and the statuses each takes (`commitment`: `open`, `done`, `dropped`); the first is where
+    /// an item stays while nothing shows otherwise.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items: BTreeMap<String, Vec<String>>,
+    /// Days after which a fact of a predicate is stale (shown, flagged, never presented as current).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub freshness_days: BTreeMap<String, u32>,
+    /// Date predicates that are plans (`next_meeting`, `due`): flagged once their date has passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<String>,
+    /// Rules the summariser follows, in plain words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// New episodes about a subject before it is summarised again (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<u32>,
+    /// Longest a subject's new episodes wait for a batch, in minutes (default 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_minutes: Option<u32>,
+}
+
+impl Aggregates {
+    /// The element scale, or the default one.
+    pub fn scale(&self) -> Vec<String> {
+        if self.scale.is_empty() {
+            ["none", "identified", "partial", "confirmed"]
+                .map(String::from)
+                .to_vec()
+        } else {
+            self.scale.clone()
+        }
     }
 }
 
@@ -202,6 +276,32 @@ impl Goal {
             "goal {} needs a statement",
             self.id
         );
+        if let Some(a) = &self.aggregates {
+            ensure!(
+                !a.subject.trim().is_empty() && !a.subject.contains(':'),
+                "goal {}: aggregates.subject names an entity type, such as deal",
+                self.id
+            );
+            for (item, statuses) in &a.items {
+                ensure!(
+                    !statuses.is_empty(),
+                    "goal {}: aggregates.items.{item} lists no statuses",
+                    self.id
+                );
+            }
+            for (el, preds) in &a.elements {
+                ensure!(
+                    !el.trim().is_empty() && !preds.is_empty(),
+                    "goal {}: aggregates.elements.{el:?} needs predicates",
+                    self.id
+                );
+            }
+            ensure!(
+                a.every.is_none_or(|n| n > 0),
+                "goal {}: aggregates.every must be at least 1",
+                self.id
+            );
+        }
         for (end, t) in [("from", &self.sources.from), ("to", &self.sources.to)] {
             if let Some(t) = t {
                 ensure!(

@@ -51,6 +51,7 @@ rand = "0.8"
 parking_lot = "0.12"
 prometheus = { version = "0.14", default-features = false }
 schemars = { version = "1", features = ["chrono04"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 
 [dev-dependencies]
 # The catalog tests list the object store's files (the version iceberg-storage-opendal already builds).
