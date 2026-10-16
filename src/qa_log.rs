@@ -196,11 +196,15 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
         let (asked, at) = (timestamps(b, "asked_at"), timestamps(b, "recorded_at"));
         for i in 0..b.num_rows() {
             // An answer citing an episode retracted or erased since is gone with it, even one logged while
-            // the erasure ran (its rows are swept by the next erasure in the scope).
+            // the erasure ran (its rows are swept by the next erasure in the scope), as is one citing a
+            // retracted fact.
             if !vis.committed.contains(&commit[i])
                 || split_list(&episodes[i])
                     .iter()
                     .any(|e| vis.is_retracted(e) || !vis.acls.contains_key(e))
+                || split_list(&cited[i])
+                    .iter()
+                    .any(|f| vis.retracted_facts.contains(f))
             {
                 continue;
             }
