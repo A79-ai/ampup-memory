@@ -1193,8 +1193,8 @@ struct PendingCommit {
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
-    /// The deployment cap's write lock, released only once this commit has landed or failed.
-    _capped: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
+    capped: Option<workspace::CapReservation>,
 }
 
 #[derive(Default)]
@@ -2121,12 +2121,7 @@ impl Store {
         closures: &[Closure],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
-        let _capped = match workspace::deployment_cap()? {
-            Some(_) if !episodes.is_empty() => {
-                Some(workspace::CAP_WRITES.clone().lock_owned().await)
-            }
-            _ => None,
-        };
+        let capped = workspace::reserve(self, episodes.len()).await?;
         workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
             .iter()
@@ -2163,7 +2158,7 @@ impl Store {
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
                 done,
-                _capped,
+                capped,
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -2202,7 +2197,10 @@ impl Store {
                 .commit_batch(&batch, &ids)
                 .await
                 .map_err(|e| format!("{e:#}"));
-            for (p, id) in batch.into_iter().zip(ids) {
+            for (mut p, id) in batch.into_iter().zip(ids) {
+                if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
+                    r.landed();
+                }
                 let _ = p.done.send(result.clone().map(|_| id));
             }
         }
