@@ -457,15 +457,31 @@ async fn a_model_that_takes_no_temperature_still_reads_every_note() {
     )
     .await;
 
-    remember(port, "standup:2026-10-14", NOTE).await;
+    // Several notes in one round: read at once, so every call is sent a temperature before the first is
+    // refused, and each is asked again.
+    let notes = [
+        "Priya owns the billing export, from today.",
+        "Also: Omar owns the slack connector.",
+        "Separately, Priya owns the billing export dashboard too.",
+        "And Omar owns the slack connector's alerts.",
+    ];
+    for (i, n) in notes.iter().enumerate() {
+        remember(port, &format!("standup:2026-10-1{i}"), n).await;
+    }
     search_until(port, "billing export owner", "Priya").await;
+    search_until(port, "slack connector owner", "Omar").await;
+    let refused = model.lock().unwrap().temperature_refused;
+    assert!((1..=notes.len()).contains(&refused), "{refused}");
+    // Every note was read: none was left failed by a refusal another call had already seen.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(model.lock().unwrap().prompts.len(), notes.len());
+    // And none is sent a temperature again.
     remember(
         port,
-        "standup:2026-10-15",
-        "Also: Omar owns the slack connector.",
+        "standup:2026-10-20",
+        "Later: Omar owns the slack connector's runbook.",
     )
     .await;
-    search_until(port, "slack connector owner", "Omar").await;
-    // Refused once, then never sent again.
-    assert_eq!(model.lock().unwrap().temperature_refused, 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(model.lock().unwrap().temperature_refused, refused);
 }
