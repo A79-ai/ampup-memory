@@ -577,8 +577,11 @@ async fn aggregate(
         }
         return Ok(());
     }
-    let ex = memstore::extract::Extractor::from_env()?
-        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "set MEMSTORE_EXTRACT (openai, openrouter, anthropic, bedrock, vertex or cortex)"
+        )
+    })?;
     let ex = match std::env::var("MEMSTORE_AGGREGATE_MODEL")
         .ok()
         .filter(|m| !m.is_empty())
@@ -616,8 +619,11 @@ async fn aggregate(
 
 /// `memstore extract`: one run, or with `dry_run` what a run would do.
 async fn extract(store: &Store, scope: &str, limit: usize, dry_run: bool) -> Result<()> {
-    let ex = memstore::extract::Extractor::from_env()?
-        .ok_or_else(|| anyhow::anyhow!("set MEMSTORE_EXTRACT (openai, openrouter or anthropic)"))?;
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "set MEMSTORE_EXTRACT (openai, openrouter, anthropic, bedrock, vertex or cortex)"
+        )
+    })?;
     let scope = Scope::parse(scope)?;
     store.ensure_scope(&scope).await?;
     let r = if dry_run {
@@ -1316,7 +1322,7 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             limit,
         } => {
             let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
-                anyhow::anyhow!("no compile model: set MEMSTORE_COMPILE (or MEMSTORE_EXTRACT): openai, openrouter or anthropic")
+                anyhow::anyhow!("no compile model: set MEMSTORE_COMPILE (or MEMSTORE_EXTRACT): openai, openrouter, anthropic, bedrock, vertex or cortex")
             })?;
             let scope_ = Scope::parse(&scope)?;
             let session = store.pin(&scope_, &branch).await?;
