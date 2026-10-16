@@ -20,6 +20,7 @@ pub mod query;
 pub mod retention;
 pub mod search;
 pub mod server;
+pub mod telemetry;
 pub mod workspace;
 
 use people::directory;

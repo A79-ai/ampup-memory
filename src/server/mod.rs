@@ -385,6 +385,7 @@ pub async fn serve_with(
         "MEMSTORE_FN_PORT needs MEMSTORE_FN_SECRET (16+ chars)"
     );
     let limiter = ratelimit::Limiter::configured(options.rate_limit, options.ingest_rate_limit)?;
+    crate::telemetry::DeploymentId::from_env().context("MEMSTORE_DEPLOYMENT_ID")?;
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
     let recorder = audit::Recorder::new();
@@ -2173,6 +2174,27 @@ async fn handle(
             }
         });
     }
+    if !internal && path == "/telemetry" && req.method() == hyper::Method::GET {
+        let (_, token, _) = state.pick(req.headers());
+        return Ok(match require_admin(&state, token.as_deref()).await {
+            Ok(_) => match telemetry_state(&state) {
+                Ok(e) => reply(StatusCode::OK, json!({"would_send": [e]})),
+                Err(e) => reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": format!("{e:#}")}),
+                ),
+            },
+            Err(e) => {
+                eprintln!("telemetry refused: {e:#}");
+                let why = match token {
+                    None => audit::Reason::NoCredential,
+                    Some(_) => audit::Reason::of_401(&e.to_string()),
+                };
+                refused(None, "-", 401, why);
+                reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+            }
+        });
+    }
     let acl_roles = internal && path == "/acl_roles";
     let closure = !internal && path == "/closure";
     let acl_feed = !internal && path == "/acl";
@@ -3794,6 +3816,39 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
         .header("content-type", "text/plain; version=0.0.4")
         .body(Full::new(Bytes::from(state.metrics.render())))
         .unwrap()
+}
+
+/// The state payload this server would send its control plane now (`crate::telemetry`).
+fn telemetry_state(state: &State) -> Result<crate::telemetry::Envelope> {
+    use crate::telemetry::{CONTRACT, Condition, DeploymentId, Envelope, Payload, Platform};
+    let since = state.index_ok.lock().unwrap().unwrap_or(state.started);
+    let mut conditions = vec![];
+    if state
+        .store
+        .read()
+        .unwrap()
+        .directory_metrics()
+        .blocked
+        .get()
+        != 0
+    {
+        conditions.push(Condition::DirectoryBlocked);
+    }
+    Ok(Envelope {
+        contract: CONTRACT,
+        deployment: DeploymentId::from_env()?,
+        sent_at: chrono::Utc::now(),
+        payload: Payload::State(crate::telemetry::State {
+            engine_version: crate::telemetry::EngineVersion::this(),
+            directory_event_version: crate::people::directory::EVENT_VERSION,
+            platform: Platform::from_env(),
+            uptime_seconds: state.started.elapsed().as_secs(),
+            health: crate::telemetry::State::health_of(&conditions),
+            conditions,
+            index_lag_seconds: since.elapsed().as_secs(),
+            index_failures: state.metrics.index_failures.get(),
+        }),
+    })
 }
 
 /// Whose bucket a request comes out of, and which limit holds it: a service key's own (by its hash), a

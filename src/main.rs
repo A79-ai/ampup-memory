@@ -117,6 +117,9 @@ enum Cmd {
     /// The episode types (sales_call, slack_thread, email, crm_update, doc): their catalogs and how they cite
     #[command(subcommand)]
     EpisodeType(EpisodeTypeCmd),
+    /// What a deployment may send its control plane (the telemetry contract)
+    #[command(subcommand)]
+    Telemetry(TelemetryCmd),
     /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
     #[command(subcommand)]
     Goal(GoalCmd),
@@ -242,6 +245,14 @@ enum SchemaCmd {
     },
     /// Check a schema (a built-in name or a JSON file) without a catalog; prints its summary
     Check { schema: String },
+}
+
+#[derive(Subcommand)]
+enum TelemetryCmd {
+    /// The contract's JSON schema: every field a payload may hold
+    Schema,
+    /// Check payloads (JSON lines, `-` for stdin) against the contract: refuses any field it lacks
+    Check { file: String },
 }
 
 #[derive(clap::Args)]
@@ -601,6 +612,26 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::Telemetry(TelemetryCmd::Check { file }) => {
+            let text = if file == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(file)?
+            };
+            let n = memstore::telemetry::check(&text)?;
+            println!(
+                "{n} payloads hold to contract {}",
+                memstore::telemetry::CONTRACT
+            );
+            return Ok(());
+        }
+        Cmd::Telemetry(TelemetryCmd::Schema) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&memstore::telemetry::schema())?
+            );
+            return Ok(());
+        }
         Cmd::Schema(SchemaCmd::Check { schema }) => {
             println!(
                 "{}",
@@ -880,7 +911,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Dataset(_)
         | Cmd::Schema(SchemaCmd::List)
         | Cmd::Schema(SchemaCmd::Check { .. })
-        | Cmd::EpisodeType(_) => {
+        | Cmd::EpisodeType(_)
+        | Cmd::Telemetry(_) => {
             unreachable!("handled before the catalog")
         }
     }
