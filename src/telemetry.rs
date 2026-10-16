@@ -92,6 +92,12 @@ impl TryFrom<String> for DeploymentId {
     }
 }
 
+impl DeploymentId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<DeploymentId> for String {
     fn from(d: DeploymentId) -> String {
         d.0

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,8 +27,9 @@ pub const ID_HEADER: &str = "x-memstore-deployment";
 pub const TS_HEADER: &str = "x-memstore-timestamp";
 pub const SIG_HEADER: &str = "x-memstore-signature";
 
-/// How far a signed request's timestamp may be from the receiver's clock.
-pub const SKEW_SECS: i64 = 300;
+/// How old a signed request may be, and how far ahead of the receiver's clock.
+pub const MAX_AGE_SECS: u64 = 300;
+pub const MAX_AHEAD_SECS: i64 = 30;
 
 /// What a deployment keeps: where its control plane is, its id, and its private key.
 #[derive(Serialize, Deserialize)]
@@ -92,7 +93,7 @@ impl Credential {
         let ts = chrono::Utc::now().timestamp();
         let sig = self
             .key()?
-            .sign(signed_text(method, path, ts, body).as_bytes());
+            .sign(signed_text(&self.deployment, method, path, ts, body).as_bytes());
         Ok(vec![
             (ID_HEADER, String::from(self.deployment.clone())),
             (TS_HEADER, ts.to_string()),
@@ -108,7 +109,7 @@ impl Credential {
         body: &serde_json::Value,
     ) -> Result<(u16, serde_json::Value)> {
         let bytes = serde_json::to_vec(body)?;
-        let url = format!("{}{path}", self.control_plane.trim_end_matches('/'));
+        let url = format!("{}{path}", checked_url(&self.control_plane)?);
         let mut req = reqwest::Client::new()
             .request(method.parse()?, &url)
             .header("content-type", "application/json")
@@ -133,13 +134,60 @@ fn open_private(path: &Path) -> Result<std::fs::File> {
     Ok(o.open(path)?)
 }
 
-/// What a signature covers.
-fn signed_text(method: &str, path: &str, ts: i64, body: &[u8]) -> String {
-    format!("{method}\n{path}\n{ts}\n{}", hex(&Sha256::digest(body)))
+/// What a signature covers: the deployment it speaks for, so a request can't be replayed as another.
+fn signed_text(id: &DeploymentId, method: &str, path: &str, ts: i64, body: &[u8]) -> String {
+    format!(
+        "{}\n{method}\n{path}\n{ts}\n{}",
+        id.as_str(),
+        hex(&Sha256::digest(body))
+    )
 }
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// What a new key signs to prove it is held: enrolling with a token, or replacing a deployment's key.
+pub fn possession_text(what: &str, of: &str) -> String {
+    format!("memstore-{what}\n{of}")
+}
+
+/// A signature by `secret` (base64) over `text`, base64.
+pub fn sign_with(secret: &str, text: &str) -> Result<String> {
+    let bytes: [u8; 32] = B64
+        .decode(secret)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("a key is 32 bytes"))?;
+    Ok(B64.encode(
+        SigningKey::from_bytes(&bytes)
+            .sign(text.as_bytes())
+            .to_bytes(),
+    ))
+}
+
+/// Check that `public` (base64) signed `text` (`proof`, base64).
+pub fn check_possession(public: &str, text: &str, proof: &str) -> Result<()> {
+    let sig: [u8; 64] = B64
+        .decode(proof)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("a signature is 64 bytes"))?;
+    public_key(public)?
+        .verify_strict(text.as_bytes(), &ed25519_dalek::Signature::from_bytes(&sig))
+        .map_err(|_| anyhow::anyhow!("the new key's proof doesn't verify"))
+}
+
+/// A control-plane URL: https, or http to this machine only.
+fn checked_url(u: &str) -> Result<String> {
+    let url = url::Url::parse(u).with_context(|| format!("control plane URL {u}"))?;
+    let local = matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    );
+    anyhow::ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && local),
+        "the control plane must be https (http only to this machine): {u}"
+    );
+    Ok(u.trim_end_matches('/').into())
 }
 
 /// A fresh key pair: the private half to keep, the public half (base64) to send.
@@ -157,11 +205,15 @@ pub fn public_key(b64: &str) -> Result<VerifyingKey> {
         .decode(b64)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("a public key is 32 bytes"))?;
-    Ok(VerifyingKey::from_bytes(&bytes)?)
+    let k = VerifyingKey::from_bytes(&bytes)?;
+    anyhow::ensure!(!k.is_weak(), "a weak public key");
+    Ok(k)
 }
 
 /// Check a signed request's signature with `key` (base64), at `now` (unix seconds).
+#[allow(clippy::too_many_arguments)]
 pub fn verify(
+    id: &DeploymentId,
     key: &str,
     method: &str,
     path: &str,
@@ -172,16 +224,16 @@ pub fn verify(
 ) -> Result<()> {
     let ts: i64 = ts.parse().context("timestamp")?;
     anyhow::ensure!(
-        (now - ts).abs() <= SKEW_SECS,
-        "timestamp outside {SKEW_SECS}s"
+        ts <= now.saturating_add(MAX_AHEAD_SECS) && (ts >= now || now.abs_diff(ts) <= MAX_AGE_SECS),
+        "timestamp more than {MAX_AGE_SECS}s old or {MAX_AHEAD_SECS}s ahead"
     );
     let sig: [u8; 64] = B64
         .decode(sig)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("a signature is 64 bytes"))?;
     public_key(key)?
-        .verify(
-            signed_text(method, path, ts, body).as_bytes(),
+        .verify_strict(
+            signed_text(id, method, path, ts, body).as_bytes(),
             &ed25519_dalek::Signature::from_bytes(&sig),
         )
         .map_err(|_| anyhow::anyhow!("bad signature"))
@@ -194,11 +246,13 @@ pub async fn enroll(control_plane: &str, token: &str, out: &Path) -> Result<Cred
         "{} exists: this install is enrolled already (remove it to enroll again)",
         out.display()
     );
+    let control_plane = checked_url(control_plane)?;
     let (secret, public) = new_key();
-    let url = format!("{}/v1/enroll", control_plane.trim_end_matches('/'));
+    let proof = sign_with(&secret, &possession_text("enroll", token))?;
+    let url = format!("{control_plane}/v1/enroll");
     let resp = reqwest::Client::new()
         .post(&url)
-        .json(&serde_json::json!({"token": token, "public_key": public}))
+        .json(&serde_json::json!({"token": token, "public_key": public, "proof": proof}))
         .send()
         .await
         .with_context(|| url.clone())?;
@@ -213,7 +267,7 @@ pub async fn enroll(control_plane: &str, token: &str, out: &Path) -> Result<Cred
         .as_str()
         .context("no deployment in the answer")?;
     let c = Credential {
-        control_plane: control_plane.trim_end_matches('/').into(),
+        control_plane,
         deployment: DeploymentId::try_from(id.to_string())?,
         secret_key: secret,
     };
@@ -222,14 +276,29 @@ pub async fn enroll(control_plane: &str, token: &str, out: &Path) -> Result<Cred
 }
 
 /// `memstore deployment rotate`: a new key, registered with a request the old one signs.
+///
+/// The new key is written beside the credential (`.rotating`) before the control plane hears of it,
+/// so a crash after it accepts the key can't lose the only copy.
 pub async fn rotate(path: &Path) -> Result<()> {
+    let pending = path.with_extension("rotating");
+    anyhow::ensure!(
+        !pending.exists(),
+        "an earlier rotation stopped part way: {} holds its new key. If `memstore deployment whoami --credential {}` answers, move it over {}; otherwise remove it",
+        pending.display(),
+        pending.display(),
+        path.display()
+    );
     let mut c = Credential::load(path)?;
     let (secret, public) = new_key();
+    let proof = sign_with(&secret, &possession_text("rotate", c.deployment.as_str()))?;
+    let old = std::mem::replace(&mut c.secret_key, secret);
+    c.save(&pending)?;
+    c.secret_key = old;
     let (status, body) = c
         .call(
             "POST",
             "/v1/rotate",
-            &serde_json::json!({"public_key": public}),
+            &serde_json::json!({"public_key": public, "proof": proof}),
         )
         .await?;
     anyhow::ensure!(
@@ -237,6 +306,6 @@ pub async fn rotate(path: &Path) -> Result<()> {
         "rotate refused ({status}): {}",
         body["error"]
     );
-    c.secret_key = secret;
-    c.save(path)
+    std::fs::rename(&pending, path)?;
+    Ok(())
 }
