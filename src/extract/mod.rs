@@ -98,6 +98,22 @@ certain way. When unsure, answer new.
 /// model round than reporting news; past this its facts are kept as new and nothing more is ended.
 const MAX_CLOSURES: usize = 3;
 
+/// A Google access token, reused for 45 minutes (they last an hour): fetching one may run gcloud.
+async fn google_token() -> Result<String> {
+    static HELD: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+    if let Some((t, at)) = HELD.lock().unwrap().as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(45 * 60)
+    {
+        return Ok(t.clone());
+    }
+    let t = tokio::task::spawn_blocking(crate::platform::google_token)
+        .await?
+        .context("a Google access token for Vertex AI")?;
+    *HELD.lock().unwrap() = Some((t.clone(), std::time::Instant::now()));
+    Ok(t)
+}
+
 /// A failure on the episode itself (the model refused it, or answered without JSON text): retrying it
 /// costs a try. Anything else (no answer, 5xx, 408, 429) is the API being down, and costs none.
 #[derive(Debug)]
@@ -127,6 +143,18 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 enum Api {
     OpenAi,
     Anthropic,
+    /// Amazon Bedrock's Converse API.
+    Bedrock,
+}
+
+/// How a request proves who sends it.
+#[derive(Clone, Debug)]
+enum Auth {
+    /// A fixed key (none for a local server).
+    Key(Option<String>),
+    /// A Google access token, fetched as needed: gcloud's application default credentials, or the
+    /// metadata server on Cloud Run and GKE (`platform::google_token`).
+    Google,
 }
 
 /// A model behind an API, and the prompt it is given.
@@ -134,7 +162,7 @@ enum Api {
 pub struct Extractor {
     api: Api,
     url: String,
-    key: Option<String>,
+    auth: Auth,
     model: String,
 }
 
@@ -145,34 +173,86 @@ impl Extractor {
         let Some(choice) = var("MEMSTORE_EXTRACT") else {
             return Ok(None);
         };
-        let (api, url, model, key_var) = match choice.to_ascii_lowercase().as_str() {
+        let region = var("MEMSTORE_EXTRACT_REGION");
+        let (api, url, model, auth) = match choice.to_ascii_lowercase().as_str() {
             "openai" => (
                 Api::OpenAi,
-                "https://api.openai.com/v1",
+                "https://api.openai.com/v1".to_string(),
                 "gpt-5-mini",
-                "OPENAI_API_KEY",
+                Auth::Key(var("OPENAI_API_KEY")),
             ),
             "openrouter" => (
                 Api::OpenAi,
-                "https://openrouter.ai/api/v1",
+                "https://openrouter.ai/api/v1".to_string(),
                 "google/gemini-2.5-flash",
-                "OPENROUTER_API_KEY",
+                Auth::Key(var("OPENROUTER_API_KEY")),
             ),
             "anthropic" => (
                 Api::Anthropic,
-                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1".to_string(),
                 "claude-haiku-5-5",
-                "ANTHROPIC_API_KEY",
+                Auth::Key(var("ANTHROPIC_API_KEY")),
             ),
-            other => bail!("MEMSTORE_EXTRACT is openai, openrouter or anthropic, not {other}"),
+            // Converse with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), in `MEMSTORE_EXTRACT_REGION` or
+            // `AWS_REGION`.
+            "bedrock" => {
+                let region = region
+                    .or_else(|| var("AWS_REGION"))
+                    .unwrap_or_else(|| "us-east-1".into());
+                (
+                    Api::Bedrock,
+                    format!("https://bedrock-runtime.{region}.amazonaws.com"),
+                    "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                    Auth::Key(var("AWS_BEARER_TOKEN_BEDROCK")),
+                )
+            }
+            // Gemini on Vertex AI through its OpenAI-compatible endpoint, in `GCP_PROJECT`, with a Google
+            // access token; `MEMSTORE_EXTRACT_REGION` (default `global`) picks the location.
+            "vertex" => {
+                let project =
+                    var("GCP_PROJECT").context("MEMSTORE_EXTRACT=vertex needs GCP_PROJECT")?;
+                let location = region.unwrap_or_else(|| "global".into());
+                let host = match location.as_str() {
+                    "global" => "aiplatform.googleapis.com".to_string(),
+                    l => format!("{l}-aiplatform.googleapis.com"),
+                };
+                (
+                    Api::OpenAi,
+                    format!(
+                        "https://{host}/v1/projects/{project}/locations/{location}/endpoints/openapi"
+                    ),
+                    "google/gemini-2.5-flash",
+                    Auth::Google,
+                )
+            }
+            // Snowflake Cortex's OpenAI-compatible endpoint on `SNOWFLAKE_ACCOUNT`, with a programmatic
+            // access token (`SNOWFLAKE_PAT`).
+            "cortex" => {
+                let account = var("SNOWFLAKE_ACCOUNT")
+                    .context("MEMSTORE_EXTRACT=cortex needs SNOWFLAKE_ACCOUNT")?
+                    .to_ascii_lowercase();
+                (
+                    Api::OpenAi,
+                    format!("https://{account}.snowflakecomputing.com/api/v2/cortex/v1"),
+                    "claude-sonnet-4-5",
+                    Auth::Key(crate::platform::snowflake_pat()),
+                )
+            }
+            other => bail!(
+                "MEMSTORE_EXTRACT is openai, openrouter, anthropic, bedrock, vertex or cortex, not {other}"
+            ),
+        };
+        let auth = match var("MEMSTORE_EXTRACT_KEY") {
+            Some(k) => Auth::Key(Some(k)),
+            None => auth,
         };
         Ok(Some(Self {
             api,
             url: var("MEMSTORE_EXTRACT_URL")
-                .unwrap_or_else(|| url.into())
+                .unwrap_or(url)
                 .trim_end_matches('/')
                 .to_string(),
-            key: var("MEMSTORE_EXTRACT_KEY").or_else(|| var(key_var)),
+            auth,
             model: var("MEMSTORE_EXTRACT_MODEL").unwrap_or_else(|| model.into()),
         }))
     }
@@ -205,14 +285,24 @@ impl Extractor {
                 json!({"model": self.model, "max_tokens": 4096, "temperature": 0,
                        "messages": [{"role": "user", "content": prompt}]}),
             ),
+            Api::Bedrock => (
+                format!("{}/model/{}/converse", self.url, self.model),
+                json!({"messages": [{"role": "user", "content": [{"text": prompt}]}],
+                       "inferenceConfig": {"maxTokens": 4096, "temperature": 0}}),
+            ),
         };
         let mut req = HTTP
             .post(&url)
             .header("content-type", "application/json")
             .body(body.to_string());
-        if let Some(k) = &self.key {
+        let key = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            // A token-fetch failure is the API being unreachable for now, not the episode's fault.
+            Auth::Google => Some(google_token().await?),
+        };
+        if let Some(k) = &key {
             req = match self.api {
-                Api::OpenAi => req.bearer_auth(k),
+                Api::OpenAi | Api::Bedrock => req.bearer_auth(k),
                 Api::Anthropic => req
                     .header("x-api-key", k)
                     .header("anthropic-version", "2023-06-01"),
@@ -238,6 +328,7 @@ impl Extractor {
         let content = match self.api {
             Api::OpenAi => &v["choices"][0]["message"]["content"],
             Api::Anthropic => &v["content"][0]["text"],
+            Api::Bedrock => &v["output"]["message"]["content"][0]["text"],
         };
         content
             .as_str()
