@@ -2,7 +2,7 @@
   "mcpServers": {
     "memstore": {
       "type": "http",
-      "url": "${MEMSTORE_URL:-http://127.0.0.1:8080}/mcp",
+      "url": "${MEMSTORE_URL:-http://127.0.0.1:8080}/mcp?scope=${MEMSTORE_SCOPE:-}",
       "headers": { "Authorization": "Bearer ${MEMSTORE_TOKEN:-}" }
     }
   }

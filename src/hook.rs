@@ -11,7 +11,8 @@
 //!
 //! A hook never gets in the session's way: whatever fails is said on stderr and the hook exits 0 with no
 //! output. `MEMSTORE_URL` (default `http://127.0.0.1:8080`) and `MEMSTORE_TOKEN` (a bearer token, for a
-//! server with token auth) say where the memory is; `MEMSTORE_CAPTURE=off` stops sessions being remembered.
+//! server with token auth) say where the memory is, and `MEMSTORE_SCOPE=mine` keeps sessions in the caller's own
+//! memory rather than their team's; `MEMSTORE_CAPTURE=off` stops sessions being remembered.
 
 use std::io::Read;
 use std::path::Path;
@@ -32,6 +33,8 @@ const EVERY: usize = 5;
 pub struct Client {
     url: String,
     token: Option<String>,
+    /// `MEMSTORE_SCOPE` (`mine`: the caller's own memory), sent as `?scope=`.
+    scope: Option<String>,
     http: reqwest::Client,
 }
 
@@ -44,6 +47,7 @@ impl Client {
                 .trim_end_matches('/')
                 .to_string(),
             token: var("MEMSTORE_TOKEN"),
+            scope: var("MEMSTORE_SCOPE"),
             http: reqwest::Client::builder()
                 .timeout(timeout)
                 .build()
@@ -54,7 +58,10 @@ impl Client {
     async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         let mut req = self
             .http
-            .post(format!("{}{path}", self.url))
+            .post(match &self.scope {
+                Some(sc) => format!("{}{path}?scope={sc}", self.url),
+                None => format!("{}{path}", self.url),
+            })
             .header("content-type", "application/json")
             .body(body.to_string());
         if let Some(t) = &self.token {

@@ -2475,6 +2475,7 @@ async fn handle(
     // Which memory: the org or team the caller selected, if they belong to it; on the dev loop's server, any
     // scope a request names.
     let scope = match (&who, named_scope(&req_query)) {
+        (Some(w), Some(named)) if named == "mine" => mine_scope(&state, w, &via).await,
         (_, Some(named)) => any_scope(&state, &named).await,
         (None, None) => Ok(state.scope.clone()),
         (Some(w), None) => {
@@ -2991,6 +2992,32 @@ fn named_scope(query: &str) -> Option<String> {
                 .replace("%2f", "/")
         })
         .filter(|v| !v.is_empty())
+}
+
+/// `?scope=mine`: the caller's own memory, a user scope beside their org's and teams'. Only a person (or the
+/// one caller of a server that identifies no one) has one, named from a hash of their id, so no one can name
+/// another's; what is remembered there is readable by them alone.
+async fn mine_scope(state: &State, who: &Principal, via: &SignIn) -> Result<Scope> {
+    anyhow::ensure!(
+        via.person || state.fixed(),
+        "scope=mine is a person's own memory: {} is a key and has none",
+        who.user()
+    );
+    let scope = Scope::User(mine_id(who.user()));
+    if !state.served.lock().unwrap().contains(&scope) {
+        let store = state.store.read().unwrap().clone();
+        store.ensure_scope(&scope).await?;
+        state.served.lock().unwrap().insert(scope.clone());
+    }
+    Ok(scope)
+}
+
+/// The name of a person's own scope: `u` and the first 16 hex digits of the sha256 of their id, which is a
+/// valid scope name and keeps their email out of table names.
+fn mine_id(user: &str) -> String {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(crate::auth::norm_id(user).as_bytes());
+    format!("u{}", &crate::auth::hex(&h)[..16])
 }
 
 /// A scope a request named: only the dev loop's server ([`Options::any_scope`]) reads one other than its own,
@@ -4786,9 +4813,22 @@ async fn commit_remembered(
     args: &Value,
 ) -> Result<(String, String)> {
     let (source, body) = remember_args(args)?;
-    let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
-        Some(a) => remember_acl(&state.groups, who, Some(a))?,
-        None => vec!["*".to_string()],
+    let acl = match (scope, args["acl"].as_array().filter(|a| !a.is_empty())) {
+        // A person's own memory is theirs alone, whatever was asked. A server that identifies no one has one
+        // caller, the only one who reaches this scope.
+        (Scope::User(_), _) if crate::auth::is_acl_id(who.user()) => {
+            vec![format!("user:{}", who.user())]
+        }
+        (Scope::User(_), _) if state.fixed() => vec!["*".to_string()],
+        (Scope::User(_), _) => {
+            return Err(ToolError(format!(
+                "{} can't be named in an ACL, so it has no own memory here",
+                who.user()
+            ))
+            .into());
+        }
+        (_, Some(a)) => remember_acl(&state.groups, who, Some(a))?,
+        (_, None) => vec!["*".to_string()],
     };
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     // The id covers the source, and with it the author: the same text from someone else is another
@@ -4815,7 +4855,11 @@ fn writes_for(
     sel_org: Option<&str>,
     sel_team: Option<&str>,
 ) -> Writes {
-    if inbox_table().is_some() {
+    // A person's own scope (`?scope=mine`, the only way a person reaches a user scope but on the dev
+    // loop's server) takes their writes directly, whatever else this server writes to.
+    if matches!(scope, Scope::User(_)) && (via.person || state.fixed()) {
+        Writes::Scope
+    } else if inbox_table().is_some() {
         Writes::Inbox
     } else if state.writes_here
         || (through_directory(state, via, sel_org, sel_team)
