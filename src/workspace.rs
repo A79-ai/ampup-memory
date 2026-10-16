@@ -454,6 +454,10 @@ impl std::fmt::Display for CapReached {
 
 impl std::error::Error for CapReached {}
 
+/// Held from the cap check through the commit while a deployment cap is set, so writes racing each other
+/// can't each pass the check and together go past the cap. (One replica: a trial's engine has one.)
+pub(crate) static CAP_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The most episodes this deployment holds, across every org and team (`MEMSTORE_MAX_EPISODES`; unset:
 /// no cap). A trial deployment is capped at 1,000.
 pub fn deployment_cap() -> Result<Option<u64>> {
@@ -500,8 +504,12 @@ pub(crate) async fn check_write(
     {
         let have = store.deployment_episodes().await?;
         if have + episodes as u64 > cap {
+            // The count spans every org here: it stays in the log, not in what a caller of one org sees.
+            eprintln!(
+                "memstore: episode cap {cap} reached: {have} held, a write of {episodes} refused"
+            );
             return Err(CapReached(format!(
-                "this deployment is capped at {cap} episodes (MEMSTORE_MAX_EPISODES): it has {have}, and this write adds {episodes}. Reads still work; raise or remove the cap to write more"
+                "this deployment is capped at {cap} episodes (MEMSTORE_MAX_EPISODES) and has reached it. Reads still work; raise or remove the cap to write more"
             ))
             .into());
         }

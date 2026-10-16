@@ -91,23 +91,35 @@ async fn a_capped_deployment_refuses_writes_past_its_cap_and_still_answers() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    for i in 0..3 {
-        let (status, body) = remember(
-            port,
-            &format!("trial note {i}: the Acme renewal is owned by Priya"),
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
+    // From empty, six writes at once: exactly three land.
+    let burst: Vec<_> = (0..6)
+        .map(|i| {
+            tokio::spawn(async move {
+                remember(
+                    port,
+                    &format!("trial note {i}: the Acme renewal is owned by Priya"),
+                )
+                .await
+                .0
+            })
+        })
+        .collect();
+    let mut landed = 0;
+    for b in burst {
+        landed += (b.await.unwrap() == 200) as u32;
     }
+    assert_eq!(landed, 3, "a burst of writes overshot the cap");
     // Over the cap, over HTTP: a 403 that says what the cap is and what to do.
     let (status, body) = remember(port, "one note too many").await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["cap_reached"], true);
     let msg = body["error"].as_str().unwrap();
     assert!(
-        msg.contains("capped at 3 episodes") && msg.contains("it has 3"),
+        msg.contains("capped at 3 episodes") && msg.contains("reached"),
         "{msg}"
     );
+    // The count spans every org on the deployment: it stays out of what one caller sees.
+    assert!(!msg.contains("has 3"), "{msg}");
 
     // And over MCP: the agent is told the same, not "tool failed".
     let r = mcp(
