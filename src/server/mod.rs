@@ -3831,12 +3831,18 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
     let oidc = auth.oidc()?;
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let client_id = var("MEMSTORE_OIDC_CLI_CLIENT_ID").or_else(|| oidc.audiences.first().cloned());
-    Some(meta(
+    let mut m = meta(
         &oidc.issuer,
         client_id,
         var("MEMSTORE_OIDC_CLI_CLIENT_SECRET"),
         None,
-    ))
+    );
+    // For providers that only take registered redirect URIs (Auth0, Okta): the loopback port the CLI's
+    // client has registered, `http://127.0.0.1:<port>/callback`. Unset, the CLI takes any free port (RFC 8252).
+    if let Some(port) = var("MEMSTORE_OIDC_CLI_CALLBACK_PORT").and_then(|p| p.parse::<u16>().ok()) {
+        m["memstore_cli_callback_port"] = json!(port);
+    }
+    Some(m)
 }
 
 /// How a person signed in, for the audit log.

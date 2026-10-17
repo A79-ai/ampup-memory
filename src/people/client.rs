@@ -324,6 +324,9 @@ pub struct LoginOptions {
     pub no_browser: bool,
     /// Sign in for this org: through its own identity provider, if it has one.
     pub org: Option<String>,
+    /// The loopback port the provider redirects to; else `MEMSTORE_LOGIN_PORT`, the port the server names,
+    /// or any free one.
+    pub port: Option<u16>,
 }
 
 fn now() -> u64 {
@@ -386,6 +389,11 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
     );
     // Set when the server sends us to an org's own provider.
     let mut org_provider: Option<String> = None;
+    let mut port = opts.port.or_else(|| {
+        std::env::var("MEMSTORE_LOGIN_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+    });
     if issuer.is_none() || client_id.is_none() {
         let server = server.context(
             "no server to ask how to sign in: pass --server (or `memstore config set server <url>`), or --issuer and --client-id",
@@ -401,6 +409,11 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         .await
         .context("the server didn't say how to sign in; pass --issuer and --client-id")?;
         org_provider = meta["memstore_org"].as_str().map(String::from);
+        port = port.or_else(|| {
+            meta["memstore_cli_callback_port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+        });
         issuer = issuer.or_else(|| meta["authorization_servers"][0].as_str().map(String::from));
         client_id = client_id.or_else(|| meta["memstore_cli_client_id"].as_str().map(String::from));
         client_secret = client_secret.or_else(|| {
@@ -423,8 +436,15 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         .context("provider has no token_endpoint")?
         .to_string();
 
-    // A one-shot listener for the provider's redirect; loopback redirects take any port (RFC 8252).
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    // A one-shot listener for the provider's redirect. Loopback redirects take any port (RFC 8252), but
+    // providers that match registered URIs exactly need the one registered.
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", port.unwrap_or(0))).with_context(|| {
+            format!(
+                "can't listen on 127.0.0.1:{} for the sign-in redirect",
+                port.unwrap_or(0)
+            )
+        })?;
     let redirect = format!(
         "http://127.0.0.1:{}/callback",
         listener.local_addr()?.port()

@@ -404,6 +404,10 @@ pub enum AuthCmd {
         /// Print the sign-in URL instead of opening a browser
         #[arg(long)]
         no_browser: bool,
+        /// The loopback port the provider redirects to (http://127.0.0.1:<port>/callback), for providers that
+        /// only take registered redirect URIs; else MEMSTORE_LOGIN_PORT, the server's, or any free port
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Forget the sign-in for the context's server
     Logout,
@@ -1745,6 +1749,7 @@ async fn auth(to: &Target<'_>, a: &AuthCmd) -> Result<()> {
             client_id,
             client_secret,
             no_browser,
+            port,
         } => {
             let mut config = Config::load()?;
             if let Some(s) = server {
@@ -1764,6 +1769,7 @@ async fn auth(to: &Target<'_>, a: &AuthCmd) -> Result<()> {
                 client_secret: client_secret.clone(),
                 no_browser: *no_browser,
                 org: config.get("org"),
+                port: *port,
             };
             let creds = client::login(server.as_deref(), &opts).await?;
             println!("Signed in as {} ({})", creds.user, creds.issuer);
