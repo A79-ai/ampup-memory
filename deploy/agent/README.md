@@ -21,12 +21,101 @@ differ, the agent logs both fingerprints and acts on nothing more.
 A payload must also name this deployment and be at most 10 minutes old. A generation older than one the
 agent already acted on is never applied.
 
+## Image signatures
+
+The control plane's signature says which image to run; it doesn't make the image ours. Before the agent
+sets `<repository>:<tag>@<digest>`, it checks that the digest carries a cosign signature made by a key
+pinned in the agent. A control plane that is compromised can't make it run an image we didn't sign.
+
+Images are signed with cosign v2 in its classic format, with a Cloud KMS `EC_SIGN_P256_SHA256` key
+and no transparency log:
+
+```sh
+cosign sign --key gcpkms://projects/P/locations/L/keyRings/R/cryptoKeys/K/cryptoKeyVersions/1 \
+  --tlog-upload=false us-docker.pkg.dev/P/memstore/engine@sha256:<digest>
+```
+
+That writes a manifest tagged `sha256-<hex>.sig` beside the image. With `COSIGN_REPOSITORY` set when
+signing, the manifest goes to that repository instead, and the agent must be told the same
+repository with `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` (or `--signature-repository`). It defaults to
+the image repository. Staging signs with
+`COSIGN_REPOSITORY=us-central1-docker.pkg.dev/example-project/memstore-signatures/memstore`. The agent
+reads both repositories with the same registry auth, and the payload's
+`critical.identity.docker-reference` still names the image repository. Each of its layers is a JSON
+payload naming the image's digest, with its signature in the annotation
+`dev.cosignproject.cosign/signature`. The agent reads it over the OCI distribution API. The image
+counts as signed when at least one layer meets all of these:
+
+- the blob is the one its descriptor's digest names;
+- its signature (DER or raw) verifies with the pinned key;
+- its `critical.type` is `cosign container image signature`;
+- its `critical.image.docker-manifest-digest` is exactly the digest the control plane named;
+- its `critical.identity.docker-reference` is exactly `MEMSTORE_AGENT_IMAGE_REPOSITORY`. cosign v2
+  writes the image's repository there, with no tag or digest, even when you sign by tag or with
+  `COSIGN_REPOSITORY`. A signature made with `--sign-container-identity` names something else and is
+  refused.
+
+Give the agent the public key as a PEM file with `MEMSTORE_AGENT_COSIGN_KEY` (or `--cosign-key`). For
+a Cloud KMS key:
+
+```sh
+gcloud kms keys versions get-public-key 1 --key=K --keyring=R --location=L --project=P \
+  --output-file=cosign.pub
+```
+
+Staging's key, for example, is the Cloud KMS key
+(EC P-256):
+
+```
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8XUWb8g9SfW2ubRruKX6huWacoJm
+vLVdr1VQE3Sa5XkkDPq9pTCe6Aend0YkeOK4mYocGPqsCHk4uw9GvmkKTA==
+-----END PUBLIC KEY-----
+```
+
+The agent logs the key's fingerprint at start. What it reports when the check fails:
+
+| Code | What happened | Tried again? |
+|---|---|---|
+| `signature_missing` | The repository has no `.sig` for the digest | No, like a rollback: nothing was applied, and the phase is `failed` until a newer generation |
+| `signature_invalid` | There are signatures, but none is the pinned key's over a payload for this digest | No, the same |
+| `registry_unreachable` | The registry couldn't be read (down, or it refused the agent's credentials) | Yes, next round |
+| `signature_unverifiable` | No key is pinned | Each round, until a key is pinned; then it is checked and applied |
+
+With no key, the agent applies no upgrade, but actions still run. `--allow-unsigned-images`
+(`MEMSTORE_AGENT_ALLOW_UNSIGNED=1`) turns the check off when no key is pinned. It logs a warning at
+start and on every upgrade. It is for a registry you can't sign in yet, not for production.
+
+### Security notes
+
+- **Key scope.** The pinned key must sign only this repository's release images: no debug builds,
+  no other products, no other customers' images. The repository check above stops a signature made
+  for another repository from being used here. But any image the key signed in this repository, the
+  agent will run when the control plane names it.
+- **Earlier releases.** The agent has no minimum version, on purpose. Rolling back to an earlier
+  signed release is intended, and the control plane orders it with a newer generation of its signed
+  desired state. Generations only move forward: the agent never applies one older than one it acted
+  on, so an old desired state replayed can't take the engine back. A signature only says which
+  images may run. The control plane's signed generation says which one runs now.
+
+How the agent reads the registry (`MEMSTORE_AGENT_REGISTRY_AUTH`):
+
+| Value | How |
+|---|---|
+| `gcp-metadata` | Default for `*-docker.pkg.dev` and `gcr.io`. An access token from the GKE metadata server, sent as a bearer token, and as the password of the registry's token handshake if it asks for one. The agent's Kubernetes service account needs Workload Identity to a Google service account with `roles/artifactregistry.reader` on the signature repository |
+| `anonymous` | Default for any other registry. The registry's anonymous token handshake (`WWW-Authenticate: Bearer`), for a public repository |
+| `none` | No authorization |
+
 ## On Kubernetes
 
 [`k8s/agent.yaml`](k8s/agent.yaml) has a ServiceAccount and a Role that allow `get` and `patch` on the
 engine's one Deployment (`resourceNames`) and nothing else. It also has a small volume for the agent's
 state and a one-replica agent Deployment. Change the namespace, names, image and repository to yours,
 then `kubectl apply -f deploy/agent/k8s/agent.yaml`.
+
+The public key is a ConfigMap mounted at `/etc/memstore-cosign` (a public key isn't a secret). For
+`gcp-metadata`, annotate the ServiceAccount with the Google service account it acts as
+(`iam.gke.io/gcp-service-account`), and give that one `roles/artifactregistry.reader` on the repository the signatures are in.
 
 The agent runs as its own Deployment, not as a sidecar in the engine's pod. Upgrading the engine
 replaces the engine's pods, and with a rolling update the old and new pods run side by side, so a
@@ -46,16 +135,48 @@ agents never run at once.
 | `MEMSTORE_TELEMETRY_MIRROR` | The engine's telemetry mirror on a volume the agent shares. This lets `drain_spool` and `clear_spool` act |
 | `MEMSTORE_AGENT_POLL_SECONDS`, `_ROLLOUT_TIMEOUT_SECONDS`, `_HEALTH_TIMEOUT_SECONDS` | 30, 600, 120 |
 | `MEMSTORE_AGENT_TARGET` | `kubernetes`. `cloud-run` and `snowflake` are not built yet |
+| `MEMSTORE_AGENT_COSIGN_KEY` | A PEM P-256 public key: images must carry a cosign signature by it (see above) |
+| `MEMSTORE_AGENT_ALLOW_UNSIGNED` | `1`: with no key, apply images with no signature check (warned of) |
+| `MEMSTORE_AGENT_REGISTRY_AUTH` | `gcp-metadata`, `anonymous` or `none` (default by the registry's host) |
+| `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` | Where the `.sig` manifests are, when images were signed with `COSIGN_REPOSITORY` (default: the image repository) |
+
+### What the agent may change
+
+RBAC can't limit a `patch` to some fields: with `patch` on the engine's Deployment alone, an agent
+that was taken over could change anything in the engine's pod, such as its command, volumes or
+service account. So the manifest also has a ValidatingAdmissionPolicy and its binding with
+`validationActions: [Deny]`. The API server refuses any request from the agent's service account
+other than an update of the engine's Deployment itself that changes only these:
+
+- the `memstore` container's image, from your repository and pinned by digest;
+- its `MEMSTORE_FLAG_*` variables, with the literal value `0` or `1`;
+- the pod template's `kubectl.kubernetes.io/restartedAt` annotation.
+
+The policy names every field of DeploymentSpec, ObjectMeta, PodSpec and Container as of Kubernetes
+1.35, and requires each to be as it was. It can't loop over a typed object's fields: CEL's `all()`
+over one sees no fields, so it would pass anything. Change the namespace, the names and the
+repository in its image pattern to yours, as in the rest of the manifest. Three things to know:
+
+- When the cluster moves to a Kubernetes version that adds fields to those types, add them to the
+  policy. A field it doesn't name, the agent could change.
+- Pin the engine's first image by digest (`<repository>:<tag>@sha256:…`). A rollback patches the
+  previous image back in, and the policy refuses an image that isn't pinned by digest. A first image
+  pinned only by tag would leave a failed upgrade with no way back.
+- Guard `request.subResource` with `has()` in the policy. It is unset for a request on the Deployment
+  itself, so reading it without `has()` is an error, and with `failurePolicy: Fail` that error
+  refuses every patch.
 
 ## An upgrade
 
 1. Outside the customer's windows (UTC, Sunday is day 0, and a window may run past midnight or into
    Sunday), the agent reports `waiting_window` and does nothing.
-2. It reports `applying`. In one strategic merge patch it sets the engine container's image and its
+2. It checks the image's signature (see above). If the check fails, it applies nothing and reports
+   `failed` with the code.
+3. It reports `applying`. In one strategic merge patch it sets the engine container's image and its
    `MEMSTORE_FLAG_<NAME>=1|0` variables, and removes flag variables the generation no longer names.
-3. It waits until the rollout is complete: `observedGeneration` has caught up, and every wanted replica
+4. It waits until the rollout is complete: `observedGeneration` has caught up, and every wanted replica
    is updated and available, with no old one left. Then the engine must answer healthy.
-4. Then it reports `healthy`. If the rollout times out or stalls (`rollout_timeout`, `rollout_stalled`),
+5. Then it reports `healthy`. If the rollout times out or stalls (`rollout_timeout`, `rollout_stalled`),
    or the engine isn't healthy (`health_failed`), it patches the previous image and flags back and
    reports `rolled_back` with that code. It doesn't try that generation again; each round it says
    `rolled_back` again until a newer generation comes.

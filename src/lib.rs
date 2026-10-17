@@ -10,6 +10,7 @@ pub mod auth;
 pub mod brief;
 pub mod browse;
 pub mod compile;
+pub mod cosign;
 pub mod deployment;
 pub mod episode_types;
 pub mod extract;

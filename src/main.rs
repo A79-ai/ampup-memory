@@ -128,7 +128,7 @@ enum Cmd {
     Deployment(DeploymentCmd),
     /// The deployment agent: a process apart from the engine that applies the control plane's signed
     /// desired state (image, flags) to the engine's workload and runs its allowlisted actions
-    Agent(AgentArgs),
+    Agent(Box<AgentArgs>),
     /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
     #[command(subcommand)]
     Goal(GoalCmd),
@@ -432,6 +432,28 @@ struct AgentArgs {
         default_value_t = 120
     )]
     health_timeout_seconds: u64,
+    /// The PEM public key (P-256) an image's cosign signature must verify with before it is run
+    #[arg(long, env = "MEMSTORE_AGENT_COSIGN_KEY")]
+    cosign_key: Option<PathBuf>,
+    /// With no --cosign-key, run images with no signature check (warned of at start and each upgrade).
+    /// Without either, no upgrade is applied
+    #[arg(long, env = "MEMSTORE_AGENT_ALLOW_UNSIGNED", action = clap::ArgAction::SetTrue,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    allow_unsigned_images: bool,
+    /// How signatures are read from the registry: gcp-metadata, anonymous or none (default:
+    /// gcp-metadata for *-docker.pkg.dev and gcr.io, else anonymous)
+    #[arg(long, env = "MEMSTORE_AGENT_REGISTRY_AUTH")]
+    registry_auth: Option<String>,
+    /// The registry's API, instead of https://<the repository's host> (https, or http to this machine)
+    #[arg(long, env = "MEMSTORE_AGENT_REGISTRY_URL", hide = true)]
+    registry_url: Option<String>,
+    /// The GCE metadata server's host
+    #[arg(long, env = "GCE_METADATA_HOST", hide = true)]
+    metadata_host: Option<String>,
+    /// The repository the images' cosign signatures are in, when they were signed with
+    /// COSIGN_REPOSITORY (default: the image repository)
+    #[arg(long, env = "MEMSTORE_AGENT_SIGNATURE_REPOSITORY")]
+    signature_repository: Option<String>,
     /// One round, then exit
     #[arg(long)]
     once: bool,
@@ -1179,6 +1201,20 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 rollout_timeout: std::time::Duration::from_secs(a.rollout_timeout_seconds),
                 health_timeout: std::time::Duration::from_secs(a.health_timeout_seconds),
                 check_every: std::time::Duration::from_secs(5),
+                cosign_key: a
+                    .cosign_key
+                    .as_deref()
+                    .map(memstore::cosign::PublicKey::from_pem_file)
+                    .transpose()?,
+                allow_unsigned_images: a.allow_unsigned_images,
+                registry_auth: a
+                    .registry_auth
+                    .as_deref()
+                    .map(memstore::cosign::RegistryAuth::parse)
+                    .transpose()?,
+                registry_api: a.registry_url.clone(),
+                metadata_host: a.metadata_host.clone(),
+                signature_repository: a.signature_repository.clone(),
             };
             let mut agent = Agent::start(cfg, target).await?;
             if a.once {

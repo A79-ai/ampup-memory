@@ -54,11 +54,12 @@ parking_lot = "0.12"
 prometheus = { version = "0.14", default-features = false }
 schemars = { version = "1", features = ["chrono04"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+# The deployment agent checks cosign image signatures (ECDSA P-256); the tests also use its JWKs.
+p256 = { version = "0.13", features = ["jwk", "pem"] }
 
 [dev-dependencies]
 # The catalog tests list the object store's files (the version iceberg-storage-opendal already builds).
 opendal = { version = "0.57", default-features = false, features = ["services-s3"] }
-p256 = { version = "0.13", features = ["jwk", "pem"] }
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3.27.0"

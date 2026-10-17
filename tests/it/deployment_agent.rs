@@ -5,8 +5,15 @@
 //! those, the checks the agent rests on, on their own: the control plane's signature (kind, id, key,
 //! freshness), generations only going forward, upgrade windows across midnight and the week's end, and
 //! the action allowlist.
+//!
+//! An image runs only with a cosign signature by the pinned key for exactly its digest, read from a
+//! stand-in registry in this process too: on their own, a signature (DER or raw) for the digest
+//! verifies, and another key's, a payload for another digest or of another type, a blob that isn't the
+//! one its descriptor names, and no signature at all don't. Through the agent, a signed image is rolled
+//! out, an unsigned or forged one is never patched in and is reported failed once, and with no key
+//! pinned (and no opt-in) nothing is applied while actions still run.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +29,7 @@ use memstore::agent::{
     self, Action, Agent, Config, Desired, Kind, Signed, Window, in_window, parse_action,
     should_apply,
 };
+use memstore::cosign::{self, Refusal, Registry, RegistryAuth};
 use memstore::telemetry::DeploymentId;
 use serde_json::{Value, json};
 
@@ -451,6 +459,11 @@ fn kube_handler(k: Arc<Mutex<Kube>>) -> Arc<Handler> {
 struct Rig {
     plane: Arc<Mutex<Plane>>,
     kube: Arc<Mutex<Kube>>,
+    registry: Arc<Mutex<Reg>>,
+    /// The image signing key; its public half is pinned in the agent's settings.
+    cosign: p256::ecdsa::SigningKey,
+    cosign_pem: std::path::PathBuf,
+    registry_url: String,
     cfg: Config,
     kube_url: String,
     _dir: tempfile::TempDir,
@@ -482,6 +495,17 @@ async fn rig() -> Rig {
     }));
     let cp = serve(plane_handler(plane.clone())).await;
     let kube_url = serve(kube_handler(kube.clone())).await;
+    // Every image the control plane names in these tests is signed, unless a test takes it away.
+    let signing = cosign_key();
+    let registry = Arc::new(Mutex::new(Reg::default()));
+    publish(
+        &registry,
+        DIGEST,
+        vec![signed_layer(&signing, DIGEST, Encoding::Der)],
+    );
+    let registry_url = serve_raw(registry_handler(registry.clone())).await;
+    let cosign_pem = dir.path().join("cosign.pub");
+    std::fs::write(&cosign_pem, pem_of(&signing)).unwrap();
     let credential = dir.path().join("deployment.json");
     write_credential(
         &credential,
@@ -503,10 +527,20 @@ async fn rig() -> Rig {
         rollout_timeout: Duration::from_millis(800),
         health_timeout: Duration::from_millis(300),
         check_every: Duration::from_millis(50),
+        cosign_key: Some(cosign::PublicKey::from_pem(&pem_of(&signing)).unwrap()),
+        allow_unsigned_images: false,
+        registry_auth: Some(RegistryAuth::None),
+        registry_api: Some(registry_url.clone()),
+        metadata_host: None,
+        signature_repository: None,
     };
     Rig {
         plane,
         kube,
+        registry,
+        cosign: signing,
+        cosign_pem,
+        registry_url,
         cfg,
         kube_url,
         _dir: dir,
@@ -570,8 +604,14 @@ impl Rig {
                 "--health-url",
                 &self.cfg.health_url,
             ])
-            .env("MEMSTORE_AGENT_KUBE_API", &self.kube_url);
+            .env("MEMSTORE_AGENT_KUBE_API", &self.kube_url)
+            .env("MEMSTORE_AGENT_REGISTRY_URL", &self.registry_url)
+            .env("MEMSTORE_AGENT_REGISTRY_AUTH", "none");
         for k in [
+            "MEMSTORE_AGENT_COSIGN_KEY",
+            "MEMSTORE_AGENT_ALLOW_UNSIGNED",
+            "MEMSTORE_AGENT_SIGNATURE_REPOSITORY",
+            "GCE_METADATA_HOST",
             "MEMSTORE_CONTROL_PLANE_KEY",
             "MEMSTORE_AGENT_TOFU",
             "MEMSTORE_DEPLOYMENT_CREDENTIAL",
@@ -972,7 +1012,10 @@ async fn trusting_the_key_on_first_use_is_opted_into_pins_it_and_warns() {
         .agent_bin(
             &unpinned,
             "tofu.state.json",
-            &[("MEMSTORE_AGENT_TOFU", "1")],
+            &[
+                ("MEMSTORE_AGENT_TOFU", "1"),
+                ("MEMSTORE_AGENT_COSIGN_KEY", r.cosign_pem.to_str().unwrap()),
+            ],
         )
         .await;
     assert!(ok, "{err}");
@@ -992,4 +1035,621 @@ async fn trusting_the_key_on_first_use_is_opted_into_pins_it_and_warns() {
     // The kept key counts only while the opt-in stands.
     let (ok, err) = r.agent_bin(&unpinned, "tofu.state.json", &[]).await;
     assert!(!ok && err.contains("no control plane key"), "{err}");
+}
+
+// Image signatures: a stand-in registry, and signatures made here with a key made here.
+
+const REPO_PATH: &str = "acme/memstore/engine";
+const OTHER_DIGEST: &str =
+    "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+fn cosign_key() -> p256::ecdsa::SigningKey {
+    p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng)
+}
+
+fn pem_of(k: &p256::ecdsa::SigningKey) -> String {
+    use p256::pkcs8::EncodePublicKey;
+    k.verifying_key()
+        .to_public_key_pem(p256::pkcs8::LineEnding::LF)
+        .unwrap()
+}
+
+fn sha256(b: &[u8]) -> String {
+    use sha2::Digest;
+    let h: String = sha2::Sha256::digest(b)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{h}")
+}
+
+/// The simple signing payload cosign signs for `digest`.
+fn payload(digest: &str, kind: &str) -> Vec<u8> {
+    payload_for(REPO, digest, kind)
+}
+
+/// The payload cosign v2 writes for `repository@digest`: the repository alone as the reference.
+fn payload_for(repository: &str, digest: &str, kind: &str) -> Vec<u8> {
+    json!({
+        "critical": {
+            "identity": {"docker-reference": repository},
+            "image": {"docker-manifest-digest": digest},
+            "type": kind,
+        },
+        "optional": null,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    /// ASN.1 DER, as Cloud KMS and cosign write it.
+    Der,
+    /// The raw 64 bytes `r || s`.
+    Raw,
+}
+
+fn sign_blob(k: &p256::ecdsa::SigningKey, blob: &[u8], enc: Encoding) -> String {
+    let sig: p256::ecdsa::Signature = k.sign(blob);
+    match enc {
+        Encoding::Der => B64.encode(sig.to_der().as_bytes()),
+        Encoding::Raw => B64.encode(sig.to_bytes()),
+    }
+}
+
+/// One signature layer: the descriptor's digest, the blob the registry serves under it, the signature.
+struct Layer {
+    digest: String,
+    blob: Vec<u8>,
+    signature: String,
+}
+
+/// `key`'s signature of a container image signature payload for `digest`.
+fn signed_layer(key: &p256::ecdsa::SigningKey, digest: &str, enc: Encoding) -> Layer {
+    let blob = payload(digest, cosign::SIGNATURE_TYPE);
+    Layer {
+        digest: sha256(&blob),
+        signature: sign_blob(key, &blob, enc),
+        blob,
+    }
+}
+
+/// The registry: manifests by tag, blobs by digest, and what it was asked for.
+#[derive(Default)]
+struct Reg {
+    manifests: HashMap<String, Vec<u8>>,
+    blobs: HashMap<String, Vec<u8>>,
+    /// Requests to /v2/ must carry `Bearer <this>`; without it they get a challenge to /token, which
+    /// gives this token (to `Basic` with `token_password` as the password, when that is set).
+    token: Option<String>,
+    token_password: Option<String>,
+    /// What /computeMetadata/… gives as the access token.
+    metadata_token: Option<String>,
+    /// Paths asked for, in order.
+    asked: Vec<String>,
+    /// The repository it serves (default [`REPO_PATH`]).
+    path: Option<String>,
+}
+
+/// The `sha256-<hex>.sig` manifest for `image`, with these layers, in `reg`.
+fn publish(reg: &Arc<Mutex<Reg>>, image: &str, layers: Vec<Layer>) {
+    let mut r = reg.lock().unwrap();
+    let descriptors: Vec<Value> = layers
+        .iter()
+        .map(|l| {
+            json!({
+                "mediaType": "application/vnd.dev.cosign.simplesigning.v1+json",
+                "size": l.blob.len(),
+                "digest": l.digest,
+                "annotations": {cosign::SIGNATURE_ANNOTATION: l.signature},
+            })
+        })
+        .collect();
+    for l in layers {
+        r.blobs.insert(l.digest, l.blob);
+    }
+    let manifest = json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": 2,
+                   "digest": sha256(b"{}")},
+        "layers": descriptors,
+    });
+    let tag = format!("sha256-{}.sig", image.trim_start_matches("sha256:"));
+    r.manifests.insert(tag, manifest.to_string().into_bytes());
+}
+
+type RawHandler =
+    dyn Fn(&str, &str, &hyper::HeaderMap) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync;
+
+/// Like [`serve`], with the handler's own headers and bytes: path, query and headers in.
+async fn serve_raw(handler: Arc<RawHandler>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((conn, _)) = listener.accept().await else {
+                continue;
+            };
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let h = h.clone();
+                    async move {
+                        let (status, headers, body) = h(
+                            req.uri().path(),
+                            req.uri().query().unwrap_or(""),
+                            req.headers(),
+                        );
+                        let mut b = Response::builder().status(status);
+                        for (k, v) in headers {
+                            b = b.header(k, v);
+                        }
+                        Ok::<_, hyper::Error>(b.body(Full::new(Bytes::from(body))).unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    url
+}
+
+fn registry_handler(reg: Arc<Mutex<Reg>>) -> Arc<RawHandler> {
+    Arc::new(move |path, query, h| {
+        let mut r = reg.lock().unwrap();
+        r.asked.push(path.to_string());
+        let auth = h
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let host = h.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let json_ct = vec![("content-type".to_string(), "application/json".to_string())];
+        if path == "/computeMetadata/v1/instance/service-accounts/default/token" {
+            let flavored = h.get("metadata-flavor").and_then(|v| v.to_str().ok()) == Some("Google");
+            return match (&r.metadata_token, flavored) {
+                (Some(t), true) => (
+                    200,
+                    json_ct,
+                    json!({"access_token": t, "expires_in": 3599, "token_type": "Bearer"})
+                        .to_string()
+                        .into_bytes(),
+                ),
+                _ => (403, vec![], vec![]),
+            };
+        }
+        let repo = r.path.clone().unwrap_or_else(|| REPO_PATH.into());
+        if path == "/token" {
+            let want_scope = format!("scope=repository%3A{}%3Apull", repo.replace('/', "%2F"));
+            let basic_ok = match &r.token_password {
+                Some(p) => {
+                    auth == format!("Basic {}", B64.encode(format!("oauth2accesstoken:{p}")))
+                }
+                None => auth.is_empty(),
+            };
+            return match &r.token {
+                Some(t) if basic_ok && query.contains(&want_scope) => {
+                    (200, json_ct, json!({"token": t}).to_string().into_bytes())
+                }
+                _ => (401, vec![], vec![]),
+            };
+        }
+        if let Some(t) = &r.token
+            && auth != format!("Bearer {t}")
+        {
+            let challenge = format!(
+                "Bearer realm=\"http://{host}/token\",service=\"registry.test\",scope=\"repository:{repo}:pull\""
+            );
+            return (
+                401,
+                vec![("www-authenticate".into(), challenge)],
+                br#"{"errors":[{"code":"UNAUTHORIZED"}]}"#.to_vec(),
+            );
+        }
+        let Some(rest) = path.strip_prefix(&format!("/v2/{repo}/")) else {
+            return (404, vec![], vec![]);
+        };
+        let found = if let Some(tag) = rest.strip_prefix("manifests/") {
+            let accept = h.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if !accept.contains("application/vnd.oci.image.manifest.v1+json") {
+                return (406, vec![], vec![]);
+            }
+            r.manifests.get(tag).map(|m| {
+                (
+                    "application/vnd.oci.image.manifest.v1+json".to_string(),
+                    m.clone(),
+                )
+            })
+        } else if let Some(d) = rest.strip_prefix("blobs/") {
+            r.blobs
+                .get(d)
+                .map(|b| ("application/octet-stream".to_string(), b.clone()))
+        } else {
+            None
+        };
+        match found {
+            Some((ct, body)) => (200, vec![("content-type".into(), ct)], body),
+            None => (
+                404,
+                json_ct,
+                br#"{"errors":[{"code":"MANIFEST_UNKNOWN"}]}"#.to_vec(),
+            ),
+        }
+    })
+}
+
+/// A registry holding `layers` as the signatures of [`DIGEST`], and the verifier for it.
+async fn registry_with(layers: Vec<Layer>) -> (Arc<Mutex<Reg>>, Registry) {
+    let reg = Arc::new(Mutex::new(Reg::default()));
+    if !layers.is_empty() {
+        publish(&reg, DIGEST, layers);
+    }
+    let url = serve_raw(registry_handler(reg.clone())).await;
+    let r = Registry::new(REPO, Some(&url), Some(RegistryAuth::None), None).unwrap();
+    (reg, r)
+}
+
+fn public(k: &p256::ecdsa::SigningKey) -> cosign::PublicKey {
+    cosign::PublicKey::from_pem(&pem_of(k)).unwrap()
+}
+
+fn code(r: Result<(), Refusal>) -> &'static str {
+    match r {
+        Ok(()) => "verified",
+        Err(e) => e.code(),
+    }
+}
+
+#[tokio::test]
+async fn a_signature_by_the_pinned_key_for_the_digest_verifies_der_or_raw() {
+    let k = cosign_key();
+    for enc in [Encoding::Der, Encoding::Raw] {
+        let (reg, r) = registry_with(vec![signed_layer(&k, DIGEST, enc)]).await;
+        assert_eq!(code(r.verify(REPO, DIGEST, &public(&k)).await), "verified");
+        let asked = reg.lock().unwrap().asked.clone();
+        assert_eq!(
+            asked,
+            vec![
+                format!("/v2/{REPO_PATH}/manifests/sha256-{}.sig", &DIGEST[7..]),
+                format!(
+                    "/v2/{REPO_PATH}/blobs/{}",
+                    sha256(&payload(DIGEST, cosign::SIGNATURE_TYPE))
+                ),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_signature_by_another_key_is_invalid() {
+    let (_, r) = registry_with(vec![signed_layer(&cosign_key(), DIGEST, Encoding::Der)]).await;
+    assert_eq!(
+        code(r.verify(REPO, DIGEST, &public(&cosign_key())).await),
+        "signature_invalid"
+    );
+}
+
+#[tokio::test]
+async fn a_signed_payload_for_another_digest_is_invalid() {
+    let k = cosign_key();
+    // A genuine signature of another image, put up as this one's.
+    let (_, r) = registry_with(vec![signed_layer(&k, OTHER_DIGEST, Encoding::Der)]).await;
+    assert_eq!(
+        code(r.verify(REPO, DIGEST, &public(&k)).await),
+        "signature_invalid"
+    );
+}
+
+#[tokio::test]
+async fn a_signed_payload_of_another_type_is_invalid() {
+    let k = cosign_key();
+    let blob = payload(DIGEST, "cosign attestation");
+    let layer = Layer {
+        digest: sha256(&blob),
+        signature: sign_blob(&k, &blob, Encoding::Der),
+        blob,
+    };
+    let (_, r) = registry_with(vec![layer]).await;
+    assert_eq!(
+        code(r.verify(REPO, DIGEST, &public(&k)).await),
+        "signature_invalid"
+    );
+}
+
+#[tokio::test]
+async fn a_blob_that_isnt_the_one_its_descriptor_names_is_invalid() {
+    let k = cosign_key();
+    // The registry serves, under the signed layer's digest, another payload that is itself signed by
+    // the key: only the blob's digest gives it away.
+    let mut layer = signed_layer(&k, DIGEST, Encoding::Der);
+    let mut swapped = payload(DIGEST, cosign::SIGNATURE_TYPE);
+    swapped.extend_from_slice(b" ");
+    layer.signature = sign_blob(&k, &swapped, Encoding::Der);
+    layer.blob = swapped;
+    let (_, r) = registry_with(vec![layer]).await;
+    assert_eq!(
+        code(r.verify(REPO, DIGEST, &public(&k)).await),
+        "signature_invalid"
+    );
+}
+
+#[tokio::test]
+async fn no_signature_tag_is_missing_and_one_good_layer_among_bad_is_enough() {
+    let k = cosign_key();
+    let (_, r) = registry_with(vec![]).await;
+    assert_eq!(
+        code(r.verify(REPO, DIGEST, &public(&k)).await),
+        "signature_missing"
+    );
+    let (_, r) = registry_with(vec![
+        signed_layer(&cosign_key(), DIGEST, Encoding::Der),
+        signed_layer(&k, OTHER_DIGEST, Encoding::Raw),
+        signed_layer(&k, DIGEST, Encoding::Raw),
+    ])
+    .await;
+    assert_eq!(code(r.verify(REPO, DIGEST, &public(&k)).await), "verified");
+}
+
+#[tokio::test]
+async fn the_registry_is_read_with_a_metadata_token_or_the_anonymous_handshake() {
+    let k = cosign_key();
+    let (reg, _) = registry_with(vec![signed_layer(&k, DIGEST, Encoding::Der)]).await;
+    let url = serve_raw(registry_handler(reg.clone())).await;
+    let host = url.trim_start_matches("http://").to_string();
+    // A public registry: a pull token for the repository, asked for with no credentials.
+    reg.lock().unwrap().token = Some("registry-token-1".into());
+    let anon = Registry::new(REPO, Some(&url), Some(RegistryAuth::Anonymous), None).unwrap();
+    assert_eq!(
+        code(anon.verify(REPO, DIGEST, &public(&k)).await),
+        "verified"
+    );
+    // With no authorization the registry's refusal is the registry's, not the image's.
+    let none = Registry::new(REPO, Some(&url), Some(RegistryAuth::None), None).unwrap();
+    assert_eq!(
+        code(none.verify(REPO, DIGEST, &public(&k)).await),
+        "registry_unreachable"
+    );
+    // Artifact Registry: the metadata server's access token, as the handshake's password.
+    {
+        let mut r = reg.lock().unwrap();
+        r.metadata_token = Some("ya29.access".into());
+        r.token_password = Some("ya29.access".into());
+    }
+    let gcp = Registry::new(REPO, Some(&url), None, Some(host.clone())).unwrap();
+    assert_eq!(
+        gcp.auth(),
+        RegistryAuth::GcpMetadata,
+        "the default for *-docker.pkg.dev"
+    );
+    assert_eq!(
+        code(gcp.verify(REPO, DIGEST, &public(&k)).await),
+        "verified"
+    );
+    // Or as the bearer token itself, when the registry takes it.
+    reg.lock().unwrap().token = Some("ya29.access".into());
+    assert_eq!(
+        code(gcp.verify(REPO, DIGEST, &public(&k)).await),
+        "verified"
+    );
+    // No metadata server answering: unreachable, not invalid.
+    reg.lock().unwrap().metadata_token = None;
+    assert_eq!(
+        code(gcp.verify(REPO, DIGEST, &public(&k)).await),
+        "registry_unreachable"
+    );
+}
+
+#[test]
+fn the_registry_auth_defaults_by_host_and_a_key_must_be_a_p256_pem() {
+    assert_eq!(
+        RegistryAuth::default_for("us-docker.pkg.dev"),
+        RegistryAuth::GcpMetadata
+    );
+    assert_eq!(
+        RegistryAuth::default_for("gcr.io"),
+        RegistryAuth::GcpMetadata
+    );
+    assert_eq!(
+        RegistryAuth::default_for("ghcr.io"),
+        RegistryAuth::Anonymous
+    );
+    assert!(cosign::PublicKey::from_pem("not a key").is_err());
+    let rsa = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    use rsa::pkcs8::EncodePublicKey;
+    let rsa_pem = rsa
+        .to_public_key()
+        .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+        .unwrap();
+    assert!(cosign::PublicKey::from_pem(&rsa_pem).is_err());
+}
+
+fn sig_requests(r: &Rig) -> usize {
+    r.registry
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .filter(|p| p.ends_with(".sig"))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_signed_by_the_pinned_key_is_rolled_out() {
+    let r = rig().await;
+    r.plane.lock().unwrap().desired = desired(1, "1.2.0");
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.kube.lock().unwrap().images,
+        vec![format!("{REPO}:1.2.0@{DIGEST}")]
+    );
+    assert_eq!(sig_requests(&r), 1, "its signature was checked first");
+    assert_eq!(
+        r.phases(),
+        vec![phase(1, "applying", None), phase(1, "healthy", None)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsigned_image_is_never_patched_in_and_is_reported_missing_once() {
+    let r = rig().await;
+    r.registry.lock().unwrap().manifests.clear();
+    r.plane.lock().unwrap().desired = desired(3, "1.4.0");
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert!(r.kube.lock().unwrap().images.is_empty(), "no patch");
+    assert_eq!(
+        r.phases(),
+        vec![phase(3, "failed", Some("signature_missing"))]
+    );
+    assert_eq!(a.state().generation, 3, "kept like a rollback");
+    // Not tried again: the next round only says so again.
+    a.tick().await.unwrap();
+    assert_eq!(sig_requests(&r), 1);
+    assert!(r.kube.lock().unwrap().images.is_empty());
+    assert_eq!(
+        r.phases().last(),
+        Some(&phase(3, "failed", Some("signature_missing")))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_signature_is_never_patched_in_and_is_reported_invalid() {
+    let r = rig().await;
+    // Signed, but by a key that isn't the pinned one; and a genuine signature of another image.
+    publish(
+        &r.registry,
+        DIGEST,
+        vec![
+            signed_layer(&cosign_key(), DIGEST, Encoding::Der),
+            signed_layer(&r.cosign, OTHER_DIGEST, Encoding::Der),
+        ],
+    );
+    r.plane.lock().unwrap().desired = desired(6, "6.6.6");
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert!(r.kube.lock().unwrap().images.is_empty(), "no patch");
+    assert_eq!(
+        r.phases(),
+        vec![phase(6, "failed", Some("signature_invalid"))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_cosign_key_and_no_opt_in_nothing_is_applied_but_actions_run() {
+    let mut r = rig().await;
+    r.cfg.cosign_key = None;
+    let expires = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+    {
+        let mut p = r.plane.lock().unwrap();
+        p.desired = desired(2, "1.3.0");
+        p.actions = vec![
+            json!({"id": "act-00000000000000aa", "kind": "restart", "args": {}, "expires_at": expires}),
+        ];
+    }
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    a.tick().await.unwrap();
+    assert!(r.kube.lock().unwrap().images.is_empty(), "no patch");
+    assert_eq!(
+        r.phases(),
+        vec![
+            phase(2, "failed", Some("signature_unverifiable")),
+            phase(2, "failed", Some("signature_unverifiable")),
+        ],
+        "said each round"
+    );
+    assert_eq!(
+        a.state().generation,
+        0,
+        "not kept: a key pinned later applies it"
+    );
+    assert_eq!(r.kube.lock().unwrap().restarts, 1, "actions still run");
+
+    // The real binary, without a key: the same, and it says why at start.
+    let cred = r.credential("nokey.json", &r.signer_key());
+    let (ok, err) = r.agent_bin(&cred, "nokey.state.json", &[]).await;
+    assert!(ok, "{err}");
+    assert!(err.contains("no cosign key pinned"), "{err}");
+    assert!(r.kube.lock().unwrap().images.is_empty());
+
+    // Opted in to unsigned images: applied, with a warning at start and on the upgrade.
+    let (ok, err) = r
+        .agent_bin(
+            &cred,
+            "unsigned.state.json",
+            &[("MEMSTORE_AGENT_ALLOW_UNSIGNED", "1")],
+        )
+        .await;
+    assert!(ok, "{err}");
+    assert!(err.contains("WARNING: --allow-unsigned-images"), "{err}");
+    assert!(err.contains("WARNING: applying generation 2"), "{err}");
+    assert_eq!(
+        r.kube.lock().unwrap().images,
+        vec![format!("{REPO}:1.3.0@{DIGEST}")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signatures_kept_in_another_repository_are_read_from_there() {
+    let mut r = rig().await;
+    // Signed with COSIGN_REPOSITORY: the registry has the signatures under another path only.
+    r.registry.lock().unwrap().path = Some("acme/memstore-signatures/engine".into());
+    r.plane.lock().unwrap().desired = desired(1, "1.2.0");
+    // Looked for beside the image, they aren't there.
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert!(r.kube.lock().unwrap().images.is_empty());
+    assert_eq!(
+        r.phases(),
+        vec![phase(1, "failed", Some("signature_missing"))]
+    );
+    // With the signature repository named, from a fresh state: found there and rolled out.
+    r.cfg.signature_repository = Some("us-docker.pkg.dev/acme/memstore-signatures/engine".into());
+    r.cfg.state = r._dir.path().join("sigrepo.state.json");
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.kube.lock().unwrap().images,
+        vec![format!("{REPO}:1.2.0@{DIGEST}")]
+    );
+    assert!(
+        r.registry
+            .lock()
+            .unwrap()
+            .asked
+            .iter()
+            .any(|p| p.starts_with("/v2/acme/memstore-signatures/engine/manifests/sha256-")),
+        "the .sig was read from the signature repository"
+    );
+}
+
+#[tokio::test]
+async fn a_signature_for_the_same_digest_in_another_repository_is_invalid() {
+    let k = cosign_key();
+    // Signed by the pinned key for this very digest, but as another repository's image (the same
+    // key signing several repositories, or a reference with a tag or digest of its own).
+    for other in [
+        "us-docker.pkg.dev/acme/other/engine",
+        "us-docker.pkg.dev/acme/memstore/engine:1.2.0",
+        "us-docker.pkg.dev/acme/memstore/engine-debug",
+        "us-docker.pkg.dev/acme/memstore",
+    ] {
+        let blob = payload_for(other, DIGEST, cosign::SIGNATURE_TYPE);
+        let layer = Layer {
+            digest: sha256(&blob),
+            signature: sign_blob(&k, &blob, Encoding::Der),
+            blob,
+        };
+        let (_, r) = registry_with(vec![layer]).await;
+        assert_eq!(
+            code(r.verify(REPO, DIGEST, &public(&k)).await),
+            "signature_invalid",
+            "{other}"
+        );
+    }
 }

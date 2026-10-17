@@ -12,6 +12,10 @@
 //! setting (the control plane names a tag and a digest only), the target is one named Deployment's one
 //! container, and an action is one of six kinds with typed arguments. What it reports back is a phase or
 //! an outcome, a code and counts from closed sets, never text.
+//!
+//! Nor does the control plane's signature alone let an image run: before the agent sets
+//! `<repository>:<tag>@<digest>`, that digest must carry a cosign signature by a key pinned in the agent
+//! ([`crate::cosign`]), so a control plane that is compromised can't run an image we didn't build.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +30,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::cosign::{self, Refusal, Registry, RegistryAuth};
 use crate::deployment::{self, Credential};
 use crate::telemetry::{DeploymentId, Outbox};
 
@@ -801,6 +806,23 @@ pub struct Config {
     pub health_timeout: Duration,
     /// How often a rollout and the engine's health are looked at while waiting.
     pub check_every: Duration,
+    /// The key an image's cosign signature must verify with (`MEMSTORE_AGENT_COSIGN_KEY`). Without one,
+    /// no upgrade is applied, unless [`Config::allow_unsigned_images`].
+    pub cosign_key: Option<cosign::PublicKey>,
+    /// Apply images with no signature check when no key is pinned (`MEMSTORE_AGENT_ALLOW_UNSIGNED=1`).
+    /// Warned of at start and on each upgrade.
+    pub allow_unsigned_images: bool,
+    /// How the registry is read for signatures (`MEMSTORE_AGENT_REGISTRY_AUTH`; default by its host).
+    pub registry_auth: Option<RegistryAuth>,
+    /// The registry's API at another address than `https://<host>` (tests, a mirror of the same
+    /// repository).
+    pub registry_api: Option<String>,
+    /// The GCE metadata server (`GCE_METADATA_HOST`; default `metadata.google.internal`).
+    pub metadata_host: Option<String>,
+    /// Where the `sha256-<hex>.sig` signatures are, when cosign kept them apart from the images
+    /// (`COSIGN_REPOSITORY` when signing; `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` here). Default: the image
+    /// repository.
+    pub signature_repository: Option<String>,
 }
 
 impl Config {
@@ -816,6 +838,8 @@ pub struct Agent {
     cfg: Config,
     target: Box<dyn Target>,
     key: VerifyingKey,
+    /// Where the engine's images and their signatures are.
+    registry: Registry,
     state: AgentState,
     http: reqwest::Client,
     /// From the last desired state that verified; no action runs before one says so.
@@ -924,8 +948,35 @@ impl Agent {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .build()?;
+        let signatures = cfg
+            .signature_repository
+            .as_deref()
+            .unwrap_or(&cfg.image_repository);
+        check_repository(signatures)?;
+        let registry = Registry::new(
+            signatures,
+            cfg.registry_api.as_deref(),
+            cfg.registry_auth,
+            cfg.metadata_host.clone(),
+        )?;
+        match (&cfg.cosign_key, cfg.allow_unsigned_images) {
+            (Some(k), _) => eprintln!(
+                "agent: images must carry a cosign signature by the pinned key (sha256 fingerprint {})",
+                k.fingerprint()
+            ),
+            (None, true) => eprintln!(
+                "agent: WARNING: --allow-unsigned-images (MEMSTORE_AGENT_ALLOW_UNSIGNED=1) is on and no cosign \
+                 key is pinned: images the control plane names are run WITHOUT a signature check. Set \
+                 MEMSTORE_AGENT_COSIGN_KEY to your signing key's public key."
+            ),
+            (None, false) => eprintln!(
+                "agent: no cosign key pinned (MEMSTORE_AGENT_COSIGN_KEY): no upgrade will be applied; \
+                 each is reported failed (signature_unverifiable). Actions still run."
+            ),
+        }
         Ok(Agent {
             key: deployment::public_key(&key)?,
+            registry,
             cfg,
             target,
             state,
@@ -1087,6 +1138,57 @@ impl Agent {
         if !in_window(&d.policy.windows, Utc::now()) {
             self.report(cred, &status(Phase::WaitingWindow, None)).await;
             return Ok(());
+        }
+        // The image must be ours: signed for exactly this digest by the pinned key.
+        let digest = d
+            .image
+            .as_ref()
+            .map(|i| i.digest.as_str())
+            .unwrap_or_default();
+        match &self.cfg.cosign_key {
+            Some(key) => match self
+                .registry
+                .verify(&self.cfg.image_repository, digest, key)
+                .await
+            {
+                Ok(()) => {}
+                Err(Refusal::Unreachable(e)) => {
+                    // Nothing known either way: said, not kept, so the next round looks again.
+                    eprintln!(
+                        "agent: generation {}: reading the signatures of {image}: {e:#}",
+                        d.generation
+                    );
+                    self.report(cred, &status(Phase::Failed, Some("registry_unreachable")))
+                        .await;
+                    return Ok(());
+                }
+                Err(r) => {
+                    // Kept like a rollback: this generation is never tried again.
+                    eprintln!(
+                        "agent: generation {}: {image} {}; nothing applied",
+                        d.generation,
+                        r.code()
+                    );
+                    return self
+                        .conclude(cred, status(Phase::Failed, Some(r.code())))
+                        .await;
+                }
+            },
+            None if self.cfg.allow_unsigned_images => eprintln!(
+                "agent: WARNING: applying generation {} ({image}) WITHOUT a signature check \
+                 (MEMSTORE_AGENT_ALLOW_UNSIGNED=1)",
+                d.generation
+            ),
+            None => {
+                // Said each round, not kept: once a key is pinned the generation is checked and applied.
+                eprintln!(
+                    "agent: generation {}: no cosign key pinned (MEMSTORE_AGENT_COSIGN_KEY); nothing applied",
+                    d.generation
+                );
+                self.report(cred, &status(Phase::Failed, Some("signature_unverifiable")))
+                    .await;
+                return Ok(());
+            }
         }
         let previous = match self.target.snapshot().await {
             Ok(s) => s,
