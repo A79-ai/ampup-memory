@@ -132,6 +132,8 @@ impl Sources {
                 .map(|t| t.timestamp_micros())
         };
         !ep.source.starts_with("goal:")
+            // What's compiled for a goal (`goals/<goal>/…`, from `compile:<goal>`) is about the memory, not a source.
+            && !ep.document.as_deref().is_some_and(|d| d.starts_with(PREFIX))
             && (self.prefixes.is_empty()
                 || self
                     .prefixes
