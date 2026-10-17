@@ -114,7 +114,66 @@ pub struct Desired {
     pub image: Option<ImageRef>,
     #[serde(default)]
     pub flags: BTreeMap<String, bool>,
+    /// The engine's embeddings backend, an [`Embedding`]; none leaves the deployment's own
+    /// (`crate::search::embed`). Read when applied, so one the agent can't use fails the generation.
+    #[serde(default)]
+    pub embedding: Option<Value>,
     pub policy: Policy,
+}
+
+/// Which embeddings the engine uses, as `MEMSTORE_EMBED`, `MEMSTORE_EMBED_MODEL` and
+/// `MEMSTORE_EMBED_DIMS`. A model or width left out is the backend's default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Embedding {
+    pub provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub dims: Option<u32>,
+}
+
+/// The variables an [`Embedding`] is passed in.
+pub const EMBED_VARS: [&str; 3] = [
+    "MEMSTORE_EMBED",
+    "MEMSTORE_EMBED_MODEL",
+    "MEMSTORE_EMBED_DIMS",
+];
+
+impl Embedding {
+    /// Each of [`EMBED_VARS`] set or removed; an error for a backend or value the engine has no use for.
+    pub fn env(v: &Value) -> Result<BTreeMap<String, Option<String>>> {
+        let e: Embedding = serde_json::from_value(v.clone())?;
+        e.vars()
+    }
+
+    fn vars(&self) -> Result<BTreeMap<String, Option<String>>> {
+        anyhow::ensure!(
+            matches!(self.provider.as_str(), "local" | "openai" | "openrouter"),
+            "not an embeddings backend"
+        );
+        if let Some(m) = &self.model {
+            anyhow::ensure!(
+                (1..=128).contains(&m.len())
+                    && m.bytes().all(|c| c.is_ascii_alphanumeric()
+                        || matches!(c, b'/' | b'.' | b'_' | b':' | b'-')),
+                "not a model name"
+            );
+        }
+        anyhow::ensure!(
+            self.dims.is_none_or(|d| (1..=8192).contains(&d)),
+            "not a vector width"
+        );
+        Ok(EMBED_VARS
+            .iter()
+            .map(|v| v.to_string())
+            .zip([
+                Some(self.provider.clone()),
+                self.model.clone(),
+                self.dims.map(|d| d.to_string()),
+            ])
+            .collect())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -435,11 +494,11 @@ impl AgentState {
     }
 }
 
-/// The running container as the agent found it: its image and its flag variables.
+/// The running container as the agent found it: its image and the variables the agent sets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub image: String,
-    /// `MEMSTORE_FLAG_*` variables and their values.
+    /// `MEMSTORE_FLAG_*` and [`EMBED_VARS`] variables and their values.
     pub flags: BTreeMap<String, String>,
 }
 
@@ -629,7 +688,7 @@ impl Target for Kubernetes {
             .flatten()
             .filter_map(|e| {
                 let n = e["name"].as_str()?;
-                n.starts_with(FLAG_PREFIX)
+                (n.starts_with(FLAG_PREFIX) || EMBED_VARS.contains(&n))
                     .then(|| (n.to_string(), e["value"].as_str().unwrap_or("").into()))
             })
             .collect();
@@ -728,6 +787,10 @@ pub struct Config {
     /// the agent refuses to start without a pinned key.
     pub trust_on_first_use: bool,
     pub image_repository: String,
+    /// The embeddings backends the control plane may choose (`MEMSTORE_AGENT_EMBED_PROVIDERS`). Empty, as by
+    /// default: it may choose none, since a switch to an API sends the deployment's text to that vendor (and
+    /// `MEMSTORE_EMBED_KEY`, which names no vendor, with it).
+    pub embed_providers: Vec<String>,
     /// The engine's health: `{"ok": true}` (`/healthz`), or what `/telemetry` would send, whose state
     /// must say `ok` (with `health_token`, an admin key).
     pub health_url: String,
@@ -996,6 +1059,26 @@ impl Agent {
                 }
             };
         }
+        match d.embedding.as_ref().map(Embedding::env) {
+            None => {}
+            Some(Ok(env))
+                if env["MEMSTORE_EMBED"]
+                    .as_ref()
+                    .is_some_and(|p| self.cfg.embed_providers.contains(p)) =>
+            {
+                wanted.extend(env)
+            }
+            Some(Ok(_)) => {
+                return self
+                    .conclude(cred, status(Phase::Failed, Some("embedding_not_allowed")))
+                    .await;
+            }
+            Some(Err(_)) => {
+                return self
+                    .conclude(cred, status(Phase::Failed, Some("bad_embedding")))
+                    .await;
+            }
+        }
         if !d.policy.windows.iter().all(Window::valid) {
             return self
                 .conclude(cred, status(Phase::Failed, Some("bad_policy")))
@@ -1015,8 +1098,8 @@ impl Agent {
                 return Ok(());
             }
         };
-        // A flag the new generation no longer names is removed.
-        for old in previous.flags.keys() {
+        // A flag the new generation no longer names is removed; embeddings it doesn't name stay as they are.
+        for old in previous.flags.keys().filter(|k| k.starts_with(FLAG_PREFIX)) {
             wanted.entry(old.clone()).or_insert(None);
         }
         self.report(cred, &status(Phase::Applying, None)).await;

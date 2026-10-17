@@ -392,6 +392,10 @@ struct AgentArgs {
     /// The image repository the engine runs from; the control plane names only a tag and a digest
     #[arg(long, env = "MEMSTORE_AGENT_IMAGE_REPOSITORY")]
     image_repository: String,
+    /// The embeddings backends the control plane may switch the engine to (comma-separated: local, openai,
+    /// openrouter). None by default: a switch to an API sends the deployment's text to that vendor
+    #[arg(long, env = "MEMSTORE_AGENT_EMBED_PROVIDERS", value_delimiter = ',')]
+    embed_providers: Vec<String>,
     /// The engine's namespace (default: the agent's own)
     #[arg(long, env = "MEMSTORE_AGENT_NAMESPACE")]
     namespace: Option<String>,
@@ -1162,6 +1166,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 control_plane_key: a.control_plane_key.clone(),
                 trust_on_first_use: a.trust_control_plane_key_on_first_use,
                 image_repository: a.image_repository.clone(),
+                embed_providers: a
+                    .embed_providers
+                    .iter()
+                    .map(|p| p.trim().to_string())
+                    .collect(),
                 health_url: a.health_url.clone().unwrap_or_else(|| {
                     format!("http://{}.{namespace}.svc:8080/healthz", a.deployment)
                 }),

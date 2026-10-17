@@ -496,6 +496,7 @@ async fn rig() -> Rig {
         control_plane_key: None,
         trust_on_first_use: false,
         image_repository: REPO.into(),
+        embed_providers: vec!["openrouter".into(), "openai".into()],
         health_url: format!("{kube_url}/healthz"),
         health_token: None,
         poll: Duration::from_secs(30),
@@ -682,6 +683,98 @@ async fn a_new_generation_is_rolled_out_and_reported_healthy() {
     );
     assert_eq!(r.phases().len(), n, "nor reported");
     assert_eq!(r.plane.lock().unwrap().unsigned, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_embeddings_the_control_plane_names_are_set_kept_and_rolled_back_with_the_image() {
+    let r = rig().await;
+    let embed = |vars: &[(&str, &str)]| -> BTreeMap<String, String> {
+        vars.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain([
+                ("MEMSTORE_FLAG_NEW_RANKER".into(), "1".into()),
+                ("MEMSTORE_FLAG_OLD_PATH".into(), "0".into()),
+            ])
+            .collect()
+    };
+    let mut d = desired(1, "1.2.0");
+    d["embedding"] =
+        json!({"provider": "openrouter", "model": "openai/text-embedding-3-small", "dims": 512});
+    r.plane.lock().unwrap().desired = d;
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.kube.lock().unwrap().env,
+        embed(&[
+            ("MEMSTORE_EMBED", "openrouter"),
+            ("MEMSTORE_EMBED_MODEL", "openai/text-embedding-3-small"),
+            ("MEMSTORE_EMBED_DIMS", "512"),
+        ]),
+        "set in the same patch as the image and flags"
+    );
+
+    // A generation that doesn't name them leaves them as they are.
+    r.plane.lock().unwrap().desired = desired(2, "1.3.0");
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.kube.lock().unwrap().env["MEMSTORE_EMBED_MODEL"],
+        "openai/text-embedding-3-small"
+    );
+
+    // A backend alone: the model and width go back to its defaults.
+    let mut d = desired(3, "1.4.0");
+    d["embedding"] = json!({"provider": "openai"});
+    r.plane.lock().unwrap().desired = d;
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.kube.lock().unwrap().env,
+        embed(&[("MEMSTORE_EMBED", "openai")])
+    );
+
+    // One the engine has no use for changes nothing and says why.
+    for (g, bad) in [
+        (4, json!({"provider": "cohere"})),
+        (5, json!({"provider": "openai", "model": "a b"})),
+        (6, json!({"provider": "openai", "dims": 0})),
+        (7, json!({"provider": "openai", "url": "https://elsewhere"})),
+    ] {
+        let mut d = desired(g, "1.5.0");
+        d["embedding"] = bad;
+        r.plane.lock().unwrap().desired = d;
+        a.tick().await.unwrap();
+        assert_eq!(
+            r.phases().last(),
+            Some(&phase(g, "failed", Some("bad_embedding")))
+        );
+        assert_eq!(r.kube.lock().unwrap().images.len(), 3);
+    }
+
+    // Nor does a backend the operator didn't allow the control plane to choose.
+    let mut d = desired(8, "1.5.0");
+    d["embedding"] = json!({"provider": "local"});
+    r.plane.lock().unwrap().desired = d;
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.phases().last(),
+        Some(&phase(8, "failed", Some("embedding_not_allowed")))
+    );
+    assert_eq!(r.kube.lock().unwrap().images.len(), 3);
+
+    // A rollout that fails takes the embeddings back with the image.
+    let want = format!("{REPO}:2.0.0@{DIGEST}");
+    r.kube.lock().unwrap().never_available.insert(want.clone());
+    let mut d = desired(9, "2.0.0");
+    d["embedding"] = json!({"provider": "openrouter"});
+    r.plane.lock().unwrap().desired = d;
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.phases().last(),
+        Some(&phase(9, "rolled_back", Some("rollout_timeout")))
+    );
+    assert_eq!(
+        r.kube.lock().unwrap().env,
+        embed(&[("MEMSTORE_EMBED", "openai")])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

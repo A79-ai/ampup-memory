@@ -14,11 +14,13 @@
 //!   carries no vendor adapters of its own.
 //!
 //! Environment:
-//! - `MEMSTORE_EMBED`: `local`, `openai` or `openrouter`. Unset: `openai` when a key is set
-//!   (`MEMSTORE_EMBED_KEY`, `MEMSTORE_EMBED_KEY_FILE` or `OPENAI_API_KEY`), else `local`. A
-//!   bare `OPENROUTER_API_KEY` never switches the backend on its own; it is the key once
-//!   `openrouter` is chosen. `cargo test` and `cargo run` pin `local` (`.cargo/config.toml`),
-//!   so the test suite never calls an API, whatever keys the machine carries.
+//! - `MEMSTORE_EMBED`: `local`, `openai` or `openrouter`. Unset: `openai` when an embeddings key
+//!   of its own is set (`MEMSTORE_EMBED_KEY` or `MEMSTORE_EMBED_KEY_FILE`), else `openrouter` when
+//!   `OPENROUTER_API_KEY` is (the default, as for extraction: the local model is slow to index
+//!   with on a few CPUs), else `openai` with `OPENAI_API_KEY`, else `local`. A deployment's
+//!   control plane can name it (`crate::agent`'s `embedding`). `cargo test` and `cargo run` pin
+//!   `local` (`.cargo/config.toml`), so the test suite never calls an API, whatever keys the
+//!   machine carries.
 //! - `MEMSTORE_EMBED_MODEL`: the model name (a fastembed model code, an OpenAI model id, or an
 //!   OpenRouter model id with its vendor).
 //! - `MEMSTORE_EMBED_DIMS`: vector width, for API models that accept one. Required for an API
@@ -92,7 +94,9 @@ impl Provider {
             var("MEMSTORE_EMBED_KEY").is_some() || var("MEMSTORE_EMBED_KEY_FILE").is_some();
         let choice = match var("MEMSTORE_EMBED").map(|c| c.to_ascii_lowercase()) {
             Some(c) => c,
-            None if own_key || var("OPENAI_API_KEY").is_some() => "openai".into(),
+            None if own_key => "openai".into(),
+            None if var("OPENROUTER_API_KEY").is_some() => "openrouter".into(),
+            None if var("OPENAI_API_KEY").is_some() => "openai".into(),
             None => "local".into(),
         };
         let model = var("MEMSTORE_EMBED_MODEL");
