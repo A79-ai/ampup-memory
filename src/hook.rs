@@ -451,11 +451,14 @@ fn injected(text: &str) -> bool {
     text.is_empty()
         || text.starts_with('<')
         || text.starts_with("# AGENTS.md")
+        || text.starts_with(">>> ")
+        || text.starts_with("The following is the Codex agent history")
         || text.starts_with(RECALL_LEAD)
 }
 
 /// Another harness's line in the shape [`message_of`] reads: Copilot's `{type: "user.message", data: {content}}`,
-/// Gemini CLI's `{type: "user" | "gemini", content}`, and Cursor's prompt in `<user_query>` unwrapped.
+/// Gemini CLI's `{type: "user" | "gemini", content}`, and the person's own words unwrapped from Cursor's
+/// `<user_query>` and Codex's IDE context.
 fn normalized(mut v: Value) -> Value {
     let role = match v["type"].as_str() {
         Some("user.message") => Some("user"),
@@ -474,12 +477,18 @@ fn normalized(mut v: Value) -> Value {
     if let Some((role, text)) = message_of(&v)
         && role == "user"
     {
-        let t = text.trim();
-        if let Some(inner) = t
-            .strip_prefix("<user_query>")
-            .and_then(|r| r.strip_suffix("</user_query>"))
-        {
-            return json!({"role": "user", "content": inner.trim()});
+        // What the person typed, out of what the agent wrapped around it: Cursor's `<user_query>` (after any
+        // `<attached_files>`), Codex's `## My request:` (after the files, screenshots and diff comments it lists).
+        let typed = match (text.find("<user_query>"), text.find("</user_query>")) {
+            (Some(a), Some(b)) if a < b => Some(&text[a + "<user_query>".len()..b]),
+            // `## My request:` (or `## My request for Codex:`), to the end of that heading's line.
+            _ => text
+                .split_once("## My request")
+                .and_then(|(_, r)| r.split_once(':'))
+                .map(|(_, r)| r),
+        };
+        if let Some(t) = typed {
+            return json!({"role": "user", "content": t.trim()});
         }
     }
     v
@@ -507,6 +516,10 @@ pub fn condense_in(
             .collect(),
     };
     for v in lines {
+        // A Codex session another agent started (its approval reviewer, a spawned thread): nobody typed it.
+        if v["type"] == "session_meta" && v["payload"]["source"].get("subagent").is_some() {
+            return None;
+        }
         let v = match harness {
             Harness::ClaudeCode => v,
             _ => normalized(v),

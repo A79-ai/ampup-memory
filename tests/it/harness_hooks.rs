@@ -125,10 +125,15 @@ fn harnesses() -> Vec<Harness> {
                     msg("user", "input_text", "<environment_context>cwd</environment_context>"),
                     // What a hook recalled, as Codex keeps it: never remembered as something said.
                     msg("user", "input_text", "From the team memory (memstore), facts on startup: Priya"),
+                    msg("user", "input_text", ">>> TRANSCRIPT DELTA START\nassistant: earlier"),
+                    // The IDE's files and screenshots, then what the person typed.
                     msg(
                         "user",
                         "input_text",
-                        &format!("Move checkout retries behind a flag. The staging key is {secret}."),
+                        &format!(
+                            "# Files mentioned by the user:\n\n## shot.png: /tmp/shot.png\n\n## My request:\n\
+                             Move checkout retries behind a flag. The staging key is {secret}."
+                        ),
                     ),
                     json!({"type": "response_item", "payload": {"type": "function_call",
                            "name": "shell", "arguments": "{\"cmd\":\"cat secrets\"}"}}),
@@ -185,7 +190,7 @@ fn harnesses() -> Vec<Harness> {
             transcript: |secret| {
                 vec![
                     json!({"role": "user", "message": {"content": [{"type": "text",
-                           "text": format!("<user_query>\nMove checkout retries behind a flag. The staging key is {secret}.\n</user_query>")}]}}),
+                           "text": format!("<attached_files>\n<code_selection path=\"a.rs\">fn a() {{}}</code_selection>\n</attached_files>\n<user_query>\nMove checkout retries behind a flag. The staging key is {secret}.\n</user_query>")}]}}),
                     json!({"role": "assistant", "message": {"content": [{"type": "text",
                            "text": "Done: retries are behind checkout_retries, off by default."}]}}),
                 ]
@@ -465,6 +470,15 @@ async fn each_harness_installs_recalls_remembers_and_uninstalls() {
             !body.contains("From the team memory") && !body.contains("user_query"),
             "{body}"
         );
+        for injected in [
+            "Files mentioned",
+            "shot.png",
+            "attached_files",
+            "fn a()",
+            "TRANSCRIPT DELTA",
+        ] {
+            assert!(!body.contains(injected), "{injected}: {body}");
+        }
     }
 
     // Uninstalled: memstore's entries are gone and the user's are as they were.
