@@ -3081,6 +3081,15 @@ impl Store {
             && self.catalog().table_exists(ident).await?)
     }
 
+    /// Whether `scope` holds memory: its episodes table exists (an org nobody has written to has none).
+    pub(crate) async fn has_episodes(&self, scope: &Scope) -> Result<bool> {
+        self.has_table(&TableIdent::new(
+            NamespaceIdent::new(scope.namespace()),
+            EPISODES.into(),
+        ))
+        .await
+    }
+
     /// Whether `memory_system.<name>` exists (see [`Store::has_table`]).
     async fn system_table_exists(&self, name: &str) -> Result<bool> {
         self.has_table(&TableIdent::new(
