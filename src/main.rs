@@ -191,7 +191,7 @@ enum Cmd {
         harness: String,
     },
     /// Read the episodes an active goal reads that it hasn't read yet, and commit the facts found;
-    /// then the rest (MEMSTORE_EXTRACT_GOAL_BLIND=0 skips them). MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
+    /// with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -769,7 +769,7 @@ async fn extract(
         eprintln!(
             "{scope} has no active goal on {branch}, so nothing is extracted{}",
             if on_main {
-                " (MEMSTORE_EXTRACT_GOAL_BLIND=0 turned off extracting without one)"
+                " (MEMSTORE_EXTRACT_GOAL_BLIND=1 extracts without one)"
             } else {
                 " (goal-blind extraction reads main only)"
             }

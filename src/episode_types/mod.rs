@@ -196,10 +196,17 @@ pub fn by_name(name: &str) -> Result<&'static dyn EpisodeType> {
     }
 }
 
-/// The type an episode is: the first that claims it. None for an episode no type claims: there is no
-/// fallback, so such an episode is refused on write ([`check`]), and extraction skips one already stored.
-pub fn of(ep: &Episode) -> Option<&'static dyn EpisodeType> {
+/// The type that claims an episode's source by its prefix, if one does. What a caller writing episodes
+/// (`/ingest`, `remember_memory`) must name ([`check`]).
+pub fn claimed(ep: &Episode) -> Option<&'static dyn EpisodeType> {
     all().iter().find(|t| t.claims(ep)).copied()
+}
+
+/// The type an episode is: the one that claims its source, else a document. A corpus an operator loads
+/// (`memstore load`) names its sources as it likes, such as τ²-bench's `kb:` or ORCA-bench's `file:`, and
+/// its episodes are documents. None only for the engine's own documents ([`ENGINE_SOURCES`]).
+pub fn of(ep: &Episode) -> Option<&'static dyn EpisodeType> {
+    claimed(ep).or_else(|| (!engine_source(&ep.source)).then_some(&doc::Doc as &dyn EpisodeType))
 }
 
 /// Sources the engine writes itself, never a caller: goals (`goal:`) and what is compiled for them
@@ -225,13 +232,18 @@ pub fn known() -> String {
 /// one unit. Every path that writes episodes calls this before anything is committed. The error names the
 /// source and either the types there are (with the prefixes each claims) or why the body doesn't read.
 pub fn check(ep: &Episode) -> Result<&'static dyn EpisodeType> {
-    let Some(t) = of(ep) else {
+    let Some(t) = claimed(ep) else {
         bail!(
             "source {:?} is of no episode type: a source starts with a prefix its type claims: {}",
             ep.source,
             known()
         );
     };
+    readable(ep, t)
+}
+
+/// Whether `ep`'s body reads as `t`, in at least one unit.
+fn readable(ep: &Episode, t: &'static dyn EpisodeType) -> Result<&'static dyn EpisodeType> {
     let units = t
         .units(ep)
         .map_err(|e| anyhow::anyhow!("source {:?} is a {}, but {e:#}", ep.source, t.name()))?;
@@ -250,10 +262,19 @@ pub fn check_all(episodes: &[Episode]) -> Result<()> {
     check_where(episodes, |_| true)
 }
 
-/// [`check_all`] as the store applies it to every commit of new episodes, whoever wrote them: the engine's own
-/// documents ([`ENGINE_SOURCES`]) aside.
+/// What the store requires of every commit of new episodes, whoever wrote them: each body reads as its type,
+/// [`of`] it, so an unclaimed source (a loaded corpus's) is a document. The engine's own documents
+/// ([`ENGINE_SOURCES`]) aside. The callers' own paths ([`check`]) also require a claimed source.
 pub(crate) fn check_stored(episodes: &[Episode]) -> Result<()> {
-    check_where(episodes, |ep| !engine_source(&ep.source))
+    for (i, ep) in episodes
+        .iter()
+        .enumerate()
+        .filter(|(_, ep)| !engine_source(&ep.source))
+    {
+        let t = of(ep).expect("only the engine's own documents are of no type");
+        readable(ep, t).map_err(|e| anyhow::anyhow!("{REFUSED}episodes[{i}]: {e:#}"))?;
+    }
+    Ok(())
 }
 
 fn check_where(episodes: &[Episode], checked: impl Fn(&Episode) -> bool) -> Result<()> {

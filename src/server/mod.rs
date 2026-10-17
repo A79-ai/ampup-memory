@@ -492,8 +492,8 @@ pub async fn serve_with(
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
     // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what an active goal reads turns
-    // into the goal's facts within a few seconds, read by the model once per episode; the rest too, goal-blind, unless
-    // `MEMSTORE_EXTRACT_GOAL_BLIND=0`.
+    // into the goal's facts within a few seconds, read by the model once per episode; the rest too, goal-blind, with
+    // `MEMSTORE_EXTRACT_GOAL_BLIND=1`.
     let extractor = crate::extract::Extractor::from_env()?;
     if extractor.is_none() {
         let off = std::env::var("MEMSTORE_EXTRACT").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
@@ -523,7 +523,7 @@ pub async fn serve_with(
             if crate::extract::goal_blind() {
                 ", and goal-blind for the rest"
             } else {
-                " only (MEMSTORE_EXTRACT_GOAL_BLIND=0)"
+                " (MEMSTORE_EXTRACT_GOAL_BLIND=1: the rest too)"
             }
         );
         // The summariser may be a stronger model than the extractor (`MEMSTORE_AGGREGATE_MODEL`).

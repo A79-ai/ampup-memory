@@ -1,10 +1,10 @@
 //! Fact extraction inside the engine: an LLM reads committed episodes and the facts it finds are committed
 //! with a record of what it read ([`crate::Extraction`]), so every episode is read once per extractor.
 //!
-//! Facts are extracted from every episode. The episodes an active goal reads are extracted with what the goal
-//! asks for ([`goals`]); the rest, no active goal reads, with the goal-blind prompt below ([`goal_blind`], on
-//! unless `MEMSTORE_EXTRACT_GOAL_BLIND=0`). No episode is read by both. An episode of no episode type (stored
-//! before every write was typed) is skipped ([`typed`]).
+//! Memory is built for goals. By default only the episodes an active goal reads are extracted, each with what
+//! the goal asks for ([`goals`]). The goal-blind prompt below reads the episodes no active goal reads only with
+//! `MEMSTORE_EXTRACT_GOAL_BLIND=1` ([`goal_blind`]). No episode is read by both. The engine's own documents
+//! (goals, what is compiled for them) are never read ([`typed`]).
 //!
 //! The prompt and the grounding rule are the GCP ingest's (`deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
@@ -43,8 +43,8 @@
 //!   output: on 50 trial notes, Haiku 5.5 wrote 1.7k tokens a note with it and 0.7k without, and found 12%
 //!   fewer facts without.
 //! - `MEMSTORE_EXTRACT_PARALLEL`: requests in flight at once (default 8).
-//! - `MEMSTORE_EXTRACT_GOAL_BLIND=0` (or `off`, `false`): extract only what active goals read. Unset, the
-//!   episodes no active goal reads are extracted too, with the prompt below.
+//! - `MEMSTORE_EXTRACT_GOAL_BLIND=1` (or `on`, `true`): also extract the episodes no active goal reads, with the
+//!   prompt below. Unset, only what active goals read is extracted.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -977,22 +977,21 @@ impl Run {
     }
 }
 
-/// Whether the episodes no active goal reads are extracted too, with the goal-blind prompt: by default they
-/// are, so facts are extracted from every episode. `MEMSTORE_EXTRACT_GOAL_BLIND=0` (or `off`, `false`) turns
-/// it off, leaving only what goals read.
+/// Whether the episodes no active goal reads are extracted too, with the goal-blind prompt
+/// (`MEMSTORE_EXTRACT_GOAL_BLIND=1`, or `on`, `true`, `yes`). By default memory is built for goals, and only
+/// what they read is extracted.
 pub fn goal_blind() -> bool {
-    std::env::var("MEMSTORE_EXTRACT_GOAL_BLIND").map_or(true, |v| {
-        !matches!(
+    std::env::var("MEMSTORE_EXTRACT_GOAL_BLIND").is_ok_and(|v| {
+        matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     })
 }
 
-/// Whether extraction reads `ep`: one of an episode type. An episode no type claims (stored before every
-/// write was typed) is skipped, judged on its source before its body is read, so it never holds up a batch;
-/// it is said once per scope. The engine's own documents (goals, what is compiled for them) are skipped
-/// silently: nothing extracts them.
+/// Whether extraction reads `ep`: every episode but the engine's own documents (goals, what is compiled for
+/// them), which nothing extracts. A source no type claims, such as a loaded corpus's, is a document
+/// ([`crate::episode_types::of`]).
 pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     if crate::episode_types::of(ep).is_some() {
         return true;
