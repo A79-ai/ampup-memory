@@ -5135,6 +5135,9 @@ fn aggregates_schema() -> Result<Schema> {
         // Who the run was for: `*` (every episode about the subject) or the ACL entry whose episodes it
         // read. Absent on runs from before audiences: those were for everyone.
         ("audience", false, PrimitiveType::String),
+        // What the run's model call cost (every row of a run says the same).
+        ("input_tokens", false, PrimitiveType::Long),
+        ("output_tokens", false, PrimitiveType::Long),
     ])
 }
 
@@ -5377,6 +5380,23 @@ async fn append(
     columns: Vec<(&str, ArrayRef)>,
     on_conflict: OnConflict,
 ) -> Result<()> {
+    // A column the table gained after it was cached here (this process's evolution, or another's): the table
+    // as the catalog has it now.
+    let fresh;
+    let table = match columns.iter().any(|(name, c)| {
+        c.null_count() < c.len()
+            && table
+                .metadata()
+                .current_schema()
+                .field_by_name(name)
+                .is_none()
+    }) {
+        true => {
+            fresh = catalog.load_table(table.identifier()).await?;
+            &fresh
+        }
+        false => table,
+    };
     let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
     let rows = columns.first().map_or(0, |(_, c)| c.len());
     let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();

@@ -424,6 +424,14 @@ async fn a_new_goal_version_backfills_only_what_it_adds_and_can_be_withdrawn_and
         (json!(2), json!(2), json!(0))
     );
     assert_eq!(stats["facts"]["v2"], 1, "{stats}");
+    // And what summarising cost: one model call per audience's run (the rep's and the team's).
+    let agg = &stats["aggregation_cost"];
+    assert_eq!(agg["reads"], 2, "{stats}");
+    assert_eq!(
+        (agg["input_tokens"].clone(), agg["output_tokens"].clone()),
+        (json!(2000), json!(100)),
+        "{stats}"
+    );
 
     // Withdrawing version 2's extractor takes its facts and its reads back: the backfill is owed again.
     let refused = cli(
