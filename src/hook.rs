@@ -451,11 +451,14 @@ fn injected(text: &str) -> bool {
     text.is_empty()
         || text.starts_with('<')
         || text.starts_with("# AGENTS.md")
+        || text.starts_with(">>> ")
+        || text.starts_with("The following is the Codex agent history")
         || text.starts_with(RECALL_LEAD)
 }
 
 /// Another harness's line in the shape [`message_of`] reads: Copilot's `{type: "user.message", data: {content}}`,
-/// Gemini CLI's `{type: "user" | "gemini", content}`, and Cursor's prompt in `<user_query>` unwrapped.
+/// Gemini CLI's `{type: "user" | "gemini", content}`, and the person's own words unwrapped from Cursor's
+/// `<user_query>` and Codex's IDE context.
 fn normalized(mut v: Value) -> Value {
     let role = match v["type"].as_str() {
         Some("user.message") => Some("user"),
@@ -473,16 +476,49 @@ fn normalized(mut v: Value) -> Value {
     }
     if let Some((role, text)) = message_of(&v)
         && role == "user"
+        && let Some(t) = typed_in(&text)
     {
-        let t = text.trim();
-        if let Some(inner) = t
-            .strip_prefix("<user_query>")
-            .and_then(|r| r.strip_suffix("</user_query>"))
-        {
-            return json!({"role": "user", "content": inner.trim()});
-        }
+        return json!({"role": "user", "content": t});
     }
     v
+}
+
+/// What the person typed, out of what the agent wrapped around it, only where the agent puts the wrapper: Cursor's
+/// `<user_query>` as the whole turn, or right after a leading `<attached_files>` block; Codex's `## My request:` as
+/// a heading under the IDE context it starts a turn with. A wrapper's words anywhere else (in recalled memory, a
+/// transcript delta) are never unwrapped, so they stay injected text and are never remembered as typed.
+fn typed_in(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let after_files = match t.strip_prefix("<attached_files>") {
+        Some(r) => r
+            .split_once("</attached_files>")
+            .map(|(_, r)| r.trim_start())?,
+        None => t,
+    };
+    if let Some(q) = after_files
+        .strip_prefix("<user_query>")
+        .and_then(|r| r.strip_suffix("</user_query>"))
+    {
+        return Some(q.trim());
+    }
+    const IDE: [&str; 6] = [
+        "<in-app-browser-context",
+        "# Files mentioned by the user",
+        "# Files pasted by the user",
+        "# Diff comments",
+        "# Browser comments",
+        "# In app browser",
+    ];
+    if !IDE.iter().any(|h| t.starts_with(h)) {
+        return None;
+    }
+    // `## My request:` (or `## My request for Codex:`) as a heading of its own line; the words after its colon.
+    let (_, rest) = t.split_once("\n## My request")?;
+    let heading = rest.split('\n').next().unwrap_or_default();
+    if !heading.contains(':') {
+        return None;
+    }
+    rest.split_once(':').map(|(_, typed)| typed.trim())
 }
 
 /// [`condense`] for a transcript written by `harness`.
@@ -507,6 +543,10 @@ pub fn condense_in(
             .collect(),
     };
     for v in lines {
+        // A Codex session another agent started (its approval reviewer, a spawned thread): nobody typed it.
+        if v["type"] == "session_meta" && v["payload"]["source"].get("subagent").is_some() {
+            return None;
+        }
         let v = match harness {
             Harness::ClaudeCode => v,
             _ => normalized(v),
