@@ -510,7 +510,11 @@ impl Extractor {
                 "{url}: {status}: {}",
                 text.chars().take(300).collect::<String>()
             );
-            let down = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+            // Down, not the episode's fault: the API failing or busy, and also refusing our key, our account
+            // (out of credit) or the model's name. Those are fixed by whoever runs memstore; counted against
+            // the episodes, every episode would be given up on within a few rounds.
+            let down = status.is_server_error()
+                || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
             return Err(if down {
                 anyhow::anyhow!(msg)
             } else {

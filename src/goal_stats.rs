@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::extract::goals::key;
 use crate::{
-    EXTRACTIONS, FACTS, FAILED_TRY, MAIN, Principal, Scope, Store, decode_facts, longs,
+    AGGREGATES, EXTRACTIONS, FACTS, FAILED_TRY, MAIN, Principal, Scope, Store, decode_facts, longs,
     optional_longs, strings,
 };
 
@@ -53,6 +53,8 @@ pub struct GoalStats {
     pub not_helpful: usize,
     /// What the goal's reads cost, by episode type (extraction and backfills, as the model's API counted).
     pub cost_by_episode_type: BTreeMap<String, TypeCost>,
+    /// What summarising cost: `reads` is the summary runs whose cost was kept (one model call each).
+    pub aggregation_cost: TypeCost,
 }
 
 /// `price`: dollars per million input and output tokens, to put costs in dollars.
@@ -113,7 +115,28 @@ pub async fn stats(
             }
         }
     }
-    for c in cost.values_mut() {
+    // Summary runs: every committed run of the goal's, once each (its rows all carry the run's cost).
+    let mut agg = TypeCost::default();
+    let mut runs_seen = HashSet::new();
+    for b in store.side_rows(&ns, AGGREGATES).await?.iter() {
+        let (commit, goal) = (strings(b, "commit_id"), strings(b, "goal"));
+        let (tin, tout) = (
+            optional_longs(b, "input_tokens"),
+            optional_longs(b, "output_tokens"),
+        );
+        for i in 0..b.num_rows() {
+            if goal[i] == goal_id
+                && vis.committed.contains(&commit[i])
+                && let (Some(a), Some(z)) = (tin[i], tout[i])
+                && runs_seen.insert(commit[i].clone())
+            {
+                agg.reads += 1;
+                agg.input_tokens += a;
+                agg.output_tokens += z;
+            }
+        }
+    }
+    for c in cost.values_mut().chain(std::iter::once(&mut agg)) {
         let n = c.reads.max(1) as i64;
         (c.input_per_read, c.output_per_read) = (c.input_tokens / n, c.output_tokens / n);
         if let Some((pi, po)) = price {
@@ -125,6 +148,7 @@ pub async fn stats(
     let read_mine = mine.keys().filter(|e| read.contains(**e)).count();
     let mut out = GoalStats {
         cost_by_episode_type: cost,
+        aggregation_cost: agg,
         goal: goal_id.to_string(),
         version: g.version,
         episodes: mine.len(),

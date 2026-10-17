@@ -268,13 +268,6 @@ impl ClosureStore {
 
 /// Slack episodes. An episode's ACL names its channel, never its members; membership lives in each
 /// member's closure (`closure_entry`), so a join or leave touches one caller and no episode.
-/// The group a record shared with a whole org names (`group:<org>.all`): everyone the directory admits to the
-/// org's memory holds it there, its members and its own keys alike. Not the bare org name, which a source's
-/// own group (a Google group `acme`, the `default` org) could share.
-pub fn org_wide(org: &str) -> String {
-    format!("{org}.all")
-}
-
 pub mod slack {
     /// ACL entries for an episode from a Slack channel. Public channels are readable by the whole
     /// org; private channels, DMs and group DMs by whoever holds that channel in their closure.

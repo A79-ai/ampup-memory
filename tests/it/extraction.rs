@@ -486,3 +486,47 @@ async fn a_model_that_takes_no_temperature_still_reads_every_note() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(model.lock().unwrap().temperature_refused, refused);
 }
+
+/// A key the model's API refuses (401), an account out of credit (402) or a model it doesn't have (404) is the
+/// operator's to fix, not the notes': rounds of it give up on no note, and once it is fixed every note is read.
+#[tokio::test]
+async fn a_refused_key_gives_up_on_no_note() {
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![(
+            "Priya owns the billing export",
+            json!({"rows": [row("owner", "billing export", "Priya", "Priya owns the billing export")]}),
+        )],
+        fails: vec![("Priya owns the billing export", 401)],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = crate::local_store(dir.path()).await;
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        let note = Episode::sourced("slack:C1:1.0", NOTE.as_bytes(), &["*"]);
+        store
+            .commit(&Scope::Org, "import", &[note], &[])
+            .await
+            .unwrap();
+    }
+    {
+        let port = free_port();
+        let _server = serve(dir.path(), port, model_port).await;
+        // More rounds than a note is tried before it is given up on.
+        let start = Instant::now();
+        while Model::asked(&model, "Priya owns the billing export") <= memstore::EXTRACT_TRIES {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the model was asked {} times",
+                Model::asked(&model, "Priya owns the billing export")
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    // The key is fixed: the note is read.
+    model.lock().unwrap().fails.clear();
+    let port = free_port();
+    let _server = serve(dir.path(), port, model_port).await;
+    search_until(port, "billing export owner", "Priya").await;
+}

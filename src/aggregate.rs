@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use arrow_array::{ArrayRef, StringArray};
+use arrow_array::{ArrayRef, Int64Array, StringArray};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -60,6 +60,9 @@ pub struct Row {
     pub audience: String,
     pub as_of: i64,
     pub aggregator: String,
+    /// What the run's model call cost, in and out tokens (the same on every row of a run).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<(i64, i64)>,
 }
 
 /// The most runs a subject gets per goal: its widest audiences, the whole subject first.
@@ -193,6 +196,7 @@ impl Store {
                         audience,
                         as_of: as_of[i].unwrap_or_default(),
                         aggregator: aggregator[i].clone(),
+                        tokens: None,
                     });
             }
         }
@@ -237,6 +241,18 @@ impl Store {
                 ("audience", opt(&|r| Some(r.audience.clone()))),
                 ("as_of", ts(rows.iter().map(|r| Some(r.as_of)))),
                 ("aggregator", col(&|r| r.aggregator.clone())),
+                (
+                    "input_tokens",
+                    Arc::new(Int64Array::from_iter(
+                        rows.iter().map(|r| r.tokens.map(|t| t.0)),
+                    )) as ArrayRef,
+                ),
+                (
+                    "output_tokens",
+                    Arc::new(Int64Array::from_iter(
+                        rows.iter().map(|r| r.tokens.map(|t| t.1)),
+                    )) as ArrayRef,
+                ),
                 (
                     "recorded_at",
                     ts(std::iter::repeat_n(Some(now), rows.len())),
@@ -482,6 +498,7 @@ async fn summarise(
             audience: audience.to_string(),
             as_of: now,
             aggregator: aggregator.clone(),
+            tokens: None,
         };
     let mut rows: Vec<Row> = flagged
         .iter()
@@ -537,7 +554,14 @@ async fn summarise(
             a.rules.join(" ")
         },
     );
-    let reply = ex.complete_with(&prompt, MAX_REPLY_TOKENS).await?;
+    // What this run costs, counted apart from any other running beside it.
+    let (reply, (tin, tout)) = crate::extract::CALL_TOKENS
+        .scope(std::cell::Cell::new((0, 0)), async {
+            let r = ex.complete_with(&prompt, MAX_REPLY_TOKENS).await;
+            (r, crate::extract::CALL_TOKENS.with(|t| t.get()))
+        })
+        .await;
+    let reply = reply?;
     let (Some(s), Some(e)) = (reply.find('{'), reply.rfind('}')) else {
         anyhow::bail!("the summariser's reply has no JSON");
     };
@@ -619,6 +643,9 @@ async fn summarise(
                 vec![],
             ));
         }
+    }
+    for r in &mut rows {
+        r.tokens = Some((tin as i64, tout as i64));
     }
     Ok(rows)
 }

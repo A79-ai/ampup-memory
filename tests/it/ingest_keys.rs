@@ -19,11 +19,11 @@ use memstore::{Episode, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
-pub(crate) const CLIENT_ID: &str = "memstore-cli";
+const CLIENT_ID: &str = "memstore-cli";
 const ADMIN_KEY: &str = "msk_platform_admin_for_ingest_keys";
 
 /// A person's ID token from the stand-in identity provider (as `tests/it/isolation.rs` mints them).
-pub(crate) fn id_token(issuer: &str, user: &str) -> String {
+fn id_token(issuer: &str, user: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -41,7 +41,7 @@ pub(crate) fn id_token(issuer: &str, user: &str) -> String {
 }
 
 /// The identity provider's public side: OpenID discovery and its signing key.
-pub(crate) async fn start_idp() -> String {
+async fn start_idp() -> String {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -89,12 +89,7 @@ static CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(reqwest::Client::new);
 
 /// A POST to `url` with `bearer` and these headers: the status and the answer.
-pub(crate) async fn post(
-    url: &str,
-    bearer: &str,
-    headers: &[(&str, &str)],
-    body: &Value,
-) -> (u16, Value) {
+async fn post(url: &str, bearer: &str, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
     let mut r = CLIENT.post(url).bearer_auth(bearer).body(body.to_string());
     for (k, v) in headers {
         r = r.header(*k, *v);
@@ -104,7 +99,7 @@ pub(crate) async fn post(
 }
 
 /// One episode as a connector sends it.
-pub(crate) fn batch(source: &str, body: &str, acl: &[&str]) -> Value {
+fn batch(source: &str, body: &str, acl: &[&str]) -> Value {
     json!({"episodes": [{"source": source, "occurred_at": 1_760_000_000_000_000i64, "acl": acl, "body": body}]})
 }
 
