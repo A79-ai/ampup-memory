@@ -2909,6 +2909,25 @@ async fn handle(
             select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await
         }
     };
+    // The directory resolved the scope from the caller's membership, so they read what is shared with their
+    // whole org (`group:<org>.all`, `auth::acl::org_wide`): a person, an org's key and anyone the org admits by
+    // domain or provider group alike. The scope still bounds what they read, and a key's role what it may do.
+    let who = match (who, &scope) {
+        (Some(mut w), Ok(s))
+            if named_scope(&req_query).is_none()
+                && !state.fixed()
+                && through_directory(&state, &via, sel_org.as_deref(), sel_team.as_deref()) =>
+        {
+            if let Some(org) = s.org_name() {
+                let all = auth::acl::org_wide(org);
+                if !w.groups().contains(&all) {
+                    w.add_groups([all]);
+                }
+            }
+            Some(w)
+        }
+        (w, _) => w,
+    };
     // The directory resolved the scope, so a person is a member of its org.
     if let (Some(w), Ok(s)) = (&who, &scope)
         && via.person
