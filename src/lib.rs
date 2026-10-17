@@ -2252,6 +2252,9 @@ impl Store {
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
                     r.landed();
                 }
+                // Given back before the caller hears, so its next write isn't counted against the cap twice
+                // (once in the catalog, once still held).
+                drop(p._workspace.take());
                 let _ = p.done.send(result.clone().map(|_| id));
             }
         }
