@@ -735,3 +735,90 @@ async fn a_reader_on_calls_reached_two_ways_gets_a_summary_over_both_after_askin
     let forgotten = brief(dir.path(), model_port, amy);
     assert_eq!(note_of(&forgotten, "pain"), "call A only", "{forgotten}");
 }
+
+/// A goal tried on episodes before it is set: read with what it would offer, nothing committed, and only
+/// episodes the caller may read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_is_tried_on_episodes_the_caller_reads_and_nothing_is_kept() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path()).await;
+    let b_id = {
+        let store = crate::local_store(dir.path()).await;
+        let eps = store
+            .newest_where(&Scope::Org, 10, &|e| e.source == "ampup:meeting:B")
+            .await
+            .unwrap();
+        eps[0].episode_id.clone()
+    };
+    let port = free_port();
+    let server = serve(dir.path(), port, model_port).await;
+    let tried = json!({
+        "id": "tried", "statement": "Know what each deal's calls say about budget.", "status": "proposed",
+        "sources": {"prefixes": ["ampup:meeting:"]},
+        "schema": {"types": {"deal": {"predicates": {
+            "budget_note": {"type": "string", "description": "the budget as stated"}}}}},
+    });
+    let post = |body: Value| {
+        let url = format!("http://127.0.0.1:{port}/goals/try");
+        async move {
+            let r = reqwest::Client::new()
+                .post(url)
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+
+    // The newest the goal reads that the local caller may: call A (B is the rep's alone).
+    let (status, v) = post(json!({"goal": tried, "sample": 5})).await;
+    assert_eq!(status, 200, "{v}");
+    let eps = v["episodes"].as_array().unwrap();
+    assert_eq!(eps.len(), 1, "{v}");
+    assert_eq!(eps[0]["source"], "ampup:meeting:A", "{v}");
+    assert!(
+        eps[0]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["predicate"] == "pain"),
+        "{v}"
+    );
+    assert_eq!(eps[0]["tokens"]["in"], 1000, "{v}");
+    assert!(
+        eps[0]["text"].as_str().unwrap().contains("call scoring"),
+        "{v}"
+    );
+
+    // An episode the caller may not read is not one it can try a goal on; nor are six at once.
+    let (status, v) = post(json!({"goal": tried, "episode_ids": [b_id]})).await;
+    assert_eq!(status, 404, "{v}");
+    let six: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+    let (status, _) = post(json!({"goal": tried, "episode_ids": six})).await;
+    assert_eq!(status, 400);
+    // A goal memstore wouldn't set is refused before any model call.
+    let (status, v) = post(json!({"goal": {"id": "9bad", "statement": "x"}})).await;
+    assert_eq!(status, 400, "{v}");
+
+    // Nothing was kept: no read of the goal recorded, and the goal itself is not set.
+    drop(server);
+    let store = crate::local_store(dir.path()).await;
+    let read = store
+        .extracted_on(&Scope::Org, MAIN, &memstore::extract::goals::key("tried"))
+        .await
+        .unwrap();
+    assert!(read.is_empty(), "{read:?}");
+    let session = store.pin(&Scope::Org, MAIN).await.unwrap();
+    let goals = memstore::goal::list(
+        &session,
+        &store,
+        &memstore::Principal::new("admin", &[]),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(goals.iter().all(|g| g.goal.id != "tried"));
+}

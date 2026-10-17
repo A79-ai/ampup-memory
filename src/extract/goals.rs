@@ -713,17 +713,7 @@ pub(super) async fn run(
                 match r {
                     Ok(found) => {
                         if let Some(rep) = report.as_deref_mut() {
-                            rep.push(json!({
-                            "goal": g.goal.id, "episode_id": ep.episode_id, "source": ep.source,
-                            "episode_type": o.kind.name(), "actor": o.actor,
-                            "facts": found.facts.iter().map(|f| json!({
-                                "subject": f.entity, "predicate": f.predicate, "value": f.value, "unit": f.unit,
-                                "valid_from": f.valid_from, "valid_to": f.valid_to, "time_basis": f.time_basis,
-                                "cite": f.cite.as_deref().and_then(|c| serde_json::from_str::<Value>(c).ok()),
-                                "quote": f.quote,
-                            })).collect::<Vec<_>>(),
-                            "dropped": found.dropped,
-                        }));
+                            rep.push(described(&g.goal.id, &ep, &o, &found));
                         }
                         done.refused += found.dropped.len();
                         let e = by_actor.entry(o.actor.clone()).or_default();
@@ -777,6 +767,89 @@ pub(super) async fn run(
         }
     }
     Ok(done)
+}
+
+/// What a read found, as a dry run describes it: the facts it would write and the rows it dropped with why.
+fn described(goal_id: &str, ep: &Episode, o: &Offer, found: &Found) -> Value {
+    json!({
+        "goal": goal_id, "episode_id": ep.episode_id, "source": ep.source,
+        "episode_type": o.kind.name(), "actor": o.actor,
+        "facts": found.facts.iter().map(|f| json!({
+            "subject": f.entity, "predicate": f.predicate, "value": f.value, "unit": f.unit,
+            "valid_from": f.valid_from, "valid_to": f.valid_to, "time_basis": f.time_basis,
+            "cite": f.cite.as_deref().and_then(|c| serde_json::from_str::<Value>(c).ok()),
+            "quote": f.quote,
+        })).collect::<Vec<_>>(),
+        "dropped": found.dropped,
+    })
+}
+
+/// Most episodes one try reads: each is a model call.
+pub const TRY_MAX: usize = 5;
+
+/// Read `episodes` with `goal` as written, set or not, and commit nothing: per episode, what it would write
+/// and drop (as a dry run describes it), its type, the tokens it took and the start of its text; or why it
+/// couldn't be read. The goal is tried as it would run on main: its slice on each episode type's catalog,
+/// checked against the scope's schema.
+pub async fn try_goal(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    goal: goal::Goal,
+    episodes: Vec<Episode>,
+) -> Result<Vec<Value>> {
+    let base = store.schema(scope, MAIN).await?;
+    let g = Stored {
+        goal,
+        version: 0,
+        set_by: "try".into(),
+        set_at: String::new(),
+    };
+    let mut offers: BTreeMap<&'static str, Arc<Offer>> = BTreeMap::new();
+    let mut jobs = vec![];
+    let mut out = vec![];
+    for ep in episodes.into_iter().take(TRY_MAX) {
+        let Some(kind) = episode_types::of(&ep) else {
+            out.push(json!({"episode_id": ep.episode_id, "source": ep.source,
+                "error": "of no episode type: nothing extracts it"}));
+            continue;
+        };
+        let o = match offers.get(kind.name()) {
+            Some(o) => o.clone(),
+            None => {
+                // A slice that doesn't fit the type or the schema fails every episode of it the same way.
+                let o = Arc::new(Offer::new(ex, base.as_deref(), &g, kind)?);
+                offers.insert(kind.name(), o.clone());
+                o
+            }
+        };
+        jobs.push((ep, o));
+    }
+    let results: Vec<Value> = futures::stream::iter(jobs)
+        .map(|(ep, o)| {
+            let id = g.goal.id.clone();
+            async move {
+                let text = String::from_utf8_lossy(&ep.body);
+                let start: String = text.chars().take(600).collect();
+                match ex.extract_offer(&o, &ep).await {
+                    Ok(found) => {
+                        let mut v = described(&id, &ep, &o, &found);
+                        v["occurred_at"] = json!(ep.occurred_at);
+                        v["text"] = json!(start);
+                        v["tokens"] = json!(found.tokens.map(|(i, o)| json!({"in": i, "out": o})));
+                        v
+                    }
+                    Err(e) => json!({"episode_id": ep.episode_id, "source": ep.source,
+                        "episode_type": o.kind.name(), "occurred_at": ep.occurred_at, "text": start,
+                        "error": format!("{e:#}")}),
+                }
+            }
+        })
+        .buffer_unordered(ex.parallel(*PARALLEL))
+        .collect()
+        .await;
+    out.extend(results);
+    Ok(out)
 }
 
 /// Limits and prices for a backfill.

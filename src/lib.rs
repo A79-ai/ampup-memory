@@ -1111,6 +1111,11 @@ impl Session {
         .await
     }
 
+    /// Whether the session sees episode `episode_id` committed and the principal may read it.
+    pub fn can_read_episode(&self, episode_id: &str, who: &Principal) -> bool {
+        self.vis.can_see_episode(episode_id, who)
+    }
+
     /// An episode's body, if the session sees it committed and the principal may read it.
     pub async fn episode_body(
         &self,
@@ -2063,6 +2068,18 @@ impl Store {
     ) -> Result<(Vec<Episode>, Vec<String>)> {
         self.unread(scope, branch, extractor, limit, keep, false)
             .await
+    }
+
+    /// The newest `limit` episodes on main that `keep` takes, with their bodies, whether or not anything has
+    /// read them: what a goal is tried on.
+    pub async fn newest_where(
+        &self,
+        scope: &Scope,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+    ) -> Result<Vec<Episode>> {
+        // No extractor is named "": nothing counts as read.
+        Ok(self.unread(scope, MAIN, "", limit, keep, true).await?.0)
     }
 
     /// [`Store::to_extract_where`], newest first: a backfill reads recent history before old.

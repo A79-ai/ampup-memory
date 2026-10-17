@@ -2567,6 +2567,13 @@ async fn handle(
             json!({"error": "POST {source_prefix | source | episode_id} to /retract"}),
         ));
     }
+    let goals_try = !internal && path == "/goals/try";
+    if goals_try && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {goal, episode_ids?, sample?} to /goals/try"}),
+        ));
+    }
     let goals_route = !internal && path == "/goals";
     if goals_route && req.method() != hyper::Method::GET && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2650,6 +2657,7 @@ async fn handle(
         && !close_route
         && !facts_route
         && !goals_route
+        && !goals_try
         && !brief_route
         && !log_route
         && !feedback_route
@@ -3082,6 +3090,134 @@ async fn handle(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "goal set failed"}),
                     )
+                }
+            },
+        );
+    }
+    // `/goals/try`: a goal as written, set or not, read on a few episodes its writer may read, committing
+    // nothing. Who may set the scope's goals may try one; each episode is a model call.
+    if goals_try {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_write() || writes != Writes::Scope {
+            let why = format!(
+                "{} may not set {scope}'s goals, so may not try one",
+                who.user()
+            );
+            eprintln!("refused {path} for {}: {why}", who.user());
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        let Some(ex) = (match crate::extract::Extractor::from_env() {
+            Ok(ex) => ex,
+            Err(e) => {
+                eprintln!("goal try: {e:#}");
+                None
+            }
+        }) else {
+            return Ok(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "this memstore has no extraction model (MEMSTORE_EXTRACT), so a goal can't be tried here"}),
+            ));
+        };
+        let req = match serde_json::from_slice::<Value>(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "body is a JSON object: {goal, episode_ids?, sample?}"}),
+                ));
+            }
+        };
+        let goal = match crate::goal::Goal::parse(&req["goal"].to_string()) {
+            Ok(g) => g,
+            Err(e) => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": format!("{e:#}")}),
+                ));
+            }
+        };
+        let ids: Vec<String> = req["episode_ids"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max = crate::extract::goals::TRY_MAX;
+        if ids.len() > max {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": format!("try a goal on at most {max} episodes at a time")}),
+            ));
+        }
+        let sample = req["sample"].as_u64().unwrap_or(3).clamp(1, max as u64) as usize;
+        let store = state.store.read().unwrap().clone();
+        let main = match store.pin(&scope, crate::MAIN).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("goal try failed: {e:#}");
+                return Ok(reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "goal try failed"}),
+                ));
+            }
+        };
+        if let Err(e) = goal.effective_schema(main.schema().as_deref()) {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": format!("{e:#}")}),
+            ));
+        }
+        // The episodes named, or the newest the goal reads; either way only ones its writer may read.
+        let keep = |e: &crate::Episode| {
+            main.can_read_episode(&e.episode_id, &who)
+                && if ids.is_empty() {
+                    goal.sources.matches(e) && crate::extract::typed(&scope, e)
+                } else {
+                    ids.contains(&e.episode_id)
+                }
+        };
+        let limit = if ids.is_empty() { sample } else { ids.len() };
+        let episodes = match store.newest_where(&scope, limit, &keep).await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("goal try failed: {e:#}");
+                return Ok(reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "goal try failed"}),
+                ));
+            }
+        };
+        let missing: Vec<&String> = ids
+            .iter()
+            .filter(|i| !episodes.iter().any(|e| &e.episode_id == *i))
+            .collect();
+        if !missing.is_empty() {
+            return Ok(reply(
+                StatusCode::NOT_FOUND,
+                json!({"error": format!("no episode {} that you may read", missing[0])}),
+            ));
+        }
+        let id = goal.id.clone();
+        return Ok(
+            match crate::extract::goals::try_goal(&store, &scope, &ex, goal, episodes).await {
+                Ok(rows) => reply(
+                    StatusCode::OK,
+                    json!({"scope": scope.to_string(), "goal": id, "model": ex.model(), "episodes": rows}),
+                ),
+                Err(e) => {
+                    eprintln!("goal try failed: {e:#}");
+                    reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")}))
                 }
             },
         );

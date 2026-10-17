@@ -185,7 +185,7 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 19] = [
+const ROUTES: [&str; 20] = [
     "/search",
     "/query",
     "/episode",
@@ -201,6 +201,7 @@ const ROUTES: [&str; 19] = [
     "/metrics",
     "/browse",
     "/goals",
+    "/goals/try",
     "/telemetry",
     "/brief",
     "/ingest",
