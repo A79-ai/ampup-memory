@@ -568,6 +568,15 @@ impl Outbox {
         Ok(self.spooled()?.len())
     }
 
+    /// Drop every payload waiting to be sent; how many there were. The mirror keeps its copy of each.
+    pub fn clear(&self) -> anyhow::Result<usize> {
+        let n = self.spooled()?.len();
+        if n > 0 {
+            self.write_spool(&[])?;
+        }
+        Ok(n)
+    }
+
     /// Send `batch`; the number the control plane took. A batch refused as malformed (400) is sent again
     /// one by one, so only the payloads it refuses are dropped; any other answer is an error, and
     /// nothing is dropped.

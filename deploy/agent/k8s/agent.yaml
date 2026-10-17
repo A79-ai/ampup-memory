@@ -1,0 +1,103 @@
+# The deployment agent beside a memstore engine running as the Deployment `memstore` (container
+# `memstore`) in the namespace `memstore`. Change the names, the image repository and the agent's own
+# image to yours. The agent may read and patch that one Deployment and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: memstore-agent
+  namespace: memstore
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: memstore-agent
+  namespace: memstore
+rules:
+  # Read the engine's Deployment (its image, flag variables and rollout status) and patch it (the
+  # engine container's image and MEMSTORE_FLAG_* variables, and the restartedAt annotation). The rollout
+  # is judged from the Deployment's own status, so no access to its ReplicaSets or pods is needed.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["memstore"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: memstore-agent
+  namespace: memstore
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: memstore-agent
+subjects:
+  - kind: ServiceAccount
+    name: memstore-agent
+    namespace: memstore
+---
+# What the agent remembers: the generation it applied, the actions it ran, the control plane's key.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: memstore-agent-state
+  namespace: memstore
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memstore-agent
+  namespace: memstore
+spec:
+  # One agent, never two at once: Recreate, not a rolling update.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: memstore-agent}
+  template:
+    metadata:
+      labels: {app: memstore-agent}
+    spec:
+      serviceAccountName: memstore-agent
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: agent
+          # The same memstore binary, pinned by you: the agent never changes its own image.
+          image: us-docker.pkg.dev/YOUR-PROJECT/memstore/engine:1.0.0@sha256:YOUR-DIGEST
+          args: ["agent"]
+          env:
+            - {name: MEMSTORE_DEPLOYMENT_CREDENTIAL, value: /etc/memstore/deployment.json}
+            - {name: MEMSTORE_AGENT_STATE, value: /var/lib/memstore-agent/agent.state.json}
+            # The only repository the engine may run from; the control plane names a tag and digest.
+            - {name: MEMSTORE_AGENT_IMAGE_REPOSITORY, value: us-docker.pkg.dev/YOUR-PROJECT/memstore/engine}
+            - {name: MEMSTORE_AGENT_DEPLOYMENT, value: memstore}
+            - {name: MEMSTORE_AGENT_CONTAINER, value: memstore}
+            - {name: MEMSTORE_AGENT_HEALTH_URL, value: "http://memstore.memstore.svc:8080/healthz"}
+          volumeMounts:
+            - {name: credential, mountPath: /etc/memstore, readOnly: true}
+            - {name: state, mountPath: /var/lib/memstore-agent}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+      volumes:
+        # The deployment credential `memstore deployment enroll` wrote, as a Secret (the engine's own).
+        - name: credential
+          secret:
+            secretName: memstore-deployment
+            defaultMode: 0440
+        - name: state
+          persistentVolumeClaim:
+            claimName: memstore-agent-state

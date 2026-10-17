@@ -1,0 +1,902 @@
+//! The deployment agent (`memstore agent`) against a stand-in control plane and a stand-in Kubernetes
+//! API, both in this process: a new generation is rolled out and reported healthy; one that never
+//! becomes available, or whose engine isn't healthy, is rolled back and reported so, once; a desired
+//! state the control plane didn't sign changes nothing; an action delivered twice runs once. Before
+//! those, the checks the agent rests on, on their own: the control plane's signature (kind, id, key,
+//! freshness), generations only going forward, upgrade windows across midnight and the week's end, and
+//! the action allowlist.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use bytes::Bytes;
+use chrono::{TimeZone, Utc};
+use ed25519_dalek::{Signer, SigningKey};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, Response};
+use memstore::agent::{
+    self, Action, Agent, Config, Desired, Kind, Signed, Window, in_window, parse_action,
+    should_apply,
+};
+use memstore::telemetry::DeploymentId;
+use serde_json::{Value, json};
+
+const ID: &str = "dep-0123456789abcdef";
+const REPO: &str = "us-docker.pkg.dev/acme/memstore/engine";
+const OLD: &str = "us-docker.pkg.dev/acme/memstore/engine:1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const DIGEST: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+fn id() -> DeploymentId {
+    DeploymentId::try_from(ID.to_string()).unwrap()
+}
+
+fn key() -> SigningKey {
+    SigningKey::generate(&mut rand::rngs::OsRng)
+}
+
+/// What the control plane sends: `body` as a JSON string, signed as `kind` for `for_id`.
+fn sign(k: &SigningKey, kind: &str, for_id: &str, body: &Value) -> Signed {
+    let payload = body.to_string();
+    let sig = k.sign(format!("memstore-{kind}\n{for_id}\n{payload}").as_bytes());
+    Signed {
+        payload,
+        signature: B64.encode(sig.to_bytes()),
+    }
+}
+
+fn desired(generation: u64, tag: &str) -> Value {
+    json!({
+        "deployment": ID,
+        "issued_at": Utc::now().to_rfc3339(),
+        "generation": generation,
+        "image": {"tag": tag, "digest": DIGEST},
+        "flags": {"new_ranker": true, "old_path": false},
+        "policy": {"pinned": false, "windows": [], "actions_enabled": true},
+    })
+}
+
+fn check(k: &SigningKey, kind: Kind, s: &Signed) -> anyhow::Result<Desired> {
+    agent::verify(&k.verifying_key(), kind, &id(), s, Utc::now())
+}
+
+#[test]
+fn a_desired_state_the_control_plane_signed_for_us_verifies() {
+    let k = key();
+    let d = check(
+        &k,
+        Kind::Desired,
+        &sign(&k, "desired", ID, &desired(3, "1.2.0")),
+    )
+    .unwrap();
+    assert_eq!(d.generation, 3);
+    assert_eq!(d.image.unwrap().digest, DIGEST);
+}
+
+#[test]
+fn a_tampered_payload_is_refused() {
+    let k = key();
+    let mut s = sign(&k, "desired", ID, &desired(3, "1.2.0"));
+    s.payload = s.payload.replace("1.2.0", "6.6.6");
+    assert!(check(&k, Kind::Desired, &s).is_err());
+}
+
+#[test]
+fn a_payload_for_another_deployment_is_refused() {
+    let k = key();
+    // Signed for the other deployment: the signature doesn't hold for ours.
+    let mut other = desired(3, "1.2.0");
+    other["deployment"] = json!("dep-other");
+    assert!(check(&k, Kind::Desired, &sign(&k, "desired", "dep-other", &other)).is_err());
+    // Signed for ours but naming the other one.
+    assert!(check(&k, Kind::Desired, &sign(&k, "desired", ID, &other)).is_err());
+}
+
+#[test]
+fn a_payload_signed_as_the_other_kind_is_refused() {
+    let k = key();
+    let s = sign(&k, "actions", ID, &desired(3, "1.2.0"));
+    assert!(check(&k, Kind::Desired, &s).is_err());
+}
+
+#[test]
+fn a_payload_signed_by_another_key_is_refused() {
+    let s = sign(&key(), "desired", ID, &desired(3, "1.2.0"));
+    assert!(check(&key(), Kind::Desired, &s).is_err());
+}
+
+#[test]
+fn a_stale_or_future_payload_is_refused() {
+    let k = key();
+    for minutes in [-11, 11] {
+        let mut d = desired(3, "1.2.0");
+        d["issued_at"] = json!((Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339());
+        assert!(
+            check(&k, Kind::Desired, &sign(&k, "desired", ID, &d)).is_err(),
+            "{minutes} minutes"
+        );
+    }
+    let mut d = desired(3, "1.2.0");
+    d["issued_at"] = json!((Utc::now() - chrono::Duration::minutes(9)).to_rfc3339());
+    assert!(check(&k, Kind::Desired, &sign(&k, "desired", ID, &d)).is_ok());
+}
+
+#[test]
+fn generations_only_go_forward() {
+    assert!(should_apply(0, 1));
+    assert!(should_apply(4, 5));
+    assert!(
+        !should_apply(5, 5),
+        "the generation acted on is never acted on again"
+    );
+    assert!(!should_apply(5, 4), "nor one older");
+    assert!(!should_apply(5, 0));
+}
+
+fn window(days: &[u8], start: &str, hours: u32) -> Window {
+    serde_json::from_value(json!({"days": days, "start": start, "hours": hours})).unwrap()
+}
+
+/// 2026-10-18 is a Sunday.
+fn at(day: u32, h: u32, m: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, day, h, m, 0).unwrap()
+}
+
+#[test]
+fn no_window_means_any_time() {
+    assert!(in_window(&[], at(18, 3, 0)));
+}
+
+#[test]
+fn a_window_holds_from_its_start_for_its_hours_on_its_days() {
+    let w = [window(&[1, 3], "09:00", 4)]; // Monday and Wednesday, 09:00 to 13:00
+    assert!(in_window(&w, at(19, 9, 0)));
+    assert!(in_window(&w, at(21, 12, 59)));
+    assert!(!in_window(&w, at(19, 13, 0)));
+    assert!(!in_window(&w, at(19, 8, 59)));
+    assert!(!in_window(&w, at(20, 10, 0)), "not Tuesday");
+}
+
+#[test]
+fn a_window_runs_past_midnight_into_the_next_day() {
+    let w = [window(&[1], "22:00", 4)]; // Monday 22:00 to Tuesday 02:00
+    assert!(in_window(&w, at(19, 23, 30)));
+    assert!(in_window(&w, at(20, 1, 59)));
+    assert!(!in_window(&w, at(20, 2, 0)));
+    assert!(!in_window(&w, at(18, 23, 0)), "not Sunday night");
+}
+
+#[test]
+fn a_saturday_window_runs_on_into_sunday() {
+    let w = [window(&[6], "23:00", 3)]; // Saturday 23:00 to Sunday 02:00
+    assert!(in_window(&w, at(17, 23, 15)));
+    assert!(in_window(&w, at(18, 1, 30)));
+    assert!(!in_window(&w, at(18, 2, 0)));
+    assert!(!in_window(&w, at(17, 22, 59)));
+    // And a Sunday window doesn't hold late on Saturday.
+    assert!(!in_window(&[window(&[0], "00:00", 2)], at(17, 23, 59)));
+    assert!(in_window(&[window(&[0], "00:00", 24)], at(18, 23, 59)));
+}
+
+#[test]
+fn only_the_allowlisted_actions_with_their_own_arguments_parse() {
+    assert_eq!(parse_action("restart", &json!({})), Ok(Action::Restart));
+    assert_eq!(parse_action("restart", &Value::Null), Ok(Action::Restart));
+    assert_eq!(
+        parse_action("drain_spool", &json!({})),
+        Ok(Action::DrainSpool)
+    );
+    assert_eq!(
+        parse_action("clear_spool", &json!({})),
+        Ok(Action::ClearSpool)
+    );
+    assert_eq!(
+        parse_action("rotate_key", &json!({})),
+        Ok(Action::RotateKey)
+    );
+    assert_eq!(
+        parse_action("diagnostics", &json!({})),
+        Ok(Action::Diagnostics)
+    );
+    assert_eq!(
+        parse_action("reindex", &json!({"scope": "team:acme/sales"})),
+        Err("bad_args"),
+        "a / isn't in a scope the control plane sends"
+    );
+    assert_eq!(
+        parse_action("reindex", &json!({"scope": "org:acme"})),
+        Ok(Action::Reindex {
+            scope: "org:acme".into()
+        })
+    );
+    assert_eq!(
+        parse_action("shell", &json!({"cmd": "ls"})),
+        Err("unknown_kind")
+    );
+    assert_eq!(parse_action("Restart", &json!({})), Err("unknown_kind"));
+    assert_eq!(
+        parse_action("restart", &json!({"force": true})),
+        Err("bad_args")
+    );
+    assert_eq!(parse_action("diagnostics", &json!([])), Err("bad_args"));
+    assert_eq!(parse_action("reindex", &json!({})), Err("bad_args"));
+    assert_eq!(
+        parse_action("reindex", &json!({"scope": "org:acme", "all": true})),
+        Err("bad_args")
+    );
+    assert_eq!(
+        parse_action("reindex", &json!({"scope": 7})),
+        Err("bad_args")
+    );
+    assert_eq!(
+        parse_action("reindex", &json!({"scope": "org:acme; rm -rf /"})),
+        Err("bad_args")
+    );
+}
+
+// The stand-ins.
+
+type Handler = dyn Fn(&str, &str, &hyper::HeaderMap, &[u8]) -> (u16, Value) + Send + Sync;
+
+/// `handler` on a port of its own, bound before it is handed out.
+async fn serve(handler: Arc<Handler>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((conn, _)) = listener.accept().await else {
+                continue;
+            };
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let h = h.clone();
+                    async move {
+                        let (status, v) = h(&method, &path, &headers, &body);
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(v.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    url
+}
+
+/// The control plane: what it signs and hands out, and what the agent told it.
+struct Plane {
+    signer: SigningKey,
+    /// Signs desired states with this key instead (a forgery).
+    forger: Option<SigningKey>,
+    deployment_key: String,
+    desired: Value,
+    actions: Vec<Value>,
+    statuses: Vec<Value>,
+    results: Vec<(String, Value)>,
+    /// Result posts to answer 500 before taking one.
+    drop_results: usize,
+    /// Requests whose signature didn't verify.
+    unsigned: usize,
+}
+
+fn plane_handler(p: Arc<Mutex<Plane>>) -> Arc<Handler> {
+    Arc::new(move |method, path, h, body| {
+        let mut p = p.lock().unwrap();
+        let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let ok = memstore::deployment::verify(
+            &id(),
+            &p.deployment_key,
+            method,
+            path,
+            get("x-memstore-timestamp"),
+            get("x-memstore-signature"),
+            body,
+            Utc::now().timestamp(),
+        )
+        .is_ok()
+            && get("x-memstore-deployment") == ID;
+        if !ok {
+            p.unsigned += 1;
+            return (401, json!({"error": "unauthorized"}));
+        }
+        let v: Value = serde_json::from_slice(body).unwrap_or_default();
+        match (method, path) {
+            ("GET", "/v1/whoami") => (
+                200,
+                json!({"deployment": ID, "org": "acme",
+                       "control_plane_key": B64.encode(p.signer.verifying_key().to_bytes())}),
+            ),
+            ("GET", "/v1/desired") => {
+                let mut d = p.desired.clone();
+                d["issued_at"] = json!(Utc::now().to_rfc3339());
+                let k = p.forger.as_ref().unwrap_or(&p.signer);
+                (
+                    200,
+                    serde_json::to_value(sign(k, "desired", ID, &d)).unwrap(),
+                )
+            }
+            ("POST", "/v1/desired/status") => {
+                p.statuses.push(v);
+                (200, json!({"recorded": true}))
+            }
+            ("GET", "/v1/actions") => {
+                let body = json!({"deployment": ID, "issued_at": Utc::now().to_rfc3339(),
+                                  "actions": p.actions});
+                (
+                    200,
+                    serde_json::to_value(sign(&p.signer, "actions", ID, &body)).unwrap(),
+                )
+            }
+            ("POST", r) if r.starts_with("/v1/actions/") && r.ends_with("/result") => {
+                if p.drop_results > 0 {
+                    p.drop_results -= 1;
+                    return (500, json!({"error": "down"}));
+                }
+                let aid = r
+                    .trim_start_matches("/v1/actions/")
+                    .trim_end_matches("/result")
+                    .to_string();
+                // An action stays handed out until its result is in.
+                let before = p.actions.len();
+                p.actions.retain(|a| a["id"] != aid.as_str());
+                if p.actions.len() == before {
+                    return (404, json!({"error": "no such unfinished action"}));
+                }
+                p.results.push((aid, v));
+                (200, json!({"recorded": true}))
+            }
+            _ => (404, json!({"error": "not found"})),
+        }
+    })
+}
+
+/// The Kubernetes API, with one Deployment of two replicas and its health endpoint.
+#[derive(Default)]
+struct Kube {
+    image: String,
+    env: BTreeMap<String, String>,
+    generation: i64,
+    /// Images whose pods never become available.
+    never_available: HashSet<String>,
+    /// Images whose engine answers unhealthy.
+    unhealthy: HashSet<String>,
+    /// Every image a patch set, in order.
+    images: Vec<String>,
+    restarts: usize,
+    wrong_content_type: usize,
+}
+
+fn kube_handler(k: Arc<Mutex<Kube>>) -> Arc<Handler> {
+    Arc::new(move |method, path, h, body| {
+        let mut k = k.lock().unwrap();
+        if path == "/healthz" {
+            return if k.unhealthy.contains(&k.image) {
+                (503, json!({"ok": false}))
+            } else {
+                (200, json!({"ok": true}))
+            };
+        }
+        if path != "/apis/apps/v1/namespaces/engine/deployments/memstore" {
+            return (404, json!({"kind": "Status", "code": 404}));
+        }
+        if method == "PATCH" {
+            if h.get("content-type").and_then(|v| v.to_str().ok())
+                != Some("application/strategic-merge-patch+json")
+            {
+                k.wrong_content_type += 1;
+                return (415, json!({}));
+            }
+            let p: Value = serde_json::from_slice(body).unwrap();
+            if p["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"]
+                .is_string()
+            {
+                k.restarts += 1;
+            }
+            for c in p["spec"]["template"]["spec"]["containers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                assert_eq!(
+                    c["name"], "memstore",
+                    "only the engine's container is patched"
+                );
+                if let Some(i) = c["image"].as_str() {
+                    k.image = i.into();
+                    k.images.push(i.into());
+                }
+                for e in c["env"].as_array().into_iter().flatten() {
+                    let n = e["name"].as_str().unwrap().to_string();
+                    if e["$patch"] == "delete" {
+                        k.env.remove(&n);
+                    } else {
+                        k.env.insert(n, e["value"].as_str().unwrap().into());
+                    }
+                }
+            }
+            k.generation += 1;
+        }
+        let up = !k.never_available.contains(&k.image);
+        let env: Vec<Value> = k
+            .env
+            .iter()
+            .map(|(n, v)| json!({"name": n, "value": v}))
+            .collect();
+        (
+            200,
+            json!({
+                "metadata": {"name": "memstore", "namespace": "engine", "generation": k.generation},
+                "spec": {"replicas": 2, "template": {"spec": {"containers": [
+                    {"name": "memstore", "image": k.image, "env": env},
+                    {"name": "proxy", "image": "envoy:1"}]}}},
+                "status": {"observedGeneration": k.generation, "replicas": if up { 2 } else { 3 },
+                           "updatedReplicas": if up { 2 } else { 1 },
+                           "availableReplicas": if up { 2 } else { 0 }},
+            }),
+        )
+    })
+}
+
+struct Rig {
+    plane: Arc<Mutex<Plane>>,
+    kube: Arc<Mutex<Kube>>,
+    cfg: Config,
+    kube_url: String,
+    _dir: tempfile::TempDir,
+}
+
+/// An enrolled deployment (its credential pinning the control plane's key), the two stand-ins, and the
+/// agent's settings with short waits.
+async fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = key();
+    let (secret, public) = memstore::deployment::new_key();
+    let plane = Arc::new(Mutex::new(Plane {
+        signer: signer.clone(),
+        forger: None,
+        deployment_key: public,
+        desired: json!({"deployment": ID, "generation": 0, "image": null, "flags": {},
+                        "policy": {"pinned": false, "windows": [], "actions_enabled": true}}),
+        actions: vec![],
+        statuses: vec![],
+        results: vec![],
+        drop_results: 0,
+        unsigned: 0,
+    }));
+    let kube = Arc::new(Mutex::new(Kube {
+        image: OLD.into(),
+        env: BTreeMap::from([("MEMSTORE_FLAG_RETIRED".into(), "1".into())]),
+        generation: 7,
+        ..Default::default()
+    }));
+    let cp = serve(plane_handler(plane.clone())).await;
+    let kube_url = serve(kube_handler(kube.clone())).await;
+    let credential = dir.path().join("deployment.json");
+    write_credential(
+        &credential,
+        &cp,
+        &secret,
+        &B64.encode(signer.verifying_key().to_bytes()),
+    );
+    let cfg = Config {
+        state: Config::default_state(&credential, None),
+        credential,
+        telemetry_mirror: None,
+        control_plane_key: None,
+        trust_on_first_use: false,
+        image_repository: REPO.into(),
+        health_url: format!("{kube_url}/healthz"),
+        health_token: None,
+        poll: Duration::from_secs(30),
+        rollout_timeout: Duration::from_millis(800),
+        health_timeout: Duration::from_millis(300),
+        check_every: Duration::from_millis(50),
+    };
+    Rig {
+        plane,
+        kube,
+        cfg,
+        kube_url,
+        _dir: dir,
+    }
+}
+
+fn write_credential(path: &Path, cp: &str, secret: &str, cp_key: &str) {
+    let mut c = json!({"control_plane": cp, "deployment": ID, "secret_key": secret});
+    if !cp_key.is_empty() {
+        c["control_plane_key"] = json!(cp_key);
+    }
+    std::fs::write(path, c.to_string()).unwrap();
+}
+
+/// The SHA-256 of a base64 key's bytes, hex: what the agent logs for an operator to compare.
+fn fingerprint(b64: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(B64.decode(b64).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Rig {
+    /// A credential beside the rig's, for the same deployment, pinning `cp_key` (none: empty).
+    fn credential(&self, name: &str, cp_key: &str) -> std::path::PathBuf {
+        let cred: Value =
+            serde_json::from_str(&std::fs::read_to_string(&self.cfg.credential).unwrap()).unwrap();
+        let path = self._dir.path().join(name);
+        write_credential(
+            &path,
+            cred["control_plane"].as_str().unwrap(),
+            cred["secret_key"].as_str().unwrap(),
+            cp_key,
+        );
+        path
+    }
+
+    fn signer_key(&self) -> String {
+        B64.encode(self.plane.lock().unwrap().signer.verifying_key().to_bytes())
+    }
+
+    /// One round of the real `memstore agent`, with `credential`, its own state, and `env`: whether it
+    /// succeeded, and what it said on stderr.
+    async fn agent_bin(
+        &self,
+        credential: &Path,
+        state: &str,
+        env: &[(&str, &str)],
+    ) -> (bool, String) {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_memstore"));
+        cmd.args(["agent", "--once", "--credential"])
+            .arg(credential)
+            .arg("--state")
+            .arg(self._dir.path().join(state))
+            .args([
+                "--image-repository",
+                REPO,
+                "--namespace",
+                "engine",
+                "--health-url",
+                &self.cfg.health_url,
+            ])
+            .env("MEMSTORE_AGENT_KUBE_API", &self.kube_url);
+        for k in [
+            "MEMSTORE_CONTROL_PLANE_KEY",
+            "MEMSTORE_AGENT_TOFU",
+            "MEMSTORE_DEPLOYMENT_CREDENTIAL",
+            "MEMSTORE_TELEMETRY_MIRROR",
+            "MEMSTORE_AGENT_STATE",
+        ] {
+            cmd.env_remove(k);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    async fn agent(&self) -> Agent {
+        let target = agent::Kubernetes::at(
+            &self.kube_url,
+            None,
+            None,
+            "engine".into(),
+            "memstore".into(),
+            "memstore".into(),
+        )
+        .unwrap();
+        Agent::start(self.cfg.clone(), Box::new(target))
+            .await
+            .unwrap()
+    }
+
+    fn phases(&self) -> Vec<(u64, String, Option<String>)> {
+        self.plane
+            .lock()
+            .unwrap()
+            .statuses
+            .iter()
+            .map(|s| {
+                (
+                    s["generation"].as_u64().unwrap(),
+                    s["phase"].as_str().unwrap().to_string(),
+                    s["code"].as_str().map(String::from),
+                )
+            })
+            .collect()
+    }
+}
+
+fn phase(g: u64, p: &str, code: Option<&str>) -> (u64, String, Option<String>) {
+    (g, p.into(), code.map(String::from))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_generation_is_rolled_out_and_reported_healthy() {
+    let r = rig().await;
+    r.plane.lock().unwrap().desired = desired(1, "1.2.0");
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+
+    let want = format!("{REPO}:1.2.0@{DIGEST}");
+    {
+        let k = r.kube.lock().unwrap();
+        assert_eq!(
+            k.images,
+            vec![want.clone()],
+            "one patch, to repo:tag@digest"
+        );
+        assert_eq!(k.image, want);
+        assert_eq!(
+            k.env,
+            BTreeMap::from([
+                ("MEMSTORE_FLAG_NEW_RANKER".into(), "1".into()),
+                ("MEMSTORE_FLAG_OLD_PATH".into(), "0".into()),
+            ]),
+            "the flags in the same patch, and a flag no longer named removed"
+        );
+        assert_eq!(k.wrong_content_type, 0);
+    }
+    assert_eq!(
+        r.phases(),
+        vec![phase(1, "applying", None), phase(1, "healthy", None)]
+    );
+    assert_eq!(r.plane.lock().unwrap().statuses[1]["version"], "1.2.0");
+    assert_eq!(a.state().generation, 1);
+
+    // The next round says healthy again and changes nothing.
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().images.len(), 1);
+    assert_eq!(r.phases().last(), Some(&phase(1, "healthy", None)));
+
+    // A restarted agent remembers it applied generation 1, and never goes back to an older one.
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().images.len(), 1);
+    r.plane.lock().unwrap().desired = desired(2, "1.3.0");
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().images.len(), 2);
+    let n = r.phases().len();
+    r.plane.lock().unwrap().desired = desired(1, "1.2.0");
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.kube.lock().unwrap().image,
+        format!("{REPO}:1.3.0@{DIGEST}"),
+        "an older generation isn't applied"
+    );
+    assert_eq!(r.phases().len(), n, "nor reported");
+    assert_eq!(r.plane.lock().unwrap().unsigned, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollout_that_never_becomes_available_is_rolled_back_once() {
+    let r = rig().await;
+    let want = format!("{REPO}:2.0.0@{DIGEST}");
+    r.kube.lock().unwrap().never_available.insert(want.clone());
+    r.plane.lock().unwrap().desired = desired(4, "2.0.0");
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    {
+        let k = r.kube.lock().unwrap();
+        assert_eq!(k.images, vec![want.clone(), OLD.to_string()], "rolled back");
+        assert_eq!(
+            k.env,
+            BTreeMap::from([("MEMSTORE_FLAG_RETIRED".into(), "1".into())]),
+            "with the flags it had"
+        );
+    }
+    assert_eq!(
+        r.phases(),
+        vec![
+            phase(4, "applying", None),
+            phase(4, "rolled_back", Some("rollout_timeout"))
+        ]
+    );
+    // Not tried again: the next round only says so again.
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().images.len(), 2);
+    assert_eq!(
+        r.phases().last(),
+        Some(&phase(4, "rolled_back", Some("rollout_timeout")))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unhealthy_engine_after_a_rollout_is_rolled_back() {
+    let r = rig().await;
+    let want = format!("{REPO}:2.1.0@{DIGEST}");
+    r.kube.lock().unwrap().unhealthy.insert(want.clone());
+    r.plane.lock().unwrap().desired = desired(5, "2.1.0");
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().images, vec![want, OLD.to_string()]);
+    assert_eq!(
+        r.phases(),
+        vec![
+            phase(5, "applying", None),
+            phase(5, "rolled_back", Some("health_failed"))
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desired_state_the_control_plane_did_not_sign_changes_nothing() {
+    let r = rig().await;
+    {
+        let mut p = r.plane.lock().unwrap();
+        p.desired = desired(9, "6.6.6");
+        p.forger = Some(key());
+    }
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert!(r.kube.lock().unwrap().images.is_empty(), "no patch");
+    assert!(r.phases().is_empty(), "nothing reported for it");
+    assert_eq!(a.state().generation, 0);
+
+    // A control plane whose key isn't the pinned one isn't worked with at all.
+    let other = key();
+    let cred: Value =
+        serde_json::from_str(&std::fs::read_to_string(&r.cfg.credential).unwrap()).unwrap();
+    let mut cfg = r.cfg.clone();
+    cfg.credential = r._dir.path().join("other.json");
+    write_credential(
+        &cfg.credential,
+        cred["control_plane"].as_str().unwrap(),
+        cred["secret_key"].as_str().unwrap(),
+        &B64.encode(other.verifying_key().to_bytes()),
+    );
+    let target = agent::Kubernetes::at(
+        &r.kube_url,
+        None,
+        None,
+        "engine".into(),
+        "memstore".into(),
+        "memstore".into(),
+    )
+    .unwrap();
+    assert!(Agent::start(cfg, Box::new(target)).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_delivered_twice_runs_once_and_its_result_is_posted() {
+    let r = rig().await;
+    let expires = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+    {
+        let mut p = r.plane.lock().unwrap();
+        p.actions = vec![
+            json!({"id": "act-00000000000000aa", "kind": "restart", "args": {}, "expires_at": expires}),
+            json!({"id": "act-00000000000000bb", "kind": "shell", "args": {"cmd": "id"}, "expires_at": expires}),
+            json!({"id": "act-00000000000000cc", "kind": "drain_spool", "args": {}, "expires_at": expires}),
+        ];
+        // The first result is lost on the way: the control plane hands the action out again.
+        p.drop_results = 1;
+    }
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().restarts, 1);
+    assert_eq!(
+        r.plane.lock().unwrap().actions.len(),
+        1,
+        "the restart is redelivered"
+    );
+
+    a.tick().await.unwrap();
+    // And by an agent that restarted in between.
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().restarts, 1, "run once");
+    let p = r.plane.lock().unwrap();
+    assert!(p.actions.is_empty());
+    let results: BTreeMap<&str, &Value> = p.results.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results["act-00000000000000aa"], &json!({"outcome": "ok"}));
+    assert_eq!(
+        results["act-00000000000000bb"],
+        &json!({"outcome": "refused", "code": "unknown_kind"})
+    );
+    assert_eq!(
+        results["act-00000000000000cc"],
+        &json!({"outcome": "refused", "code": "unsupported"}),
+        "no spool shared with the agent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_actions_turned_off_none_runs() {
+    let r = rig().await;
+    let expires = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+    {
+        let mut p = r.plane.lock().unwrap();
+        p.desired["policy"]["actions_enabled"] = json!(false);
+        p.actions = vec![
+            json!({"id": "act-00000000000000aa", "kind": "restart", "args": {}, "expires_at": expires}),
+        ];
+    }
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(r.kube.lock().unwrap().restarts, 0);
+    assert!(r.plane.lock().unwrap().results.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_pinned_key_the_agent_refuses_to_start() {
+    let r = rig().await;
+    r.plane.lock().unwrap().desired = desired(1, "1.2.0");
+    let unpinned = r.credential("unpinned.json", "");
+    let (ok, err) = r.agent_bin(&unpinned, "unpinned.state.json", &[]).await;
+    assert!(!ok, "{err}");
+    assert!(err.contains("no control plane key"), "{err}");
+    assert!(r.kube.lock().unwrap().images.is_empty());
+    assert!(r.phases().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_key_whoami_contradicts_stops_the_agent_and_names_both() {
+    let r = rig().await;
+    r.plane.lock().unwrap().desired = desired(1, "1.2.0");
+    let other = B64.encode(key().verifying_key().to_bytes());
+    let pinned = r.credential("pinned-other.json", &other);
+    let (ok, err) = r.agent_bin(&pinned, "pinned-other.state.json", &[]).await;
+    assert!(!ok, "{err}");
+    assert!(err.contains(&fingerprint(&other)), "{err}");
+    assert!(err.contains(&fingerprint(&r.signer_key())), "{err}");
+    assert!(r.kube.lock().unwrap().images.is_empty());
+    // The same from MEMSTORE_CONTROL_PLANE_KEY, with a credential that pins nothing.
+    let unpinned = r.credential("unpinned.json", "");
+    let (ok, _) = r
+        .agent_bin(
+            &unpinned,
+            "unpinned.state.json",
+            &[("MEMSTORE_CONTROL_PLANE_KEY", &other)],
+        )
+        .await;
+    assert!(!ok);
+    assert!(r.kube.lock().unwrap().images.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trusting_the_key_on_first_use_is_opted_into_pins_it_and_warns() {
+    let r = rig().await;
+    r.plane.lock().unwrap().desired = desired(1, "1.2.0");
+    let unpinned = r.credential("unpinned.json", "");
+    let (ok, err) = r
+        .agent_bin(
+            &unpinned,
+            "tofu.state.json",
+            &[("MEMSTORE_AGENT_TOFU", "1")],
+        )
+        .await;
+    assert!(ok, "{err}");
+    let signer = r.signer_key();
+    assert!(err.contains("WARNING"), "{err}");
+    assert!(err.contains(&fingerprint(&signer)), "{err}");
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(r._dir.path().join("tofu.state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["control_plane_key"], signer.as_str(), "pinned");
+    assert_eq!(
+        r.kube.lock().unwrap().images,
+        vec![format!("{REPO}:1.2.0@{DIGEST}")],
+        "and acted on what that key signs"
+    );
+    // The kept key counts only while the opt-in stands.
+    let (ok, err) = r.agent_bin(&unpinned, "tofu.state.json", &[]).await;
+    assert!(!ok && err.contains("no control plane key"), "{err}");
+}

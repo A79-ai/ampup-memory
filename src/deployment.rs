@@ -38,6 +38,10 @@ pub struct Credential {
     pub deployment: DeploymentId,
     /// The Ed25519 private key, base64.
     secret_key: String,
+    /// The control plane's own public key (base64), pinned at enrollment: what its desired state and
+    /// actions are signed with ([`crate::agent`]). Absent in a credential from before it was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_plane_key: Option<String>,
 }
 
 impl Credential {
@@ -132,7 +136,7 @@ pub(crate) fn client() -> reqwest::Client {
         .expect("an http client")
 }
 
-fn open_private(path: &Path) -> Result<std::fs::File> {
+pub(crate) fn open_private(path: &Path) -> Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -275,10 +279,17 @@ pub async fn enroll(control_plane: &str, token: &str, out: &Path) -> Result<Cred
     let id = body["deployment"]
         .as_str()
         .context("no deployment in the answer")?;
+    // Pinned now, over the connection the one-time token was good on; a key that doesn't parse is refused.
+    let control_plane_key = body["control_plane_key"]
+        .as_str()
+        .map(|k| public_key(k).map(|_| k.to_string()))
+        .transpose()
+        .context("the control plane's key")?;
     let c = Credential {
         control_plane,
         deployment: DeploymentId::try_from(id.to_string())?,
         secret_key: secret,
+        control_plane_key,
     };
     c.save(out)?;
     Ok(c)

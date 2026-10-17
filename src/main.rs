@@ -126,6 +126,9 @@ enum Cmd {
     /// This install's identity with its control plane: enroll, rotate its key, check it
     #[command(subcommand)]
     Deployment(DeploymentCmd),
+    /// The deployment agent: a process apart from the engine that applies the control plane's signed
+    /// desired state (image, flags) to the engine's workload and runs its allowlisted actions
+    Agent(AgentArgs),
     /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
     #[command(subcommand)]
     Goal(GoalCmd),
@@ -361,6 +364,73 @@ enum DeploymentCmd {
         #[arg(long)]
         credential: Option<PathBuf>,
     },
+}
+
+#[derive(clap::Args)]
+struct AgentArgs {
+    /// The deployment credential (MEMSTORE_DEPLOYMENT_CREDENTIAL, else ~/.memstore/deployment.json)
+    #[arg(long)]
+    credential: Option<PathBuf>,
+    /// Where the agent keeps the generation it applied and the actions it ran (default: beside the
+    /// telemetry spool, `agent.state.json`)
+    #[arg(long, env = "MEMSTORE_AGENT_STATE")]
+    state: Option<PathBuf>,
+    /// The engine's telemetry mirror, on a volume shared with it: lets drain_spool and clear_spool act
+    #[arg(long, env = "MEMSTORE_TELEMETRY_MIRROR")]
+    telemetry_mirror: Option<PathBuf>,
+    /// The control plane's public key (base64), when the credential doesn't pin it
+    #[arg(long, env = "MEMSTORE_CONTROL_PLANE_KEY")]
+    control_plane_key: Option<String>,
+    /// With no key pinned (credential or --control-plane-key), trust the one /v1/whoami gives on first
+    /// use and keep it; its fingerprint is logged for you to check
+    #[arg(long, env = "MEMSTORE_AGENT_TOFU", action = clap::ArgAction::SetTrue,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    trust_control_plane_key_on_first_use: bool,
+    /// Where the engine runs: kubernetes (cloud-run and snowflake are not built yet)
+    #[arg(long, env = "MEMSTORE_AGENT_TARGET", default_value = "kubernetes")]
+    target: String,
+    /// The image repository the engine runs from; the control plane names only a tag and a digest
+    #[arg(long, env = "MEMSTORE_AGENT_IMAGE_REPOSITORY")]
+    image_repository: String,
+    /// The engine's namespace (default: the agent's own)
+    #[arg(long, env = "MEMSTORE_AGENT_NAMESPACE")]
+    namespace: Option<String>,
+    /// The engine's Deployment
+    #[arg(long, env = "MEMSTORE_AGENT_DEPLOYMENT", default_value = "memstore")]
+    deployment: String,
+    /// The engine's container in it
+    #[arg(long, env = "MEMSTORE_AGENT_CONTAINER", default_value = "memstore")]
+    container: String,
+    /// The Kubernetes API, instead of the in-cluster one (https, or http to this machine only)
+    #[arg(long, env = "MEMSTORE_AGENT_KUBE_API", hide = true)]
+    kube_api: Option<String>,
+    /// The engine's health: `/healthz`, or `/telemetry` with --health-token-file (default:
+    /// http://<deployment>.<namespace>.svc:8080/healthz)
+    #[arg(long, env = "MEMSTORE_AGENT_HEALTH_URL")]
+    health_url: Option<String>,
+    /// An admin key for --health-url, read from this file
+    #[arg(long, env = "MEMSTORE_AGENT_HEALTH_TOKEN_FILE")]
+    health_token_file: Option<PathBuf>,
+    /// Seconds between rounds (each give or take a fifth)
+    #[arg(long, env = "MEMSTORE_AGENT_POLL_SECONDS", default_value_t = 30)]
+    poll_seconds: u64,
+    /// Seconds a rollout may take before it is rolled back
+    #[arg(
+        long,
+        env = "MEMSTORE_AGENT_ROLLOUT_TIMEOUT_SECONDS",
+        default_value_t = 600
+    )]
+    rollout_timeout_seconds: u64,
+    /// Seconds a rolled-out engine has to answer healthy before it is rolled back
+    #[arg(
+        long,
+        env = "MEMSTORE_AGENT_HEALTH_TIMEOUT_SECONDS",
+        default_value_t = 120
+    )]
+    health_timeout_seconds: u64,
+    /// One round, then exit
+    #[arg(long)]
+    once: bool,
 }
 
 #[derive(Subcommand)]
@@ -1044,6 +1114,71 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::Agent(a) => {
+            use memstore::agent::{self, Agent, Config, Target};
+            let credential = a
+                .credential
+                .clone()
+                .unwrap_or_else(memstore::deployment::Credential::default_path);
+            let target: Box<dyn Target> = match a.target.as_str() {
+                "kubernetes" => Box::new(match &a.kube_api {
+                    Some(api) => agent::Kubernetes::at(
+                        api,
+                        None,
+                        None,
+                        a.namespace.clone().unwrap_or_else(|| "default".into()),
+                        a.deployment.clone(),
+                        a.container.clone(),
+                    )?,
+                    None => agent::Kubernetes::in_cluster(
+                        a.namespace.clone(),
+                        a.deployment.clone(),
+                        a.container.clone(),
+                    )?,
+                }),
+                "cloud-run" => Box::new(agent::CloudRun),
+                "snowflake" => Box::new(agent::Snowflake),
+                t => anyhow::bail!("--target is kubernetes, cloud-run or snowflake, not {t}"),
+            };
+            let namespace = match &a.namespace {
+                Some(n) => n.clone(),
+                None => std::fs::read_to_string(
+                    "/var/run/secrets/kubernetes.io/serviceaccount/namespace",
+                )
+                .map(|n| n.trim().to_string())
+                .unwrap_or_else(|_| "default".into()),
+            };
+            let health_token = a
+                .health_token_file
+                .as_ref()
+                .map(|f| std::fs::read_to_string(f).map(|t| t.trim().to_string()))
+                .transpose()?;
+            let cfg = Config {
+                state: a.state.clone().unwrap_or_else(|| {
+                    Config::default_state(&credential, a.telemetry_mirror.clone())
+                }),
+                credential,
+                telemetry_mirror: a.telemetry_mirror.clone(),
+                control_plane_key: a.control_plane_key.clone(),
+                trust_on_first_use: a.trust_control_plane_key_on_first_use,
+                image_repository: a.image_repository.clone(),
+                health_url: a.health_url.clone().unwrap_or_else(|| {
+                    format!("http://{}.{namespace}.svc:8080/healthz", a.deployment)
+                }),
+                health_token,
+                poll: std::time::Duration::from_secs(a.poll_seconds.max(1)),
+                rollout_timeout: std::time::Duration::from_secs(a.rollout_timeout_seconds),
+                health_timeout: std::time::Duration::from_secs(a.health_timeout_seconds),
+                check_every: std::time::Duration::from_secs(5),
+            };
+            let mut agent = Agent::start(cfg, target).await?;
+            if a.once {
+                agent.tick().await?;
+            } else {
+                agent.run().await?;
+            }
+            return Ok(());
+        }
         Cmd::Telemetry(TelemetryCmd::Check { file }) => {
             let text = if file == "-" {
                 std::io::read_to_string(std::io::stdin())?
@@ -1404,7 +1539,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Schema(SchemaCmd::Check { .. })
         | Cmd::EpisodeType(_)
         | Cmd::Telemetry(_)
-        | Cmd::Deployment(_) => {
+        | Cmd::Deployment(_)
+        | Cmd::Agent(_) => {
             unreachable!("handled before the catalog")
         }
     }
