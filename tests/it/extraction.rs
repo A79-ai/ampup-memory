@@ -611,14 +611,14 @@ async fn every_orgs_episodes_are_extracted_after_a_restart_and_the_walk_deletes_
     let (status, body) = post(
         format!("{s}/ingest"),
         &[("x-memstore-org", "acme")],
-        json!({"episodes": [{"source": "crm:1", "occurred_at": 1_760_000_000_000_000i64,
+        json!({"episodes": [{"source": "note:standup-1", "occurred_at": 1_760_000_000_000_000i64,
                               "acl": ["group:sales"], "body": text}]}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     before.abort();
     let acme = Scope::org("acme").unwrap();
-    let id = Episode::sourced("crm:1", text.as_bytes(), &[]).episode_id;
+    let id = Episode::sourced("note:standup-1", text.as_bytes(), &[]).episode_id;
 
     // A change from a newer engine: this one stops folding there, and must still delete nothing.
     store
