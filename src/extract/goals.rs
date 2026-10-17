@@ -704,7 +704,7 @@ pub(super) async fn run(
                     let r = ex.extract_offer(&o, &ep).await;
                     (ep, o, r)
                 })
-                .buffer_unordered(ex.parallel(PARALLEL))
+                .buffer_unordered(ex.parallel(*PARALLEL))
                 .collect()
                 .await;
             // One commit per episode type: its facts and the episodes they were read from, under its actor.
@@ -886,9 +886,9 @@ pub async fn backfill(
         let want = if opts.dry_run {
             left
         } else if opts.max_usd.is_some() {
-            left.min(PARALLEL * 4)
+            left.min(*PARALLEL * 4)
         } else {
-            left.min(ex.chunk(PARALLEL * 4))
+            left.min(ex.chunk(*PARALLEL * 4))
         };
         let (todo, unreadable) = store.to_backfill(scope, &vk, want, keep).await?;
         if todo.is_empty() && unreadable.is_empty() {
@@ -967,7 +967,7 @@ pub async fn backfill(
                 let r = ex.extract_offer(&o, &ep).await;
                 (ep, o, r)
             })
-            .buffer_unordered(ex.parallel(PARALLEL))
+            .buffer_unordered(ex.parallel(*PARALLEL))
             .collect()
             .await;
         let mut by_actor: BTreeMap<String, (Vec<Fact>, Vec<Extraction>)> = BTreeMap::new();

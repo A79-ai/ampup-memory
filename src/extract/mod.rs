@@ -42,6 +42,7 @@
 //! - `MEMSTORE_EXTRACT_THINKING=off`: Claude models answer without thinking first. Thinking is billed as
 //!   output: on 50 trial notes, Haiku 5.5 wrote 1.7k tokens a note with it and 0.7k without, and found 12%
 //!   fewer facts without.
+//! - `MEMSTORE_EXTRACT_PARALLEL`: requests in flight at once (default 8).
 //! - `MEMSTORE_EXTRACT_GOAL_BLIND=0` (or `off`, `false`): extract only what active goals read. Unset, the
 //!   episodes no active goal reads are extracted too, with the prompt below.
 
@@ -163,8 +164,17 @@ impl std::error::Error for Refused {}
 
 /// Longest text sent in one request; a longer episode is read up to here.
 const MAX_TEXT: usize = 60_000;
-/// Requests in flight at once.
-const PARALLEL: usize = 8;
+/// Requests in flight at once (`MEMSTORE_EXTRACT_PARALLEL`, default 8): a backlog of thousands of episodes goes
+/// faster with more, as far as the provider's rate limit allows.
+pub(crate) static PARALLEL: LazyLock<usize> = LazyLock::new(|| {
+    match std::env::var("MEMSTORE_EXTRACT_PARALLEL") {
+        Err(_) => 8,
+        Ok(v) => v.trim().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            eprintln!("MEMSTORE_EXTRACT_PARALLEL is a whole number above 0, not {v:?}: 8 requests in flight");
+            8
+        }),
+    }
+});
 
 /// The longest one model request may take, reply included (`MEMSTORE_MODEL_TIMEOUT_SECS`, default 600): a compile
 /// batch's reply runs to 16,000 tokens and takes minutes; at 120 s one τ²-bench batch was cut off every time.
@@ -1111,7 +1121,7 @@ async fn run_with(
                 let r = ex.found(schema, &ep).await;
                 (ep, r)
             })
-            .buffer_unordered(ex.parallel(PARALLEL))
+            .buffer_unordered(ex.parallel(*PARALLEL))
             .collect()
             .await;
         let try_failed = |episode_id: String| Extraction {
@@ -1173,7 +1183,7 @@ async fn run_with(
                     let r = ex.reconcile(store, scope, &ep, facts, refused, known).await;
                     (ep, r)
                 })
-                .buffer_unordered(ex.parallel(PARALLEL))
+                .buffer_unordered(ex.parallel(*PARALLEL))
                 .collect()
                 .await;
             let (mut facts, mut read, mut closures) = (vec![], vec![], vec![]);
