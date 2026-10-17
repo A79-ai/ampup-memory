@@ -11,6 +11,7 @@
 //! `MEMSTORE_PLATFORM=rest`), it runs on that REST catalog instead, in a team scope of its own that it drops
 //! afterwards.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use iceberg::{Catalog, NamespaceIdent};
@@ -70,13 +71,19 @@ fn query(i: usize, j: usize) -> String {
         .join(" ")
 }
 
-/// One call on a new connection (no pooling, as the gateway's urllib does): the status and the reply.
-async fn call(url: &str, body: &Value) -> (u16, Value) {
-    let client = reqwest::Client::builder()
+/// One client for every call, built once: building one loads the system's root certificates, which on macOS
+/// is a keychain read of tens of milliseconds, serialised through `trustd`, and would be timed as the search.
+/// No connection pool, so each call still opens a new connection, as the gateway's urllib does.
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
         .pool_max_idle_per_host(0)
         .build()
-        .unwrap();
-    let r = client
+        .unwrap()
+});
+
+/// One call on a new connection: the status and the reply.
+async fn call(url: &str, body: &Value) -> (u16, Value) {
+    let r = CLIENT
         .post(url)
         .bearer_auth(KEY)
         .body(body.to_string())
