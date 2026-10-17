@@ -246,6 +246,8 @@ pub fn schema() -> serde_json::Value {
 /// that leaves) and to the spool before any attempt to send it. The spool is sent in batches and
 /// keeps what the control plane hasn't taken, so an unreachable control plane loses nothing and stops
 /// nothing: the server goes on serving, and the spool drains when it's back.
+use anyhow::Context as _;
+
 pub struct Outbox {
     credential: std::path::PathBuf,
     mirror: std::path::PathBuf,
@@ -269,17 +271,31 @@ impl Outbox {
             Ok("on") | Err(_) => {}
             Ok(v) => anyhow::bail!("MEMSTORE_TELEMETRY is on or off, not {v}"),
         }
-        let credential = std::path::PathBuf::from(credential);
-        let dir = credential
-            .parent()
-            .map_or_else(|| std::path::PathBuf::from("."), |d| d.to_path_buf());
         let mirror = std::env::var("MEMSTORE_TELEMETRY_MIRROR")
-            .map_or_else(|_| dir.join("telemetry.jsonl"), Into::into);
-        Ok(Some(Outbox {
-            spool: dir.join("telemetry.spool.jsonl"),
+            .ok()
+            .map(Into::into);
+        Ok(Some(Self::at(credential.into(), mirror)))
+    }
+
+    /// The outbox for `credential`. The mirror is `mirror`, else `telemetry.jsonl` beside the credential,
+    /// and the spool sits beside the mirror: both are written on every payload, so a credential mounted
+    /// read-only (a Kubernetes secret) only needs a writable mirror path.
+    pub fn at(credential: std::path::PathBuf, mirror: Option<std::path::PathBuf>) -> Self {
+        let beside = |p: &std::path::Path, name: &str| {
+            p.parent()
+                .map_or_else(|| std::path::PathBuf::from("."), |d| d.to_path_buf())
+                .join(name)
+        };
+        let mirror = mirror.unwrap_or_else(|| beside(&credential, "telemetry.jsonl"));
+        Outbox {
+            spool: beside(&mirror, "telemetry.spool.jsonl"),
             credential,
             mirror,
-        }))
+        }
+    }
+
+    pub fn spool(&self) -> &std::path::Path {
+        &self.spool
     }
 
     pub fn mirror(&self) -> &std::path::Path {
@@ -296,12 +312,14 @@ impl Outbox {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.mirror)?
-            .write_all(line.as_bytes())?;
+            .open(&self.mirror)
+            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .with_context(|| format!("the telemetry mirror {}", self.mirror.display()))?;
         let mut lines = self.spooled()?;
         lines.push(line.trim_end().to_string());
         let keep = lines.len().saturating_sub(SPOOL_MAX);
         self.write_spool(&lines[keep..])
+            .with_context(|| format!("the telemetry spool {}", self.spool.display()))
     }
 
     fn spooled(&self) -> anyhow::Result<Vec<String>> {
@@ -402,5 +420,91 @@ impl Outbox {
             let done = now.iter().take_while(|l| lines[..n].contains(l)).count();
             self.write_spool(&now[done..])?;
         }
+    }
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn heartbeat() -> Envelope {
+        serde_json::from_str(r#"{"contract":1,"deployment":"dep-test","sent_at":"2026-10-17T04:05:26Z","payload":{"channel":"state","body":{"engine_version":"0.1.0","directory_event_version":1,"platform":"gcp","uptime_seconds":0,"health":"ok","conditions":[],"index_lag_seconds":0,"index_failures":0}}}"#)
+            .expect("a contract-1 state payload")
+    }
+
+    /// A directory nobody may write to, as a Kubernetes secret mount is; `None` where the test runs as
+    /// root, which writes anyway.
+    fn read_only_dir() -> Option<tempfile::TempDir> {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("deployment.json"), "{}").unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = d.path().join(".probe");
+        if std::fs::write(&probe, "").is_ok() {
+            let _ = std::fs::remove_file(probe);
+            return None;
+        }
+        Some(d)
+    }
+
+    #[test]
+    fn without_a_mirror_setting_the_mirror_and_spool_sit_beside_the_credential() {
+        let o = Outbox::at("/etc/memstore/deployment.json".into(), None);
+        assert_eq!(
+            o.mirror(),
+            std::path::Path::new("/etc/memstore/telemetry.jsonl")
+        );
+        assert_eq!(
+            o.spool(),
+            std::path::Path::new("/etc/memstore/telemetry.spool.jsonl")
+        );
+    }
+
+    #[test]
+    fn the_spool_follows_the_mirror() {
+        let o = Outbox::at(
+            "/etc/memstore/deployment.json".into(),
+            Some("/tmp/x/telemetry.jsonl".into()),
+        );
+        assert_eq!(
+            o.spool(),
+            std::path::Path::new("/tmp/x/telemetry.spool.jsonl")
+        );
+    }
+
+    /// The staging failure: the credential on a read-only mount and the mirror moved to a writable
+    /// directory. The spool stayed beside the credential, so every payload was refused and nothing
+    /// was ever sent ("telemetry: not recorded: Read-only file system").
+    #[test]
+    fn a_read_only_credential_with_a_writable_mirror_records_and_queues_payloads() {
+        let Some(ro) = read_only_dir() else { return };
+        let rw = tempfile::tempdir().unwrap();
+        let o = Outbox::at(
+            ro.path().join("deployment.json"),
+            Some(rw.path().join("telemetry.jsonl")),
+        );
+        o.record(&heartbeat())
+            .expect("recorded beside the writable mirror");
+        o.record(&heartbeat()).unwrap();
+        assert_eq!(o.pending().unwrap(), 2);
+        assert_eq!(
+            std::fs::read_to_string(o.mirror()).unwrap().lines().count(),
+            2
+        );
+        assert!(
+            std::fs::read_dir(ro.path()).unwrap().count() == 1,
+            "nothing written beside the credential"
+        );
+    }
+
+    #[test]
+    fn a_payload_that_cannot_be_recorded_names_the_file() {
+        let Some(ro) = read_only_dir() else { return };
+        let o = Outbox::at(ro.path().join("deployment.json"), None);
+        let err = format!("{:#}", o.record(&heartbeat()).unwrap_err());
+        assert!(
+            err.contains("telemetry mirror") && err.contains("telemetry.jsonl"),
+            "{err}"
+        );
     }
 }
