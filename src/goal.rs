@@ -75,7 +75,8 @@ pub struct Goal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cadence: Option<String>,
     /// Whether the engine compiles this goal's skills and AIP graphs as episodes come in (`crate::compile`).
-    /// Unset: yes, wherever a compile model is configured.
+    /// Unset: as the scope's org or team settings say (`set_settings`; off unless an admin turned it on).
+    /// False turns it off for this goal even where the scope compiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile: Option<bool>,
 }

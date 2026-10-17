@@ -130,6 +130,15 @@ impl Event {
             "team.add" => format!("add {user} to {org}/{team}"),
             "team.remove" => format!("remove {user} from {org}/{team}"),
             "org.profile" => format!("set the memory profile of {org}"),
+            "org.settings" => format!(
+                "set {org}{} settings: {}",
+                if team.is_empty() {
+                    "'s".to_string()
+                } else {
+                    format!("/{team}'s")
+                },
+                self.detail.as_deref().unwrap_or("{}")
+            ),
             "workspace.set" => format!("make {org} a workspace"),
             "auth.provider" => match self
                 .detail
@@ -282,6 +291,11 @@ pub struct Org {
     /// its limits and time to live ([`crate::workspace`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<crate::workspace::Spec>,
+    /// How the org's memory runs (`set_settings`), and each team's where its admins set it apart.
+    #[serde(skip_serializing_if = "Settings::is_empty")]
+    pub settings: Settings,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub team_settings: BTreeMap<String, Settings>,
     /// People an admin removed: a domain or a group doesn't bring them back (an invite does).
     #[serde(skip)]
     removed: BTreeSet<String>,
@@ -541,6 +555,28 @@ fn domain_of(user: &str) -> Option<&str> {
         .filter(|d| !d.is_empty())
 }
 
+/// How an org's (or a team's) memory runs, as its admins set it (`set_settings`). A team's setting wins over
+/// its org's; one set by neither is off.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    /// Whether the engine compiles active goals' skills and AIP graphs as their sources come in
+    /// (`crate::compile`): a model call per batch of sources, and documents written back into the scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<bool>,
+}
+
+impl Settings {
+    pub fn is_empty(&self) -> bool {
+        self.compile.is_none()
+    }
+    /// What `other` sets, over this.
+    fn merge(&mut self, other: Settings) {
+        if other.compile.is_some() {
+            self.compile = other.compile;
+        }
+    }
+}
+
 /// What an org told `memstore org init` it wants from memory.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
@@ -599,6 +635,10 @@ struct SnapOrg {
     created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<crate::workspace::Spec>,
+    #[serde(default, skip_serializing_if = "Settings::is_empty")]
+    settings: Settings,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    team_settings: BTreeMap<String, Settings>,
 }
 
 /// A service key as a snapshot keeps it: with its hash, never when it was last used (not the log's).
@@ -885,6 +925,7 @@ impl Directory {
                 }
                 ("team.delete", Some(t), _) => {
                     org.teams.remove(t);
+                    org.team_settings.remove(t);
                     // A team made again later is a new team: its old keys don't come back with it.
                     org.keys.retain(|_, k| {
                         let gone = k.team.as_deref() == Some(t);
@@ -927,6 +968,18 @@ impl Directory {
                         .detail
                         .as_deref()
                         .and_then(|d| serde_json::from_str(d).ok());
+                }
+                ("org.settings", t, _) => {
+                    if let Some(set) = e
+                        .detail
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str(d).ok())
+                    {
+                        match t {
+                            Some(t) => org.team_settings.entry(t.into()).or_default().merge(set),
+                            None => org.settings.merge(set),
+                        }
+                    }
                 }
                 ("auth.provider", _, _) => {
                     org.provider = e
@@ -1036,6 +1089,8 @@ impl Directory {
                     removed: o.removed.clone(),
                     created_at: o.created_at,
                     workspace: o.workspace.clone(),
+                    settings: o.settings.clone(),
+                    team_settings: o.team_settings.clone(),
                 };
                 (name, org)
             })
@@ -1089,6 +1144,8 @@ impl Directory {
                     removed: o.removed,
                     created_at: o.created_at,
                     workspace: o.workspace,
+                    settings: o.settings,
+                    team_settings: o.team_settings,
                 };
                 (name, org)
             })
@@ -1199,6 +1256,22 @@ impl Directory {
                         .is_some_and(|p| p.required))
             }
         }
+    }
+
+    /// Whether the engine compiles goals' skills in `scope` (`crate::compile`): its team's `compile` setting,
+    /// else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn compiles(&self, scope: &crate::Scope) -> bool {
+        let Some(org) = scope.org_name().and_then(|o| self.orgs.get(o)) else {
+            return false;
+        };
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(|s| s.compile)
+            .or(org.settings.compile)
+            .unwrap_or(false)
     }
 
     pub fn is_admin(&self, user: &str, via: &SignIn, org: &str) -> bool {
@@ -1353,6 +1426,13 @@ pub enum Change {
         org: String,
         profile: Profile,
     },
+    /// Set how the org's memory runs, or one team's (what it names; the rest stays as it was).
+    SetSettings {
+        org: String,
+        #[serde(default)]
+        team: Option<String>,
+        settings: Settings,
+    },
     /// Make the org's members, roles and teams what an IdP export says. Teams it names are created;
     /// members it doesn't list are removed, unless `keep_absent`.
     Sync {
@@ -1443,6 +1523,7 @@ impl Change {
             | Change::RemoveFromTeam { org, .. }
             | Change::Invite { org, .. }
             | Change::SetProfile { org, .. }
+            | Change::SetSettings { org, .. }
             | Change::Sync { org, .. }
             | Change::SetProvider { org, .. }
             | Change::RemoveProvider { org }
@@ -1696,6 +1777,17 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetProfile { profile, .. } => {
             let mut e = ev("org.profile");
             e.detail = Some(serde_json::to_string(profile)?);
+            vec![e]
+        }
+        Change::SetSettings { team, settings, .. } => {
+            if settings.is_empty() {
+                refuse!("settings names nothing to set (settings: {{\"compile\": true|false}})");
+            }
+            let mut e = ev("org.settings").detail(&serde_json::to_string(settings)?);
+            if let Some(t) = team {
+                has_team(t)?;
+                e = e.team(t);
+            }
             vec![e]
         }
         Change::SetProvider { provider: p, .. } => {

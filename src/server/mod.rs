@@ -613,6 +613,11 @@ pub async fn serve_with(
                 tokio::time::sleep(wait).await;
                 let store = st.store.read().unwrap().clone();
                 let scopes = walk.next(&st, &store).await;
+                // Only where an org's or a team's admins turned it on (`set_settings`): off by default.
+                let dir = crate::people::directory::Directory::load(&store).await.ok();
+                let scopes = scopes
+                    .into_iter()
+                    .filter(|s| dir.as_ref().is_some_and(|d| d.compiles(s)));
                 let (mut read, mut down) = (0, 0);
                 for scope in scopes {
                     match crate::compile::run_goals(&store, &scope, crate::MAIN, &cx, 100).await {
