@@ -102,34 +102,153 @@ impl Client {
     }
 }
 
+/// How recalled context begins.
+const RECALL_LEAD: &str = "From the team memory (memstore)";
+
+/// The coding agent a hook runs in: each names its hook input's fields and takes added context its own way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Harness {
+    ClaudeCode,
+    Codex,
+    Gemini,
+    Cursor,
+    Copilot,
+}
+
+impl Harness {
+    pub const ALL: [Harness; 5] = [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Gemini,
+        Harness::Cursor,
+        Harness::Copilot,
+    ];
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "claude-code" | "claude" => Harness::ClaudeCode,
+            "codex" => Harness::Codex,
+            "gemini" => Harness::Gemini,
+            "cursor" => Harness::Cursor,
+            "copilot" => Harness::Copilot,
+            other => bail!("no harness {other:?}: claude-code, codex, gemini, cursor or copilot"),
+        })
+    }
+
+    /// Its name on the command line and in sources (`<name>:<repo>:<session>`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => "claude-code",
+            Harness::Codex => "codex",
+            Harness::Gemini => "gemini",
+            Harness::Cursor => "cursor",
+            Harness::Copilot => "copilot",
+        }
+    }
+
+    /// How a condensed session names it.
+    fn label(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => "Claude Code",
+            Harness::Codex => "Codex",
+            Harness::Gemini => "Gemini CLI",
+            Harness::Cursor => "Cursor",
+            Harness::Copilot => "Copilot",
+        }
+    }
+
+    /// Context added to the session, as this harness takes it from a hook's stdout.
+    fn context(self, event: &str, context: &str) -> Value {
+        match self {
+            Harness::Cursor => json!({"additional_context": context}),
+            Harness::Copilot => json!({"additionalContext": context}),
+            Harness::ClaudeCode | Harness::Codex | Harness::Gemini => {
+                json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}})
+            }
+        }
+    }
+
+    /// The hook event name a recall answers to.
+    fn event(self, start: bool) -> &'static str {
+        match (self, start) {
+            (_, true) => "SessionStart",
+            (Harness::Gemini, false) => "BeforeAgent",
+            (_, false) => "UserPromptSubmit",
+        }
+    }
+}
+
+/// The first of `keys` the hook input carries as text: each harness names its fields its own way.
+fn field<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| input[*k].as_str().filter(|v| !v.is_empty()))
+}
+
+fn session_of(input: &Value) -> &str {
+    field(
+        input,
+        &[
+            "session_id",
+            "sessionId",
+            "conversation_id",
+            "trajectory_id",
+        ],
+    )
+    .unwrap_or_default()
+}
+
+fn transcript_of(input: &Value) -> Option<&str> {
+    field(input, &["transcript_path", "transcriptPath"])
+}
+
+fn cwd_of(input: &Value) -> &str {
+    field(input, &["cwd"])
+        .or_else(|| input["workspace_roots"][0].as_str())
+        .unwrap_or(".")
+}
+
+fn prompt_of(input: &Value) -> &str {
+    field(input, &["prompt", "user_prompt", "message"]).unwrap_or_default()
+}
+
 /// Run one hook. Failures are the caller's to report; `main` reports them and exits 0.
 pub async fn run(event: &str) -> Result<()> {
+    run_in(event, Harness::ClaudeCode).await
+}
+
+/// Run one hook for `harness`.
+pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
         return status(&Client::from_env(Duration::from_secs(5))).await;
     }
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
     let input: Value = serde_json::from_str(&input).context("hook input is not JSON")?;
-    // Claude Code gives all SessionEnd hooks 1.5 s together, then cancels them.
-    let timeout = match input["hook_event_name"].as_str() {
-        Some("SessionEnd") => Duration::from_millis(1200),
-        _ => Duration::from_secs(10),
+    // Claude Code gives all SessionEnd hooks 1.5 s together and Codex 1 to 3 s, then cancels them.
+    let ending = ["SessionEnd", "sessionEnd"]
+        .iter()
+        .any(|e| field(&input, &["hook_event_name", "hookEventName"]) == Some(*e));
+    let timeout = match ending {
+        true => Duration::from_millis(900),
+        false => Duration::from_secs(10),
     };
     let client = Client::from_env(timeout);
     match event {
-        "session-end" => remember_session(&client, &input, 0).await,
-        "stop" => remember_session(&client, &input, EVERY).await,
+        "session-end" => remember_session(&client, &input, 0, harness).await,
+        "stop" => remember_session(&client, &input, EVERY, harness).await,
         "session-start" => {
             let repo = repo_name(&input);
-            recall(&client, "SessionStart", &repo, &format!("about {repo}")).await
+            recall(&client, harness, true, &repo, &format!("about {repo}")).await
         }
         "prompt" => {
-            let prompt = input["prompt"].as_str().unwrap_or_default();
-            let session = input["session_id"].as_str().unwrap_or_default();
-            if prompt.trim().is_empty() || !first_prompt(session) {
+            let prompt = prompt_of(&input);
+            let session = session_of(&input);
+            // The first prompt of a session by default; every prompt with MEMSTORE_RECALL=every.
+            let every = std::env::var("MEMSTORE_RECALL").is_ok_and(|v| v == "every");
+            if prompt.trim().is_empty() || !(every || first_prompt(session)) {
                 return Ok(());
             }
-            recall(&client, "UserPromptSubmit", prompt, "that may bear on this").await
+            recall(&client, harness, false, prompt, "that may bear on this").await
         }
         other => bail!("no hook {other:?}: session-start, prompt, stop, session-end or status"),
     }
@@ -164,7 +283,7 @@ async fn status(client: &Client) -> Result<()> {
 
 /// The repo the session runs in: the git top level's name, else the working directory's.
 fn repo_name(input: &Value) -> String {
-    let cwd = input["cwd"].as_str().unwrap_or(".");
+    let cwd = cwd_of(input);
     let top = std::process::Command::new("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
         .output()
@@ -177,12 +296,30 @@ fn repo_name(input: &Value) -> String {
         .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Whether this is the session's first prompt: a marker file per session under the temp directory.
-fn first_prompt(session: &str) -> bool {
-    if session.is_empty() || session.contains(['/', '\\']) {
-        return false;
+/// The hooks' per-session markers, in a directory of the user's own under the temp directory: owner-only, so on
+/// a shared `/tmp` nobody else can plant a marker (or a link) in it. None when it isn't safe to use.
+fn marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
+    if session.is_empty() || session.contains(['/', '\\']) || session.starts_with('.') {
+        return None;
     }
-    let marker = std::env::temp_dir().join(format!("memstore-recalled-{session}"));
+    let dir = std::env::temp_dir().join("memstore-hooks");
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    let _ = b.create(&dir);
+    let m = std::fs::symlink_metadata(&dir).ok()?;
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0 {
+        return None;
+    }
+    m.is_dir().then(|| dir.join(format!("{kind}-{session}")))
+}
+
+/// Whether this is the session's first prompt: a marker file per session.
+fn first_prompt(session: &str) -> bool {
+    let Some(marker) = marker("recalled", session) else {
+        return false;
+    };
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -190,8 +327,14 @@ fn first_prompt(session: &str) -> bool {
         .is_ok()
 }
 
-/// Add the facts best matching `query` to Claude's context, as `event`'s hook output.
-async fn recall(client: &Client, event: &str, query: &str, what: &str) -> Result<()> {
+/// Add the facts best matching `query` to the session's context, as the harness takes a hook's output.
+async fn recall(
+    client: &Client,
+    harness: Harness,
+    start: bool,
+    query: &str,
+    what: &str,
+) -> Result<()> {
     let text = client
         .tool("search_memory", json!({"query": query, "k": RECALL}))
         .await?;
@@ -200,7 +343,7 @@ async fn recall(client: &Client, event: &str, query: &str, what: &str) -> Result
         return Ok(());
     }
     let mut context = format!(
-        "From the team memory (memstore), facts {what}. Each cites its source episodes; \
+        "{RECALL_LEAD}, facts {what}. Each cites its source episodes; \
          read one with the memstore get_episode tool, search more with search_memory.\n"
     );
     for f in facts {
@@ -212,29 +355,28 @@ async fn recall(client: &Client, event: &str, query: &str, what: &str) -> Result
             s("value")
         ));
     }
-    println!(
-        "{}",
-        json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}})
-    );
+    println!("{}", harness.context(harness.event(start), &context));
     Ok(())
 }
 
 /// Remember the session, when it has at least `new` prompts it hadn't when it was last remembered.
-async fn remember_session(client: &Client, input: &Value, new: usize) -> Result<()> {
+async fn remember_session(
+    client: &Client,
+    input: &Value,
+    new: usize,
+    harness: Harness,
+) -> Result<()> {
     if std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() == "off" {
         return Ok(());
     }
-    let session = input["session_id"].as_str().unwrap_or_default();
-    let path = input["transcript_path"]
-        .as_str()
-        .context("no transcript_path in the hook input")?;
+    let session = session_of(input);
+    let path = transcript_of(input).context("no transcript path in the hook input")?;
     let transcript = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     let repo = repo_name(input);
-    let Some((body, prompts)) = condense(&transcript, &repo, session) else {
+    let Some((body, prompts)) = condense_in(&transcript, &repo, session, harness) else {
         return Ok(()); // nothing was asked
     };
-    let marker = (!session.is_empty() && !session.contains(['/', '\\']))
-        .then(|| std::env::temp_dir().join(format!("memstore-remembered-{session}")));
+    let marker = marker("remembered", session);
     let before: usize = marker
         .as_ref()
         .and_then(|m| std::fs::read_to_string(m).ok())
@@ -246,7 +388,7 @@ async fn remember_session(client: &Client, input: &Value, new: usize) -> Result<
     client
         .post(
             "/remember",
-            &json!({"source": format!("claude-code:{repo}:{session}"), "body": body}),
+            &json!({"source": format!("{}:{repo}:{session}", harness.name()), "body": body}),
         )
         .await?;
     if let Some(m) = marker {
@@ -262,13 +404,126 @@ async fn remember_session(client: &Client, input: &Value, new: usize) -> Result<
 /// The transcript's format is Claude Code's own and may change between releases: lines that don't parse
 /// as expected are skipped, so a change loses detail rather than failing the hook.
 pub fn condense(transcript: &str, repo: &str, session: &str) -> Option<(String, usize)> {
-    let (mut turns, mut files) = (vec![], Vec::<String>::new());
-    let mut asked = 0;
-    for line in transcript.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+    condense_in(transcript, repo, session, Harness::ClaudeCode)
+}
+
+/// A message's role and text from one transcript line of any harness: the line itself, or its `message`,
+/// `payload` or `item`, holding `role` and `content` (text, or blocks of `text` / `input_text` /
+/// `output_text`). Tool calls, their results and reasoning carry no such text and are skipped.
+fn message_of(v: &Value) -> Option<(&str, String)> {
+    for m in [v, &v["message"], &v["payload"], &v["item"]] {
+        let Some(role) = m["role"].as_str() else {
             continue;
         };
+        // Cursor keeps the role on the line and the content under `message`.
+        let content = match &m["content"] {
+            Value::Null => &m["message"]["content"],
+            c => c,
+        };
+        let text = match content {
+            Value::String(s) => s.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter(|b| {
+                    matches!(
+                        b["type"].as_str(),
+                        Some("text" | "input_text" | "output_text") | None
+                    )
+                })
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => continue,
+        };
+        return Some((role, text));
+    }
+    None
+}
+
+/// Text in a user turn the person didn't write: command echoes, reminders, an agent's injected instructions or
+/// environment, and what these hooks recalled (kept out, so a recall never comes back as something said).
+fn injected(text: &str) -> bool {
+    text.is_empty()
+        || text.starts_with('<')
+        || text.starts_with("# AGENTS.md")
+        || text.starts_with(RECALL_LEAD)
+}
+
+/// Another harness's line in the shape [`message_of`] reads: Copilot's `{type: "user.message", data: {content}}`,
+/// Gemini CLI's `{type: "user" | "gemini", content}`, and Cursor's prompt in `<user_query>` unwrapped.
+fn normalized(mut v: Value) -> Value {
+    let role = match v["type"].as_str() {
+        Some("user.message") => Some("user"),
+        Some("assistant.message") => Some("assistant"),
+        Some("user") if v.get("message").is_none() => Some("user"),
+        Some("gemini" | "model") if v.get("message").is_none() => Some("model"),
+        _ => None,
+    };
+    if let Some(role) = role {
+        let content = match v["data"]["content"].clone() {
+            Value::Null => v["content"].clone(),
+            c => c,
+        };
+        v = json!({"role": role, "content": content});
+    }
+    if let Some((role, text)) = message_of(&v)
+        && role == "user"
+    {
+        let t = text.trim();
+        if let Some(inner) = t
+            .strip_prefix("<user_query>")
+            .and_then(|r| r.strip_suffix("</user_query>"))
+        {
+            return json!({"role": "user", "content": inner.trim()});
+        }
+    }
+    v
+}
+
+/// [`condense`] for a transcript written by `harness`.
+pub fn condense_in(
+    transcript: &str,
+    repo: &str,
+    session: &str,
+    harness: Harness,
+) -> Option<(String, usize)> {
+    let (mut turns, mut files) = (vec![], Vec::<String>::new());
+    let mut asked = 0;
+    // A transcript is JSON lines, or (Gemini CLI's saved chats) one JSON document holding its messages.
+    let whole = (harness != Harness::ClaudeCode)
+        .then(|| serde_json::from_str::<Value>(transcript).ok())
+        .flatten()
+        .and_then(|d| d["messages"].as_array().cloned());
+    let lines: Vec<Value> = match whole {
+        Some(messages) => messages,
+        None => transcript
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect(),
+    };
+    for v in lines {
+        let v = match harness {
+            Harness::ClaudeCode => v,
+            _ => normalized(v),
+        };
         if v["isMeta"].as_bool() == Some(true) || v["isSidechain"].as_bool() == Some(true) {
+            continue;
+        }
+        // Another harness's line: its user and assistant text, wherever its format keeps them.
+        if v["type"].as_str() != Some("user") && v["type"].as_str() != Some("assistant") {
+            if let Some((role, text)) = message_of(&v) {
+                let text = text.trim();
+                match role {
+                    "user" if !injected(text) => {
+                        asked += 1;
+                        turns.push(format!("User: {text}"));
+                    }
+                    "assistant" | "model" if !text.is_empty() => {
+                        turns.push(format!("{}: {text}", harness.label()));
+                    }
+                    _ => {}
+                }
+            }
             continue;
         }
         let content = &v["message"]["content"];
@@ -286,7 +541,7 @@ pub fn condense(transcript: &str, repo: &str, session: &str) -> Option<(String, 
                 };
                 let text = text.trim();
                 // Command echoes, reminders and other injected text, not the person.
-                if text.is_empty() || text.starts_with('<') {
+                if injected(text) {
                     continue;
                 }
                 asked += 1;
@@ -298,7 +553,13 @@ pub fn condense(transcript: &str, repo: &str, session: &str) -> Option<(String, 
                         Some("text") => {
                             let t = b["text"].as_str().unwrap_or_default().trim();
                             if !t.is_empty() {
-                                turns.push(format!("Claude: {t}"));
+                                turns.push(format!(
+                                    "{}: {t}",
+                                    match harness {
+                                        Harness::ClaudeCode => "Claude",
+                                        h => h.label(),
+                                    }
+                                ));
                             }
                         }
                         Some("tool_use") => {
@@ -324,7 +585,7 @@ pub fn condense(transcript: &str, repo: &str, session: &str) -> Option<(String, 
     if asked == 0 {
         return None;
     }
-    let mut body = format!("Claude Code session {session} in {repo}.\n");
+    let mut body = format!("{} session {session} in {repo}.\n", harness.label());
     if !files.is_empty() {
         body.push_str(&format!("Files changed: {}\n", files.join(", ")));
     }

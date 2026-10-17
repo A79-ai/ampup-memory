@@ -167,10 +167,29 @@ enum Cmd {
         #[arg(default_value_t = 10)]
         keep: usize,
     },
-    /// A Claude Code hook (the plugin in plugins/claude-code): session-start, prompt, stop, session-end or
-    /// status, reading the hook's JSON on stdin and talking to MEMSTORE_URL. Never fails the session: errors
-    /// go to stderr and it exits 0
-    Hook { event: String },
+    /// Register memstore's hooks and MCP server in a coding agent: `memstore hooks install --harness codex`
+    /// (codex, gemini, cursor or copilot; Claude Code installs its plugin). `uninstall` takes them out
+    Hooks {
+        /// install or uninstall
+        action: String,
+        #[arg(long)]
+        harness: String,
+        /// The memstore server, written into the hooks and MCP entry (MEMSTORE_URL otherwise, read when they run)
+        #[arg(long)]
+        url: Option<String>,
+        /// Say what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// A coding agent's hook (`memstore hooks install` registers them; the Claude Code plugin too):
+    /// session-start, prompt, stop, session-end or status, reading the hook's JSON on stdin and talking to
+    /// MEMSTORE_URL. Never fails the session: errors go to stderr and it exits 0
+    Hook {
+        event: String,
+        /// The agent it runs in: claude-code, codex, gemini, cursor or copilot
+        #[arg(long, default_value = "claude-code")]
+        harness: String,
+    },
     /// Read the episodes an active goal reads that it hasn't read yet, and commit the facts found;
     /// then the rest (MEMSTORE_EXTRACT_GOAL_BLIND=0 skips them). MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
@@ -891,8 +910,49 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return aggregate(&store, scope, *now, subject.as_deref(), *dry_run, *show).await;
         }
-        Cmd::Hook { event } => {
-            if let Err(e) = memstore::hook::run(event).await {
+        Cmd::Hooks {
+            action,
+            harness,
+            url,
+            dry_run,
+        } => {
+            let h = memstore::hook::Harness::parse(harness)?;
+            let remove = match action.as_str() {
+                "install" => false,
+                "uninstall" => true,
+                other => anyhow::bail!("memstore hooks install|uninstall, not {other}"),
+            };
+            let changes = memstore::hook_install::apply(h, url.as_deref(), remove, *dry_run)?;
+            let lead = if *dry_run { "would change" } else { "changed" };
+            if changes.is_empty() {
+                println!("{}: nothing to change", h.name());
+            }
+            for c in &changes {
+                println!("{lead} {}: {}", c.path.display(), c.what);
+            }
+            if !remove
+                && memstore::hook_install::writes_token(h)
+                && std::env::var("MEMSTORE_TOKEN").is_ok()
+            {
+                println!(
+                    "note: {} can't read MEMSTORE_TOKEN from the environment, so its MCP entry holds the token",
+                    h.name()
+                );
+            }
+            if !remove && !changes.is_empty() {
+                println!(
+                    "restart {} to load them; `memstore hook status` checks the server",
+                    h.name()
+                );
+            }
+            return Ok(());
+        }
+        Cmd::Hook { event, harness } => {
+            let r = match memstore::hook::Harness::parse(harness) {
+                Ok(h) => memstore::hook::run_in(event, h).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = r {
                 eprintln!("memstore hook {event}: {e:#}");
             }
             return Ok(());
@@ -1336,6 +1396,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
         | Cmd::Hook { .. }
+        | Cmd::Hooks { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
