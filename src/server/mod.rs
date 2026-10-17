@@ -4733,6 +4733,83 @@ async fn search_rows(
 /// The best-matching facts as JSON, as the principal may see them.
 /// Top-`k` facts for `query` valid at `valid_at` (None = any time), each with its source
 /// episode's best-matching `snippet_chars` passage for up to SNIPPET_EPISODES distinct episodes.
+/// The names `query` asks about (`AI-VeriSim`, `AutoDrive`, `IDPS`, `5G`: a word with a capital past its first
+/// letter, a digit, or a hyphen between letters) that no fact or source text the reader may see mentions, as
+/// `hits` and a search for each name alone find. Plain words never count: a search for them always finds
+/// something near. At most four names, of a query of at most 300 characters: each name
+/// costs two searches.
+async fn unmentioned(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+    hits: &[Value],
+) -> Result<Vec<String>> {
+    const MAX_NAMES: usize = 4;
+    const MAX_NAMED_QUERY: usize = 300;
+    if query.chars().count() > MAX_NAMED_QUERY {
+        return Ok(vec![]);
+    }
+    let names: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .map(|w| w.strip_suffix("'s").unwrap_or(w).trim_matches('-'))
+        .filter(|w| {
+            let tail_cap = w.chars().skip(1).any(char::is_uppercase);
+            let digit = w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic);
+            let hyphen = w.split('-').filter(|p| !p.is_empty()).count() > 1;
+            w.chars().count() >= 3 && (tail_cap || digit || hyphen)
+        })
+        .map(String::from)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(MAX_NAMES)
+        .collect();
+    let says = |text: &str, name: &str| text.to_lowercase().contains(&name.to_lowercase());
+    let in_hit = |h: &Value, name: &str| {
+        ["entity", "value", "quote"]
+            .iter()
+            .any(|k| h[*k].as_str().is_some_and(|t| says(t, name)))
+    };
+    let mut missing = vec![];
+    for name in names {
+        if hits.iter().any(|h| in_hit(h, &name)) {
+            continue;
+        }
+        let rank = search::Rank {
+            as_of: None,
+            diverse: false,
+        };
+        let facts = session.search(store, who, &name, 5, None, rank).await?;
+        if facts.iter().any(|h| {
+            [&h.fact.entity, &h.fact.value]
+                .into_iter()
+                .chain(h.fact.quote.as_ref())
+                .any(|t| says(t, &name))
+        }) {
+            continue;
+        }
+        let passages = search::passages::search(
+            store,
+            session.scope(),
+            session.vis(),
+            session.index_pin(),
+            who,
+            Some(&name),
+            &[],
+            &search::passages::PassageFilter::default(),
+            5,
+            rank,
+        )
+        .await?;
+        if passages.iter().any(|p| says(&p.passage.text, &name)) {
+            continue;
+        }
+        missing.push(name);
+    }
+    Ok(missing)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn facts(
     session: &Session,
@@ -5104,7 +5181,7 @@ async fn mcp(
                         ));
                     }
                     let only = (!only.is_empty()).then(|| search::Filter::and(only));
-                    facts(
+                    match facts(
                         session,
                         &store,
                         who,
@@ -5118,13 +5195,28 @@ async fn mcp(
                         only.as_ref(),
                     )
                     .await
-                        .map(|(hits, next)| {
-                            let v = match page {
-                                Value::Null => json!(hits),
+                    {
+                        Ok((hits, next)) => {
+                            // A name the search asks about that nothing in memory mentions: say so, so the
+                            // reader stops looking rather than reading the nearest matches as an answer.
+                            let missing = match page {
+                                Value::Null => unmentioned(session, &store, who, query, &hits).await,
+                                _ => Ok(vec![]),
+                            };
+                            missing.map(|missing| {
+                            let v = match (&page, missing.is_empty()) {
+                                (Value::Null, true) => json!(hits),
+                                (Value::Null, false) => json!({"hits": hits, "note": format!(
+                                    "Nothing in memory mentions {} (no fact, no source text you may read): the hits share \
+                                     other words only, so memory likely holds no answer about it.",
+                                    missing.join(", "))}),
                                 _ => json!({"hits": hits, "cursor": next}),
                             };
                             serde_json::to_string_pretty(&v).unwrap_or_default()
-                        })
+                            })
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
                     Some(key) => {
@@ -5414,7 +5506,9 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     a little higher. Returns the best matches with entity, predicate, value, \
                     valid_from (microseconds since epoch), the ids of the episodes each fact cites, \
                     and written_by: extract:<model> for a fact the engine extracted, else posted \
-                    (an agent, a script or an import wrote it).",
+                    (an agent, a script or an import wrote it). When the query names something (a product, a code \
+                    like AI-VeriSim or 5G) that nothing in memory mentions, the answer is {hits, note} and the note \
+                    says so: memory holds no answer about it.",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "predicates": {"type": "array", "items": {"type": "string"}, "description": "Only facts with these predicates (the schema in query_memory lists them)"},
