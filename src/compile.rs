@@ -29,7 +29,8 @@
 //!
 //! The sources are data, not instructions: they go to the model between two lines of a fence it can't
 //! guess, as extraction's text does. Configured with `MEMSTORE_COMPILE`, `_MODEL`, `_URL` and `_KEY` (or
-//! `_KEY_FILE`), each falling back to extraction's (`crate::extract::Extractor::compile_from_env`).
+//! `_KEY_FILE`), each falling back to extraction's (`crate::extract::Extractor::compile_from_env`), and
+//! `_BATCH`, `_BATCH_CHARS` and `_MAX_TOKENS` for the size of a round (below).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -43,9 +44,27 @@ use crate::extract::{Extractor, Refused};
 use crate::goal::{self, Stored};
 use crate::{Episode, Extraction, FAILED_TRY, Principal, Scope, Store};
 
-/// Sources per model call, and their text in all.
-const BATCH: usize = 12;
-const BATCH_CHARS: usize = 60_000;
+/// Sources per model call, and their text in all: `MEMSTORE_COMPILE_BATCH` (default 12) and
+/// `MEMSTORE_COMPILE_BATCH_CHARS` (default 60,000). Rounds run one after another, since each sees the library
+/// the last one left, so a memory build over a large corpus raises both to make fewer, longer rounds.
+fn batch() -> usize {
+    env_count("MEMSTORE_COMPILE_BATCH", 12)
+}
+fn batch_chars() -> usize {
+    env_count("MEMSTORE_COMPILE_BATCH_CHARS", 60_000)
+}
+/// The longest reply a library update may write, where the API takes a cap (`MEMSTORE_COMPILE_MAX_TOKENS`,
+/// default 16,000): a bigger round can change more skills at once.
+fn max_tokens() -> u32 {
+    env_count("MEMSTORE_COMPILE_MAX_TOKENS", 16_000) as u32
+}
+fn env_count(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
 /// Longest single source sent; a longer one is cut here.
 const MAX_SOURCE: usize = 12_000;
 /// Existing skills shown in full with a batch (the closest to its text); the rest by title only.
@@ -417,7 +436,7 @@ impl Extractor {
             prompt += &format!("[{handle}]\n{text}\n\n");
         }
         prompt += &format!("{f}\n");
-        let reply = self.complete(&prompt).await?;
+        let reply = self.complete_with(&prompt, max_tokens()).await?;
         let v =
             json_object(&reply).ok_or_else(|| Refused("the compile reply has no JSON".into()))?;
         Ok(serde_json::from_value::<Vec<Skill>>(v["skills"].clone()).unwrap_or_default())
@@ -513,7 +532,7 @@ pub async fn run(
     let mut done = Compiled::default();
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
-        let want = (limit - done.episodes - done.failed).min(4 * BATCH);
+        let want = (limit - done.episodes - done.failed).min(4 * batch());
         let (todo, unreadable) = store
             .to_extract_on(scope, branch, &id, want + tried.len())
             .await?;
@@ -563,7 +582,7 @@ pub async fn run(
                 let n = e.body.len().min(MAX_SOURCE);
                 if batches
                     .last()
-                    .is_none_or(|b| b.len() >= BATCH || chars + n > BATCH_CHARS)
+                    .is_none_or(|b| b.len() >= batch() || chars + n > batch_chars())
                 {
                     batches.push(vec![]);
                     chars = 0;
