@@ -30,9 +30,9 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, FEEDBACK, KEY_USAGE, LEDGER, Ledger, MAIN,
-    QA_LOG, QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path, optional_strings,
-    read_files, strings, timestamps,
+    AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, FEEDBACK, KEY_USAGE, LEDGER,
+    Ledger, MAIN, QA_LOG, QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path,
+    optional_strings, read_files, strings, timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -416,6 +416,26 @@ impl Store {
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&ident).await? {
             return Ok(Forgotten::default());
+        }
+        // Summaries made for them (their audience names them), and their asking for one.
+        // As readers' tokens hold them (`norm_id`), and as given.
+        let theirs = [
+            format!("user:{}", crate::auth::acl::norm_id(user.trim())),
+            format!("user:{}", user.trim()),
+        ];
+        let names_them = |audience: &str| {
+            crate::aggregate::audience_tokens(audience)
+                .iter()
+                .any(|t| theirs.contains(t))
+        };
+        for table in [AGG_REQUESTS, AGGREGATES] {
+            self.rewrite_table(ns, table, &mut |b| {
+                Ok(optional_strings(b, "audience")
+                    .iter()
+                    .map(|a| Some(!a.as_deref().is_some_and(names_them)))
+                    .collect())
+            })
+            .await?;
         }
         // What they asked the memory is theirs too.
         let asked = self

@@ -88,6 +88,7 @@ const RETRACTIONS: &str = "episode_retractions";
 /// What a goal's summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 const AGGREGATES: &str = "aggregates";
+const AGG_REQUESTS: &str = "aggregate_requests";
 const QA_LOG: &str = "qa_log";
 const FEEDBACK: &str = "feedback";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
@@ -990,6 +991,12 @@ impl Session {
             .await
     }
 
+    /// Whether this session reads main as it is now (no branch, no snapshot or page pin): where the engine's
+    /// own bookkeeping may be written from a read.
+    pub fn on_main_now(&self) -> bool {
+        self.branch == MAIN && self.at.is_none()
+    }
+
     /// The time this session reads as of: its snapshot's, else now (µs since the epoch).
     pub fn now(&self) -> i64 {
         self.at.unwrap_or_else(now_micros)
@@ -1516,6 +1523,8 @@ impl Store {
             .await?;
         self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
             .await?;
+        self.ensure_table(&ns, AGG_REQUESTS, agg_requests_schema()?)
+            .await?;
         self.ensure_table(&ns, QA_LOG, qa_log_schema()?).await?;
         self.ensure_table(&ns, FEEDBACK, feedback_schema()?).await?;
         {
@@ -1526,6 +1535,7 @@ impl Store {
             absent.remove(&format!("{ns}.{RETRACTIONS}"));
             absent.remove(&format!("{ns}.{RETENTION}"));
             absent.remove(&format!("{ns}.{AGGREGATES}"));
+            absent.remove(&format!("{ns}.{AGG_REQUESTS}"));
             absent.remove(&format!("{ns}.{QA_LOG}"));
             absent.remove(&format!("{ns}.{FEEDBACK}"));
         }
@@ -5121,6 +5131,18 @@ fn retention_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
         ("body", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+/// Audiences a brief found no summary for over all the episodes they may read: the next aggregation builds one.
+fn agg_requests_schema() -> Result<Schema> {
+    schema(&[
+        ("commit_id", true, PrimitiveType::String),
+        ("goal", true, PrimitiveType::String),
+        ("subject", true, PrimitiveType::String),
+        // `for:` and the reader's ACL tokens, `+`-joined (`for:group:sales+user:amy@acme.com`).
+        ("audience", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
     ])
 }

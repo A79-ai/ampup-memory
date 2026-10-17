@@ -67,7 +67,22 @@ pub async fn brief(
     who: &Principal,
     subject: &str,
 ) -> Result<Value> {
-    let rows = crate::aggregate::current(session, store, who, subject).await?;
+    let (rows, coverage) = crate::aggregate::current_covering(session, store, who, subject).await?;
+    // A summary over fewer episodes than the reader may read: ask for one over all of them (on main, as it is
+    // now), built by the next aggregation. A failure to ask costs only that: the brief is served as is.
+    let partial: Vec<&crate::aggregate::Coverage> =
+        coverage.iter().filter(|c| c.covers < c.of).collect();
+    if !partial.is_empty() && session.on_main_now() {
+        let audience = crate::aggregate::audience_of(who);
+        for c in &partial {
+            if let Err(e) = store
+                .request_aggregate(session.scope(), &c.goal, subject, &audience)
+                .await
+            {
+                eprintln!("brief: asking for {subject}'s summary for its reader failed: {e:#}");
+            }
+        }
+    }
     let facts = session.read(store, who, None).await?;
     let by_id: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let flags: HashMap<&str, &String> = rows
@@ -180,12 +195,18 @@ pub async fn brief(
         "summarised": summarised,
         "aggregator": rows.first().map(|r| r.aggregator.clone()),
         "as_of": rows.first().map(|r| r.as_of),
+        "covers": coverage.iter().map(|c| json!({"goal": c.goal, "episodes": c.covers, "of": c.of})).collect::<Vec<_>>(),
         "scorecard": scorecard,
         "gaps": gaps,
         "open_items": open,
         "closed_items": closed,
         "facts": [],
     });
+    if !partial.is_empty() {
+        out["partial"] = json!(
+            "The summary covers fewer of the subject's episodes than you may read: one over all of them is on its way."
+        );
+    }
     if !summarised {
         out["note"] = json!(
             "No summary you may read: the subject isn't aggregated yet, or its summary draws on an episode you can't read."

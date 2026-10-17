@@ -20,6 +20,13 @@
 //! A subject is summarised per audience: once over all its episodes (`*`), and once for each ACL entry that
 //! may read only some of them, over those (at most six runs, widest first). A reader gets the widest run they
 //! may read whole, so a rep on one call of a two-call deal gets a summary of that call rather than none.
+//!
+//! A reader whose access no single entry gives (their user and a group) asks for their own: when the widest run
+//! they may read covers fewer of the subject's episodes than they may read, the brief says so (`covers`,
+//! `partial`) and records a request for their audience (their ACL tokens) in `aggregate_requests`. The next
+//! aggregation builds a run over exactly the episodes that audience may read; anyone with the same access reads
+//! it too. A request, like any run, draws only on episodes its audience may read, and a reader still sees a run
+//! only if they may read all of it. Forgetting a person drops their requests and the runs made for them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -33,8 +40,9 @@ use crate::extract::Extractor;
 use crate::goal::{Aggregates, Stored};
 use crate::query::schema::Card;
 use crate::{
-    AGGREGATES, EPISODES, FACTS, Fact, Ledger, MAIN, OnConflict, Principal, Scope, Session, Store,
-    Vis, append, decode_facts, now_micros, optional_strings, split_list, strings, timestamps, ts,
+    AGG_REQUESTS, AGGREGATES, EPISODES, FACTS, Fact, Ledger, MAIN, OnConflict, Principal, Scope,
+    Session, Store, Vis, append, decode_facts, now_micros, optional_strings, split_list, strings,
+    timestamps, ts,
 };
 
 /// Bumped when the summariser's prompt changes meaning: part of every aggregator's name.
@@ -276,13 +284,48 @@ pub async fn current(
     who: &Principal,
     subject: &str,
 ) -> Result<Vec<Row>> {
+    Ok(current_covering(session, store, who, subject).await?.0)
+}
+
+/// How much of what a reader may read a goal's summary for them covers: its episodes, of those about the subject
+/// (as of its last summary over all of them) the reader may read.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Coverage {
+    pub goal: String,
+    pub covers: usize,
+    pub of: usize,
+}
+
+/// [`current`], and per goal how much of what `who` may read the summary they get covers.
+pub async fn current_covering(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    subject: &str,
+) -> Result<(Vec<Row>, Vec<Coverage>)> {
     let vis = session.vis();
     let runs = store.aggregate_runs(session.scope(), vis).await?;
-    // Per goal, the widest run the reader may read whole: the one over the most episodes, all of them theirs.
+    // Per goal, the widest run the reader may read whole: the one over the most episodes, all of them theirs;
+    // and how many of the subject's episodes (the everyone run's) they may read.
     let mut best: BTreeMap<String, (usize, i64, Vec<Row>)> = BTreeMap::new();
-    for ((goal, s, _), (at, rows)) in runs {
+    let mut readable: BTreeMap<String, usize> = BTreeMap::new();
+    for ((goal, s, audience), (at, rows)) in runs {
         let Some(first) = rows.first() else { continue };
-        if s != subject || !first.episodes.iter().all(|e| vis.can_see_episode(e, who)) {
+        if s != subject {
+            continue;
+        }
+        if audience == EVERYONE {
+            let n = first
+                .episodes
+                .iter()
+                .filter(|e| vis.can_see_episode(e, who))
+                .count();
+            // Only where the reader may read something: else the count would say a summary exists.
+            if n > 0 {
+                readable.insert(goal.clone(), n);
+            }
+        }
+        if !first.episodes.iter().all(|e| vis.can_see_episode(e, who)) {
             continue;
         }
         let n = first.episodes.len();
@@ -290,9 +333,118 @@ pub async fn current(
             best.insert(goal, (n, at, rows));
         }
     }
+    let mut coverage = vec![];
+    for (goal, of) in readable {
+        let covers = best.get(&goal).map_or(0, |(n, _, _)| *n);
+        coverage.push(Coverage {
+            goal,
+            covers,
+            of: of.max(covers),
+        });
+    }
     let mut out: Vec<Row> = best.into_values().flat_map(|(_, _, rows)| rows).collect();
     out.sort_by(|a, b| (&a.goal, &a.kind, &a.key).cmp(&(&b.goal, &b.kind, &b.key)));
-    Ok(out)
+    Ok((out, coverage))
+}
+
+/// A reader's audience, as a request names it: `for:` and their ACL tokens but `*`, as a JSON array (an id may
+/// hold any character, so no separator would do).
+pub fn audience_of(who: &Principal) -> String {
+    let tokens: Vec<&str> = who
+        .tokens()
+        .iter()
+        .map(String::as_str)
+        .filter(|t| *t != EVERYONE)
+        .collect();
+    format!("for:{}", serde_json::to_string(&tokens).unwrap_or_default())
+}
+
+/// The ACL tokens an audience names: a request's `for:[...]`, or a single entry (a per-entry run's). An audience
+/// that doesn't parse names no one.
+pub fn audience_tokens(audience: &str) -> Vec<String> {
+    match audience.strip_prefix("for:") {
+        Some(json) => serde_json::from_str(json).unwrap_or_default(),
+        None => vec![audience.to_string()],
+    }
+}
+
+/// Whether an episode with `acl` is one `audience` (a request's tokens) may read.
+fn audience_reads(audience: &str, acl: &[String]) -> bool {
+    let tokens: HashSet<String> = audience_tokens(audience).into_iter().collect();
+    !tokens.is_empty()
+        && acl
+            .iter()
+            .any(|a| a == EVERYONE || tokens.contains(&crate::auth::acl::norm_entry(a)))
+}
+
+impl Store {
+    /// Ask for a summary of `subject` for `audience` (once: an audience asked for already is left as is).
+    pub async fn request_aggregate(
+        &self,
+        scope: &Scope,
+        goal: &str,
+        subject: &str,
+        audience: &str,
+    ) -> Result<bool> {
+        let asked = self.aggregate_requests(scope).await?;
+        if asked
+            .get(&(goal.to_string(), subject.to_string()))
+            .is_some_and(|a| a.contains(audience))
+        {
+            return Ok(false);
+        }
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, AGG_REQUESTS).await?;
+        let one = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog(),
+            &table,
+            vec![
+                ("commit_id", one(&id)),
+                ("goal", one(goal)),
+                ("subject", one(subject)),
+                ("audience", one(audience)),
+                ("recorded_at", ts([Some(now_micros())].into_iter())),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, AGG_REQUESTS);
+        self.append_ledger(&id, scope, MAIN, "brief", &|l: &Ledger| Ok(l.heads(MAIN)))
+            .await?;
+        Ok(true)
+    }
+
+    /// The audiences asked for, per (goal, subject), on main.
+    async fn aggregate_requests(
+        &self,
+        scope: &Scope,
+    ) -> Result<HashMap<(String, String), BTreeSet<String>>> {
+        let ns = scope.namespace();
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.side_rows(&ns, AGG_REQUESTS)
+        )?;
+        let mut out: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+        for b in rows.iter() {
+            let (commit, goal, subject, audience) = (
+                strings(b, "commit_id"),
+                strings(b, "goal"),
+                strings(b, "subject"),
+                strings(b, "audience"),
+            );
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i]) {
+                    out.entry((goal[i].clone(), subject[i].clone()))
+                        .or_default()
+                        .insert(audience[i].clone());
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Every current run's rows on main, each with when the newest episode about its subject happened (µs): what
@@ -670,6 +822,7 @@ pub async fn run(
         return Ok(done);
     }
     let view = store.aggregation_view(scope).await?;
+    let requests = store.aggregate_requests(scope).await?;
     let runs = store
         .aggregate_runs(scope, &*store.visibility(scope, MAIN).await?)
         .await?;
@@ -703,7 +856,26 @@ pub async fn run(
             }
         }
         for (subject, eps) in about {
-            for (audience, eps) in audiences(&eps) {
+            // Each ACL entry's audience, and each audience a reader asked for (over all it may read).
+            let mut auds = audiences(&eps);
+            if let Some(asked) = requests.get(&(g.goal.id.clone(), subject.clone())) {
+                let mut seen: HashSet<Vec<String>> = auds
+                    .iter()
+                    .map(|(_, e)| e.iter().map(|x| x.id.clone()).collect())
+                    .collect();
+                for audience in asked {
+                    let some: Vec<&Ep> = eps
+                        .iter()
+                        .copied()
+                        .filter(|e| audience_reads(audience, &e.acl))
+                        .collect();
+                    if !some.is_empty() && seen.insert(some.iter().map(|x| x.id.clone()).collect())
+                    {
+                        auds.push((audience.clone(), some));
+                    }
+                }
+            }
+            for (audience, eps) in auds {
                 let prev = runs.get(&(g.goal.id.clone(), subject.clone(), audience.clone()));
                 let had: HashSet<&str> = prev
                     .map(|(_, r)| {

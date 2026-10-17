@@ -46,7 +46,13 @@ fn answer(prompt: &str) -> Value {
             .filter(|w| w.len() == 36 && w.matches('-').count() == 4)
             .map(String::from)
             .collect();
-        let note = if saw_b { "both calls" } else { "call A only" };
+        let note = if saw_b {
+            "both calls"
+        } else if prompt.contains("ten seats") {
+            "calls A and C"
+        } else {
+            "call A only"
+        };
         return json!({"items": [], "elements": [
             {"element": "pain", "status": "confirmed", "note": note, "cites": ids},
             {"element": "competition", "status": if saw_b { "identified" } else { "none" }, "note": note, "cites": []},
@@ -74,6 +80,12 @@ fn answer(prompt: &str) -> Value {
             facts.push(json!({"subject": "deal:D1", "predicate": "budget_note", "value": "50k for the year",
                               "quote": "the budget is 50k for the year", "at": 0}));
         }
+    }
+    if prompt.contains("ten seats") && offered("requirement") {
+        facts.push(
+            json!({"subject": "deal:D1", "predicate": "requirement", "value": "ten seats",
+                          "quote": "we need ten seats by March", "at": 0}),
+        );
     }
     json!({"facts": facts})
 }
@@ -334,6 +346,8 @@ async fn calls_become_cited_facts_and_each_reader_gets_the_widest_summary_they_m
     assert_eq!(outsider["summarised"], false, "{outsider}");
     assert_eq!(outsider["facts"], json!([]), "{outsider}");
     assert_eq!(outsider["scorecard"], json!([]), "{outsider}");
+    // Not even that a summary exists.
+    assert_eq!(outsider["covers"], json!([]), "{outsider}");
 
     // The summary for the teammate was made from call A's facts alone: the model never saw B for it.
     let prompts = model.lock().unwrap().prompts.clone();
@@ -650,4 +664,74 @@ async fn a_brief_pinned_to_a_branch_reads_that_branchs_summary() {
     assert_eq!(before["summarised"], true, "{before}");
     assert_eq!(note_of(&before, "pain"), "call A only", "{before}");
     assert!(!before.to_string().contains("Gong"), "{before}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_on_calls_reached_two_ways_gets_a_summary_over_both_after_asking() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path()).await;
+    // Call C is Amy's own; she reads A through her group. No ACL entry alone reads both.
+    {
+        let store = crate::local_store(dir.path()).await;
+        let body = json!({"meeting": "meeting:C", "participants": [],
+                          "turns": [{"speaker": "Amy", "start_time": 1.0,
+                                     "text": "we need ten seats by March"}]});
+        let mut c = Episode::sourced(
+            "ampup:meeting:C",
+            body.to_string().as_bytes(),
+            &["user:amy@acme.com"],
+        );
+        c.about = vec!["meeting:C".into(), "deal:D1".into()];
+        store
+            .commit(&Scope::Org, "connector", &[c], &[])
+            .await
+            .unwrap();
+    }
+    read_and_summarise(dir.path(), model_port).await;
+
+    // First read: the widest summary she may read covers one of her two calls, and says so.
+    let amy = "amy@acme.com:local";
+    let first = brief(dir.path(), model_port, amy);
+    assert_eq!(
+        first["covers"],
+        json!([{"goal": "deals", "episodes": 1, "of": 2}]),
+        "{first}"
+    );
+    assert!(first["partial"].is_string(), "{first}");
+    // The next aggregation builds the one she asked for: over A and C, never B.
+    let (ok, text) = cli(dir.path(), model_port, &["aggregate", "org"]);
+    assert!(ok, "{text}");
+    let after = brief(dir.path(), model_port, amy);
+    assert_eq!(
+        after["covers"],
+        json!([{"goal": "deals", "episodes": 2, "of": 2}]),
+        "{after}"
+    );
+    assert!(after.get("partial").is_none(), "{after}");
+    assert_eq!(note_of(&after, "pain"), "calls A and C", "{after}");
+    assert!(!after.to_string().contains("Gong"), "{after}");
+    // Nothing more to build; the outsider still reads nothing; the rep still gets theirs.
+    let (ok, text) = cli(dir.path(), model_port, &["aggregate", "org"]);
+    assert!(ok && text.contains("0 subjects"), "{text}");
+    assert_eq!(
+        brief(dir.path(), model_port, "eve@other.com")["summarised"],
+        false
+    );
+    assert_eq!(
+        note_of(&brief(dir.path(), model_port, REP), "pain"),
+        "both calls"
+    );
+
+    // Forgetting Amy takes the summary made for her: she is back to the one over call A.
+    {
+        let store = crate::local_store(dir.path()).await;
+        store
+            .forget_in(&Scope::Org.namespace(), "amy@acme.com")
+            .await
+            .unwrap();
+    }
+    let forgotten = brief(dir.path(), model_port, amy);
+    assert_eq!(note_of(&forgotten, "pain"), "call A only", "{forgotten}");
 }
