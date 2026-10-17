@@ -17,6 +17,7 @@ pub mod goal;
 pub mod goal_stats;
 pub mod harness;
 pub mod hook;
+pub mod hook_install;
 pub mod metrics;
 pub mod offboard;
 pub mod people;

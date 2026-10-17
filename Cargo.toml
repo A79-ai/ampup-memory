@@ -33,6 +33,8 @@ iceberg-storage-opendal = { version = "0.10.1", features = ["opendal-gcs", "open
 lance = "13"
 lance-index = "13"
 lance-tokenizer = "13"
+toml_edit = "0.25"
+shlex = "2"
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }

@@ -1,0 +1,507 @@
+//! `memstore hooks install --harness <name>`: registers memstore's hooks and MCP server in a coding agent's
+//! user-level config, so its sessions are remembered and what the memory knows is recalled into new ones.
+//! `memstore hooks uninstall --harness <name>` takes them out again.
+//!
+//! | harness | hooks file | MCP file | recall |
+//! |---|---|---|---|
+//! | codex | `~/.codex/hooks.json` | `~/.codex/config.toml` | session start and first prompt |
+//! | gemini | `~/.gemini/settings.json` | the same | session start and first prompt |
+//! | cursor | `~/.cursor/hooks.json` | `~/.cursor/mcp.json` | session start (Cursor's prompt hook can't add context) |
+//! | copilot | `~/.copilot/hooks/memstore.json` | `~/.copilot/mcp-config.json` | session start (the same) |
+//!
+//! Claude Code installs through its plugin (`/plugin install memstore@memstore`) instead.
+//!
+//! Everything else in those files is kept: the installer adds its own entries (every hook command it writes runs
+//! `memstore hook … --harness <name>`, which is how it finds them again) and backs a file up before its first
+//! change (`<file>.memstore-backup`). Installing twice changes nothing. The hooks read `MEMSTORE_URL`,
+//! `MEMSTORE_TOKEN` and `MEMSTORE_SCOPE` when they run; `--url` writes the URL into the commands and the MCP entry
+//! instead. A token is never written into a file the agent's config already references by env var; where a
+//! harness can't read one from the environment (Gemini, Copilot), the MCP entry carries it, and the installer says so.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::hook::Harness;
+
+/// What an install or uninstall did to one file.
+#[derive(Debug)]
+pub struct Change {
+    pub path: PathBuf,
+    pub what: String,
+}
+
+/// Where the agent's config lives: `$HOME`, so a test (or a sandbox) can point it elsewhere.
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is not set")
+}
+
+/// The hook command for `event`: this binary, by its absolute path when it has one, so a harness that runs hooks
+/// without the user's PATH still finds it. Every part is shell-quoted.
+fn command(harness: Harness, event: &str, url: Option<&str>) -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "memstore".into());
+    let q = |s: &str| shlex::try_quote(s).map_or_else(|_| "memstore".into(), |q| q.into_owned());
+    let mut c = format!("{} hook {event} --harness {}", q(&exe), harness.name());
+    if let Some(u) = url {
+        c = format!("MEMSTORE_URL={} {c}", q(u));
+    }
+    c
+}
+
+/// Whether a hook command is one this installer wrote: `[MEMSTORE_URL=… ]…/memstore hook <event> --harness
+/// <name>`, exactly. A user's own hook never matches, whatever it mentions.
+fn ours_command(cmd: &str) -> bool {
+    let Some(mut words) = shlex::split(cmd) else {
+        return false;
+    };
+    if words
+        .first()
+        .is_some_and(|w| w.starts_with("MEMSTORE_URL="))
+    {
+        words.remove(0);
+    }
+    let events = ["session-start", "prompt", "stop", "session-end"];
+    words.len() == 5
+        && Path::new(&words[0])
+            .file_name()
+            .is_some_and(|n| n == "memstore")
+        && words[1] == "hook"
+        && events.contains(&words[2].as_str())
+        && words[3] == "--harness"
+        && Harness::parse(&words[4]).is_ok()
+}
+
+/// A hook entry's command, in any harness's shape.
+fn command_of(entry: &Value) -> Option<&str> {
+    entry["command"].as_str().or(entry["bash"].as_str())
+}
+
+/// Reads a JSON config: `{}` when there is none. One that isn't a JSON object is refused, never replaced.
+fn read_json(path: &Path) -> Result<Value> {
+    let v = match std::fs::read_to_string(path) {
+        Ok(t) if t.trim().is_empty() => json!({}),
+        Ok(t) => serde_json::from_str(&t).with_context(|| {
+            format!(
+                "{} is not JSON: fix or move it, then install again",
+                path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    if !v.is_object() {
+        bail!(
+            "{} is not a JSON object: fix or move it, then install again",
+            path.display()
+        );
+    }
+    Ok(v)
+}
+
+/// `doc[key]` as an object, made when absent; refused (never replaced) when it is something else.
+fn object_at<'a>(
+    doc: &'a mut Value,
+    key: &str,
+    path: &Path,
+) -> Result<&'a mut serde_json::Map<String, Value>> {
+    if doc.get(key).is_none() {
+        doc[key] = json!({});
+    }
+    doc[key].as_object_mut().with_context(|| {
+        format!(
+            "{key} in {} is not an object: fix it, then install again",
+            path.display()
+        )
+    })
+}
+
+/// Writes `content` to `path`, backing up what was there before its first change, unless `dry`. A file that
+/// doesn't exist is left so when `content` adds nothing (uninstalling where nothing was installed). A `secret` file
+/// (one holding a token) is owner-only, whatever mode it had.
+fn write(path: &Path, content: &str, dry: bool, secret: bool) -> Result<bool> {
+    // A config kept elsewhere (dotfiles) and linked in: written where it lives, the link kept.
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
+    let before = match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    if before.as_deref() == Some(content) {
+        return Ok(false);
+    }
+    if before.is_none() && matches!(content.trim(), "" | "{}" | "{\n  \"version\": 1\n}") {
+        return Ok(false);
+    }
+    if dry {
+        return Ok(true);
+    }
+    if let Some(dir) = path.parent() {
+        create_dir(dir)?;
+    }
+    let backup = PathBuf::from(format!("{}.memstore-backup", path.display()));
+    if let Some(b) = &before
+        && !backup.exists()
+    {
+        put(&backup, b, 0o600).with_context(|| format!("back up {}", path.display()))?;
+    }
+    // The user's own mode on a file they had; owner-only on a new one, and on any that holds a token.
+    let mode = match std::fs::metadata(path) {
+        _ if secret => 0o600,
+        Ok(m) => mode_of(&m),
+        Err(_) => 0o600,
+    };
+    put(path, content, mode).with_context(|| format!("write {}", path.display()))?;
+    Ok(true)
+}
+
+/// Writes `content` to a new file beside `path` with `mode`, then renames it over `path`: a reader never sees
+/// half a config, and a token is never readable by others, not even for a moment.
+fn put(path: &Path, content: &str, mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = PathBuf::from(format!("{}.memstore-tmp", path.display()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = o.open(&tmp)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(unix)]
+fn mode_of(m: &std::fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777
+}
+
+#[cfg(not(unix))]
+fn mode_of(_: &std::fs::Metadata) -> u32 {
+    0o600
+}
+
+/// A config directory the agent hasn't made yet: owner-only.
+fn create_dir(dir: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+        .with_context(|| format!("create {}", dir.display()))
+}
+
+/// The hooks a harness gets, as (its event name, our hook event, an entry in its shape).
+fn hooks_for(harness: Harness, url: Option<&str>) -> Vec<(&'static str, Value)> {
+    let c = |event: &str| command(harness, event, url);
+    match harness {
+        // Claude-shaped: event → [{matcher?, hooks: [{type, command, timeout}]}]; timeouts in seconds.
+        Harness::Codex => vec![
+            (
+                "SessionStart",
+                json!({"hooks": [{"type": "command", "command": c("session-start"), "timeout": 30}]}),
+            ),
+            (
+                "UserPromptSubmit",
+                json!({"hooks": [{"type": "command", "command": c("prompt"), "timeout": 30}]}),
+            ),
+            (
+                "Stop",
+                json!({"hooks": [{"type": "command", "command": c("stop"), "timeout": 30}]}),
+            ),
+            (
+                "PreCompact",
+                json!({"hooks": [{"type": "command", "command": c("session-end"), "timeout": 30}]}),
+            ),
+            (
+                "SessionEnd",
+                json!({"hooks": [{"type": "command", "command": c("session-end"), "timeout": 3}]}),
+            ),
+        ],
+        // The same shape; timeouts in milliseconds.
+        Harness::Gemini => vec![
+            (
+                "SessionStart",
+                json!({"hooks": [{"type": "command", "command": c("session-start"), "timeout": 30000}]}),
+            ),
+            (
+                "BeforeAgent",
+                json!({"hooks": [{"type": "command", "command": c("prompt"), "timeout": 30000}]}),
+            ),
+            (
+                "AfterAgent",
+                json!({"hooks": [{"type": "command", "command": c("stop"), "timeout": 30000}]}),
+            ),
+            (
+                "PreCompress",
+                json!({"hooks": [{"type": "command", "command": c("session-end"), "timeout": 30000}]}),
+            ),
+            (
+                "SessionEnd",
+                json!({"hooks": [{"type": "command", "command": c("session-end"), "timeout": 30000}]}),
+            ),
+        ],
+        // event → [{command, timeout}]; no prompt hook (it can't add context).
+        Harness::Cursor => vec![
+            (
+                "sessionStart",
+                json!({"command": c("session-start"), "timeout": 30}),
+            ),
+            ("stop", json!({"command": c("stop"), "timeout": 30})),
+            (
+                "preCompact",
+                json!({"command": c("session-end"), "timeout": 30}),
+            ),
+            (
+                "sessionEnd",
+                json!({"command": c("session-end"), "timeout": 30}),
+            ),
+        ],
+        // event → [{type, bash, timeoutSec}]; no prompt hook (the same).
+        Harness::Copilot => vec![
+            (
+                "sessionStart",
+                json!({"type": "command", "bash": c("session-start"), "timeoutSec": 30}),
+            ),
+            (
+                "agentStop",
+                json!({"type": "command", "bash": c("stop"), "timeoutSec": 30}),
+            ),
+            (
+                "preCompact",
+                json!({"type": "command", "bash": c("session-end"), "timeoutSec": 30}),
+            ),
+            (
+                "sessionEnd",
+                json!({"type": "command", "bash": c("session-end"), "timeoutSec": 30}),
+            ),
+        ],
+        Harness::ClaudeCode => vec![],
+    }
+}
+
+/// `doc["hooks"]` with our entries taken out, and (installing) put back in. Only our own commands are
+/// removed: a user's hook that shares a group with one of ours stays.
+fn set_hooks(doc: &mut Value, add: &[(&str, Value)], path: &Path) -> Result<()> {
+    let hooks = object_at(doc, "hooks", path)?;
+    for list in hooks.values_mut() {
+        let Some(a) = list.as_array_mut() else {
+            continue;
+        };
+        a.retain_mut(|e| {
+            if command_of(e).is_some_and(ours_command) {
+                return false;
+            }
+            // A group (Codex, Gemini): its own commands, ours taken out; gone only if ours were all it had.
+            if let Some(inner) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before = inner.len();
+                inner.retain(|h| !command_of(h).is_some_and(ours_command));
+                return !(inner.is_empty() && before > 0);
+            }
+            true
+        });
+    }
+    hooks.retain(|_, v| v.as_array().is_none_or(|a| !a.is_empty()));
+    for (event, entry) in add {
+        let list = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
+        match list.as_array_mut() {
+            Some(a) => a.push(entry.clone()),
+            None => bail!("hooks.{event} in {} is not a list", path.display()),
+        }
+    }
+    prune(doc, "hooks");
+    Ok(())
+}
+
+/// Drops `doc[key]` when it is an empty object: uninstalling leaves a file as the user had it.
+fn prune(doc: &mut Value, key: &str) {
+    if doc[key].as_object().is_some_and(|o| o.is_empty())
+        && let Some(o) = doc.as_object_mut()
+    {
+        o.remove(key);
+    }
+}
+
+/// The server's MCP endpoint.
+fn mcp_url(url: Option<&str>) -> String {
+    let base = url
+        .map(String::from)
+        .or_else(|| std::env::var("MEMSTORE_URL").ok().filter(|u| !u.is_empty()))
+        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+    let base = base.trim_end_matches('/');
+    match std::env::var("MEMSTORE_SCOPE")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => format!("{base}/mcp?scope={s}"),
+        None => format!("{base}/mcp"),
+    }
+}
+
+/// Install (or, with `remove`, uninstall) memstore in `harness`'s user config. Returns what changed.
+pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Result<Vec<Change>> {
+    let home = home()?;
+    if let Some(u) = url {
+        let p = url::Url::parse(u).with_context(|| format!("--url {u} is not a URL"))?;
+        if !matches!(p.scheme(), "http" | "https") || p.host_str().is_none() {
+            bail!("--url is the memstore server, http(s)://host[:port], not {u}");
+        }
+    }
+    let add = match remove {
+        true => vec![],
+        false => hooks_for(harness, url),
+    };
+    let token = std::env::var("MEMSTORE_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+    let mut out = vec![];
+    let mut done = |path: PathBuf, changed: bool, what: &str| {
+        if changed {
+            out.push(Change {
+                path,
+                what: what.to_string(),
+            });
+        }
+    };
+    let verb = if remove { "removed" } else { "added" };
+    match harness {
+        Harness::ClaudeCode => bail!(
+            "Claude Code installs memstore as a plugin: run /plugin marketplace add A79-ai/ampup-memory, then \
+             /plugin install memstore@memstore, in Claude Code"
+        ),
+        Harness::Codex => {
+            let path = home.join(".codex/hooks.json");
+            let mut doc = read_json(&path)?;
+            set_hooks(&mut doc, &add, &path)?;
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
+            done(path, changed, &format!("hooks {verb}"));
+            // MCP: a [mcp_servers.memstore] table, its token read from MEMSTORE_TOKEN by Codex itself.
+            let path = home.join(".codex/config.toml");
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
+            let mut toml: toml_edit::DocumentMut = text
+                .parse()
+                .with_context(|| format!("{} is not TOML", path.display()))?;
+            if !toml.contains_key("mcp_servers") {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                toml["mcp_servers"] = toml_edit::Item::Table(t);
+            }
+            let servers = toml["mcp_servers"]
+                .as_table_mut()
+                .context("mcp_servers in config.toml is not a table")?;
+            servers.remove("memstore");
+            if !remove {
+                let mut t = toml_edit::Table::new();
+                t["url"] = toml_edit::value(mcp_url(url));
+                t["bearer_token_env_var"] = toml_edit::value("MEMSTORE_TOKEN");
+                servers.insert("memstore", toml_edit::Item::Table(t));
+            }
+            let changed = write(&path, &toml.to_string(), dry, false)?;
+            done(path, changed, &format!("MCP server {verb}"));
+        }
+        Harness::Gemini => {
+            let path = home.join(".gemini/settings.json");
+            let mut doc = read_json(&path)?;
+            set_hooks(&mut doc, &add, &path)?;
+            let servers = object_at(&mut doc, "mcpServers", &path)?;
+            servers.remove("memstore");
+            if !remove {
+                let mut entry = json!({"httpUrl": mcp_url(url)});
+                if let Some(t) = &token {
+                    entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
+                }
+                servers.insert("memstore".into(), entry);
+            }
+            prune(&mut doc, "mcpServers");
+            let changed = write(
+                &path,
+                &format!("{:#}\n", doc),
+                dry,
+                token.is_some() && !remove,
+            )?;
+            done(path, changed, &format!("hooks and MCP server {verb}"));
+        }
+        Harness::Cursor => {
+            let path = home.join(".cursor/hooks.json");
+            let mut doc = read_json(&path)?;
+            if doc.get("version").is_none() {
+                doc["version"] = json!(1);
+            }
+            set_hooks(&mut doc, &add, &path)?;
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
+            done(path, changed, &format!("hooks {verb}"));
+            let path = home.join(".cursor/mcp.json");
+            let mut doc = read_json(&path)?;
+            let servers = object_at(&mut doc, "mcpServers", &path)?;
+            servers.remove("memstore");
+            if !remove {
+                servers.insert(
+                    "memstore".into(),
+                    json!({"url": mcp_url(url),
+                           "headers": {"Authorization": "Bearer ${env:MEMSTORE_TOKEN}"}}),
+                );
+            }
+            prune(&mut doc, "mcpServers");
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
+            done(path, changed, &format!("MCP server {verb}"));
+        }
+        Harness::Copilot => {
+            // Its own file, so nothing else of the user's is touched.
+            let path = home.join(".copilot/hooks/memstore.json");
+            match remove {
+                true if path.exists() => {
+                    if !dry {
+                        std::fs::remove_file(&path)
+                            .with_context(|| format!("remove {}", path.display()))?;
+                    }
+                    done(path, true, "hooks removed");
+                }
+                true => {}
+                false => {
+                    let mut doc = json!({"version": 1});
+                    set_hooks(&mut doc, &add, &path)?;
+                    let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
+                    done(path, changed, "hooks added");
+                }
+            }
+            let path = home.join(".copilot/mcp-config.json");
+            let mut doc = read_json(&path)?;
+            let servers = object_at(&mut doc, "mcpServers", &path)?;
+            servers.remove("memstore");
+            if !remove {
+                let mut entry = json!({"type": "http", "url": mcp_url(url), "tools": ["*"]});
+                if let Some(t) = &token {
+                    entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
+                }
+                servers.insert("memstore".into(), entry);
+            }
+            prune(&mut doc, "mcpServers");
+            let changed = write(
+                &path,
+                &format!("{:#}\n", doc),
+                dry,
+                token.is_some() && !remove,
+            )?;
+            done(path, changed, &format!("MCP server {verb}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether installing for `harness` writes `MEMSTORE_TOKEN` itself into a file (its MCP config can't read it
+/// from the environment).
+pub fn writes_token(harness: Harness) -> bool {
+    matches!(harness, Harness::Gemini | Harness::Copilot)
+}

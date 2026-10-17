@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use memstore::{Episode, Fact, Scope};
 use serde_json::{Value, json};
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -17,7 +17,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-struct Server(Child);
+pub(crate) struct Server(Child);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -26,7 +26,7 @@ impl Drop for Server {
     }
 }
 
-async fn serve(dir: &std::path::Path, port: u16) -> Server {
+pub(crate) async fn serve(dir: &std::path::Path, port: u16) -> Server {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     let child = Command::new(env!("CARGO_BIN_EXE_memstore"))
         .args(["serve", "--local"])
