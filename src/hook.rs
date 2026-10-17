@@ -308,9 +308,14 @@ fn marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     let _ = b.create(&dir);
     let m = std::fs::symlink_metadata(&dir).ok()?;
+    // Ours alone: owned by the user (as their home is) and closed to everyone else.
     #[cfg(unix)]
-    if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0 {
-        return None;
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = std::fs::metadata(std::env::var_os("HOME")?).ok()?.uid();
+        if m.uid() != me || m.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
     }
     m.is_dir().then(|| dir.join(format!("{kind}-{session}")))
 }

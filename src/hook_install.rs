@@ -122,8 +122,9 @@ fn object_at<'a>(
 }
 
 /// Writes `content` to `path`, backing up what was there before its first change, unless `dry`. A file that
-/// doesn't exist is left so when `content` adds nothing (uninstalling where nothing was installed).
-fn write(path: &Path, content: &str, dry: bool) -> Result<bool> {
+/// doesn't exist is left so when `content` adds nothing (uninstalling where nothing was installed). A `secret` file
+/// (one holding a token) is owner-only, whatever mode it had.
+fn write(path: &Path, content: &str, dry: bool, secret: bool) -> Result<bool> {
     // A config kept elsewhere (dotfiles) and linked in: written where it lives, the link kept.
     let resolved = std::fs::canonicalize(path).ok();
     let path = resolved.as_deref().unwrap_or(path);
@@ -152,7 +153,7 @@ fn write(path: &Path, content: &str, dry: bool) -> Result<bool> {
     }
     // The user's own mode on a file they had; owner-only on a new one, and on any that holds a token.
     let mode = match std::fs::metadata(path) {
-        _ if content.contains("Bearer ") && !content.contains("Bearer ${") => 0o600,
+        _ if secret => 0o600,
         Ok(m) => mode_of(&m),
         Err(_) => 0o600,
     };
@@ -380,7 +381,7 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
             let path = home.join(".codex/hooks.json");
             let mut doc = read_json(&path)?;
             set_hooks(&mut doc, &add, &path)?;
-            let changed = write(&path, &format!("{:#}\n", doc), dry)?;
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
             done(path, changed, &format!("hooks {verb}"));
             // MCP: a [mcp_servers.memstore] table, its token read from MEMSTORE_TOKEN by Codex itself.
             let path = home.join(".codex/config.toml");
@@ -407,7 +408,7 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
                 t["bearer_token_env_var"] = toml_edit::value("MEMSTORE_TOKEN");
                 servers.insert("memstore", toml_edit::Item::Table(t));
             }
-            let changed = write(&path, &toml.to_string(), dry)?;
+            let changed = write(&path, &toml.to_string(), dry, false)?;
             done(path, changed, &format!("MCP server {verb}"));
         }
         Harness::Gemini => {
@@ -424,7 +425,12 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
                 servers.insert("memstore".into(), entry);
             }
             prune(&mut doc, "mcpServers");
-            let changed = write(&path, &format!("{:#}\n", doc), dry)?;
+            let changed = write(
+                &path,
+                &format!("{:#}\n", doc),
+                dry,
+                token.is_some() && !remove,
+            )?;
             done(path, changed, &format!("hooks and MCP server {verb}"));
         }
         Harness::Cursor => {
@@ -434,7 +440,7 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
                 doc["version"] = json!(1);
             }
             set_hooks(&mut doc, &add, &path)?;
-            let changed = write(&path, &format!("{:#}\n", doc), dry)?;
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
             done(path, changed, &format!("hooks {verb}"));
             let path = home.join(".cursor/mcp.json");
             let mut doc = read_json(&path)?;
@@ -448,7 +454,7 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
                 );
             }
             prune(&mut doc, "mcpServers");
-            let changed = write(&path, &format!("{:#}\n", doc), dry)?;
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
             done(path, changed, &format!("MCP server {verb}"));
         }
         Harness::Copilot => {
@@ -466,7 +472,7 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
                 false => {
                     let mut doc = json!({"version": 1});
                     set_hooks(&mut doc, &add, &path)?;
-                    let changed = write(&path, &format!("{:#}\n", doc), dry)?;
+                    let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
                     done(path, changed, "hooks added");
                 }
             }
@@ -482,7 +488,12 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
                 servers.insert("memstore".into(), entry);
             }
             prune(&mut doc, "mcpServers");
-            let changed = write(&path, &format!("{:#}\n", doc), dry)?;
+            let changed = write(
+                &path,
+                &format!("{:#}\n", doc),
+                dry,
+                token.is_some() && !remove,
+            )?;
             done(path, changed, &format!("MCP server {verb}"));
         }
     }

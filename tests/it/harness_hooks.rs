@@ -572,7 +572,12 @@ fn a_token_written_into_a_config_is_the_owner_s_alone_and_the_url_is_never_run()
     // Gemini can't read the token from the environment, so its entry holds it: owner-only, backup included.
     let settings = home.path().join(".gemini/settings.json");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, r#"{"theme": "dark"}"#).unwrap();
+    // The user's own server reads its token from the environment: ours is still a literal, so the file is closed.
+    std::fs::write(
+        &settings,
+        r#"{"theme": "dark", "mcpServers": {"x": {"headers": {"Authorization": "Bearer ${X_TOKEN}"}}}}"#,
+    )
+    .unwrap();
     std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o644)).unwrap();
     let url = format!("http://127.0.0.1:1/$(touch {})", pwned.display());
     let out = Command::new(env!("CARGO_BIN_EXE_memstore"))
