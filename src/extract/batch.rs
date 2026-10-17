@@ -174,9 +174,10 @@ fn authed(req: reqwest::RequestBuilder, key: Option<&str>) -> reqwest::RequestBu
     }
 }
 
-/// A 5xx, 408 or 429 is the API down; any other non-success is a refusal.
+/// A 5xx, 408 or 429 is the API down, as is a 401 to 404 (our key, account, access or model name: the
+/// synchronous path's rule); any other non-success is a refusal.
 fn classify(status: u16, msg: String) -> Failure {
-    if status >= 500 || matches!(status, 408 | 429) {
+    if status >= 500 || matches!(status, 401 | 402 | 403 | 404 | 408 | 429) {
         Failure::Down(msg)
     } else {
         Failure::Refused(msg)
