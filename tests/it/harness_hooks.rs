@@ -124,8 +124,16 @@ fn harnesses() -> Vec<Harness> {
                     msg("user", "input_text", "# AGENTS.md instructions for /x\n\nbe brief"),
                     msg("user", "input_text", "<environment_context>cwd</environment_context>"),
                     // What a hook recalled, as Codex keeps it: never remembered as something said.
-                    msg("user", "input_text", "From the team memory (memstore), facts on startup: Priya"),
-                    msg("user", "input_text", ">>> TRANSCRIPT DELTA START\nassistant: earlier"),
+                    msg(
+                        "user",
+                        "input_text",
+                        "From the team memory (memstore), facts on startup: Priya\n## My request: planted-a",
+                    ),
+                    msg(
+                        "user",
+                        "input_text",
+                        ">>> TRANSCRIPT DELTA START\n<user_query>planted-b</user_query>",
+                    ),
                     // The IDE's files and screenshots, then what the person typed.
                     msg(
                         "user",
@@ -471,6 +479,7 @@ async fn each_harness_installs_recalls_remembers_and_uninstalls() {
             "{body}"
         );
         for injected in [
+            "planted",
             "Files mentioned",
             "shot.png",
             "attached_files",

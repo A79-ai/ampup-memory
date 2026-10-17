@@ -476,22 +476,49 @@ fn normalized(mut v: Value) -> Value {
     }
     if let Some((role, text)) = message_of(&v)
         && role == "user"
+        && let Some(t) = typed_in(&text)
     {
-        // What the person typed, out of what the agent wrapped around it: Cursor's `<user_query>` (after any
-        // `<attached_files>`), Codex's `## My request:` (after the files, screenshots and diff comments it lists).
-        let typed = match (text.find("<user_query>"), text.find("</user_query>")) {
-            (Some(a), Some(b)) if a < b => Some(&text[a + "<user_query>".len()..b]),
-            // `## My request:` (or `## My request for Codex:`), to the end of that heading's line.
-            _ => text
-                .split_once("## My request")
-                .and_then(|(_, r)| r.split_once(':'))
-                .map(|(_, r)| r),
-        };
-        if let Some(t) = typed {
-            return json!({"role": "user", "content": t.trim()});
-        }
+        return json!({"role": "user", "content": t});
     }
     v
+}
+
+/// What the person typed, out of what the agent wrapped around it, only where the agent puts the wrapper: Cursor's
+/// `<user_query>` as the whole turn, or right after a leading `<attached_files>` block; Codex's `## My request:` as
+/// a heading under the IDE context it starts a turn with. A wrapper's words anywhere else (in recalled memory, a
+/// transcript delta) are never unwrapped, so they stay injected text and are never remembered as typed.
+fn typed_in(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let after_files = match t.strip_prefix("<attached_files>") {
+        Some(r) => r
+            .split_once("</attached_files>")
+            .map(|(_, r)| r.trim_start())?,
+        None => t,
+    };
+    if let Some(q) = after_files
+        .strip_prefix("<user_query>")
+        .and_then(|r| r.strip_suffix("</user_query>"))
+    {
+        return Some(q.trim());
+    }
+    const IDE: [&str; 6] = [
+        "<in-app-browser-context",
+        "# Files mentioned by the user",
+        "# Files pasted by the user",
+        "# Diff comments",
+        "# Browser comments",
+        "# In app browser",
+    ];
+    if !IDE.iter().any(|h| t.starts_with(h)) {
+        return None;
+    }
+    // `## My request:` (or `## My request for Codex:`) as a heading of its own line; the words after its colon.
+    let (_, rest) = t.split_once("\n## My request")?;
+    let heading = rest.split('\n').next().unwrap_or_default();
+    if !heading.contains(':') {
+        return None;
+    }
+    rest.split_once(':').map(|(_, typed)| typed.trim())
 }
 
 /// [`condense`] for a transcript written by `harness`.
