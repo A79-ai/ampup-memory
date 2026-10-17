@@ -116,6 +116,8 @@ struct State {
     /// When the last index update that brought every served scope up to date started.
     index_ok: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     started: std::time::Instant,
+    /// The last inventory payload made (`crate::telemetry::Inventory`), which `GET /telemetry` shows.
+    inventory: std::sync::Mutex<Option<crate::telemetry::Envelope>>,
 }
 
 /// A service key's last use, as one server saw it.
@@ -437,6 +439,7 @@ pub async fn serve_with(
         limiter,
         index_ok: Default::default(),
         started: std::time::Instant::now(),
+        inventory: Default::default(),
     });
     // Audit events are written in batches, never per request.
     let writer = state.clone();
@@ -463,12 +466,26 @@ pub async fn serve_with(
             ),
             Err(_) => Duration::from_secs(60),
         };
+        let inventory_every = match std::env::var("MEMSTORE_TELEMETRY_INVENTORY_SECS") {
+            Ok(v) => Duration::from_secs(
+                v.parse::<u64>()
+                    .context("MEMSTORE_TELEMETRY_INVENTORY_SECS")?
+                    .max(60),
+            ),
+            Err(_) => Duration::from_secs(3600),
+        };
         eprintln!(
-            "telemetry: state every {}s to the control plane; a copy of each payload in {}",
+            "telemetry: state every {}s and inventory every {}s to the control plane; a copy of each payload in {}",
             every.as_secs(),
+            inventory_every.as_secs(),
             outbox.mirror().display()
         );
-        tokio::spawn(export_telemetry(state.clone(), outbox, every));
+        tokio::spawn(export_telemetry(
+            state.clone(),
+            outbox,
+            every,
+            inventory_every,
+        ));
     }
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
@@ -2494,8 +2511,12 @@ async fn handle(
     if !internal && path == "/telemetry" && req.method() == hyper::Method::GET {
         let (_, token, _) = state.pick(req.headers());
         return Ok(match require_admin(&state, token.as_deref()).await {
-            Ok(_) => match telemetry_state(&state) {
-                Ok(e) => reply(StatusCode::OK, json!({"would_send": [e]})),
+            Ok(_) => match async {
+                Ok::<_, anyhow::Error>([telemetry_state(&state)?, latest_inventory(&state).await?])
+            }
+            .await
+            {
+                Ok(e) => reply(StatusCode::OK, json!({"would_send": e})),
                 Err(e) => reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": format!("{e:#}")}),
@@ -4387,19 +4408,49 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
-/// Send this server's state to its control plane: every `every`, and as soon as its conditions change.
-/// It runs apart from serving, which an unreachable control plane never touches: payloads wait in the
-/// spool, and sending backs off to once a minute until it answers again.
-async fn export_telemetry(state: Arc<State>, outbox: crate::telemetry::Outbox, every: Duration) {
+/// Send this server's state to its control plane: every `every`, and as soon as its conditions change;
+/// and its inventory every `inventory_every`, the first a few seconds after start. It runs apart from
+/// serving, which an unreachable control plane never touches: payloads wait in the spool, and sending
+/// backs off to once a minute until it answers again. An inventory is counted in a task of its own, so
+/// a slow count never holds up a heartbeat.
+async fn export_telemetry(
+    state: Arc<State>,
+    outbox: crate::telemetry::Outbox,
+    every: Duration,
+    inventory_every: Duration,
+) {
     use crate::telemetry::Payload;
     let tick = Duration::from_secs(5).min(every);
     let mut last: Option<(std::time::Instant, Vec<crate::telemetry::Condition>)> = None;
     let mut retry_at = std::time::Instant::now();
     let mut failing = false;
+    let mut inventory_at = std::time::Instant::now() + tick;
+    let mut counting: Option<tokio::task::JoinHandle<Result<crate::telemetry::Envelope>>> = None;
     loop {
+        if counting.is_none() && std::time::Instant::now() >= inventory_at {
+            inventory_at += inventory_every;
+            let state = state.clone();
+            counting = Some(tokio::spawn(
+                async move { telemetry_inventory(&state).await },
+            ));
+        }
+        if counting.as_ref().is_some_and(|c| c.is_finished()) {
+            match counting.take().unwrap().await {
+                Ok(Ok(e)) => {
+                    if let Err(err) = outbox.record(&e) {
+                        eprintln!("telemetry: not recorded: {err:#}");
+                    }
+                    *state.inventory.lock().unwrap() = Some(e);
+                }
+                Ok(Err(err)) => eprintln!("telemetry: no inventory: {err:#}"),
+                Err(err) => eprintln!("telemetry: no inventory: {err}"),
+            }
+        }
         match telemetry_state(&state) {
             Ok(e) => {
-                let Payload::State(s) = &e.payload;
+                let Payload::State(s) = &e.payload else {
+                    unreachable!("telemetry_state makes a state payload")
+                };
                 let due = last
                     .as_ref()
                     .is_none_or(|(at, c)| at.elapsed() >= every || *c != s.conditions);
@@ -4470,6 +4521,29 @@ fn telemetry_state(state: &State) -> Result<crate::telemetry::Envelope> {
             index_lag_seconds: since.elapsed().as_secs(),
             index_failures: state.metrics.index_failures.get(),
         }),
+    })
+}
+
+/// The inventory payload this server would send now (`crate::telemetry::inventory`), counting it
+/// only when none was counted yet: the count reads every scope's episode sources.
+async fn latest_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
+    if let Some(e) = state.inventory.lock().unwrap().clone() {
+        return Ok(e);
+    }
+    let e = telemetry_inventory(state).await?;
+    *state.inventory.lock().unwrap() = Some(e.clone());
+    Ok(e)
+}
+
+/// The inventory payload, counted now.
+async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
+    use crate::telemetry::{CONTRACT, DeploymentId, Envelope, Payload};
+    let store = state.store.read().unwrap().clone();
+    Ok(Envelope {
+        contract: CONTRACT,
+        deployment: DeploymentId::from_env()?,
+        sent_at: chrono::Utc::now(),
+        payload: Payload::Inventory(crate::telemetry::inventory(&store).await?),
     })
 }
 

@@ -1,10 +1,12 @@
 //! What a deployment may tell the control plane: the telemetry contract.
 //!
 //! A deployment runs in the customer's account and holds their memory. Like ClickHouse BYOC's state
-//! exporter, billing scraper and AlertManager, it sends three bounded channels out (state, usage,
-//! alerts) and nothing else: no fact, episode or passage text, no query, no entity, predicate or schema
-//! name, no org, team, scope or user name, no key, no log line. The full Prometheus set (`/metrics`)
-//! stays in the account too: its labels carry org names.
+//! exporter, billing scraper and AlertManager, it sends bounded channels out and nothing else: `state`
+//! (how the deployment is: version, health, index lag) and `inventory` (how much it holds: counts of
+//! scopes, episodes by type and by connector, facts, and schemas). Never sent: fact, episode or passage
+//! text, a query, a source, an entity, predicate or schema name, an org, team, scope or user name, a
+//! key, a log line. The full Prometheus set (`/metrics`) stays in the account too: its labels carry org
+//! names.
 //!
 //! The contract is these types. Every field is a number, a time, a version, or a value from a closed
 //! set the engine owns; none holds caller text, so a payload can't carry what it has no field for. The
@@ -15,8 +17,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// The contract's version: raised when a field is added or its meaning changes.
-pub const CONTRACT: u32 = 1;
+/// The contract's version: raised when a field is added or its meaning changes. 2 added `inventory`.
+pub const CONTRACT: u32 = 2;
 
 /// One payload a deployment sends.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -41,6 +43,7 @@ pub struct Envelope {
 )]
 pub enum Payload {
     State(State),
+    Inventory(Inventory),
 }
 
 /// A deployment id: lowercase letters, digits and `-`, 1 to 64 of them. The control plane mints it;
@@ -211,6 +214,221 @@ impl State {
             Health::Degraded
         }
     }
+}
+
+/// How much the deployment holds, summed over every scope in its catalog: sent hourly. Counts only, and
+/// every map key is from a closed set the engine owns (a key outside it is refused), so no source,
+/// org or schema name can ride along. A key whose count is 0 is left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    pub scopes: Scopes,
+    /// Episode rows stored, from each table's snapshot summary.
+    pub episodes: u64,
+    /// Fact rows stored, superseded versions included, from each table's snapshot summary.
+    pub facts: u64,
+    /// Episode rows by their type ([`EpisodeKind::of`]).
+    pub episodes_by_type: Counts<EpisodeKind>,
+    /// Episode rows by the connector their source names ([`Connector::of`]).
+    pub episodes_by_connector: Counts<Connector>,
+    pub schemas: Schemas,
+}
+
+/// Counts keyed by a closed set: a key outside it fails to read, and the schema says so.
+pub type Counts<K> = std::collections::BTreeMap<K, u64>;
+
+/// The scopes in the catalog, by kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Scopes {
+    pub orgs: u64,
+    pub teams: u64,
+    pub users: u64,
+}
+
+/// The schemas scopes run on (on main), and what they declare in all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Schemas {
+    /// Scopes on a built-in schema, unchanged.
+    pub builtin: Counts<BuiltinSchema>,
+    /// Scopes on any other schema (its name is never sent).
+    pub custom: u64,
+    /// Scopes without a schema.
+    pub none: u64,
+    /// Types, predicates and metrics declared, summed over every scope's schema.
+    pub types: u64,
+    pub predicates: u64,
+    pub metrics: u64,
+}
+
+/// The schemas in `schemas/` (`query::schema::BUILTIN`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinSchema {
+    Sales,
+    Engineering,
+    Corpus,
+}
+
+impl BuiltinSchema {
+    /// The built-in `s` is: named as one and declaring what it declares. A schema that took a built-in's
+    /// name and changed it is custom.
+    pub fn of(s: &crate::query::schema::Schema) -> Option<Self> {
+        let b = serde_json::from_value(serde_json::Value::String(s.name.clone())).ok()?;
+        let shipped =
+            crate::query::schema::Schema::parse(crate::query::schema::builtin(&s.name)?).ok()?;
+        (s.types == shipped.types && s.metrics == shipped.metrics).then_some(b)
+    }
+}
+
+/// An episode's type (`episode_types`); `engine` for goals and what is compiled for them
+/// (`episode_types::ENGINE_SOURCES`); `untyped` when no type claims the source (written before types,
+/// or into the catalog by hand). Variants carry no doc comment: with one, the schema can't close the
+/// map keys to this set.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeKind {
+    SalesCall,
+    SlackThread,
+    Email,
+    CrmUpdate,
+    Doc,
+    Engine,
+    Untyped,
+}
+
+impl EpisodeKind {
+    /// The kind of an episode with this source: the type that claims it, as `episode_types::of` picks.
+    pub fn of(source: &str) -> Self {
+        if crate::episode_types::engine_source(source) {
+            return EpisodeKind::Engine;
+        }
+        crate::episode_types::all()
+            .iter()
+            .find(|t| t.source_prefixes().iter().any(|p| source.starts_with(p)))
+            .and_then(|t| serde_json::from_value(serde_json::Value::String(t.name().into())).ok())
+            .unwrap_or(EpisodeKind::Untyped)
+    }
+}
+
+/// Where an episode came from, by the longest known prefix of its source ([`Connector::PREFIXES`]);
+/// anything else is `other`. `agent_memory` is an agent's note (`/remember`, MCP `remember_memory`),
+/// `engine` a goal or what is compiled for it. No doc comments on variants, as for [`EpisodeKind`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Connector {
+    Slack,
+    Github,
+    Ampup,
+    Gong,
+    Zoom,
+    Recall,
+    Meeting,
+    Hubspot,
+    Salesforce,
+    DynamicsCrm,
+    Crm,
+    Gmail,
+    Outlook,
+    Email,
+    Granola,
+    Doc,
+    Note,
+    AgentMemory,
+    Engine,
+    Other,
+}
+
+impl Connector {
+    /// Source prefixes and the connector each names. Case matters, as it does for episode types.
+    pub const PREFIXES: &[(&str, Connector)] = &[
+        ("slack:", Connector::Slack),
+        ("github:", Connector::Github),
+        ("ampup:", Connector::Ampup),
+        ("gong:", Connector::Gong),
+        ("zoom:", Connector::Zoom),
+        ("recall:", Connector::Recall),
+        ("meeting:", Connector::Meeting),
+        ("hubspot:", Connector::Hubspot),
+        ("salesforce:", Connector::Salesforce),
+        ("dynamicsCRM:", Connector::DynamicsCrm),
+        ("crm:", Connector::Crm),
+        ("gmail:", Connector::Gmail),
+        ("outlook:", Connector::Outlook),
+        ("email:", Connector::Email),
+        ("granola:", Connector::Granola),
+        ("doc:", Connector::Doc),
+        ("note:", Connector::Note),
+        ("mcp:remember_memory:", Connector::AgentMemory),
+        ("goal:", Connector::Engine),
+        ("compile:", Connector::Engine),
+    ];
+
+    pub fn of(source: &str) -> Self {
+        Self::PREFIXES
+            .iter()
+            .filter(|(p, _)| source.starts_with(p))
+            .max_by_key(|(p, _)| p.len())
+            .map_or(Connector::Other, |(_, c)| *c)
+    }
+}
+
+/// What `store` holds now, as [`Inventory`]. Totals come from each table's snapshot summary (no data
+/// read); the counts by type and connector read the episodes' `source` column alone, every scope's.
+pub async fn inventory(store: &crate::Store) -> anyhow::Result<Inventory> {
+    use crate::Scope;
+    let mut inv = Inventory::default();
+    for scope in store.scopes().await? {
+        match scope {
+            Scope::Org | Scope::NamedOrg(_) => inv.scopes.orgs += 1,
+            Scope::Team(_) => inv.scopes.teams += 1,
+            Scope::User(_) => inv.scopes.users += 1,
+        }
+        let ns = scope.namespace();
+        inv.episodes += store.total_rows(&ns, crate::EPISODES).await?;
+        inv.facts += store.total_rows(&ns, crate::FACTS).await?;
+        let ident = iceberg::TableIdent::new(
+            iceberg::NamespaceIdent::new(ns.clone()),
+            crate::EPISODES.into(),
+        );
+        if store.has_table(&ident).await? {
+            let table = store.catalog().load_table(&ident).await?;
+            for b in crate::scan_rows(&table, Some(&["source"]), None).await? {
+                for source in crate::strings(&b, "source") {
+                    *inv.episodes_by_type
+                        .entry(EpisodeKind::of(&source))
+                        .or_default() += 1;
+                    *inv.episodes_by_connector
+                        .entry(Connector::of(&source))
+                        .or_default() += 1;
+                }
+            }
+        }
+        match store.schema(&scope, crate::MAIN).await? {
+            None => inv.schemas.none += 1,
+            Some(s) => {
+                match BuiltinSchema::of(&s) {
+                    Some(b) => *inv.schemas.builtin.entry(b).or_default() += 1,
+                    None => inv.schemas.custom += 1,
+                }
+                inv.schemas.types += s.types.len() as u64;
+                inv.schemas.predicates += s
+                    .types
+                    .values()
+                    .map(|t| t.predicates.len() as u64)
+                    .sum::<u64>();
+                inv.schemas.metrics += s.metrics.len() as u64;
+            }
+        }
+    }
+    Ok(inv)
 }
 
 /// Check payloads against the contract, one JSON object per line (a mirror file, or what a
@@ -505,6 +723,175 @@ mod outbox_tests {
         assert!(
             err.contains("telemetry mirror") && err.contains("telemetry.jsonl"),
             "{err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn every_known_source_prefix_names_its_connector() {
+        let cases = [
+            ("slack:C042/1724100000.12", Connector::Slack),
+            ("github:acme/api#12", Connector::Github),
+            ("ampup:meeting:42", Connector::Ampup),
+            ("ampup:call:42", Connector::Ampup),
+            ("gong:123", Connector::Gong),
+            ("zoom:abc", Connector::Zoom),
+            ("recall:bot-1", Connector::Recall),
+            ("meeting:2026-10-01", Connector::Meeting),
+            ("hubspot:deal:42", Connector::Hubspot),
+            ("salesforce:opp:42", Connector::Salesforce),
+            ("dynamicsCRM:opp:42", Connector::DynamicsCrm),
+            ("crm:deal:42", Connector::Crm),
+            ("gmail:msg-1", Connector::Gmail),
+            ("outlook:msg-1", Connector::Outlook),
+            ("email:msg-1", Connector::Email),
+            ("granola:note-1", Connector::Granola),
+            ("doc:handbook", Connector::Doc),
+            ("note:1", Connector::Note),
+            ("mcp:remember_memory:amy:1", Connector::AgentMemory),
+            ("goal:renewals", Connector::Engine),
+            ("compile:renewals:1", Connector::Engine),
+        ];
+        for (source, want) in cases {
+            assert_eq!(Connector::of(source), want, "{source}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_miscased_source_is_other() {
+        for source in [
+            "",
+            "jira:ABC-1",
+            "mcp:other_tool:1",
+            "Slack:C042",
+            "dynamicscrm:opp:42",
+            "GMAIL:x",
+            "slack",
+        ] {
+            assert_eq!(Connector::of(source), Connector::Other, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_source_is_of_the_type_that_claims_it() {
+        let cases = [
+            ("meeting:1", EpisodeKind::SalesCall),
+            ("gong:1", EpisodeKind::SalesCall),
+            ("ampup:meeting:1", EpisodeKind::SalesCall),
+            ("slack:C042/1", EpisodeKind::SlackThread),
+            ("gmail:1", EpisodeKind::Email),
+            ("hubspot:deal:1", EpisodeKind::CrmUpdate),
+            ("dynamicsCRM:opp:1", EpisodeKind::CrmUpdate),
+            ("note:1", EpisodeKind::Doc),
+            ("mcp:remember_memory:amy:1", EpisodeKind::Doc),
+            ("goal:renewals", EpisodeKind::Engine),
+            ("compile:renewals:1", EpisodeKind::Engine),
+            ("ampup:call:1", EpisodeKind::Untyped),
+            ("jira:ABC-1", EpisodeKind::Untyped),
+            ("Slack:C042/1", EpisodeKind::Untyped),
+        ];
+        for (source, want) in cases {
+            assert_eq!(EpisodeKind::of(source), want, "{source}");
+        }
+    }
+
+    /// A type added to `episode_types` without a key here would count its episodes as `untyped`.
+    #[test]
+    fn every_episode_type_has_its_own_key() {
+        for t in crate::episode_types::all() {
+            for p in t.source_prefixes() {
+                assert_ne!(
+                    EpisodeKind::of(&format!("{p}x")),
+                    EpisodeKind::Untyped,
+                    "{} ({p})",
+                    t.name()
+                );
+            }
+        }
+    }
+
+    fn line(body: serde_json::Value) -> String {
+        serde_json::json!({"contract": 2, "deployment": "dep-test", "sent_at": "2026-10-17T04:05:26Z",
+                           "payload": {"channel": "inventory", "body": body}})
+        .to_string()
+    }
+
+    fn body() -> serde_json::Value {
+        serde_json::json!({
+            "scopes": {"orgs": 2, "teams": 1, "users": 0},
+            "episodes": 3, "facts": 7,
+            "episodes_by_type": {"slack_thread": 2, "doc": 1},
+            "episodes_by_connector": {"slack": 2, "note": 1},
+            "schemas": {"builtin": {"sales": 1}, "custom": 1, "none": 1, "types": 9, "predicates": 40, "metrics": 2}
+        })
+    }
+
+    #[test]
+    fn an_inventory_holds_to_the_contract_and_reads_back_as_written() {
+        assert_eq!(check(&line(body())).unwrap(), 1);
+        let e: Envelope = serde_json::from_str(&line(body())).unwrap();
+        let Payload::Inventory(inv) = &e.payload else {
+            panic!("{:?}", e.payload)
+        };
+        assert_eq!(inv.episodes_by_connector[&Connector::Slack], 2);
+        assert_eq!(
+            serde_json::to_value(&e.payload).unwrap()["body"],
+            body(),
+            "written back unchanged"
+        );
+    }
+
+    #[test]
+    fn an_inventory_with_a_key_or_field_outside_the_contract_is_refused() {
+        let tampered = [
+            ("/episodes_by_connector", "acme-slack", "unknown variant"),
+            ("/episodes_by_type", "custom_type", "unknown variant"),
+            ("/schemas/builtin", "acme_schema", "unknown variant"),
+            ("", "org", "unknown field"),
+            ("/scopes", "names", "unknown field"),
+            ("/schemas", "names", "unknown field"),
+        ];
+        for (at, key, why) in tampered {
+            let mut b = body();
+            b.pointer_mut(at).unwrap()[key] = serde_json::json!(1);
+            let err = check(&line(b)).unwrap_err().to_string();
+            assert!(err.contains(why) && err.contains(key), "{at}/{key}: {err}");
+        }
+        let mut b = body();
+        b["episodes"] = serde_json::json!(-1);
+        assert!(check(&line(b)).is_err(), "a count is never negative");
+        let mut b = body();
+        b["episodes_by_connector"]["slack"] = serde_json::json!("C042");
+        assert!(check(&line(b)).is_err(), "a count is a number");
+    }
+
+    #[test]
+    fn the_schema_closes_every_key() {
+        let s = schema().to_string();
+        for key in [
+            "dynamics_crm",
+            "agent_memory",
+            "slack_thread",
+            "engineering",
+        ] {
+            assert!(s.contains(&format!("\"{key}\"")), "{key} in {s}");
+        }
+        let v = schema();
+        let inv = &v["$defs"]["Inventory"];
+        assert_eq!(inv["additionalProperties"], false, "{inv}");
+        for map in ["episodes_by_type", "episodes_by_connector"] {
+            assert_eq!(
+                inv["properties"][map]["additionalProperties"], false,
+                "{map}: {inv}"
+            );
+        }
+        assert_eq!(
+            v["$defs"]["Schemas"]["properties"]["builtin"]["additionalProperties"],
+            false
         );
     }
 }
