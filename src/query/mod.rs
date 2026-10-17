@@ -18,7 +18,8 @@
 //! clauses all hold; each is `{"attr", <op>: value}` (`eq ne in gt gte lt lte between exists
 //! missing contains older_than within`), `{"rel": attr, "to": query}` (follow a reference),
 //! `{"rel_from": attr, "from": query}` (entities another entity points at), `{"any": [...]}`
-//! or `{"not": clause}`. `time` is `now`, `all`, `{"as_of": T}` or `{"between": [T1, T2]}`.
+//! or `{"not": clause}`. `time` is `now`, `all`, `{"as_of": T}`, `{"between": [T1, T2]}` (what held at some point in it)
+//! or `{"during": [T1, T2]}` (what was first stated in it: a call's mentions in a quarter).
 //! Under `now` and `as_of`, a newer value of a one-valued predicate hides the older ones.
 //! The caller's identity is never a clause: every fact is filtered by what they may see.
 
@@ -105,6 +106,9 @@ pub enum Time {
     All,
     AsOf(i64),
     Between(i64, i64),
+    /// Facts first stated within the window (`valid_from` in it): what was said or happened then, as a
+    /// call's mentions are, rather than what still held.
+    During(i64, i64),
 }
 
 #[derive(Clone, Debug)]
@@ -293,7 +297,21 @@ impl Query {
                 }
                 _ => return bad("time.between is [from, to]"),
             },
-            _ => return bad("time is \"now\", \"all\", {\"as_of\": T} or {\"between\": [T1, T2]}"),
+            Some(Value::Object(t)) if t.contains_key("during") => match t["during"].as_array() {
+                Some(b) if b.len() == 2 => {
+                    let (a, z) = (instant(&b[0], now)?, window_end(&b[1], now)?);
+                    if a > z {
+                        return bad("time.during must run from earlier to later");
+                    }
+                    Time::During(a, z)
+                }
+                _ => return bad("time.during is [from, to]"),
+            },
+            _ => {
+                return bad(
+                    "time is \"now\", \"all\", {\"as_of\": T}, {\"between\": [T1, T2]} or {\"during\": [T1, T2]}",
+                );
+            }
         };
         let strings = |k: &str| -> Result<Option<Vec<String>>> {
             match o.get(k) {
@@ -487,7 +505,7 @@ impl Query {
     pub fn reference_time(&self) -> i64 {
         let t = match self.time {
             Time::AsOf(t) => t,
-            Time::Between(_, to) => to,
+            Time::Between(_, to) | Time::During(_, to) => to,
             Time::Now | Time::All => self.now,
         };
         self.evidence_filter.to.map_or(t, |to| t.min(to))
@@ -825,7 +843,7 @@ impl Exec<'_> {
     /// The instant relative times count back from.
     fn reference(&self, t: Time) -> i64 {
         match t {
-            Time::AsOf(t) | Time::Between(_, t) => t,
+            Time::AsOf(t) | Time::Between(_, t) | Time::During(_, t) => t,
             _ => self.now,
         }
     }
@@ -898,7 +916,7 @@ impl Exec<'_> {
         let valid_at = match time {
             Time::Now => Some(i64::MAX),
             Time::AsOf(t) => Some(t),
-            Time::All | Time::Between(..) => None,
+            Time::All | Time::Between(..) | Time::During(..) => None,
         };
         Ok(rows
             .into_iter()
@@ -908,6 +926,8 @@ impl Exec<'_> {
             .filter(|f| match time {
                 // overlaps the window
                 Time::Between(a, z) => f.valid_from <= z && f.valid_to.is_none_or(|e| e > a),
+                // first stated within it
+                Time::During(a, z) => a <= f.valid_from && f.valid_from <= z,
                 _ => true,
             })
             .collect())
@@ -2498,7 +2518,7 @@ impl Exec<'_> {
 
     async fn changes(&self, q: &Query) -> Result<Value> {
         let (from, to) = match q.time {
-            Time::Between(from, to) => (from, to),
+            Time::Between(from, to) | Time::During(from, to) => (from, to),
             Time::All => (i64::MIN, i64::MAX),
             Time::AsOf(t) => (i64::MIN, t),
             Time::Now => {

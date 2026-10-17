@@ -5404,7 +5404,8 @@ id (an id or list), match ({\"name\": text}: resolve a name or alias), where (a 
 all hold: {\"attr\": a, op: value} with op one of eq ne in gt gte lt lte between exists missing \
 contains older_than within (durations like \"14d\"); {\"rel\": a, \"to\": query} follows a \
 reference; {\"rel_from\": a, \"from\": query} finds what another entity points at; {\"any\": [...]}; \
-{\"not\": clause}), time (\"now\" default, \"all\", {\"as_of\": date}, {\"between\": [from, to]}), \
+{\"not\": clause}), time (\"now\" default, \"all\", {\"as_of\": date}, {\"between\": [from, to]}: what held at some point in it, \
+{\"during\": [from, to]}: what was first stated in it, as a call's mentions in a quarter), \
 text (rank by keyword and meaning), select (attributes; \"@PATH@\" follows a reference), \
 group_by (an attribute, a dotted path like \"@PATH@\", or a list of them) and metrics \
 ([\"count\", {\"sum\": attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
