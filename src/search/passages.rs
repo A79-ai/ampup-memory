@@ -37,6 +37,11 @@ const CHUNK_BYTES: usize = 1500;
 const OVERLAP_BYTES: usize = 150;
 /// IN lists longer than this are checked in memory only, not sent to the index as a prefilter.
 const MAX_PREFILTER_IDS: usize = 5000;
+/// ...and at most one in this many of the scope's episodes: a reader who sees most of a scope is filtered
+/// after the scan (on CRMArena's 4,227 episodes, every reader's 4,227 ids went into both scans' filter).
+const PREFILTER_SHARE: usize = 4;
+/// A passage search this slow logs its phases.
+const SLOW_SEARCH: std::time::Duration = std::time::Duration::from_secs(1);
 /// A search hit shows about this much of its chunk: enough to judge it, short enough that
 /// twenty fit in one answer. Reading the passage by id gives the whole text.
 pub const SNIPPET_BYTES: usize = 400;
@@ -54,6 +59,25 @@ const MAX_SCAN_ROWS: usize = 20_000;
 static TAIL: std::sync::LazyLock<Mutex<HashMap<String, Arc<Vec<String>>>>> =
     std::sync::LazyLock::new(Default::default);
 const TAIL_MAX: usize = 20_000;
+/// The tail's chunks as the full-text index would hold them (stemmed, stop words out), by the chunk's text:
+/// stemming every unindexed chunk again for each search took ~1.2 s on 16,000 chunks.
+static TAIL_STEMS: std::sync::LazyLock<Mutex<HashMap<String, Arc<HashSet<String>>>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Most chunks [`TAIL_STEMS`] holds before it starts over.
+const TAIL_STEMS_MAX: usize = 100_000;
+
+fn tail_stems(text: &str) -> Arc<HashSet<String>> {
+    if let Some(s) = TAIL_STEMS.lock().unwrap().get(text) {
+        return s.clone();
+    }
+    let s = Arc::new(search::stems(text));
+    let mut cache = TAIL_STEMS.lock().unwrap();
+    if cache.len() >= TAIL_STEMS_MAX {
+        cache.clear();
+    }
+    cache.insert(text.to_string(), s.clone());
+    s
+}
 
 /// A candidate passage with its keyword score and vector distance, when it has them.
 type Ranked = (Passage, Option<f32>, Option<f32>);
@@ -807,7 +831,16 @@ pub(crate) async fn search(
     k: usize,
     rank: search::Rank,
 ) -> Result<Vec<PassageHit>> {
+    // Each phase's end, for the slow-search log below.
+    let t0 = std::time::Instant::now();
+    let mut took: Vec<(&str, f64)> = vec![];
+    macro_rules! mark {
+        ($what:expr) => {
+            took.push(($what, t0.elapsed().as_secs_f64() * 1000.0))
+        };
+    }
     let index = index_for(store, scope, pin).await?;
+    mark!("index");
     let files = store.episode_files(scope).await?;
     // Of a document kept in versions, only the one current by the filter's end shows.
     let visible = |p: &Passage| {
@@ -816,10 +849,20 @@ pub(crate) async fn search(
             && vis.is_current(&p.episode_id, who, filter.occurred_to)
     };
     let tail = tail(store, scope, &files, &index.held).await?;
+    mark!("tail");
+    let tail_len = tail.len();
     let mut sql = filter.to_sql();
-    // A reader who may see few episodes: ask the index for those only, rather than ranking everyone's
-    // passages, filtering after, and over-fetching until enough survive.
-    let narrow = vis.narrow_episodes(who, MAX_PREFILTER_IDS);
+    // A reader who may see few episodes, and few of the scope's: ask the index for those only, rather than
+    // ranking everyone's passages, filtering after, and over-fetching until enough survive. A reader who sees
+    // most of them is filtered after: thousands of ids in the scan's filter cost more than they prune.
+    let episodes: usize = files
+        .values()
+        .map(|bs| bs.iter().map(RecordBatch::num_rows).sum::<usize>())
+        .sum();
+    let narrow = vis
+        .narrow_episodes(who, MAX_PREFILTER_IDS)
+        .filter(|ids| ids.len() * PREFILTER_SHARE <= episodes);
+    let narrow_len = narrow.as_ref().map(Vec::len);
     if let Some(ids) = narrow.as_ref().filter(|ids| !ids.is_empty()) {
         let list: Vec<String> = ids.iter().map(|i| lit(i)).collect();
         let only = format!("`episode_id` IN ({})", list.join(", "));
@@ -876,6 +919,7 @@ pub(crate) async fn search(
     fts.sort_unstable();
     let fts = fts.join(" ");
     let q_vec = Float32Array::from(search::embed_text(text).await?);
+    mark!("embed");
     // (bm25, distance) per (episode, chunk), and the passage.
     let mut hits: HashMap<(String, i32), Ranked> = HashMap::new();
     let mut fetch = k * search::FETCH_MULTIPLE;
@@ -920,6 +964,7 @@ pub(crate) async fn search(
                     }
                 }
             }
+            mark!("scan");
             let episodes = hits.keys().map(|(e, _)| e).collect::<HashSet<_>>().len();
             if episodes >= k || !saturated || fetch >= search::MAX_FETCH {
                 break;
@@ -938,7 +983,7 @@ pub(crate) async fn search(
     };
     // Matched as the index would match it: stemmed, stop words out.
     let q_stems = search::stems(&q_terms.iter().cloned().collect::<Vec<_>>().join(" "));
-    let matched = |t: &str| search::stems(t).intersection(&q_stems).count();
+    let matched = |t: &str| tail_stems(t).intersection(&q_stems).count();
     let top = hits.values().filter_map(|h| h.1).fold(1.0_f32, f32::max);
     let n_terms = q_stems.len().max(1) as f32;
     for (i, p) in tail.into_iter().enumerate() {
@@ -957,7 +1002,20 @@ pub(crate) async fn search(
             .or_insert((p, bm25, d));
     }
 
-    Ok(fuse(hits.into_values().collect(), k, rank))
+    mark!("tail ranked");
+    let out = fuse(hits.into_values().collect(), k, rank);
+    mark!("fused");
+    if t0.elapsed() >= SLOW_SEARCH {
+        let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
+        eprintln!(
+            "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids)",
+            t0.elapsed().as_millis(),
+            phases.join(", "),
+            tail_len,
+            narrow_len,
+        );
+    }
+    Ok(out)
 }
 
 /// Reciprocal-rank fusion of the keyword and vector rankings, as for facts, over episodes: each

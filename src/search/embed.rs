@@ -302,9 +302,15 @@ fn api_key(provider: &Provider) -> Result<String> {
         .with_context(|| format!("MEMSTORE_EMBED_KEY, MEMSTORE_EMBED_KEY_FILE or {own}"))
 }
 
-/// The local model, loaded once per process.
+/// The local model, loaded once per process, for index updates' batches.
 static EMBEDDER: LazyLock<parking_lot::Mutex<Option<fastembed::TextEmbedding>>> =
     LazyLock::new(Default::default);
+/// A second copy for searches' own few texts (a query): an index update embedding thousands of passages
+/// holds the first for a slice at a time, and a query waiting behind each slice took ~0.8 s.
+static QUERY_EMBEDDER: LazyLock<parking_lot::Mutex<Option<fastembed::TextEmbedding>>> =
+    LazyLock::new(Default::default);
+/// At most this many texts embed on [`QUERY_EMBEDDER`].
+const QUERY_TEXTS: usize = 4;
 
 /// Texts embedded per hold of the local model. Index updates embed thousands at a time; holding the
 /// model for one slice and handing it on fairly means a search embedding its query waits for at most
@@ -316,10 +322,15 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
         anyhow::bail!("not a local provider");
     };
     let model = model.clone();
+    let which = if texts.len() <= QUERY_TEXTS {
+        &QUERY_EMBEDDER
+    } else {
+        &EMBEDDER
+    };
     tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
         let mut v = Vec::with_capacity(texts.len());
         for slice in texts.chunks(EMBED_SLICE) {
-            let mut m = EMBEDDER.lock();
+            let mut m = which.lock();
             if m.is_none() {
                 let dir = std::env::var("MEMSTORE_MODEL_DIR").unwrap_or_else(|_| {
                     format!(
