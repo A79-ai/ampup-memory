@@ -166,9 +166,15 @@ const MAX_TEXT: usize = 60_000;
 /// Requests in flight at once.
 const PARALLEL: usize = 8;
 
+/// The longest one model request may take, reply included (`MEMSTORE_MODEL_TIMEOUT_SECS`, default 600): a compile
+/// batch's reply runs to 16,000 tokens and takes minutes; at 120 s one τ²-bench batch was cut off every time.
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    let secs = std::env::var("MEMSTORE_MODEL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(secs))
         .build()
         .expect("http client")
 });
@@ -502,7 +508,29 @@ impl Extractor {
                     .header("anthropic-version", "2023-06-01"),
             };
         }
-        let res = req.send().await.with_context(|| format!("POST {url}"))?;
+        let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
+        let res = match req.try_clone().expect("a string body clones").send().await {
+            Ok(r) => r,
+            // No connection, or no answer in time: the API is down, and the episodes wait for it.
+            Err(e) if e.is_connect() || e.is_timeout() => return Err(down(e)),
+            // The API reset this request before answering (an HTTP/2 stream error). Asked once more, then a
+            // refusal of this request: it costs its sources a try, and the run goes on past it instead of
+            // stopping as if the API were down (one compile batch was reset every time it was sent).
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                match req.send().await {
+                    Ok(r) => r,
+                    Err(e) if e.is_connect() || e.is_timeout() => return Err(down(e)),
+                    Err(e) => {
+                        return Err(Refused(format!(
+                            "POST {url}: the API reset the request twice ({} bytes): {e}",
+                            body.to_string().len()
+                        ))
+                        .into());
+                    }
+                }
+            }
+        };
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
