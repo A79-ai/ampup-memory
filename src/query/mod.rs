@@ -244,6 +244,22 @@ impl Query {
                 .ok_or_else(|| QueryError("id must be a string or a list of strings".into()))?,
             _ => return bad("id must be a string or a list of strings"),
         };
+        // With a type, a bare id is that type's (`{"type": "opportunity", "id": "006…"}` is
+        // `opportunity:006…`), as a CRM's own ids are given; a passage's id is its episode's.
+        let ty = o.get("type").and_then(Value::as_str).map(String::from);
+        let ids = match (&ty, find) {
+            (Some(t), f) if f != Find::Passages => ids
+                .into_iter()
+                .map(|id| {
+                    if id.contains(':') {
+                        id
+                    } else {
+                        format!("{t}:{id}")
+                    }
+                })
+                .collect(),
+            _ => ids,
+        };
         let name = match o.get("match") {
             None | Some(Value::Null) => None,
             Some(m) => match m.get("name").and_then(Value::as_str) {
@@ -429,7 +445,7 @@ impl Query {
         let (recency, diverse) = (flag("recency")?, flag("diverse")?);
         Ok(Query {
             find,
-            ty: o.get("type").and_then(Value::as_str).map(String::from),
+            ty,
             ids,
             name,
             clauses,

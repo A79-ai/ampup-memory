@@ -5061,6 +5061,9 @@ async fn mcp(
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
                 "get_entity" => {
                     let mut ir = json!({"id": args["id"], "include": ["evidence"]});
+                    if args["type"].is_string() {
+                        ir["type"] = args["type"].clone();
+                    }
                     if args["select"].is_array() {
                         ir["select"] = args["select"].clone();
                     }
@@ -5315,11 +5318,12 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }),
         json!({
                 "name": "get_entity",
-                "description": "Everything the memory holds about one entity, by id (<type>:<key>, as query results give it): \
-                    its current values, each with the source episodes and quote it came from. Use \
-                    query_memory to find ids by filters or by name.",
+                "description": "Everything the memory holds about one entity, by id (<type>:<key>, as query results give it, \
+                    or the key with its type): its current values, each with the source episodes and quote it came from. \
+                    Use query_memory to find ids by filters or by name.",
                 "inputSchema": {"type": "object", "properties": {
                     "id": {"type": "string"},
+                    "type": {"type": "string", "description": "The entity's type, when id is only its key (a CRM's own id)"},
                     "select": {"type": "array", "items": {"type": "string"}, "description": "Only these attributes"},
                     "as_of": {"type": "string", "description": "A date: the values as they were then"},
                 }, "required": ["id"]},
