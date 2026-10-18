@@ -324,6 +324,10 @@ pub enum KeyRole {
     Writer,
     /// Only writes: every read (search, query, episodes, the org's profile) is refused.
     Ingest,
+    /// Manages its org's membership and nothing else (a SCIM bridge's): adds members (never admins),
+    /// removes members (never admins), and makes, deletes and fills teams through `/admin`, and reads the
+    /// org's `show`. It reads and writes no memory. Org-wide only: never a team's.
+    Directory,
 }
 
 impl KeyRole {
@@ -332,6 +336,7 @@ impl KeyRole {
             KeyRole::Reader => "reader",
             KeyRole::Writer => "writer",
             KeyRole::Ingest => "ingest",
+            KeyRole::Directory => "directory",
         }
     }
 
@@ -340,7 +345,8 @@ impl KeyRole {
             "reader" => Ok(KeyRole::Reader),
             "writer" => Ok(KeyRole::Writer),
             "ingest" => Ok(KeyRole::Ingest),
-            _ => anyhow::bail!("a key's role is reader, writer or ingest, got {s:?}"),
+            "directory" => Ok(KeyRole::Directory),
+            _ => anyhow::bail!("a key's role is reader, writer, ingest or directory, got {s:?}"),
         }
     }
 }
@@ -547,14 +553,23 @@ pub struct SignIn {
 }
 
 impl SignIn {
-    /// Whether this caller may write memory: anyone but a reader key.
+    /// Whether this caller may write memory: anyone but a reader key or a directory key.
     pub fn may_write(&self) -> bool {
-        self.key.as_ref().is_none_or(|k| k.role != KeyRole::Reader)
+        self.key
+            .as_ref()
+            .is_none_or(|k| !matches!(k.role, KeyRole::Reader | KeyRole::Directory))
     }
 
-    /// Whether this caller may read memory: anyone but an ingest key.
+    /// Whether this caller may read memory: anyone but an ingest key or a directory key.
     pub fn may_read(&self) -> bool {
-        self.key.as_ref().is_none_or(|k| k.role != KeyRole::Ingest)
+        self.key
+            .as_ref()
+            .is_none_or(|k| !matches!(k.role, KeyRole::Ingest | KeyRole::Directory))
+    }
+
+    /// The directory key this caller signed in with, if they did (`KeyRole::Directory`).
+    pub fn directory_key(&self) -> Option<&crate::auth::OrgKey> {
+        self.key.as_ref().filter(|k| k.role == KeyRole::Directory)
     }
 }
 
@@ -1346,6 +1361,13 @@ impl Directory {
         org: Option<&str>,
         team: Option<&str>,
     ) -> Result<Scope> {
+        if let Some(k) = via.directory_key() {
+            anyhow::bail!(
+                "{} is a directory key: it manages org {}'s members and teams through /admin, and reads no memory",
+                k.user(),
+                k.org
+            );
+        }
         let (org, team) = match &via.key {
             Some(k) if org.is_none() && team.is_none() => (Some(k.org.as_str()), k.team.as_deref()),
             _ => (org, team),
@@ -1700,6 +1722,108 @@ pub fn seal_secrets(
     Ok(())
 }
 
+/// Whether a directory key `k` (signed in as `me`) may make `change`: in its own org only, and while the
+/// directory still holds it, it adds members (never as admins, never demoting one), removes members (never
+/// an admin), and creates, deletes and fills teams. Everything else is an admin's.
+fn directory_key_may(
+    dir: &Directory,
+    me: &str,
+    k: &crate::auth::OrgKey,
+    change: &Change,
+) -> Result<()> {
+    let org_name = change.org();
+    if org_name != k.org {
+        refuse!(
+            "{me} is a directory key of org {}: it may not change org {org_name}",
+            k.org
+        );
+    }
+    let live = dir.access(
+        me,
+        &SignIn {
+            key: Some(k.clone()),
+            ..Default::default()
+        },
+    );
+    if k.team.is_some() || !live.contains_key(org_name) {
+        refuse!("{me} is no longer a directory key of org {org_name}");
+    }
+    let org = dir.org(org_name)?;
+    let admin = |u: &str| org.members.get(&user_id(u)) == Some(&Role::Admin);
+    match change {
+        Change::AddMember { user, role, .. } => {
+            if *role != Role::Member {
+                refuse!(
+                    "{me} is a directory key: it adds members, never admins (an org admin makes admins)"
+                );
+            }
+            if admin(user) {
+                refuse!(
+                    "{} is an admin of {org_name}: a directory key doesn't change an admin's role",
+                    user_id(user)
+                );
+            }
+        }
+        Change::RemoveMember { user, .. } => {
+            if admin(user) {
+                refuse!(
+                    "{} is an admin of {org_name}: a directory key doesn't remove admins (an org admin does)",
+                    user_id(user)
+                );
+            }
+        }
+        Change::DeleteTeam { team, .. } => {
+            // A team an admin set up (its keys, settings, the domains and IdP groups that fill it) goes with
+            // its admin only: deleting it would take that config with it. Members alone don't hold it back.
+            let mut held = vec![];
+            let keys: Vec<&str> = org
+                .keys
+                .iter()
+                .filter(|(_, k)| k.team.as_deref() == Some(team.as_str()))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            if !keys.is_empty() {
+                held.push(format!("service keys ({})", keys.join(", ")));
+            }
+            if org.team_settings.get(team).is_some_and(|s| !s.is_empty()) {
+                held.push("team settings".to_string());
+            }
+            let groups: Vec<&str> = org
+                .groups
+                .iter()
+                .filter(|(_, t)| t.contains(team))
+                .map(|(g, _)| g.as_str())
+                .collect();
+            if !groups.is_empty() {
+                held.push(format!("IdP group mappings ({})", groups.join(", ")));
+            }
+            let domains: Vec<&str> = org
+                .domains
+                .iter()
+                .filter(|(_, t)| t.as_deref() == Some(team.as_str()))
+                .map(|(d, _)| d.as_str())
+                .collect();
+            if !domains.is_empty() {
+                held.push(format!(
+                    "domains that join people to it ({})",
+                    domains.join(", ")
+                ));
+            }
+            if !held.is_empty() {
+                refuse!(
+                    "team {org_name}/{team} holds {}, which an org admin set up: a directory key doesn't delete it (an org admin must)",
+                    held.join(", ")
+                );
+            }
+        }
+        Change::AddToTeam { .. } | Change::RemoveFromTeam { .. } | Change::CreateTeam { .. } => {}
+        _ => refuse!(
+            "{me} is a directory key: it adds and removes members and manages teams only (add_member, remove_member, add_to_team, remove_from_team, create_team, delete_team); this change needs an org admin"
+        ),
+    }
+    Ok(())
+}
+
 /// The events that make `change`, checked against `dir` and what `actor` may do. Nothing is written.
 pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
     let org_name = change.org();
@@ -1734,7 +1858,10 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             | Change::SetAuth0Org { .. }
     );
     let imports = matches!(change, Change::ImportKeys { .. });
-    if !superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
+    if let Some(k) = actor.via.directory_key() {
+        // A directory key (a SCIM bridge's) manages its own org's people, never an admin, and nothing else.
+        directory_key_may(dir, me, k, change)?;
+    } else if !superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
         refuse!(
             "{me} may not change org {org_name}{}",
             if owner_only {
@@ -2069,6 +2196,11 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             if org.keys.contains_key(name) {
                 refuse!("org {org_name} already has a key {name} (revoke it first)");
             }
+            if *role == KeyRole::Directory && team.is_some() {
+                refuse!(
+                    "a directory key manages the whole org's members and teams: leave out the team"
+                );
+            }
             if let Some(t) = team {
                 has_team(t)?;
             }
@@ -2122,6 +2254,11 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::ImportKeys {
             team, role, keys, ..
         } => {
+            if *role == KeyRole::Directory {
+                refuse!(
+                    "a file key is imported as a reader, writer or ingest key, never a directory key (make one with `memstore apikey create --role directory`)"
+                );
+            }
             if let Some(t) = team {
                 has_team(t)?;
             }

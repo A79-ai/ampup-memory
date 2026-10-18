@@ -110,9 +110,10 @@ pub enum Reason {
     AdminDenied,
     RateLimited,
     OperatorOnly,
+    DirectoryKeyData,
 }
 
-const REASONS: [Reason; 15] = [
+const REASONS: [Reason; 16] = [
     Reason::NoCredential,
     Reason::Unauthenticated,
     Reason::Expired,
@@ -128,6 +129,7 @@ const REASONS: [Reason; 15] = [
     Reason::AdminDenied,
     Reason::RateLimited,
     Reason::OperatorOnly,
+    Reason::DirectoryKeyData,
 ];
 
 impl Reason {
@@ -148,6 +150,7 @@ impl Reason {
             Reason::AdminDenied => "admin_denied",
             Reason::RateLimited => "rate_limited",
             Reason::OperatorOnly => "operator_only",
+            Reason::DirectoryKeyData => "directory_key_data",
         }
     }
 
@@ -174,6 +177,9 @@ impl Reason {
             Reason::AdminDenied => "the directory request was refused",
             Reason::RateLimited => "over the caller's rate limit (429)",
             Reason::OperatorOnly => "only the operator's admin key may read this",
+            Reason::DirectoryKeyData => {
+                "a directory key manages members only: it reads and writes no memory"
+            }
         }
     }
 

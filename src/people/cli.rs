@@ -513,7 +513,9 @@ pub enum ApikeyCmd {
         /// Read (and write) only this team's memory; otherwise the org's own
         #[arg(long)]
         team: Option<String>,
-        /// reader; writer (may also add memory); or ingest (only adds memory, reads nothing)
+        /// reader; writer (may also add memory); ingest (only adds memory, reads nothing); or directory
+        /// (a SCIM bridge's: adds and removes the org's non-admin members and manages its teams through
+        /// /admin, touches no memory; org-wide, so no --team)
         #[arg(long, default_value = "reader")]
         role: String,
         /// How long it works: e.g. 90d, 12h, 30m, 45s (default: until revoked)
@@ -996,6 +998,15 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                     .unwrap_or_default()
             );
             println!("\nThe key (shown once; keep it in your CI's secrets):\n  {key}");
+            if role == directory::KeyRole::Directory {
+                println!(
+                    "\nA directory key manages org {org}'s members and teams (never its admins) through /admin, and reads no memory:"
+                );
+                println!(
+                    "  curl -X POST {server}/admin -H 'Authorization: Bearer <key>' -H 'content-type: application/json' \\\n    -d '{{\"op\": \"add_member\", \"org\": \"{org}\", \"user\": \"ada@example.com\"}}'"
+                );
+                return Ok(());
+            }
             println!("\nUse it:");
             println!("  memstore auth login --server {server} --api-key {key}");
             println!(
