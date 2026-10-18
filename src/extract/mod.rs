@@ -577,6 +577,8 @@ impl Extractor {
         let (read, wrote) = (read.as_u64().unwrap_or(0), wrote.as_u64().unwrap_or(0));
         MODEL_TOKENS.with_label_values(&["in"]).inc_by(read);
         MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
+        // And the hour's usage, by the model's family (`crate::usage`).
+        crate::usage::METER.tokens(&self.model, read + wrote);
         // And this extractor's own count, for what one run (a backfill) spends.
         self.usage.add(read, wrote);
         let _ = CALL_TOKENS.try_with(|t| {

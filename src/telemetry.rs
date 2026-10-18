@@ -4,7 +4,8 @@
 //! exporter, billing scraper and AlertManager, it sends bounded channels out and nothing else: `state`
 //! (how the deployment is: version, health, index lag), `inventory` (how much it holds: counts of
 //! scopes, episodes by type and by connector, facts, and schemas) and `alerts` (which of a fixed set of
-//! alerts the engine raised on its own metrics, how bad, since when; `crate::alerts`). Never sent: fact, episode or passage
+//! alerts the engine raised on its own metrics, how bad, since when; `crate::alerts`) and `usage` (an hour's
+//! counters for credits and billing; `crate::usage`). Never sent: fact, episode or passage
 //! text, a query, a source, an entity, predicate or schema name, an org, team, scope or user name, a
 //! key, a log line. The full Prometheus set (`/metrics`) stays in the account too: its labels carry org
 //! names.
@@ -19,8 +20,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The contract's version: raised when a field is added or its meaning changes. 2 added `inventory`,
-/// 3 `alerts`.
-pub const CONTRACT: u32 = 3;
+/// 3 `alerts`, 4 `usage`.
+pub const CONTRACT: u32 = 4;
 
 /// One payload a deployment sends.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -47,6 +48,7 @@ pub enum Payload {
     State(State),
     Inventory(Inventory),
     Alerts(Alerts),
+    Usage(Usage),
 }
 
 /// A deployment id: lowercase letters, digits and `-`, 1 to 64 of them. The control plane mints it;
@@ -558,11 +560,187 @@ pub enum AlertState {
     Resolved,
 }
 
+/// One hour of the deployment's use (`crate::usage`), the hour named by its start. The hour's counters are
+/// sent as they stand, again as they grow, and once more after the hour ends: each send replaces the last
+/// for that hour on the control plane, so a resent hour is never counted twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "UsageFields")]
+#[schemars(with = "UsageFields")]
+pub struct Usage {
+    /// The hour's start (UTC, on the hour).
+    pub hour: chrono::DateTime<chrono::Utc>,
+    pub counters: UsageCounters,
+}
+
+/// [`Usage`] as read, checked into one: `hour` on an hour's start.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Usage")]
+struct UsageFields {
+    /// The hour's start (RFC 3339, UTC, minutes, seconds and fractions all zero).
+    hour: chrono::DateTime<chrono::Utc>,
+    counters: UsageCounters,
+}
+
+impl TryFrom<UsageFields> for Usage {
+    type Error = &'static str;
+    fn try_from(f: UsageFields) -> Result<Self, Self::Error> {
+        if !Usage::on_the_hour(f.hour) {
+            return Err("usage names an hour by its start: minutes, seconds and fractions zero");
+        }
+        Ok(Usage {
+            hour: f.hour,
+            counters: f.counters,
+        })
+    }
+}
+
+impl Usage {
+    /// Whether `t` is an hour's start.
+    pub fn on_the_hour(t: chrono::DateTime<chrono::Utc>) -> bool {
+        use chrono::Timelike;
+        t.minute() == 0 && t.second() == 0 && t.nanosecond() == 0
+    }
+}
+
+/// What one hour counted. Operations are counted when they are served; `facts_stored` and `storage_bytes`
+/// are gauges, as last measured while the hour ran; `active_seats` counts distinct callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UsageCounters {
+    /// Searches: `/search`, `/query`, MCP `search_memory` and `query_memory`.
+    pub searches: u64,
+    /// `ask_memory` answers, on a model key that isn't the customer's own.
+    pub asks: u64,
+    /// `ask_memory` answers on the customer's own model key (`MEMSTORE_BYOK=on`).
+    pub asks_byok: u64,
+    /// Episodes ingested through `/ingest`.
+    pub ingested_episodes: u64,
+    /// Started 4 KB blocks of those episodes' bodies: `ceil(bytes / 4096)` each.
+    pub ingested_units: u64,
+    /// An agent's turns remembered: `/remember` and MCP `remember_memory`.
+    pub turns: u64,
+    /// Reads by id: `/episode`, `/document`, `/browse`, MCP `get_episode` and `get_entity`.
+    pub reads: u64,
+    /// Fact rows stored, as last measured in the hour.
+    pub facts_stored: u64,
+    /// Bytes of the episode and fact tables' data files, as last measured in the hour.
+    pub storage_bytes: u64,
+    /// Distinct callers of the operations above in the hour.
+    pub active_seats: u64,
+    /// Tokens the extraction model read and wrote, by its family ([`ModelFamily::of`]).
+    pub extraction_tokens: Counts<ModelFamily>,
+}
+
+/// A model's family, from its name ([`ModelFamily::of`]). No doc comments on variants, as for
+/// [`EpisodeKind`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    Claude,
+    Gpt,
+    Gemini,
+    Llama,
+    Mistral,
+    Other,
+}
+
+impl ModelFamily {
+    /// The family of a model as a provider names it: `anthropic/claude-haiku-5.5`,
+    /// `us.anthropic.claude-…` (Bedrock), `gpt-5-mini`, `openai/o3`, `google/gemini-2.5-flash`,
+    /// `meta-llama/llama-4`, `mistralai/mixtral-8x22b`. Anything else is `other`.
+    pub fn of(model: &str) -> Self {
+        let m = model.to_ascii_lowercase();
+        let name = m.rsplit('/').next().unwrap_or(&m);
+        let o_series = |n: &str| {
+            n.strip_prefix('o')
+                .and_then(|r| r.chars().next())
+                .is_some_and(|c| c.is_ascii_digit())
+        };
+        if m.contains("claude") {
+            ModelFamily::Claude
+        } else if m.contains("gpt") || m.starts_with("openai/") || o_series(name) {
+            ModelFamily::Gpt
+        } else if m.contains("gemini") {
+            ModelFamily::Gemini
+        } else if m.contains("llama") {
+            ModelFamily::Llama
+        } else if ["mistral", "mixtral", "codestral", "ministral", "pixtral"]
+            .iter()
+            .any(|f| m.contains(f))
+        {
+            ModelFamily::Mistral
+        } else {
+            ModelFamily::Other
+        }
+    }
+}
+
+/// What the control plane says the deployment may do now, in its answer to telemetry. Not part of what a
+/// deployment sends; read leniently (a field it adds later is ignored), and an answer without `limits`
+/// changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub ingest: Gate,
+    pub ask: Gate,
+    /// Why, when something is stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate {
+    #[default]
+    Ok,
+    Stopped,
+}
+
+impl Limits {
+    /// Longest reason kept: it is shown to callers, and the control plane's text is bounded here.
+    pub const MAX_REASON: usize = 300;
+
+    /// The `limits` in a telemetry answer: `None` when it has none, or none that reads as limits.
+    pub fn in_answer(body: &serde_json::Value) -> Option<Self> {
+        let v = body.get("limits").filter(|v| !v.is_null())?;
+        match serde_json::from_value::<Limits>(v.clone()) {
+            Ok(mut l) => {
+                l.reason = l.reason.map(|r| {
+                    let r: String = r.chars().filter(|c| !c.is_control()).collect();
+                    r.chars().take(Self::MAX_REASON).collect()
+                });
+                Some(l)
+            }
+            Err(e) => {
+                eprintln!("telemetry: the control plane's limits don't read ({e}); unchanged");
+                None
+            }
+        }
+    }
+
+    /// Why `what` is stopped, for the caller refused.
+    pub fn refusal(&self, what: &str) -> String {
+        match self.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+            Some(r) => format!("{what} is stopped for this deployment: {r}"),
+            None => format!("{what} is stopped for this deployment by its plan's limits"),
+        }
+    }
+}
+
 /// What `store` holds now, as [`Inventory`]. Totals come from each table's snapshot summary (no data
 /// read); the counts by type and connector read the episodes' `source` column alone, every scope's.
 pub async fn inventory(store: &crate::Store) -> anyhow::Result<Inventory> {
+    Ok(holdings(store).await?.0)
+}
+
+/// [`inventory`], and the bytes of every scope's episode and fact data files (from the same snapshot
+/// summaries): what `usage` reports as `storage_bytes`.
+pub async fn holdings(store: &crate::Store) -> anyhow::Result<(Inventory, u64)> {
     use crate::Scope;
     let mut inv = Inventory::default();
+    let mut bytes = 0;
     for scope in store.scopes().await? {
         match scope {
             Scope::Org | Scope::NamedOrg(_) => inv.scopes.orgs += 1,
@@ -570,8 +748,11 @@ pub async fn inventory(store: &crate::Store) -> anyhow::Result<Inventory> {
             Scope::User(_) => inv.scopes.users += 1,
         }
         let ns = scope.namespace();
-        inv.episodes += store.total_rows(&ns, crate::EPISODES).await?;
-        inv.facts += store.total_rows(&ns, crate::FACTS).await?;
+        let (episodes, episode_bytes) = store.snapshot_totals(&ns, crate::EPISODES).await?;
+        let (facts, fact_bytes) = store.snapshot_totals(&ns, crate::FACTS).await?;
+        inv.episodes += episodes;
+        inv.facts += facts;
+        bytes += episode_bytes + fact_bytes;
         let ident = iceberg::TableIdent::new(
             iceberg::NamespaceIdent::new(ns.clone()),
             crate::EPISODES.into(),
@@ -606,7 +787,7 @@ pub async fn inventory(store: &crate::Store) -> anyhow::Result<Inventory> {
             }
         }
     }
-    Ok(inv)
+    Ok((inv, bytes))
 }
 
 /// Check payloads against the contract, one JSON object per line (a mirror file, or what a
@@ -648,10 +829,17 @@ pub struct Outbox {
     credential: std::path::PathBuf,
     mirror: std::path::PathBuf,
     spool: std::path::PathBuf,
+    /// The last `limits` the control plane answered with (`telemetry.limits.json`, beside the spool), so
+    /// a restart keeps them until the next answer.
+    limits: std::path::PathBuf,
+    /// Limits answered since [`Outbox::take_limits`] last looked.
+    answered: std::sync::Mutex<Option<Limits>>,
 }
 
 /// Most payloads the spool keeps (the oldest go first): a day of heartbeats a minute apart.
 pub const SPOOL_MAX: usize = 1440;
+/// Most payloads one request carries: the control plane takes at most 100.
+pub const BATCH_MAX: usize = 100;
 /// The mirror is rolled over to `.1` past this size.
 pub const MIRROR_MAX_BYTES: u64 = 10 << 20;
 
@@ -685,6 +873,8 @@ impl Outbox {
         let mirror = mirror.unwrap_or_else(|| beside(&credential, "telemetry.jsonl"));
         Outbox {
             spool: beside(&mirror, "telemetry.spool.jsonl"),
+            limits: beside(&mirror, "telemetry.limits.json"),
+            answered: Default::default(),
             credential,
             mirror,
         }
@@ -700,6 +890,16 @@ impl Outbox {
 
     /// Queue `e`: into the mirror, then the spool.
     pub fn record(&self, e: &Envelope) -> anyhow::Result<()> {
+        let line = self.mirrored(e)?;
+        let mut lines = self.spooled()?;
+        lines.push(line.trim_end().to_string());
+        let keep = lines.len().saturating_sub(SPOOL_MAX);
+        self.write_spool(&lines[keep..])
+            .with_context(|| format!("the telemetry spool {}", self.spool.display()))
+    }
+
+    /// Append `e` to the mirror; its line.
+    fn mirrored(&self, e: &Envelope) -> anyhow::Result<String> {
         use std::io::Write;
         let line = serde_json::to_string(e)? + "\n";
         if std::fs::metadata(&self.mirror).is_ok_and(|m| m.len() > MIRROR_MAX_BYTES) {
@@ -711,11 +911,58 @@ impl Outbox {
             .open(&self.mirror)
             .and_then(|mut f| f.write_all(line.as_bytes()))
             .with_context(|| format!("the telemetry mirror {}", self.mirror.display()))?;
-        let mut lines = self.spooled()?;
-        lines.push(line.trim_end().to_string());
-        let keep = lines.len().saturating_sub(SPOOL_MAX);
-        self.write_spool(&lines[keep..])
-            .with_context(|| format!("the telemetry spool {}", self.spool.display()))
+        Ok(line)
+    }
+
+    /// Send `batch` now, without spooling it: into the mirror, then to the control plane, at most
+    /// [`BATCH_MAX`] a request. `Ok` once every payload was taken or refused as malformed (and dropped);
+    /// an error leaves the caller to send them again. What `usage` sends: its own book keeps each hour
+    /// until it is acknowledged, and only the latest counters of an hour are worth sending.
+    pub async fn deliver(&self, batch: &[Envelope]) -> anyhow::Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        for e in batch {
+            self.mirrored(e)?;
+        }
+        let cred = crate::deployment::Credential::load(&self.credential)?;
+        let mut took = 0;
+        for chunk in batch.chunks(BATCH_MAX) {
+            took += self.send(&cred, chunk).await?;
+        }
+        Ok(took)
+    }
+
+    /// The limits the control plane answered with since this was last asked, if any.
+    pub fn take_limits(&self) -> Option<Limits> {
+        self.answered.lock().unwrap().take()
+    }
+
+    /// The last limits the control plane answered with, as kept beside the spool (none before any).
+    pub fn saved_limits(&self) -> Option<Limits> {
+        let text = std::fs::read_to_string(&self.limits).ok()?;
+        serde_json::from_str(&text)
+            .inspect_err(|e| eprintln!("telemetry: {} doesn't read ({e})", self.limits.display()))
+            .ok()
+    }
+
+    /// The control plane answered 200 with `body`: keep its limits, if it says any.
+    fn answered(&self, body: &serde_json::Value) {
+        let Some(l) = Limits::in_answer(body) else {
+            return;
+        };
+        let tmp = self.limits.with_extension("json.tmp");
+        if let Err(e) = serde_json::to_vec(&l)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(std::fs::write(&tmp, b)?))
+            .and_then(|_| Ok(std::fs::rename(&tmp, &self.limits)?))
+        {
+            eprintln!(
+                "telemetry: limits not kept in {} ({e:#}); held until restart",
+                self.limits.display()
+            );
+        }
+        *self.answered.lock().unwrap() = Some(l);
     }
 
     fn spooled(&self) -> anyhow::Result<Vec<String>> {
@@ -769,7 +1016,10 @@ impl Outbox {
         };
         let (status, body) = post(batch).await?;
         match status {
-            200 => return Ok(batch.len()),
+            200 => {
+                self.answered(&body);
+                return Ok(batch.len());
+            }
             400 if batch.len() > 1 => {}
             400 => {
                 eprintln!(
@@ -784,7 +1034,10 @@ impl Outbox {
         for e in batch {
             let (status, body) = post(std::slice::from_ref(e)).await?;
             match status {
-                200 => took += 1,
+                200 => {
+                    self.answered(&body);
+                    took += 1;
+                }
                 400 => eprintln!(
                     "telemetry: the control plane refused a payload ({}); dropped",
                     body["error"]
@@ -805,7 +1058,7 @@ impl Outbox {
             if lines.is_empty() {
                 return Ok(sent);
             }
-            let n = lines.len().min(100);
+            let n = lines.len().min(BATCH_MAX);
             // Only what holds to the contract leaves, whatever the spool file was made to hold.
             let batch: Vec<Envelope> = lines[..n]
                 .iter()
@@ -1086,5 +1339,122 @@ mod inventory_tests {
         for def in ["Alerts", "AlertEvent"] {
             assert_eq!(v["$defs"][def]["additionalProperties"], false, "{def}");
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    fn line(body: serde_json::Value) -> String {
+        serde_json::json!({"contract": 4, "deployment": "dep-test", "sent_at": "2026-10-18T10:20:00Z",
+                           "payload": {"channel": "usage", "body": body}})
+        .to_string()
+    }
+
+    fn body() -> serde_json::Value {
+        serde_json::json!({
+            "hour": "2026-10-18T10:00:00Z",
+            "counters": {"searches": 3, "asks": 1, "asks_byok": 0, "ingested_episodes": 2,
+                         "ingested_units": 3, "turns": 0, "reads": 1, "facts_stored": 40,
+                         "storage_bytes": 9000, "active_seats": 1,
+                         "extraction_tokens": {"claude": 700}}
+        })
+    }
+
+    #[test]
+    fn a_usage_payload_holds_to_contract_4_and_reads_back_as_written() {
+        assert_eq!(check(&line(body())).unwrap(), 1);
+        let e: Envelope = serde_json::from_str(&line(body())).unwrap();
+        assert_eq!(serde_json::to_value(&e.payload).unwrap()["body"], body());
+        assert_eq!(CONTRACT, 4);
+    }
+
+    #[test]
+    fn an_hour_off_its_start_or_a_field_outside_the_contract_is_refused() {
+        for hour in [
+            "2026-10-18T10:30:00Z",
+            "2026-10-18T10:00:01Z",
+            "2026-10-18T10:00:00.5Z",
+        ] {
+            let mut b = body();
+            b["hour"] = serde_json::json!(hour);
+            let err = check(&line(b)).unwrap_err().to_string();
+            assert!(err.contains("an hour by its start"), "{hour}: {err}");
+        }
+        let tampered = [
+            ("", "org", "unknown field"),
+            ("/counters", "queries", "unknown field"),
+            (
+                "/counters/extraction_tokens",
+                "acme-model",
+                "unknown variant",
+            ),
+        ];
+        for (at, key, why) in tampered {
+            let mut b = body();
+            b.pointer_mut(at).unwrap()[key] = serde_json::json!(1);
+            let err = check(&line(b)).unwrap_err().to_string();
+            assert!(err.contains(why) && err.contains(key), "{at}/{key}: {err}");
+        }
+        let mut b = body();
+        b["counters"]["searches"] = serde_json::json!(-1);
+        assert!(check(&line(b)).is_err(), "a count is never negative");
+        let mut b = body();
+        b["counters"].as_object_mut().unwrap().remove("turns");
+        assert!(check(&line(b)).is_err(), "every counter is there");
+    }
+
+    #[test]
+    fn a_model_is_counted_under_its_family() {
+        let cases = [
+            ("anthropic/claude-haiku-5.5", ModelFamily::Claude),
+            ("claude-sonnet-4-5", ModelFamily::Claude),
+            (
+                "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+                ModelFamily::Claude,
+            ),
+            ("gpt-5-mini", ModelFamily::Gpt),
+            ("openai/gpt-oss-120b", ModelFamily::Gpt),
+            ("o3-mini", ModelFamily::Gpt),
+            ("openai/o4-mini", ModelFamily::Gpt),
+            ("google/gemini-2.5-flash", ModelFamily::Gemini),
+            ("gemini-2.5-pro", ModelFamily::Gemini),
+            ("meta-llama/llama-4-maverick", ModelFamily::Llama),
+            ("snowflake-llama-3.3-70b", ModelFamily::Llama),
+            ("mistralai/mixtral-8x22b-instruct", ModelFamily::Mistral),
+            ("mistral-large2", ModelFamily::Mistral),
+            ("qwen/qwen3-235b", ModelFamily::Other),
+            ("deepseek/deepseek-r1", ModelFamily::Other),
+            ("", ModelFamily::Other),
+        ];
+        for (model, want) in cases {
+            assert_eq!(ModelFamily::of(model), want, "{model}");
+        }
+    }
+
+    #[test]
+    fn limits_are_read_from_an_answer_or_left_alone() {
+        let l = Limits::in_answer(&serde_json::json!({"accepted": 1,
+            "limits": {"ingest": "stopped", "ask": "ok", "reason": "Starter credits are used up"}}))
+        .unwrap();
+        assert_eq!((l.ingest, l.ask), (Gate::Stopped, Gate::Ok));
+        assert!(
+            l.refusal("Ingestion")
+                .ends_with("Starter credits are used up")
+        );
+        assert_eq!(Limits::in_answer(&serde_json::json!({"accepted": 1})), None);
+        assert_eq!(
+            Limits::in_answer(&serde_json::json!({"limits": {"ingest": "maybe", "ask": "ok"}})),
+            None,
+            "limits that don't read change nothing"
+        );
+        let long = Limits::in_answer(
+            &serde_json::json!({"limits": {"ingest": "stopped", "ask": "ok",
+            "reason": format!("a\nb{}", "x".repeat(1000))}}),
+        )
+        .unwrap();
+        let r = long.reason.unwrap();
+        assert!(r.len() == Limits::MAX_REASON && !r.contains('\n'), "{r}");
     }
 }

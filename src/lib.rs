@@ -33,6 +33,7 @@ pub mod runs;
 pub mod search;
 pub mod server;
 pub mod telemetry;
+pub mod usage;
 pub mod workspace;
 
 use people::directory;
@@ -110,6 +111,9 @@ const DIRECTORY_SNAPSHOT: &str = "directory_snapshot";
 /// When service keys were last used (`memory_system.key_usage`): one row per key per flush, written by
 /// servers at most once per key per hour, kept apart from the directory so its log stays small.
 const KEY_USAGE: &str = "key_usage";
+/// The usage book (`crate::usage`): each hour's counters as a server last wrote them, a row per hour per
+/// write (every few minutes while it changes); the newest row of an hour holds.
+const USAGE_HOURS: &str = "usage_hours";
 
 /// A scope is a physical namespace, so the catalog's own grants enforce it in every engine.
 ///
@@ -3744,6 +3748,82 @@ impl Store {
         Ok(out)
     }
 
+    /// The usage book as last written (`crate::usage`): each hour's newest row, by the hour's start.
+    pub async fn usage_hours(&self) -> Result<Vec<(chrono::DateTime<chrono::Utc>, usage::Bucket)>> {
+        let batches = self.side_rows(SYSTEM_NS, USAGE_HOURS).await?;
+        let mut newest: HashMap<i64, (i64, String)> = HashMap::new();
+        for b in batches.iter() {
+            let (hour, written, record) = (
+                timestamps(b, "hour"),
+                timestamps(b, "written_at"),
+                strings(b, "record"),
+            );
+            for i in 0..b.num_rows() {
+                let (Some(h), w) = (hour[i], written[i].unwrap_or_default()) else {
+                    continue;
+                };
+                if newest.get(&h).is_none_or(|(at, _)| w >= *at) {
+                    newest.insert(h, (w, record[i].clone()));
+                }
+            }
+        }
+        let mut out = vec![];
+        for (h, (_, record)) in newest {
+            let Some(hour) = chrono::DateTime::from_timestamp_micros(h) else {
+                continue;
+            };
+            match serde_json::from_str(&record) {
+                Ok(b) => out.push((hour, b)),
+                Err(e) => eprintln!("usage: the {hour} row doesn't read ({e}); skipped"),
+            }
+        }
+        out.sort_by_key(|(h, _)| *h);
+        Ok(out)
+    }
+
+    /// Write hours of the usage book, one append for all.
+    pub async fn append_usage_hours(
+        &self,
+        hours: &[(chrono::DateTime<chrono::Utc>, usage::Bucket)],
+    ) -> Result<()> {
+        if hours.is_empty() {
+            return Ok(());
+        }
+        self.ensure_table(SYSTEM_NS, USAGE_HOURS, usage_hours_schema()?)
+            .await?;
+        self.no_side_table
+            .lock()
+            .unwrap()
+            .remove(&format!("{SYSTEM_NS}.{USAGE_HOURS}"));
+        let now = now_micros();
+        let records = hours
+            .iter()
+            .map(|(_, b)| serde_json::to_string(b))
+            .collect::<Result<Vec<_>, _>>()?;
+        let table = self.table(SYSTEM_NS, USAGE_HOURS).await?;
+        append(
+            &*self.catalog(),
+            &table,
+            vec![
+                (
+                    "hour",
+                    ts(hours.iter().map(|(h, _)| Some(h.timestamp_micros()))),
+                ),
+                ("written_at", ts(hours.iter().map(|_| Some(now)))),
+                (
+                    "record",
+                    Arc::new(StringArray::from(
+                        records.iter().map(|r| Some(r.as_str())).collect::<Vec<_>>(),
+                    )) as ArrayRef,
+                ),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(SYSTEM_NS, USAGE_HOURS);
+        Ok(())
+    }
+
     /// Record that keys were used: `(sha256, org, name, µs since the epoch)`, one append for all.
     pub async fn append_key_usage(&self, uses: &[KeyUse]) -> Result<()> {
         if uses.is_empty() {
@@ -5398,6 +5478,14 @@ fn installations_schema() -> Result<Schema> {
         ("provider", false, PrimitiveType::String),
         ("group_ref", false, PrimitiveType::String),
         ("on_behalf_of", false, PrimitiveType::String),
+    ])
+}
+
+fn usage_hours_schema() -> Result<Schema> {
+    schema(&[
+        ("hour", true, PrimitiveType::Timestamptz),
+        ("written_at", true, PrimitiveType::Timestamptz),
+        ("record", true, PrimitiveType::String),
     ])
 }
 

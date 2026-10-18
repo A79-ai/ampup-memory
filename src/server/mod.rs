@@ -118,6 +118,11 @@ struct State {
     started: std::time::Instant,
     /// The last inventory payload made (`crate::telemetry::Inventory`), which `GET /telemetry` shows.
     inventory: std::sync::Mutex<Option<crate::telemetry::Envelope>>,
+    /// What the control plane last said this deployment may do (`crate::telemetry::Limits`): ingestion
+    /// and asks stop while it says so. Kept until its next answer that says otherwise.
+    limits: RwLock<crate::telemetry::Limits>,
+    /// `MEMSTORE_BYOK=on`: `ask_memory` answers on the customer's own model key, counted as `asks_byok`.
+    byok: bool,
 }
 
 /// A service key's last use, as one server saw it.
@@ -444,6 +449,8 @@ pub async fn serve_with(
         index_ok: Default::default(),
         started: std::time::Instant::now(),
         inventory: Default::default(),
+        limits: Default::default(),
+        byok: byok_from_env()?,
     });
     // Audit events are written in batches, never per request.
     let writer = state.clone();
@@ -462,6 +469,21 @@ pub async fn serve_with(
     }
     tokio::spawn(flush_key_uses(state.clone()));
     if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
+        // The last limits answered hold until the control plane answers again.
+        if let Some(l) = outbox.saved_limits() {
+            if l != crate::telemetry::Limits::default() {
+                eprintln!("telemetry: limits as last answered: {l:?}");
+            }
+            *state.limits.write().unwrap() = l;
+        }
+        let usage_persist = match std::env::var("MEMSTORE_USAGE_PERSIST_SECS") {
+            Ok(v) => Duration::from_secs(
+                v.parse::<u64>()
+                    .context("MEMSTORE_USAGE_PERSIST_SECS")?
+                    .max(5),
+            ),
+            Err(_) => Duration::from_secs(600),
+        };
         let every = match std::env::var("MEMSTORE_TELEMETRY_INTERVAL_SECS") {
             Ok(v) => Duration::from_secs(
                 v.parse::<u64>()
@@ -499,6 +521,7 @@ pub async fn serve_with(
             every,
             inventory_every,
             alerts_every,
+            usage_persist,
         ));
     }
     let bg = state.clone();
@@ -2018,9 +2041,11 @@ async fn ingest_episodes(
         }
     };
     let mut episodes = Vec::with_capacity(items.len());
+    let mut sizes = Vec::with_capacity(items.len());
     for (i, e) in items.iter().enumerate() {
         let source = e["source"].as_str().unwrap_or_default();
         let text = e["body"].as_str().unwrap_or_default();
+        sizes.push(text.len());
         if source.is_empty() || text.is_empty() {
             return Err(bad(format!("episodes[{i}] needs a source and a body")));
         }
@@ -2100,6 +2125,7 @@ async fn ingest_episodes(
         "ingest by {actor} into {scope}: {} episodes",
         episodes.len()
     );
+    crate::usage::METER.ingested(sizes);
     Ok(json!({
         "committed": episodes.len(),
         "episode_ids": episodes.iter().map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
@@ -2609,11 +2635,26 @@ async fn handle(
         let (_, token, _) = state.pick(req.headers());
         return Ok(match require_admin(&state, token.as_deref()).await {
             Ok(_) => match async {
-                Ok::<_, anyhow::Error>([telemetry_state(&state)?, latest_inventory(&state).await?])
+                let usage = crate::telemetry::Envelope {
+                    contract: crate::telemetry::CONTRACT,
+                    deployment: crate::telemetry::DeploymentId::from_env()?,
+                    sent_at: chrono::Utc::now(),
+                    payload: crate::telemetry::Payload::Usage(
+                        crate::usage::METER.current(chrono::Utc::now()),
+                    ),
+                };
+                Ok::<_, anyhow::Error>([
+                    telemetry_state(&state)?,
+                    latest_inventory(&state).await?,
+                    usage,
+                ])
             }
             .await
             {
-                Ok(e) => reply(StatusCode::OK, json!({"would_send": e})),
+                Ok(e) => reply(
+                    StatusCode::OK,
+                    json!({"would_send": e, "limits": *state.limits.read().unwrap()}),
+                ),
                 Err(e) => reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": format!("{e:#}")}),
@@ -2790,6 +2831,9 @@ async fn handle(
     // other credential goes on to be authenticated like every caller; only an org's ingest key is let
     // through (below, once its scope is resolved).
     if ingest && let Ok(actor) = require_admin(&state, caller_token.as_deref()).await {
+        if let Some(r) = stopped(&state, "ingest") {
+            return Ok(r);
+        }
         let done = if !view.is_main() || named_scope(&req_query).is_some() {
             Err(BadRequest(
                 "ingest writes to main as it is now, in the org or team selected (x-memstore-org, x-memstore-team): drop the branch, snapshot and scope".into(),
@@ -3370,6 +3414,9 @@ async fn handle(
                 .key_use((&org, i), &key, &scope.to_string(), "/ingest", true);
             count_key_use(&state, &via, &org).await;
         }
+        if let Some(r) = stopped(&state, "ingest") {
+            return Ok(r);
+        }
         let (status, v) = ingest_reply(ingest_episodes(&state, &scope, &who, &body, true).await);
         return Ok(reply(status, v));
     }
@@ -3506,6 +3553,10 @@ async fn handle(
                 ),
             });
         }
+        // A turn remembered is new memory: it stops with ingestion.
+        if let Some(r) = stopped(&state, "ingest") {
+            return Ok(r);
+        }
         let args: Value = match serde_json::from_slice(&body) {
             Ok(v @ Value::Object(_)) => v,
             _ => {
@@ -3527,7 +3578,10 @@ async fn handle(
                 }),
         };
         return Ok(match done {
-            Ok(v) => reply(StatusCode::OK, v),
+            Ok(v) => {
+                crate::usage::METER.op(crate::usage::Op::Turn, who.user());
+                reply(StatusCode::OK, v)
+            }
             Err(ref e) if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() => reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": c.0, "cap_reached": true}),
@@ -3812,7 +3866,10 @@ async fn handle(
         }
         return Ok(
             match crate::browse::run(&store, &session, &who, &req).await {
-                Ok(v) => reply(StatusCode::OK, v),
+                Ok(v) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
                 Err(e) if e.is::<crate::browse::NotFound>() => {
                     reply(StatusCode::NOT_FOUND, json!({"error": e.to_string()}))
                 }
@@ -4700,12 +4757,18 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
 /// serving, which an unreachable control plane never touches: payloads wait in the spool, and sending
 /// backs off to once a minute until it answers again. An inventory is counted in a task of its own, so
 /// a slow count never holds up a heartbeat.
+///
+/// Usage (`crate::usage`) goes every `every` too: the current hour's counters and every closed hour not yet
+/// taken, straight from the book rather than the spool (an hour's latest counters are all that matter).
+/// The book is read back from the catalog first, and written to it every `usage_persist`. Each answer may
+/// carry the control plane's limits, which hold from then on.
 async fn export_telemetry(
     state: Arc<State>,
     outbox: crate::telemetry::Outbox,
     every: Duration,
     inventory_every: Duration,
     alerts_every: Duration,
+    usage_persist: Duration,
 ) {
     use crate::telemetry::Payload;
     let tick = Duration::from_secs(5).min(every);
@@ -4720,7 +4783,23 @@ async fn export_telemetry(
     let mut failing = false;
     let mut inventory_at = std::time::Instant::now() + tick;
     let mut counting: Option<tokio::task::JoinHandle<Result<crate::telemetry::Envelope>>> = None;
+    let meter = &crate::usage::METER;
+    let mut restored = false;
+    let mut usage_at = std::time::Instant::now();
+    let mut persist_at = std::time::Instant::now() + usage_persist;
     loop {
+        // The book as the catalog kept it, before anything is sent or written: a row written first would
+        // be the hour's newest, and hide what was kept.
+        if !restored {
+            let store = state.store.read().unwrap().clone();
+            match store.usage_hours().await {
+                Ok(kept) => {
+                    meter.restore(kept, chrono::Utc::now());
+                    restored = true;
+                }
+                Err(err) => eprintln!("usage: the kept book doesn't read (retrying): {err:#}"),
+            }
+        }
         if counting.is_none() && std::time::Instant::now() >= inventory_at {
             inventory_at += inventory_every;
             let state = state.clone();
@@ -4802,6 +4881,58 @@ async fn export_telemetry(
                 retry_at = std::time::Instant::now();
             }
         }
+        if restored
+            && std::time::Instant::now() >= usage_at
+            && std::time::Instant::now() >= retry_at
+        {
+            usage_at = std::time::Instant::now() + every;
+            let built = chrono::Utc::now();
+            let hours = meter.due(built);
+            let sent = match crate::telemetry::DeploymentId::from_env() {
+                Ok(deployment) => {
+                    let batch: Vec<crate::telemetry::Envelope> = hours
+                        .iter()
+                        .map(|u| crate::telemetry::Envelope {
+                            contract: crate::telemetry::CONTRACT,
+                            deployment: deployment.clone(),
+                            sent_at: built,
+                            payload: Payload::Usage(u.clone()),
+                        })
+                        .collect();
+                    outbox.deliver(&batch).await
+                }
+                Err(err) => Err(err),
+            };
+            match sent {
+                Ok(_) => {
+                    meter.delivered(&hours, built);
+                    if failing {
+                        eprintln!("telemetry: the control plane answers again; usage sent");
+                    }
+                    failing = false;
+                }
+                Err(err) => {
+                    if !failing {
+                        eprintln!(
+                            "telemetry: usage not sent ({err:#}); kept, retrying each minute"
+                        );
+                    }
+                    failing = true;
+                    retry_at = std::time::Instant::now() + Duration::from_secs(60);
+                }
+            }
+        }
+        if restored && std::time::Instant::now() >= persist_at {
+            persist_at = std::time::Instant::now() + usage_persist;
+            let rows = meter.to_write();
+            if !rows.is_empty() {
+                let store = state.store.read().unwrap().clone();
+                if let Err(err) = store.append_usage_hours(&rows).await {
+                    eprintln!("usage: the book not written (retrying): {err:#}");
+                    meter.unwritten(&rows);
+                }
+            }
+        }
         if std::time::Instant::now() >= retry_at && outbox.pending().unwrap_or(0) > 0 {
             match outbox.flush().await {
                 Ok(_) => {
@@ -4821,8 +4952,56 @@ async fn export_telemetry(
                 }
             }
         }
+        if let Some(l) = outbox.take_limits() {
+            let mut held = state.limits.write().unwrap();
+            if *held != l {
+                eprintln!("telemetry: the control plane's limits are now {l:?}");
+                *held = l;
+            }
+        }
         tokio::time::sleep(tick).await;
     }
+}
+
+/// `MEMSTORE_BYOK`: `on` when `ask_memory`'s model runs on the customer's own key (its asks cost less),
+/// `off` (the default) otherwise.
+fn byok_from_env() -> Result<bool> {
+    match std::env::var("MEMSTORE_BYOK").as_deref() {
+        Err(_) | Ok("off") | Ok("") => Ok(false),
+        Ok("on") => Ok(true),
+        Ok(v) => anyhow::bail!("MEMSTORE_BYOK is on or off, not {v}"),
+    }
+}
+
+/// The answer to a request that the control plane's limits stop (`what`: `ingest` or `ask`): 402, with
+/// the control plane's reason. `None` when it isn't stopped.
+fn stopped(state: &State, what: &str) -> Option<Response<Full<Bytes>>> {
+    let why = stopped_why(state, what)?;
+    let body =
+        json!({"error": why, "stopped": what, "reason": state.limits.read().unwrap().reason});
+    Some(
+        Response::builder()
+            .status(StatusCode::PAYMENT_REQUIRED)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap(),
+    )
+}
+
+/// Why `what` (`ingest` or `ask`) is stopped, if it is.
+fn stopped_why(state: &State, what: &str) -> Option<String> {
+    use crate::telemetry::Gate;
+    let l = state.limits.read().unwrap();
+    let gate = match what {
+        "ingest" => l.ingest,
+        _ => l.ask,
+    };
+    (gate == Gate::Stopped).then(|| {
+        l.refusal(match what {
+            "ingest" => "Ingestion",
+            _ => "Asking",
+        })
+    })
 }
 
 /// What the alert rules read (`crate::alerts`): this server's request metrics, the disks under `dirs`,
@@ -4894,11 +5073,13 @@ async fn latest_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
 async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, DeploymentId, Envelope, Payload};
     let store = state.store.read().unwrap().clone();
+    let (inventory, bytes) = crate::telemetry::holdings(&store).await?;
+    crate::usage::METER.gauges(inventory.facts, bytes);
     Ok(Envelope {
         contract: CONTRACT,
         deployment: DeploymentId::from_env()?,
         sent_at: chrono::Utc::now(),
-        payload: Payload::Inventory(crate::telemetry::inventory(&store).await?),
+        payload: Payload::Inventory(inventory),
     })
 }
 
@@ -5072,6 +5253,13 @@ async fn search_rows(
                 _ => json!({"hits": hits, "cursor": next}),
             }
         };
+        if result.get("error").is_none() {
+            let op = match path {
+                "/episode" | "/document" => crate::usage::Op::Read,
+                _ => crate::usage::Op::Search,
+            };
+            crate::usage::METER.op(op, who.user());
+        }
         out.push(if bigquery {
             result
         } else {
@@ -5495,6 +5683,16 @@ async fn mcp(
                     true,
                 ));
             }
+            // What the control plane's limits stop: new memory, and asks. Search and reads never stop.
+            let gate = match name {
+                "remember_memory" if may_write && writes != Writes::No => Some("ingest"),
+                "ask_memory" if answer_model().is_some() => Some("ask"),
+                _ => None,
+            };
+            if let Some(why) = gate.and_then(|g| stopped_why(state, g)) {
+                eprintln!("mcp {name} refused for {}: {why}", who.user());
+                return ok(text(why, true));
+            }
             let result = match name {
                 "search_memory" => {
                     let k = args["k"].as_u64().unwrap_or(10).min(MAX_K as u64) as usize;
@@ -5676,6 +5874,19 @@ async fn mcp(
                 }
                 _ => return err(-32602, "unknown tool"),
             };
+            if result.is_ok() {
+                use crate::usage::Op;
+                let op = match name {
+                    "search_memory" | "query_memory" => Some(Op::Search),
+                    "get_episode" | "get_entity" => Some(Op::Read),
+                    "remember_memory" => Some(Op::Turn),
+                    "ask_memory" => Some(Op::Ask { byok: state.byok }),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    crate::usage::METER.op(op, who.user());
+                }
+            }
             match result {
                 Ok(t) => ok(text(t, false)),
                 Err(e) => {

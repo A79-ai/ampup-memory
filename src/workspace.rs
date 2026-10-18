@@ -700,21 +700,30 @@ pub fn parse_ttl(s: &str) -> Result<std::time::Duration> {
 impl Store {
     /// The rows a table holds now, from its current snapshot's summary (no data read); 0 without a table.
     pub(crate) async fn total_rows(&self, ns: &str, name: &str) -> Result<u64> {
+        Ok(self.snapshot_totals(ns, name).await?.0)
+    }
+
+    /// A table's rows and the bytes of its data files, from its current snapshot's summary (no data read);
+    /// zeros when it has none.
+    pub(crate) async fn snapshot_totals(&self, ns: &str, name: &str) -> Result<(u64, u64)> {
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
         if !self.has_table(&ident).await? {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let table = self.catalog().load_table(&ident).await?;
-        Ok(table
-            .metadata()
-            .current_snapshot()
-            .and_then(|s| {
-                s.summary()
-                    .additional_properties
-                    .get("total-records")
-                    .and_then(|n| n.parse().ok())
-            })
-            .unwrap_or(0))
+        let total = |key: &str| {
+            table
+                .metadata()
+                .current_snapshot()
+                .and_then(|s| {
+                    s.summary()
+                        .additional_properties
+                        .get(key)
+                        .and_then(|n| n.parse().ok())
+                })
+                .unwrap_or(0)
+        };
+        Ok((total("total-records"), total("total-files-size")))
     }
 
     /// The snapshots of workspace `ws`, oldest first; none before the first.
