@@ -3,7 +3,8 @@
 //! each call on a new connection, with a short pause between searches. The server's catalog is rebuilt every
 //! 3 s and its tables pass the hard staleness limit after 2 s. Each client searches at least 15 times and for
 //! at least 7 s, however fast the machine, so the run crosses both several times: the cache must carry over a
-//! rebuild, and readers that do block on one table must share one catalog load.
+//! rebuild, and readers that do block on one table must share one catalog load. Meanwhile a writer commits a
+//! small episode and fact to the scope every 300 ms, as ingestion does while agents search.
 //!
 //! p99 of a search (both calls) must stay under 1 s, and no call may fail.
 //!
@@ -214,6 +215,25 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    // Ingestion goes on while agents search: a small episode and its fact land in the scope every 300 ms, so
+    // the run reads through new commits (rebuilt visibility, a growing unindexed tail) as a deployment does.
+    let writer = {
+        let (store, scope) = (store.clone(), scope.clone());
+        tokio::spawn(async move {
+            // Stopped when the searches end; 1000 writes is minutes more than any run.
+            for n in 0..1000 {
+                let ep = Episode::new(
+                    &format!("doc:live-{n}"),
+                    format!("The checkout service reports live write {n}.").as_bytes(),
+                    &["*"],
+                );
+                let f = Fact::new("service:checkout", "behaviour", &format!("live write {n}"))
+                    .from_episodes(&[&ep]);
+                store.commit(&scope, "live", &[ep], &[f]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        })
+    };
     let run = Instant::now();
     let clients = (0..CLIENTS).map(|i| {
         let s = s.clone();
@@ -234,6 +254,7 @@ async fn twelve_parallel_clients_search_with_p99_under_a_second() {
         .into_iter()
         .flat_map(|t| t.unwrap())
         .collect();
+    writer.abort();
     took.sort();
     let at = |q: f64| took[((took.len() as f64 * q) as usize).min(took.len() - 1)];
     eprintln!(

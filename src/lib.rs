@@ -882,6 +882,27 @@ impl Vis {
 type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
 type CachedVis = ([Arc<Vec<RecordBatch>>; 7], Arc<Vis>);
+/// Held while one visibility state is built (see `Store::visibility_at`).
+type VisBuild = Arc<tokio::sync::Mutex<()>>;
+
+/// Takes a visibility build's gate out of the map when dropped, if it is still that gate.
+struct GateGone<'a> {
+    builds: &'a Mutex<HashMap<(String, String), VisBuild>>,
+    key: (String, String),
+    gate: VisBuild,
+}
+
+impl Drop for GateGone<'_> {
+    fn drop(&mut self) {
+        let mut builds = self.builds.lock().unwrap();
+        if builds
+            .get(&self.key)
+            .is_some_and(|g| Arc::ptr_eq(g, &self.gate))
+        {
+            builds.remove(&self.key);
+        }
+    }
+}
 
 /// A read session pinned to one ledger state (spec D-9): every read through it sees exactly
 /// the commits (and episode ACLs) that were visible on its branch when it was pinned, however
@@ -1351,6 +1372,9 @@ pub struct Store {
     /// Per scope: decoded facts data files not covered by the search index, by file key.
     tail: Arc<Mutex<HashMap<String, DecodedFiles>>>,
     vis: Arc<Mutex<HashMap<(String, String), CachedVis>>>,
+    /// Per visibility key: held while that state is built, so readers that miss it together wait for one
+    /// build and take what it built rather than each building it again.
+    vis_builds: Arc<Mutex<HashMap<(String, String), VisBuild>>>,
     /// Per side table (`<ns>.<name>`: schemas, closures): when it was last found missing (a scope
     /// created before the table existed, not yet evolved by `ensure_scope`), so reads don't ask
     /// the catalog every time.
@@ -1413,6 +1437,7 @@ impl Store {
             plan_generation: Arc::default(),
             tail: Arc::default(),
             vis: Arc::default(),
+            vis_builds: Arc::default(),
             no_side_table: Arc::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
@@ -1450,6 +1475,7 @@ impl Store {
         self.plan_generation = other.plan_generation.clone();
         self.tail = other.tail.clone();
         self.vis = other.vis.clone();
+        self.vis_builds = other.vis_builds.clone();
         self.no_side_table = other.no_side_table.clone();
         self
     }
@@ -3771,11 +3797,40 @@ impl Store {
             Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
         };
         // Episodes age out with no write to mark it: past `fresh_until` the state is rebuilt.
-        if let Some((s, v)) = self.vis.lock().unwrap().get(&key)
-            && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
-            && v.fresh_until.is_none_or(|t| now_micros() < t)
-        {
-            return Ok(v.clone());
+        let cached = || {
+            self.vis
+                .lock()
+                .unwrap()
+                .get(&key)
+                .filter(|(s, v)| {
+                    s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+                        && v.fresh_until.is_none_or(|t| now_micros() < t)
+                })
+                .map(|(_, v)| v.clone())
+        };
+        if let Some(v) = cached() {
+            return Ok(v);
+        }
+        // One build of this state at a time: a reader that waited for another's build takes it, if it was
+        // built from the same tables this reader read.
+        let gate = self
+            .vis_builds
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        // However this reader ends (built, failed, or dropped mid-build by a client that gave up), the gate
+        // leaves the map: a reader waiting on it still holds it, and one arriving later finds the state cached
+        // or builds it under a new gate. Keys include every followed cursor's pin, so none may stay behind.
+        let _gone = GateGone {
+            builds: &self.vis_builds,
+            key: key.clone(),
+            gate: gate.clone(),
+        };
+        let _building = gate.lock().await;
+        if let Some(v) = cached() {
+            return Ok(v);
         }
         let branch = branch.to_string();
         let heads = pinned.map(|(_, h)| h.to_vec());
