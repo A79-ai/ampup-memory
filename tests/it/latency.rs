@@ -36,6 +36,11 @@ use sha2::Digest;
 
 const WIDE: &str = "msk_wide_reader_for_latency";
 const NARROW: &str = "msk_narrow_reader_for_latency";
+const WRITER: &str = "msk_writer_for_latency";
+/// Commits on top of the corpus's one, each a small episode, before serving: each adds a manifest to the
+/// episodes table and the ledger, as a day's ingestion does, and a read that re-reads every manifest after a
+/// write grows with them.
+const COMMITS: usize = 150;
 const DOCS: usize = 1500;
 const FACTS_PER_DOC: usize = 10;
 /// Documents are readable by one of this many groups (every tenth by everyone): the narrow reader holds one.
@@ -107,6 +112,9 @@ struct Path {
     tool: Option<&'static str>,
     /// Text every answer holds, when the store has something to find: an empty answer is fast.
     finds: Option<&'static str>,
+    /// Each call comes right after a write (untimed, through the server): the read pays for what the write
+    /// made stale.
+    after_write: bool,
     /// Call `j`.
     call: fn(&Ctx, usize) -> Call,
 }
@@ -151,6 +159,7 @@ const PATHS: &[Path] = &[
         p95: ms(120),
         tool: Some("search_memory"),
         finds: DOC,
+        after_write: false,
         call: |_, j| tool(j, "search_memory", json!({"query": words(j), "k": 8})),
     },
     Path {
@@ -160,6 +169,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: Some("query_memory"),
         finds: DOC,
+        after_write: false,
         call: |_, j| {
             tool(
                 j,
@@ -175,6 +185,7 @@ const PATHS: &[Path] = &[
         p95: ms(30),
         tool: Some("get_entity"),
         finds: DOC,
+        after_write: false,
         call: |_, j| tool(j, "get_entity", json!({"id": entity(j)})),
     },
     Path {
@@ -184,6 +195,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: Some("get_episode"),
         finds: DOC,
+        after_write: false,
         call: |c, j| {
             tool(
                 j,
@@ -199,6 +211,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: Some("get_episode"),
         finds: DOC,
+        after_write: false,
         call: |c, j| {
             tool(
                 j,
@@ -214,6 +227,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: Some("get_brief"),
         finds: None,
+        after_write: false,
         call: |_, j| tool(j, "get_brief", json!({"subject": entity(j)})),
     },
     Path {
@@ -223,6 +237,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: Some("goals"),
         finds: None,
+        after_write: false,
         call: |_, j| tool(j, "goals", json!({})),
     },
     Path {
@@ -232,7 +247,20 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: Some("skills"),
         finds: None,
+        after_write: false,
         call: |_, j| tool(j, "skills", json!({})),
+    },
+    Path {
+        name: "mcp search_memory after a write",
+        // The read after a write refreshes the episodes table and the ledger. Locally: p50 24 ms, p95 43 ms
+        // (narrow). When a refresh re-read every manifest (one per commit): 107 ms p50 on the first try and
+        // more on each, since every write adds one (242 ms by the narrow reader's third).
+        p50: ms(60),
+        p95: ms(100),
+        tool: None,
+        finds: DOC,
+        after_write: true,
+        call: |_, j| tool(j, "search_memory", json!({"query": words(j), "k": 8})),
     },
     // The HTTP API.
     Path {
@@ -242,6 +270,7 @@ const PATHS: &[Path] = &[
         p95: ms(120),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |_, j| Call::Post("/search", json!({"calls": [[words(j), 6, -1, 300]]})),
     },
     Path {
@@ -251,6 +280,7 @@ const PATHS: &[Path] = &[
         p95: ms(40),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |_, j| query(json!({"find": "passages", "text": words(j), "limit": 4})),
     },
     Path {
@@ -260,6 +290,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |_, j| query(json!({"find": "facts", "id": entity(j)})),
     },
     Path {
@@ -269,6 +300,7 @@ const PATHS: &[Path] = &[
         p95: ms(120),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |_, j| query(json!({"find": "facts", "text": words(j), "limit": 8})),
     },
     Path {
@@ -278,6 +310,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: None,
         finds: Some("service:"),
+        after_write: false,
         call: |_, j| query(json!({"find": "entities", "id": entity(j)})),
     },
     Path {
@@ -287,6 +320,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: None,
         finds: Some("total"),
+        after_write: false,
         call: |_, j| query(json!({"find": "count", "id": entity(j)})),
     },
     Path {
@@ -296,6 +330,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: None,
         finds: None,
+        after_write: false,
         call: |_, j| query(json!({"find": "changes", "id": entity(j), "time": "all"})),
     },
     Path {
@@ -305,6 +340,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: None,
         finds: None,
+        after_write: false,
         call: |_, _| query(json!({"find": "schema"})),
     },
     Path {
@@ -314,6 +350,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |c, j| {
             Call::Post(
                 "/episode",
@@ -328,6 +365,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |c, j| {
             Call::Post(
                 "/document",
@@ -342,6 +380,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: None,
         finds: Some("kb/"),
+        after_write: false,
         call: |_, _| Call::Post("/document", json!({"calls": [["kb/"]]})),
     },
     Path {
@@ -351,6 +390,7 @@ const PATHS: &[Path] = &[
         p95: ms(80),
         tool: None,
         finds: None,
+        after_write: false,
         call: |_, _| Call::Post("/browse", json!({"op": "ls", "path": []})),
     },
     Path {
@@ -360,6 +400,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |_, j| {
             Call::Post(
                 "/browse",
@@ -374,6 +415,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: None,
         finds: DOC,
+        after_write: false,
         call: |c, j| {
             Call::Post(
                 "/browse",
@@ -388,6 +430,7 @@ const PATHS: &[Path] = &[
         p95: ms(25),
         tool: None,
         finds: None,
+        after_write: false,
         call: |_, j| Call::Post("/brief", json!({"subject": entity(j)})),
     },
     Path {
@@ -397,6 +440,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: None,
         finds: None,
+        after_write: false,
         call: |_, _| Call::Get("/goals"),
     },
     Path {
@@ -406,6 +450,7 @@ const PATHS: &[Path] = &[
         p95: ms(20),
         tool: None,
         finds: None,
+        after_write: false,
         call: |_, _| Call::Get("/me"),
     },
 ];
@@ -427,6 +472,30 @@ async fn call(
     path: &Path,
     j: usize,
 ) -> Duration {
+    if path.after_write {
+        static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Call::Post(p, body) = tool(
+            j,
+            "remember_memory",
+            json!({"source": format!("note:latency-{n}"), "body": format!("The checkout service noted write {n}.")}),
+        ) else {
+            unreachable!()
+        };
+        let r = http
+            .post(format!("{s}{p}"))
+            .bearer_auth(WRITER)
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let reply: Value = r.json().await.unwrap_or(Value::Null);
+        assert!(
+            reply.get("error").is_none() && reply["result"]["isError"] != json!(true),
+            "write before {} call {j}: {reply}",
+            path.name
+        );
+    }
     let req = match (path.call)(ctx, j) {
         Call::Get(p) => http.get(format!("{s}{p}")),
         Call::Post(p, body) => http.post(format!("{s}{p}")).body(body.to_string()),
@@ -527,6 +596,14 @@ async fn each_read_path_answers_within_its_budget() {
         .commit(&scope, "latency", &episodes, &facts)
         .await
         .unwrap();
+    for c in 0..COMMITS {
+        let ep = Episode::new(
+            &format!("doc:ingest-{c}"),
+            format!("The payment service reports ingest {c}.").as_bytes(),
+            &["*"],
+        );
+        store.commit(&scope, "latency", &[ep], &[]).await.unwrap();
+    }
     Box::pin(search::update(&store, &scope)).await.unwrap();
     Box::pin(passages::update(&store, &scope)).await.unwrap();
     eprintln!(
@@ -542,6 +619,7 @@ async fn each_read_path_answers_within_its_budget() {
     let keys = json!([
         key("wide", WIDE, (0..GROUPS).map(|g| format!("g{g}")).collect()),
         key("narrow", NARROW, vec!["g7".into()]),
+        key("writer", WRITER, vec![]),
     ]);
     let port = free_port();
     tokio::spawn(serve_with(
@@ -552,6 +630,8 @@ async fn each_read_path_answers_within_its_budget() {
             catalog: Some(catalog.clone()),
             token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
             index_base: Some(index),
+            // `remember_memory` writes into the served scope, for the reads timed right after a write.
+            writes_here: true,
             ..Default::default()
         },
     ));

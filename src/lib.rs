@@ -591,6 +591,17 @@ struct CacheEntry {
     generation: u64,
     loaded: Instant,
     files: HashMap<String, Arc<Vec<RecordBatch>>>,
+    planned: Planned,
+}
+
+/// What a cached snapshot's files were planned from, beyond their rows: the manifests its manifest list names,
+/// and one of its scan tasks, whose table-wide fields (schema, projection, name mapping) a task for a file
+/// appended later copies. With them the next refresh reads only the manifests appended since, not every
+/// manifest the table has (one per commit, so a full plan grows with every write).
+#[derive(Clone, Default)]
+struct Planned {
+    manifests: Arc<HashSet<String>>,
+    template: Option<FileScanTask>,
 }
 
 #[derive(Default)]
@@ -1169,12 +1180,14 @@ impl Session {
             return Ok(None);
         }
         let table = &store.rows(&self.scope.namespace(), EPISODES).await?.table;
-        let body = table
-            .file_io()
-            .new_input(body_path(table, episode_id))?
-            .read()
-            .await?;
-        Ok(Some(body.to_vec()))
+        let input = table.file_io().new_input(body_path(table, episode_id))?;
+        match input.read().await {
+            Ok(body) => Ok(Some(body.to_vec())),
+            // Deleted since this session's tables were read (a purge, or offboarding, in another process):
+            // the episode is gone.
+            Err(_) if !input.exists().await? => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The version of document `key` that `who` sees in this session at `at` (microseconds since the
@@ -5628,12 +5641,21 @@ async fn refresh_once(
     let schema_id = table.metadata().current_schema_id();
     // Cached batches are only reusable under the schema they were decoded with.
     let reusable = prev.filter(|p| p.schema_id == schema_id);
-    let (rows, files) = match &reusable {
-        Some(p) if p.snapshot_id == snapshot_id => (p.snap.rows.clone(), p.files.clone()),
+    let (rows, files, planned) = match &reusable {
+        Some(p) if p.snapshot_id == snapshot_id => {
+            (p.snap.rows.clone(), p.files.clone(), p.planned.clone())
+        }
         _ => {
-            let files = read_files(&table, reusable.map(|p| p.files).unwrap_or_default()).await?;
+            let appended = match &reusable {
+                Some(p) => read_appended(&table, p).await?,
+                None => None,
+            };
+            let (files, planned) = match appended {
+                Some(read) => read,
+                None => read_planned(&table, reusable.map(|p| p.files).unwrap_or_default()).await?,
+            };
             let rows = files.values().flat_map(|b| b.iter().cloned()).collect();
-            (Arc::new(rows), files)
+            (Arc::new(rows), files, planned)
         }
     };
     let snap = Snapshot { table, rows };
@@ -5649,6 +5671,7 @@ async fn refresh_once(
             generation,
             loaded: Instant::now(),
             files,
+            planned,
         },
     );
     Ok(snap)
@@ -5843,19 +5866,185 @@ where
 /// already read. A file's key includes its delete files, so new row deletes force a re-read.
 async fn read_files(
     table: &Table,
-    mut cached: HashMap<String, Arc<Vec<RecordBatch>>>,
+    cached: HashMap<String, Arc<Vec<RecordBatch>>>,
 ) -> Result<HashMap<String, Arc<Vec<RecordBatch>>>> {
-    if table.metadata().current_snapshot().is_none() {
-        return Ok(HashMap::new());
-    }
-    let tasks: Vec<FileScanTask> = table
+    Ok(read_planned(table, cached).await?.0)
+}
+
+/// [`read_files`], from a full plan of the current snapshot (every manifest it names), and what the next
+/// refresh needs to read only what is appended after it.
+async fn read_planned(
+    table: &Table,
+    cached: HashMap<String, Arc<Vec<RecordBatch>>>,
+) -> Result<(HashMap<String, Arc<Vec<RecordBatch>>>, Planned)> {
+    let Some(current) = table.metadata().current_snapshot() else {
+        return Ok((HashMap::new(), Planned::default()));
+    };
+    let tasks = plan_all(table).await?;
+    let planned = Planned {
+        manifests: Arc::new(match manifest_list(table, current).await? {
+            Some(list) => list
+                .entries()
+                .iter()
+                .map(|m| m.manifest_path.clone())
+                .collect(),
+            None => HashSet::new(),
+        }),
+        template: tasks.first().cloned(),
+    };
+    Ok((read_tasks(table, tasks, cached).await?, planned))
+}
+
+/// Every scan task of the table's current snapshot.
+async fn plan_all(table: &Table) -> Result<Vec<FileScanTask>> {
+    Ok(table
         .scan()
         .select_all()
         .build()?
         .plan_files()
         .await?
         .try_collect()
+        .await?)
+}
+
+/// The manifest list of `snapshot`; none for an encrypted one.
+async fn manifest_list(
+    table: &Table,
+    snapshot: &iceberg::spec::SnapshotRef,
+) -> Result<Option<iceberg::spec::ManifestList>> {
+    if snapshot.encryption_key_id().is_some() {
+        return Ok(None);
+    }
+    let bytes = table
+        .file_io()
+        .new_input(snapshot.manifest_list())?
+        .read()
         .await?;
+    Ok(Some(iceberg::spec::ManifestList::parse_with_version(
+        &bytes,
+        table.metadata().format_version(),
+    )?))
+}
+
+/// The current snapshot's files read from `prev`'s and the manifests appended since, when every snapshot after
+/// `prev`'s only appended data files: no file removed or rewritten, no row deleted, no manifest rewritten.
+/// None otherwise, and the caller reads a full plan. A forget, an ACL change or a retraction appends rows, so
+/// it is read here; a purge or a rewrite replaces files, so it is never read here.
+async fn read_appended(
+    table: &Table,
+    prev: &CacheEntry,
+) -> Result<Option<(HashMap<String, Arc<Vec<RecordBatch>>>, Planned)>> {
+    use iceberg::spec::{DataContentType, ManifestContentType, ManifestStatus, Operation};
+    let meta = table.metadata();
+    let (Some(current), Some(since), Some(template)) = (
+        meta.current_snapshot(),
+        prev.snapshot_id,
+        &prev.planned.template,
+    ) else {
+        return Ok(None);
+    };
+    // Back from the current snapshot to the cached one, every step an append under the template's schema: a
+    // task reads its file with the schema of the snapshot it was planned in, so a file appended after a column
+    // was added must not be read with an older schema the template carries.
+    let schema = Some(template.schema.schema_id());
+    let mut at = current;
+    while at.snapshot_id() != since {
+        if at.summary().operation != Operation::Append || at.schema_id() != schema {
+            return Ok(None);
+        }
+        match at.parent_snapshot_id().and_then(|p| meta.snapshot_by_id(p)) {
+            Some(parent) => at = parent,
+            // Not descended from the cached snapshot (or its history expired).
+            None => return Ok(None),
+        }
+    }
+    let Some(list) = manifest_list(table, current).await? else {
+        return Ok(None);
+    };
+    let manifests: HashSet<String> = list
+        .entries()
+        .iter()
+        .map(|m| m.manifest_path.clone())
+        .collect();
+    // A manifest the cached snapshot named is gone: manifests were rewritten.
+    if !prev.planned.manifests.is_subset(&manifests) {
+        return Ok(None);
+    }
+    let mut tasks = vec![];
+    for m in list.entries() {
+        if m.content != ManifestContentType::Data {
+            return Ok(None);
+        }
+        if prev.planned.manifests.contains(&m.manifest_path) {
+            continue;
+        }
+        let manifest = m.load_manifest(table.file_io()).await?;
+        for e in manifest.entries() {
+            if e.status() == ManifestStatus::Deleted || e.content_type() != DataContentType::Data {
+                return Ok(None);
+            }
+            let f = e.data_file();
+            tasks.push(FileScanTask {
+                file_size_in_bytes: f.file_size_in_bytes(),
+                start: 0,
+                length: f.file_size_in_bytes(),
+                record_count: Some(f.record_count()),
+                data_file_path: f.file_path().to_string(),
+                data_file_format: f.file_format(),
+                deletes: vec![],
+                partition: Some(f.partition().clone()),
+                ..template.clone()
+            });
+        }
+    }
+    let mut keys: HashSet<String> = prev.files.keys().cloned().collect();
+    keys.extend(tasks.iter().map(file_key));
+    // MEMSTORE_CHECK_PLAN (set in CI's test run): every incremental read is checked against a full plan, its
+    // files and how each new one is read. A divergence aborts the process: a refresh in the background only
+    // logs its errors, and the test that hit it must fail.
+    if std::env::var_os("MEMSTORE_CHECK_PLAN").is_some() {
+        let full = plan_all(table).await?;
+        let full_keys: HashSet<String> = full.iter().map(file_key).collect();
+        let by_key: HashMap<String, &FileScanTask> =
+            full.iter().map(|t| (file_key(t), t)).collect();
+        let misread = tasks.iter().find(|t| {
+            by_key.get(&file_key(t)).is_none_or(|f| {
+                f.schema != t.schema
+                    || f.project_field_ids != t.project_field_ids
+                    || f.partition != t.partition
+                    || f.record_count != t.record_count
+            })
+        });
+        if full_keys != keys || misread.is_some() {
+            eprintln!(
+                "MEMSTORE_CHECK_PLAN: the incremental plan of {} differs from the full plan: {} files only in it, \
+                 {} only in the full plan, new file read differently: {:?}",
+                meta.location(),
+                keys.difference(&full_keys).count(),
+                full_keys.difference(&keys).count(),
+                misread.map(|t| &t.data_file_path)
+            );
+            std::process::abort();
+        }
+    }
+    let planned = Planned {
+        manifests: Arc::new(manifests),
+        template: Some(template.clone()),
+    };
+    let mut files = read_tasks(table, tasks, prev.files.clone()).await?;
+    // Every file the cached snapshot had is still there (nothing was removed).
+    for (k, b) in &prev.files {
+        files.entry(k.clone()).or_insert_with(|| b.clone());
+    }
+    Ok(Some((files, planned)))
+}
+
+/// Decoded batches per task's file, reusing `cached` for files already read.
+async fn read_tasks(
+    table: &Table,
+    tasks: Vec<FileScanTask>,
+    mut cached: HashMap<String, Arc<Vec<RecordBatch>>>,
+) -> Result<HashMap<String, Arc<Vec<RecordBatch>>>> {
     let reads = tasks.into_iter().map(|task| {
         let key = file_key(&task);
         let hit = cached.remove(&key);
