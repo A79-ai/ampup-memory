@@ -4,7 +4,8 @@
 //!
 //! The rule (README, "Service keys"): a directory key, made by an org admin, org-wide only, may through
 //! `/admin` read its own org's `show` and add members (never admins, never demoting one), remove members
-//! (never an admin), and create, delete and fill teams, in its own org only. Everything else `/admin` does
+//! (never an admin), and create, delete and fill teams, in its own org only; a team holding what an admin set up
+//! (keys, settings, group mappings, domains) is the admin's to delete. Everything else `/admin` does
 //! (providers, keys, sync, invites, settings, domains, group maps, audit, offboarding, deletes) is refused, as
 //! is any other org, and it reads and writes no memory. Its changes are the key's in the audit, and a member it
 //! removes loses the org from their next request.
@@ -412,6 +413,80 @@ async fn a_directory_key_manages_its_orgs_members_and_nothing_else() {
         refusals.iter().any(|e| e["reason"] == "service_key_admin"),
         "{refusals:?}"
     );
+
+    // A team an admin set up is the admin's to delete: one holding a service key, team settings, an IdP group
+    // mapping or a domain that joins people to it is refused to the key, and left as it was; a team of members
+    // only goes. (Its own org, set up by the operator, with a provider of its own for the group mapping.)
+    let ini_key = new_key("iscim");
+    for change in [
+        json!({"op": "create_org", "org": "initech", "admin": "ivan@initech.com"}),
+        json!({"op": "create_key", "org": "initech", "name": "scim", "role": "directory", "key": ini_key}),
+        json!({"op": "set_provider", "org": "initech", "provider": {"kind": "oidc", "issuer": issuer,
+               "client_ids": ["initech-cli"], "groups_claim": "groups"}}),
+        json!({"op": "create_team", "org": "initech", "team": "keyed"}),
+        json!({"op": "create_key", "org": "initech", "name": "feed", "team": "keyed", "role": "ingest",
+               "key": new_key("feed")}),
+        json!({"op": "create_team", "org": "initech", "team": "tuned"}),
+        json!({"op": "set_settings", "org": "initech", "team": "tuned", "settings": {"compile": false}}),
+        json!({"op": "create_team", "org": "initech", "team": "mapped"}),
+        json!({"op": "map_group", "org": "initech", "group": "okta-eng", "team": "mapped"}),
+        json!({"op": "create_team", "org": "initech", "team": "joined"}),
+        json!({"op": "add_domain", "org": "initech", "domain": "initech.com", "team": "joined"}),
+        json!({"op": "create_team", "org": "initech", "team": "plain"}),
+        json!({"op": "add_to_team", "org": "initech", "team": "plain", "users": ["ivan@initech.com", "pat@initech.com"]}),
+    ] {
+        let (status, body) = post(&admin, ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    for (team, says) in [
+        ("keyed", "service keys (feed)"),
+        ("tuned", "team settings"),
+        ("mapped", "IdP group mappings (okta-eng)"),
+        ("joined", "domains that join people to it (initech.com)"),
+    ] {
+        let change = json!({"op": "delete_team", "org": "initech", "team": team});
+        let (status, body) = post(&admin, &ini_key, &[], &change).await;
+        assert_eq!(status, 403, "deleting {team}: {body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains(says) && error.contains("an org admin must"),
+            "deleting {team}: {body}"
+        );
+    }
+    let (status, body) = post(
+        &admin,
+        &ini_key,
+        &[],
+        &json!({"op": "delete_team", "org": "initech", "team": "plain"}),
+    )
+    .await;
+    assert_eq!(status, 200, "deleting a team of members only: {body}");
+    let (status, view) = post(
+        &admin,
+        ADMIN_KEY,
+        &[],
+        &json!({"op": "show", "org": "initech"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    let v = &view["view"];
+    for team in ["keyed", "tuned", "mapped", "joined"] {
+        assert!(v["teams"].get(team).is_some(), "{team} was deleted: {v}");
+    }
+    assert!(v["teams"].get("plain").is_none(), "{v}");
+    assert_eq!(v["keys"]["feed"]["team"], "keyed", "{v}");
+    assert_eq!(v["team_settings"]["tuned"]["compile"], false, "{v}");
+    assert_eq!(v["groups"]["okta-eng"], json!(["mapped"]), "{v}");
+    assert_eq!(v["domains"]["initech.com"], "joined", "{v}");
+    // The admin still can.
+    let (status, body) = post(
+        &admin,
+        ADMIN_KEY,
+        &[],
+        &json!({"op": "delete_team", "org": "initech", "team": "keyed"}),
+    )
+    .await;
+    assert_eq!(status, 200, "the operator deletes a keyed team: {body}");
 
     // Revoked, it does nothing.
     let (status, v) = post(

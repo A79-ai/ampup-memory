@@ -1772,10 +1772,51 @@ fn directory_key_may(
                 );
             }
         }
-        Change::AddToTeam { .. }
-        | Change::RemoveFromTeam { .. }
-        | Change::CreateTeam { .. }
-        | Change::DeleteTeam { .. } => {}
+        Change::DeleteTeam { team, .. } => {
+            // A team an admin set up (its keys, settings, the domains and IdP groups that fill it) goes with
+            // its admin only: deleting it would take that config with it. Members alone don't hold it back.
+            let mut held = vec![];
+            let keys: Vec<&str> = org
+                .keys
+                .iter()
+                .filter(|(_, k)| k.team.as_deref() == Some(team.as_str()))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            if !keys.is_empty() {
+                held.push(format!("service keys ({})", keys.join(", ")));
+            }
+            if org.team_settings.get(team).is_some_and(|s| !s.is_empty()) {
+                held.push("team settings".to_string());
+            }
+            let groups: Vec<&str> = org
+                .groups
+                .iter()
+                .filter(|(_, t)| t.contains(team))
+                .map(|(g, _)| g.as_str())
+                .collect();
+            if !groups.is_empty() {
+                held.push(format!("IdP group mappings ({})", groups.join(", ")));
+            }
+            let domains: Vec<&str> = org
+                .domains
+                .iter()
+                .filter(|(_, t)| t.as_deref() == Some(team.as_str()))
+                .map(|(d, _)| d.as_str())
+                .collect();
+            if !domains.is_empty() {
+                held.push(format!(
+                    "domains that join people to it ({})",
+                    domains.join(", ")
+                ));
+            }
+            if !held.is_empty() {
+                refuse!(
+                    "team {org_name}/{team} holds {}, which an org admin set up: a directory key doesn't delete it (an org admin must)",
+                    held.join(", ")
+                );
+            }
+        }
+        Change::AddToTeam { .. } | Change::RemoveFromTeam { .. } | Change::CreateTeam { .. } => {}
         _ => refuse!(
             "{me} is a directory key: it adds and removes members and manages teams only (add_member, remove_member, add_to_team, remove_from_team, create_team, delete_team); this change needs an org admin"
         ),
