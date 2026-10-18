@@ -37,6 +37,7 @@ mod rest_catalog;
 mod retention;
 mod security_review;
 mod supersession;
+mod support_session;
 mod table_refresh;
 mod team_pilot;
 mod typed_episodes;

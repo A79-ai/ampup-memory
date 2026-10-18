@@ -96,8 +96,8 @@ pub enum PeopleCmd {
     #[command(subcommand)]
     Remote(RemoteCmd),
     /// An org's audit log: access changes, sign-ins, refusals and key use (org admins); with
-    /// --operator, the rows of no org: anonymous callers' and outsiders' refusals (the operator's admin
-    /// key only)
+    /// --operator, the rows of no org: anonymous callers' and outsiders' refusals, and break-glass support
+    /// sessions (the operator's admin key only)
     Audit {
         #[arg(long, conflicts_with = "operator")]
         org: Option<String>,
@@ -107,7 +107,7 @@ pub enum PeopleCmd {
         /// How far back: e.g. 24h, 7d, 30m
         #[arg(long, default_value = "24h")]
         since: String,
-        /// Only change, signin, refusal or key
+        /// Only change, signin, refusal, key or support
         #[arg(long)]
         kind: Option<String>,
         /// One JSON object per event, one per line

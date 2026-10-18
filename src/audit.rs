@@ -1,6 +1,6 @@
 //! The audit log: who changed access, who signed in, who was refused, and which key read or wrote what.
 //!
-//! Four kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
+//! Five kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
 //!
 //! - `change`: a directory change (`memory_system.directory`, already an append-only log with each
 //!   change's time, actor and org). It is read from there, not copied.
@@ -8,6 +8,10 @@
 //! - `refusal`: a 401 or 403: the caller (`-` when no credential proved who they are), the route, the
 //!   status and why ([`Reason`]).
 //! - `key`: a service key's use, per key, route and hour: how many reads and writes.
+//! - `support`: a break-glass support session the deployment agent saw open, close or expire, and each
+//!   diagnostic it ran in one (`crate::agent::support`). The agent writes them with the operator's admin
+//!   key (the `/admin` op `support_event`, [`SupportEvent`]); they belong to no org, so they show in the
+//!   operator's view (`memstore audit --operator`).
 //!
 //! An event belongs to an org only if its caller is authenticated as belonging to that org (a member, one
 //! of its keys, or someone its provider signed in); the server decides that against the directory.
@@ -60,6 +64,7 @@ pub enum Kind {
     Signin,
     Refusal,
     Key,
+    Support,
 }
 
 impl Kind {
@@ -69,6 +74,7 @@ impl Kind {
             Kind::Signin => "signin",
             Kind::Refusal => "refusal",
             Kind::Key => "key",
+            Kind::Support => "support",
         }
     }
 
@@ -78,7 +84,10 @@ impl Kind {
             "signin" => Kind::Signin,
             "refusal" => Kind::Refusal,
             "key" => Kind::Key,
-            _ => anyhow::bail!("an audit kind is change, signin, refusal or key, got {s:?}"),
+            "support" => Kind::Support,
+            _ => {
+                anyhow::bail!("an audit kind is change, signin, refusal, key or support, got {s:?}")
+            }
         })
     }
 }
@@ -374,6 +383,15 @@ impl Entry {
                 o.insert("reads".into(), json!(self.reads));
                 o.insert("writes".into(), json!(self.writes));
             }
+            Kind::Support => match SupportEvent::from_row(self) {
+                Some(e) => {
+                    o.insert("detail".into(), json!(e.describe()));
+                    o.insert("event".into(), e.to_json());
+                }
+                None => {
+                    o.insert("detail".into(), json!("unknown"));
+                }
+            },
         }
         if let Some(s) = self.status {
             o.insert("status".into(), json!(s));
@@ -460,6 +478,8 @@ struct Pending {
     /// Rows a failed write handed back, written with the next: refusals, and the rest.
     retry_refusals: Vec<Entry>,
     retry: Vec<Entry>,
+    /// Support session events, written as they come ([`Recorder::support`]).
+    support: Vec<Entry>,
     /// Events dropped because the buffer was full, since the last log line about it.
     dropped: u64,
 }
@@ -469,7 +489,7 @@ impl Pending {
     fn rows(&self) -> (usize, usize) {
         (
             self.refusals.len() + self.retry_refusals.len(),
-            self.signins.len() + self.keys.len() + self.retry.len(),
+            self.signins.len() + self.keys.len() + self.retry.len() + self.support.len(),
         )
     }
 
@@ -488,6 +508,7 @@ impl Pending {
         let mut rows = self.retry.clone();
         rows.extend(self.retry_refusals.iter().cloned());
         rows.extend(self.signins.iter().cloned());
+        rows.extend(self.support.iter().cloned());
         for ((org, actor, path, status, reason), (at, n)) in &self.refusals {
             let mut e = Entry::new(*at, Kind::Refusal, org.clone(), actor.clone());
             e.path = Some(path.to_string());
@@ -586,6 +607,17 @@ impl Recorder {
         }
     }
 
+    /// A support session event the deployment agent reported; buffered like the rest (the caller then
+    /// writes it at once, [`Recorder::flush`]). Whether there was room for it.
+    pub fn support(&self, e: &SupportEvent) -> bool {
+        let mut p = self.pending.lock().unwrap();
+        if !p.room(false) {
+            return false;
+        }
+        p.support.push(e.to_row(now_us()));
+        true
+    }
+
     /// What this server holds and hasn't written yet.
     pub fn buffered(&self) -> Vec<Entry> {
         self.pending.lock().unwrap().entries()
@@ -608,6 +640,7 @@ impl Recorder {
         p.retry.clear();
         p.retry_refusals.clear();
         p.signins.clear();
+        p.support.clear();
         p.refusals.clear();
         p.keys.clear();
         (rows, std::mem::take(&mut p.dropped))
@@ -940,4 +973,190 @@ pub async fn collect_operator(
         .collect();
     out.sort_by(|a, b| a.at.cmp(&b.at).then(a.kind.as_str().cmp(b.kind.as_str())));
     Ok((out, warnings))
+}
+
+/// A support session event, as the deployment agent reports it (the `/admin` op `support_event`) and as
+/// it is stored. A closed shape: every field is an id of a fixed form, a value from a fixed set, a code,
+/// or `by`, the person the control plane named (cleaned like any caller id). Nothing else is taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupportEvent {
+    /// `support_session` (seen `open`, `closed` or `expired`) or `support_command` (a diagnostic run:
+    /// `ok`, `failed` or `refused`).
+    pub kind: &'static str,
+    /// `sup-` and 16 hex digits.
+    pub session: String,
+    /// `cmd-` and 16 hex digits (a command's only).
+    pub command: Option<String>,
+    /// One of [`crate::agent::support::DIAGNOSTICS`], else `other` (a command's only).
+    pub diagnostic: Option<&'static str>,
+    pub outcome: &'static str,
+    /// `^[a-z][a-z0-9_]{0,47}$` (a command's only).
+    pub code: Option<String>,
+    pub by: String,
+}
+
+const SESSION_OUTCOMES: [&str; 3] = ["open", "closed", "expired"];
+const COMMAND_OUTCOMES: [&str; 3] = ["ok", "failed", "refused"];
+
+fn hex_id(prefix: &str, s: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|h| {
+        h.len() == 16
+            && h.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+fn one_of(set: &[&'static str], s: &str) -> Option<&'static str> {
+    set.iter().copied().find(|v| *v == s)
+}
+
+impl SupportEvent {
+    /// The event a request carries: `{kind, session, command?, diagnostic?, outcome, code?, by}` and
+    /// nothing else.
+    pub fn from_json(v: &Value) -> Result<Self> {
+        let o = v
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("a support event is an object"))?;
+        const FIELDS: [&str; 7] = [
+            "kind",
+            "session",
+            "command",
+            "diagnostic",
+            "outcome",
+            "code",
+            "by",
+        ];
+        if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+            anyhow::bail!("a support event has no field {:?}", escape(k));
+        }
+        let text = |k: &str| -> Result<Option<&str>> {
+            match o.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                _ => anyhow::bail!("{k} is a string"),
+            }
+        };
+        let kind = match text("kind")? {
+            Some("support_session") => "support_session",
+            Some("support_command") => "support_command",
+            _ => anyhow::bail!("kind is support_session or support_command"),
+        };
+        let session = text("session")?.unwrap_or_default();
+        anyhow::ensure!(hex_id("sup-", session), "session is sup- and 16 hex digits");
+        let by = text("by")?.unwrap_or_default();
+        anyhow::ensure!(!by.trim().is_empty(), "by names who");
+        let outcome = text("outcome")?.unwrap_or_default();
+        let (command, diagnostic, code) = (text("command")?, text("diagnostic")?, text("code")?);
+        let e = if kind == "support_session" {
+            anyhow::ensure!(
+                command.is_none() && diagnostic.is_none() && code.is_none(),
+                "a session event names no command, diagnostic or code"
+            );
+            SupportEvent {
+                kind,
+                session: session.into(),
+                command: None,
+                diagnostic: None,
+                outcome: one_of(&SESSION_OUTCOMES, outcome)
+                    .ok_or_else(|| anyhow::anyhow!("a session is open, closed or expired"))?,
+                code: None,
+                by: clean(by),
+            }
+        } else {
+            let command = command.unwrap_or_default();
+            anyhow::ensure!(hex_id("cmd-", command), "command is cmd- and 16 hex digits");
+            if let Some(c) = code {
+                anyhow::ensure!(crate::agent::is_code(c), "not a code");
+            }
+            SupportEvent {
+                kind,
+                session: session.into(),
+                command: Some(command.into()),
+                diagnostic: Some(
+                    one_of(
+                        &crate::agent::support::DIAGNOSTICS,
+                        diagnostic.unwrap_or_default(),
+                    )
+                    .unwrap_or("other"),
+                ),
+                outcome: one_of(&COMMAND_OUTCOMES, outcome)
+                    .ok_or_else(|| anyhow::anyhow!("a command is ok, failed or refused"))?,
+                code: code.map(String::from),
+                by: clean(by),
+            }
+        };
+        Ok(e)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({"kind": self.kind, "session": self.session, "outcome": self.outcome,
+                           "by": self.by});
+        let o = v.as_object_mut().unwrap();
+        if let Some(c) = &self.command {
+            o.insert("command".into(), json!(c));
+        }
+        if let Some(d) = self.diagnostic {
+            o.insert("diagnostic".into(), json!(d));
+        }
+        if let Some(c) = &self.code {
+            o.insert("code".into(), json!(c));
+        }
+        v
+    }
+
+    /// For people: `session sup-… open`, `command cmd-… index_status: refused (expired)`.
+    pub fn describe(&self) -> String {
+        match &self.command {
+            None => format!("session {} {}", self.session, self.outcome),
+            Some(c) => format!(
+                "session {} command {c} {}: {}{}",
+                self.session,
+                self.diagnostic.unwrap_or("other"),
+                self.outcome,
+                self.code
+                    .as_ref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+
+    /// As a row: no org (the operator's view), `by` as its actor, the session as its scope, and the rest
+    /// as `detail`: `<kind> <command|-> <diagnostic|-> <outcome> <code|->`, each from its fixed form.
+    fn to_row(&self, at: i64) -> Entry {
+        let mut e = Entry::new(at, Kind::Support, None, self.by.clone());
+        e.scope = Some(self.session.clone());
+        e.detail = Some(format!(
+            "{} {} {} {} {}",
+            self.kind,
+            self.command.as_deref().unwrap_or("-"),
+            self.diagnostic.unwrap_or("-"),
+            self.outcome,
+            self.code.as_deref().unwrap_or("-"),
+        ));
+        e
+    }
+
+    /// A row read back, each value checked again (none: not a support event's row).
+    fn from_row(e: &Entry) -> Option<Self> {
+        let d = e.detail.as_deref()?;
+        let parts: Vec<&str> = d.split(' ').collect();
+        let [kind, command, diagnostic, outcome, code] = parts.as_slice() else {
+            return None;
+        };
+        let opt = |s: &str| (s != "-").then(|| Value::String(s.into()));
+        let mut v = json!({"kind": kind, "session": e.scope.as_deref()?, "outcome": outcome,
+                           "by": e.actor});
+        let o = v.as_object_mut().unwrap();
+        for (k, s) in [
+            ("command", command),
+            ("diagnostic", diagnostic),
+            ("code", code),
+        ] {
+            if let Some(x) = opt(s) {
+                o.insert(k.into(), x);
+            }
+        }
+        Self::from_json(&v).ok()
+    }
 }

@@ -33,21 +33,21 @@ use memstore::cosign::{self, Refusal, Registry, RegistryAuth};
 use memstore::telemetry::DeploymentId;
 use serde_json::{Value, json};
 
-const ID: &str = "dep-0123456789abcdef";
+pub(crate) const ID: &str = "dep-0123456789abcdef";
 const REPO: &str = "us-docker.pkg.dev/acme/memstore/engine";
 const OLD: &str = "us-docker.pkg.dev/acme/memstore/engine:1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const DIGEST: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
-fn id() -> DeploymentId {
+pub(crate) fn id() -> DeploymentId {
     DeploymentId::try_from(ID.to_string()).unwrap()
 }
 
-fn key() -> SigningKey {
+pub(crate) fn key() -> SigningKey {
     SigningKey::generate(&mut rand::rngs::OsRng)
 }
 
 /// What the control plane sends: `body` as a JSON string, signed as `kind` for `for_id`.
-fn sign(k: &SigningKey, kind: &str, for_id: &str, body: &Value) -> Signed {
+pub(crate) fn sign(k: &SigningKey, kind: &str, for_id: &str, body: &Value) -> Signed {
     let payload = body.to_string();
     let sig = k.sign(format!("memstore-{kind}\n{for_id}\n{payload}").as_bytes());
     Signed {
@@ -247,10 +247,11 @@ fn only_the_allowlisted_actions_with_their_own_arguments_parse() {
 
 // The stand-ins.
 
-type Handler = dyn Fn(&str, &str, &hyper::HeaderMap, &[u8]) -> (u16, Value) + Send + Sync;
+pub(crate) type Handler =
+    dyn Fn(&str, &str, &hyper::HeaderMap, &[u8]) -> (u16, Value) + Send + Sync;
 
 /// `handler` on a port of its own, bound before it is handed out.
-async fn serve(handler: Arc<Handler>) -> String {
+pub(crate) async fn serve(handler: Arc<Handler>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -283,19 +284,27 @@ async fn serve(handler: Arc<Handler>) -> String {
 }
 
 /// The control plane: what it signs and hands out, and what the agent told it.
-struct Plane {
-    signer: SigningKey,
+pub(crate) struct Plane {
+    pub(crate) signer: SigningKey,
     /// Signs desired states with this key instead (a forgery).
-    forger: Option<SigningKey>,
-    deployment_key: String,
-    desired: Value,
-    actions: Vec<Value>,
-    statuses: Vec<Value>,
-    results: Vec<(String, Value)>,
+    pub(crate) forger: Option<SigningKey>,
+    pub(crate) deployment_key: String,
+    pub(crate) desired: Value,
+    pub(crate) actions: Vec<Value>,
+    pub(crate) statuses: Vec<Value>,
+    pub(crate) results: Vec<(String, Value)>,
     /// Result posts to answer 500 before taking one.
-    drop_results: usize,
+    pub(crate) drop_results: usize,
     /// Requests whose signature didn't verify.
-    unsigned: usize,
+    pub(crate) unsigned: usize,
+    /// `GET /v1/support`'s session (null: none open).
+    pub(crate) support: Value,
+    /// Signs the support payload with this key instead (a forgery).
+    pub(crate) support_forger: Option<SigningKey>,
+    /// Support results taken, by command id.
+    pub(crate) support_results: Vec<(String, Value)>,
+    /// Support result posts to answer 500 before taking one.
+    pub(crate) drop_support_results: usize,
 }
 
 fn plane_handler(p: Arc<Mutex<Plane>>) -> Arc<Handler> {
@@ -364,6 +373,36 @@ fn plane_handler(p: Arc<Mutex<Plane>>) -> Arc<Handler> {
                 p.results.push((aid, v));
                 (200, json!({"recorded": true}))
             }
+            ("GET", "/v1/support") => {
+                let body = json!({"deployment": ID, "issued_at": Utc::now().to_rfc3339(),
+                                  "session": p.support});
+                let k = p.support_forger.as_ref().unwrap_or(&p.signer);
+                (
+                    200,
+                    serde_json::to_value(sign(k, "support", ID, &body)).unwrap(),
+                )
+            }
+            ("POST", r) if r.starts_with("/v1/support/") && r.ends_with("/result") => {
+                if p.drop_support_results > 0 {
+                    p.drop_support_results -= 1;
+                    return (500, json!({"error": "down"}));
+                }
+                let cid = r
+                    .trim_start_matches("/v1/support/")
+                    .trim_end_matches("/result")
+                    .to_string();
+                // A command stays handed out until its result is in.
+                let Some(cmds) = p.support["commands"].as_array_mut() else {
+                    return (404, json!({"error": "no such unanswered command"}));
+                };
+                let before = cmds.len();
+                cmds.retain(|c| c["id"] != cid.as_str());
+                if cmds.len() == before {
+                    return (404, json!({"error": "no such unanswered command"}));
+                }
+                p.support_results.push((cid, v));
+                (200, json!({"recorded": true}))
+            }
             _ => (404, json!({"error": "not found"})),
         }
     })
@@ -371,18 +410,18 @@ fn plane_handler(p: Arc<Mutex<Plane>>) -> Arc<Handler> {
 
 /// The Kubernetes API, with one Deployment of two replicas and its health endpoint.
 #[derive(Default)]
-struct Kube {
-    image: String,
-    env: BTreeMap<String, String>,
-    generation: i64,
+pub(crate) struct Kube {
+    pub(crate) image: String,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) generation: i64,
     /// Images whose pods never become available.
-    never_available: HashSet<String>,
+    pub(crate) never_available: HashSet<String>,
     /// Images whose engine answers unhealthy.
-    unhealthy: HashSet<String>,
+    pub(crate) unhealthy: HashSet<String>,
     /// Every image a patch set, in order.
-    images: Vec<String>,
-    restarts: usize,
-    wrong_content_type: usize,
+    pub(crate) images: Vec<String>,
+    pub(crate) restarts: usize,
+    pub(crate) wrong_content_type: usize,
 }
 
 fn kube_handler(k: Arc<Mutex<Kube>>) -> Arc<Handler> {
@@ -456,22 +495,22 @@ fn kube_handler(k: Arc<Mutex<Kube>>) -> Arc<Handler> {
     })
 }
 
-struct Rig {
-    plane: Arc<Mutex<Plane>>,
-    kube: Arc<Mutex<Kube>>,
+pub(crate) struct Rig {
+    pub(crate) plane: Arc<Mutex<Plane>>,
+    pub(crate) kube: Arc<Mutex<Kube>>,
     registry: Arc<Mutex<Reg>>,
     /// The image signing key; its public half is pinned in the agent's settings.
     cosign: p256::ecdsa::SigningKey,
     cosign_pem: std::path::PathBuf,
     registry_url: String,
-    cfg: Config,
+    pub(crate) cfg: Config,
     kube_url: String,
     _dir: tempfile::TempDir,
 }
 
 /// An enrolled deployment (its credential pinning the control plane's key), the two stand-ins, and the
 /// agent's settings with short waits.
-async fn rig() -> Rig {
+pub(crate) async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let signer = key();
     let (secret, public) = memstore::deployment::new_key();
@@ -486,6 +525,10 @@ async fn rig() -> Rig {
         results: vec![],
         drop_results: 0,
         unsigned: 0,
+        support: Value::Null,
+        support_forger: None,
+        support_results: vec![],
+        drop_support_results: 0,
     }));
     let kube = Arc::new(Mutex::new(Kube {
         image: OLD.into(),
@@ -533,6 +576,9 @@ async fn rig() -> Rig {
         registry_api: Some(registry_url.clone()),
         metadata_host: None,
         signature_repository: None,
+        engine_url: None,
+        admin_key: None,
+        support_poll: Duration::from_secs(5),
     };
     Rig {
         plane,
@@ -632,7 +678,7 @@ impl Rig {
         )
     }
 
-    async fn agent(&self) -> Agent {
+    pub(crate) async fn agent(&self) -> Agent {
         let target = agent::Kubernetes::at(
             &self.kube_url,
             None,
@@ -1193,11 +1239,11 @@ fn publish(reg: &Arc<Mutex<Reg>>, image: &str, layers: Vec<Layer>) {
     r.manifests.insert(tag, manifest.to_string().into_bytes());
 }
 
-type RawHandler =
+pub(crate) type RawHandler =
     dyn Fn(&str, &str, &hyper::HeaderMap) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync;
 
 /// Like [`serve`], with the handler's own headers and bytes: path, query and headers in.
-async fn serve_raw(handler: Arc<RawHandler>) -> String {
+pub(crate) async fn serve_raw(handler: Arc<RawHandler>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {

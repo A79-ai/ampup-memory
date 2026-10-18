@@ -3,8 +3,9 @@
 `memstore agent` keeps a customer's engine at the version our control plane wants and runs the few
 actions the control plane may ask for. It is a process of its own: the engine never upgrades itself.
 Like everything else a deployment does, it only calls out. Every 30 seconds, give or take a fifth, it
-makes two signed requests. `GET /v1/desired` returns the generation to run: an image tag and digest,
+makes three signed requests. `GET /v1/desired` returns the generation to run: an image tag and digest,
 feature flags, and the customer's policy. `GET /v1/actions` returns the actions waiting.
+`GET /v1/support` returns the support session open, if any (see [Support sessions](#support-sessions)).
 
 It acts only on what the control plane's own Ed25519 key signed. The key is pinned in the credential
 when the deployment enrolls, or given as `MEMSTORE_CONTROL_PLANE_KEY`. With neither, the agent refuses to
@@ -139,6 +140,9 @@ agents never run at once.
 | `MEMSTORE_AGENT_ALLOW_UNSIGNED` | `1`: with no key, apply images with no signature check (warned of) |
 | `MEMSTORE_AGENT_REGISTRY_AUTH` | `gcp-metadata`, `anonymous` or `none` (default by the registry's host) |
 | `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` | Where the `.sig` manifests are, when images were signed with `COSIGN_REPOSITORY` (default: the image repository) |
+| `MEMSTORE_AGENT_ENGINE_URL` | The engine, for support diagnostics (default: the origin of the health URL) |
+| `MEMSTORE_AGENT_ADMIN_KEY_FILE` | The operator's admin key for the engine. Support diagnostics read `/telemetry` and `/metrics` with it, and support sessions are written to the engine's audit with it (see [Support sessions](#support-sessions)) |
+| `MEMSTORE_AGENT_SUPPORT_POLL_SECONDS` | How often an open support session is looked at (5) |
 
 ### What the agent may change
 
@@ -203,3 +207,51 @@ They never include text.
 
 The agent refuses any other kind, or arguments that don't match the kind (`unknown_kind`, `bad_args`). It
 runs no actions while the customer's policy turns them off.
+
+## Support sessions
+
+A session lists commands, each a diagnostic by name. Each command id runs at most once: the agent keeps
+the ids and results in its state, and posts the result to `POST /v1/support/<id>/result` again until the
+control plane has it (a 404 means it has). A command is refused with code `expired` once the session's
+`expires_at` has passed; the expiry is checked as each command starts. Results are an outcome (`ok`,
+`failed` or `refused`), a code, and an output object of at most 64 KB. A bigger output has entries
+dropped from its largest map and `"truncated": true` added; if it still doesn't fit, it isn't sent
+and the result is `failed` with code `output_too_large`.
+
+| Diagnostic | What it returns | Engine endpoint |
+|---|---|---|
+| `health` | `/healthz`'s status and `ok`; with an admin key, the state the telemetry exporter builds (health, conditions, version, uptime, index lag and failures) | `GET /healthz`, `GET /telemetry` |
+| `telemetry` | The `state` and `inventory` payloads the exporter would send, read through the telemetry contract's own types (counts and closed sets only) | `GET /telemetry` |
+| `metrics` | `{family: value}`: every numeric sample summed by metric name, labels dropped (they can hold org names), histogram buckets left out | `GET /metrics` |
+| `index_status` | Index lag in seconds, failed index updates, scopes by kind (orgs, teams, users), and episode and fact rows. Counts only, no scope names | `GET /telemetry` |
+| `config` | The engine's version, platform and directory event version, and its container's variables by name. A value is shown only for a fixed set of non-secret settings (platform, caller identity mode, embeddings backend, model and width, feature flags, intervals and limits), and only when it is a plain token. Anything else is `set`; known secrets (API keys, the admin key, JWT and client secrets) are always listed as `set` or `unset` | `GET /telemetry`, and the engine's Deployment through the Kubernetes API |
+| `catalog_status` | Refused, code `unsupported`: the engine has no endpoint for table snapshots and row counts yet | none |
+| `logs` | Refused, code `unsupported`: the engine has no contract-filtered log, and raw logs are never shipped | none |
+
+Any other name is refused with code `unknown_diagnostic`, before the engine hears of it. Without an
+admin key, the diagnostics that need one are refused with `no_admin_key`.
+
+**Never reachable.** The agent makes no other request of the engine: only `GET /healthz`,
+`GET /telemetry` and `GET /metrics`, and `POST /admin` with the op `support_event` (below). A support
+session can't make it call `/query`, `/search`, `/episode`, `/facts`, `/mcp` or any other endpoint that
+reads memory, whatever the control plane sends. No fact, episode, query, source, org, team, scope or user
+name, key, secret value or log line is in any output.
+
+**Audit.** The agent logs each session it sees open (who requested and who approved it, until when),
+each command (its diagnostic, outcome and code) and each session closed or expired. With
+`MEMSTORE_AGENT_ADMIN_KEY_FILE`, it also writes each of these to the engine's own audit log through the
+`/admin` op `support_event`. Only the operator's admin key may write it, and only in a closed shape:
+`{kind: support_session|support_command, session, command?, diagnostic?, outcome, code?, by}`. The events
+belong to no org, so they show in the operator's view:
+
+```console
+$ memstore audit --operator --kind support
+2026-10-18T07:36:29Z  support  support@example.com  session sup-0123456789abcdef open
+2026-10-18T07:36:29Z  support  support@example.com  session sup-0123456789abcdef command cmd-00000000000000d1 health: ok
+2026-10-18T07:36:30Z  support  support@example.com  session sup-0123456789abcdef command cmd-00000000000000d2 index_status: ok
+2026-10-18T07:36:30Z  support  support@example.com  session sup-0123456789abcdef command cmd-00000000000000d3 metrics: ok
+2026-10-18T07:36:30Z  support  support@example.com  session sup-0123456789abcdef command cmd-00000000000000d4 other: refused (unknown_diagnostic)
+2026-10-18T07:36:33Z  support  support@example.com  session sup-0123456789abcdef closed
+```
+
+The control plane keeps its own record of who requested and approved each session and each command.

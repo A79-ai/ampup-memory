@@ -415,6 +415,16 @@ struct AgentArgs {
     /// An admin key for --health-url, read from this file
     #[arg(long, env = "MEMSTORE_AGENT_HEALTH_TOKEN_FILE")]
     health_token_file: Option<PathBuf>,
+    /// The engine, for support diagnostics (default: the origin of --health-url)
+    #[arg(long, env = "MEMSTORE_AGENT_ENGINE_URL")]
+    engine_url: Option<String>,
+    /// The operator's admin key for the engine, read from this file: support diagnostics read
+    /// /telemetry and /metrics with it, and support sessions are written to the engine's audit with it
+    #[arg(long, env = "MEMSTORE_AGENT_ADMIN_KEY_FILE")]
+    admin_key_file: Option<PathBuf>,
+    /// Seconds between looks at an open support session
+    #[arg(long, env = "MEMSTORE_AGENT_SUPPORT_POLL_SECONDS", default_value_t = 5)]
+    support_poll_seconds: u64,
     /// Seconds between rounds (each give or take a fifth)
     #[arg(long, env = "MEMSTORE_AGENT_POLL_SECONDS", default_value_t = 30)]
     poll_seconds: u64,
@@ -1179,6 +1189,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 .as_ref()
                 .map(|f| std::fs::read_to_string(f).map(|t| t.trim().to_string()))
                 .transpose()?;
+            let admin_key = a
+                .admin_key_file
+                .as_ref()
+                .map(|f| std::fs::read_to_string(f).map(|t| t.trim().to_string()))
+                .transpose()?;
             let cfg = Config {
                 state: a.state.clone().unwrap_or_else(|| {
                     Config::default_state(&credential, a.telemetry_mirror.clone())
@@ -1215,6 +1230,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 registry_api: a.registry_url.clone(),
                 metadata_host: a.metadata_host.clone(),
                 signature_repository: a.signature_repository.clone(),
+                engine_url: a.engine_url.clone(),
+                admin_key,
+                support_poll: std::time::Duration::from_secs(a.support_poll_seconds.max(1)),
             };
             let mut agent = Agent::start(cfg, target).await?;
             if a.once {
