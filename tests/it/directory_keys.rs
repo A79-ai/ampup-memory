@@ -296,6 +296,21 @@ async fn a_directory_key_manages_its_orgs_members_and_nothing_else() {
             "is a directory key",
         ),
         (
+            "create an org bound to an Auth0 Organization",
+            json!({"op": "create_org", "org": "umbrella", "auth0_org": "org_umbrella123"}),
+            "is a directory key",
+        ),
+        (
+            "bind its org to an Auth0 Organization",
+            json!({"op": "set_auth0_org", "org": "acme", "auth0_org": "org_acme123"}),
+            "is a directory key",
+        ),
+        (
+            "unbind its org from Auth0",
+            json!({"op": "set_auth0_org", "org": "acme", "auth0_org": null}),
+            "is a directory key",
+        ),
+        (
             "read the audit",
             json!({"op": "audit", "org": "acme"}),
             "is a directory key",
@@ -333,6 +348,7 @@ async fn a_directory_key_manages_its_orgs_members_and_nothing_else() {
     assert_eq!(v["members"]["alice@acme.com"], "admin", "{v}");
     assert_eq!(v["members"]["bob@acme.com"], "member", "{v}");
     assert!(v["members"].get("mallory@acme.com").is_none(), "{v}");
+    assert!(v["auth0_org"].is_null(), "the key bound acme to Auth0: {v}");
     assert_eq!(
         v["keys"].as_object().unwrap().keys().collect::<Vec<_>>(),
         vec!["scim"],
