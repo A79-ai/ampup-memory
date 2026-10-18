@@ -124,6 +124,10 @@ pub struct Desired {
     #[serde(default)]
     pub embedding: Option<Value>,
     pub policy: Policy,
+    /// A customer's admin installed this generation from the console: it goes ahead now, outside the
+    /// upgrade windows too. Every other check still applies.
+    #[serde(default)]
+    pub apply_now: bool,
 }
 
 /// Which embeddings the engine uses, as `MEMSTORE_EMBED`, `MEMSTORE_EMBED_MODEL` and
@@ -1135,7 +1139,7 @@ impl Agent {
                 .conclude(cred, status(Phase::Failed, Some("bad_policy")))
                 .await;
         }
-        if !in_window(&d.policy.windows, Utc::now()) {
+        if !d.apply_now && !in_window(&d.policy.windows, Utc::now()) {
             self.report(cred, &status(Phase::WaitingWindow, None)).await;
             return Ok(());
         }

@@ -169,7 +169,9 @@ repository in its image pattern to yours, as in the rest of the manifest. Three 
 ## An upgrade
 
 1. Outside the customer's windows (UTC, Sunday is day 0, and a window may run past midnight or into
-   Sunday), the agent reports `waiting_window` and does nothing.
+   Sunday), the agent reports `waiting_window` and does nothing, unless the generation carries
+   `apply_now: true` (the customer's admin installed it from the console), which goes ahead at once.
+   Every other step below still applies to it.
 2. It checks the image's signature (see above). If the check fails, it applies nothing and reports
    `failed` with the code.
 3. It reports `applying`. In one strategic merge patch it sets the engine container's image and its

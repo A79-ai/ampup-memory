@@ -236,14 +236,23 @@ async fn a_reader_browses_sources_and_entities_and_sees_only_what_they_may_read(
     assert_eq!(child(&deals, "42")["entity"], "deal:42");
     assert_eq!(child(&deals, "42")["count"], 2);
     let deal = ls(s, ALICE_KEY, &["entities", "deal", "42"]).await;
-    let stages: Vec<&str> = deal["facts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["value"].as_str().unwrap())
-        .collect();
-    assert_eq!(stages, ["negotiation", "won"], "{deal}");
-    assert_eq!(deal["facts"][1]["source_episodes"], json!([m2.episode_id]));
+    // Both stages were stated at the same moment: the page orders them by fact id, a random one, so look
+    // each up by its value.
+    let stage = |v: &str| {
+        deal["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["value"] == v)
+            .unwrap_or_else(|| panic!("no {v} stage: {deal}"))
+            .clone()
+    };
+    assert_eq!(deal["facts"].as_array().unwrap().len(), 2, "{deal}");
+    assert_eq!(
+        stage("negotiation")["source_episodes"],
+        json!([m1.episode_id])
+    );
+    assert_eq!(stage("won")["source_episodes"], json!([m2.episode_id]));
     seen_by_alice.extend([types.to_string(), deals.to_string(), deal.to_string()]);
 
     // Bob's episode, asked for by path or id, is not there for alice, exactly as a path that doesn't exist.

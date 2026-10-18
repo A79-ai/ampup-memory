@@ -97,9 +97,14 @@ async fn start_idp() -> String {
     issuer
 }
 
-/// One client for every request (building one per request costs more than the request).
-static CLIENT: std::sync::LazyLock<reqwest::Client> =
-    std::sync::LazyLock::new(reqwest::Client::new);
+/// One client for every request (building one per request costs more than the request). Every request has a
+/// deadline: a server that stops answering fails the test, naming the request, instead of parking it.
+static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap()
+});
 
 /// A POST with `bearer`: the HTTP status and the raw answer.
 async fn post(url: &str, bearer: &str, body: &Value) -> (u16, String) {
@@ -109,14 +114,29 @@ async fn post(url: &str, bearer: &str, body: &Value) -> (u16, String) {
         .body(body.to_string())
         .send()
         .await
-        .unwrap();
-    (r.status().as_u16(), r.text().await.unwrap())
+        .unwrap_or_else(|e| panic!("POST {url} {body}: {e}"));
+    let status = r.status().as_u16();
+    let text = r
+        .text()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url} {body}, reading the answer: {e}"));
+    (status, text)
 }
 
 /// A GET with `bearer`: the HTTP status and the raw answer.
 async fn get(url: &str, bearer: &str) -> (u16, String) {
-    let r = CLIENT.get(url).bearer_auth(bearer).send().await.unwrap();
-    (r.status().as_u16(), r.text().await.unwrap())
+    let r = CLIENT
+        .get(url)
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    let status = r.status().as_u16();
+    let text = r
+        .text()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}, reading the answer: {e}"));
+    (status, text)
 }
 
 /// A directory change through `/admin` as the operator.
@@ -326,7 +346,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let s = format!("http://127.0.0.1:{port}");
     let s = s.as_str();
     let up = Instant::now();
-    while reqwest::get(s).await.is_err() {
+    while CLIENT.get(s).send().await.is_err() {
         assert!(
             up.elapsed() < Duration::from_secs(30),
             "server never came up"

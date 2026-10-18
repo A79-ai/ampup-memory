@@ -4,7 +4,7 @@
 //! state the control plane didn't sign changes nothing; an action delivered twice runs once. Before
 //! those, the checks the agent rests on, on their own: the control plane's signature (kind, id, key,
 //! freshness), generations only going forward, upgrade windows across midnight and the week's end, and
-//! the action allowlist.
+//! the action allowlist. Outside its windows a generation waits, unless the customer's admin installed it now.
 //!
 //! An image runs only with a cosign signature by the pinned key for exactly its digest, read from a
 //! stand-in registry in this process too: on their own, a signature (DER or raw) for the digest
@@ -965,6 +965,39 @@ async fn with_actions_turned_off_none_runs() {
     a.tick().await.unwrap();
     assert_eq!(r.kube.lock().unwrap().restarts, 0);
     assert!(r.plane.lock().unwrap().results.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outside_its_windows_a_generation_waits_unless_an_admin_installed_it_now() {
+    use chrono::Datelike;
+    let r = rig().await;
+    // A window that isn't now, however long the test runs: two days on (UTC), its first hour.
+    let later = ((Utc::now().weekday().num_days_from_sunday() + 2) % 7) as u8;
+    let windows = json!([{"days": [later], "start": "00:00", "hours": 1}]);
+    {
+        let mut p = r.plane.lock().unwrap();
+        p.desired = desired(1, "1.2.0");
+        p.desired["policy"]["windows"] = windows.clone();
+    }
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert!(r.kube.lock().unwrap().images.is_empty());
+    assert_eq!(r.phases(), vec![phase(1, "waiting_window", None)]);
+
+    // Installed from the console: it goes ahead now, signature check and health gate as ever.
+    {
+        let mut p = r.plane.lock().unwrap();
+        p.desired = desired(2, "1.3.0");
+        p.desired["policy"]["windows"] = windows;
+        p.desired["apply_now"] = json!(true);
+    }
+    a.tick().await.unwrap();
+    assert_eq!(
+        r.kube.lock().unwrap().images,
+        vec![format!("{REPO}:1.3.0@{DIGEST}")]
+    );
+    assert_eq!(r.phases().last(), Some(&phase(2, "healthy", None)));
+    assert!(sig_requests(&r) > 0, "its signature was checked");
 }
 
 #[tokio::test(flavor = "multi_thread")]
