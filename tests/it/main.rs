@@ -15,6 +15,7 @@ mod browse_flow;
 mod claude_code_plugin;
 mod clean_indexes;
 mod deployment_agent;
+mod directory_keys;
 mod documents;
 mod episode_cap;
 mod extraction;

@@ -3025,6 +3025,19 @@ async fn handle(
             },
         );
     }
+    // A directory key manages its org's people through `/admin` (above) and reads and writes no memory: no
+    // other route is its.
+    if let (Some(w), Some(k)) = (&who, via.directory_key()) {
+        let why = format!(
+            "{} is a directory key: it manages org {}'s members and teams through /admin only, and reads and writes no memory",
+            k.user(),
+            k.org
+        );
+        eprintln!("refused {path} for {}: {why}", w.user());
+        let mine = member_org(&state, Some(w), &via, None).await;
+        refused(mine, w.user(), 403, audit::Reason::DirectoryKeyData);
+        return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+    }
     // Which memory: the org or team the caller selected, if they belong to it; on the dev loop's server, any
     // scope a request names.
     let scope = match (&who, named_scope(&req_query)) {
@@ -4254,6 +4267,18 @@ async fn served_workspace(
     Ok(scope)
 }
 
+/// The `/admin` ops a directory key may send (`KeyRole::Directory`): its org's view, and the changes `plan`
+/// lets it make there.
+const DIRECTORY_KEY_OPS: [&str; 7] = [
+    "show",
+    "add_member",
+    "remove_member",
+    "add_to_team",
+    "remove_from_team",
+    "create_team",
+    "delete_team",
+];
+
 /// `/admin`: a directory change (`directory::Change` as JSON, plus `"dry_run": true` to only see what
 /// it would do). An admin API key may do anything; a person may change the orgs they are an admin of.
 async fn directory_change(
@@ -4267,15 +4292,33 @@ async fn directory_change(
     if state.fixed() {
         return Err(Refused("this server doesn't identify callers".into()).into());
     }
-    if let Some(k) = &via.key {
-        let msg = format!(
-            "{} is a service key: it reads (or writes) memory, it doesn't manage the org",
-            k.user()
-        );
-        return Err(Refused(msg).into());
-    }
     let req: Value =
         serde_json::from_slice(body).map_err(|_| Refused("body is not JSON".into()))?;
+    if let Some(k) = &via.key {
+        // A directory key (a SCIM bridge's) manages its org's members and teams, and sees the org: `plan`
+        // holds it to its own org and to members who aren't admins. Every other key manages nothing.
+        let op = req["op"].as_str().unwrap_or_default();
+        let msg = match k.role {
+            crate::people::directory::KeyRole::Directory => {
+                if DIRECTORY_KEY_OPS.contains(&op) {
+                    None
+                } else {
+                    Some(format!(
+                        "{} is a directory key: it may {} only; {op:?} needs an org admin",
+                        k.user(),
+                        DIRECTORY_KEY_OPS.join(", ")
+                    ))
+                }
+            }
+            _ => Some(format!(
+                "{} is a service key: it reads (or writes) memory, it doesn't manage the org",
+                k.user()
+            )),
+        };
+        if let Some(msg) = msg {
+            return Err(Refused(msg).into());
+        }
+    }
     // A file key is a service key too, whatever user the keys file names: it manages nothing. Its holder
     // may import it (`apikey import --self`) and see the view; the ops below with refusals of their own keep them.
     if via.file_key.is_some()
@@ -4614,6 +4657,25 @@ async fn directory_change(
     };
     if !dry_run {
         *state.providers.lock().unwrap() = None;
+        // Someone removed from the org (or a team) holds nothing here from their next request: membership
+        // is read from the directory on every request anyway; this also drops what a gateway told this
+        // server about them (their cached principal), so it is asked again.
+        let gone: Vec<String> = match &change {
+            Change::RemoveMember { user, .. } => vec![user.clone()],
+            Change::RemoveFromTeam { users, .. } => users.clone(),
+            _ => vec![],
+        };
+        if !gone.is_empty() {
+            let gone: std::collections::BTreeSet<String> = gone
+                .iter()
+                .map(|u| crate::people::directory::user_id(u))
+                .collect();
+            state
+                .callers
+                .lock()
+                .unwrap()
+                .retain(|_, (_, p)| !gone.contains(&crate::people::directory::user_id(p.user())));
+        }
     }
     if let (Some(org), false) = (&deleting, dry_run) {
         // Nothing of the org is served, indexed or counted here any more.
