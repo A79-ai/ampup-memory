@@ -206,6 +206,7 @@ async fn two_workspaces_are_loaded_snapshotted_served_side_by_side_and_deleted()
         &Change::CreateOrg {
             org: "acme".into(),
             admin: None,
+            auth0_org: None,
         },
     )
     .await

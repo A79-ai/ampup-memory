@@ -245,6 +245,7 @@ async fn start_with(
     let create = Change::CreateOrg {
         org: "acme".into(),
         admin: Some("Alice@acme.com".into()),
+        auth0_org: None,
     };
     directory::apply(&store, &owner, &create).await.unwrap();
     let server = serve_catalog(&catalog, &idp, directory_only, secret_key, secret_env).await;

@@ -47,15 +47,15 @@ pub struct Event {
     /// [`crate::workspace`]), `team.create`, `team.delete`,
     /// `member.add` (or a role change), `member.remove`, `member.forget` (a tombstone: the person's
     /// memories were deleted), `team.add` (a member joins a team), `team.remove`, `org.profile`,
-    /// `auth.provider`, `domain.add`, `domain.remove`, `group.map`, `group.unmap`, `key.create`,
-    /// `key.revoke`.
+    /// `auth.provider`, `org.auth0` (the org's Auth0 Organization), `domain.add`, `domain.remove`,
+    /// `group.map`, `group.unmap`, `key.create`, `key.revoke`.
     pub op: String,
     pub org: String,
     pub team: Option<String>,
     pub user: Option<String>,
     pub role: Option<String>,
     /// `org.profile`: the org's memory profile, JSON. `auth.provider`: its identity provider, JSON (none:
-    /// removed). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group. `key.create`:
+    /// removed). `org.auth0`: the Auth0 Organization's id (none: unbound). `domain.add|remove`: the domain. `group.map|unmap`: the provider's group. `key.create`:
     /// the key, JSON ([`KeyDetail`]; an imported file key names the row it came from). `key.revoke`: the
     /// key's name. `member.forget`: what was removed, as counts ([`Forgotten`]), never content.
     pub detail: Option<String>,
@@ -152,6 +152,10 @@ impl Event {
                     if p.required { ", required" } else { "" }
                 ),
                 None => format!("{org} signs in with the server's identity provider"),
+            },
+            "org.auth0" => match self.detail.as_deref() {
+                Some(id) => format!("{org} is Auth0 organization {id}"),
+                None => format!("{org} is bound to no Auth0 organization"),
             },
             "domain.add" => format!(
                 "verified emails at {} join {org}{}",
@@ -277,6 +281,10 @@ pub struct Org {
         serialize_with = "provider_view"
     )]
     pub provider: Option<Provider>,
+    /// The Auth0 Organization (`org_…`) whose sign-ins through the platform's Auth0 tenant count here
+    /// (`MEMSTORE_AUTH0_ISSUER`). Set by the operator only; one Auth0 Organization is one org's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth0_org: Option<String>,
     /// Email domains whose verified addresses join the org without an invite, each with the team they
     /// join too (if any).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -527,6 +535,15 @@ pub struct SignIn {
     pub key: Option<crate::auth::OrgKey>,
     /// Signed in with a (non-admin) file key: its sha256. Making a request with it proves holding it.
     pub file_key: Option<String>,
+    /// Signed in through the platform's Auth0 tenant: only the org bound to the Auth0 Organization the
+    /// token was issued for counts it ([`Directory::vouched`]); none, if it names none.
+    pub auth0: bool,
+    /// That Organization (the token's `org_id`).
+    pub auth0_org: Option<String>,
+    /// Signed in through the platform's Auth0 tenant for the operators' Organization
+    /// (`MEMSTORE_AUTH0_OPERATORS_ORG`): they manage orgs (create them, bind them to Auth0, set their
+    /// admins and members, see every org) and nothing else: [`Change::operators`].
+    pub operator: bool,
 }
 
 impl SignIn {
@@ -628,6 +645,8 @@ struct SnapOrg {
     teams: BTreeMap<String, BTreeSet<String>>,
     profile: Option<Profile>,
     provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth0_org: Option<String>,
     domains: BTreeMap<String, Option<String>>,
     groups: BTreeMap<String, BTreeSet<String>>,
     keys: BTreeMap<String, SnapKey>,
@@ -722,7 +741,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 4;
+pub const SNAPSHOT_FORMAT: i64 = 5;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -987,6 +1006,9 @@ impl Directory {
                         .as_deref()
                         .and_then(|d| serde_json::from_str(d).ok());
                 }
+                ("org.auth0", _, _) => {
+                    org.auth0_org = e.detail.clone();
+                }
                 ("domain.add", _, _) => {
                     if let Some(d) = &e.detail {
                         org.domains.insert(d.clone(), e.team.clone());
@@ -1083,6 +1105,7 @@ impl Directory {
                     teams: o.teams.clone(),
                     profile: o.profile.clone(),
                     provider: o.provider.clone(),
+                    auth0_org: o.auth0_org.clone(),
                     domains: o.domains.clone(),
                     groups: o.groups.clone(),
                     keys,
@@ -1138,6 +1161,7 @@ impl Directory {
                     teams: o.teams,
                     profile: o.profile,
                     provider: o.provider,
+                    auth0_org: o.auth0_org,
                     domains: o.domains,
                     groups: o.groups,
                     keys,
@@ -1206,9 +1230,11 @@ impl Directory {
             let removed = org.removed.contains(&user);
             // A domain admits a person whose provider said their email is verified (through another
             // org's provider, they never got this far).
+            // Not through Auth0: an Organization's connection may admit anyone, so there the directory's
+            // own members are the members.
             let by_domain = domain_of(&user)
                 .and_then(|d| org.domains.get(d))
-                .filter(|_| !removed && via.person && via.verified_email);
+                .filter(|_| !removed && via.person && via.verified_email && !via.auth0);
             let by_group: BTreeSet<String> = match &via.orgs {
                 Some(_) if !removed => via
                     .groups
@@ -1243,8 +1269,19 @@ impl Directory {
     }
 
     /// Whether a sign-in counts in `org`: an org's own provider vouches for that org only, and an org
-    /// that requires its provider takes no other sign-in from a person.
+    /// that requires its provider takes no other sign-in from a person. A sign-in through the platform's
+    /// Auth0 tenant counts only in the one org that recorded its Auth0 Organization, as this fold has it
+    /// (the server's 5 s view of the bindings, `via.orgs`, can only narrow that), and never in an org
+    /// that requires its own provider.
     fn vouched(&self, org: &str, via: &SignIn) -> bool {
+        if via.auth0 {
+            return via.orgs.as_ref().is_some_and(|b| b.contains(org))
+                && self.auth0_bound(via.auth0_org.as_deref()) == Some(org)
+                && self
+                    .orgs
+                    .get(org)
+                    .is_some_and(|o| o.provider.as_ref().is_none_or(|p| !p.required));
+        }
         match &via.orgs {
             Some(bound) => bound.contains(org),
             None => {
@@ -1272,6 +1309,20 @@ impl Directory {
             .and_then(|s| s.compile)
             .or(org.settings.compile)
             .unwrap_or(false)
+    }
+
+    /// The org that recorded Auth0 Organization `id`. Two that both hold it (written past `plan`, by
+    /// hand) name neither, as a key hash two keys share does.
+    pub fn auth0_bound(&self, id: Option<&str>) -> Option<&str> {
+        let id = id?;
+        let mut found = self
+            .orgs
+            .iter()
+            .filter(|(_, o)| o.auth0_org.as_deref() == Some(id));
+        match (found.next(), found.next()) {
+            (Some((name, _)), None) => Some(name.as_str()),
+            _ => None,
+        }
     }
 
     pub fn is_admin(&self, user: &str, via: &SignIn, org: &str) -> bool {
@@ -1316,6 +1367,16 @@ impl Directory {
             },
         };
         let Some(a) = access.get(&org) else {
+            if via.auth0 && self.orgs.contains_key(&org) && !self.vouched(&org, via) {
+                anyhow::bail!(
+                    "this Auth0 sign-in is for {}, not org {org}'s: sign in through org {org}'s Auth0 organization",
+                    via.auth0_org
+                        .as_deref()
+                        .map_or("no organization".to_string(), |o| format!(
+                            "organization {o}"
+                        ))
+                );
+            }
             if self.orgs.contains_key(&org) && !self.vouched(&org, via) && via.key.is_none() {
                 anyhow::bail!(
                     "org {org} takes sign-ins through its own identity provider only: memstore auth login (with org {org} selected)"
@@ -1373,6 +1434,9 @@ pub enum Change {
         org: String,
         /// Its first admin.
         admin: Option<String>,
+        /// The Auth0 Organization (`org_…`) whose sign-ins count in it.
+        #[serde(default)]
+        auth0_org: Option<String>,
     },
     /// An org that is a workspace (`memstore workspace create`): an isolated, disposable memory.
     CreateWorkspace {
@@ -1450,6 +1514,14 @@ pub enum Change {
     RemoveProvider {
         org: String,
     },
+    /// Bind the org to an Auth0 Organization (`org_…`), or unbind it (null): sign-ins through the
+    /// platform's Auth0 tenant for that Organization count in this org. The operator's alone. The field
+    /// must be there: a change that leaves it out is not taken for an unbind.
+    SetAuth0Org {
+        org: String,
+        #[serde(deserialize_with = "present")]
+        auth0_org: Option<String>,
+    },
     /// Verified emails at `domain` join the org (and `team`) without an invite.
     AddDomain {
         org: String,
@@ -1509,7 +1581,42 @@ fn writer() -> KeyRole {
     KeyRole::Writer
 }
 
+/// A field that must be given, though it may be null.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(d)
+}
+
+/// An Auth0 Organization id as Auth0 makes them: `org_` and letters and digits.
+pub fn valid_auth0_org(id: &str) -> bool {
+    id.strip_prefix("org_").is_some_and(|r| {
+        !r.is_empty() && r.len() <= 64 && r.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 impl Change {
+    /// Whether an operator (`SignIn::operator`) may make this change in `dir`, as an admin key would:
+    /// create an org, bind (or rebind) it to Auth0, set its admins and members, and make or revoke its
+    /// `ingest` keys (the control plane's feed into a new org; an ingest key only writes). Nothing else an
+    /// admin key may do (delete an org, its teams, other keys, providers, domains, profile, imports) is
+    /// theirs directly, but an admin they make, themselves included, holds everything an org admin holds
+    /// there: an ingest key reaches no further than that.
+    pub fn operators(&self, dir: &Directory) -> bool {
+        match self {
+            Change::CreateOrg { .. }
+            | Change::SetAuth0Org { .. }
+            | Change::AddMember { .. }
+            | Change::RemoveMember { .. }
+            | Change::Invite { .. } => true,
+            Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
+            Change::RevokeKey { org, name } => dir
+                .orgs
+                .get(org)
+                .and_then(|o| o.keys.get(name))
+                .is_some_and(|k| k.role == KeyRole::Ingest),
+            _ => false,
+        }
+    }
+
     pub fn org(&self) -> &str {
         match self {
             Change::CreateOrg { org, .. }
@@ -1527,6 +1634,7 @@ impl Change {
             | Change::Sync { org, .. }
             | Change::SetProvider { org, .. }
             | Change::RemoveProvider { org }
+            | Change::SetAuth0Org { org, .. }
             | Change::AddDomain { org, .. }
             | Change::RemoveDomain { org, .. }
             | Change::MapGroup { org, .. }
@@ -1601,6 +1709,8 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         );
     }
     let me = actor.user.as_str();
+    // An operator makes the changes that are theirs as an admin key would, and no other.
+    let superuser = actor.superuser || (actor.via.operator && change.operators(dir));
     // Creating and deleting orgs is the catalog owner's; the rest is the org's admins'.
     // A file key is the operator's or its holder's to import, never an org admin's: an import makes the
     // directory answer for the key, and revoking it then stops the key.
@@ -1609,22 +1719,26 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             && keys.iter().all(|k| {
                 actor.via.file_key.as_deref() == Some(k.sha256.to_ascii_lowercase().as_str())
             });
-        if !actor.superuser && !holder {
+        if !superuser && !holder {
             refuse!(
                 "{me} may not import file keys: only the operator (an admin key, or the catalog's owner with --direct) or the key's own holder (`memstore apikey import --self`, signed in with that key) may"
             );
         }
     }
+    // Binding an org to Auth0 decides who signs in to it: never its own admins' to choose.
     let owner_only = matches!(
         change,
-        Change::CreateOrg { .. } | Change::CreateWorkspace { .. } | Change::DeleteOrg { .. }
+        Change::CreateOrg { .. }
+            | Change::CreateWorkspace { .. }
+            | Change::DeleteOrg { .. }
+            | Change::SetAuth0Org { .. }
     );
     let imports = matches!(change, Change::ImportKeys { .. });
-    if !actor.superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
+    if !superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
         refuse!(
             "{me} may not change org {org_name}{}",
             if owner_only {
-                " (creating and deleting orgs needs the catalog owner or an admin key)"
+                " (creating and deleting orgs, and binding them to Auth0, needs the catalog owner or an admin key)"
             } else {
                 " (only its admins may)"
             }
@@ -1645,7 +1759,24 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             ev("workspace.set").detail(&serde_json::to_string(spec)?),
         ]);
     }
-    if let Change::CreateOrg { admin, .. } = change {
+    // One Auth0 Organization is one org's: its sign-ins must name one org.
+    let auth0_free = |id: &str| -> Result<()> {
+        if !valid_auth0_org(id) {
+            refuse!("{id:?} is not an Auth0 organization id (org_ and letters and digits)");
+        }
+        if let Some((other, _)) = dir
+            .orgs
+            .iter()
+            .find(|(n, o)| *n != org_name && o.auth0_org.as_deref() == Some(id))
+        {
+            refuse!("Auth0 organization {id} is already org {other}'s");
+        }
+        Ok(())
+    };
+    if let Change::CreateOrg {
+        admin, auth0_org, ..
+    } = change
+    {
         if dir.orgs.contains_key(org_name) {
             refuse!("org {org_name} already exists");
         }
@@ -1656,6 +1787,10 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             );
         }
         let mut out = vec![ev("org.create")];
+        if let Some(id) = auth0_org {
+            auth0_free(id)?;
+            out.push(ev("org.auth0").detail(id));
+        }
         if let Some(a) = admin {
             out.push(ev("member.add").user(&user_id(a)).role(Role::Admin));
         }
@@ -1695,7 +1830,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
     };
     // An org admin can't take away their own admin role: someone must be left to manage the org.
     let keeps_me = |gone: bool| -> Result<()> {
-        if gone && !actor.superuser {
+        if gone && !superuser {
             refuse!("{me} can't remove their own admin role from {org_name}");
         }
         Ok(())
@@ -1833,6 +1968,15 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             p.issuer = issuer.to_string();
             vec![ev("auth.provider").detail(&serde_json::to_string(&p)?)]
         }
+        Change::SetAuth0Org { auth0_org, .. } => match auth0_org {
+            Some(id) if org.auth0_org.as_deref() == Some(id.as_str()) => vec![],
+            Some(id) => {
+                auth0_free(id)?;
+                vec![ev("org.auth0").detail(id)]
+            }
+            None if org.auth0_org.is_none() => vec![],
+            None => vec![ev("org.auth0")],
+        },
         Change::RemoveProvider { .. } => {
             if org.provider.is_none() {
                 refuse!("org {org_name} has no identity provider of its own");
@@ -1856,7 +2000,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             // provider is run by its admins, so it proves nothing here); the catalog owner or an admin key
             // can claim any.
             let proven = actor.via.person && actor.via.verified_email && actor.via.orgs.is_none();
-            if !actor.superuser && (!proven || domain_of(&user_id(me)) != Some(d.as_str())) {
+            if !superuser && (!proven || domain_of(&user_id(me)) != Some(d.as_str())) {
                 refuse!(
                     "{me} can only add their own email's domain, signed in through the server's identity provider (an admin key can add any)"
                 );
@@ -2145,7 +2289,7 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
     // A purged org's name taken again: whatever a lagging server wrote to the old org after its purge
     // goes first, so the new org starts with nothing of the old one's. Only the operator creates orgs.
     if let Change::CreateOrg { org, .. } | Change::CreateWorkspace { org, .. } = change
-        && actor.superuser
+        && (actor.superuser || (actor.via.operator && matches!(change, Change::CreateOrg { .. })))
         && Directory::load(store).await?.purged.contains(org)
     {
         crate::offboard::purge_memory(store, org).await?;

@@ -694,6 +694,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 Change::CreateOrg {
                     org: org.clone(),
                     admin,
+                    auth0_org: None,
                 },
                 false,
             )
@@ -767,6 +768,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 Change::CreateOrg {
                     org: org.clone(),
                     admin: admin.clone(),
+                    auth0_org: None,
                 },
                 false,
             )

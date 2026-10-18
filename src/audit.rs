@@ -258,6 +258,8 @@ pub enum Provider {
     Server,
     /// The org's own identity provider.
     Org,
+    /// The platform's Auth0 tenant, for the Auth0 organization the org is bound to.
+    Auth0,
 }
 
 impl Provider {
@@ -265,6 +267,7 @@ impl Provider {
         match self {
             Provider::Server => "server_provider",
             Provider::Org => "org_provider",
+            Provider::Auth0 => "auth0",
         }
     }
 
@@ -272,6 +275,7 @@ impl Provider {
         match code {
             "server_provider" => "through the server's identity provider",
             "org_provider" => "through the org's own identity provider",
+            "auth0" => "through the platform's Auth0 tenant",
             _ => "unknown",
         }
     }

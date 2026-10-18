@@ -225,6 +225,8 @@ struct DirectoryAuth {
     keys: Vec<auth::OrgKey>,
     /// sha256 of keys revoked from the directory: a file key among them stays refused.
     retired: std::collections::BTreeSet<String>,
+    /// Orgs bound to an Auth0 Organization, each with its id.
+    auth0_orgs: Vec<(String, String)>,
 }
 
 /// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
@@ -999,12 +1001,13 @@ async fn request_principal(
                     None => auth::org_key_caller(token, &d.keys)?,
                 }
             } else {
-                let providers = if auth.wants_org_providers(token) {
-                    directory_auth(state).await?.providers
+                let d = if auth.wants_org_providers(token) {
+                    directory_auth(state).await?
                 } else {
-                    vec![]
+                    DirectoryAuth::default()
                 };
-                auth.authenticate_any(token, &providers).await?
+                auth.authenticate_any(token, &d.providers, &d.auth0_orgs)
+                    .await?
             };
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
             if let Some(k) = &c.key {
@@ -1017,6 +1020,9 @@ async fn request_principal(
                 verified_email: c.email_verified,
                 key: c.key,
                 file_key: as_file_key,
+                auth0: c.auth0,
+                auth0_org: c.auth0_org,
+                operator: c.operator,
             };
             let who = if c.person || via.key.is_some() {
                 // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
@@ -1088,10 +1094,16 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
             })
         })
         .collect();
+    let auth0_orgs = dir
+        .orgs
+        .iter()
+        .filter_map(|(org, o)| Some((org.clone(), o.auth0_org.clone()?)))
+        .collect();
     let d = DirectoryAuth {
         providers,
         keys,
         retired: dir.retired_keys.clone(),
+        auth0_orgs,
     };
     *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
     Ok(d)
@@ -1217,9 +1229,24 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
         let audiences = crate::split_list(&var("MEMSTORE_OIDC_AUDIENCE").unwrap_or_default());
         auth = auth.with_oidc(auth::OidcConfig::discover(&issuer, audiences).await?);
     }
+    // The platform's Auth0 tenant: unset, its tokens are nobody's. Its other settings without it are a
+    // mistake, not a no-op.
+    let client_ids = crate::split_list(&var("MEMSTORE_AUTH0_CLIENT_IDS").unwrap_or_default());
+    let operators = var("MEMSTORE_AUTH0_OPERATORS_ORG");
+    match var("MEMSTORE_AUTH0_ISSUER") {
+        Some(issuer) => {
+            let local = var("MEMSTORE_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1");
+            let auth0 = auth::Auth0::discover(&issuer, client_ids, operators, local).await?;
+            auth = auth.with_auth0(auth0)?;
+        }
+        None => anyhow::ensure!(
+            client_ids.is_empty() && operators.is_none(),
+            "MEMSTORE_AUTH0_CLIENT_IDS and MEMSTORE_AUTH0_OPERATORS_ORG need MEMSTORE_AUTH0_ISSUER"
+        ),
+    }
     anyhow::ensure!(
         auth.has_credentials(),
-        "token auth needs MEMSTORE_API_KEYS, a JWT key or MEMSTORE_OIDC_ISSUER"
+        "token auth needs MEMSTORE_API_KEYS, a JWT key, MEMSTORE_OIDC_ISSUER or MEMSTORE_AUTH0_ISSUER"
     );
     Ok(auth)
 }
@@ -1376,6 +1403,18 @@ pub async fn identity_check() -> Vec<Check> {
                                 "{} discovered; tokens for client {}",
                                 o.issuer,
                                 if o.audiences.is_empty() { "(any)".to_string() } else { o.audiences.join(", ") }
+                            )),
+                        },
+                    );
+                    check(
+                        "MEMSTORE_AUTH0_ISSUER",
+                        match auth.auth0() {
+                            None => Ok("unset: no sign-in through the platform's Auth0 tenant".into()),
+                            Some(a) => Ok(format!(
+                                "{} discovered; tokens for client {}, each for the org bound to its Auth0 organization; operators: {}",
+                                a.issuer(),
+                                a.client_ids().join(", "),
+                                a.operators().unwrap_or("none")
                             )),
                         },
                     );
@@ -3014,7 +3053,8 @@ async fn handle(
         };
         return Ok(reply(
             StatusCode::OK,
-            json!({"user": who.user(), "groups": who.groups(), "admin": superuser, "scope": scope,
+            // `admin`: may manage orgs (an admin key, or an operator; the control plane's operator screens).
+            json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator, "scope": scope,
                    "refused": refused, "memberships": memberships, "profile": profile,
                    "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key}),
         ));
@@ -4025,6 +4065,7 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
 /// How a person signed in, for the audit log.
 fn provider_of(via: &SignIn) -> audit::Provider {
     match via.orgs {
+        _ if via.auth0 => audit::Provider::Auth0,
         Some(_) => audit::Provider::Org,
         None => audit::Provider::Server,
     }
@@ -4269,12 +4310,12 @@ async fn directory_change(
                          "loaded": {"events": folded.events, "from_snapshot": folded.snapshot_events}}));
     }
     if req["op"] == "show" {
-        // An admin key sees every org; a person sees the orgs they belong to.
+        // An admin key and an operator see every org; a person sees the orgs they belong to.
         let dir = Directory::load(&store)
             .await?
             .with_usage(&state.key_usage(&store).await);
         let access = dir.access(who.user(), via);
-        let mine = |o: &str| superuser || access.contains_key(o);
+        let mine = |o: &str| superuser || via.operator || access.contains_key(o);
         return Ok(match req["org"].as_str() {
             None => json!({"view": dir.orgs.keys().filter(|o| mine(o)).collect::<Vec<_>>()}),
             Some(o) if mine(o) => json!({"view": dir.orgs.get(o)}),
@@ -4484,6 +4525,24 @@ async fn directory_change(
         vouched_keys: vouched,
     };
     let dry_run = req["dry_run"] == true;
+    // The operators' Organization makes operators; bound to an org, it would also sign them in there.
+    let operators = state
+        .token_auth()
+        .and_then(|a| a.auth0())
+        .and_then(|a| a.operators());
+    if let Change::CreateOrg {
+        auth0_org: Some(id),
+        ..
+    }
+    | Change::SetAuth0Org {
+        auth0_org: Some(id),
+        ..
+    } = &change
+        && operators == Some(id.as_str())
+    {
+        let msg = format!("{id} is the operators' Auth0 organization: it binds to no org");
+        return Err(Refused(msg).into());
+    }
     if let (Change::SetProvider { provider, .. }, Some(auth)) = (&change, state.token_auth()) {
         // Checked before it's stored: a provider the server can't read would lock the org out.
         plan(&Directory::load(&store).await?, &actor, &change)?;
@@ -4494,6 +4553,14 @@ async fn directory_change(
         {
             let msg =
                 format!("client {c} is the server's own sign-in: register a client for the org");
+            return Err(Refused(msg).into());
+        }
+        // The Auth0 tenant signs people in to the org its Organization is bound to (set_auth0_org), not
+        // as an org's own provider, which could sign in anyone the tenant knows.
+        if auth.auth0().is_some_and(|a| a.issuer() == issuer) {
+            let msg = format!(
+                "{issuer} is the platform's Auth0 tenant: the operator binds the org to its Auth0 organization instead"
+            );
             return Err(Refused(msg).into());
         }
         if let Err(e) = auth.check_issuer(issuer).await {

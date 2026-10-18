@@ -336,6 +336,12 @@ pub struct Caller {
     pub email_verified: bool,
     /// An org's service key (`memstore apikey create`): bound to that org, and to its team if it has one.
     pub key: Option<OrgKey>,
+    /// Signed in through the platform's Auth0 tenant.
+    pub auth0: bool,
+    /// The Auth0 Organization that token was issued for (its `org_id`), if any.
+    pub auth0_org: Option<String>,
+    /// Signed in through the platform's Auth0 tenant for the operators' Organization.
+    pub operator: bool,
 }
 
 /// A service account's key as the server matches bearers against it, read from the directory.
@@ -400,6 +406,120 @@ fn says_verified(claims: &serde_json::Value) -> bool {
     claims["email_verified"] == true || claims["email_verified"] == "true"
 }
 
+/// The platform's Auth0 tenant (`MEMSTORE_AUTH0_ISSUER`): one issuer whose ID tokens sign people in to
+/// many orgs, each token to the org bound to the Auth0 Organization it was issued for (its `org_id`).
+pub struct Auth0 {
+    /// Its keys and issuer; `audiences` are the memstore Auth0 application's client ids.
+    oidc: OidcConfig,
+    /// The Auth0 Organization whose members are operators (`MEMSTORE_AUTH0_OPERATORS_ORG`).
+    operators: Option<String>,
+}
+
+impl Auth0 {
+    /// Reads `<issuer>.well-known/openid-configuration` and its keys, vetted as an org's provider is (https
+    /// on a public address, pinned; this machine too with `local`).
+    pub async fn discover(
+        issuer: &str,
+        client_ids: Vec<String>,
+        operators: Option<String>,
+        local: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !client_ids.is_empty(),
+            "MEMSTORE_AUTH0_ISSUER needs the memstore application's client ids (MEMSTORE_AUTH0_CLIENT_IDS)"
+        );
+        if let Some(o) = &operators {
+            anyhow::ensure!(
+                crate::people::directory::valid_auth0_org(o),
+                "MEMSTORE_AUTH0_OPERATORS_ORG {o:?} is not an Auth0 organization id (org_…)"
+            );
+        }
+        let fetch = FetchPolicy::Vetted {
+            allow_loopback: local,
+        };
+        let oidc = OidcConfig::discover_issuer(issuer, client_ids, fetch)
+            .await
+            .context("MEMSTORE_AUTH0_ISSUER")?;
+        oidc.fetch_keys()
+            .await
+            .context("MEMSTORE_AUTH0_ISSUER's keys")?;
+        Ok(Auth0 { oidc, operators })
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.oidc.issuer
+    }
+
+    pub fn client_ids(&self) -> &[String] {
+        &self.oidc.audiences
+    }
+
+    pub fn operators(&self) -> Option<&str> {
+        self.operators.as_deref()
+    }
+
+    /// Whether `token` names one of its client ids among its audiences (unverified: picks the checker).
+    fn names_client(&self, token: &str) -> bool {
+        let Ok(t) = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token) else {
+            return false;
+        };
+        let ids = &self.oidc.audiences;
+        match &t.claims["aud"] {
+            serde_json::Value::String(a) => ids.contains(a),
+            serde_json::Value::Array(a) => a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|a| ids.iter().any(|c| c == a)),
+            _ => false,
+        }
+    }
+
+    /// The person a token proves: RS256 only, issued by the tenant to one of the client ids, unexpired,
+    /// its email verified in so many words. Bound to the org `bound` (org, Auth0 Organization) says its
+    /// `org_id` is, if exactly one; a token naming no Organization, or one no org is bound to, is a person
+    /// bound to no org: they sign in, and reach nothing.
+    async fn caller(&self, token: &str, bound: &[(String, String)]) -> Result<Caller> {
+        let (user, claims) = self
+            .oidc
+            .verify_with(
+                token,
+                &self.oidc.audiences,
+                &[jsonwebtoken::Algorithm::RS256],
+            )
+            .await?;
+        // The provider check lets an absent claim pass; here only an email said to be verified signs in.
+        anyhow::ensure!(says_verified(&claims), "the token's email is not verified");
+        let org_id = claims["org_id"]
+            .as_str()
+            .filter(|o| !o.is_empty())
+            .map(String::from);
+        let orgs: Vec<&String> = bound
+            .iter()
+            .filter(|(_, id)| Some(id) == org_id.as_ref())
+            .map(|(org, _)| org)
+            .collect();
+        let orgs = match orgs.as_slice() {
+            [one] => [(*one).clone()].into(),
+            _ => Default::default(),
+        };
+        let operator = org_id.is_some() && org_id.as_deref() == self.operators.as_deref();
+        // The operators' Organization signs in to no org, even one bound to it past the server's check
+        // (another replica's settings, the catalog owner's CLI): operators manage orgs, they don't read them.
+        let orgs = if operator { Default::default() } else { orgs };
+        Ok(Caller {
+            aliases: vec![user.clone()],
+            user,
+            person: true,
+            email_verified: true,
+            orgs: Some(orgs),
+            auth0: true,
+            auth0_org: org_id,
+            operator,
+            ..Default::default()
+        })
+    }
+}
+
 /// What is known of an org's provider: its keys, or that reading them failed (and when).
 enum Issuer {
     Ready(Arc<OidcConfig>),
@@ -415,6 +535,7 @@ pub struct TokenAuth {
     keys: Vec<ApiKeyRow>,
     jwt: Option<JwtConfig>,
     oidc: Option<OidcConfig>,
+    auth0: Option<Auth0>,
     /// Orgs' own providers, by issuer, discovered when their first token arrives.
     org_issuers: std::sync::Mutex<HashMap<String, Issuer>>,
     /// Orgs' providers may be on this machine, over http too (a provider running locally, in tests).
@@ -444,6 +565,7 @@ impl TokenAuth {
             keys,
             jwt,
             oidc: None,
+            auth0: None,
             org_issuers: Default::default(),
             local_issuers: false,
         })
@@ -453,6 +575,56 @@ impl TokenAuth {
     pub fn with_oidc(mut self, oidc: OidcConfig) -> Self {
         self.oidc = Some(oidc);
         self
+    }
+
+    /// Also accept ID tokens from the platform's Auth0 tenant, each for the org its Auth0 Organization is
+    /// bound to. Set after the server's provider and the JWT key. The tenant is never the server's own
+    /// provider: a token from it for the server's client would be bound to no Organization, so one
+    /// Organization's connection (which says what the email is) could sign people in to every org. The
+    /// app JWT may share its issuer, never one of its client ids.
+    pub fn with_auth0(mut self, auth0: Auth0) -> Result<Self> {
+        let iss = auth0.issuer();
+        let ids = auth0.client_ids();
+        if let Some(o) = &self.oidc
+            && o.issuer == iss
+        {
+            anyhow::bail!(
+                "MEMSTORE_OIDC_ISSUER is the Auth0 tenant ({iss}): the tenant signs people in through MEMSTORE_AUTH0_ISSUER only, bound to their organization; give the server's own sign-in another issuer, or leave it unset"
+            );
+        }
+        if let Some(j) = &self.jwt
+            && j.opts.issuer.trim_end_matches('/') == iss
+            && ids.contains(&j.opts.audience)
+        {
+            anyhow::bail!(
+                "MEMSTORE_JWT_AUDIENCE {} of {iss} is one of MEMSTORE_AUTH0_CLIENT_IDS",
+                j.opts.audience
+            );
+        }
+        self.auth0 = Some(auth0);
+        Ok(self)
+    }
+
+    /// The platform's Auth0 tenant, if its tokens are taken.
+    pub fn auth0(&self) -> Option<&Auth0> {
+        self.auth0.as_ref()
+    }
+
+    /// Whether `token` is the Auth0 tenant's to check: from its issuer, and issued to one of its clients
+    /// (or to anyone, if no other source takes that issuer's tokens). Such a token is checked by it alone,
+    /// never by the server's provider or an org's.
+    pub fn is_auth0(&self, token: &str) -> bool {
+        let Some(a) = &self.auth0 else {
+            return false;
+        };
+        if token_issuer(token).as_deref() != Some(a.issuer()) {
+            return false;
+        }
+        let shared = self
+            .jwt
+            .as_ref()
+            .is_some_and(|j| j.opts.issuer.trim_end_matches('/') == a.issuer());
+        !shared || a.names_client(token)
     }
 
     /// Let orgs connect providers on this machine (`MEMSTORE_ALLOW_LOCAL_ISSUERS`), over http too: for a
@@ -471,7 +643,7 @@ impl TokenAuth {
 
     /// Whether any caller could authenticate.
     pub fn has_credentials(&self) -> bool {
-        !self.keys.is_empty() || self.jwt.is_some() || self.oidc.is_some()
+        !self.keys.is_empty() || self.jwt.is_some() || self.oidc.is_some() || self.auth0.is_some()
     }
 
     /// The identity provider people sign in with, if any.
@@ -490,7 +662,7 @@ impl TokenAuth {
     /// Whether a bearer is one this source takes: an API key, or a JWT from its JWT or OIDC issuer. Used to
     /// tell its tokens from a platform's (Google's) when both are accepted.
     pub fn issues(&self, token: &str) -> bool {
-        if token.starts_with(KEY_PREFIX) {
+        if token.starts_with(KEY_PREFIX) || self.is_auth0(token) {
             return true;
         }
         match token_issuer(token) {
@@ -554,11 +726,15 @@ impl TokenAuth {
         jwt.verify(token).await
     }
 
-    /// Whether `token` may be an org's own provider's: a JWT from an issuer neither this server's
-    /// provider nor the app's tokens use. Only then does the caller need the directory's providers.
+    /// Whether checking `token` needs the directory: an Auth0 tenant's token (which org its Organization
+    /// is bound to), or one that may be an org's own provider's, a JWT from an issuer neither this
+    /// server's provider nor the app's tokens use.
     pub fn wants_org_providers(&self, token: &str) -> bool {
         if token.starts_with(KEY_PREFIX) {
             return false;
+        }
+        if self.is_auth0(token) {
+            return true;
         }
         match token_issuer(token) {
             Some(iss) => {
@@ -572,17 +748,32 @@ impl TokenAuth {
         }
     }
 
-    /// [`Self::authenticate`], also accepting ID tokens from this server's identity provider and from
-    /// orgs' own (`providers`). People hold no groups of their own: what they may read comes from the
-    /// scope they select. One signed in through an org's provider is bound to that org.
-    pub async fn authenticate_any(&self, token: &str, providers: &[OrgProvider]) -> Result<Caller> {
+    /// [`Self::authenticate`], also accepting ID tokens from this server's identity provider, from orgs'
+    /// own (`providers`) and from the platform's Auth0 tenant (`auth0_orgs`: each org bound to an Auth0
+    /// Organization, with that Organization's id). People hold no groups of their own: what they may read
+    /// comes from the scope they select. One signed in through an org's provider, or through Auth0, is
+    /// bound to that org.
+    pub async fn authenticate_any(
+        &self,
+        token: &str,
+        providers: &[OrgProvider],
+        auth0_orgs: &[(String, String)],
+    ) -> Result<Caller> {
         if token.starts_with(KEY_PREFIX) {
             return self.authenticate(token).await;
         }
+        if let Some(a) = &self.auth0
+            && self.is_auth0(token)
+        {
+            return a.caller(token, auth0_orgs).await;
+        }
         let iss = token_issuer(token).unwrap_or_default();
+        // The Auth0 tenant is the platform's: an org's provider naming it (connected before the tenant
+        // was configured) vouches for no one.
         let mine: Vec<&OrgProvider> = providers
             .iter()
             .filter(|p| p.issuer.trim_end_matches('/') == iss)
+            .filter(|_| self.auth0.as_ref().is_none_or(|a| a.issuer() != iss))
             .collect();
         if let Some(o) = &self.oidc
             && o.issuer == iss
