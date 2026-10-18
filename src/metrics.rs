@@ -242,3 +242,26 @@ impl Metrics {
         self.register(Box::new(a.dropped.clone()));
     }
 }
+
+/// Store commits that failed to land (each caller's commit in a failed group commit counts once): the
+/// data or ledger append gave up. Served as `memstore_store_commit_failures_total`; the
+/// `store_commit_failures` alert reads it.
+pub static STORE_COMMIT_FAILURES: std::sync::LazyLock<IntCounter> =
+    std::sync::LazyLock::new(|| {
+        IntCounter::new(
+            "memstore_store_commit_failures_total",
+            "Store commits (episodes, facts, extractions) that failed to land",
+        )
+        .unwrap()
+    });
+
+/// Episodes the last extraction round found waiting to be read, summed over the scopes it visited (each
+/// scope's round reads at most 200, so this is at most 200 per scope). 0 without an extraction model.
+/// The `extraction_backlog` alert reads it.
+pub static EXTRACTION_BACKLOG: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_extraction_backlog_episodes",
+        "Episodes the last extraction round found waiting to be read (at most 200 per scope)",
+    )
+    .unwrap()
+});

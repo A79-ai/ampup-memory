@@ -7,6 +7,7 @@
 
 mod access_flow;
 mod admin_cli;
+mod alerts;
 mod audit_log;
 mod backends;
 mod browse_flow;

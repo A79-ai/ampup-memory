@@ -2,8 +2,9 @@
 //!
 //! A deployment runs in the customer's account and holds their memory. Like ClickHouse BYOC's state
 //! exporter, billing scraper and AlertManager, it sends bounded channels out and nothing else: `state`
-//! (how the deployment is: version, health, index lag) and `inventory` (how much it holds: counts of
-//! scopes, episodes by type and by connector, facts, and schemas). Never sent: fact, episode or passage
+//! (how the deployment is: version, health, index lag), `inventory` (how much it holds: counts of
+//! scopes, episodes by type and by connector, facts, and schemas) and `alerts` (which of a fixed set of
+//! alerts the engine raised on its own metrics, how bad, since when; `crate::alerts`). Never sent: fact, episode or passage
 //! text, a query, a source, an entity, predicate or schema name, an org, team, scope or user name, a
 //! key, a log line. The full Prometheus set (`/metrics`) stays in the account too: its labels carry org
 //! names.
@@ -17,8 +18,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// The contract's version: raised when a field is added or its meaning changes. 2 added `inventory`.
-pub const CONTRACT: u32 = 2;
+/// The contract's version: raised when a field is added or its meaning changes. 2 added `inventory`,
+/// 3 `alerts`.
+pub const CONTRACT: u32 = 3;
 
 /// One payload a deployment sends.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -44,6 +46,7 @@ pub struct Envelope {
 pub enum Payload {
     State(State),
     Inventory(Inventory),
+    Alerts(Alerts),
 }
 
 /// A deployment id: lowercase letters, digits and `-`, 1 to 64 of them. The control plane mints it;
@@ -378,6 +381,181 @@ impl Connector {
             .max_by_key(|(p, _)| p.len())
             .map_or(Connector::Other, |(_, c)| *c)
     }
+}
+
+/// Alerts the engine raised or cleared on its own metrics (`crate::alerts`): 1 to [`Alerts::MAX`] events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "AlertsFields")]
+#[schemars(with = "AlertsFields")]
+pub struct Alerts {
+    pub events: Vec<AlertEvent>,
+}
+
+impl Alerts {
+    /// Most events one payload carries.
+    pub const MAX: usize = 64;
+}
+
+/// [`Alerts`] as read, checked into one.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Alerts")]
+struct AlertsFields {
+    #[schemars(length(min = 1, max = 64))]
+    events: Vec<AlertEvent>,
+}
+
+impl TryFrom<AlertsFields> for Alerts {
+    type Error = String;
+    fn try_from(a: AlertsFields) -> Result<Self, String> {
+        if a.events.is_empty() || a.events.len() > Alerts::MAX {
+            return Err(format!("alerts carry 1 to {} events", Alerts::MAX));
+        }
+        Ok(Alerts { events: a.events })
+    }
+}
+
+/// One alert's change: sent when it fires, on each change of severity and every few evaluations while it
+/// fires (its count growing), and once when it resolves. An alert is the same one for as long as it fires:
+/// `name` and `started_at` name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "AlertEventFields")]
+#[schemars(with = "AlertEventFields")]
+pub struct AlertEvent {
+    pub name: AlertName,
+    pub severity: Severity,
+    pub state: AlertState,
+    /// When its condition began to hold (RFC 3339, UTC, whole seconds).
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// When it stopped holding: present when, and only when, it is resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The evaluations its condition has held for so far.
+    pub count: u64,
+}
+
+/// [`AlertEvent`] as read, checked into one: `ended_at` with `resolved` and never without.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AlertEvent", transform = ended_at_iff_resolved)]
+struct AlertEventFields {
+    name: AlertName,
+    severity: Severity,
+    state: AlertState,
+    /// When its condition began to hold (RFC 3339).
+    started_at: chrono::DateTime<chrono::Utc>,
+    /// When it stopped holding (RFC 3339): present when, and only when, `state` is `resolved`.
+    #[serde(default, deserialize_with = "present_time")]
+    #[schemars(with = "chrono::DateTime<chrono::Utc>")]
+    ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The evaluations its condition has held for so far.
+    count: u64,
+}
+
+/// A time that is there: `null` is refused, as an absent field is the only way to say none.
+fn present_time<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error> {
+    chrono::DateTime::<chrono::Utc>::deserialize(d).map(Some)
+}
+
+fn ended_at_iff_resolved(s: &mut schemars::Schema) {
+    s.insert(
+        "if".into(),
+        serde_json::json!({"properties": {"state": {"const": "resolved"}}}),
+    );
+    s.insert("then".into(), serde_json::json!({"required": ["ended_at"]}));
+    s.insert(
+        "else".into(),
+        serde_json::json!({"not": {"required": ["ended_at"]}}),
+    );
+}
+
+impl TryFrom<AlertEventFields> for AlertEvent {
+    type Error = &'static str;
+    fn try_from(f: AlertEventFields) -> Result<Self, Self::Error> {
+        if (f.state == AlertState::Resolved) != f.ended_at.is_some() {
+            return Err("a resolved alert has ended_at, and only a resolved one");
+        }
+        Ok(AlertEvent {
+            name: f.name,
+            severity: f.severity,
+            state: f.state,
+            started_at: f.started_at,
+            ended_at: f.ended_at,
+            count: f.count,
+        })
+    }
+}
+
+/// The alerts the engine evaluates (`crate::alerts` holds their rules). No doc comments on variants, as
+/// for [`EpisodeKind`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub enum AlertName {
+    #[serde(rename = "http_5xx_rate")]
+    Http5xxRate,
+    #[serde(rename = "p99_latency")]
+    P99Latency,
+    #[serde(rename = "disk_usage")]
+    DiskUsage,
+    #[serde(rename = "directory_blocked")]
+    DirectoryBlocked,
+    #[serde(rename = "extraction_backlog")]
+    ExtractionBacklog,
+    #[serde(rename = "store_commit_failures")]
+    StoreCommitFailures,
+}
+
+impl AlertName {
+    pub const ALL: [AlertName; 6] = [
+        AlertName::Http5xxRate,
+        AlertName::P99Latency,
+        AlertName::DiskUsage,
+        AlertName::DirectoryBlocked,
+        AlertName::ExtractionBacklog,
+        AlertName::StoreCommitFailures,
+    ];
+
+    /// Its name on the wire and on `/metrics`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertName::Http5xxRate => "http_5xx_rate",
+            AlertName::P99Latency => "p99_latency",
+            AlertName::DiskUsage => "disk_usage",
+            AlertName::DirectoryBlocked => "directory_blocked",
+            AlertName::ExtractionBacklog => "extraction_backlog",
+            AlertName::StoreCommitFailures => "store_commit_failures",
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    pub const ALL: [Severity; 2] = [Severity::Warning, Severity::Critical];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Warning => "warning",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertState {
+    Firing,
+    Resolved,
 }
 
 /// What `store` holds now, as [`Inventory`]. Totals come from each table's snapshot summary (no data
@@ -886,6 +1064,9 @@ mod inventory_tests {
             "agent_memory",
             "slack_thread",
             "engineering",
+            "alerts",
+            "http_5xx_rate",
+            "store_commit_failures",
         ] {
             assert!(s.contains(&format!("\"{key}\"")), "{key} in {s}");
         }
@@ -902,5 +1083,8 @@ mod inventory_tests {
             v["$defs"]["Schemas"]["properties"]["builtin"]["additionalProperties"],
             false
         );
+        for def in ["Alerts", "AlertEvent"] {
+            assert_eq!(v["$defs"][def]["additionalProperties"], false, "{def}");
+        }
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod aggregate;
+pub mod alerts;
 pub mod audit;
 pub mod auth;
 pub mod brief;
@@ -2307,6 +2308,9 @@ impl Store {
                 .commit_batch(&batch, &ids)
                 .await
                 .map_err(|e| format!("{e:#}"));
+            if result.is_err() {
+                crate::metrics::STORE_COMMIT_FAILURES.inc_by(batch.len() as u64);
+            }
             for (mut p, id) in batch.into_iter().zip(ids) {
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
                     r.landed();

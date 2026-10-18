@@ -394,6 +394,8 @@ pub async fn serve_with(
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
     metrics.register(Box::new(crate::extract::MODEL_TOKENS.clone()));
+    metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
+    metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
     let metrics_port = match options.metrics_port {
@@ -474,10 +476,19 @@ pub async fn serve_with(
             ),
             Err(_) => Duration::from_secs(3600),
         };
+        let alerts_every = match std::env::var("MEMSTORE_ALERTS_EVAL_SECS") {
+            Ok(v) => Duration::from_secs(
+                v.parse::<u64>()
+                    .context("MEMSTORE_ALERTS_EVAL_SECS")?
+                    .max(crate::alerts::MIN_EVAL_SECS),
+            ),
+            Err(_) => Duration::from_secs(crate::alerts::EVAL_SECS),
+        };
         eprintln!(
-            "telemetry: state every {}s and inventory every {}s to the control plane; a copy of each payload in {}",
+            "telemetry: state every {}s, inventory every {}s and alerts evaluated every {}s, to the control plane; a copy of each payload in {}",
             every.as_secs(),
             inventory_every.as_secs(),
+            alerts_every.as_secs(),
             outbox.mirror().display()
         );
         tokio::spawn(export_telemetry(
@@ -485,6 +496,7 @@ pub async fn serve_with(
             outbox,
             every,
             inventory_every,
+            alerts_every,
         ));
     }
     let bg = state.clone();
@@ -548,9 +560,9 @@ pub async fn serve_with(
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
                 use futures::StreamExt;
-                let done: Vec<(usize, usize)> = futures::stream::iter(scopes)
+                let done: Vec<(usize, usize, usize)> = futures::stream::iter(scopes)
                     .map(|scope| async move {
-                        let (mut read, mut down) = (0, 0);
+                        let (mut read, mut down, mut waiting) = (0, 0, 0);
                         match crate::extract::run(store, &scope, ex, 200).await {
                             Ok(r) => {
                                 if r.episodes + r.failed > 0 {
@@ -561,6 +573,7 @@ pub async fn serve_with(
                                 }
                                 read += r.episodes;
                                 down += r.unavailable;
+                                waiting += r.episodes + r.failed;
                             }
                             Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
                         }
@@ -573,14 +586,16 @@ pub async fn serve_with(
                             Ok(_) => {}
                             Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
                         }
-                        (read, down)
+                        (read, down, waiting)
                     })
                     .buffer_unordered(parallel)
                     .collect()
                     .await;
-                let (read, down) = done
-                    .iter()
-                    .fold((0, 0), |(r, d), (r2, d2)| (r + r2, d + d2));
+                let (read, down, waiting) =
+                    done.iter().fold((0, 0, 0), |(r, d, w), (r2, d2, w2)| {
+                        (r + r2, d + d2, w + w2)
+                    });
+                crate::metrics::EXTRACTION_BACKLOG.set(waiting as i64);
                 wait = if down > 0 && read == 0 {
                     (wait * 2).min(Duration::from_secs(300).max(every))
                 } else {
@@ -4550,7 +4565,8 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
 }
 
 /// Send this server's state to its control plane: every `every`, and as soon as its conditions change;
-/// and its inventory every `inventory_every`, the first a few seconds after start. It runs apart from
+/// its inventory every `inventory_every`, the first a few seconds after start; and the alerts its rules
+/// raise or clear (`crate::alerts`), evaluated every `alerts_every`, as soon as they do. It runs apart from
 /// serving, which an unreachable control plane never touches: payloads wait in the spool, and sending
 /// backs off to once a minute until it answers again. An inventory is counted in a task of its own, so
 /// a slow count never holds up a heartbeat.
@@ -4559,9 +4575,16 @@ async fn export_telemetry(
     outbox: crate::telemetry::Outbox,
     every: Duration,
     inventory_every: Duration,
+    alerts_every: Duration,
 ) {
     use crate::telemetry::Payload;
     let tick = Duration::from_secs(5).min(every);
+    let mut evaluator = crate::alerts::Evaluator::new();
+    let firing = crate::alerts::firing_gauge();
+    evaluator.export(&firing);
+    state.metrics.register(Box::new(firing.clone()));
+    let dirs = crate::alerts::written_dirs(Some(outbox.mirror()));
+    let mut alerts_at = std::time::Instant::now() + alerts_every;
     let mut last: Option<(std::time::Instant, Vec<crate::telemetry::Condition>)> = None;
     let mut retry_at = std::time::Instant::now();
     let mut failing = false;
@@ -4609,6 +4632,46 @@ async fn export_telemetry(
             }
             Err(err) => eprintln!("telemetry: no state: {err:#}"),
         }
+        if std::time::Instant::now() >= alerts_at {
+            alerts_at = std::time::Instant::now() + alerts_every;
+            let events = evaluator.step(chrono::Utc::now(), &alert_readings(&state, &dirs));
+            evaluator.export(&firing);
+            for e in &events {
+                eprintln!(
+                    "alert {} {} ({}, {} evaluations)",
+                    e.name.as_str(),
+                    if e.state == crate::telemetry::AlertState::Firing {
+                        "firing"
+                    } else {
+                        "resolved"
+                    },
+                    e.severity.as_str(),
+                    e.count
+                );
+            }
+            for chunk in events.chunks(crate::telemetry::Alerts::MAX) {
+                match crate::telemetry::DeploymentId::from_env() {
+                    Ok(deployment) => {
+                        let e = crate::telemetry::Envelope {
+                            contract: crate::telemetry::CONTRACT,
+                            deployment,
+                            sent_at: chrono::Utc::now(),
+                            payload: Payload::Alerts(crate::telemetry::Alerts {
+                                events: chunk.to_vec(),
+                            }),
+                        };
+                        if let Err(err) = outbox.record(&e) {
+                            eprintln!("telemetry: not recorded: {err:#}");
+                        }
+                    }
+                    Err(err) => eprintln!("telemetry: no alerts: {err:#}"),
+                }
+            }
+            // An alert's change is sent now, not at the next retry.
+            if !events.is_empty() {
+                retry_at = std::time::Instant::now();
+            }
+        }
         if std::time::Instant::now() >= retry_at && outbox.pending().unwrap_or(0) > 0 {
             match outbox.flush().await {
                 Ok(_) => {
@@ -4630,6 +4693,27 @@ async fn export_telemetry(
         }
         tokio::time::sleep(tick).await;
     }
+}
+
+/// What the alert rules read (`crate::alerts`): this server's request metrics, the disks under `dirs`,
+/// the directory, the extraction round and store commits.
+fn alert_readings(state: &State, dirs: &[std::path::PathBuf]) -> crate::alerts::Readings {
+    let mut r = crate::alerts::Readings {
+        disk_used: crate::alerts::disk_used(dirs),
+        directory_blocked: state
+            .store
+            .read()
+            .unwrap()
+            .directory_metrics()
+            .blocked
+            .get()
+            != 0,
+        extraction_backlog: crate::metrics::EXTRACTION_BACKLOG.get().max(0) as u64,
+        commit_failures: crate::metrics::STORE_COMMIT_FAILURES.get(),
+        ..Default::default()
+    };
+    r.from_metrics(&state.metrics);
+    r
 }
 
 /// The state payload this server would send its control plane now (`crate::telemetry`).
