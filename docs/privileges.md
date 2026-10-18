@@ -1,0 +1,376 @@
+# Privilege reference: BYOC and BYOVPC
+
+Every permission memstore holds in a customer's GCP project or AWS account, who holds it, on what, why, and
+what stops working if the customer takes it away. The Terraform that grants them is in
+[`deploy/iam`](../deploy/iam): one module per cloud and variant.
+
+| | The vendor creates | The customer brings | Module |
+|---|---|---|---|
+| **BYOC** | the VPC, the cluster (GKE or EKS) and the workloads | the project or account | `deploy/iam/gcp/byoc`, `deploy/iam/aws/byoc` |
+| **BYOVPC** | the cluster and the workloads, inside the customer's network | the VPC and subnets (GCP: one subnet, optionally in a Shared VPC host project) | `deploy/iam/gcp/byovpc`, `deploy/iam/aws/byovpc` |
+
+In both variants the customer applies the module, and the module creates every identity, every grant and the
+data stores. The vendor's role never holds an IAM-admin permission, so it can't widen its own access or anyone
+else's.
+
+## Principles
+
+1. **Two kinds of identity.** The *vendor management* identity is what the vendor's people and automation act
+   as to install and upgrade. The *runtime* identities (engine, ingest, agent, nodes) are what memstore runs as.
+   Revoking the first leaves the second, so the customer's memstore keeps working without the vendor.
+2. **The customer owns the data.** The memory bucket (and on GCP the BigQuery dataset) is created by the
+   customer's module with `force_destroy = false` / `delete_contents_on_destroy = false`. The vendor can't read
+   or write its objects, read a secret's value, read table data, or delete a data store.
+3. **No IAM administration by the vendor.** No `setIamPolicy` on GCP; no `iam:CreateRole`, `iam:PutRolePolicy`,
+   `iam:AttachRolePolicy` on AWS. The vendor attaches the runtime identities to workloads (`iam.serviceAccounts.actAs`
+   through `roles/iam.serviceAccountUser` on each account; `iam:PassRole` on each role, to the one service that
+   uses it) and nothing more.
+4. **Scoped by name and tag.** GCP grants are on the resource itself where it exists before the vendor acts (the
+   bucket, the dataset, a service account, the subnet), otherwise on the project with an IAM condition on the
+   resource name prefix (`<name>-*`, `<secret_prefix>*`). AWS grants name ARNs with the install's prefix, and
+   every create must carry the install's tag (`memstore-install = <name>`) while every change or delete needs a
+   resource that already carries it. `ec2:CreateTags` is allowed only as part of a create
+   (`ec2:CreateAction`), so the vendor can't adopt one of the customer's resources by tagging it.
+5. **No wildcard actions.** Every action is named. `Resource "*"` appears only where AWS defines no resource type
+   for the action, listed in [Wildcards](#wildcards-and-resource-), plus one `Deny` on the bucket.
+
+## Revoking access
+
+One variable cuts the vendor off without touching data or the running engine:
+
+```sh
+terraform apply -var vendor_access_enabled=false   # with the same other -var flags as the install
+```
+
+| | What the apply does | Takes effect |
+|---|---|---|
+| GCP | Removes `roles/iam.serviceAccountTokenCreator` for `var.vendor_principal` on the management service account, and disables that account. Its custom roles and bindings stay, attached to an account nobody can use. | New tokens at once. Access tokens already minted should be refused once the account is disabled (not confirmed here; see [Not verified](#not-verified)). Until then they last at most an hour. |
+| AWS | Deletes the management role and its three policies. | New sessions at once. A session already open loses every permission, because they came from the deleted policies. |
+
+Turn it back on with `vendor_access_enabled=true`. On GCP the account is re-enabled; on AWS a new role with the
+same name is created (the vendor re-registers it, and an EKS access entry for the old role must be recreated).
+
+Two more levers, for the cluster:
+
+- **In-cluster access.** On AWS the vendor reaches the Kubernetes API through an EKS access entry for its role
+  (EKS creates it for the cluster's creator). A session token for `sts:GetCallerIdentity` keeps working until it
+  expires (at most 1 hour, `max_session_duration = 3600`), so delete the entry too:
+  `aws eks delete-access-entry --cluster-name <name> --principal-arn <vendor role ARN>`. On GKE the vendor's
+  Kubernetes access comes only from the IAM permissions above, so the apply removes it.
+- **Upgrades.** The deployment agent runs inside the customer's cluster and keeps applying what the control plane
+  signs (within the [ValidatingAdmissionPolicy](../deploy/agent/README.md#what-the-agent-may-change)). To stop
+  upgrades and actions as well: `kubectl -n memstore scale deployment/memstore-agent --replicas=0`. The engine
+  keeps serving. Its telemetry keeps flowing out until the deployment credential is revoked in the control
+  plane or the Secret is removed.
+
+Nothing in the revoke path deletes the bucket, the dataset, the Glue databases, a secret or a runtime
+identity. `terraform destroy` of the whole module would try to delete the bucket and fail while it holds data
+(`force_destroy = false`); don't use destroy to revoke.
+
+## GCP
+
+All roles are custom roles in the customer's project named `<name>_…` (dashes become underscores), unless a
+predefined role is named. Every condition below is an IAM condition on the binding.
+
+### Vendor management service account `<name>-vendor@<project>.iam.gserviceaccount.com`
+
+Impersonated by `var.vendor_principal` (`roles/iam.serviceAccountTokenCreator` on this account only).
+
+**`<name>_vendor_base`**, project, no condition.
+
+| Permissions | Scope | Why | If revoked |
+|---|---|---|---|
+| `resourcemanager.projects.get` | project | Terraform reads the project (number, for service agents) | Installs and upgrades fail at plan |
+| `compute.globalOperations.get`, `compute.regionOperations.get`, `compute.zoneOperations.get` | project | Poll the long-running operations its creates return (network, subnet, router, GKE node pools) | Creates time out unconfirmed |
+| `container.clusters.create`, `.delete`, `.get`, `.list`, `.update` | project (GKE has no name conditions) | Create and upgrade the GKE cluster and its node pools; delete it on uninstall | No cluster: nothing runs |
+| `container.clusters.getCredentials` | project | Get a kubeconfig to apply the workloads | No deploys or upgrades from the vendor |
+| `container.operations.get`, `.list` | project | Wait for cluster operations | Cluster changes time out unconfirmed |
+| `container.namespaces.create`, `.get` | every namespace (GKE IAM has no per-namespace scope) | The `memstore` namespace | First install fails |
+| `container.serviceAccounts.create`, `.delete`, `.get`, `.update` | every namespace | The engine's and the agent's Kubernetes service accounts (`deploy/agent/k8s/agent.yaml`) | Install fails |
+| `container.roles.create`, `.delete`, `.get`, `.update`, `.bind`, `.escalate` | every namespace | The agent's Role (get/patch on the engine's Deployment only). Kubernetes refuses to create a Role granting rights the creator lacks unless it holds `escalate`; `bind` lets it bind that Role. `.escalate` is a TESTING-stage permission in custom roles | Agent can't be installed |
+| `container.roleBindings.create`, `.delete`, `.get`, `.update` | every namespace | Bind the agent's Role to its service account | Agent can't act |
+| `container.configMaps.create`, `.delete`, `.get`, `.update` | every namespace | Engine configuration; the agent's cosign public key | Install fails |
+| `container.secrets.create`, `.delete`, `.update` (no `get`, no `list`) | every namespace | Write the deployment credential Secret. The vendor can't read any Secret back | Credential can't be written or rotated by the vendor |
+| `container.persistentVolumeClaims.create`, `.delete`, `.get`, `.update` | every namespace | The agent's state volume | Agent can't keep state |
+| `container.deployments.create`, `.delete`, `.get`, `.getStatus`, `.update` | every namespace | The engine and agent Deployments; read rollout status | No installs or vendor-driven upgrades |
+| `container.services.create`, `.delete`, `.get`, `.update` | every namespace | The engine's Service | Engine unreachable inside the cluster |
+| `container.jobs.create`, `.delete`, `.get`, `.getStatus`, `.update` | every namespace | Load and index jobs | No vendor-run loads |
+| `container.pods.get`, `.list` | every namespace | Watch rollouts and diagnose. No exec, attach, port-forward, proxy or logs | Vendor can't see pod state |
+
+With `cloud_run = true` it also holds:
+
+| Permissions | Scope | Why | If revoked |
+|---|---|---|---|
+| `run.operations.get` | project | Wait for Cloud Run deploys | Deploys unconfirmed |
+| `cloudscheduler.jobs.create`, `.delete`, `.enable`, `.get`, `.pause`, `.update` | project | The scheduled-ingest trigger (`deploy/gcp/terraform`) | No scheduled ingest changes |
+| `bigquery.connections.create`, `.delete`, `.get`, `.update` | project | The CLOUD_RESOURCE connection the remote functions call through | No BigQuery surface |
+| `bigquery.connections.delegate` | project | Required to create a remote function on the connection | Remote functions can't be created |
+| `bigquery.jobs.create` | project | Run the DDL that creates the routines and the inbox (`deploy/gcp/sql`) | SQL surface can't be (re)created |
+| `biglake.catalogs.create`, `.get` | project | The BigLake Iceberg catalog over the memory bucket. No catalog update or delete | No catalog: the engine can't start on a new install |
+
+**`<name>_vendor_run`** (Cloud Run only), project, condition: resource is not a Cloud Run service or job, or its
+name starts with `<name>-`.
+
+| Permissions | Why | If revoked |
+|---|---|---|
+| `run.services.create`, `.delete`, `.get`, `.update` | The engine service | No installs or upgrades on Cloud Run |
+| `run.jobs.create`, `.delete`, `.get`, `.update` | The load and ingest jobs. No `run`, `runWithOverrides` or `setIamPolicy`: the vendor can't execute a job or open a service to callers | Jobs can't be changed |
+
+**`<name>_vendor_secrets`**, project, condition: resource is not a secret or version, or its id starts with
+`<secret_prefix>`.
+
+| Permissions | Why | If revoked |
+|---|---|---|
+| `secretmanager.secrets.create`, `.get`, `secretmanager.versions.add`, `.get`, `.list` | Write the deployment credential (and rotate it by adding a version). No `versions.access`: the vendor never reads a value | Vendor can't install or rotate the credential |
+
+**`<name>_vendor_bucket`**, on the memory bucket.
+
+| Permissions | Why | If revoked |
+|---|---|---|
+| `storage.buckets.get` | Point the catalog and jobs at the bucket. No object access, no bucket update or delete | Catalog and job creation fail |
+
+**`<name>_vendor_bin`** (Cloud Run only), on the memory bucket, condition: object name starts with `_bin/`.
+
+| Permissions | Why | If revoked |
+|---|---|---|
+| `storage.objects.create`, `.delete`, `.get` | Upload `_bin/ingest.sh`, the script the ingest job runs (and replace it on upgrade) | Ingest script can't be updated |
+
+**`<name>_vendor_bq_ddl`** (Cloud Run only), on the `<name>_api` dataset.
+
+| Permissions | Why | If revoked |
+|---|---|---|
+| `bigquery.datasets.get` | Read the dataset the routines go in | DDL fails |
+| `bigquery.routines.create`, `.delete`, `.get`, `.update` | `search`, `episode`, `_whoami`, `remember`, `ask` | SQL surface can't be (re)created |
+| `bigquery.tables.create`, `.get`, `.update` | The `inbox` table's DDL. No `getData`/`updateData`: the vendor reads no rows | Inbox can't be created |
+
+**`roles/iam.serviceAccountUser`** on each runtime service account the vendor attaches to a workload: the engine
+(Cloud Run service and jobs), ingest (Cloud Run job and the Scheduler's OAuth identity) and nodes (GKE node pool).
+It holds `iam.serviceAccounts.actAs`, `.get`, `.list` on that account only. Not on the agent's account: Workload
+Identity binds it, not the vendor. If revoked, the vendor can't create or update those workloads.
+
+**`<name>_vendor_network`** (BYOC only), project, condition: resource is not a network, subnetwork or router, or
+its name starts with `<name>`.
+
+| Permissions | Why | If revoked |
+|---|---|---|
+| `compute.networks.create`, `.delete`, `.get`, `.use` | The install's VPC | No network for a new cluster |
+| `compute.subnetworks.create`, `.delete`, `.get`, `.update`, `.use`, `.setPrivateIpGoogleAccess` | Its subnet with pod and service ranges; Private Google Access for private nodes | Same |
+| `compute.routers.create`, `.delete`, `.get`, `.update` | A Cloud Router with Cloud NAT, so private nodes reach the control plane and the registry | Nodes have no egress |
+
+No firewall, route, peering or address permissions: GKE's own service agent manages its firewall rules.
+
+**BYOVPC instead:** `roles/compute.networkUser` on the customer's one subnetwork (`var.subnetwork` in
+`var.network_project`), so GKE nodes and Cloud Run egress can be placed in it. The vendor holds no permission on
+any other subnet or on the network itself. For a Shared VPC (the subnet in another project) the module also
+grants Google's service agents what Shared VPC requires: `roles/compute.networkUser` on the subnet to
+`<number>@cloudservices`, the GKE service agent and (Cloud Run) the serverless service agent, and
+`roles/container.hostServiceAgentUser` on the host project to the GKE service agent.
+
+### Engine `<name>-engine@`
+
+| Permissions | Scope | Why | If revoked |
+|---|---|---|---|
+| `<name>_engine_objects`: `storage.objects.create`, `.delete`, `.get`, `.list` | the memory bucket | Iceberg data and metadata, episode bodies, the Lance search index under `_index/` | The engine can't read or write memory |
+| `<name>_engine_catalog`: `biglake.catalogs.get`; `biglake.namespaces.create`, `.delete`, `.get`, `.list`, `.update`; `biglake.tables.create`, `.delete`, `.get`, `.list`, `.lock`, `.update` | project (BigLake has no documented name conditions) | The Iceberg REST catalog (`src/platform.rs`, `gcp_props`): commit snapshots, create scopes' namespaces and tables, drop them on `workspace delete`. `roles/biglake.editor` minus catalog create/update/delete and IAM reads | No commits, no reads of table metadata |
+| `<name>_model_predict`: `aiplatform.endpoints.predict` | project (publisher models have no per-model IAM) | `ask` answers through Gemini `generateContent`; extraction with `MEMSTORE_EXTRACT=vertex` | No Gemini answers or extraction |
+| `roles/secretmanager.secretAccessor` | condition: secret id starts with `<secret_prefix>` | Model API keys (`ANTHROPIC_API_KEY`) and the deployment credential, mounted from Secret Manager (`deploy/gcp/trial`) | Engine can't start with those secrets |
+| Workload Identity: `roles/iam.workloadIdentityUser` for `<project>.svc.id.goog[memstore/memstore]` | this account | The engine's pods act as this account on GKE (set with `gke_workload_identity_ready = true` once the cluster exists) | Engine pods have no Google identity |
+
+With `cloud_run = true` also:
+
+| Permissions | Scope | Why | If revoked |
+|---|---|---|---|
+| `<name>_engine_run_self`: `run.services.get`, `run.services.getIamPolicy` | condition: Cloud Run service named `<name>-*` | The engine trusts Cloud Run-verified caller tokens only after reading its own service and its IAM policy (`src/platform.rs`) | The engine refuses every caller |
+| `roles/bigquery.jobUser` | project (jobs are project-level) | `remember_memory` writes the inbox and `ask_memory` calls Gemini through BigQuery | Those MCP tools fail |
+| `roles/bigquery.dataEditor` | the `<name>_api` dataset | Write and read the inbox | Same |
+| `<name>_bq_connection_use`: `bigquery.connections.get`, `.use` | project | Call `_whoami` through the connection at start | The engine can't learn BigQuery's caller id |
+
+The engine also reads group memberships from the Cloud Identity API. That is not an IAM grant: a Workspace
+admin gives the engine's account the **Groups Reader** admin role. Without it, callers get no groups (fewer
+rights, never more).
+
+### Ingest `<name>-ingest@` (Cloud Run only)
+
+| Permissions | Scope | Why | If revoked |
+|---|---|---|---|
+| `<name>_engine_objects` | the memory bucket | Stage a batch under `_corpora/` and remove it after the load (`deploy/gcp/ingest.sh`) | No scheduled ingest |
+| `roles/bigquery.jobUser` | project | The extraction queries | Same |
+| `roles/bigquery.dataEditor` | the `<name>_api` dataset | Read and mark the inbox | Same |
+| `<name>_bq_connection_use` | project | `AI.GENERATE` through the connection | Same |
+| `<name>_ingest_run_jobs`: `run.jobs.get`, `.run`, `.runWithOverrides`, `run.executions.get`, `run.operations.get` | condition: Cloud Run job named `<name>-*` | Run the load job with per-batch arguments and wait for it; be started by Cloud Scheduler | Same |
+
+### BigQuery connection's service account (Cloud Run only)
+
+Exists only after the vendor creates the connection. Pass it as `bigquery_connection_service_account` and apply
+again.
+
+| Permissions | Scope | Why | If revoked |
+|---|---|---|---|
+| `<name>_model_predict` | project | `AI.GENERATE` in `ask()` and ingest | No Gemini in SQL |
+| `roles/run.invoker` | condition: Cloud Run service named `<name>-*` | The `search`, `episode` and `_whoami` remote functions call the engine | The SQL surface fails |
+
+### Agent `<name>-agent@` (GKE)
+
+**No role in the customer's project.** The agent only calls out (`GET /v1/desired`, `/v1/actions` on the control
+plane) and reads image signatures. Its Kubernetes rights are its own Role: `get` and `patch` on the engine's one
+Deployment, further limited by the ValidatingAdmissionPolicy in [`deploy/agent/k8s/agent.yaml`](../deploy/agent/k8s/agent.yaml).
+That policy is cluster-scoped and GKE IAM has no permission for admission policies, so a cluster admin of the
+customer applies it, and the vendor's identity can't change or remove it.
+
+Workload Identity binds it to `memstore/memstore-agent` (with `gke_workload_identity_ready = true`).
+
+### Nodes `<name>-nodes@` (GKE)
+
+| Permissions | Scope | Why | If revoked |
+|---|---|---|---|
+| `roles/container.defaultNodeServiceAccount` | project | Node logging, monitoring and autoscaler metrics. Replaces the Compute Engine default account, which holds Editor | Nodes stop reporting; GKE warns |
+
+### Granted on the vendor's side
+
+The engine image and its cosign signatures are in the vendor's Artifact Registry. The vendor grants
+`roles/artifactregistry.reader` on those repositories to the customer's `agent_service_account` (to read
+signatures, `deploy/agent/README.md`) and `nodes_service_account` (to pull the image). Nothing in the customer's
+project is needed for this.
+
+## AWS
+
+Names are `<name>-…`; the install's tag is `memstore-install = <name>` (`var.tag_key`). ARNs below drop the
+`arn:aws:<service>:<region>:<account>:` prefix.
+
+### Vendor management role `<name>-vendor`
+
+Trust: `sts:AssumeRole` by `var.vendor_principal_arn` (one role in the vendor's account), only with
+`sts:ExternalId` equal to the id the vendor issued this customer. Sessions last at most 1 hour.
+
+**Policy `<name>-vendor-network`, BYOC.**
+
+| Actions | Resource | Condition | Why | If revoked |
+|---|---|---|---|---|
+| `ec2:DescribeAccountAttributes`, `DescribeAddresses`, `DescribeAddressesAttribute`, `DescribeAvailabilityZones`, `DescribeInternetGateways`, `DescribeNatGateways`, `DescribeNetworkAcls`, `DescribeNetworkInterfaces`, `DescribeRouteTables`, `DescribeSecurityGroupRules`, `DescribeSecurityGroups`, `DescribeSubnets`, `DescribeTags`, `DescribeVpcAttribute`, `DescribeVpcs` | `*` | none | Terraform reads what it created. EC2 Describe calls have no resource type (`DescribeVpcAttribute` has one, but is read-only metadata) | Plans fail |
+| `ec2:CreateVpc` | `vpc/*` | request carries the install's tag | The install's VPC | No network |
+| `ec2:CreateSubnet` | `subnet/*`; `vpc/*` | tag in the request; the VPC carries the tag | Private subnets for nodes, public ones for NAT | Same |
+| `ec2:CreateInternetGateway` | `internet-gateway/*` | tag in the request | Egress for the NAT gateway | Same |
+| `ec2:AllocateAddress` | `elastic-ip/*` | tag in the request | The NAT gateway's address | Same |
+| `ec2:CreateNatGateway` | `natgateway/*`; `subnet/*`, `elastic-ip/*`, `vpc/*` | tag in the request; the subnet, address and VPC carry it | Egress for private nodes (control plane, registry) | Same |
+| `ec2:CreateRouteTable` | `route-table/*`; `vpc/*` | tag in the request; the VPC carries it | Routes for the subnets | Same |
+| `ec2:CreateSecurityGroup` | `security-group/*`; `vpc/*` | tag in the request; the VPC carries it | Node and endpoint security groups | Same |
+| `ec2:AssociateRouteTable`, `AttachInternetGateway`, `AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress`, `CreateRoute`, `DeleteInternetGateway`, `DeleteNatGateway`, `DeleteRoute`, `DeleteRouteTable`, `DeleteSecurityGroup`, `DeleteSubnet`, `DeleteVpc`, `DetachInternetGateway`, `DisassociateRouteTable`, `ModifySubnetAttribute`, `ModifyVpcAttribute`, `ReleaseAddress`, `RevokeSecurityGroupEgress`, `RevokeSecurityGroupIngress` | `vpc/*`, `subnet/*`, `internet-gateway/*`, `elastic-ip/*`, `natgateway/*`, `route-table/*`, `security-group/*` | the resource carries the install's tag | Wire up, change and remove only what it created | Network can't be changed or torn down |
+| `ec2:AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress` | `security-group-rule/*` | none (the group itself must be tagged, above) | A rule is a new resource with no tag of its own | Rules can't be added |
+| `ec2:CreateTags` | the seven types above | `ec2:CreateAction` is one of the creates above | Tag on create, so the creates can carry the tag. Never an existing resource | Creates fail |
+
+**Policy `<name>-vendor-network`, BYOVPC.** The Describe statement above, and only:
+
+| Actions | Resource | Condition | Why | If revoked |
+|---|---|---|---|---|
+| `ec2:CreateSecurityGroup` | `security-group/*`; `vpc/<var.vpc_id>` | tag in the request | Security groups for nodes and endpoints, in the customer's VPC only | Install fails |
+| `ec2:AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress`, `DeleteSecurityGroup`, `RevokeSecurityGroupEgress`, `RevokeSecurityGroupIngress` | `security-group/*` | the group carries the tag | Manage only its own groups | Groups can't be changed |
+| `ec2:AuthorizeSecurityGroupEgress`, `AuthorizeSecurityGroupIngress` | `security-group-rule/*` | none | As above | As above |
+| `ec2:CreateTags` | `security-group/*` | `ec2:CreateAction = CreateSecurityGroup` | Tag on create | Creates fail |
+
+No VPC, subnet, route, gateway or address action. `eks:CreateCluster` and `eks:CreateNodegroup` take subnet ids
+that IAM can't restrict (EKS has no subnet condition key), so the subnets are a contract, not an enforcement:
+`subnet_ids` is an output for the vendor, and a cluster in another subnet would show in CloudTrail
+(`CreateCluster` request parameters).
+
+**Policy `<name>-vendor-eks`.**
+
+| Actions | Resource | Condition | Why | If revoked |
+|---|---|---|---|---|
+| `eks:CreateCluster` | `*` (the action has no resource type) | request carries the install's tag; with `allow_public_cluster_endpoint = false`, `eks:endpointPublicAccess = false` | The cluster, named `<name>` | No cluster |
+| `eks:CreateAddon`, `CreateNodegroup`, `CreatePodIdentityAssociation`, `DeleteCluster`, `DescribeCluster`, `DescribeUpdate`, `ListAddons`, `ListNodegroups`, `ListPodIdentityAssociations`, `TagResource`, `UpdateClusterVersion` | `cluster/<name>` | the cluster carries the tag | Node group, the Pod Identity add-on, associations for the engine and agent; Kubernetes upgrades; uninstall | No node group, no pod credentials, no upgrades |
+| `eks:UpdateClusterConfig` | `cluster/<name>` | tagged; and `eks:endpointPublicAccess = false` when public endpoints are not allowed | Logging, endpoint access | Config can't be changed |
+| `eks:DeleteAddon`, `DeleteNodegroup`, `DeletePodIdentityAssociation`, `DescribeAddon`, `DescribeNodegroup`, `DescribePodIdentityAssociation`, `DescribeUpdate`, `UpdateAddon`, `UpdateNodegroupConfig`, `UpdateNodegroupVersion` | `addon/<name>/*`, `nodegroup/<name>/*`, `podidentityassociation/<name>/*` | none (only the install's cluster) | Day-2 changes to the cluster's parts | Same |
+| `eks:DescribeAddonVersions` | `*` (no resource type) | none | Pick add-on versions | Add-on upgrades fail |
+| `iam:PassRole` | `role/<name>-cluster` | `iam:PassedToService = eks.amazonaws.com` | The control plane's role | No cluster |
+| `iam:PassRole` | `role/<name>-nodes` | `iam:PassedToService` is `eks.amazonaws.com` or `ec2.amazonaws.com` | The node group's role | No nodes |
+| `iam:PassRole` | `role/<name>-engine`, `role/<name>-agent` | `iam:PassedToService = pods.eks.amazonaws.com` | Pod Identity associations | Pods have no AWS credentials |
+| `iam:GetRole` | the four roles above | none | Terraform reads the roles it passes | Plans fail |
+| `iam:CreateServiceLinkedRole` | `role/aws-service-role/*` | `iam:AWSServiceName` is `eks.amazonaws.com` or `eks-nodegroup.amazonaws.com` | EKS's service-linked roles, the first time in an account | First cluster in an account fails |
+| `kms:CreateGrant`, `kms:DescribeKey` (only with `cluster_kms_key_arn`) | that key | `kms:GrantIsForAWSResource = true` | EKS envelope encryption of Kubernetes Secrets with the customer's key | Cluster can't use the key |
+
+No `eks:CreateAccessEntry` or `eks:AssociateAccessPolicy`: the vendor can't grant anyone Kubernetes access. Its
+own comes from EKS's creator entry (see [Revoking access](#revoking-access)).
+
+**Policy `<name>-vendor-ops`.**
+
+| Actions | Resource | Condition | Why | If revoked |
+|---|---|---|---|---|
+| `secretsmanager:CreateSecret`, `TagResource` | `secret:<secret_prefix>*` | request carries the install's tag | The deployment credential | Credential can't be stored |
+| `secretsmanager:DescribeSecret`, `PutSecretValue` | `secret:<secret_prefix>*` | the secret carries the tag | Rotate the credential. No `GetSecretValue`, no delete | Rotation fails |
+| `logs:CreateLogGroup`, `ListTagsForResource`, `PutRetentionPolicy`, `TagResource` | `log-group:/aws/eks/<name>/*` | none | The control plane's log group, with retention | No control-plane logs |
+| `logs:DescribeLogGroups` | `*` (no resource type) | none | Terraform reads the log group | Plans fail |
+
+### Engine role `<name>-engine`
+
+Trust: EKS Pod Identity (`pods.eks.amazonaws.com`) from this account, and `sts:TagSession` only when the session
+tags say cluster `<name>`, namespace `memstore`, service account `memstore`. Another pod, or another cluster,
+can't assume it even if an association names it.
+
+| Actions | Resource | Condition | Why | If revoked |
+|---|---|---|---|---|
+| `s3:ListBucket` | the memory bucket | none | List table and index files | The engine can't read memory |
+| `s3:AbortMultipartUpload`, `DeleteObject`, `GetObject`, `PutObject` | the memory bucket's objects | none | Iceberg data and metadata, episode bodies, the Lance index | Same |
+| `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (PLAN_AWS.md, A0); `UpdateTable` is the commit | No commits |
+| `secretsmanager:DescribeSecret`, `GetSecretValue` | `secret:<secret_prefix>*` | none | The deployment credential and model API keys | Engine can't start with them |
+| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | `bedrock_model_arns` (none by default) | none | Extraction and answers on Bedrock with the role's own credentials (PLAN_AWS.md, A3) | No Bedrock calls |
+| `kms:Decrypt`, `GenerateDataKey` (only with `kms_key_arn`) | that key | `kms:ViaService = s3.<region>.amazonaws.com` | SSE-KMS on the bucket | The engine can't read or write memory |
+
+The bucket's policy also denies every S3 action over plain HTTP (`Deny`, `s3:*`, `aws:SecureTransport = false`).
+
+### Agent role `<name>-agent`
+
+Same trust, for the service account `memstore-agent`. With `image_repository_arns` (the vendor's ECR
+repositories), it may pull image signatures:
+
+| Actions | Resource | Why | If revoked |
+|---|---|---|---|
+| `ecr:GetAuthorizationToken` | `*` (no resource type) | The registry login token | The agent can't verify images, so it applies no upgrade |
+| `ecr:BatchCheckLayerAvailability`, `BatchGetImage`, `GetDownloadUrlForLayer` | those repositories | Read the `.sig` manifests and layers | Same |
+
+Without ECR it holds nothing. Its Kubernetes rights are its Role and the ValidatingAdmissionPolicy, as on GKE.
+
+### Cluster and node roles
+
+| Role | Policies (AWS managed) | Why |
+|---|---|---|
+| `<name>-cluster` (trusts `eks.amazonaws.com`) | `AmazonEKSClusterPolicy` | The EKS control plane's documented minimum |
+| `<name>-nodes` (trusts `ec2.amazonaws.com`) | `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryPullOnly` | Join the cluster, assign pod IPs, pull images. The registry policy is account-wide by design; cross-account pulls also need the vendor's repository policy |
+
+## Wildcards and `Resource "*"`
+
+No action is a wildcard. `Resource "*"` is used only for:
+
+- the EC2 `Describe*` calls listed above (read-only; no resource type);
+- `eks:CreateCluster` (no resource type; tag condition), `eks:DescribeAddonVersions`, `logs:DescribeLogGroups`,
+  `ecr:GetAuthorizationToken` (no resource type);
+- the bucket policy's `Deny` of `s3:*` without TLS, which only takes rights away.
+
+The offline tests in `deploy/iam/*/*/tests` fail if a vendor policy gains a wildcard action, a `Resource "*"` on
+any other action, a data-access or IAM-admin action, or untagged `ec2:CreateTags`; on GCP, if a vendor role gains
+`setIamPolicy`, object access outside `_bin/`, a secret read, table data, or (BYOVPC) a network permission.
+
+## Not verified
+
+The modules pass `terraform validate` and offline plan tests, and every AWS action and GCP permission name was
+checked against AWS's service reference and `gcloud iam list-testable-permissions`
+(`deploy/iam/check_permissions.py`). None of it has been applied: an install in a scratch project and a scratch
+account, driven by the vendor role, is what will show any permission that is missing. The likeliest gaps:
+
+- **GCP IAM conditions on Cloud Run and Secret Manager creates.** The guard (`resource.type != … ||`) lets a
+  project-level create through and narrows the rest by name; whether Cloud Run populates `resource.type` and
+  `resource.name` for `getIamPolicy` and `run.jobs.run` checks is unconfirmed. If it doesn't, those grants apply
+  project-wide rather than failing.
+- **BigLake.** Whether the Iceberg REST catalog needs a permission outside `<name>_engine_catalog` (it is
+  `roles/biglake.editor` minus catalog admin, which the existing modules use).
+- **GKE in BYOVPC** may also want `compute.networks.use` on the customer's network when creating the cluster.
+- **Disabling a GCP service account** to cut off access tokens already minted: expected, not confirmed or timed here.
+- **AWS Pod Identity trust** with session-tag conditions on `sts:TagSession`; **EKS tag-on-create** for node
+  groups and add-ons may also want `eks:TagResource` on those resources.
+- **The AWS engine adapter isn't built** (PLAN_AWS.md A0–A1). The engine role is what that plan needs; its Glue
+  namespaces must use `glue_database_prefix`, and today's Bedrock path authenticates with an API key
+  (`AWS_BEARER_TOKEN_BEDROCK`), not the role. The agent can't yet authenticate to ECR (`gcp-metadata`,
+  `anonymous` and `none` only).
+- **Not covered:** a load balancer in front of the engine (GCP Ingress, AWS ALB from PLAN_AWS.md A2), ECS
+  instead of EKS, and `deploy/gcp/terraform` run as the vendor role: that module creates its own bucket and
+  dataset, which this role does not allow; pointed at the customer's bucket and dataset it would need only what
+  is above.
