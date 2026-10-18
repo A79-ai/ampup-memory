@@ -13,6 +13,9 @@
 //! container, and an action is one of six kinds with typed arguments. What it reports back is a phase or
 //! an outcome, a code and counts from closed sets, never text.
 //!
+//! A third signed answer, `GET /v1/support`, carries a break-glass support session: read-only diagnostics
+//! from a fixed list, run against the engine's health, telemetry and metrics endpoints only ([`support`]).
+//!
 //! Nor does the control plane's signature alone let an image run: before the agent sets
 //! `<repository>:<tag>@<digest>`, that digest must carry a cosign signature by a key pinned in the agent
 //! ([`crate::cosign`]), so a control plane that is compromised can't run an image we didn't build.
@@ -34,17 +37,21 @@ use crate::cosign::{self, Refusal, Registry, RegistryAuth};
 use crate::deployment::{self, Credential};
 use crate::telemetry::{DeploymentId, Outbox};
 
+pub mod support;
+
 /// How far a signed payload's `issued_at` may be from our clock, either way.
 pub const MAX_SKEW_SECS: i64 = 600;
 /// Actions remembered as done (the oldest are forgotten first): far more than the control plane keeps
 /// waiting at once.
 pub const DONE_MAX: usize = 256;
 
-/// What a signed payload is: the two the control plane signs.
+/// What a signed payload is: the three the control plane signs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Desired,
     Actions,
+    /// `GET /v1/support`: the break-glass support session open, if any ([`support`]).
+    Support,
 }
 
 impl Kind {
@@ -52,6 +59,7 @@ impl Kind {
         match self {
             Kind::Desired => "desired",
             Kind::Actions => "actions",
+            Kind::Support => "support",
         }
     }
 }
@@ -468,6 +476,9 @@ pub struct AgentState {
     pub control_plane_key: Option<String>,
     #[serde(default)]
     pub actions: Vec<Done>,
+    /// The support session seen open, and the diagnostics run in support sessions.
+    #[serde(default)]
+    pub support: support::SupportState,
 }
 
 impl AgentState {
@@ -540,6 +551,12 @@ pub trait Target: Send + Sync {
     async fn rollout(&self) -> Result<Rollout>;
     /// Replace every replica, keeping the template.
     async fn restart(&self) -> Result<()>;
+    /// The engine container's variables: each name with its literal value (none: set from a Secret, a
+    /// ConfigMap or a field). Read for the support `config` diagnostic, which shows a value only for a
+    /// fixed set of names ([`support`]).
+    async fn env(&self) -> Result<Vec<(String, Option<String>)>> {
+        anyhow::bail!("this target doesn't read the engine's variables")
+    }
 }
 
 /// A Kubernetes Deployment's one container, through the API server with the agent's service account.
@@ -739,6 +756,25 @@ impl Target for Kubernetes {
         })
     }
 
+    async fn env(&self) -> Result<Vec<(String, Option<String>)>> {
+        let d = self.get().await?;
+        let c = d["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["name"] == self.container.as_str())
+            .with_context(|| format!("no container {} in the Deployment", self.container))?;
+        Ok(c["env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let n = e["name"].as_str()?.to_string();
+                Some((n, e["value"].as_str().map(String::from)))
+            })
+            .collect())
+    }
+
     async fn restart(&self) -> Result<()> {
         // What `kubectl rollout restart` does.
         self.patch(json!({"spec": {"template": {"metadata": {"annotations": {
@@ -823,6 +859,15 @@ pub struct Config {
     /// (`COSIGN_REPOSITORY` when signing; `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` here). Default: the image
     /// repository.
     pub signature_repository: Option<String>,
+    /// The engine, for support diagnostics (`MEMSTORE_AGENT_ENGINE_URL`). Default: the origin of
+    /// [`Config::health_url`].
+    pub engine_url: Option<String>,
+    /// The operator's admin key for the engine (`MEMSTORE_AGENT_ADMIN_KEY_FILE`): support diagnostics read
+    /// `/telemetry` and `/metrics` with it, and support events are written to the engine's audit with it.
+    /// Without it, [`Config::health_token`] is used for the reads, and no audit is written.
+    pub admin_key: Option<String>,
+    /// How often the support session is looked at while one is open (5 s); otherwise every round.
+    pub support_poll: Duration,
 }
 
 impl Config {
@@ -991,15 +1036,28 @@ impl Agent {
         &self.state
     }
 
-    /// Poll for good: a round every `poll`, give or take a fifth, so a fleet doesn't call in step.
+    /// Poll for good: a round every `poll`, give or take a fifth, so a fleet doesn't call in step. While a
+    /// support session is open, the session alone is looked at every `support_poll` in between.
     pub async fn run(mut self) -> Result<()> {
         use rand::Rng;
+        let mut next = tokio::time::Instant::now();
         loop {
-            if let Err(e) = self.tick().await {
-                eprintln!("agent: {e:#}");
+            if tokio::time::Instant::now() >= next {
+                if let Err(e) = self.tick().await {
+                    eprintln!("agent: {e:#}");
+                }
+                let f = rand::thread_rng().gen_range(0.8..1.2);
+                next = tokio::time::Instant::now() + self.cfg.poll.mul_f64(f);
+            } else if let Err(e) = self.support_round().await {
+                eprintln!("agent: support: {e:#}");
             }
-            let f = rand::thread_rng().gen_range(0.8..1.2);
-            tokio::time::sleep(self.cfg.poll.mul_f64(f)).await;
+            let wait = next.saturating_duration_since(tokio::time::Instant::now());
+            let wait = if self.state.support.session.is_some() {
+                wait.min(self.cfg.support_poll)
+            } else {
+                wait
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -1030,6 +1088,9 @@ impl Agent {
             && let Err(e) = self.actions(&cred).await
         {
             eprintln!("agent: actions: {e:#}");
+        }
+        if let Err(e) = self.support(&cred).await {
+            eprintln!("agent: support: {e:#}");
         }
         Ok(())
     }

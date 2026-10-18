@@ -2928,7 +2928,9 @@ async fn handle(
                         Some(r) => {
                             let why = if via.key.is_some() || via.file_key.is_some() {
                                 audit::Reason::ServiceKeyAdmin
-                            } else if req["op"] == "audit" && req["operator"] == true {
+                            } else if (req["op"] == "audit" && req["operator"] == true)
+                                || req["op"] == "support_event"
+                            {
                                 audit::Reason::OperatorOnly
                             } else if req["op"] == "audit" {
                                 audit::Reason::AuditDenied
@@ -4312,6 +4314,29 @@ async fn directory_change(
         warnings.extend(more);
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": null, "events": events, "warnings": warnings}));
+    }
+    if req["op"] == "support_event" {
+        // The deployment agent's record of a support session (`crate::agent::support`): appended to the
+        // audit, never changed or read back through this op. The operator's admin key alone (the agent
+        // holds it, `MEMSTORE_AGENT_ADMIN_KEY_FILE`): not a person, not a key of any kind.
+        if !superuser || via.key.is_some() || via.file_key.is_some() || via.person {
+            return Err(Refused(format!(
+                "{} may not write support events (only the operator's admin key may)",
+                who.user()
+            ))
+            .into());
+        }
+        // A shape outside the closed one is a bad request (400), not a refusal.
+        let e = audit::SupportEvent::from_json(&req["event"])?;
+        if !state.audit.support(&e) {
+            anyhow::bail!("the audit buffer is full");
+        }
+        // Written now, not with the next batch: a support session is rare, and it's what the audit is for.
+        if let Err(err) = state.audit.flush(&store).await {
+            eprintln!("audit: support event not written yet (kept, retried): {err:#}");
+        }
+        eprintln!("audit: support event {}", e.describe());
+        return Ok(json!({"recorded": true}));
     }
     if req["op"] == "audit" {
         // An org's audit: its admins (signed in so they count there) and the operator, no one else. A file
