@@ -31,8 +31,14 @@ const MAX_QUESTION: usize = 4_000;
 const MAX_ANSWER: usize = 20_000;
 /// Most fact ids one answer may cite.
 const MAX_CITED: usize = 100;
-/// Most answers (ratings included) one person may log in a scope in a day.
-const MAX_PER_DAY: usize = 1_000;
+/// Most entries (answers, runs, ratings and rewards) one person may log in a scope in a day:
+/// `MEMSTORE_LOG_PER_DAY`, default 1000.
+fn max_per_day() -> usize {
+    std::env::var("MEMSTORE_LOG_PER_DAY")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1_000)
+}
 
 /// A caller's mistake, said back to them as is.
 #[derive(Debug)]
@@ -83,7 +89,7 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
     let today = store
         .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
         .await?;
-    if today >= MAX_PER_DAY {
+    if today >= max_per_day() {
         return Err(refuse(format!(
             "{} has logged {today} answers in {scope} today, the most a day",
             who.user()
@@ -202,7 +208,7 @@ pub async fn check(store: &Store, scope: &Scope, who: &Principal, args: &Value) 
     checked(store, scope, who, args, None).await.map(|_| ())
 }
 
-/// Refused once `who` has recorded [`MAX_RUNS_PER_DAY`] runs in the scope in the last day. Counted from every
+/// Refused once `who` has recorded [`max_runs_per_day`] runs in the scope in the last day. Counted from every
 /// row ever written, forgotten and erased runs included: forgetting a run must not free its place.
 pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<()> {
     let since = now_micros() - 86_400_000_000;
@@ -224,7 +230,7 @@ pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<(
             }
         }
     }
-    if ids.len() >= MAX_RUNS_PER_DAY {
+    if ids.len() >= max_runs_per_day() {
         return Err(Refused(format!(
             "{} has recorded {} runs in {scope} today, the most a day",
             who.user(),
@@ -235,8 +241,14 @@ pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<(
     Ok(())
 }
 
-/// Most runs one person may record in a scope in a day.
-const MAX_RUNS_PER_DAY: usize = 100;
+/// Most runs one person may record in a scope in a day: `MEMSTORE_RUNS_PER_DAY`, default 100. An agent that
+/// records every run it makes, for advice to learn from (`crate::advice`), needs more.
+fn max_runs_per_day() -> usize {
+    std::env::var("MEMSTORE_RUNS_PER_DAY")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(100)
+}
 
 /// Logs run `id` of `who` (see [`crate::runs`]): the task as the question, the facts it used (checked like an
 /// answer's), and the run's trace episode among its episodes, so forgetting the trace drops the entry too.
@@ -274,7 +286,7 @@ pub async fn reward(
     let today = store
         .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
         .await?;
-    if today >= MAX_PER_DAY {
+    if today >= max_per_day() {
         return Err(refuse(format!(
             "{} has logged {today} entries in {scope} today, the most a day",
             who.user()

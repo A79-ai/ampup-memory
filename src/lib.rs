@@ -3,6 +3,7 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+pub mod advice;
 pub mod agent;
 pub mod aggregate;
 pub mod alerts;

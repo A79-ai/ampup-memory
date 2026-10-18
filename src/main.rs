@@ -222,6 +222,20 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Learn advice from the scope's rewarded runs (`record_run`, `reward_run`): sort them into situations,
+    /// then write a note per situation with enough runs that went wrong, served by `get_advice`
+    Advice {
+        scope: String,
+        /// Who may read the advice, as ACL entries (`*`: everyone in the scope)
+        #[arg(long, value_delimiter = ',', default_value = "*")]
+        acl: Vec<String>,
+        /// Runs that went wrong a situation needs before it gets a note
+        #[arg(long, default_value_t = 2)]
+        min_wrong: usize,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// The answer log: what agents asked this memory and the facts their answers cited (`log_answer`), newest
     /// first, as JSON lines
     QaLog {
@@ -756,6 +770,22 @@ const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with 
 MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-batch, openai, anthropic, bedrock, vertex or cortex)";
 
 /// `memstore qa-log`: the answer log, as JSON lines.
+/// `memstore advice`.
+async fn advice(store: &Store, scope: &str, acl: &[String], min_wrong: usize) -> Result<()> {
+    let cx = memstore::extract::Extractor::advice_from_env()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "no model to learn advice with: set MEMSTORE_ADVICE_MODEL (or OPENROUTER_API_KEY)"
+        )
+    })?;
+    let done = memstore::advice::learn(store, &Scope::parse(scope)?, &cx, acl, min_wrong).await?;
+    let (tin, tout) = cx.usage();
+    println!(
+        "{}",
+        serde_json::json!({"learned": done, "tokens": {"in": tin, "out": tout}})
+    );
+    Ok(())
+}
+
 async fn qa_log(store: &Store, scope: &str, goal: Option<&str>) -> Result<()> {
     for l in memstore::qa_log::list(store, &Scope::parse(scope)?, goal).await? {
         println!("{}", serde_json::to_string(&l)?);
@@ -984,6 +1014,15 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         ) => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return goal(&store, g.clone()).await;
+        }
+        Cmd::Advice {
+            scope,
+            acl,
+            min_wrong,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return advice(&store, scope, acl, *min_wrong).await;
         }
         Cmd::QaLog {
             scope,
@@ -1418,6 +1457,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::QaLog { scope, goal, .. } => qa_log(&store, &scope, goal.as_deref()).await?,
+        Cmd::Advice {
+            scope,
+            acl,
+            min_wrong,
+            ..
+        } => advice(&store, &scope, &acl, min_wrong).await?,
         Cmd::RetractFacts {
             scope,
             fact,

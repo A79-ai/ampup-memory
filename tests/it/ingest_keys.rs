@@ -369,6 +369,15 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
             one("note:crm:1", Some("goals/win-rate/aip/triage"), now),
         ),
         ("the goals root", one("note:crm:1", Some("goals"), now)),
+        ("learned advice", one("advice:learn", None, now)),
+        (
+            "the advice index",
+            one("note:crm:1", Some("advice/index"), now),
+        ),
+        (
+            "an advice note",
+            one("note:crm:1", Some("advice/quotes/approve-a-quote"), now),
+        ),
         (
             "a record a year ahead",
             one("note:crm:1", Some("crm/deal-42"), now + year),

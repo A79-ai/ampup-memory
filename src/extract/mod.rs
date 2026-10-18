@@ -274,6 +274,18 @@ impl Extractor {
         })
     }
 
+    /// The model that learns advice from runs (`crate::advice`): `MEMSTORE_ADVICE` and its `_MODEL`, `_URL`,
+    /// `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to compile's (`MEMSTORE_COMPILE…`), then to the
+    /// extractor's. `MEMSTORE_ADVICE=off` turns learning off.
+    pub fn advice_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars("MEMSTORE_ADVICE", |k| {
+            var(k)
+                .or_else(|| var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_COMPILE", 1)))
+                .or_else(|| var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_EXTRACT", 1)))
+        })
+    }
+
     /// The model `prefix` (`MEMSTORE_EXTRACT`, `MEMSTORE_COMPILE`) and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
     /// and `_KEY_FILE` name. Unset, OpenRouter (Claude Haiku 5.5, or any model `_MODEL` names) when there is
     /// an OpenRouter key; `off`, none.

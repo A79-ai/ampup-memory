@@ -2051,7 +2051,7 @@ async fn ingest_episodes(
         }
         if org_key && reserved_source(source) {
             return Err(bad(format!(
-                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills)",
+                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills, advice)",
                 RESERVED_SOURCES.join(", ")
             )));
         }
@@ -2090,7 +2090,7 @@ async fn ingest_episodes(
         };
         if org_key && ep.document.as_deref().is_some_and(reserved_document) {
             return Err(bad(format!(
-                "episodes[{i}].document: documents under {} are the server's own (goals, their skills)",
+                "episodes[{i}].document: documents under {} are the server's own (goals, their skills, advice)",
                 RESERVED_DOCUMENTS.join(", ")
             )));
         }
@@ -2136,14 +2136,16 @@ async fn ingest_episodes(
 const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
 
 /// Source families the server writes itself and reads back as its own: agents' notes and closures
-/// (`mcp:remember_memory:<author>:...`), goals (`goal:<id>`) and compiled skills (`compile:<goal>`). An org's
+/// (`mcp:remember_memory:<author>:...`), goals (`goal:<id>`), compiled skills (`compile:<goal>`) and learned
+/// advice (`advice:learn`). An org's
 /// key may not ingest under them: with the same body its episode would be the server's (ids hash source and
 /// body, and the newest ACL row wins), and the server would take it for its own. Any `mcp:` source is
 /// refused, not just the tool it names today.
-const RESERVED_SOURCES: [&str; 3] = ["mcp:", "goal:", "compile:"];
+const RESERVED_SOURCES: [&str; 4] = ["mcp:", "goal:", "compile:", "advice:"];
 
-/// Document keys the server writes itself: goals and their compiled skills and AIPs ([`crate::goal::PREFIX`]).
-const RESERVED_DOCUMENTS: [&str; 1] = [crate::goal::PREFIX];
+/// Document keys the server writes itself: goals and their compiled skills and AIPs ([`crate::goal::PREFIX`]),
+/// and learned advice ([`crate::advice::PREFIX`]), which `get_advice` serves as the scope's own.
+const RESERVED_DOCUMENTS: [&str; 2] = [crate::goal::PREFIX, crate::advice::PREFIX];
 
 /// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
 fn reserved_source(source: &str) -> bool {
@@ -2722,6 +2724,13 @@ async fn handle(
             json!({"error": "POST {subject} to /brief"}),
         ));
     }
+    let advice_route = !internal && path == "/advice";
+    if advice_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {question} to /advice"}),
+        ));
+    }
     let runs_route = !internal && (path == "/runs" || path == "/runs/reward");
     if runs_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2792,6 +2801,7 @@ async fn handle(
         && !goals_route
         && !goals_try
         && !brief_route
+        && !advice_route
         && !log_route
         && !feedback_route
         && !runs_route
@@ -3800,6 +3810,33 @@ async fn handle(
             },
         );
     }
+    if advice_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let question = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v["question"].as_str().map(|q| q.trim().to_string()))
+            .filter(|q| !q.is_empty());
+        let Some(question) = question else {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "POST {question} to /advice"}),
+            ));
+        };
+        return Ok(match advice(&session, &store, &who, &question).await {
+            Ok(found) => reply(StatusCode::OK, crate::advice::served(found)),
+            Err(e) => match e.downcast_ref::<ToolError>() {
+                Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
+                None => {
+                    eprintln!("advice failed: {e:#}");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "advice failed"}),
+                    )
+                }
+            },
+        });
+    }
     if brief_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -4552,6 +4589,40 @@ async fn directory_change(
         warnings.extend(more);
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
+    }
+    if req["op"] == "learn_advice" {
+        // Learning reads every rewarded run in the scope, traces kept to their recorders included, so only the
+        // org's admins (or the operator) start it. It runs on: the reply says it started.
+        let org = req["org"].as_str().unwrap_or_default();
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not learn advice in org {org} (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str() {
+            Some(t) => Scope::team(org, t)?,
+            None => Scope::org(org)?,
+        };
+        let acl: Vec<String> = match &req["acl"] {
+            Value::Null => vec!["*".into()],
+            v => serde_json::from_value(v.clone())
+                .map_err(|_| Refused("acl is a list of ACL entries, such as group:sales".into()))?,
+        };
+        let min_wrong = req["min_wrong"].as_u64().unwrap_or(2) as usize;
+        let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
+            return Err(Refused("this server has no model to learn advice with".into()).into());
+        };
+        let s = scope.clone();
+        tokio::spawn(async move {
+            match crate::advice::learn(&store, &s, &cx, &acl, min_wrong).await {
+                Ok(done) => eprintln!("advice {s:?}: {}", json!(done)),
+                Err(e) => eprintln!("advice {s:?}: failed: {e:#}"),
+            }
+        });
+        return Ok(json!({"org": org, "team": req["team"], "learning": true}));
     }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"
@@ -5685,6 +5756,15 @@ async fn mcp(
             {
                 tools.as_array_mut().unwrap().push(skills_tool());
             }
+            // Advice learned from the scope's rewarded runs (`crate::advice`).
+            if may_read
+                && session
+                    .documents(who, crate::advice::PREFIX, None)
+                    .iter()
+                    .any(|k| k == crate::advice::INDEX)
+            {
+                tools.as_array_mut().unwrap().push(advice_tool());
+            }
             // A scope with no active goal lists the tools it always has.
             if may_read {
                 let store = state.store.read().unwrap().clone();
@@ -5916,6 +5996,19 @@ async fn mcp(
                             Some(r) => ToolError(r.to_string()).into(),
                             None => e,
                         })
+                }
+                "get_advice" => {
+                    let question = args["question"].as_str().unwrap_or_default().trim();
+                    if question.is_empty() {
+                        Err(ToolError("question is required".into()).into())
+                    } else {
+                        advice(session, &store, who, question)
+                            .await
+                            .map(|found| match found {
+                                Some((k, note)) => format!("Situation: `{k}`\n\n{note}"),
+                                None => "No advice for this kind of question.".into(),
+                            })
+                    }
                 }
                 "get_brief" => {
                     let subject = args["subject"].as_str().unwrap_or_default();
@@ -6240,6 +6333,33 @@ async fn skills_text(
         "no skills compiled yet".into()
     } else {
         out.join("\n")
+    })
+}
+
+/// The advice for `question` (`crate::advice::get`), routed by the extraction model.
+async fn advice(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    question: &str,
+) -> Result<Option<(String, String)>> {
+    let Some(router) = crate::extract::Extractor::from_env()? else {
+        return Err(ToolError("advice is routed by a model: this server has none".into()).into());
+    };
+    crate::advice::get(session, store, who, &router, question).await
+}
+
+/// The `get_advice` tool, offered when the scope has advice the caller may read.
+fn advice_tool() -> Value {
+    json!({
+        "name": "get_advice",
+        "description": "Advice learned from this organization's past runs and how they turned out: for the kind of \
+            task this question is, the steps that got the right outcome and the pitfalls of the runs that didn't. \
+            Call it once, before you start, with the question (and any policy or instructions that came with it); \
+            follow the advice unless the data contradicts it. It may say it has none: then carry on as usual.",
+        "inputSchema": {"type": "object", "required": ["question"], "properties": {
+            "question": {"type": "string", "description": "The task or question, with what came with it"},
+        }},
     })
 }
 

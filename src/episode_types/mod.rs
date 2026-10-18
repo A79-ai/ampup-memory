@@ -209,10 +209,10 @@ pub fn of(ep: &Episode) -> Option<&'static dyn EpisodeType> {
     claimed(ep).or_else(|| (!engine_source(&ep.source)).then_some(&doc::Doc as &dyn EpisodeType))
 }
 
-/// Sources the engine writes itself, never a caller: goals (`goal:`) and what is compiled for them
-/// (`compile:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
+/// Sources the engine writes itself, never a caller: goals (`goal:`), what is compiled for them
+/// (`compile:`) and advice learned from runs (`advice:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
 /// facts from them.
-pub const ENGINE_SOURCES: [&str; 2] = ["goal:", "compile:"];
+pub const ENGINE_SOURCES: [&str; 3] = ["goal:", "compile:", "advice:"];
 
 /// Whether `source` is one the engine writes itself ([`ENGINE_SOURCES`]).
 pub fn engine_source(source: &str) -> bool {
