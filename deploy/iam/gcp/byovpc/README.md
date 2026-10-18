@@ -13,7 +13,8 @@ terraform apply \
   -var bucket=acme-memstore-memory \
   -var vendor_principal=serviceAccount:deployer@<vendor project>.iam.gserviceaccount.com \
   -var network_project=acme-network-host \
-  -var subnetwork=memstore-nodes
+  -var subnetwork=memstore-nodes \
+  -var dedicated_project=true
 terraform output vendor_service_account   # send to the vendor, with the subnet's name and its secondary ranges
 ```
 
@@ -21,6 +22,11 @@ For GKE the subnet needs secondary ranges for pods and services, and Cloud NAT (
 nodes reach the control plane and the vendor's registry. With a Shared VPC (`network_project` is another
 project), the module also grants Google's GKE, Cloud Run and Google APIs service agents what Shared VPC needs on
 the subnet and host project; you need permission to set IAM there.
+
+The service project must be memstore's alone (`dedicated_project = true`; the network can stay in a shared host
+project): Workload Identity trusts the engine's Kubernetes service account in every GKE cluster of the service
+project. See [`../byoc`](../byoc/README.md) and
+[docs/privileges.md](../../../../docs/privileges.md#workload-identity-and-the-dedicated-project).
 
 After the cluster exists, `terraform apply ... -var gke_workload_identity_ready=true`. Other variables are as in
 [`../byoc`](../byoc/README.md).

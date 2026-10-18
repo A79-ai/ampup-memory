@@ -6,6 +6,19 @@ data "google_project" "this" {
   project_id = var.project
 }
 
+# Workload Identity names the project's one identity pool: a pod running as memstore/memstore in ANY GKE cluster of
+# this project would be the engine. GKE has no binding that names one cluster and one service account, and Cloud
+# Run grants can't be narrowed by name, so the project must be memstore's alone (docs/privileges.md).
+resource "terraform_data" "dedicated_project" {
+  count = var.gke || var.cloud_run ? 1 : 0
+  lifecycle {
+    precondition {
+      condition     = var.dedicated_project
+      error_message = "memstore needs a project of its own. On GKE, Workload Identity would trust the engine's Kubernetes service account in every cluster of ${var.project}; on Cloud Run, the vendor's role covers every Cloud Run service in it. Use a dedicated project (or make sure no one else can create GKE clusters or Cloud Run services in it) and set dedicated_project = true."
+    }
+  }
+}
+
 # The customer enables the APIs, so the vendor needs no serviceusage permission. Never disabled on destroy.
 resource "google_project_service" "apis" {
   for_each = toset(concat(
@@ -34,9 +47,10 @@ module "runtime" {
   engine_k8s_service_account          = var.engine_k8s_service_account
   agent_k8s_service_account           = var.agent_k8s_service_account
   gke_workload_identity_ready         = var.gke_workload_identity_ready
+  cloud_run_deployed                  = var.cloud_run_deployed
   bigquery_connection_service_account = var.bigquery_connection_service_account
 
-  depends_on = [google_project_service.apis]
+  depends_on = [google_project_service.apis, terraform_data.dedicated_project]
 }
 
 module "vendor" {

@@ -10,11 +10,18 @@ terraform init
 terraform apply \
   -var project=acme-memstore \
   -var bucket=acme-memstore-memory \
-  -var vendor_principal=serviceAccount:deployer@<vendor project>.iam.gserviceaccount.com
+  -var vendor_principal=serviceAccount:deployer@<vendor project>.iam.gserviceaccount.com \
+  -var dedicated_project=true
 terraform output vendor_service_account   # send to the vendor
 terraform output agent_service_account    # the vendor lets it read image signatures
 terraform output nodes_service_account    # the vendor lets it pull the engine image
 ```
+
+**Use a project for memstore alone.** Workload Identity trusts the engine's Kubernetes service account
+(`memstore/memstore`) in every GKE cluster of the project, so anyone who can create a cluster there could run a pod
+as the engine. The module refuses to plan until you set `dedicated_project = true`, confirming no one else can
+create GKE clusters or Cloud Run services in the project. The vendor itself can create only the cluster named
+`<name>`. See [Workload Identity and the dedicated project](../../../../docs/privileges.md#workload-identity-and-the-dedicated-project).
 
 Once the vendor has created the GKE cluster, bind the engine and agent pods to their accounts (Workload Identity
 names the cluster's identity pool, which exists only then):
@@ -24,15 +31,20 @@ terraform apply ... -var gke_workload_identity_ready=true
 ```
 
 For the Cloud Run engine with the BigQuery surface and scheduled ingest (what `deploy/gcp/terraform` builds), add
-`-var cloud_run=true` (and `-var gke=false` if there is no cluster). After the vendor creates the BigQuery
-connection, apply again with `-var bigquery_connection_service_account=<its service account>`.
+`-var cloud_run=true` (and `-var gke=false` if there is no cluster). Cloud Run has no IAM conditions, so its
+grants are made on the engine service and the load and ingest jobs themselves: once the vendor has created them
+(`<name>-engine`, `<name>-load`, `<name>-ingest`) and the BigQuery connection, apply again with
+`-var cloud_run_deployed=true -var bigquery_connection_service_account=<the connection's service account>`. Until
+then the engine refuses callers.
 
 | Variable | Default | |
 |---|---|---|
 | `project`, `bucket`, `vendor_principal` | required | `vendor_principal` is an IAM member: `serviceAccount:…`, `principal://…` or `principalSet://…` (Workload Identity Federation) |
 | `region` | `us-central1` | |
 | `name` | `memstore` | Prefix of every resource; grants are narrowed to it |
+| `dedicated_project` | `false` | Must be `true`: the project is memstore's alone |
 | `vendor_access_enabled` | `true` | `false` revokes the vendor's access |
+| `gke_workload_identity_ready`, `cloud_run_deployed` | `false` | Second apply, once the cluster or the Cloud Run resources exist |
 | `gke`, `cloud_run` | `true`, `false` | Which runtime to grant for |
 | `secret_prefix` | `memstore-` | Secrets the engine reads and the vendor writes |
 | `bucket_versioning` | `true` | |

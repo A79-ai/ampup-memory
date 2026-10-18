@@ -60,11 +60,15 @@ def check_gcp(project):
     for path, s in strings("gcp"):
         if re.fullmatch(r"[a-z]+\.[a-zA-Z]+\.[a-zA-Z]+", s) and not s.endswith((".com", ".goog")):
             perms.setdefault(s, path)
-    out = subprocess.run(
+    run = subprocess.run(
         ["gcloud", "iam", "list-testable-permissions",
          f"//cloudresourcemanager.googleapis.com/projects/{project}", "--format=json"],
-        check=True, capture_output=True, text=True,
-    ).stdout
+        capture_output=True, text=True,
+    )
+    if run.returncode != 0:
+        return [f"gcp: gcloud iam list-testable-permissions failed (log in with gcloud auth login?): "
+                f"{run.stderr.strip().splitlines()[0] if run.stderr.strip() else run.returncode}"]
+    out = run.stdout
     support = {p["name"]: p.get("customRolesSupportLevel", "SUPPORTED") for p in json.loads(out)}
     bad = []
     for perm, path in sorted(perms.items()):

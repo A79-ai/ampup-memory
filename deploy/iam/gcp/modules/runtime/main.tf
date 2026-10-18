@@ -8,12 +8,17 @@
 locals {
   id     = replace(var.name, "-", "_")
   labels = { "memstore-install" = var.name }
-  # Workload Identity principal of a Kubernetes service account in this project's GKE clusters.
+  # Workload Identity principal of a Kubernetes service account in this project's GKE clusters. It names the
+  # project's one identity pool, so the same namespace and service account in ANY cluster of the project match:
+  # that is why the GKE variants require a dedicated project (var.dedicated_project in ../../byoc, ../../byovpc).
   wi = "serviceAccount:${var.project}.svc.id.goog"
-  # Cloud Run resources named <name>-* only. A service whose IAM requests carry no resource type is not narrowed
-  # (the guard keeps a grant from failing closed where conditions aren't evaluated); see docs/privileges.md.
-  run_service_condition = "resource.type != \"run.googleapis.com/Service\" || resource.name.extract(\"/services/{s}\").startsWith(\"${var.name}-\")"
-  run_job_condition     = "resource.type != \"run.googleapis.com/Job\" || resource.name.extract(\"/jobs/{j}\").startsWith(\"${var.name}-\")"
+  # Cloud Run supports no resource attributes in IAM conditions, so every Cloud Run grant is made on the service or
+  # job itself, once the vendor has created it (var.cloud_run_deployed). These are the names deploy/gcp/terraform
+  # gives them.
+  engine_service = "${var.name}-engine"
+  load_job       = "${var.name}-load"
+  ingest_job     = "${var.name}-ingest"
+  run_bound      = var.cloud_run && var.cloud_run_deployed
 }
 
 # --- data stores (customer-owned) -------------------------------------------------------------------------------
@@ -130,10 +135,18 @@ resource "google_project_iam_custom_role" "run_jobs" {
   project     = var.project
   role_id     = "${local.id}_ingest_run_jobs"
   title       = "memstore ingest: run its Cloud Run jobs"
-  description = "Run the load job with per-batch arguments, and be run by Cloud Scheduler."
-  permissions = [
-    "run.executions.get", "run.jobs.get", "run.jobs.run", "run.jobs.runWithOverrides", "run.operations.get",
-  ]
+  description = "Run the load job with per-batch arguments and wait for it. Granted on that job only."
+  permissions = ["run.executions.get", "run.jobs.get", "run.jobs.run", "run.jobs.runWithOverrides"]
+}
+
+# Waiting on `gcloud run jobs execute --wait`: operation status. Cloud Run operations can't be bound per resource.
+resource "google_project_iam_custom_role" "run_operations" {
+  count       = var.cloud_run ? 1 : 0
+  project     = var.project
+  role_id     = "${local.id}_run_operations"
+  title       = "memstore ingest: read Cloud Run operation status"
+  description = "run.operations.get only: the status of a long-running Cloud Run call it made."
+  permissions = ["run.operations.get"]
 }
 
 # --- engine -----------------------------------------------------------------------------------------------------
@@ -167,15 +180,13 @@ resource "google_project_iam_member" "engine_secrets" {
   }
 }
 
-resource "google_project_iam_member" "engine_run_self" {
-  count   = var.cloud_run ? 1 : 0
-  project = var.project
-  role    = google_project_iam_custom_role.run_self[0].id
-  member  = google_service_account.engine.member
-  condition {
-    title      = "${var.name}-* services only"
-    expression = local.run_service_condition
-  }
+resource "google_cloud_run_v2_service_iam_member" "engine_run_self" {
+  count    = local.run_bound ? 1 : 0
+  project  = var.project
+  location = var.region
+  name     = local.engine_service
+  role     = google_project_iam_custom_role.run_self[0].id
+  member   = google_service_account.engine.member
 }
 
 resource "google_project_iam_member" "engine_job_user" {
@@ -238,15 +249,30 @@ resource "google_project_iam_member" "ingest_connection" {
   member  = google_service_account.ingest[0].member
 }
 
-resource "google_project_iam_member" "ingest_run_jobs" {
+resource "google_cloud_run_v2_job_iam_member" "ingest_runs_load" {
+  count    = local.run_bound ? 1 : 0
+  project  = var.project
+  location = var.region
+  name     = local.load_job
+  role     = google_project_iam_custom_role.run_jobs[0].id
+  member   = google_service_account.ingest[0].member
+}
+
+# Cloud Scheduler starts the ingest job with the ingest account's token.
+resource "google_cloud_run_v2_job_iam_member" "scheduler_runs_ingest" {
+  count    = local.run_bound ? 1 : 0
+  project  = var.project
+  location = var.region
+  name     = local.ingest_job
+  role     = "roles/run.invoker"
+  member   = google_service_account.ingest[0].member
+}
+
+resource "google_project_iam_member" "ingest_run_operations" {
   count   = var.cloud_run ? 1 : 0
   project = var.project
-  role    = google_project_iam_custom_role.run_jobs[0].id
+  role    = google_project_iam_custom_role.run_operations[0].id
   member  = google_service_account.ingest[0].member
-  condition {
-    title      = "${var.name}-* jobs only"
-    expression = local.run_job_condition
-  }
 }
 
 # --- BigQuery's connection (its service account exists only once the vendor has made the connection) ----------
@@ -258,15 +284,14 @@ resource "google_project_iam_member" "connection_predict" {
   member  = "serviceAccount:${var.bigquery_connection_service_account}"
 }
 
-resource "google_project_iam_member" "connection_invokes_engine" {
-  count   = var.cloud_run && var.bigquery_connection_service_account != "" ? 1 : 0
-  project = var.project
-  role    = "roles/run.invoker"
-  member  = "serviceAccount:${var.bigquery_connection_service_account}"
-  condition {
-    title      = "${var.name}-* services only"
-    expression = local.run_service_condition
-  }
+# On the engine service only: BigQuery's remote functions call it, and nothing else in the project.
+resource "google_cloud_run_v2_service_iam_member" "connection_invokes_engine" {
+  count    = local.run_bound && var.bigquery_connection_service_account != "" ? 1 : 0
+  project  = var.project
+  location = var.region
+  name     = local.engine_service
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.bigquery_connection_service_account}"
 }
 
 # --- agent and nodes (GKE) --------------------------------------------------------------------------------------

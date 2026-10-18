@@ -69,6 +69,16 @@ variable "gke_workload_identity_ready" {
   type        = bool
   default     = false
 }
+variable "dedicated_project" {
+  description = "Required: confirm the project is memstore's alone, and no one else may create GKE clusters or Cloud Run services in it. Workload Identity trusts the engine's namespace and service account in every cluster of the project, and the vendor's Cloud Run grant can't be narrowed by name."
+  type        = bool
+  default     = false
+}
+variable "cloud_run_deployed" {
+  description = "Cloud Run only: set true and apply again once the vendor has created <name>-engine, <name>-load and <name>-ingest; their IAM grants are made on them."
+  type        = bool
+  default     = false
+}
 variable "bigquery_connection_service_account" {
   description = "Cloud Run only: the BigQuery connection's service account, once the vendor has created it. Lets BigQuery call Gemini and the engine."
   type        = string

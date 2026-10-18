@@ -25,13 +25,18 @@ else's.
    `iam:AttachRolePolicy` on AWS. The vendor attaches the runtime identities to workloads (`iam.serviceAccounts.actAs`
    through `roles/iam.serviceAccountUser` on each account; `iam:PassRole` on each role, to the one service that
    uses it) and nothing more.
-4. **Scoped by name and tag.** GCP grants are on the resource itself where it exists before the vendor acts (the
-   bucket, the dataset, a service account, the subnet), otherwise on the project with an IAM condition on the
-   resource name prefix (`<name>-*`, `<secret_prefix>*`). AWS grants name ARNs with the install's prefix, and
+4. **Scoped by name and tag.** GCP grants are on the resource itself where it exists (the bucket, the dataset, a
+   service account, the subnet, and once the vendor has created them the Cloud Run service and jobs). Otherwise
+   they are on the project with an IAM condition that **fails closed**: it names the resource type and the name
+   (`resource.type == "…" && resource.name…`), so a resource it can't recognise gets nothing. GCP gives conditions
+   resource attributes for GKE clusters, Secret Manager and Compute Engine, not for Cloud Run, so Cloud Run grants
+   are never conditioned: they are made on the resource, or (the vendor's create) on the project and documented
+   as project-wide. AWS grants name ARNs with the install's prefix, and
    every create must carry the install's tag (`memstore-install = <name>`) while every change or delete needs a
    resource that already carries it. `ec2:CreateTags` is allowed only as part of a create
    (`ec2:CreateAction`), so the vendor can't adopt one of the customer's resources by tagging it.
-5. **No wildcard actions.** Every action is named. `Resource "*"` appears only where AWS defines no resource type
+5. **A project (GCP) of memstore's own.** See [Workload Identity and the dedicated project](#workload-identity-and-the-dedicated-project).
+6. **No wildcard actions.** Every action is named. `Resource "*"` appears only where AWS defines no resource type
    for the action, listed in [Wildcards](#wildcards-and-resource-), plus one `Deny` on the bucket.
 
 ## Revoking access
@@ -82,8 +87,7 @@ Impersonated by `var.vendor_principal` (`roles/iam.serviceAccountTokenCreator` o
 |---|---|---|---|
 | `resourcemanager.projects.get` | project | Terraform reads the project (number, for service agents) | Installs and upgrades fail at plan |
 | `compute.globalOperations.get`, `compute.regionOperations.get`, `compute.zoneOperations.get` | project | Poll the long-running operations its creates return (network, subnet, router, GKE node pools) | Creates time out unconfirmed |
-| `container.clusters.create`, `.delete`, `.get`, `.list`, `.update` | project (GKE has no name conditions) | Create and upgrade the GKE cluster and its node pools; delete it on uninstall | No cluster: nothing runs |
-| `container.clusters.getCredentials` | project | Get a kubeconfig to apply the workloads | No deploys or upgrades from the vendor |
+| `container.clusters.list` | project | Terraform and `gcloud` list clusters (read-only). Create, update, delete and credentials are in `<name>_vendor_cluster`, below | Plans that list clusters fail |
 | `container.operations.get`, `.list` | project | Wait for cluster operations | Cluster changes time out unconfirmed |
 | `container.namespaces.create`, `.get` | every namespace (GKE IAM has no per-namespace scope) | The `memstore` namespace | First install fails |
 | `container.serviceAccounts.create`, `.delete`, `.get`, `.update` | every namespace | The engine's and the agent's Kubernetes service accounts (`deploy/agent/k8s/agent.yaml`) | Install fails |
@@ -108,16 +112,26 @@ With `cloud_run = true` it also holds:
 | `bigquery.jobs.create` | project | Run the DDL that creates the routines and the inbox (`deploy/gcp/sql`) | SQL surface can't be (re)created |
 | `biglake.catalogs.create`, `.get` | project | The BigLake Iceberg catalog over the memory bucket. No catalog update or delete | No catalog: the engine can't start on a new install |
 
-**`<name>_vendor_run`** (Cloud Run only), project, condition: resource is not a Cloud Run service or job, or its
-name starts with `<name>-`.
+**`<name>_vendor_cluster`** (GKE), project, condition:
+`resource.type == "container.googleapis.com/Cluster" && resource.name.extract("/clusters/{c}") == "<name>"`.
+
+| Permissions | Why | If revoked |
+|---|---|---|
+| `container.clusters.create`, `.delete`, `.get`, `.update` | Create and upgrade the cluster named `<name>` and its node pools; delete it on uninstall. No other cluster: a second cluster in the project could run pods as `memstore/memstore`, which Workload Identity would treat as the engine | No cluster: nothing runs |
+| `container.clusters.getCredentials` | A kubeconfig for that cluster, to apply the workloads | No deploys or upgrades from the vendor |
+
+**`<name>_vendor_run`** (Cloud Run only), project, **no condition**. Cloud Run gives IAM conditions no resource
+attributes, and a create can only be granted on the project, so this covers every Cloud Run service and job in
+the project. That is one reason the project must be memstore's own. (The earlier draft narrowed it with
+`resource.type != "run.googleapis.com/Service" || …`, which matched everything and narrowed nothing.)
 
 | Permissions | Why | If revoked |
 |---|---|---|
 | `run.services.create`, `.delete`, `.get`, `.update` | The engine service | No installs or upgrades on Cloud Run |
 | `run.jobs.create`, `.delete`, `.get`, `.update` | The load and ingest jobs. No `run`, `runWithOverrides` or `setIamPolicy`: the vendor can't execute a job or open a service to callers | Jobs can't be changed |
 
-**`<name>_vendor_secrets`**, project, condition: resource is not a secret or version, or its id starts with
-`<secret_prefix>`.
+**`<name>_vendor_secrets`**, project, condition: the resource is a secret or a secret version, and its name starts
+with `projects/<project number>/secrets/<secret_prefix>`.
 
 | Permissions | Why | If revoked |
 |---|---|---|
@@ -148,8 +162,8 @@ name starts with `<name>-`.
 It holds `iam.serviceAccounts.actAs`, `.get`, `.list` on that account only. Not on the agent's account: Workload
 Identity binds it, not the vendor. If revoked, the vendor can't create or update those workloads.
 
-**`<name>_vendor_network`** (BYOC only), project, condition: resource is not a network, subnetwork or router, or
-its name starts with `<name>`.
+**`<name>_vendor_network`** (BYOC only), project, condition: the resource is a network, subnetwork or router whose
+own name starts with `<name>` (each type checked with its own name).
 
 | Permissions | Why | If revoked |
 |---|---|---|
@@ -174,13 +188,13 @@ grants Google's service agents what Shared VPC requires: `roles/compute.networkU
 | `<name>_engine_catalog`: `biglake.catalogs.get`; `biglake.namespaces.create`, `.delete`, `.get`, `.list`, `.update`; `biglake.tables.create`, `.delete`, `.get`, `.list`, `.lock`, `.update` | project (BigLake has no documented name conditions) | The Iceberg REST catalog (`src/platform.rs`, `gcp_props`): commit snapshots, create scopes' namespaces and tables, drop them on `workspace delete`. `roles/biglake.editor` minus catalog create/update/delete and IAM reads | No commits, no reads of table metadata |
 | `<name>_model_predict`: `aiplatform.endpoints.predict` | project (publisher models have no per-model IAM) | `ask` answers through Gemini `generateContent`; extraction with `MEMSTORE_EXTRACT=vertex` | No Gemini answers or extraction |
 | `roles/secretmanager.secretAccessor` | condition: secret id starts with `<secret_prefix>` | Model API keys (`ANTHROPIC_API_KEY`) and the deployment credential, mounted from Secret Manager (`deploy/gcp/trial`) | Engine can't start with those secrets |
-| Workload Identity: `roles/iam.workloadIdentityUser` for `<project>.svc.id.goog[memstore/memstore]` | this account | The engine's pods act as this account on GKE (set with `gke_workload_identity_ready = true` once the cluster exists) | Engine pods have no Google identity |
+| Workload Identity: `roles/iam.workloadIdentityUser` for `<project>.svc.id.goog[memstore/memstore]` | this account; matches that namespace and service account in **every** GKE cluster of the project (see below) | The engine's pods act as this account on GKE (set with `gke_workload_identity_ready = true` once the cluster exists) | Engine pods have no Google identity |
 
 With `cloud_run = true` also:
 
 | Permissions | Scope | Why | If revoked |
 |---|---|---|---|
-| `<name>_engine_run_self`: `run.services.get`, `run.services.getIamPolicy` | condition: Cloud Run service named `<name>-*` | The engine trusts Cloud Run-verified caller tokens only after reading its own service and its IAM policy (`src/platform.rs`) | The engine refuses every caller |
+| `<name>_engine_run_self`: `run.services.get`, `run.services.getIamPolicy` | the `<name>-engine` service only (bound on it once `cloud_run_deployed = true`) | The engine trusts Cloud Run-verified caller tokens only after reading its own service and its IAM policy (`src/platform.rs`) | The engine refuses every caller |
 | `roles/bigquery.jobUser` | project (jobs are project-level) | `remember_memory` writes the inbox and `ask_memory` calls Gemini through BigQuery | Those MCP tools fail |
 | `roles/bigquery.dataEditor` | the `<name>_api` dataset | Write and read the inbox | Same |
 | `<name>_bq_connection_use`: `bigquery.connections.get`, `.use` | project | Call `_whoami` through the connection at start | The engine can't learn BigQuery's caller id |
@@ -197,17 +211,44 @@ rights, never more).
 | `roles/bigquery.jobUser` | project | The extraction queries | Same |
 | `roles/bigquery.dataEditor` | the `<name>_api` dataset | Read and mark the inbox | Same |
 | `<name>_bq_connection_use` | project | `AI.GENERATE` through the connection | Same |
-| `<name>_ingest_run_jobs`: `run.jobs.get`, `.run`, `.runWithOverrides`, `run.executions.get`, `run.operations.get` | condition: Cloud Run job named `<name>-*` | Run the load job with per-batch arguments and wait for it; be started by Cloud Scheduler | Same |
+| `<name>_ingest_run_jobs`: `run.jobs.get`, `.run`, `.runWithOverrides`, `run.executions.get` | the `<name>-load` job only (bound on it once `cloud_run_deployed = true`) | Run the load job with per-batch arguments and wait for its execution | Same |
+| `roles/run.invoker` | the `<name>-ingest` job only (same) | Cloud Scheduler starts the ingest job with this account's token | Same |
+| `<name>_run_operations`: `run.operations.get` | project (Cloud Run operations can't be bound per resource) | Read the status of the long-running call `gcloud run jobs execute --wait` made. Read-only | `--wait` fails |
 
 ### BigQuery connection's service account (Cloud Run only)
 
-Exists only after the vendor creates the connection. Pass it as `bigquery_connection_service_account` and apply
-again.
+Exists only after the vendor creates the connection. Pass it as `bigquery_connection_service_account`, with
+`cloud_run_deployed = true`, and apply again.
 
 | Permissions | Scope | Why | If revoked |
 |---|---|---|---|
 | `<name>_model_predict` | project | `AI.GENERATE` in `ask()` and ingest | No Gemini in SQL |
-| `roles/run.invoker` | condition: Cloud Run service named `<name>-*` | The `search`, `episode` and `_whoami` remote functions call the engine | The SQL surface fails |
+| `roles/run.invoker` | the `<name>-engine` service only, bound on it | The `search`, `episode` and `_whoami` remote functions call the engine | The SQL surface fails |
+
+No runtime identity holds a Cloud Run role on the project; only `run.operations.get`. Until
+`cloud_run_deployed = true` none of the Cloud Run grants exist, and the engine refuses callers (it can't read its
+own service), which fails closed.
+
+### Workload Identity and the dedicated project
+
+`roles/iam.workloadIdentityUser` is granted to `serviceAccount:<project>.svc.id.goog[memstore/memstore]` (and
+`[memstore/memstore-agent]`). That member names the project's one workload identity pool, not a cluster: a pod
+running as `memstore/memstore` in **any** GKE cluster of the project gets the engine's Google identity, and with it
+the memory bucket. GKE's own documentation says IAM "doesn't distinguish between the clusters" in a pool and that
+you "must be able to trust every cluster in a specific workload identity pool".
+
+GKE Workload Identity Federation has no principal that names one service account in one cluster. Its forms are
+`subject/ns/<ns>/sa/<ksa>` (every cluster in the pool, the same as above), `kubernetes.serviceaccount.uid/<uid>`
+(not documented for impersonating a Google service account, and it would break silently when the Kubernetes
+service account is recreated), and `namespace/<ns>` or `kubernetes.cluster/<url>` (wider: every pod in a
+namespace or a cluster). So the modules don't try to narrow the binding. Instead:
+
+- **The project must be memstore's alone.** No one else may create GKE clusters (or Cloud Run services, which
+  the vendor's role covers project-wide) in it. The GCP modules refuse to plan until you set
+  `dedicated_project = true` to say so.
+- **The vendor can create only one cluster**, the one named `<name>` (`<name>_vendor_cluster`, above).
+- Anyone else with `container.clusters.create` in the project could still become the engine. Grant it to no one
+  else, and watch Cloud Audit Logs for `google.container.v1.ClusterManager.CreateCluster` in the project.
 
 ### Agent `<name>-agent@` (GKE)
 
@@ -347,7 +388,10 @@ No action is a wildcard. `Resource "*"` is used only for:
 
 The offline tests in `deploy/iam/*/*/tests` fail if a vendor policy gains a wildcard action, a `Resource "*"` on
 any other action, a data-access or IAM-admin action, or untagged `ec2:CreateTags`; on GCP, if a vendor role gains
-`setIamPolicy`, object access outside `_bin/`, a secret read, table data, or (BYOVPC) a network permission.
+`setIamPolicy`, object access outside `_bin/`, a secret read, table data, or (BYOVPC) a network permission; if any
+condition has a negated (fail-open) clause; if a Cloud Run grant is made anywhere but the engine service and the
+two jobs; if cluster lifecycle permissions leave the cluster-name condition; or if a plan without
+`dedicated_project = true` succeeds.
 
 ## Not verified
 
@@ -356,10 +400,12 @@ checked against AWS's service reference and `gcloud iam list-testable-permission
 (`deploy/iam/check_permissions.py`). None of it has been applied: an install in a scratch project and a scratch
 account, driven by the vendor role, is what will show any permission that is missing. The likeliest gaps:
 
-- **GCP IAM conditions on Cloud Run and Secret Manager creates.** The guard (`resource.type != … ||`) lets a
-  project-level create through and narrows the rest by name; whether Cloud Run populates `resource.type` and
-  `resource.name` for `getIamPolicy` and `run.jobs.run` checks is unconfirmed. If it doesn't, those grants apply
-  project-wide rather than failing.
+- **Fail-closed conditions on creates.** GKE, Secret Manager and Compute Engine support resource attributes, but
+  Google doesn't document whether a *create* (`container.clusters.create`, `secretmanager.secrets.create`,
+  `compute.networks.create`) is checked against the new resource's name or against the project. If it is the
+  project, the condition refuses the create (closed, not open): the fix is then a create-only role for the
+  vendor on the project, documented here as project-wide, or the customer creating that one resource.
+- **`run.executions.get` granted on the load job** is assumed to cover that job's executions.
 - **BigLake.** Whether the Iceberg REST catalog needs a permission outside `<name>_engine_catalog` (it is
   `roles/biglake.editor` minus catalog admin, which the existing modules use).
 - **GKE in BYOVPC** may also want `compute.networks.use` on the customer's network when creating the cluster.

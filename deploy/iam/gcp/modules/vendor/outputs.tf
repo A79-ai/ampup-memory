@@ -12,6 +12,7 @@ output "custom_roles" {
     { secrets = google_project_iam_custom_role.secrets.permissions },
     { bucket = google_project_iam_custom_role.bucket.permissions },
     { for r in google_project_iam_custom_role.run : "run" => r.permissions },
+    { for r in google_project_iam_custom_role.cluster : "cluster" => r.permissions },
     { for r in google_project_iam_custom_role.bin : "bin" => r.permissions },
     { for r in google_project_iam_custom_role.ddl : "ddl" => r.permissions },
     { for r in google_project_iam_custom_role.network : "network" => r.permissions },
@@ -21,7 +22,7 @@ output "conditions" {
   description = "The IAM condition on each conditional grant."
   value = merge(
     { secrets = google_project_iam_member.secrets.condition[0].expression },
-    { for b in google_project_iam_member.run : "run" => b.condition[0].expression },
+    { for b in google_project_iam_member.cluster : "cluster" => b.condition[0].expression },
     { for b in google_storage_bucket_iam_member.bin : "bin" => b.condition[0].expression },
     { for b in google_project_iam_member.network : "network" => b.condition[0].expression },
   )
@@ -34,4 +35,11 @@ output "disabled" {
 }
 output "byovpc_subnet_grants" {
   value = length(google_compute_subnetwork_iam_member.subnet)
+}
+output "unconditioned_project_roles" {
+  description = "Custom roles bound on the whole project with no condition (for review and tests)."
+  value = concat(
+    [google_project_iam_member.base.role],
+    [for b in google_project_iam_member.run : b.role],
+  )
 }

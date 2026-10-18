@@ -24,8 +24,7 @@ locals {
   # cluster-wide objects (ClusterRoles, admission policies, CRDs), no Secret reads, no exec, attach, port-forward
   # or logs. The ValidatingAdmissionPolicy that limits the agent is applied by a cluster admin of the customer.
   gke = [
-    "container.clusters.create", "container.clusters.delete", "container.clusters.get",
-    "container.clusters.getCredentials", "container.clusters.list", "container.clusters.update",
+    "container.clusters.list",
     "container.operations.get", "container.operations.list",
     "container.namespaces.create", "container.namespaces.get",
     "container.serviceAccounts.create", "container.serviceAccounts.delete", "container.serviceAccounts.get",
@@ -59,22 +58,22 @@ locals {
     "biglake.catalogs.create", "biglake.catalogs.get",
   ]
 
-  # Narrowed to <name>-* by IAM condition. The guard (`resource.type != ... ||`) keeps a create, which is checked
-  # on the project rather than on the new resource, from being refused.
-  run_condition = join(" || ", [
-    "resource.type != \"run.googleapis.com/Service\" && resource.type != \"run.googleapis.com/Job\"",
-    "resource.name.extract(\"/services/{s}\").startsWith(\"${var.name}-\")",
-    "resource.name.extract(\"/jobs/{j}\").startsWith(\"${var.name}-\")",
+  # Conditions fail closed: a grant applies only to a resource of the named type whose name matches. A resource
+  # the condition can't recognise (another type, or a service that gives IAM no resource attributes) gets nothing.
+  # GKE clusters, Secret Manager and Compute Engine support resource attributes; Cloud Run does not, so its grant
+  # (below) can't be narrowed and is project-wide.
+  cluster_condition = join(" && ", [
+    "resource.type == \"container.googleapis.com/Cluster\"",
+    "resource.name.extract(\"/clusters/{c}\") == \"${var.name}\"",
   ])
-  secret_condition = join(" || ", [
-    "resource.type != \"secretmanager.googleapis.com/Secret\" && resource.type != \"secretmanager.googleapis.com/SecretVersion\"",
-    "resource.name.extract(\"/secrets/{s}\").startsWith(\"${var.secret_prefix}\")",
+  secret_condition = join(" && ", [
+    "(resource.type == \"secretmanager.googleapis.com/Secret\" || resource.type == \"secretmanager.googleapis.com/SecretVersion\")",
+    "resource.name.startsWith(\"projects/${var.project_number}/secrets/${var.secret_prefix}\")",
   ])
   network_condition = join(" || ", [
-    "resource.type != \"compute.googleapis.com/Network\" && resource.type != \"compute.googleapis.com/Subnetwork\" && resource.type != \"compute.googleapis.com/Router\"",
-    "resource.name.extract(\"/networks/{n}\").startsWith(\"${var.name}\")",
-    "resource.name.extract(\"/subnetworks/{n}\").startsWith(\"${var.name}\")",
-    "resource.name.extract(\"/routers/{n}\").startsWith(\"${var.name}\")",
+    "resource.type == \"compute.googleapis.com/Network\" && resource.name.extract(\"/networks/{n}\").startsWith(\"${var.name}\")",
+    "resource.type == \"compute.googleapis.com/Subnetwork\" && resource.name.extract(\"/subnetworks/{n}\").startsWith(\"${var.name}\")",
+    "resource.type == \"compute.googleapis.com/Router\" && resource.name.extract(\"/routers/{n}\").startsWith(\"${var.name}\")",
   ])
 
   # Service accounts the vendor attaches to workloads it creates (actAs), and nothing more on them.
@@ -120,7 +119,38 @@ resource "google_project_iam_member" "base" {
   member  = google_service_account.vendor.member
 }
 
-# --- Cloud Run services and jobs named <name>-* -----------------------------------------------------------------
+# --- the GKE cluster named <name>, and no other -----------------------------------------------------------------
+
+# Workload Identity trusts a namespace/service account in every cluster of the project, so a second cluster could
+# impersonate the engine. The vendor can create, change and delete only the cluster named exactly var.name.
+resource "google_project_iam_custom_role" "cluster" {
+  count       = var.gke ? 1 : 0
+  project     = var.project
+  role_id     = "${local.id}_vendor_cluster"
+  title       = "memstore vendor: its GKE cluster"
+  description = "Create, upgrade, delete and get credentials for the cluster named for the install. Conditioned on that name."
+  permissions = [
+    "container.clusters.create", "container.clusters.delete", "container.clusters.get",
+    "container.clusters.getCredentials", "container.clusters.update",
+  ]
+}
+
+resource "google_project_iam_member" "cluster" {
+  count   = var.gke ? 1 : 0
+  project = var.project
+  role    = google_project_iam_custom_role.cluster[0].id
+  member  = google_service_account.vendor.member
+  condition {
+    title      = "cluster ${var.name} only"
+    expression = local.cluster_condition
+  }
+}
+
+# --- Cloud Run services and jobs ---------------------------------------------------------------------------------
+
+# Cloud Run gives IAM conditions no resource attributes, and a create can only be granted on the project, so this
+# is project-wide: the vendor can manage every Cloud Run service and job in the project. Use a project for memstore
+# alone (docs/privileges.md). It holds no IAM and no execution, so it can't open a service to callers or run a job.
 
 resource "google_project_iam_custom_role" "run" {
   count       = var.cloud_run ? 1 : 0
@@ -139,10 +169,6 @@ resource "google_project_iam_member" "run" {
   project = var.project
   role    = google_project_iam_custom_role.run[0].id
   member  = google_service_account.vendor.member
-  condition {
-    title      = "${var.name}-* Cloud Run resources"
-    expression = local.run_condition
-  }
 }
 
 # --- Secret Manager: write, never read ---------------------------------------------------------------------------

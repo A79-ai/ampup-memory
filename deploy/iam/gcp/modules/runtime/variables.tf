@@ -50,3 +50,7 @@ variable "bigquery_connection_service_account" {
   description = "The service account of the BigQuery connection the vendor created; empty until it exists."
   type        = string
 }
+variable "cloud_run_deployed" {
+  description = "The vendor has created the Cloud Run engine service and the load and ingest jobs (<name>-engine, -load, -ingest), so grants can be made on them."
+  type        = bool
+}
