@@ -666,6 +666,44 @@ pub async fn serve_with(
             }
         });
     }
+    // Table maintenance (`Store::maintain_over`): every commit adds an Iceberg snapshot to its table's
+    // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
+    // expired on a timer: a first round a minute after start, then every `MEMSTORE_MAINTAIN_SECS`
+    // (default 600; 0: never), keeping the newest `MEMSTORE_MAINTAIN_KEEP` (default 10) of a table that
+    // holds twice that.
+    let every = std::env::var("MEMSTORE_MAINTAIN_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600u64);
+    if every > 0 {
+        let keep = std::env::var("MEMSTORE_MAINTAIN_KEEP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10usize)
+            .max(1);
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut wait = Duration::from_secs(every.min(60));
+            let mut walk = ScopeWalk::default();
+            loop {
+                tokio::time::sleep(wait).await;
+                wait = Duration::from_secs(every);
+                let store = st.store.read().unwrap().clone();
+                for scope in walk.next(&st, &store).await {
+                    match store.maintain_over(&scope, keep, 2 * keep).await {
+                        Ok(tables) => {
+                            for (table, before, after) in tables {
+                                if before != after {
+                                    eprintln!("maintained {table}: {before} -> {after} snapshots");
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!("maintaining {scope} failed: {e:#}"),
+                    }
+                }
+            }
+        });
+    }
     let every = catalog_refresh();
     tokio::spawn(async move {
         loop {

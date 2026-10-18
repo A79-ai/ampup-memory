@@ -2996,32 +2996,61 @@ impl Store {
             .await
     }
 
-    /// Table maintenance: expire all but the last `keep` Iceberg snapshots of the ledger and the
-    /// scope's tables. Every commit adds a snapshot to the table metadata, which each later
-    /// commit reads and rewrites, so commits slow down as snapshots pile up. Pinned sessions
-    /// pin ledger commits, not Iceberg snapshots, so they are unaffected. Data files are not
-    /// deleted here. Returns (table, snapshots before, after) per table.
+    /// Table maintenance: expire all but the last `keep` Iceberg snapshots of the system tables (the
+    /// ledger, the directory and its snapshots, installations, key usage, the audit log) and the
+    /// scope's tables. Every commit adds a snapshot to the table metadata, which each later commit
+    /// reads and rewrites, so commits slow down as snapshots pile up, and past the catalog's limit on
+    /// metadata size (BigLake: "Table metadata is too large", a 429) every write fails. Pinned
+    /// sessions pin ledger commits, not Iceberg snapshots, so they are unaffected. Data files are
+    /// not deleted here. Returns (table, snapshots before, after) per table that exists.
     pub async fn maintain(
         &self,
         scope: &Scope,
         keep: usize,
     ) -> Result<Vec<(String, usize, usize)>> {
+        self.maintain_over(scope, keep, keep).await
+    }
+
+    /// [`Store::maintain`], touching only a table that holds more than `over` snapshots: `serve`'s timer
+    /// waits for twice `keep`, so a quiet table isn't committed to on every round.
+    pub async fn maintain_over(
+        &self,
+        scope: &Scope,
+        keep: usize,
+        over: usize,
+    ) -> Result<Vec<(String, usize, usize)>> {
         let ns = scope.namespace();
         let mut out = vec![];
         for (tns, name) in [
             (SYSTEM_NS, LEDGER),
+            (SYSTEM_NS, DIRECTORY),
+            (SYSTEM_NS, DIRECTORY_SNAPSHOT),
+            (SYSTEM_NS, INSTALLATIONS),
+            (SYSTEM_NS, KEY_USAGE),
+            (SYSTEM_NS, crate::audit::AUDIT),
             (ns.as_str(), EPISODES),
             (ns.as_str(), FACTS),
             (ns.as_str(), QUOTES),
             (ns.as_str(), SCHEMAS),
             (ns.as_str(), CLOSURES),
+            (ns.as_str(), EXTRACTIONS),
+            (ns.as_str(), RETRACTIONS),
+            (ns.as_str(), RETENTION),
+            (ns.as_str(), AGGREGATES),
+            (ns.as_str(), AGG_REQUESTS),
+            (ns.as_str(), QA_LOG),
+            (ns.as_str(), FEEDBACK),
         ] {
+            let ident = TableIdent::new(NamespaceIdent::new(tns.into()), name.into());
+            if !self.has_table(&ident).await? {
+                continue;
+            }
             let mut before = None;
             for attempt in 0u32.. {
                 let table = self.table(tns, name).await?;
                 let n = table.metadata().snapshots().count();
                 before.get_or_insert(n);
-                if n <= keep {
+                if n <= if attempt == 0 { over.max(keep) } else { keep } {
                     break;
                 }
                 let tx = Transaction::new(&table);

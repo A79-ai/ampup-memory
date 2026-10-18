@@ -164,7 +164,7 @@ enum Cmd {
         #[arg(long)]
         workspaces: bool,
     },
-    /// Expire all but the last `keep` Iceberg snapshots of a scope's tables
+    /// Expire all but the last `keep` Iceberg snapshots of the system tables and a scope's tables (serve does it on a timer)
     Maintain {
         scope: String,
         #[arg(default_value_t = 10)]
