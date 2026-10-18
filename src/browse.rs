@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use crate::search::{Col, Filter};
 use crate::{Fact, Principal, Scope, Session, Store};
 
 /// Children per page unless the request asks for fewer or more (at most [`MAX_LIMIT`]).
@@ -163,6 +164,32 @@ async fn ls(
             children.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             Ok(page(children))
         }
+        Some("entities") if path.len() == 3 => {
+            // One entity's facts: read by the entity index, not out of every fact.
+            let (t, k) = (path[1].as_str(), path[2].as_str());
+            let mut ids = vec![format!("{t}:{k}")];
+            if t == "_" && !k.contains(':') {
+                ids.push(k.to_string());
+            }
+            let facts = once_each(session.read_in(store, who, Col::Entity, &ids, None).await?);
+            let mut fs: Vec<&Fact> = facts
+                .iter()
+                .filter(|f| split_entity(&f.entity) == (t, k))
+                .collect();
+            if fs.is_empty() {
+                return Err(NotFound.into());
+            }
+            // The fact id last, so facts stated at the same moment keep one order however they were read.
+            fs.sort_by(|a, b| {
+                (&a.predicate, a.valid_from, &a.fact_id).cmp(&(
+                    &b.predicate,
+                    b.valid_from,
+                    &b.fact_id,
+                ))
+            });
+            Ok(json!({"path": path, "entity": fs[0].entity,
+                      "facts": fs.iter().map(|f| fact_json(f)).collect::<Vec<_>>()}))
+        }
         Some("entities") => {
             let facts = facts(store, session, who).await?;
             let entities = by_entity(&facts);
@@ -195,17 +222,6 @@ async fn ls(
                     }
                     Ok(page(children))
                 }
-                [t, k] => {
-                    let Some(fs) = entities.get(&(t.as_str(), k.as_str())) else {
-                        return Err(NotFound.into());
-                    };
-                    let mut fs = fs.clone();
-                    fs.sort_by(|a, b| {
-                        (&a.predicate, a.valid_from).cmp(&(&b.predicate, b.valid_from))
-                    });
-                    Ok(json!({"path": path, "entity": fs[0].entity,
-                              "facts": fs.iter().map(|f| fact_json(f)).collect::<Vec<_>>()}))
-                }
                 _ => Err(NotFound.into()),
             }
         }
@@ -214,7 +230,11 @@ async fn ls(
 }
 
 async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) -> Result<Value> {
-    let (eps, facts) = tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
+    // The facts citing it: those whose sources name it (a scan of that one column), then exactly.
+    let cites_it = Filter::Contains(Col::Sources, id.to_string());
+    let citing = session.read_where(store, who, &cites_it, None);
+    let (eps, facts) = tokio::try_join!(episodes(store, session, who), citing)?;
+    let facts = once_each(facts);
     let Some(e) = eps.iter().find(|e| e.id == id) else {
         return Err(NotFound.into());
     };
@@ -269,10 +289,14 @@ fn by_entity(facts: &[Fact]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
 /// Every fact the caller may read, over all valid time (history included), once each: a corpus loaded
 /// twice into one catalog commits each fact twice, under the same id.
 async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
+    Ok(once_each(session.read(store, who, None).await?))
+}
+
+/// Each fact once, by id.
+fn once_each(mut facts: Vec<Fact>) -> Vec<Fact> {
     let mut seen = std::collections::HashSet::new();
-    let mut facts = session.read(store, who, None).await?;
     facts.retain(|f| seen.insert(f.fact_id.clone()));
-    Ok(facts)
+    facts
 }
 
 /// Every committed episode the session sees that the caller may read, once each.

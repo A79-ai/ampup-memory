@@ -943,6 +943,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         // Key lookups and filters: BTree for ids, numbers and times, Bitmap for the few
         // distinct types and predicates.
         let mut btree = vec![
+            "fact_id",
             "ekey",
             "vkey",
             "entity",
@@ -1022,6 +1023,10 @@ pub enum Col {
     EKey,
     /// The fact's tags as `,a,b,`: a tag is matched whole with `Contains(Tags, ",tag,")`.
     Tags,
+    /// The fact's id, BTree-indexed.
+    FactId,
+    /// The episodes a fact cites as `a,b` (not indexed): an episode is matched with `Contains(Sources, id)`.
+    Sources,
 }
 
 impl Col {
@@ -1038,6 +1043,8 @@ impl Col {
             Col::ValidTo => "`valid_to`",
             Col::EKey => "`ekey`",
             Col::Tags => "`tags`",
+            Col::FactId => "`fact_id`",
+            Col::Sources => "`sources`",
         }
     }
 
@@ -1054,6 +1061,8 @@ impl Col {
             Col::ValidTo => f.valid_to.map(Lit::Int),
             Col::EKey => Some(Lit::Str(Key::Entity(&f.entity, &f.predicate).text())),
             Col::Tags => crate::tags_column(&f.tags).map(Lit::Str),
+            Col::FactId => Some(Lit::Str(f.fact_id.clone())),
+            Col::Sources => Some(Lit::Str(f.source_episodes.join(","))),
         }
     }
 }

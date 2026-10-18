@@ -1034,6 +1034,47 @@ impl Session {
             .collect())
     }
 
+    /// The facts matching `filter` that the principal may see, as [`Session::read`] gives them: read
+    /// through the search index (its scalar indexes serve the filter) and the unindexed tail, so a read of
+    /// a few entities or facts never decodes every fact in the scope.
+    pub async fn read_where(
+        &self,
+        store: &Store,
+        who: &Principal,
+        filter: &search::Filter,
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Fact>> {
+        // Superseded rows are read too unless only what is valid now is asked for.
+        let history = valid_at != Some(i64::MAX);
+        Ok(search::scan(store, &self.scope, filter, history)
+            .await?
+            .into_iter()
+            .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
+            .map(|(_, f)| self.vis.annotate(f, who))
+            .collect())
+    }
+
+    /// [`Session::read_where`] for the facts whose `col` is one of `values`, a chunk of values per scan.
+    pub async fn read_in(
+        &self,
+        store: &Store,
+        who: &Principal,
+        col: search::Col,
+        values: &[String],
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Fact>> {
+        const CHUNK: usize = 500;
+        let mut out = vec![];
+        for chunk in values.chunks(CHUNK) {
+            let filter = search::Filter::In(
+                col,
+                chunk.iter().map(|v| search::Lit::Str(v.clone())).collect(),
+            );
+            out.extend(self.read_where(store, who, &filter, valid_at).await?);
+        }
+        Ok(out)
+    }
+
     pub async fn lookup(
         &self,
         store: &Store,

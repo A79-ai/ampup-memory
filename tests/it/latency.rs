@@ -209,9 +209,9 @@ const PATHS: &[Path] = &[
     },
     Path {
         name: "mcp get_brief",
-        // CI runner: p50 20 ms, p95 26 ms (wide, Polaris). Locally: p50 34 ms, p95 42 ms (wide).
-        p50: ms(50),
-        p95: ms(80),
+        // Reads only the facts it shows. Locally: p50 6 ms, p95 6 ms (wide); 13 / 16 ms at 3x the corpus (it read every fact before: 98 / 176 ms).
+        p50: ms(15),
+        p95: ms(25),
         tool: Some("get_brief"),
         finds: None,
         call: |_, j| tool(j, "get_brief", json!({"subject": entity(j)})),
@@ -354,10 +354,38 @@ const PATHS: &[Path] = &[
         call: |_, _| Call::Post("/browse", json!({"op": "ls", "path": []})),
     },
     Path {
+        name: "/browse entity",
+        // By the entity index. Locally: p50 7 ms, p95 8 ms (wide); 20 / 22 ms at 3x the corpus, where each entity has 3x the facts (121 / 134 ms before).
+        p50: ms(15),
+        p95: ms(25),
+        tool: None,
+        finds: DOC,
+        call: |_, j| {
+            Call::Post(
+                "/browse",
+                json!({"op": "ls", "path": ["entities", "service", WORDS[j % WORDS.len()]]}),
+            )
+        },
+    },
+    Path {
+        name: "/browse episode",
+        // Locally: p50 5 ms, p95 5 ms (wide); 11 / 13 ms at 3x the corpus (106 / 119 ms before). Still a scan of the sources column and of every episode row.
+        p50: ms(15),
+        p95: ms(25),
+        tool: None,
+        finds: DOC,
+        call: |c, j| {
+            Call::Post(
+                "/browse",
+                json!({"op": "episode", "id": c.episodes[j % c.episodes.len()]}),
+            )
+        },
+    },
+    Path {
         name: "/brief",
-        // CI runner: p50 20 ms, p95 23 ms (wide, Polaris). Locally: p50 29 ms, p95 30 ms (wide).
-        p50: ms(50),
-        p95: ms(80),
+        // Reads only the facts it shows. Locally: p50 5 ms, p95 6 ms (wide); 11 / 12 ms at 3x the corpus (95 / 117 ms before).
+        p50: ms(15),
+        p95: ms(25),
         tool: None,
         finds: None,
         call: |_, j| Call::Post("/brief", json!({"subject": entity(j)})),

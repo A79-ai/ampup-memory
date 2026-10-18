@@ -17,7 +17,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::aggregate::Row;
-use crate::{Fact, Principal, Session, Store};
+use crate::{Fact, Principal, Session, Store, search};
 
 /// The brief's size when no goal sets `budget.read`, in tokens.
 const DEFAULT_BUDGET: usize = 4000;
@@ -83,8 +83,23 @@ pub async fn brief(
             }
         }
     }
-    let facts = session.read(store, who, None).await?;
-    let by_id: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
+    // Only the facts the brief shows: those about the subject and its items, and those the rows cite.
+    let mut about: Vec<String> = rows
+        .iter()
+        .filter(|r| r.kind == "item_status")
+        .flat_map(|r| r.key.split(',').map(String::from))
+        .collect();
+    about.push(subject.to_string());
+    about.sort();
+    about.dedup();
+    let mut cited: Vec<String> = rows.iter().flat_map(|r| r.cites.iter().cloned()).collect();
+    cited.sort();
+    cited.dedup();
+    let (facts, cited) = tokio::try_join!(
+        session.read_in(store, who, search::Col::Entity, &about, None),
+        session.read_in(store, who, search::Col::FactId, &cited, None),
+    )?;
+    let by_id: HashMap<&str, &Fact> = cited.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let flags: HashMap<&str, &String> = rows
         .iter()
         .filter(|r| r.kind == "flag")
