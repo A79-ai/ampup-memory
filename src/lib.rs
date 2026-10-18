@@ -25,6 +25,7 @@ pub mod metrics;
 pub mod offboard;
 pub mod people;
 pub mod platform;
+pub mod provision;
 pub mod qa_log;
 pub mod query;
 pub mod retention;
