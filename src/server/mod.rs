@@ -524,15 +524,15 @@ pub async fn serve_with(
             usage_persist,
         ));
     }
-    // Sessions left open end once idle, and ended sessions that were routed advice are judged by the advice
-    // model (`crate::sessions`), every `MEMSTORE_SESSION_SWEEP_SECS` (default 60).
+    // Sessions left open end once idle, and ended sessions that were routed advice are judged by the judge model
+    // (`crate::sessions`; a small one, `MEMSTORE_JUDGE_MODEL`), every `MEMSTORE_SESSION_SWEEP_SECS` (default 60).
     {
         let st = state.clone();
         let every = std::env::var("MEMSTORE_SESSION_SWEEP_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(60), Duration::from_secs);
-        let judge = crate::extract::Extractor::advice_from_env().unwrap_or_else(|e| {
+        let judge = crate::extract::Extractor::judge_from_env().unwrap_or_else(|e| {
             eprintln!("sessions aren't judged: {e:#}");
             None
         });
@@ -741,6 +741,11 @@ pub async fn serve_with(
     {
         let st = state.clone();
         let every = crate::advice_loop::every();
+        // Runs nobody rewarded are judged by the small judge model, not the learning one.
+        let judge = crate::extract::Extractor::judge_from_env().unwrap_or_else(|e| {
+            eprintln!("runs aren't judged: {e:#}");
+            None
+        });
         eprintln!(
             "learning advice from runs with {} every {}s where it's turned on{}",
             cx.model(),
@@ -771,7 +776,9 @@ pub async fn serve_with(
                         continue;
                     };
                     let tried = tried.entry(scope.clone()).or_default();
-                    match crate::advice_loop::round(&store, &scope, &cx, tried).await {
+                    match crate::advice_loop::round(&store, &scope, &cx, judge.as_ref(), tried)
+                        .await
+                    {
                         Ok(r) => {
                             if r.did() {
                                 eprintln!("advice {scope}: {}", json!(r));

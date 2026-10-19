@@ -201,7 +201,7 @@ enum Cmd {
     },
     /// Read the episodes an active goal that extracts ("extract": true) reads that it hasn't read yet, and
     /// commit the facts found; with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the
-    /// backend (default OpenRouter, Claude Opus 5.5)
+    /// backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -777,7 +777,7 @@ fn main() -> Result<()> {
 }
 
 /// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
-const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Opus 5.5 (or the model \
+const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
 MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-batch, openai, anthropic, bedrock, vertex or cortex)";
 
 /// `memstore qa-log`: the answer log, as JSON lines.

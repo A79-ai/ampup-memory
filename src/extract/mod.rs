@@ -35,8 +35,8 @@
 //!   `anthropic`, `bedrock`, `vertex` or `cortex`, or `off`. Unset: OpenRouter, with `OPENROUTER_API_KEY`; with
 //!   no key, no extraction. OpenRouter runs any model, through the organization's own provider keys where its
 //!   account holds them (BYOK). An OpenRouter model named with its `:batch` suffix goes through the Batch API too.
-//! - `MEMSTORE_EXTRACT_MODEL`: the model (defaults: `anthropic/claude-opus-5.5` on OpenRouter, `gpt-5-mini`,
-//!   `claude-opus-5-5`, and the rest below).
+//! - `MEMSTORE_EXTRACT_MODEL`: the model (defaults: `anthropic/claude-haiku-5.5` on OpenRouter, `gpt-5-mini`,
+//!   `claude-haiku-5-5`, and the rest below).
 //! - `MEMSTORE_EXTRACT_URL`: the API's base URL (defaults to the vendor's).
 //! - `MEMSTORE_EXTRACT_KEY`: the API key; else `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`.
 //!   None is sent when there is none (a local server).
@@ -249,10 +249,10 @@ impl Usage {
     }
 }
 
-/// Which of a backend's default models a role gets when its `_MODEL` is unset. Everything that learns runs on the
-/// strongest (extracting facts, compiling AIP procedures, learning and judging advice): what it writes is read on
-/// every later task. Routing a task to its advice is one short call an agent waits on, so it runs small. Backends
-/// without a known pair keep their one default for both.
+/// Which of a backend's default models a role gets when its `_MODEL` is unset. The strongest is spent only where
+/// the memory learns, rarely and once for many later tasks: compiling AIP procedures and learning advice. What
+/// runs per episode, per session or per call runs small: extracting facts, judging a session, routing a task to
+/// its advice. Backends without a known pair keep their one default for both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tier {
     Small,
@@ -274,7 +274,7 @@ impl Extractor {
         Self::from_vars(
             "MEMSTORE_EXTRACT",
             |k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()),
-            Tier::Strong,
+            Tier::Small,
         )
     }
 
@@ -315,6 +315,30 @@ impl Extractor {
         )
     }
 
+    /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`):
+    /// `MEMSTORE_JUDGE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to advice's, then
+    /// compile's, then extraction's. Its model is `MEMSTORE_JUDGE_MODEL` alone, else the backend's small default
+    /// (Claude Haiku 5.5 on OpenRouter and Anthropic): it reads one session at a time, as many times as there are
+    /// sessions, and says whether advice was applied; it writes no lessons. `MEMSTORE_JUDGE=off` judges nothing.
+    pub fn judge_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars(
+            "MEMSTORE_JUDGE",
+            |k| {
+                var(k).or_else(|| {
+                    (k != "MEMSTORE_JUDGE_MODEL")
+                        .then(|| {
+                            ["MEMSTORE_ADVICE", "MEMSTORE_COMPILE", "MEMSTORE_EXTRACT"]
+                                .iter()
+                                .find_map(|p| var(&k.replacen("MEMSTORE_JUDGE", p, 1)))
+                        })
+                        .flatten()
+                })
+            },
+            Tier::Small,
+        )
+    }
+
     /// The model that routes a task to its advice (`crate::advice::get`): `MEMSTORE_ADVICE_ROUTE` and its `_URL`,
     /// `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's. Its model is
     /// `MEMSTORE_ADVICE_ROUTE_MODEL` alone, else the backend's small default (Claude Haiku 5.5 on OpenRouter and
@@ -346,7 +370,7 @@ impl Extractor {
     }
 
     /// The model `prefix` (`MEMSTORE_EXTRACT`, `MEMSTORE_COMPILE`) and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
-    /// and `_KEY_FILE` name. Unset, OpenRouter (Claude Opus 5.5, Haiku 5.5 to route, or any model `_MODEL` names) when there is
+    /// and `_KEY_FILE` name. Unset, OpenRouter (Claude Haiku 5.5, Opus 5.5 to learn, or any model `_MODEL` names) when there is
     /// an OpenRouter key; `off`, none.
     fn from_vars(
         prefix: &str,

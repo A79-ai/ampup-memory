@@ -175,13 +175,16 @@ pub async fn round(
     store: &Store,
     scope: &Scope,
     cx: &Extractor,
+    judge_cx: Option<&Extractor>,
     tried: &mut BTreeSet<String>,
 ) -> Result<Round> {
     let mut done = Round::default();
-    if judging() {
+    if judging()
+        && let Some(jx) = judge_cx
+    {
         let after = env_secs("MEMSTORE_ADVICE_JUDGE_AFTER_SECS", 1800) as i64 * 1_000_000;
         let max = env_secs("MEMSTORE_ADVICE_JUDGE_MAX", 50) as usize;
-        done.judged = judge(store, scope, cx, after, max).await?;
+        done.judged = judge(store, scope, jx, after, max).await?;
     }
     let (new, audience) = unsorted(store, scope).await?;
     let fresh = new.iter().filter(|id| !tried.contains(*id)).count();

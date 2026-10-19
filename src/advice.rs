@@ -186,6 +186,38 @@ struct Map {
     /// The hash of the situations and skills the links were made from: they're made again when it changes.
     #[serde(default)]
     linked: String,
+    /// A note's key → what it was last written from: its runs, its wrong runs, and the hash of the goals and
+    /// procedures in its prompt. A note is rewritten only once enough has changed since ([`rewrite`]).
+    #[serde(default)]
+    written: BTreeMap<String, Written>,
+}
+
+/// What a note was last written from.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Written {
+    runs: usize,
+    wrong: usize,
+    context: String,
+}
+
+/// New runs a situation needs before its note is rewritten (`MEMSTORE_ADVICE_NOTE_MIN_NEW`, default 5), and new
+/// wrong runs, which say more ([`NOTE_MIN_WRONG`]). A rewrite is one long call to the learning model, the
+/// strongest, so it waits for enough new evidence to change the note.
+fn note_min_new() -> usize {
+    std::env::var("MEMSTORE_ADVICE_NOTE_MIN_NEW")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(5)
+        .max(1)
+}
+const NOTE_MIN_WRONG: usize = 2;
+
+/// Whether a written note is rewritten now: the goals or its procedures changed, or it has enough new runs or new
+/// wrong runs since it was last written.
+fn rewrite(was: &Written, runs: usize, wrong: usize, context: &str) -> bool {
+    was.context != context
+        || runs >= was.runs + note_min_new()
+        || wrong >= was.wrong + NOTE_MIN_WRONG
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -250,6 +282,8 @@ pub struct Learned {
     pub notes: usize,
     /// Situations without enough wrong runs for a note.
     pub too_few: usize,
+    /// Notes whose runs changed, but not yet enough to rewrite them (`MEMSTORE_ADVICE_NOTE_MIN_NEW`).
+    pub waiting: usize,
     /// Notes the advisor model refused or answered without the sections.
     pub dropped: usize,
 }
@@ -832,6 +866,7 @@ pub async fn learn(
     if map.acl != audience {
         // Notes kept for another audience are written again for this one, so none stays readable by the old.
         map.notes.clear();
+        map.written.clear();
         map.linked.clear();
         map.acl = audience;
     }
@@ -885,9 +920,25 @@ pub async fn learn(
         if map.notes.get(&k) == Some(&h) {
             continue;
         }
+        // Something changed; for a note written before, whether it's enough to spend a rewrite on.
+        let wrong = rs.iter().filter(|r| !r.right).count();
+        let context = short_hash(&[&goals, &procedures]);
+        if map.notes.contains_key(&k)
+            && let Some(was) = map.written.get(&k)
+            && !rewrite(was, rs.len(), wrong, &context)
+        {
+            done.waiting += 1;
+            continue;
+        }
+        let w = Written {
+            runs: rs.len(),
+            wrong,
+            context,
+        };
         jobs.push((
             k,
             h,
+            w,
             c.clone(),
             s.clone(),
             sit.when.clone(),
@@ -898,26 +949,28 @@ pub async fn learn(
     // The futures are made here, not in a stream's closure: a closure over borrowed runs would keep the
     // server's spawned learning from being `Send`.
     let mut calls = vec![];
-    for (k, h, c, s, when, procedures, rs) in jobs {
+    for (k, h, w, c, s, when, procedures, rs) in jobs {
         let goals = &goals;
         calls.push(async move {
             let n = note(cx, &c, &s, &when, goals, &procedures, &rs).await;
-            (k, h, n)
+            (k, h, w, n)
         });
     }
-    let written: Vec<(String, String, Result<Option<String>>)> = futures::stream::iter(calls)
-        .buffer_unordered(cx.parallel(PARALLEL))
-        .collect()
-        .await;
+    let written: Vec<(String, String, Written, Result<Option<String>>)> =
+        futures::stream::iter(calls)
+            .buffer_unordered(cx.parallel(PARALLEL))
+            .collect()
+            .await;
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     let mut docs = vec![];
-    for (k, h, n) in written {
+    for (k, h, w, n) in written {
         match n {
             Ok(Some(text)) => {
                 docs.push(
                     Episode::sourced(SOURCE, text.as_bytes(), &entries)
                         .version_of(&format!("{PREFIX}{k}")),
                 );
+                map.written.insert(k.clone(), w);
                 map.notes.insert(k, h);
                 done.notes += 1;
             }
