@@ -9,6 +9,7 @@ mod access_flow;
 mod admin_cli;
 mod alerts;
 mod audit_log;
+mod auth0_cli_login;
 mod auth0_orgs;
 mod backends;
 mod browse_flow;
