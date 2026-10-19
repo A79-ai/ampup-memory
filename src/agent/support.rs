@@ -606,7 +606,7 @@ impl Agent {
             match e.payload {
                 Payload::State(s) => state = Some(s),
                 Payload::Inventory(i) => inventory = Some(i),
-                Payload::Alerts(_) => {}
+                Payload::Alerts(_) | Payload::Usage(_) => {}
             }
         }
         Ok((state.ok_or_else(bad)?, inventory.ok_or_else(bad)?))
