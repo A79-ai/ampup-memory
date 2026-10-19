@@ -2690,6 +2690,7 @@ async fn handle(
                     telemetry_state(&state)?,
                     latest_inventory(&state).await?,
                     usage,
+                    telemetry_advice(&state).await?,
                 ])
             }
             .await
@@ -5035,7 +5036,8 @@ async fn export_telemetry(
     let mut retry_at = std::time::Instant::now();
     let mut failing = false;
     let mut inventory_at = std::time::Instant::now() + tick;
-    let mut counting: Option<tokio::task::JoinHandle<Result<crate::telemetry::Envelope>>> = None;
+    type Counted = (crate::telemetry::Envelope, crate::telemetry::Envelope);
+    let mut counting: Option<tokio::task::JoinHandle<Result<Counted>>> = None;
     let meter = &crate::usage::METER;
     let mut restored = false;
     let mut usage_at = std::time::Instant::now();
@@ -5056,15 +5058,20 @@ async fn export_telemetry(
         if counting.is_none() && std::time::Instant::now() >= inventory_at {
             inventory_at += inventory_every;
             let state = state.clone();
-            counting = Some(tokio::spawn(
-                async move { telemetry_inventory(&state).await },
-            ));
+            counting = Some(tokio::spawn(async move {
+                let inventory = telemetry_inventory(&state).await?;
+                // How advice worked out, counted with the inventory.
+                let advice = telemetry_advice(&state).await?;
+                Ok((inventory, advice))
+            }));
         }
         if counting.as_ref().is_some_and(|c| c.is_finished()) {
             match counting.take().unwrap().await {
-                Ok(Ok(e)) => {
-                    if let Err(err) = outbox.record(&e) {
-                        eprintln!("telemetry: not recorded: {err:#}");
+                Ok(Ok((e, advice))) => {
+                    for e in [&e, &advice] {
+                        if let Err(err) = outbox.record(e) {
+                            eprintln!("telemetry: not recorded: {err:#}");
+                        }
                     }
                     *state.inventory.lock().unwrap() = Some(e);
                 }
@@ -5333,6 +5340,19 @@ async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope
         deployment: DeploymentId::from_env()?,
         sent_at: chrono::Utc::now(),
         payload: Payload::Inventory(inventory),
+    })
+}
+
+/// The advice payload, counted now (`crate::telemetry::advice`).
+async fn telemetry_advice(state: &State) -> Result<crate::telemetry::Envelope> {
+    use crate::telemetry::{CONTRACT, DeploymentId, Envelope, NoteId, Payload};
+    let store = state.store.read().unwrap().clone();
+    let advice = crate::telemetry::advice(&store, &NoteId::salt()).await?;
+    Ok(Envelope {
+        contract: CONTRACT,
+        deployment: DeploymentId::from_env()?,
+        sent_at: chrono::Utc::now(),
+        payload: Payload::Advice(advice),
     })
 }
 

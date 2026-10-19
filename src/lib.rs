@@ -5453,6 +5453,8 @@ fn qa_log_schema() -> Result<Schema> {
         ("ended_at", false, PrimitiveType::Timestamptz),
         ("verdicts", false, PrimitiveType::String),
         ("acl", false, PrimitiveType::String),
+        // How it ended: `agent` (end_session) or `idle` (the server, once it went idle).
+        ("ended_by", false, PrimitiveType::String),
     ])
 }
 

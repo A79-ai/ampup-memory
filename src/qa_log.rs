@@ -96,6 +96,8 @@ pub struct SessionPart {
     pub verdicts: Option<String>,
     #[serde(skip)]
     pub acl: Vec<String>,
+    /// `agent` (end_session) or `idle` (ended by the server).
+    pub ended_by: Option<String>,
 }
 
 /// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
@@ -377,6 +379,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
         let (harness, arm, served, withheld) =
             (oo("harness"), oo("arm"), oo("served"), oo("withheld"));
         let (conversation, verdicts, acl) = (oo("conversation"), oo("verdicts"), oo("acl"));
+        let ended_by = oo("ended_by");
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -425,6 +428,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                             ended_at: ended[i],
                             verdicts: verdicts[i].clone(),
                             acl: acl[i].as_deref().map(split_list).unwrap_or_default(),
+                            ended_by: ended_by[i].clone(),
                         }),
                     },
                 ),
@@ -494,6 +498,7 @@ impl Store {
                 ("ended_at", ts([sp.and_then(|s| s.ended_at)].into_iter())),
                 ("verdicts", opt(sp.and_then(|s| s.verdicts.clone()))),
                 ("acl", opt(list(|s| &s.acl))),
+                ("ended_by", opt(sp.and_then(|s| s.ended_by.clone()))),
             ],
             OnConflict::Recommit,
         )

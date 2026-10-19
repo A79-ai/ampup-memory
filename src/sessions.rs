@@ -283,6 +283,8 @@ pub async fn end(
         (None, _) => None,
     };
     s.ended_at = Some(now_micros());
+    // The sweep ends a session with no arguments; an agent (or its hook) with its own.
+    s.ended_by = Some(if args.is_null() { "idle" } else { "agent" }.into());
     if let Some(t) = &transcript {
         // As a run's trace is kept (`crate::runs::record`), so advice can learn from a rewarded session.
         let mut body = format!("Session {id}\n\nTask: {}\n\nTrace:\n{t}\n", l.question);
@@ -513,6 +515,88 @@ impl Tally {
             self.withheld_failed
         )
     }
+}
+
+/// A scope's sessions as counts, for the control plane (`crate::telemetry::Advice`): no session's text, and
+/// situations by their key, which the telemetry names only by a salted id.
+#[derive(Debug, Default)]
+pub struct Outcomes {
+    pub started: u64,
+    pub open: u64,
+    pub ended_by_agent: u64,
+    pub ended_idle: u64,
+    pub judged: u64,
+    pub unscored: u64,
+    pub holdout: u64,
+    /// By the harness each named (`start_session`'s, as given).
+    pub by_harness: BTreeMap<String, u64>,
+    /// Each situation's sessions, every judged one counted, and the people they were.
+    pub notes: BTreeMap<String, (Tally, std::collections::BTreeSet<String>)>,
+}
+
+/// The scope's sessions as [`Outcomes`].
+pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
+    let mut o = Outcomes::default();
+    for l in crate::qa_log::list(store, scope, None).await? {
+        let Some(s) = l.session.as_ref() else {
+            continue;
+        };
+        o.started += 1;
+        *o.by_harness
+            .entry(s.harness.clone().unwrap_or_default())
+            .or_default() += 1;
+        if s.arm == "holdout" {
+            o.holdout += 1;
+        }
+        match (s.ended_at, s.ended_by.as_deref()) {
+            (None, _) => o.open += 1,
+            (Some(_), Some("idle")) => o.ended_idle += 1,
+            (Some(_), _) => o.ended_by_agent += 1,
+        }
+        let v = s
+            .verdicts
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<Value>(v).ok());
+        let Some(v) = v else {
+            continue;
+        };
+        if v.get("unscored").is_some() {
+            o.unscored += 1;
+            continue;
+        }
+        o.judged += 1;
+        let outcome = v["outcome"].as_str().unwrap_or("unclear");
+        for k in &s.served {
+            let (t, people) = o.notes.entry(k.clone()).or_default();
+            people.insert(l.asker.clone());
+            t.served += 1;
+            let n = &v["notes"][k];
+            if n["applied"].as_bool() == Some(true) {
+                t.applied += 1;
+            }
+            match n["helped"].as_bool() {
+                Some(true) => t.helped += 1,
+                Some(false) => t.not_helped += 1,
+                None => {}
+            }
+            match outcome {
+                "succeeded" => t.served_succeeded += 1,
+                "failed" => t.served_failed += 1,
+                _ => {}
+            }
+        }
+        for k in &s.withheld {
+            let (t, people) = o.notes.entry(k.clone()).or_default();
+            people.insert(l.asker.clone());
+            t.withheld += 1;
+            match outcome {
+                "succeeded" => t.withheld_succeeded += 1,
+                "failed" => t.withheld_failed += 1,
+                _ => {}
+            }
+        }
+    }
+    Ok(o)
 }
 
 /// Each situation's evidence from the scope's judged sessions: each person's latest judged session with it

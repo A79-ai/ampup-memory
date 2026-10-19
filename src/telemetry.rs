@@ -5,9 +5,11 @@
 //! (how the deployment is: version, health, index lag), `inventory` (how much it holds: counts of
 //! scopes, episodes by type and by connector, facts, and schemas) and `alerts` (which of a fixed set of
 //! alerts the engine raised on its own metrics, how bad, since when; `crate::alerts`) and `usage` (an hour's
-//! counters for credits and billing; `crate::usage`). Never sent: fact, episode or passage
+//! counters for credits and billing; `crate::usage`) and `advice` (how the advice served in agents' sessions
+//! worked out: counts per note, the note named by an id salted with the deployment's own secret, so it can be
+//! followed over time and never read or guessed; `crate::sessions`). Never sent: fact, episode or passage
 //! text, a query, a source, an entity, predicate or schema name, an org, team, scope or user name, a
-//! key, a log line. The full Prometheus set (`/metrics`) stays in the account too: its labels carry org
+//! key, a log line, an advice note or its situation, a session's context, conversation or transcript. The full Prometheus set (`/metrics`) stays in the account too: its labels carry org
 //! names.
 //!
 //! The contract is these types. Every field is a number, a time, a version, or a value from a closed
@@ -20,8 +22,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The contract's version: raised when a field is added or its meaning changes. 2 added `inventory`,
-/// 3 `alerts`, 4 `usage`.
-pub const CONTRACT: u32 = 4;
+/// 3 `alerts`, 4 `usage`, 5 `advice`.
+pub const CONTRACT: u32 = 5;
 
 /// One payload a deployment sends.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -49,6 +51,7 @@ pub enum Payload {
     Inventory(Inventory),
     Alerts(Alerts),
     Usage(Usage),
+    Advice(Advice),
 }
 
 /// A deployment id: lowercase letters, digits and `-`, 1 to 64 of them. The control plane mints it;
@@ -790,6 +793,226 @@ pub async fn holdings(store: &crate::Store) -> anyhow::Result<(Inventory, u64)> 
     Ok((inv, bytes))
 }
 
+/// How the advice served in agents' sessions worked out (`crate::sessions`), over every scope, as it stands:
+/// sent with the inventory, each send replacing the last. Notes are named by [`NoteId`] alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "AdviceFields")]
+#[schemars(with = "AdviceFields")]
+pub struct Advice {
+    pub sessions: SessionTotals,
+    /// Sessions by the client they ran in ([`Harness::of`]).
+    pub sessions_by_harness: Counts<Harness>,
+    /// The notes served or withheld in a judged session, the most served first: at most [`Advice::MAX`].
+    pub notes: Vec<NoteOutcomes>,
+}
+
+impl Advice {
+    /// Most notes one payload carries.
+    pub const MAX: usize = 500;
+}
+
+/// [`Advice`] as read, checked into one.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Advice")]
+struct AdviceFields {
+    sessions: SessionTotals,
+    sessions_by_harness: Counts<Harness>,
+    #[schemars(length(max = 500))]
+    notes: Vec<NoteOutcomes>,
+}
+
+impl TryFrom<AdviceFields> for Advice {
+    type Error = String;
+    fn try_from(a: AdviceFields) -> Result<Self, String> {
+        if a.notes.len() > Advice::MAX {
+            return Err(format!("advice carries at most {} notes", Advice::MAX));
+        }
+        Ok(Advice {
+            sessions: a.sessions,
+            sessions_by_harness: a.sessions_by_harness,
+            notes: a.notes,
+        })
+    }
+}
+
+/// Sessions by how they stand.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTotals {
+    pub started: u64,
+    pub open: u64,
+    /// Ended by the agent (`end_session`, or its hook).
+    pub ended_by_agent: u64,
+    /// Ended by the server once idle: an agent that never called `end_session`.
+    pub ended_idle: u64,
+    pub judged: u64,
+    /// Ended, but the judge failed.
+    pub unscored: u64,
+    /// In the holdout arm (advice routed but withheld).
+    pub holdout: u64,
+}
+
+/// The client a session ran in, from the harness it named. No doc comments on variants, as for
+/// [`EpisodeKind`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Harness {
+    ClaudeCode,
+    Codex,
+    Gemini,
+    Cursor,
+    Copilot,
+    ClaudeAi,
+    Chatgpt,
+    Mcp,
+    Other,
+}
+
+impl Harness {
+    /// The harness a session named (`start_session`'s `harness`, free text): one of the set, else `other`.
+    pub fn of(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "claude-code" | "claude" => Harness::ClaudeCode,
+            "codex" => Harness::Codex,
+            "gemini" => Harness::Gemini,
+            "cursor" => Harness::Cursor,
+            "copilot" | "vscode" | "vs-code" => Harness::Copilot,
+            "claude-ai" | "claude.ai" | "claude-desktop" => Harness::ClaudeAi,
+            "chatgpt" | "openai" => Harness::Chatgpt,
+            "mcp" => Harness::Mcp,
+            _ => Harness::Other,
+        }
+    }
+}
+
+/// One note's sessions: every judged session it was served in (with what the judge said) or withheld from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteOutcomes {
+    pub note: NoteId,
+    /// Distinct people among those sessions.
+    pub people: u64,
+    pub served: u64,
+    pub applied: u64,
+    pub helped: u64,
+    pub not_helped: u64,
+    pub served_succeeded: u64,
+    pub served_failed: u64,
+    pub withheld: u64,
+    pub withheld_succeeded: u64,
+    pub withheld_failed: u64,
+}
+
+/// A note's id: 16 lowercase hex digits, the start of a SHA-256 over the deployment's own secret, the scope
+/// and the note's situation ([`NoteId::of`]). The same note keeps its id from one send to the next; the
+/// control plane can't read the situation out of it, or test a guess against it.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(with = "NoteIdSchema")]
+pub struct NoteId(String);
+
+#[derive(JsonSchema)]
+#[schemars(transparent)]
+#[allow(dead_code)]
+struct NoteIdSchema(#[schemars(regex(pattern = r"^[0-9a-f]{16}$"))] String);
+
+impl NoteId {
+    /// The id of `situation`'s note in the scope whose namespace is `ns`, salted with `salt`.
+    pub fn of(salt: &[u8; 32], ns: &str, situation: &str) -> Self {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(salt);
+        h.update(ns.as_bytes());
+        h.update(b"\0");
+        h.update(situation.as_bytes());
+        let d = h.finalize();
+        Self(d[..8].iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The salt note ids are made with: the enrolled deployment's own (`crate::deployment::Credential::salt`),
+    /// else one of this process's alone (a server that isn't enrolled sends nothing).
+    pub fn salt() -> [u8; 32] {
+        static OWN: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        std::env::var("MEMSTORE_DEPLOYMENT_CREDENTIAL")
+            .ok()
+            .and_then(|p| crate::deployment::Credential::load(p.as_ref()).ok())
+            .and_then(|c| c.salt("advice note ids").ok())
+            .unwrap_or_else(|| {
+                *OWN.get_or_init(|| {
+                    let mut s = [0; 32];
+                    s[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+                    s[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+                    s
+                })
+            })
+    }
+}
+
+impl TryFrom<String> for NoteId {
+    type Error = anyhow::Error;
+    fn try_from(v: String) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            v.len() == 16 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "a note id is 16 lowercase hex digits"
+        );
+        Ok(Self(v))
+    }
+}
+
+impl From<NoteId> for String {
+    fn from(n: NoteId) -> String {
+        n.0
+    }
+}
+
+/// How the advice served in `store`'s sessions worked out, every scope's, as [`Advice`]: note ids salted
+/// with `salt`.
+pub async fn advice(store: &crate::Store, salt: &[u8; 32]) -> anyhow::Result<Advice> {
+    let mut a = Advice::default();
+    for scope in store.scopes().await? {
+        let o = crate::sessions::outcomes(store, &scope).await?;
+        let t = &mut a.sessions;
+        t.started += o.started;
+        t.open += o.open;
+        t.ended_by_agent += o.ended_by_agent;
+        t.ended_idle += o.ended_idle;
+        t.judged += o.judged;
+        t.unscored += o.unscored;
+        t.holdout += o.holdout;
+        for (h, n) in o.by_harness {
+            *a.sessions_by_harness.entry(Harness::of(&h)).or_default() += n;
+        }
+        let ns = scope.namespace();
+        for (situation, (n, people)) in o.notes {
+            a.notes.push(NoteOutcomes {
+                note: NoteId::of(salt, &ns, &situation),
+                people: people.len() as u64,
+                served: n.served as u64,
+                applied: n.applied as u64,
+                helped: n.helped as u64,
+                not_helped: n.not_helped as u64,
+                served_succeeded: n.served_succeeded as u64,
+                served_failed: n.served_failed as u64,
+                withheld: n.withheld as u64,
+                withheld_succeeded: n.withheld_succeeded as u64,
+                withheld_failed: n.withheld_failed as u64,
+            });
+        }
+    }
+    a.notes.sort_by(|x, y| {
+        (y.served + y.withheld)
+            .cmp(&(x.served + x.withheld))
+            .then(x.note.cmp(&y.note))
+    });
+    a.notes.truncate(Advice::MAX);
+    Ok(a)
+}
+
 /// Check payloads against the contract, one JSON object per line (a mirror file, or what a
 /// deployment sent): the number that hold to it, or the first line that doesn't and why.
 pub fn check(jsonl: &str) -> anyhow::Result<usize> {
@@ -1363,11 +1586,11 @@ mod usage_tests {
     }
 
     #[test]
-    fn a_usage_payload_holds_to_contract_4_and_reads_back_as_written() {
+    fn a_usage_payload_holds_to_the_contract_and_reads_back_as_written() {
         assert_eq!(check(&line(body())).unwrap(), 1);
         let e: Envelope = serde_json::from_str(&line(body())).unwrap();
         assert_eq!(serde_json::to_value(&e.payload).unwrap()["body"], body());
-        assert_eq!(CONTRACT, 4);
+        assert_eq!(CONTRACT, 5);
     }
 
     #[test]
