@@ -88,6 +88,7 @@ pub struct SessionPart {
     pub arm: String,
     pub served: Vec<String>,
     pub withheld: Vec<String>,
+    /// The episode holding the conversation so far, while the session is open.
     #[serde(skip)]
     pub conversation: Option<String>,
     pub ended_at: Option<i64>,

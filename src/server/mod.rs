@@ -6636,8 +6636,10 @@ async fn start_session(
             found => found?,
         }
     };
+    let signed = provenance(who, "");
     let served =
-        crate::sessions::advise(store, session.scope(), who, l.clone(), found, None).await?;
+        crate::sessions::advise(store, session.scope(), who, &signed, l.clone(), found, None)
+            .await?;
     Ok((l, served))
 }
 
@@ -6652,7 +6654,8 @@ async fn session_advice(
 ) -> Result<crate::sessions::Served> {
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
     let found = advice(session, store, who, question).await?;
-    crate::sessions::advise(store, session.scope(), who, l, found, conversation).await
+    let signed = provenance(who, "");
+    crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
 }
 
 /// Ends session `args.session_id` of the caller (`crate::sessions::end`).

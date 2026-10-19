@@ -5442,7 +5442,8 @@ fn qa_log_schema() -> Result<Schema> {
         // `run` for a run's entry, `session` for an agent session's (`crate::sessions`); none for an answer.
         ("kind", false, PrimitiveType::String),
         // A session's: the harness it ran in, its arm (`advice`, or `holdout`: advice routed but withheld),
-        // the advice situations served and withheld (comma-joined), the conversation so far while it is open,
+        // the advice situations served and withheld (comma-joined), the episode holding the conversation so far
+        // while it is open (the asker's own),
         // when it ended, the judge's verdicts (JSON), and the ACL its transcript episode is kept to.
         ("harness", false, PrimitiveType::String),
         ("arm", false, PrimitiveType::String),

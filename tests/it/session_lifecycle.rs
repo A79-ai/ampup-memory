@@ -345,6 +345,25 @@ async fn advice_served_in_a_session_is_judged_into_the_notes_evidence() {
         (&json!(1), &json!(1), &json!(1), &json!(1)),
         "{next:#}"
     );
+
+    // The same person's next judged session doesn't count twice: a tally is of people, each by their latest.
+    let next_id = next["session_id"].as_str().unwrap().to_string();
+    let (text, err) = call(
+        port,
+        "end_session",
+        json!({"session_id": next_id, "transcript": "refund_charge(ch_8, 3) again"}),
+    )
+    .await;
+    assert!(!err, "{text}");
+    session_until(dir.path(), &next_id, judged).await;
+    let (text, _) = call(
+        port,
+        "start_session",
+        json!({"context": format!("{ROUTED}: refund ch_9")}),
+    )
+    .await;
+    let third: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(third["evidence"]["served"], 1, "{third:#}");
 }
 
 #[tokio::test]
@@ -358,7 +377,7 @@ async fn a_session_never_ended_is_ended_by_the_server_and_judged_from_its_conver
         dir.path(),
         port,
         model_port,
-        &[("MEMSTORE_SESSION_IDLE_SECS", "2")],
+        &[("MEMSTORE_SESSION_IDLE_SECS", "3")],
     )
     .await;
 
@@ -366,7 +385,7 @@ async fn a_session_never_ended_is_ended_by_the_server_and_judged_from_its_conver
     let (text, err) = call(
         port,
         "get_advice",
-        json!({"question": format!("{ROUTED}: refund ch_2"), "conversation_so_far": "CONV-MARK user wants ch_2 refunded"}),
+        json!({"question": format!("{ROUTED}: refund ch_2, my key is {SECRET}"), "conversation_so_far": "CONV-MARK user wants ch_2 refunded"}),
     )
     .await;
     assert!(!err && text.contains("refund_charge"), "{text}");
@@ -380,10 +399,25 @@ async fn a_session_never_ended_is_ended_by_the_server_and_judged_from_its_conver
     let (text, err) = call(
         port,
         "get_advice",
-        json!({"session_id": id, "question": "next step?", "conversation_so_far": "CONV-MARK user wants ch_2 refunded; agent called refund_charge(ch_2, 5)"}),
+        json!({"session_id": id, "question": "next step?", "conversation_so_far": format!("CONV-MARK user wants ch_2 refunded with key {SECRET}; agent called refund_charge(ch_2, 5)")}),
     )
     .await;
     assert!(!err, "{text}");
+    // The log holds neither the conversation (an episode of the asker's own holds it) nor the secret.
+    let open = sessions(dir.path())
+        .await
+        .into_iter()
+        .find(|l| l.answer_id == id)
+        .unwrap();
+    let kept = open.session.as_ref().unwrap().conversation.clone();
+    assert!(
+        kept.as_deref().is_some_and(|e| !e.contains("CONV-MARK")),
+        "{open:#?}"
+    );
+    assert!(
+        !open.question.contains(SECRET) && open.question.contains("[redacted]"),
+        "{open:#?}"
+    );
 
     // Left idle, it is ended and judged from the conversation it last had.
     let l = session_until(dir.path(), &id, judged).await;
@@ -396,10 +430,13 @@ async fn a_session_never_ended_is_ended_by_the_server_and_judged_from_its_conver
         .find(|p| p.contains("You judge how advice"))
         .unwrap();
     assert!(
-        asked.contains("agent called refund_charge(ch_2, 5)"),
+        asked.contains("agent called refund_charge(ch_2, 5)") && !asked.contains(SECRET),
         "{asked}"
     );
 }
+
+/// A secret-looking word, as `memstore hook` redacts them.
+const SECRET: &str = "sk-live-4f9Qa7Zx2Lm8Np3Rt6Vw1Yb5Cd0Ef";
 
 #[tokio::test]
 async fn the_holdout_arm_is_told_nothing_and_its_outcome_kept_for_comparison() {

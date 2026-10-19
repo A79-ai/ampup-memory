@@ -52,6 +52,14 @@ fn relay(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// Most sessions one person may start in a scope in a day: `MEMSTORE_SESSIONS_PER_DAY`, default 200.
+fn max_per_day() -> usize {
+    std::env::var("MEMSTORE_SESSIONS_PER_DAY")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(200)
+}
+
 /// The share of new sessions in the holdout arm: `MEMSTORE_ADVICE_HOLDOUT`, 0 to 1, default 0.
 fn holdout_share() -> f64 {
     std::env::var("MEMSTORE_ADVICE_HOLDOUT")
@@ -97,8 +105,22 @@ pub async fn start(
     crate::qa_log::daily_cap(store, scope, who)
         .await
         .map_err(relay)?;
+    let since = now_micros() - 86_400_000_000;
+    let today = crate::qa_log::list(store, scope, None)
+        .await?
+        .into_iter()
+        .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
+        .count();
+    if today >= max_per_day() {
+        return Err(refuse(format!(
+            "{} has started {today} sessions in {scope} today, the most a day",
+            who.user()
+        )));
+    }
     let harness = text(args, "harness").map(|h| head(h, 40));
-    let context = text(args, "context").map_or_else(String::new, |c| head(c, MAX_CONTEXT));
+    // The log is the catalog owner's to read: secret-looking words never reach it.
+    let context = text(args, "context")
+        .map_or_else(String::new, |c| crate::hook::redact(&head(c, MAX_CONTEXT)));
     // A uniform draw from the id's random bits.
     let id = uuid::Uuid::new_v4();
     let draw = u32::from_be_bytes(id.as_bytes()[..4].try_into().unwrap()) as f64 / u32::MAX as f64;
@@ -151,22 +173,39 @@ pub enum Served {
 }
 
 /// Records an advice step of open session `l`: the routed note `found` (served, or withheld in the holdout
-/// arm) and the conversation so far.
+/// arm) and the conversation so far, kept (redacted) as an episode of the asker's own signed `signed`, which
+/// the log names: the log never holds the conversation itself.
 pub async fn advise(
     store: &Store,
     scope: &Scope,
     who: &Principal,
+    signed: &str,
     mut l: Logged,
     found: Option<(String, String)>,
     conversation: Option<&str>,
 ) -> Result<Served> {
+    let id = l.answer_id.clone();
     let s = l.session.as_mut().expect("a session");
     if s.ended_at.is_some() {
-        return Err(refuse(format!("session {} has ended", l.answer_id)));
+        return Err(refuse(format!("session {id} has ended")));
     }
     let mut changed = false;
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
-        s.conversation = Some(tail(c, MAX_TRANSCRIPT));
+        crate::qa_log::daily_cap(store, scope, who)
+            .await
+            .map_err(relay)?;
+        let body = crate::hook::redact(&tail(c, MAX_TRANSCRIPT));
+        let acl: Vec<&str> = s.acl.iter().map(String::as_str).collect();
+        let ep = Episode::sourced(
+            &format!("{signed}session:{id}:conversation"),
+            body.as_bytes(),
+            &acl,
+        )
+        .version_of(&format!("sessions/{id}/conversation"));
+        store
+            .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
+            .await?;
+        s.conversation = Some(ep.episode_id);
         changed = true;
     }
     let served = match found {
@@ -228,10 +267,16 @@ pub async fn end(
             _ => return Err(refuse("reward is a number from -1 to 1".into())),
         },
     };
-    let transcript = text(args, "transcript")
-        .map(|t| tail(t, MAX_TRANSCRIPT))
-        .or_else(|| s.conversation.take());
-    s.conversation = None;
+    // The transcript given, else the last conversation the session was sent (its episode).
+    let transcript = match (text(args, "transcript"), s.conversation.take()) {
+        (Some(t), _) => Some(crate::hook::redact(&tail(t, MAX_TRANSCRIPT))),
+        (None, Some(e)) => store
+            .episode_bodies(scope, vec![e.clone()])
+            .await?
+            .remove(&e)
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        (None, None) => None,
+    };
     s.ended_at = Some(now_micros());
     if let Some(t) = &transcript {
         // As a run's trace is kept (`crate::runs::record`), so advice can learn from a rewarded session.
@@ -449,9 +494,9 @@ impl Tally {
             return "Evidence: none yet (a candidate: no judged session has used it).".into();
         }
         format!(
-            "Evidence so far: served in {} judged sessions, applied in {}, helped in {}, didn't help in {}; \
-             sessions it was served in: {} succeeded, {} failed; withheld (holdout): {} sessions, {} succeeded, \
-             {} failed.",
+            "Evidence so far (each person's latest judged session): served to {}, applied by {}, helped {}, \
+             didn't help {}; sessions it was served in: {} succeeded, {} failed; withheld (holdout): {} sessions, \
+             {} succeeded, {} failed.",
             self.served,
             self.applied,
             self.helped,
@@ -465,9 +510,12 @@ impl Tally {
     }
 }
 
-/// Each situation's evidence from the scope's judged sessions.
+/// Each situation's evidence from the scope's judged sessions: each person's latest judged session with it
+/// only, so no one person's sessions make a tally.
 pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, Tally>> {
     let mut out: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut counted: std::collections::BTreeSet<(String, String)> = Default::default();
+    // Newest first.
     for l in crate::qa_log::list(store, scope, None).await? {
         let Some(s) = l.session.as_ref() else {
             continue;
@@ -483,7 +531,10 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
             continue;
         }
         let outcome = v["outcome"].as_str().unwrap_or("unclear");
-        for k in &s.served {
+        let first = |k: &String, counted: &mut std::collections::BTreeSet<(String, String)>| {
+            counted.insert((k.clone(), l.asker.clone()))
+        };
+        for k in s.served.iter().filter(|k| first(k, &mut counted)) {
             let t = out.entry(k.clone()).or_default();
             t.served += 1;
             let n = &v["notes"][k];
@@ -501,7 +552,7 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
                 _ => {}
             }
         }
-        for k in &s.withheld {
+        for k in s.withheld.iter().filter(|k| first(k, &mut counted)) {
             let t = out.entry(k.clone()).or_default();
             t.withheld += 1;
             match outcome {
