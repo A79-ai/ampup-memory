@@ -3,6 +3,9 @@
 # and the BigQuery surface (remote functions, inbox, remember, ask). Several installs can share a project: every
 # name carries var.name, and nothing here is authoritative over IAM or project services.
 #   terraform apply -var project=<id> -var bucket=<globally unique> -var image=<engine image>
+# With the customer's own bucket and dataset (made by deploy/iam/gcp/byoc or byovpc; its outputs say what to pass),
+# they are read, checked and used, never created, changed or deleted:
+#   terraform apply -var project=<id> -var existing_bucket=<bucket> -var existing_dataset=<dataset> -var image=...
 
 terraform {
   required_version = ">= 1.5"
@@ -17,13 +20,24 @@ variable "region" {
   default = "us-central1"
 }
 variable "name" {
-  description = "Prefix of every resource; the BigQuery dataset is <name with _>_api."
+  description = "Prefix of every resource; the BigQuery dataset made here is <name with _>_api."
   type        = string
   default     = "memstore"
 }
 variable "bucket" {
-  description = "New bucket for the Iceberg tables, episode bodies and the search index."
+  description = "New bucket for the Iceberg tables, episode bodies and the search index. Leave empty with existing_bucket."
   type        = string
+  default     = ""
+}
+variable "existing_bucket" {
+  description = "The customer's own bucket (deploy/iam's `bucket` output): used as is, never created, changed or deleted here."
+  type        = string
+  default     = ""
+}
+variable "existing_dataset" {
+  description = "The customer's own BigQuery dataset in var.region (deploy/iam's `dataset` output): its routines and inbox go in it; never created or deleted here."
+  type        = string
+  default     = ""
 }
 variable "image" {
   description = "The engine image (Artifact Registry)."
@@ -50,7 +64,10 @@ variable "ingest_minutes" {
 locals {
   p          = var.project
   r          = var.region
-  ds         = "${replace(var.name, "-", "_")}_api"
+  adopt_b    = var.existing_bucket != ""
+  adopt_ds   = var.existing_dataset != ""
+  bucket     = local.adopt_b ? data.google_storage_bucket.existing[0].name : google_storage_bucket.data[0].name
+  ds         = local.adopt_ds ? data.google_bigquery_dataset.existing[0].dataset_id : google_bigquery_dataset.api[0].dataset_id
   conn       = "${var.region}.${var.name}"
   sql_vars   = { PROJECT = local.p, DATASET = local.ds, CONNECTION = local.conn, MODEL = var.answer_model }
   labels     = { "memstore-install" = var.name }
@@ -66,7 +83,30 @@ resource "google_project_service" "apis" {
   disable_on_destroy = false
 }
 
+# Exactly one of bucket and existing_bucket.
+resource "terraform_data" "bucket_named" {
+  lifecycle {
+    precondition {
+      condition     = (var.bucket == "") != (var.existing_bucket == "")
+      error_message = "Name the bucket: -var bucket=<new bucket> to create one, or -var existing_bucket=<your bucket> to use yours (not both)."
+    }
+  }
+}
+
+# The customer's bucket: read (storage.buckets.get, which deploy/iam grants the vendor), and checked.
+data "google_storage_bucket" "existing" {
+  count = local.adopt_b ? 1 : 0
+  name  = var.existing_bucket
+  lifecycle {
+    postcondition {
+      condition     = self.uniform_bucket_level_access && self.public_access_prevention == "enforced"
+      error_message = "gs://${var.existing_bucket} must have uniform bucket-level access and public access prevented. Its owner runs: gcloud storage buckets update gs://${var.existing_bucket} --uniform-bucket-level-access --public-access-prevention"
+    }
+  }
+}
+
 resource "google_storage_bucket" "data" {
+  count                       = local.adopt_b ? 0 : 1
   project                     = local.p
   name                        = var.bucket
   location                    = local.r
@@ -79,7 +119,7 @@ resource "google_storage_bucket" "data" {
 
 resource "google_biglake_iceberg_catalog" "catalog" {
   project      = local.p
-  name         = google_storage_bucket.data.name
+  name         = local.bucket
   catalog_type = "CATALOG_TYPE_GCS_BUCKET"
   # The engine reads and writes the bucket as its own service account (no vended credentials).
   credential_mode = "CREDENTIAL_MODE_END_USER"
@@ -103,7 +143,7 @@ resource "google_service_account" "ingest" {
 
 resource "google_storage_bucket_iam_member" "data" {
   for_each = { engine = google_service_account.engine.email, ingest = google_service_account.ingest.email }
-  bucket   = google_storage_bucket.data.name
+  bucket   = local.bucket
   role     = "roles/storage.objectAdmin"
   member   = "serviceAccount:${each.value}"
 }
@@ -147,9 +187,23 @@ resource "google_bigquery_connection_iam_member" "users" {
   member        = "serviceAccount:${each.value}"
 }
 
-resource "google_bigquery_dataset" "api" {
+# The customer's dataset: read (bigquery.datasets.get, which deploy/iam grants the vendor), and checked.
+data "google_bigquery_dataset" "existing" {
+  count      = local.adopt_ds ? 1 : 0
   project    = local.p
-  dataset_id = local.ds
+  dataset_id = var.existing_dataset
+  lifecycle {
+    postcondition {
+      condition     = lower(self.location) == lower(local.r)
+      error_message = "${local.p}:${var.existing_dataset} is in ${self.location}; its remote functions call the connection in ${local.r}. Pass a dataset in ${local.r}, or its owner makes one: bq mk --dataset --location ${local.r} ${local.p}:<dataset>"
+    }
+  }
+}
+
+resource "google_bigquery_dataset" "api" {
+  count      = local.adopt_ds ? 0 : 1
+  project    = local.p
+  dataset_id = "${replace(var.name, "-", "_")}_api"
   location   = local.r
   labels     = local.labels
   # ponytail: test installs; a customer install should keep its inbox on destroy
@@ -159,14 +213,14 @@ resource "google_bigquery_dataset" "api" {
 resource "google_bigquery_dataset_iam_member" "data" {
   for_each   = { engine = google_service_account.engine.email, ingest = google_service_account.ingest.email }
   project    = local.p
-  dataset_id = google_bigquery_dataset.api.dataset_id
+  dataset_id = local.ds
   role       = "roles/bigquery.dataEditor"
   member     = "serviceAccount:${each.value}"
 }
 
 resource "google_bigquery_routine" "search" {
   project         = local.p
-  dataset_id      = google_bigquery_dataset.api.dataset_id
+  dataset_id      = local.ds
   routine_id      = "search"
   routine_type    = "SCALAR_FUNCTION"
   definition_body = ""
@@ -188,7 +242,7 @@ resource "google_bigquery_routine" "search" {
 
 resource "google_bigquery_routine" "episode" {
   project         = local.p
-  dataset_id      = google_bigquery_dataset.api.dataset_id
+  dataset_id      = local.ds
   routine_id      = "episode"
   routine_type    = "SCALAR_FUNCTION"
   definition_body = ""
@@ -215,7 +269,7 @@ resource "google_bigquery_routine" "episode" {
 # The engine calls this once at start, with a nonce only it knows, to learn BigQuery's caller id.
 resource "google_bigquery_routine" "whoami" {
   project         = local.p
-  dataset_id      = google_bigquery_dataset.api.dataset_id
+  dataset_id      = local.ds
   routine_id      = "_whoami"
   routine_type    = "SCALAR_FUNCTION"
   definition_body = ""
@@ -273,9 +327,9 @@ resource "google_cloud_run_v2_service" "engine" {
           MEMSTORE_PLATFORM        = "gcp"
           GCP_PROJECT              = local.p
           GCP_REGION               = local.r
-          GCS_BUCKET               = google_storage_bucket.data.name
+          GCS_BUCKET               = local.bucket
           MEMSTORE_SERVE_BIND      = "0.0.0.0"
-          MEMSTORE_INDEX_URI       = "gs://${google_storage_bucket.data.name}/_index"
+          MEMSTORE_INDEX_URI       = "gs://${local.bucket}/_index"
           MEMSTORE_CALLER_IDENTITY = "google"
           MEMSTORE_WHOAMI_FUNCTION = "${local.p}.${local.ds}._whoami"
           MEMSTORE_INBOX_TABLE     = "${local.p}.${local.ds}.inbox"
@@ -325,7 +379,7 @@ resource "google_cloud_run_v2_job" "load" {
       volumes {
         name = "corpora"
         gcs {
-          bucket    = google_storage_bucket.data.name
+          bucket    = local.bucket
           read_only = true
         }
       }
@@ -340,7 +394,7 @@ resource "google_cloud_run_v2_job" "load" {
           mount_path = "/data"
         }
         dynamic "env" {
-          for_each = { MEMSTORE_PLATFORM = "gcp", GCP_PROJECT = local.p, GCS_BUCKET = google_storage_bucket.data.name }
+          for_each = { MEMSTORE_PLATFORM = "gcp", GCP_PROJECT = local.p, GCS_BUCKET = local.bucket }
           content {
             name  = env.key
             value = env.value
@@ -352,7 +406,7 @@ resource "google_cloud_run_v2_job" "load" {
 }
 
 resource "google_storage_bucket_object" "ingest_sh" {
-  bucket = google_storage_bucket.data.name
+  bucket = local.bucket
   name   = "_bin/ingest.sh"
   source = "${path.module}/../ingest.sh"
 }
@@ -371,7 +425,7 @@ resource "google_cloud_run_v2_job" "ingest" {
       volumes {
         name = "bin"
         gcs {
-          bucket    = google_storage_bucket.data.name
+          bucket    = local.bucket
           read_only = true
         }
       }
@@ -390,7 +444,7 @@ resource "google_cloud_run_v2_job" "ingest" {
           for_each = {
             GCP_PROJECT          = local.p
             GCP_REGION           = local.r
-            GCS_BUCKET           = google_storage_bucket.data.name
+            GCS_BUCKET           = local.bucket
             MEMSTORE_DATASET     = local.ds
             MEMSTORE_CONNECTION  = local.conn
             MEMSTORE_LOAD_JOB    = google_cloud_run_v2_job.load.name
