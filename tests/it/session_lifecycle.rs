@@ -20,15 +20,15 @@ use sha2::Digest;
 use crate::claude_code_plugin::{Server, free_port};
 use crate::fake_model::{Model, fake_model};
 
-const SITUATION: &str = "refunds/refund-a-charge";
+pub(crate) const SITUATION: &str = "refunds/refund-a-charge";
 /// In a question, routes it to [`SITUATION`]; nowhere else in a prompt.
-const ROUTED: &str = "ZREFUND";
+pub(crate) const ROUTED: &str = "ZREFUND";
 const NOTE: &str = "# Advice: refund a charge\n\n## When\nA customer wants one charge refunded.\n\n## Steps\n\
 1. Find the charge with get_charge.\n2. Refund it with refund_charge(charge_id, amount).\n\n## Pitfalls\n\
 Refunding the whole order instead of the one charge.\n\n## Evidence\nThe wrong run refunded the order.";
 
 /// The fake model as the advice writer (sorting runs, writing the note), the router and the judge.
-fn model(judge: Value) -> Arc<Mutex<Model>> {
+pub(crate) fn model(judge: Value) -> Arc<Mutex<Model>> {
     Arc::new(Mutex::new(Model {
         replies: vec![
             (
@@ -47,7 +47,7 @@ fn model(judge: Value) -> Arc<Mutex<Model>> {
     }))
 }
 
-fn helped() -> Value {
+pub(crate) fn helped() -> Value {
     json!({"outcome": "succeeded", "notes": {SITUATION: {"applied": true, "helped": true,
            "why": "It refunded the one charge."}}})
 }
@@ -95,7 +95,7 @@ async fn serve(dir: &std::path::Path, port: u16, model_port: u16, env: &[(&str, 
 }
 
 /// Every model (extraction, routing, advice, judging) is the fake.
-fn model_env(c: &mut Command, model_port: u16) {
+pub(crate) fn model_env(c: &mut Command, model_port: u16) {
     c.env("MEMSTORE_EXTRACT", "openai")
         .env(
             "MEMSTORE_EXTRACT_URL",
@@ -111,7 +111,7 @@ fn model_env(c: &mut Command, model_port: u16) {
 }
 
 /// One MCP tool call: its text, and whether it is an error.
-async fn call(port: u16, tool: &str, args: Value) -> (String, bool) {
+pub(crate) async fn call(port: u16, tool: &str, args: Value) -> (String, bool) {
     let v = rpc(
         port,
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -140,7 +140,7 @@ async fn rpc(port: u16, body: Value) -> Value {
 
 /// A catalog in `dir` with advice for [`SITUATION`], learned the way an org's is: runs recorded and rewarded
 /// over MCP (one went wrong), then `memstore advice`.
-async fn advised(dir: &std::path::Path, model_port: u16) {
+pub(crate) async fn advised(dir: &std::path::Path, model_port: u16) {
     let port = free_port();
     let server = serve(dir, port, model_port, &[]).await;
     for (task, reward) in [

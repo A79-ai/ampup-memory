@@ -79,6 +79,20 @@ impl Credential {
         Ok(())
     }
 
+    /// A secret of this deployment's own for `purpose`, derived from its key: what it salts the ids it
+    /// sends with, so the control plane can't test a guess against one (`crate::telemetry::NoteId`). It
+    /// changes when the key is rotated.
+    pub fn salt(&self, purpose: &str) -> Result<[u8; 32]> {
+        use sha2::Digest;
+        let key = self.key()?;
+        let mut h = sha2::Sha256::new();
+        h.update(b"memstore salt\0");
+        h.update(purpose.as_bytes());
+        h.update(b"\0");
+        h.update(key.to_bytes());
+        Ok(h.finalize().into())
+    }
+
     fn key(&self) -> Result<SigningKey> {
         let bytes: [u8; 32] = B64
             .decode(&self.secret_key)?
