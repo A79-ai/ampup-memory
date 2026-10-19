@@ -268,7 +268,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
                 eprintln!("memstore: no session: {e:#}");
                 None
             });
-            say(harness, true, &[opened, recalled?])
+            say(harness, true, &[opened, recalled_or_none(recalled)])
         }
         "prompt" => {
             let prompt = prompt_of(&input);
@@ -286,7 +286,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
                 eprintln!("memstore: no advice: {e:#}");
                 None
             });
-            say(harness, false, &[advised, recalled?])
+            say(harness, false, &[advised, recalled_or_none(recalled)])
         }
         other => {
             bail!("no hook {other:?}: session-start, prompt, stop, session-end, end or status")
@@ -370,6 +370,15 @@ fn first_prompt(session: &str) -> bool {
         .create_new(true)
         .open(marker)
         .is_ok()
+}
+
+/// What recall found, or nothing when it failed (said on stderr): a failed search (a store not yet indexed,
+/// say) must not cost the session the parts that did work, such as its id.
+fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
+    recalled.unwrap_or_else(|e| {
+        eprintln!("memstore hook: {e:#}");
+        None
+    })
 }
 
 /// Adds `parts` to the session's context, as the harness takes a hook's output; nothing when all are empty.
