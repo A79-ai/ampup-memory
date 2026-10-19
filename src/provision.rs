@@ -300,7 +300,8 @@ impl Gcp {
             unconfirmed.push(("--existing-dataset", d.clone()));
         }
         let lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-        // Changing it only narrows what init may do (and renames what it makes), so the plan's word is enough.
+        // It renames which service accounts and resources init adopts and deploys as, so a name only the plan
+        // gives is confirmed here like the bucket and dataset.
         let template = existing
             .iam_template
             .as_deref()
@@ -308,6 +309,11 @@ impl Gcp {
             .or_else(|| Some(input("iamTemplate")).filter(|s| !s.is_empty()))
             .or_else(|| Some(input("iam_template")).filter(|s| !s.is_empty()))
             .filter(|s| !s.is_empty());
+        if existing.iam_template.is_none()
+            && let Some(t) = &template
+        {
+            unconfirmed.push(("--iam-template", t.clone()));
+        }
         if let Some(t) = &template {
             // As deploy/iam/gcp validates its `name`.
             anyhow::ensure!(
