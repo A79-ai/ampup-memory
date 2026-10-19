@@ -15,7 +15,12 @@ terraform apply \
 terraform output vendor_service_account   # send to the vendor
 terraform output agent_service_account    # the vendor lets it read image signatures
 terraform output nodes_service_account    # the vendor lets it pull the engine image
+terraform output -raw terraform_vars      # the same for deploy/gcp/terraform: -var existing_bucket=… -var existing_dataset=…
 ```
+
+The bucket (and with `cloud_run = true` the `<name>_api` dataset) is made here and stays yours; the vendor adopts
+it by name and can't create, change or delete it. See
+[Who creates the bucket and the dataset](../../../../docs/privileges.md#who-creates-the-bucket-and-the-dataset).
 
 **Use a project for memstore alone.** Workload Identity trusts the engine's Kubernetes service account
 (`memstore/memstore`) in every GKE cluster of the project, so anyone who can create a cluster there could run a pod

@@ -7,6 +7,10 @@
 //!
 //! The GCP rows mirror `deploy/gcp/terraform` (the production module): the same names, flags, environment and
 //! grants, less what the plan doesn't list (the inbox, `remember`/`ask` and scheduled ingest).
+//!
+//! The bucket and the BigQuery dataset may be the customer's own ([`Existing`], `--existing-bucket` and
+//! `--existing-dataset`), as the IAM templates in `deploy/iam` make them: then `init` only checks that each exists, is
+//! readable and is as memstore needs it, and never creates, changes or grants on it; the customer's side does that.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
@@ -150,7 +154,12 @@ pub fn rows_not_yet(target: &str) -> Option<&'static [&'static str]> {
 const SERVICE: &str = "memstore-engine";
 const JOB: &str = "memstore-load";
 const CONNECTION: &str = "memstore";
-const DATASET: &str = "memstore_api";
+/// The description `init` gives each routine it creates: in a dataset that isn't memstore's, it replaces only routines
+/// carrying it.
+pub const MARKER: &str = "Created by memstore init; replaced on each apply.";
+
+/// The dataset `init` creates when the customer brings none (the IAM templates' `<name>_api`, name `memstore`).
+pub const DATASET: &str = "memstore_api";
 /// The group every caller is in (the Terraform module's `audience` default).
 const AUDIENCE: &str = "everyone";
 /// The engine's project roles (`deploy/gcp/terraform`, `google_project_iam_member.engine`).
@@ -189,12 +198,29 @@ const FUNCTIONS: [(&str, &str, &str, &str, Option<u32>); 3] = [
     ("_whoami", "nonce STRING", "STRING", "/whoami", None),
 ];
 
+/// The customer's own bucket and dataset, to adopt rather than create (flags, else the plan's `existingBucket` and
+/// `existingDataset` inputs).
+#[derive(Clone, Debug, Default)]
+pub struct Existing {
+    pub bucket: Option<String>,
+    pub dataset: Option<String>,
+}
+
 /// A GCP plan: the wizard's inputs, checked, and what `init` adds.
 #[derive(Clone, Debug)]
 pub struct Gcp {
     pub project: String,
     pub region: String,
     pub bucket: String,
+    /// The bucket is the customer's: checked, never created, changed or granted on.
+    pub bucket_existing: bool,
+    /// The BigQuery dataset the functions go in.
+    pub dataset: String,
+    /// The dataset is the customer's: checked, never created.
+    pub dataset_existing: bool,
+    /// Names to adopt that only the plan gave (the control plane chose them, no flag here confirmed them): each
+    /// as its flag and value. `init` adopts none of them unconfirmed.
+    pub unconfirmed: Vec<(&'static str, String)>,
     /// The engine image; when the plan names none, the one an existing service runs.
     pub image: Option<String>,
     pub org: String,
@@ -216,13 +242,14 @@ fn valid(
 }
 
 impl Gcp {
-    /// From the session's plan (`{cloud, inputs: {project, region, bucket}}`), its names checked: they go into
-    /// commands and SQL.
+    /// From the session's plan (`{cloud, inputs: {project, region, bucket, existingBucket?, existingDataset?}}`)
+    /// and `existing` (which wins over the plan), its names checked: they go into commands and SQL.
     pub fn from_plan(
         plan: &Value,
         org: &str,
         admin: Option<&str>,
         image: Option<&str>,
+        existing: &Existing,
     ) -> Result<Self> {
         let input = |k: &str| {
             plan["inputs"][k]
@@ -231,6 +258,27 @@ impl Gcp {
                 .trim()
                 .to_string()
         };
+        // A flag, else the plan's input (camelCase as the wizard writes it, or snake_case).
+        let adopt = |flag: &Option<String>, camel: &str, snake: &str| {
+            flag.as_deref()
+                .map(|s| s.trim().to_string())
+                .or_else(|| Some(input(camel)).filter(|s| !s.is_empty()))
+                .or_else(|| Some(input(snake)).filter(|s| !s.is_empty()))
+                .filter(|s| !s.is_empty())
+        };
+        let existing_bucket = adopt(&existing.bucket, "existingBucket", "existing_bucket");
+        let existing_dataset = adopt(&existing.dataset, "existingDataset", "existing_dataset");
+        let mut unconfirmed = vec![];
+        if existing.bucket.is_none()
+            && let Some(b) = &existing_bucket
+        {
+            unconfirmed.push(("--existing-bucket", b.clone()));
+        }
+        if existing.dataset.is_none()
+            && let Some(d) = &existing_dataset
+        {
+            unconfirmed.push(("--existing-dataset", d.clone()));
+        }
         let lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
         let image = image
             .map(str::to_string)
@@ -256,10 +304,22 @@ impl Gcp {
             region: valid("region", &input("region"), lower, 2..=40)?,
             bucket: valid(
                 "bucket",
-                &input("bucket"),
+                existing_bucket
+                    .as_deref()
+                    .unwrap_or(&input("bucket"))
+                    .trim_start_matches("gs://"),
                 |b| lower(b) || b == b'_' || b == b'.',
                 3..=222,
             )?,
+            bucket_existing: existing_bucket.is_some(),
+            dataset: valid(
+                "dataset",
+                existing_dataset.as_deref().unwrap_or(DATASET),
+                |b| b.is_ascii_alphanumeric() || b == b'_',
+                1..=1024,
+            )?,
+            dataset_existing: existing_dataset.is_some(),
+            unconfirmed,
             image,
             org: org.into(),
             admin: admin.map(str::to_string),
@@ -287,7 +347,7 @@ impl Gcp {
             "Cloud Run service" => SERVICE.into(),
             "Cloud Run job" => JOB.into(),
             "BigQuery connection" => self.connection(),
-            "BigQuery functions" => format!("{DATASET}.search, {DATASET}.episode"),
+            "BigQuery functions" => format!("{d}.search, {d}.episode", d = self.dataset),
             "Org" => self.org.clone(),
             _ => String::new(),
         }
@@ -522,7 +582,10 @@ impl Gcp {
             ("MEMSTORE_SERVE_BIND", "0.0.0.0".into()),
             ("MEMSTORE_INDEX_URI", format!("gs://{}/_index", self.bucket)),
             ("MEMSTORE_CALLER_IDENTITY", "google".into()),
-            ("MEMSTORE_WHOAMI_FUNCTION", format!("{p}.{DATASET}._whoami")),
+            (
+                "MEMSTORE_WHOAMI_FUNCTION",
+                format!("{p}.{}._whoami", self.dataset),
+            ),
         ]
         .map(|(k, v)| format!("{k}={v}"))
         .join(",");
@@ -677,12 +740,37 @@ impl Gcp {
         )
     }
 
-    fn dataset(&self) -> String {
-        format!("{}:{DATASET}", self.project)
+    fn dataset_ref(&self) -> String {
+        format!("{}:{}", self.project, self.dataset)
     }
 
     fn dataset_show(&self) -> Cmd {
-        self.bq(false, &["show", "--format=json", &self.dataset()])
+        self.bq(false, &["show", "--format=json", &self.dataset_ref()])
+    }
+
+    /// Read access to the customer's dataset for `member` (the fix when it can't be read).
+    fn dataset_grant_read(&self, member: &str) -> Cmd {
+        self.bq(
+            true,
+            &[
+                "add-iam-policy-binding",
+                "--member",
+                member,
+                "--role",
+                "roles/bigquery.metadataViewer",
+                &self.dataset_ref(),
+            ],
+        )
+    }
+
+    /// Read access to the customer's bucket's metadata (`storage.buckets.get`, no objects) for `member`.
+    fn bucket_grant_read(&self, member: &str) -> Cmd {
+        self.bucket_grant(member, "roles/storage.bucketViewer")
+    }
+
+    /// Who `gcloud` runs as.
+    fn account(&self) -> Cmd {
+        self.gcloud(false, &["config", "get-value", "account"])
     }
 
     fn dataset_create(&self) -> Cmd {
@@ -693,7 +781,7 @@ impl Gcp {
                 "--dataset",
                 "--location",
                 &self.region,
-                &self.dataset(),
+                &self.dataset_ref(),
             ],
         )
     }
@@ -705,7 +793,7 @@ impl Gcp {
                 "show",
                 "--routine",
                 "--format=json",
-                &format!("{}.{name}", self.dataset()),
+                &format!("{}.{name}", self.dataset_ref()),
             ],
         )
     }
@@ -716,9 +804,10 @@ impl Gcp {
             .map(|n| format!(", max_batching_rows = {n}"))
             .unwrap_or_default();
         let sql = format!(
-            "CREATE OR REPLACE FUNCTION `{p}.{DATASET}.{name}`({args}) RETURNS {returns} REMOTE WITH CONNECTION \
-             `{c}` OPTIONS (endpoint = '{url}{path}'{batching})",
+            "CREATE OR REPLACE FUNCTION `{p}.{d}.{name}`({args}) RETURNS {returns} REMOTE WITH CONNECTION \
+             `{c}` OPTIONS (endpoint = '{url}{path}'{batching}, description = '{MARKER}')",
             p = self.project,
+            d = self.dataset,
             c = self.connection(),
         );
         self.bq(
@@ -780,6 +869,7 @@ impl Gcp {
             c.clear();
         }
         c.extend(match kind {
+            "Bucket" if self.bucket_existing => vec![self.bucket_describe()],
             "Bucket" => vec![
                 self.bucket_describe(),
                 self.bucket_create(),
@@ -787,8 +877,11 @@ impl Gcp {
             ],
             "BigLake catalog" => vec![self.catalog_describe(), self.catalog_create()],
             "Service account" => {
-                let mut v = vec![self.sa_describe(), self.sa_create(), self.bucket_policy()];
-                v.push(self.bucket_grant(&sa, "roles/storage.objectAdmin"));
+                let mut v = vec![self.sa_describe(), self.sa_create()];
+                if !self.bucket_existing {
+                    v.push(self.bucket_policy());
+                    v.push(self.bucket_grant(&sa, "roles/storage.objectAdmin"));
+                }
                 v.push(self.project_policy());
                 v.extend(ENGINE_ROLES.iter().map(|r| self.project_grant(&sa, r)));
                 v
@@ -811,7 +904,10 @@ impl Gcp {
                 self.connection_grant(&sa, "roles/bigquery.connectionUser"),
             ],
             "BigQuery functions" => {
-                let mut v = vec![self.dataset_show(), self.dataset_create()];
+                let mut v = vec![self.dataset_show()];
+                if !self.dataset_existing {
+                    v.push(self.dataset_create());
+                }
                 for f in &FUNCTIONS {
                     v.push(self.function_show(f.0));
                     v.push(self.function_create(f, url));
@@ -897,6 +993,20 @@ impl<'a> Apply<'a> {
         }
     }
 
+    /// The retry, less `flag` and its value (for a fix that gives the flag another value).
+    fn retry_without(&self, flag: &str) -> String {
+        let mut out: Vec<&str> = vec![];
+        let mut words = self.retry.split(' ');
+        while let Some(w) = words.next() {
+            if w == flag {
+                words.next();
+            } else {
+                out.push(w);
+            }
+        }
+        out.join(" ")
+    }
+
     fn run(&mut self, cmd: &Cmd) -> Step<Output> {
         println!("  $ {cmd}");
         self.runner.run(cmd).map_err(|e| Failed {
@@ -920,6 +1030,50 @@ impl<'a> Apply<'a> {
             reason: gist(&out.stderr),
             fix: cmd.to_string(),
         })
+    }
+
+    /// A read of something the customer owns: its JSON, or None when it isn't there. When it can't be read, the
+    /// fix is the grant (made by its owner) that lets whoever runs `init` read it: `grant` of their IAM member.
+    fn read_theirs(
+        &mut self,
+        cmd: &Cmd,
+        what: &str,
+        grant: impl Fn(&str) -> Cmd,
+    ) -> Step<Option<Value>> {
+        let out = self.run(cmd)?;
+        if out.ok {
+            return Ok(Some(
+                serde_json::from_str(&out.stdout).unwrap_or(Value::Null),
+            ));
+        }
+        if not_found(&out.stderr) {
+            return Ok(None);
+        }
+        let member = self.member();
+        Err(Failed {
+            reason: format!("{what} can't be read as {member}: {}", gist(&out.stderr)),
+            fix: format!(
+                "{}   # by its owner (the IAM templates in deploy/iam grant the vendor account this); then {}",
+                grant(&member),
+                self.retry
+            ),
+        })
+    }
+
+    /// The IAM member `gcloud` runs as, for a fix to name; a placeholder when it can't be told.
+    fn member(&mut self) -> String {
+        let cmd = self.gcp.account();
+        let account = self
+            .run(&cmd)
+            .ok()
+            .filter(|o| o.ok)
+            .map(|o| o.stdout.trim().to_string())
+            .filter(|a| !a.is_empty() && !a.contains(char::is_whitespace));
+        match account {
+            Some(a) if a.ends_with(".gserviceaccount.com") => format!("serviceAccount:{a}"),
+            Some(a) => format!("user:{a}"),
+            None => "<the account running init>".into(),
+        }
     }
 
     /// A change; when it fails, the fix is to run it (once what it says is put right).
@@ -1027,9 +1181,31 @@ impl<'a> Apply<'a> {
 
     fn bucket(&mut self) -> Step<Done> {
         let g = self.gcp;
-        let Some(b) = self.read(&g.bucket_describe())? else {
-            self.exec(&g.bucket_create())?;
-            return Ok(Done::Created);
+        let b = if g.bucket_existing {
+            let what = format!("{} (--existing-bucket)", g.gs());
+            let Some(b) =
+                self.read_theirs(&g.bucket_describe(), &what, |m| g.bucket_grant_read(m))?
+            else {
+                return Err(Failed {
+                    reason: format!(
+                        "{what} doesn't exist in {}; init doesn't create a bucket it was told is yours",
+                        g.project
+                    ),
+                    fix: format!(
+                        "{}   # by the project's owner, or apply deploy/iam/gcp/byoc (or byovpc) with -var bucket={}; then {}",
+                        g.bucket_create(),
+                        g.bucket,
+                        self.retry
+                    ),
+                });
+            };
+            b
+        } else {
+            let Some(b) = self.read(&g.bucket_describe())? else {
+                self.exec(&g.bucket_create())?;
+                return Ok(Done::Created);
+            };
+            b
         };
         // gcloud storage's own shape, or the JSON API's.
         let uniform = b["uniform_bucket_level_access"].as_bool().unwrap_or(false)
@@ -1043,6 +1219,20 @@ impl<'a> Apply<'a> {
         let prevented = prevention.eq_ignore_ascii_case("enforced");
         if uniform && prevented {
             return Ok(Done::Adopted);
+        }
+        if g.bucket_existing {
+            // Not ours to change: its owner fixes it.
+            return Err(Failed {
+                reason: format!(
+                    "{} (--existing-bucket) must have uniform bucket-level access and public access prevented",
+                    g.gs()
+                ),
+                fix: format!(
+                    "{}   # by the bucket's owner; then {}",
+                    g.bucket_update(!uniform, !prevented),
+                    self.retry
+                ),
+            });
         }
         self.exec(&g.bucket_update(!uniform, !prevented))?;
         let mut what = vec![];
@@ -1088,12 +1278,17 @@ impl<'a> Apply<'a> {
             }
         };
         let member = format!("serviceAccount:{}", g.sa());
-        let mut granted = self.grant_missing(
-            g.bucket_policy(),
-            &member,
-            &["roles/storage.objectAdmin"],
-            |r| g.bucket_grant(&member, r),
-        )?;
+        // The customer's bucket: its owner grants the engine object access (the IAM templates do).
+        let mut granted = if g.bucket_existing {
+            vec![]
+        } else {
+            self.grant_missing(
+                g.bucket_policy(),
+                &member,
+                &["roles/storage.objectAdmin"],
+                |r| g.bucket_grant(&member, r),
+            )?
+        };
         granted.extend(
             self.grant_missing(g.project_policy(), &member, &ENGINE_ROLES, |r| {
                 g.project_grant(&member, r)
@@ -1255,7 +1450,39 @@ impl<'a> Apply<'a> {
         };
         let mut created = false;
         let mut fixed = vec![];
-        if self.read(&g.dataset_show())?.is_none() {
+        if g.dataset_existing {
+            let what = format!("dataset {} (--existing-dataset)", g.dataset_ref());
+            let Some(d) =
+                self.read_theirs(&g.dataset_show(), &what, |m| g.dataset_grant_read(m))?
+            else {
+                return Err(Failed {
+                    reason: format!(
+                        "{what} doesn't exist; init doesn't create a dataset it was told is yours"
+                    ),
+                    fix: format!(
+                        "{}   # by the project's owner, or apply deploy/iam/gcp/byoc (or byovpc) with -var cloud_run=true; then {}",
+                        g.dataset_create(),
+                        self.retry
+                    ),
+                });
+            };
+            // Remote functions live with their connection, in the plan's region.
+            let location = d["location"].as_str().unwrap_or_default();
+            if !location.is_empty() && !location.eq_ignore_ascii_case(&g.region) {
+                return Err(Failed {
+                    reason: format!(
+                        "{what} is in {location}; its functions call the connection {}, in {}",
+                        g.connection(),
+                        g.region
+                    ),
+                    fix: format!(
+                        "{} --existing-dataset <a dataset in {}>",
+                        self.retry_without("--existing-dataset"),
+                        g.region
+                    ),
+                });
+            }
+        } else if self.read(&g.dataset_show())?.is_none() {
             self.exec(&g.dataset_create())?;
             created = true;
         }
@@ -1266,8 +1493,26 @@ impl<'a> Apply<'a> {
                     self.exec(&g.function_create(f, &url))?;
                     created = true;
                 }
+                // In the customer's dataset, a routine of that name that init didn't make is someone else's:
+                // never replaced.
+                Some(r) if g.dataset_existing && r["description"].as_str() != Some(MARKER) => {
+                    let id = format!("{}.{}", g.dataset_ref(), f.0);
+                    return Err(Failed {
+                        reason: format!(
+                            "routine {id} exists and memstore didn't create it (its description isn't memstore's \
+                             marker); init won't replace it"
+                        ),
+                        fix: format!(
+                            "{} --existing-dataset <a dataset for memstore alone>   # or, if {id} is memstore's \
+                             and may go: bq rm --routine {id}; then {}",
+                            self.retry_without("--existing-dataset"),
+                            self.retry
+                        ),
+                    });
+                }
                 Some(r)
-                    if r["remoteFunctionOptions"]["endpoint"].as_str() != Some(want.as_str()) =>
+                    if r["remoteFunctionOptions"]["endpoint"].as_str() != Some(want.as_str())
+                        || r["description"].as_str() != Some(MARKER) =>
                 {
                     self.exec(&g.function_create(f, &url))?;
                     fixed.push(f.0);

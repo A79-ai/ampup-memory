@@ -39,6 +39,26 @@ else's.
 6. **No wildcard actions.** Every action is named. `Resource "*"` appears only where AWS defines no resource type
    for the action, listed in [Wildcards](#wildcards-and-resource-), plus one `Deny` on the bucket.
 
+## Who creates the bucket and the dataset
+
+The vendor's role can read the memory bucket's metadata (`storage.buckets.get`) and the dataset
+(`bigquery.datasets.get`), and can't create, change or delete either. So with these templates the customer's
+module creates them, and the vendor's tooling **adopts** them by name:
+
+| Variant | Bucket | BigQuery dataset | Who creates them |
+|---|---|---|---|
+| `deploy/iam/gcp/byoc`, `byovpc` | `var.bucket` | `<name>_api` (`memstore_api` by default), only with `cloud_run = true` | the customer, applying the template |
+| `deploy/gcp/terraform` with `existing_bucket`, `existing_dataset` | adopted (`data` sources) | adopted | nobody: the module checks and uses them |
+
+The template's outputs are those inputs, ready to pass:
+
+```sh
+terraform -chdir=deploy/iam/gcp/byoc output -raw init_flags       # --existing-bucket acme-memstore-memory --existing-dataset memstore_api
+terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars   # -var existing_bucket=acme-memstore-memory -var existing_dataset=memstore_api
+terraform -chdir=deploy/gcp/terraform apply -var project=acme-memstore -var image=<engine image> \
+  -var existing_bucket=acme-memstore-memory -var existing_dataset=memstore_api
+```
+
 ## Revoking access
 
 One variable cuts the vendor off without touching data or the running engine:
@@ -416,7 +436,5 @@ account, driven by the vendor role, is what will show any permission that is mis
   namespaces must use `glue_database_prefix`, and today's Bedrock path authenticates with an API key
   (`AWS_BEARER_TOKEN_BEDROCK`), not the role. The agent can't yet authenticate to ECR (`gcp-metadata`,
   `anonymous` and `none` only).
-- **Not covered:** a load balancer in front of the engine (GCP Ingress, AWS ALB from PLAN_AWS.md A2), ECS
-  instead of EKS, and `deploy/gcp/terraform` run as the vendor role: that module creates its own bucket and
-  dataset, which this role does not allow; pointed at the customer's bucket and dataset it would need only what
-  is above.
+- **Not covered:** a load balancer in front of the engine (GCP Ingress, AWS ALB from PLAN_AWS.md A2) and ECS
+  instead of EKS.

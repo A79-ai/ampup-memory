@@ -188,3 +188,29 @@ run "vendor_creates_only_its_cluster" {
     error_message = "Workload Identity binds exactly the engine's and the agent's Kubernetes service accounts"
   }
 }
+
+run "outputs_hand_the_data_stores_to_init_and_deploy" {
+  command = plan
+
+  assert {
+    condition     = output.init_flags == "--existing-bucket example-memstore-data --existing-dataset memstore_api"
+    error_message = "init_flags must adopt this module's bucket and dataset"
+  }
+  assert {
+    condition     = output.terraform_vars == "-var existing_bucket=example-memstore-data -var existing_dataset=memstore_api"
+    error_message = "terraform_vars must adopt this module's bucket and dataset"
+  }
+}
+
+run "without_cloud_run_there_is_no_dataset_to_hand_over" {
+  command = plan
+
+  variables {
+    cloud_run = false
+  }
+
+  assert {
+    condition     = output.init_flags == "--existing-bucket example-memstore-data" && output.dataset == null
+    error_message = "without Cloud Run, only the bucket is handed over"
+  }
+}
