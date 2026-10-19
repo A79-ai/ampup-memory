@@ -2,13 +2,22 @@
 //! protocol, so an adapter is only the catalog address, auth and storage props.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use futures::stream::BoxStream;
+use iceberg::io::{
+    FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
+    StorageFactory,
+};
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::{Catalog, CatalogBuilder};
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFactory};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Build the catalog named by `MEMSTORE_PLATFORM` (gcp | snowflake | databricks | rest | local).
 const SPCS_TOKEN: &str = "/snowflake/session/token";
@@ -249,13 +258,140 @@ async fn open_from_env() -> Result<Arc<dyn Catalog>> {
 }
 
 /// An Iceberg REST catalog from its props (`uri`, `warehouse`, auth, and storage props such as
-/// `s3.endpoint`), named `name`. Storage is resolved per table location (gs://, s3://, abfss://, file://).
+/// `s3.endpoint`), named `name`. Storage is resolved per table location (gs://, s3://, abfss://, file://),
+/// with a cap on the requests in flight ([`STORAGE_REQUESTS`]).
 pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
     let catalog = RestCatalogBuilder::default()
-        .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()))
+        .with_storage_factory(Arc::new(BoundedStorageFactory(
+            OpenDalResolvingStorageFactory::new(),
+        )))
         .load(name, props)
         .await?;
     Ok(Arc::new(catalog))
+}
+
+/// Object-store requests in flight at once in this process, every catalog and table together:
+/// `MEMSTORE_STORAGE_REQUESTS` (default 64). opendal sends every request through one HTTP client whose pool
+/// keeps every connection it opens for 90 s, and opens a new one whenever a request finds none idle, so
+/// uncapped the connections grow with the most requests ever in flight. A goal build scanning many tables and
+/// reading episode bodies held about 1,900 per process, and took down the port forwarder in front of its object
+/// store (Docker Desktop's). The cap bounds them only roughly: a request that finds its connection still on its
+/// way back to the pool opens another. On a 2,000-episode load and a full scan of it, 64 held 65–80
+/// connections and 256 held 256–402, against 362–400 uncapped, in the same time.
+/// A request waits its turn, first come first served. A permit covers one request, never a reader's or
+/// writer's life, so a scan that is paused between reads holds none.
+static STORAGE_REQUESTS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let n = std::env::var("MEMSTORE_STORAGE_REQUESTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n: &usize| n > 0)
+        .unwrap_or(64);
+    Semaphore::new(n)
+});
+
+async fn turn() -> SemaphorePermit<'static> {
+    // Never closed, so acquire can't fail.
+    STORAGE_REQUESTS.acquire().await.unwrap()
+}
+
+/// Builds the inner factory's storage behind [`BoundedStorage`].
+#[derive(Debug, Serialize, Deserialize)]
+struct BoundedStorageFactory(OpenDalResolvingStorageFactory);
+
+#[typetag::serde(name = "memstore::BoundedStorageFactory")]
+impl StorageFactory for BoundedStorageFactory {
+    fn build(&self, config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
+        Ok(Arc::new(BoundedStorage(self.0.build(config)?)))
+    }
+}
+
+/// A storage whose every request waits for a [`STORAGE_REQUESTS`] permit. Readers, writers and the input and
+/// output files it hands out go through it too.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BoundedStorage(Arc<dyn Storage>);
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "memstore::BoundedStorage")]
+impl Storage for BoundedStorage {
+    async fn exists(&self, path: &str) -> iceberg::Result<bool> {
+        let _turn = turn().await;
+        self.0.exists(path).await
+    }
+
+    async fn metadata(&self, path: &str) -> iceberg::Result<FileMetadata> {
+        let _turn = turn().await;
+        self.0.metadata(path).await
+    }
+
+    async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
+        let _turn = turn().await;
+        self.0.read(path).await
+    }
+
+    async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        let _turn = turn().await;
+        Ok(Box::new(BoundedRead(self.0.reader(path).await?)))
+    }
+
+    async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
+        let _turn = turn().await;
+        self.0.write(path, bs).await
+    }
+
+    async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
+        let _turn = turn().await;
+        Ok(Box::new(BoundedWrite(self.0.writer(path).await?)))
+    }
+
+    async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        let _turn = turn().await;
+        self.0.delete(path).await
+    }
+
+    async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        let _turn = turn().await;
+        self.0.delete_prefix(path).await
+    }
+
+    async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
+        let _turn = turn().await;
+        self.0.delete_stream(paths).await
+    }
+
+    fn new_input(&self, path: &str) -> iceberg::Result<InputFile> {
+        Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+
+    fn new_output(&self, path: &str) -> iceberg::Result<OutputFile> {
+        Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+}
+
+/// One permit per range read (a Parquet scan reads a file in several).
+struct BoundedRead(Box<dyn FileRead>);
+
+#[async_trait::async_trait]
+impl FileRead for BoundedRead {
+    async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
+        let _turn = turn().await;
+        self.0.read(range).await
+    }
+}
+
+/// One permit per write (a part upload, once the buffer fills) and for the close that finishes the upload.
+struct BoundedWrite(Box<dyn FileWrite>);
+
+#[async_trait::async_trait]
+impl FileWrite for BoundedWrite {
+    async fn write(&mut self, bs: Bytes) -> iceberg::Result<()> {
+        let _turn = turn().await;
+        self.0.write(bs).await
+    }
+
+    async fn close(&mut self) -> iceberg::Result<()> {
+        let _turn = turn().await;
+        self.0.close().await
+    }
 }
 
 /// GCP: BigLake metastore Iceberg REST catalog over a Cloud Storage bucket (end-user credentials).

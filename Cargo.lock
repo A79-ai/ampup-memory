@@ -5288,6 +5288,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml_edit",
+ "typetag",
  "url",
  "uuid",
 ]
