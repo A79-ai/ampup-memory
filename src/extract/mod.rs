@@ -23,9 +23,10 @@
 //! kept and the old one ended with a closure citing the new episode, never deleted). A grown thread
 //! remembered again so adds only what is new in it, and a changed owner ends the old owner.
 //!
-//! An episode the model refuses (a 4xx other than 408 and 429, a reply with no JSON text), or whose body
-//! can't be read, is tried [`crate::EXTRACT_TRIES`] times across runs and then given up on. An API that is
-//! down (no answer, 5xx, 408, 429) costs no try: the episodes wait for it. A fact the scope's schema
+//! An episode the model refuses (a 4xx other than 401 to 404, 408 and 429, a reply with no JSON text), or whose
+//! body can't be read, is tried [`crate::EXTRACT_TRIES`] times across runs and then given up on. An API that is
+//! down (no answer, 5xx, 408, 429), or that refuses our key, account, access or model name (401, 402, 403,
+//! 404), costs no try: the episodes wait for it. A fact the scope's schema
 //! refuses is dropped on its own, so it can't hold up the rest of its batch.
 //!
 //! Configured from the environment:
@@ -135,7 +136,8 @@ async fn google_token() -> Result<String> {
 }
 
 /// A failure on the episode itself (the model refused it, or answered without JSON text): retrying it
-/// costs a try. Anything else (no answer, 5xx, 408, 429) is the API being down, and costs none.
+/// costs a try. Anything else (no answer, 5xx, 408, 429, or a 401 to 404: our key, account, access or model
+/// name) is the API being down, and costs none.
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
