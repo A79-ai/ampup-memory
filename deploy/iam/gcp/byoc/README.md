@@ -35,13 +35,6 @@ names the cluster's identity pool, which exists only then):
 terraform apply ... -var gke_workload_identity_ready=true
 ```
 
-For the Cloud Run engine with the BigQuery surface and scheduled ingest (what `deploy/gcp/terraform` builds), add
-`-var cloud_run=true` (and `-var gke=false` if there is no cluster). Cloud Run has no IAM conditions, so its
-grants are made on the engine service and the load and ingest jobs themselves: once the vendor has created them
-(`<name>-engine`, `<name>-load`, `<name>-ingest`) and the BigQuery connection, apply again with
-`-var cloud_run_deployed=true -var bigquery_connection_service_account=<the connection's service account>`. Until
-then the engine refuses callers.
-
 | Variable | Default | |
 |---|---|---|
 | `project`, `bucket`, `vendor_principal` | required | `vendor_principal` is an IAM member: `serviceAccount:…`, `principal://…` or `principalSet://…` (Workload Identity Federation) |

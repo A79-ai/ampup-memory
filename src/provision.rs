@@ -11,6 +11,12 @@
 //! The bucket and the BigQuery dataset may be the customer's own ([`Existing`], `--existing-bucket` and
 //! `--existing-dataset`), as the IAM templates in `deploy/iam` make them: then `init` only checks that each exists, is
 //! readable and is as memstore needs it, and never creates, changes or grants on it; the customer's side does that.
+//!
+//! With `--iam-template <name>` the whole install runs on that template's vendor role: the template enabled the APIs,
+//! made the engine's account and granted it, so `init` enables nothing, creates no account and makes no grant. It
+//! checks each instead (enabled APIs, the account, the grants in the project's and the engine service's IAM
+//! policies), and when one is missing stops with what the customer runs. The org, a write to the customer's
+//! directory that the vendor role can't make, is left to the customer with the command that makes it.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
@@ -110,6 +116,8 @@ pub enum Done {
     Created,
     /// It existed and was changed to what the plan needs: what changed.
     Fixed(String),
+    /// Not `init`'s to do as the vendor role: the customer's step, the command that does it.
+    Customer(String),
 }
 
 impl Done {
@@ -119,6 +127,7 @@ impl Done {
             Done::Adopted => "adopted",
             Done::Created => "created",
             Done::Fixed(_) => "fixed",
+            Done::Customer(_) => "not applied",
         }
     }
 }
@@ -151,15 +160,18 @@ pub fn rows_not_yet(target: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-const SERVICE: &str = "memstore-engine";
-const JOB: &str = "memstore-load";
-const CONNECTION: &str = "memstore";
+/// The prefix of every name `init` gives (the IAM templates' `name`): `<name>-engine` is the service and its
+/// account, `<name>-load` the job, `<name>` the connection.
+pub const NAME: &str = "memstore";
 /// The description `init` gives each routine it creates: in a dataset that isn't memstore's, it replaces only routines
 /// carrying it.
 pub const MARKER: &str = "Created by memstore init; replaced on each apply.";
 
 /// The dataset `init` creates when the customer brings none (the IAM templates' `<name>_api`, name `memstore`).
 pub const DATASET: &str = "memstore_api";
+/// The template's custom roles (`deploy/iam/gcp/modules/runtime`) that `init --iam-template` checks the engine holds
+/// on the project, besides `roles/bigquery.jobUser`; each is `<name with _>_<suffix>`.
+const TEMPLATE_ENGINE_ROLES: [&str; 3] = ["engine_catalog", "model_predict", "bq_connection_use"];
 /// The group every caller is in (the Terraform module's `audience` default).
 const AUDIENCE: &str = "everyone";
 /// The engine's project roles (`deploy/gcp/terraform`, `google_project_iam_member.engine`).
@@ -199,11 +211,14 @@ const FUNCTIONS: [(&str, &str, &str, &str, Option<u32>); 3] = [
 ];
 
 /// The customer's own bucket and dataset, to adopt rather than create (flags, else the plan's `existingBucket` and
-/// `existingDataset` inputs).
+/// `existingDataset` inputs), and the IAM template that made them (`--iam-template`, else the plan's
+/// `iamTemplate`).
 #[derive(Clone, Debug, Default)]
 pub struct Existing {
     pub bucket: Option<String>,
     pub dataset: Option<String>,
+    /// The `name` of the `deploy/iam/gcp` template applied in the project: run on its vendor role alone.
+    pub iam_template: Option<String>,
 }
 
 /// A GCP plan: the wizard's inputs, checked, and what `init` adds.
@@ -218,6 +233,11 @@ pub struct Gcp {
     pub dataset: String,
     /// The dataset is the customer's: checked, never created.
     pub dataset_existing: bool,
+    /// The prefix of the names `init` gives ([`NAME`], or the IAM template's `name`).
+    pub name: String,
+    /// An IAM template made the APIs, the engine's account and its grants: run as its vendor role, which enables,
+    /// creates and grants none of them; check them instead.
+    pub vendor_only: bool,
     /// Names to adopt that only the plan gave (the control plane chose them, no flag here confirmed them): each
     /// as its flag and value. `init` adopts none of them unconfirmed.
     pub unconfirmed: Vec<(&'static str, String)>,
@@ -280,6 +300,28 @@ impl Gcp {
             unconfirmed.push(("--existing-dataset", d.clone()));
         }
         let lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        // Changing it only narrows what init may do (and renames what it makes), so the plan's word is enough.
+        let template = existing
+            .iam_template
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .or_else(|| Some(input("iamTemplate")).filter(|s| !s.is_empty()))
+            .or_else(|| Some(input("iam_template")).filter(|s| !s.is_empty()))
+            .filter(|s| !s.is_empty());
+        if let Some(t) = &template {
+            // As deploy/iam/gcp validates its `name`.
+            anyhow::ensure!(
+                (3..=21).contains(&t.len())
+                    && t.as_bytes()[0].is_ascii_lowercase()
+                    && t.bytes().all(lower),
+                "the IAM template's name is 3 to 21 lowercase letters, digits and dashes, starting with a letter: {t:?}"
+            );
+            anyhow::ensure!(
+                existing_bucket.is_some() && existing_dataset.is_some(),
+                "--iam-template {t} needs the template's bucket and dataset too (--existing-bucket, --existing-dataset): \
+                 pass its whole init_flags output, from a template applied with cloud_run = true"
+            );
+        }
         let image = image
             .map(str::to_string)
             .or_else(|| plan["image"].as_str().map(str::to_string))
@@ -319,6 +361,8 @@ impl Gcp {
                 1..=1024,
             )?,
             dataset_existing: existing_dataset.is_some(),
+            vendor_only: template.is_some(),
+            name: template.unwrap_or_else(|| NAME.into()),
             unconfirmed,
             image,
             org: org.into(),
@@ -327,7 +371,39 @@ impl Gcp {
     }
 
     fn sa(&self) -> String {
-        format!("memstore-engine@{}.iam.gserviceaccount.com", self.project)
+        format!(
+            "{}-engine@{}.iam.gserviceaccount.com",
+            self.name, self.project
+        )
+    }
+
+    /// The engine's Cloud Run service (and its account's id).
+    fn service(&self) -> String {
+        format!("{}-engine", self.name)
+    }
+
+    fn job(&self) -> String {
+        format!("{}-load", self.name)
+    }
+
+    /// One of the IAM template's custom roles in this project.
+    fn template_role(&self, suffix: &str) -> String {
+        format!(
+            "projects/{}/roles/{}_{suffix}",
+            self.project,
+            self.name.replace('-', "_")
+        )
+    }
+
+    /// The IAM template's apply that makes what `init` found missing, by its owner (the vendor role can't), with
+    /// `vars` added; then `retry`.
+    fn template_fix(&self, vars: &str, retry: &str) -> String {
+        format!(
+            "terraform -chdir=deploy/iam/gcp/byoc apply -var project={} -var region={} -var name={} -var cloud_run=true \
+             -var scheduled_ingest=false{vars}   # (or byovpc; with the -var flags it was applied with) by the project's \
+             owner: the vendor role can't enable APIs, create accounts or grant; then {retry}",
+            self.project, self.region, self.name
+        )
     }
 
     fn gs(&self) -> String {
@@ -335,7 +411,7 @@ impl Gcp {
     }
 
     fn connection(&self) -> String {
-        format!("{}.{}.{CONNECTION}", self.project, self.region)
+        format!("{}.{}.{}", self.project, self.region, self.name)
     }
 
     /// The name the wizard shows for each row.
@@ -344,8 +420,8 @@ impl Gcp {
             "Bucket" => self.gs(),
             "BigLake catalog" => self.bucket.clone(),
             "Service account" => self.sa(),
-            "Cloud Run service" => SERVICE.into(),
-            "Cloud Run job" => JOB.into(),
+            "Cloud Run service" => self.service(),
+            "Cloud Run job" => self.job(),
             "BigQuery connection" => self.connection(),
             "BigQuery functions" => format!("{d}.search, {d}.episode", d = self.dataset),
             "Org" => self.org.clone(),
@@ -495,7 +571,7 @@ impl Gcp {
                 "iam",
                 "service-accounts",
                 "create",
-                "memstore-engine",
+                &self.service(),
                 "--project",
                 &self.project,
                 "--display-name",
@@ -560,14 +636,15 @@ impl Gcp {
         )
     }
 
-    fn run_args<'a>(&'a self, verb: &'a [&'a str]) -> Vec<&'a str> {
+    fn run_args<'a>(&'a self, verb: &[&'a str]) -> Vec<&'a str> {
         let mut a = verb.to_vec();
         a.extend(["--project", &self.project, "--region", &self.region]);
         a
     }
 
     fn service_describe(&self) -> Cmd {
-        let mut a = self.run_args(&["run", "services", "describe", SERVICE]);
+        let service = self.service();
+        let mut a = self.run_args(&["run", "services", "describe", &service]);
         a.push("--format=json");
         self.gcloud(false, &a)
     }
@@ -591,13 +668,15 @@ impl Gcp {
         .join(",");
         let sa = self.sa();
         let args = format!("--args=serve,org,8080,{AUDIENCE}");
-        let mut a = self.run_args(&["run", "deploy", SERVICE]);
+        let service = self.service();
+        let mut a = self.run_args(&["run", "deploy", &service]);
+        a.extend(["--image", image, "--service-account", &sa]);
+        // That flag can set the service's IAM policy, which the vendor role can't: a new service is private without
+        // it, and the policy is read right after either way.
+        if !self.vendor_only {
+            a.push("--no-allow-unauthenticated");
+        }
         a.extend([
-            "--image",
-            image,
-            "--service-account",
-            &sa,
-            "--no-allow-unauthenticated",
             &args,
             "--set-env-vars",
             &env,
@@ -618,31 +697,36 @@ impl Gcp {
 
     fn service_update_sa(&self) -> Cmd {
         let sa = self.sa();
-        let mut a = self.run_args(&["run", "services", "update", SERVICE]);
+        let service = self.service();
+        let mut a = self.run_args(&["run", "services", "update", &service]);
         a.extend(["--service-account", &sa, "--quiet"]);
         self.gcloud(true, &a)
     }
 
     fn service_policy(&self) -> Cmd {
-        let mut a = self.run_args(&["run", "services", "get-iam-policy", SERVICE]);
+        let service = self.service();
+        let mut a = self.run_args(&["run", "services", "get-iam-policy", &service]);
         a.push("--format=json");
         self.gcloud(false, &a)
     }
 
     fn service_grant(&self, member: &str, role: &str) -> Cmd {
-        let mut a = self.run_args(&["run", "services", "add-iam-policy-binding", SERVICE]);
+        let service = self.service();
+        let mut a = self.run_args(&["run", "services", "add-iam-policy-binding", &service]);
         a.extend(["--member", member, "--role", role]);
         self.gcloud(true, &a)
     }
 
     fn service_ungrant(&self, member: &str, role: &str) -> Cmd {
-        let mut a = self.run_args(&["run", "services", "remove-iam-policy-binding", SERVICE]);
+        let service = self.service();
+        let mut a = self.run_args(&["run", "services", "remove-iam-policy-binding", &service]);
         a.extend(["--member", member, "--role", role]);
         self.gcloud(true, &a)
     }
 
     fn job_describe(&self) -> Cmd {
-        let mut a = self.run_args(&["run", "jobs", "describe", JOB]);
+        let job = self.job();
+        let mut a = self.run_args(&["run", "jobs", "describe", &job]);
         a.push("--format=json");
         self.gcloud(false, &a)
     }
@@ -657,7 +741,8 @@ impl Gcp {
             "name=corpora,type=cloud-storage,bucket={},readonly=true",
             self.bucket
         );
-        let mut a = self.run_args(&["run", "jobs", "create", JOB]);
+        let job = self.job();
+        let mut a = self.run_args(&["run", "jobs", "create", &job]);
         a.extend([
             "--image",
             image,
@@ -684,7 +769,8 @@ impl Gcp {
 
     fn job_update_sa(&self) -> Cmd {
         let sa = self.sa();
-        let mut a = self.run_args(&["run", "jobs", "update", JOB]);
+        let job = self.job();
+        let mut a = self.run_args(&["run", "jobs", "update", &job]);
         a.extend(["--service-account", &sa]);
         self.gcloud(true, &a)
     }
@@ -708,7 +794,7 @@ impl Gcp {
                 &self.region,
                 "--connection_type",
                 "CLOUD_RESOURCE",
-                CONNECTION,
+                &self.name,
             ],
         )
     }
@@ -861,12 +947,45 @@ impl Gcp {
         let sa = format!("serviceAccount:{}", self.sa());
         let csa = "serviceAccount:<the connection's service account>";
         let url = "<memstore-engine URL>";
-        let mut c = vec![self.apis_list()];
+        let mut c = vec![];
         let enable: Vec<String> = apis(kind).iter().map(|a| a.to_string()).collect();
         if !enable.is_empty() {
-            c.push(self.apis_enable(&enable));
-        } else {
-            c.clear();
+            c.push(self.apis_list());
+            // With the IAM template, a missing API stops init with this command for the project's owner.
+            if !self.vendor_only {
+                c.push(self.apis_enable(&enable));
+            }
+        }
+        if self.vendor_only {
+            // Checks of what the template made; the creates are of what the vendor role may create.
+            c.extend(match kind {
+                "Bucket" => vec![self.bucket_describe()],
+                "BigLake catalog" => vec![self.catalog_describe(), self.catalog_create()],
+                "Service account" => vec![self.sa_describe(), self.project_policy()],
+                "Cloud Run service" => vec![
+                    self.service_describe(),
+                    self.service_deploy(&image),
+                    self.service_policy(),
+                ],
+                "Cloud Run job" => vec![self.job_describe(), self.job_create(&image)],
+                "BigQuery connection" => vec![
+                    self.connection_show(),
+                    self.connection_create(),
+                    self.service_policy(),
+                    self.project_policy(),
+                ],
+                "BigQuery functions" => {
+                    let mut v = vec![self.dataset_show()];
+                    for f in &FUNCTIONS {
+                        v.push(self.function_show(f.0));
+                        v.push(self.function_create(f, url));
+                    }
+                    v
+                }
+                // The customer's: see [`Apply::org`].
+                _ => vec![],
+            });
+            return c;
         }
         c.extend(match kind {
             "Bucket" if self.bucket_existing => vec![self.bucket_describe()],
@@ -1136,6 +1255,19 @@ impl<'a> Apply<'a> {
             return Ok(());
         }
         let cmd = self.gcp.apis_enable(&missing);
+        if self.gcp.vendor_only {
+            return Err(Failed {
+                reason: format!(
+                    "{} not enabled in {}; the IAM template enables them, and its vendor role can't",
+                    missing.join(", "),
+                    self.gcp.project
+                ),
+                fix: format!(
+                    "{cmd}   # by the project's owner (or apply deploy/iam/gcp/byoc or byovpc with -var cloud_run=true); then {}",
+                    self.retry
+                ),
+            });
+        }
         self.exec(&cmd)?;
         self.enabled.as_mut().unwrap().extend(missing);
         Ok(())
@@ -1158,6 +1290,16 @@ impl<'a> Apply<'a> {
             }
         }
         Ok(granted)
+    }
+
+    /// The roles of `want` (member, role) that `policy` (read by `read`) lacks, each as `role to member`.
+    fn not_granted(&mut self, read: Cmd, want: &[(&str, String)]) -> Step<Vec<String>> {
+        let policy = self.read(&read)?.unwrap_or_default();
+        Ok(want
+            .iter()
+            .filter(|(m, r)| !grants(&policy, m, r))
+            .map(|(m, r)| format!("{r} to {m}"))
+            .collect())
     }
 
     /// Check one row, then adopt, fix or create it.
@@ -1268,8 +1410,44 @@ impl<'a> Apply<'a> {
         Ok(Done::Adopted)
     }
 
+    /// With the IAM template: its engine account, and its grants on the project; nothing is created or granted.
+    fn template_service_account(&mut self) -> Step<Done> {
+        let g = self.gcp;
+        let member = format!("serviceAccount:{}", g.sa());
+        if self.read(&g.sa_describe())?.is_none() {
+            return Err(Failed {
+                reason: format!(
+                    "{} doesn't exist; the IAM template {} makes it, and init doesn't create accounts with it",
+                    g.sa(),
+                    g.name
+                ),
+                fix: g.template_fix("", &self.retry),
+            });
+        }
+        let mut want: Vec<(&str, String)> = TEMPLATE_ENGINE_ROLES
+            .iter()
+            .map(|r| (member.as_str(), g.template_role(r)))
+            .collect();
+        want.push((&member, "roles/bigquery.jobUser".into()));
+        let missing = self.not_granted(g.project_policy(), &want)?;
+        if !missing.is_empty() {
+            return Err(Failed {
+                reason: format!(
+                    "the IAM template's grants aren't in {}'s policy: {}",
+                    g.project,
+                    missing.join("; ")
+                ),
+                fix: g.template_fix("", &self.retry),
+            });
+        }
+        Ok(Done::Adopted)
+    }
+
     fn service_account(&mut self) -> Step<Done> {
         let g = self.gcp;
+        if g.vendor_only {
+            return self.template_service_account();
+        }
         let created = match self.read(&g.sa_describe())? {
             Some(_) => false,
             None => {
@@ -1340,17 +1518,27 @@ impl<'a> Apply<'a> {
         let policy = self.read(&g.service_policy())?.unwrap_or_default();
         for public in ["allUsers", "allAuthenticatedUsers"] {
             if grants(&policy, public, "roles/run.invoker") {
+                let ungrant = g.service_ungrant(public, "roles/run.invoker");
                 return Err(Failed {
                     reason: format!(
-                        "{SERVICE} is public ({public} may invoke it); it must be private"
+                        "{} is public ({public} may invoke it); it must be private",
+                        g.service()
                     ),
-                    fix: g.service_ungrant(public, "roles/run.invoker").to_string(),
+                    fix: if g.vendor_only {
+                        format!(
+                            "{ungrant}   # by the project's owner (the vendor role changes no IAM); then {}",
+                            self.retry
+                        )
+                    } else {
+                        ungrant.to_string()
+                    },
                 });
             }
         }
-        // It reads its own service and IAM policy to trust Cloud Run-verified tokens.
+        // It reads its own service and IAM policy to trust Cloud Run-verified tokens. The IAM template grants
+        // that on the service once it exists: checked with the connection's grants, below.
         let member = format!("serviceAccount:{sa}");
-        if !grants(&policy, &member, "roles/run.viewer") {
+        if !g.vendor_only && !grants(&policy, &member, "roles/run.viewer") {
             self.exec_grant(&g.service_grant(&member, "roles/run.viewer"))?;
             if done == Done::Adopted {
                 done = Done::Fixed("granted roles/run.viewer".into());
@@ -1358,7 +1546,7 @@ impl<'a> Apply<'a> {
         }
         if self.service_url.is_none() {
             return Err(Failed {
-                reason: format!("{SERVICE} has no URL yet"),
+                reason: format!("{} has no URL yet", g.service()),
                 fix: g.service_describe().to_string(),
             });
         }
@@ -1414,8 +1602,45 @@ impl<'a> Apply<'a> {
                 ),
             });
         };
+        let csa_email = csa.to_string();
         let csa = format!("serviceAccount:{csa}");
         let sa = format!("serviceAccount:{}", g.sa());
+        if g.vendor_only {
+            // The IAM template grants on the engine service and to the connection's account only once both exist
+            // (its second apply): checked, never made here. The engine's use of the connection is a project grant,
+            // checked with the account.
+            let mut missing = self.not_granted(
+                g.service_policy(),
+                &[
+                    (&sa, g.template_role("engine_run_self")),
+                    (&csa, "roles/run.invoker".into()),
+                ],
+            )?;
+            missing.extend(self.not_granted(
+                g.project_policy(),
+                &[(&csa, g.template_role("model_predict"))],
+            )?);
+            if !missing.is_empty() {
+                return Err(Failed {
+                    reason: format!(
+                        "the IAM template hasn't granted on {} and to the connection's account yet: {}",
+                        g.service(),
+                        missing.join("; ")
+                    ),
+                    fix: g.template_fix(
+                        &format!(
+                            " -var cloud_run_deployed=true -var bigquery_connection_service_account={csa_email}"
+                        ),
+                        &self.retry,
+                    ),
+                });
+            }
+            return Ok(if created {
+                Done::Created
+            } else {
+                Done::Adopted
+            });
+        }
         // BigQuery calls the engine, and Gemini; the engine calls its own _whoami through the connection.
         let mut granted =
             self.grant_missing(g.service_policy(), &csa, &["roles/run.invoker"], |r| {
@@ -1444,7 +1669,7 @@ impl<'a> Apply<'a> {
         let g = self.gcp;
         let Some(url) = self.service_url.clone() else {
             return Err(Failed {
-                reason: format!("{SERVICE}'s URL is unknown"),
+                reason: format!("{}'s URL is unknown", g.service()),
                 fix: self.retry.clone(),
             });
         };
@@ -1529,6 +1754,11 @@ impl<'a> Apply<'a> {
 
     fn org(&mut self) -> Step<Done> {
         let g = self.gcp;
+        if g.vendor_only {
+            // Creating the org writes the customer's directory (tables in their bucket), which the vendor role can't
+            // read or write by design: its owner runs it, as themselves.
+            return Ok(Done::Customer(g.org_create().to_string()));
+        }
         let orgs = self.read(&g.org_list())?.unwrap_or_default();
         let have: BTreeSet<&str> = orgs
             .as_array()

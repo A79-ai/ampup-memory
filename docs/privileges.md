@@ -53,11 +53,16 @@ module creates them, and the vendor's tooling **adopts** them by name:
 The template's outputs are those inputs, ready to pass:
 
 ```sh
-terraform -chdir=deploy/iam/gcp/byoc output -raw init_flags       # --existing-bucket acme-memstore-memory --existing-dataset memstore_api
-terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars   # -var existing_bucket=acme-memstore-memory -var existing_dataset=memstore_api
-terraform -chdir=deploy/gcp/terraform apply -var project=acme-memstore -var image=<engine image> \
-  -var existing_bucket=acme-memstore-memory -var existing_dataset=memstore_api
+terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars
+terraform -chdir=deploy/gcp/terraform apply -var image=<engine image> $(terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars)
 ```
+
+
+## Installing as the vendor role alone
+
+| | Without the template's accounts | With them (vendor role alone) |
+|---|---|---|
+
 
 ## Revoking access
 
@@ -126,7 +131,7 @@ With `cloud_run = true` it also holds:
 | Permissions | Scope | Why | If revoked |
 |---|---|---|---|
 | `run.operations.get` | project | Wait for Cloud Run deploys | Deploys unconfirmed |
-| `cloudscheduler.jobs.create`, `.delete`, `.enable`, `.get`, `.pause`, `.update` | project | The scheduled-ingest trigger (`deploy/gcp/terraform`) | No scheduled ingest changes |
+| `cloudscheduler.jobs.create`, `.delete`, `.enable`, `.get`, `.pause`, `.update` (only with `scheduled_ingest`, the default) | project | The scheduled-ingest trigger (`deploy/gcp/terraform`) | No scheduled ingest changes |
 | `bigquery.connections.create`, `.delete`, `.get`, `.update` | project | The CLOUD_RESOURCE connection the remote functions call through | No BigQuery surface |
 | `bigquery.connections.delegate` | project | Required to create a remote function on the connection | Remote functions can't be created |
 | `bigquery.jobs.create` | project | Run the DDL that creates the routines and the inbox (`deploy/gcp/sql`) | SQL surface can't be (re)created |
@@ -163,7 +168,7 @@ with `projects/<project number>/secrets/<secret_prefix>`.
 |---|---|---|
 | `storage.buckets.get` | Point the catalog and jobs at the bucket. No object access, no bucket update or delete | Catalog and job creation fail |
 
-**`<name>_vendor_bin`** (Cloud Run only), on the memory bucket, condition: object name starts with `_bin/`.
+**`<name>_vendor_bin`** (Cloud Run with `scheduled_ingest`), on the memory bucket, condition: object name starts with `_bin/`.
 
 | Permissions | Why | If revoked |
 |---|---|---|
@@ -178,7 +183,8 @@ with `projects/<project number>/secrets/<secret_prefix>`.
 | `bigquery.tables.create`, `.get`, `.update` | The `inbox` table's DDL. No `getData`/`updateData`: the vendor reads no rows | Inbox can't be created |
 
 **`roles/iam.serviceAccountUser`** on each runtime service account the vendor attaches to a workload: the engine
-(Cloud Run service and jobs), ingest (Cloud Run job and the Scheduler's OAuth identity) and nodes (GKE node pool).
+(Cloud Run service and jobs), ingest (Cloud Run job and the Scheduler's OAuth identity; only with `scheduled_ingest`)
+and nodes (GKE node pool).
 It holds `iam.serviceAccounts.actAs`, `.get`, `.list` on that account only. Not on the agent's account: Workload
 Identity binds it, not the vendor. If revoked, the vendor can't create or update those workloads.
 
@@ -219,11 +225,12 @@ With `cloud_run = true` also:
 | `roles/bigquery.dataEditor` | the `<name>_api` dataset | Write and read the inbox | Same |
 | `<name>_bq_connection_use`: `bigquery.connections.get`, `.use` | project | Call `_whoami` through the connection at start | The engine can't learn BigQuery's caller id |
 
-The engine also reads group memberships from the Cloud Identity API. That is not an IAM grant: a Workspace
+The engine also reads group memberships from the Cloud Identity API (the template enables `cloudidentity` with
+`cloud_run = true`, and `cloudresourcemanager`, which the project-policy reads above go through). That is not an IAM grant: a Workspace
 admin gives the engine's account the **Groups Reader** admin role. Without it, callers get no groups (fewer
 rights, never more).
 
-### Ingest `<name>-ingest@` (Cloud Run only)
+### Ingest `<name>-ingest@` (Cloud Run with `scheduled_ingest`, the default)
 
 | Permissions | Scope | Why | If revoked |
 |---|---|---|---|
@@ -409,7 +416,7 @@ No action is a wildcard. `Resource "*"` is used only for:
 The offline tests in `deploy/iam/*/*/tests` fail if a vendor policy gains a wildcard action, a `Resource "*"` on
 any other action, a data-access or IAM-admin action, or untagged `ec2:CreateTags`; on GCP, if a vendor role gains
 `setIamPolicy`, object access outside `_bin/`, a secret read, table data, or (BYOVPC) a network permission; if any
-condition has a negated (fail-open) clause; if a Cloud Run grant is made anywhere but the engine service and the
+condition has a negated (fail-open) clause; if the vendor gains a `serviceusage` permission other than listing; if a Cloud Run grant is made anywhere but the engine service and the
 two jobs; if cluster lifecycle permissions leave the cluster-name condition; or if a plan without
 `dedicated_project = true` succeeds.
 

@@ -54,3 +54,7 @@ variable "cloud_run_deployed" {
   description = "The vendor has created the Cloud Run engine service and the load and ingest jobs (<name>-engine, -load, -ingest), so grants can be made on them."
   type        = bool
 }
+variable "scheduled_ingest" {
+  description = "Cloud Run only: the scheduled-ingest job runs (<name>-ingest, as <name>-ingest@). deploy/gcp/terraform runs it; the hosted onboarding wizard (not part of this repo) deploys only the engine and the load job."
+  type        = bool
+}

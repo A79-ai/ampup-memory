@@ -6,6 +6,9 @@
 # With the customer's own bucket and dataset (made by deploy/iam/gcp/byoc or byovpc; its outputs say what to pass),
 # they are read, checked and used, never created, changed or deleted:
 #   terraform apply -var project=<id> -var existing_bucket=<bucket> -var existing_dataset=<dataset> -var image=...
+# With the template's accounts too (existing_engine_sa, existing_ingest_sa; its `terraform_vars` output passes them
+# all), it runs on the template's vendor role alone: it enables no API, creates no service account and makes no
+# grant, all of which the template did; a check reports the grants still waiting for the template's second apply.
 
 terraform {
   required_version = ">= 1.5"
@@ -39,6 +42,16 @@ variable "existing_dataset" {
   type        = string
   default     = ""
 }
+variable "existing_engine_sa" {
+  description = "The template's engine account (<name>-engine@, deploy/iam's terraform_vars): run as, never created or granted on here. Set, the module makes no grant and enables no API (vendor role alone)."
+  type        = string
+  default     = ""
+}
+variable "existing_ingest_sa" {
+  description = "The template's ingest account (<name>-ingest@), with existing_engine_sa."
+  type        = string
+  default     = ""
+}
 variable "image" {
   description = "The engine image (Artifact Registry)."
   type        = string
@@ -62,22 +75,31 @@ variable "ingest_minutes" {
 }
 
 locals {
-  p          = var.project
-  r          = var.region
-  adopt_b    = var.existing_bucket != ""
-  adopt_ds   = var.existing_dataset != ""
-  bucket     = local.adopt_b ? data.google_storage_bucket.existing[0].name : google_storage_bucket.data[0].name
-  ds         = local.adopt_ds ? data.google_bigquery_dataset.existing[0].dataset_id : google_bigquery_dataset.api[0].dataset_id
-  conn       = "${var.region}.${var.name}"
-  sql_vars   = { PROJECT = local.p, DATASET = local.ds, CONNECTION = local.conn, MODEL = var.answer_model }
-  labels     = { "memstore-install" = var.name }
-  engine_url = google_cloud_run_v2_service.engine.uri
+  p        = var.project
+  r        = var.region
+  adopt_b  = var.existing_bucket != ""
+  adopt_ds = var.existing_dataset != ""
+  # The IAM template (deploy/iam) made the accounts, their grants and the APIs: none of them is made here.
+  vendor_only    = var.existing_engine_sa != ""
+  template_whole = !local.vendor_only || (var.existing_ingest_sa != "" && local.adopt_b && local.adopt_ds)
+  owner          = local.vendor_only ? 0 : 1
+  engine_sa      = one(local.vendor_only ? data.google_service_account.engine[*].email : google_service_account.engine[*].email)
+  ingest_sa      = one(local.vendor_only ? (var.existing_ingest_sa == "" ? [""] : data.google_service_account.ingest[*].email) : google_service_account.ingest[*].email)
+  # Each runtime account, for the grants made here (none with the template's).
+  runtime       = local.vendor_only ? {} : { engine = local.engine_sa, ingest = local.ingest_sa }
+  template_next = "-var cloud_run_deployed=true -var bigquery_connection_service_account=${google_bigquery_connection.conn.cloud_resource[0].service_account_id}"
+  bucket        = local.adopt_b ? data.google_storage_bucket.existing[0].name : google_storage_bucket.data[0].name
+  ds            = local.adopt_ds ? data.google_bigquery_dataset.existing[0].dataset_id : google_bigquery_dataset.api[0].dataset_id
+  conn          = "${var.region}.${var.name}"
+  sql_vars      = { PROJECT = local.p, DATASET = local.ds, CONNECTION = local.conn, MODEL = var.answer_model }
+  labels        = { "memstore-install" = var.name }
+  engine_url    = google_cloud_run_v2_service.engine.uri
 }
 
-# Never disabled on destroy: other workloads in the project may use them.
+# Never disabled on destroy: other workloads in the project may use them. With the template, it enabled them.
 resource "google_project_service" "apis" {
-  for_each = toset(["run", "bigquery", "bigqueryconnection", "aiplatform", "biglake", "cloudscheduler",
-  "cloudidentity", "iam", "storage"])
+  for_each = local.vendor_only ? toset([]) : toset(["run", "bigquery", "bigqueryconnection", "aiplatform", "biglake",
+  "cloudscheduler", "cloudidentity", "iam", "storage"])
   project            = local.p
   service            = "${each.key}.googleapis.com"
   disable_on_destroy = false
@@ -91,6 +113,29 @@ resource "terraform_data" "bucket_named" {
       error_message = "Name the bucket: -var bucket=<new bucket> to create one, or -var existing_bucket=<your bucket> to use yours (not both)."
     }
   }
+}
+
+# The template's accounts come with its bucket and dataset: adopting them alone would leave grants to make here.
+resource "terraform_data" "template_whole" {
+  lifecycle {
+    precondition {
+      condition     = local.template_whole
+      error_message = "existing_engine_sa (the IAM template's accounts) needs existing_ingest_sa, existing_bucket and existing_dataset too: pass the template's whole `terraform_vars` output. No existing_ingest_sa? Apply the template with scheduled_ingest = true (this module runs scheduled ingest)."
+    }
+  }
+}
+
+# The template's accounts: read (iam.serviceAccounts.get, from roles/iam.serviceAccountUser on each).
+data "google_service_account" "engine" {
+  count      = local.vendor_only ? 1 : 0
+  project    = local.p
+  account_id = var.existing_engine_sa
+}
+
+data "google_service_account" "ingest" {
+  count      = local.vendor_only && var.existing_ingest_sa != "" ? 1 : 0
+  project    = local.p
+  account_id = var.existing_ingest_sa
 }
 
 # The customer's bucket: read (storage.buckets.get, which deploy/iam grants the vendor), and checked.
@@ -128,6 +173,7 @@ resource "google_biglake_iceberg_catalog" "catalog" {
 # --- identities -------------------------------------------------------------------------------------------------
 
 resource "google_service_account" "engine" {
+  count        = local.owner
   project      = local.p
   account_id   = "${var.name}-engine"
   display_name = "memstore engine (${var.name})"
@@ -135,6 +181,7 @@ resource "google_service_account" "engine" {
 }
 
 resource "google_service_account" "ingest" {
+  count        = local.owner
   project      = local.p
   account_id   = "${var.name}-ingest"
   display_name = "memstore scheduled ingest (${var.name})"
@@ -142,23 +189,24 @@ resource "google_service_account" "ingest" {
 }
 
 resource "google_storage_bucket_iam_member" "data" {
-  for_each = { engine = google_service_account.engine.email, ingest = google_service_account.ingest.email }
+  for_each = local.runtime
   bucket   = local.bucket
   role     = "roles/storage.objectAdmin"
   member   = "serviceAccount:${each.value}"
 }
 
 resource "google_project_iam_member" "engine" {
-  for_each = toset(["roles/biglake.editor", "roles/bigquery.jobUser", "roles/aiplatform.user"])
+  for_each = local.vendor_only ? toset([]) : toset(["roles/biglake.editor", "roles/bigquery.jobUser", "roles/aiplatform.user"])
   project  = local.p
   role     = each.key
-  member   = "serviceAccount:${google_service_account.engine.email}"
+  member   = "serviceAccount:${local.engine_sa}"
 }
 
 resource "google_project_iam_member" "ingest" {
+  count   = local.owner
   project = local.p
   role    = "roles/bigquery.jobUser"
-  member  = "serviceAccount:${google_service_account.ingest.email}"
+  member  = "serviceAccount:${local.ingest_sa}"
 }
 
 # --- BigQuery ---------------------------------------------------------------------------------------------------
@@ -172,6 +220,7 @@ resource "google_bigquery_connection" "conn" {
 }
 
 resource "google_project_iam_member" "conn_vertex" {
+  count   = local.owner
   project = local.p
   role    = "roles/aiplatform.user"
   member  = "serviceAccount:${google_bigquery_connection.conn.cloud_resource[0].service_account_id}"
@@ -179,7 +228,7 @@ resource "google_project_iam_member" "conn_vertex" {
 
 # ingest calls Gemini through it; the engine calls its own _whoami through it.
 resource "google_bigquery_connection_iam_member" "users" {
-  for_each      = { engine = google_service_account.engine.email, ingest = google_service_account.ingest.email }
+  for_each      = local.runtime
   project       = local.p
   location      = local.r
   connection_id = google_bigquery_connection.conn.connection_id
@@ -211,7 +260,7 @@ resource "google_bigquery_dataset" "api" {
 }
 
 resource "google_bigquery_dataset_iam_member" "data" {
-  for_each   = { engine = google_service_account.engine.email, ingest = google_service_account.ingest.email }
+  for_each   = local.runtime
   project    = local.p
   dataset_id = local.ds
   role       = "roles/bigquery.dataEditor"
@@ -309,7 +358,7 @@ resource "google_cloud_run_v2_service" "engine" {
   labels              = local.labels
   deletion_protection = false
   template {
-    service_account = google_service_account.engine.email
+    service_account = local.engine_sa
     scaling {
       min_instance_count = 1
       max_instance_count = 1
@@ -347,6 +396,7 @@ resource "google_cloud_run_v2_service" "engine" {
 
 # Callers: BigQuery's connection (for SQL); people and agents are granted run.invoker by the customer.
 resource "google_cloud_run_v2_service_iam_member" "bigquery" {
+  count    = local.owner
   project  = local.p
   location = local.r
   name     = google_cloud_run_v2_service.engine.name
@@ -356,11 +406,12 @@ resource "google_cloud_run_v2_service_iam_member" "bigquery" {
 
 # The engine believes Cloud Run-verified tokens only after reading its own service and IAM policy.
 resource "google_cloud_run_v2_service_iam_member" "engine_self" {
+  count    = local.owner
   project  = local.p
   location = local.r
   name     = google_cloud_run_v2_service.engine.name
   role     = "roles/run.viewer"
-  member   = "serviceAccount:${google_service_account.engine.email}"
+  member   = "serviceAccount:${local.engine_sa}"
 }
 
 # --- load and scheduled ingest ----------------------------------------------------------------------------------
@@ -373,7 +424,7 @@ resource "google_cloud_run_v2_job" "load" {
   deletion_protection = false
   template {
     template {
-      service_account = google_service_account.engine.email
+      service_account = local.engine_sa
       timeout         = "3600s"
       max_retries     = 0
       volumes {
@@ -419,7 +470,7 @@ resource "google_cloud_run_v2_job" "ingest" {
   deletion_protection = false
   template {
     template {
-      service_account = google_service_account.ingest.email
+      service_account = local.ingest_sa
       timeout         = "3600s"
       max_retries     = 0
       volumes {
@@ -463,19 +514,21 @@ resource "google_cloud_run_v2_job" "ingest" {
 
 # Runs memstore-load with per-batch args (runWithOverrides), and is itself run by the scheduler.
 resource "google_cloud_run_v2_job_iam_member" "ingest_runs_load" {
+  count    = local.owner
   project  = local.p
   location = local.r
   name     = google_cloud_run_v2_job.load.name
   role     = "roles/run.developer"
-  member   = "serviceAccount:${google_service_account.ingest.email}"
+  member   = "serviceAccount:${local.ingest_sa}"
 }
 
 resource "google_cloud_run_v2_job_iam_member" "scheduler_runs_ingest" {
+  count    = local.owner
   project  = local.p
   location = local.r
   name     = google_cloud_run_v2_job.ingest.name
   role     = "roles/run.invoker"
-  member   = "serviceAccount:${google_service_account.ingest.email}"
+  member   = "serviceAccount:${local.ingest_sa}"
 }
 
 resource "google_cloud_scheduler_job" "ingest" {
@@ -487,12 +540,43 @@ resource "google_cloud_scheduler_job" "ingest" {
     http_method = "POST"
     uri         = "https://run.googleapis.com/v2/projects/${local.p}/locations/${local.r}/jobs/${google_cloud_run_v2_job.ingest.name}:run"
     oauth_token {
-      service_account_email = google_service_account.ingest.email
+      service_account_email = local.ingest_sa
     }
   }
 }
 
+# --- with the IAM template: its grants on what was deployed here --------------------------------------------------
+
+# The template grants on the engine service and the jobs only once they exist (its cloud_run_deployed), and to the
+# BigQuery connection's account only once it is named. Until its second apply the engine refuses callers; this
+# says so (a warning, never a failure: the vendor can't make the grants). Reading the policy is the vendor role's
+# run.services.getIamPolicy.
+check "template_grants" {
+  data "google_cloud_run_v2_service_iam_policy" "engine" {
+    project  = local.p
+    location = local.r
+    name     = google_cloud_run_v2_service.engine.name
+  }
+  assert {
+    # A conditional, not ||: without the template (or with half of it, refused above) the answer is known (true)
+    # before anything exists.
+    condition = local.vendor_only && local.template_whole ? length(setsubtract(
+      [
+        "projects/${local.p}/roles/${replace(var.name, "-", "_")}_engine_run_self serviceAccount:${local.engine_sa}",
+        "roles/run.invoker serviceAccount:${google_bigquery_connection.conn.cloud_resource[0].service_account_id}",
+      ],
+      flatten([for b in try(jsondecode(data.google_cloud_run_v2_service_iam_policy.engine.policy_data).bindings, []) :
+      [for m in b.members : "${b.role} ${m}"] if !can(b.condition)]),
+    )) == 0 : true
+    error_message = "The IAM template's grants on ${var.name}-engine aren't made yet, so the engine refuses callers. The customer applies deploy/iam/gcp/byoc (or byovpc) again with ${local.template_next} (and the -var flags it was applied with)."
+  }
+}
+
 output "engine_url" { value = local.engine_url }
+output "template_next" {
+  description = "With the IAM template: what its owner adds to the template's apply once this module has deployed (null without it)."
+  value       = local.vendor_only ? local.template_next : null
+}
 output "mcp" { value = "${local.engine_url}/mcp (ID token of a principal holding roles/run.invoker on ${google_cloud_run_v2_service.engine.name})" }
 output "sql" {
   value = <<-EOT
