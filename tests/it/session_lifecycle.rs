@@ -650,7 +650,13 @@ async fn only_its_starter_advises_or_ends_a_session_and_a_reader_key_ends_none()
     .await;
     assert_eq!(status, 404, "{body}");
 
-    // A reader key keeps no session and ends none.
+    // A reader key keeps no session, takes no step in one and ends none.
+    let step = json!({"session_id": id, "question": "q", "conversation_so_far": "reader's"});
+    let (_, raw) = mcp_call(s, sel, &reader, "get_advice", step.clone()).await;
+    let (text, err) = tool_text(&raw);
+    assert!(err && text.contains("reader key"), "{raw}");
+    let (status, body) = post(&format!("{s}/advice{sel}"), &reader, &step).await;
+    assert!(status == 403 || status == 400, "{status} {body}");
     let (_, raw) = mcp_call(s, sel, &reader, "end_session", json!({"session_id": id})).await;
     let (text, err) = tool_text(&raw);
     assert!(err, "{raw}");

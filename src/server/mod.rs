@@ -3931,7 +3931,9 @@ async fn handle(
             }
             let conversation = args["conversation_so_far"].as_str();
             return Ok(
-                match session_advice(&session, &store, &who, id, &question, conversation).await {
+                match session_advice(&session, &store, (&who, &via), id, &question, conversation)
+                    .await
+                {
                     Ok(served) => reply(StatusCode::OK, served_json(&served)),
                     Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -6147,7 +6149,7 @@ async fn mcp(
                         Err(ToolError("question is required".into()).into())
                     } else if let Some(id) = id {
                         if writes == Writes::Scope {
-                            session_advice(session, &store, who, id, question, conversation)
+                            session_advice(session, &store, (who, via), id, question, conversation)
                                 .await
                                 .map(|served| served_text(&served))
                                 .map_err(runs_error)
@@ -6625,6 +6627,12 @@ async fn start_session(
     via: &SignIn,
     args: &Value,
 ) -> Result<(crate::qa_log::Logged, crate::sessions::Served)> {
+    // A session's steps are writes (a log row, the conversation's episode): never a reader key's.
+    if !via.may_write() {
+        return Err(
+            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
+        );
+    }
     let acl = own_acl(state, who, via, "session")?;
     let l = crate::sessions::start(store, session.scope(), who, &acl, args).await?;
     let context = args["context"].as_str().unwrap_or_default().trim();
@@ -6647,11 +6655,16 @@ async fn start_session(
 async fn session_advice(
     session: &Session,
     store: &Store,
-    who: &Principal,
+    (who, via): (&Principal, &SignIn),
     id: &str,
     question: &str,
     conversation: Option<&str>,
 ) -> Result<crate::sessions::Served> {
+    if !via.may_write() {
+        return Err(
+            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
+        );
+    }
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
     let found = advice(session, store, who, question).await?;
     let signed = provenance(who, "");
@@ -6723,7 +6736,11 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             .unwrap()
     };
     match e.downcast_ref::<crate::runs::Refused>() {
-        Some(r) if r.0.contains("is a key") || r.0.contains("can't be named") => {
+        Some(r)
+            if r.0.contains("is a key")
+                || r.0.contains("is a reader key")
+                || r.0.contains("can't be named") =>
+        {
             reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
         }
         Some(r) if r.0.starts_with("no session") => {

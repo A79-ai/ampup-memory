@@ -270,12 +270,17 @@ pub async fn end(
     // The transcript given, else the last conversation the session was sent (its episode).
     let transcript = match (text(args, "transcript"), s.conversation.take()) {
         (Some(t), _) => Some(crate::hook::redact(&tail(t, MAX_TRANSCRIPT))),
-        (None, Some(e)) => store
-            .episode_bodies(scope, vec![e.clone()])
-            .await?
-            .remove(&e)
-            .map(|b| String::from_utf8_lossy(&b).into_owned()),
-        (None, None) => None,
+        // Only ever an episode id (64 hex digits) the session wrote: anything else is no conversation.
+        (None, Some(e))
+            if e.len() == 64 && e.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            store
+                .episode_bodies(scope, vec![e.clone()])
+                .await?
+                .remove(&e)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        }
+        (None, _) => None,
     };
     s.ended_at = Some(now_micros());
     if let Some(t) = &transcript {
