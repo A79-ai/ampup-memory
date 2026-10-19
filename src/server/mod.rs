@@ -4142,7 +4142,8 @@ fn selection(req: &Request<Incoming>) -> (Option<String>, Option<String>) {
 
 /// OAuth protected-resource metadata (RFC 9728), as MCP clients read it: the identity provider callers
 /// sign in with, plus the client id `memstore auth login` uses there. For an org with its own provider
-/// (`?org=`), that one. None when there is nowhere to sign in.
+/// (`?org=`), that one; for an org bound to an Auth0 Organization, the platform's Auth0 tenant and that
+/// Organization. None when there is nowhere to sign in.
 async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Option<Value> {
     let auth = state.token_auth()?;
     let meta =
@@ -4160,10 +4161,31 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
                 "memstore_org": org,
             })
         };
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    // The platform's Auth0 tenant, through the CLI's own Auth0 application: for an org bound to an Auth0
+    // Organization, a sign-in into that Organization (the only kind that counts there).
+    let auth0_meta = |a: &auth::tokens::Auth0, org: Option<(&str, &str)>| {
+        let client_id =
+            var("MEMSTORE_AUTH0_CLI_CLIENT_ID").or_else(|| a.client_ids().first().cloned());
+        let mut m = meta(a.issuer(), client_id, None, org.map(|(o, _)| o));
+        m["memstore_auth0_organization"] = json!(org.map(|(_, id)| id));
+        if let Some(port) =
+            var("MEMSTORE_AUTH0_CLI_CALLBACK_PORT").and_then(|p| p.parse::<u16>().ok())
+        {
+            m["memstore_cli_callback_port"] = json!(port);
+        }
+        m
+    };
     if let Some(o) = org {
         let store = state.store.read().unwrap().clone();
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {
+                if let (Some(a), Some(id)) = (
+                    auth.auth0(),
+                    dir.orgs.get(o).and_then(|x| x.auth0_org.as_deref()),
+                ) {
+                    return Some(auth0_meta(a, Some((o, id))));
+                }
                 if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
                     use crate::people::directory::ClientType;
                     // A confidential client's secret is never handed out, however it got into the
@@ -4192,8 +4214,10 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
             Err(e) => eprintln!("directory unavailable: {e:#}"),
         }
     }
-    let oidc = auth.oidc()?;
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let Some(oidc) = auth.oidc() else {
+        // No sign-in of the server's own: the tenant's, where Auth0 asks which Organization.
+        return auth.auth0().map(|a| auth0_meta(a, None));
+    };
     let client_id = var("MEMSTORE_OIDC_CLI_CLIENT_ID").or_else(|| oidc.audiences.first().cloned());
     let mut m = meta(
         &oidc.issuer,

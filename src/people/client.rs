@@ -389,6 +389,8 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
     );
     // Set when the server sends us to an org's own provider.
     let mut org_provider: Option<String> = None;
+    // The Auth0 Organization (`org_…`) the server says the org's sign-ins go into.
+    let mut organization: Option<String> = None;
     let mut port = opts.port.or_else(|| {
         std::env::var("MEMSTORE_LOGIN_PORT")
             .ok()
@@ -409,6 +411,9 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         .await
         .context("the server didn't say how to sign in; pass --issuer and --client-id")?;
         org_provider = meta["memstore_org"].as_str().map(String::from);
+        organization = meta["memstore_auth0_organization"]
+            .as_str()
+            .map(String::from);
         port = port.or_else(|| {
             meta["memstore_cli_callback_port"]
                 .as_u64()
@@ -469,6 +474,9 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", &state);
+        if let Some(o) = &organization {
+            q.append_pair("organization", o);
+        }
         if google {
             // Google asks for a refresh token this way, not with the offline_access scope.
             q.append_pair("scope", "openid email")

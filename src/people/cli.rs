@@ -1787,7 +1787,7 @@ async fn auth(to: &Target<'_>, a: &AuthCmd) -> Result<()> {
             let creds = client::login(server.as_deref(), &opts).await?;
             println!("Signed in as {} ({})", creds.user, creds.issuer);
             if let Some(o) = creds.org() {
-                println!("Through {o}'s own identity provider: this sign-in counts in {o} only");
+                println!("Signed in for {o}: this sign-in counts in {o} only");
             }
             if config.get("org").is_none() {
                 println!("Choose your memory: memstore use <org> (or <org>/<team>)");
