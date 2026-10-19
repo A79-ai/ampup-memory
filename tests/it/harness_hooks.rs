@@ -1,7 +1,8 @@
 //! `memstore hooks install --harness <name>` for Codex, Gemini CLI, Cursor and Copilot, against a real
 //! `memstore serve --local`: the installer registers memstore in the agent's own config without disturbing what
 //! the user had there, the commands it writes recall what the memory knows into a new session and remember the
-//! session when it ends, and `uninstall` takes it all out again.
+//! session when it ends, a memstore session (`start_session`) is opened at its start and ended with its
+//! transcript at its end, and `uninstall` takes it all out again.
 
 use std::io::Write;
 use std::path::Path;
@@ -232,6 +233,18 @@ fn harnesses() -> Vec<Harness> {
 }
 
 /// The command memstore registered for `event` in a hooks file of any harness's shape.
+/// The memstore sessions `harness`'s hooks opened (`start_session`), as the answer log holds them.
+async fn sessions_of(dir: &Path, harness: &str) -> Vec<memstore::qa_log::Logged> {
+    let store = crate::local_store(dir).await;
+    memstore::qa_log::list(&store, &Scope::Org, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.kind.as_deref() == Some("session"))
+        .filter(|l| l.session.as_ref().unwrap().harness.as_deref() == Some(harness))
+        .collect()
+}
+
 fn command_for(doc: &Value, event: &str) -> String {
     let entries = doc["hooks"][event]
         .as_array()
@@ -428,6 +441,52 @@ async fn each_harness_installs_recalls_remembers_and_uninstalls() {
             run(&command_for(&doc, h.end), &input, tmp.path()),
             "",
             "{}",
+            h.name
+        );
+        // A compaction doesn't end the memstore session; the session's end does.
+        let s = sessions_of(dir.path(), h.name).await;
+        assert_eq!(s.len(), 1, "{}: {s:#?}", h.name);
+        assert!(
+            s[0].session.as_ref().unwrap().ended_at.is_none(),
+            "{}",
+            h.name
+        );
+        let end = if h.start == "SessionStart" {
+            "SessionEnd"
+        } else {
+            "sessionEnd"
+        };
+        assert_eq!(
+            run(&command_for(&doc, end), &input, tmp.path()),
+            "",
+            "{}",
+            h.name
+        );
+        let s = sessions_of(dir.path(), h.name).await;
+        assert!(
+            s[0].session.as_ref().unwrap().ended_at.is_some(),
+            "{}: {s:#?}",
+            h.name
+        );
+        assert_eq!(s[0].episodes.len(), 1, "{}: the transcript: {s:#?}", h.name);
+        let store = crate::local_store(dir.path()).await;
+        // Kept to the one who ran it: read as them.
+        let sp = s[0].session.as_ref().unwrap();
+        let groups: Vec<&str> = sp
+            .acl
+            .iter()
+            .filter_map(|a| a.strip_prefix("group:"))
+            .collect();
+        let who = memstore::Principal::new(&s[0].asker, &groups);
+        let body = store
+            .episode_body(&Scope::Org, &who, &s[0].episodes[0])
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{}: {:?} can't read its transcript", h.name, sp.acl));
+        let body = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            body.contains("Move checkout retries behind a flag.") && !body.contains(SECRET),
+            "{}: {body}",
             h.name
         );
     }

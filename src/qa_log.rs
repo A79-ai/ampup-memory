@@ -53,7 +53,7 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// One logged answer, as the log shows it (its newest row).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Logged {
     pub answer_id: String,
     pub asker: String,
@@ -71,6 +71,31 @@ pub struct Logged {
     /// A run's reward, -1 to 1, once its outcome is known (`reward_run`), and why.
     pub reward: Option<f64>,
     pub reward_reason: Option<String>,
+    /// A session's (`kind` `session`, [`crate::sessions`]): what it ran in, its arm, the advice served and
+    /// withheld, the conversation so far, when it ended, the judge's verdicts and its transcript's ACL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionPart>,
+    /// When its newest row was written (µs): a session's last activity.
+    #[serde(skip)]
+    pub updated_at: i64,
+}
+
+/// A session's own part of its entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct SessionPart {
+    pub harness: Option<String>,
+    /// `advice`, or `holdout` (advice routed but withheld, for comparison).
+    pub arm: String,
+    pub served: Vec<String>,
+    pub withheld: Vec<String>,
+    /// The episode holding the conversation so far, while the session is open.
+    #[serde(skip)]
+    pub conversation: Option<String>,
+    pub ended_at: Option<i64>,
+    /// The judge's verdicts as JSON, once judged.
+    pub verdicts: Option<String>,
+    #[serde(skip)]
+    pub acl: Vec<String>,
 }
 
 /// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
@@ -196,9 +221,7 @@ async fn checked(
         cited: cited.into_iter().collect(),
         episodes: episodes.into_iter().collect(),
         asked_at: now_micros(),
-        kind: None,
-        reward: None,
-        reward_reason: None,
+        ..Default::default()
     };
     Ok(l)
 }
@@ -206,6 +229,21 @@ async fn checked(
 /// Checks an entry as [`log`] would, writing nothing.
 pub async fn check(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<()> {
     checked(store, scope, who, args, None).await.map(|_| ())
+}
+
+/// Refused once `who` has added a day's most rows to the scope's log (answers, runs, sessions and their steps).
+pub(crate) async fn daily_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<()> {
+    let today = store
+        .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
+        .await?;
+    if today >= max_per_day() {
+        return Err(Refused(format!(
+            "{} has logged {today} entries in {scope} today, the most a day",
+            who.user()
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Refused once `who` has recorded [`max_runs_per_day`] runs in the scope in the last day. Counted from every
@@ -332,7 +370,19 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
         let (reward, reward_reason, kind) =
             (optional_f64(b, "reward"), o("reward_reason"), o("kind"));
         let (asked, at) = (timestamps(b, "asked_at"), timestamps(b, "recorded_at"));
-        for i in 0..b.num_rows() {
+        // A session's columns, absent from a table no engine with sessions has evolved yet.
+        let n = b.num_rows();
+        let has = |c: &str| b.schema().column_with_name(c).is_some();
+        let oo = |c: &str| if has(c) { o(c) } else { vec![None; n] };
+        let (harness, arm, served, withheld) =
+            (oo("harness"), oo("arm"), oo("served"), oo("withheld"));
+        let (conversation, verdicts, acl) = (oo("conversation"), oo("verdicts"), oo("acl"));
+        let ended = if has("ended_at") {
+            timestamps(b, "ended_at")
+        } else {
+            vec![None; n]
+        };
+        for i in 0..n {
             // An answer citing an episode retracted or erased since is gone with it, even one logged while
             // the erasure ran (its rows are swept by the next erasure in the scope), as is one citing a
             // retracted fact.
@@ -365,6 +415,17 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                         kind: kind[i].clone(),
                         reward: reward[i],
                         reward_reason: reward_reason[i].clone(),
+                        updated_at: at,
+                        session: (kind[i].as_deref() == Some("session")).then(|| SessionPart {
+                            harness: harness[i].clone(),
+                            arm: arm[i].clone().unwrap_or_else(|| "advice".into()),
+                            served: served[i].as_deref().map(split_list).unwrap_or_default(),
+                            withheld: withheld[i].as_deref().map(split_list).unwrap_or_default(),
+                            conversation: conversation[i].clone(),
+                            ended_at: ended[i],
+                            verdicts: verdicts[i].clone(),
+                            acl: acl[i].as_deref().map(split_list).unwrap_or_default(),
+                        }),
                     },
                 ),
             );
@@ -395,13 +456,15 @@ impl Store {
             .sum())
     }
 
-    async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {
+    pub(crate) async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
         let id = uuid::Uuid::new_v4().to_string();
         let table = self.write_target(&ns, QA_LOG).await?;
         let one = |v: String| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
         let opt = |v: Option<String>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        let sp = l.session.as_ref();
+        let list = |f: fn(&SessionPart) -> &Vec<String>| sp.map(|s| f(s).join(","));
         append(
             &*self.catalog(),
             &table,
@@ -423,6 +486,14 @@ impl Store {
                 ),
                 ("reward_reason", opt(l.reward_reason.clone())),
                 ("kind", opt(l.kind.clone())),
+                ("harness", opt(sp.and_then(|s| s.harness.clone()))),
+                ("arm", opt(sp.map(|s| s.arm.clone()))),
+                ("served", opt(list(|s| &s.served))),
+                ("withheld", opt(list(|s| &s.withheld))),
+                ("conversation", opt(sp.and_then(|s| s.conversation.clone()))),
+                ("ended_at", ts([sp.and_then(|s| s.ended_at)].into_iter())),
+                ("verdicts", opt(sp.and_then(|s| s.verdicts.clone()))),
+                ("acl", opt(list(|s| &s.acl))),
             ],
             OnConflict::Recommit,
         )

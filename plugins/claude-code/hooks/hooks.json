@@ -13,7 +13,7 @@
       { "hooks": [ { "type": "command", "command": "memstore hook session-end", "timeout": 15 } ] }
     ],
     "SessionEnd": [
-      { "hooks": [ { "type": "command", "command": "memstore hook session-end" } ] }
+      { "hooks": [ { "type": "command", "command": "memstore hook end" } ] }
     ]
   }
 }

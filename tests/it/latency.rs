@@ -53,7 +53,7 @@ const SAMPLES: usize = 40;
 /// Timings of a path over budget before it fails.
 const TRIES: usize = 3;
 /// MCP tools that write: not timed here.
-const WRITE_TOOLS: [&str; 7] = [
+const WRITE_TOOLS: [&str; 9] = [
     "remember_memory",
     "forget_memory",
     "close_memory",
@@ -61,6 +61,9 @@ const WRITE_TOOLS: [&str; 7] = [
     "log_answer",
     "record_run",
     "reward_run",
+    // A session step is a row of the answer log (`crate::sessions`).
+    "start_session",
+    "end_session",
 ];
 const WORDS: [&str; 24] = [
     "checkout",

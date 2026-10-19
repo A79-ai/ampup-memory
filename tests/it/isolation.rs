@@ -28,11 +28,11 @@ use memstore::{Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
-const CLIENT_ID: &str = "memstore-cli";
-const ADMIN_KEY: &str = "msk_platform_admin_for_isolation";
+pub(crate) const CLIENT_ID: &str = "memstore-cli";
+pub(crate) const ADMIN_KEY: &str = "msk_platform_admin_for_isolation";
 
 /// A person's ID token from the stand-in identity provider (as `tests/it/org_team_flow.rs` mints them).
-fn id_token(issuer: &str, user: &str) -> String {
+pub(crate) fn id_token(issuer: &str, user: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -51,7 +51,7 @@ fn id_token(issuer: &str, user: &str) -> String {
 
 /// The identity provider's public side: OpenID discovery and its signing key. People's tokens are minted
 /// with [`id_token`], as if they had signed in.
-async fn start_idp() -> String {
+pub(crate) async fn start_idp() -> String {
     // Bound here, not picked and then re-bound: a test running alongside could take a port in between.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -107,7 +107,7 @@ static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|
 });
 
 /// A POST with `bearer`: the HTTP status and the raw answer.
-async fn post(url: &str, bearer: &str, body: &Value) -> (u16, String) {
+pub(crate) async fn post(url: &str, bearer: &str, body: &Value) -> (u16, String) {
     let r = CLIENT
         .post(url)
         .bearer_auth(bearer)
@@ -140,20 +140,26 @@ async fn get(url: &str, bearer: &str) -> (u16, String) {
 }
 
 /// A directory change through `/admin` as the operator.
-async fn admin(server: &str, change: Value) {
+pub(crate) async fn admin(server: &str, change: Value) {
     let (status, body) = post(&format!("{server}/admin"), ADMIN_KEY, &change).await;
     assert_eq!(status, 200, "{change}: {body}");
 }
 
 /// One MCP `tools/call`: the HTTP status and the JSON-RPC answer (raw).
-async fn mcp_call(server: &str, sel: &str, bearer: &str, tool: &str, args: Value) -> (u16, String) {
+pub(crate) async fn mcp_call(
+    server: &str,
+    sel: &str,
+    bearer: &str,
+    tool: &str,
+    args: Value,
+) -> (u16, String) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                       "params": {"name": tool, "arguments": args}});
     post(&format!("{server}/mcp{sel}"), bearer, &call).await
 }
 
 /// The text a tool answered with, and whether it is an error.
-fn tool_text(raw: &str) -> (String, bool) {
+pub(crate) fn tool_text(raw: &str) -> (String, bool) {
     let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
     let r = &v["result"];
     (

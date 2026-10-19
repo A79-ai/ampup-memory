@@ -1,12 +1,16 @@
 //! `memstore hook <event>`: the Claude Code plugin's hooks (`plugins/claude-code`). Each reads the hook's
 //! JSON on stdin and talks to a running `memstore serve` over HTTP, as any client would:
 //!
-//! - `session-end` (PreCompact, SessionEnd) and `stop` (Stop, every [`EVERY`] prompts): the session so far, condensed to what was asked, what Claude
+//! - `session-end` (PreCompact), `end` (SessionEnd) and `stop` (Stop, every [`EVERY`] prompts): the session so far, condensed to what was asked, what Claude
 //!   said and the files it changed, with secret-looking words redacted, is remembered with `POST /remember`
 //!   under the source `claude-code:<repo>:<session id>`. With goal-blind extraction on, `serve` turns it into
 //!   facts; a session remembered again as it grows adds only what is new (reconcile on write).
-//! - `session-start` (SessionStart): what the memory holds about the repo is added to Claude's context.
-//! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it are added.
+//! - `session-start` (SessionStart): what the memory holds about the repo is added to Claude's context, and a
+//!   memstore session is opened for it (`start_session`, [`crate::sessions`]).
+//! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it are added, and
+//!   the advice for it (`get_advice` in the session).
+//! - `end` (SessionEnd) also ends the memstore session (`end_session`) with the condensed transcript,
+//!   so the advice served in it can be judged by how it went.
 //! - `status`: where the memory is and whether it answers.
 //!
 //! A hook never gets in the session's way: whatever fails is said on stderr and the hook exits 0 with no
@@ -228,17 +232,43 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     let ending = ["SessionEnd", "sessionEnd"]
         .iter()
         .any(|e| field(&input, &["hook_event_name", "hookEventName"]) == Some(*e));
-    let timeout = match ending {
+    // `session-end` installed for SessionEnd before `end` was: the same, when the input names its event.
+    let event = if event == "session-end" && ending {
+        "end"
+    } else {
+        event
+    };
+    let timeout = match ending || event == "end" {
         true => Duration::from_millis(900),
         false => Duration::from_secs(10),
     };
     let client = Client::from_env(timeout);
     match event {
+        // Both at once: the harness gives the end of a session little time.
+        "end" => {
+            let (remembered, ended) = tokio::join!(
+                remember_session(&client, &input, 0, harness),
+                end_session(&client, &input, harness)
+            );
+            if let Err(e) = ended {
+                eprintln!("memstore: the session wasn't ended: {e:#}");
+            }
+            remembered
+        }
         "session-end" => remember_session(&client, &input, 0, harness).await,
         "stop" => remember_session(&client, &input, EVERY, harness).await,
         "session-start" => {
             let repo = repo_name(&input);
-            recall(&client, harness, true, &repo, &format!("about {repo}")).await
+            let about = format!("about {repo}");
+            let (opened, recalled) = tokio::join!(
+                open_session(&client, &input, harness, ""),
+                recall(&client, &repo, &about)
+            );
+            let opened = opened.unwrap_or_else(|e| {
+                eprintln!("memstore: no session: {e:#}");
+                None
+            });
+            say(harness, true, &[opened, recalled_or_none(recalled)])
         }
         "prompt" => {
             let prompt = prompt_of(&input);
@@ -248,9 +278,19 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
             if prompt.trim().is_empty() || !(every || first_prompt(session)) {
                 return Ok(());
             }
-            recall(&client, harness, false, prompt, "that may bear on this").await
+            let (advised, recalled) = tokio::join!(
+                advise(&client, &input, harness, prompt),
+                recall(&client, prompt, "that may bear on this")
+            );
+            let advised = advised.unwrap_or_else(|e| {
+                eprintln!("memstore: no advice: {e:#}");
+                None
+            });
+            say(harness, false, &[advised, recalled_or_none(recalled)])
         }
-        other => bail!("no hook {other:?}: session-start, prompt, stop, session-end or status"),
+        other => {
+            bail!("no hook {other:?}: session-start, prompt, stop, session-end, end or status")
+        }
     }
 }
 
@@ -332,20 +372,124 @@ fn first_prompt(session: &str) -> bool {
         .is_ok()
 }
 
-/// Add the facts best matching `query` to the session's context, as the harness takes a hook's output.
-async fn recall(
+/// What recall found, or nothing when it failed (said on stderr): a failed search (a store not yet indexed,
+/// say) must not cost the session the parts that did work, such as its id.
+fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
+    recalled.unwrap_or_else(|e| {
+        eprintln!("memstore hook: {e:#}");
+        None
+    })
+}
+
+/// Adds `parts` to the session's context, as the harness takes a hook's output; nothing when all are empty.
+fn say(harness: Harness, start: bool, parts: &[Option<String>]) -> Result<()> {
+    let parts: Vec<&str> = parts.iter().flatten().map(String::as_str).collect();
+    if !parts.is_empty() {
+        println!(
+            "{}",
+            harness.context(harness.event(start), &parts.join("\n"))
+        );
+    }
+    Ok(())
+}
+
+/// How served advice begins.
+const ADVICE_LEAD: &str =
+    "Advice from the team memory (memstore), learned from past sessions like this one";
+
+/// The memstore session this harness session opened (`start_session`), kept in a marker.
+fn session_id(input: &Value) -> Option<String> {
+    let m = marker("session", session_of(input))?;
+    std::fs::read_to_string(m)
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+/// Opens a memstore session for this harness session (`start_session`) with `context`, and keeps its id.
+/// Returns, as context, the session id (for the agent to ask for advice in) and the advice it served.
+async fn open_session(
     client: &Client,
+    input: &Value,
     harness: Harness,
-    start: bool,
-    query: &str,
-    what: &str,
-) -> Result<()> {
+    context: &str,
+) -> Result<Option<String>> {
+    let Some(m) = marker("session", session_of(input)) else {
+        bail!("no session id in the hook input");
+    };
+    let text = client
+        .tool(
+            "start_session",
+            json!({"harness": harness.name(), "context": context}),
+        )
+        .await?;
+    let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
+    let id = v["session_id"]
+        .as_str()
+        .context("start_session answered no session_id")?;
+    std::fs::write(m, id)?;
+    // The agent asks for advice again, when the task changes, in this session (the `memstore-advice` skill).
+    let mut context = format!(
+        "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it)"
+    );
+    if let Some(a) = v["advice"].as_str() {
+        let situation = v["situation"].as_str().unwrap_or_default();
+        context.push_str(&format!("\n{ADVICE_LEAD} (situation `{situation}`):\n{a}"));
+    }
+    Ok(Some(context))
+}
+
+/// The advice for `prompt` in this session's memstore session (opening it now if the start hook didn't), as
+/// context; none when there is none, or it was given earlier in the session.
+async fn advise(
+    client: &Client,
+    input: &Value,
+    harness: Harness,
+    prompt: &str,
+) -> Result<Option<String>> {
+    let Some(id) = session_id(input) else {
+        return open_session(client, input, harness, prompt).await;
+    };
+    let text = client
+        .tool("get_advice", json!({"session_id": id, "question": prompt}))
+        .await?;
+    if !text.starts_with("Situation: ") {
+        return Ok(None);
+    }
+    Ok(Some(format!("{ADVICE_LEAD}:\n{text}")))
+}
+
+/// Ends this harness session's memstore session (`end_session`) with the condensed transcript (none with
+/// `MEMSTORE_CAPTURE=off`).
+async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result<()> {
+    let Some(id) = session_id(input) else {
+        return Ok(());
+    };
+    let capture = std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() != "off";
+    let transcript = transcript_of(input)
+        .filter(|_| capture)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| condense_in(&t, &repo_name(input), session_of(input), harness))
+        .map(|(body, _)| body);
+    let mut args = json!({"session_id": id});
+    if let Some(t) = transcript {
+        args["transcript"] = json!(t);
+    }
+    client.tool("end_session", args).await?;
+    if let Some(m) = marker("session", session_of(input)) {
+        let _ = std::fs::remove_file(m);
+    }
+    Ok(())
+}
+
+/// The facts best matching `query`, as context.
+async fn recall(client: &Client, query: &str, what: &str) -> Result<Option<String>> {
     let text = client
         .tool("search_memory", json!({"query": query, "k": RECALL}))
         .await?;
     let facts: Vec<Value> = serde_json::from_str(&text).unwrap_or_default();
     if facts.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut context = format!(
         "{RECALL_LEAD}, facts {what}. Each cites its source episodes; \
@@ -360,8 +504,7 @@ async fn recall(
             s("value")
         ));
     }
-    println!("{}", harness.context(harness.event(start), &context));
-    Ok(())
+    Ok(Some(context))
 }
 
 /// Remember the session, when it has at least `new` prompts it hadn't when it was last remembered.
