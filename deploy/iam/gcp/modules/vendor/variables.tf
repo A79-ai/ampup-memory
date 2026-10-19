@@ -60,3 +60,7 @@ variable "subnetwork" {
   type        = string
   default     = null
 }
+variable "scheduled_ingest" {
+  description = "Cloud Run only: the vendor runs scheduled ingest (Cloud Scheduler, the ingest job, _bin/ingest.sh)."
+  type        = bool
+}

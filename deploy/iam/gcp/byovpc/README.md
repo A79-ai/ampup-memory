@@ -30,7 +30,8 @@ project): Workload Identity trusts the engine's Kubernetes service account in ev
 project. See [`../byoc`](../byoc/README.md) and
 [docs/privileges.md](../../../../docs/privileges.md#workload-identity-and-the-dedicated-project).
 
-After the cluster exists, `terraform apply ... -var gke_workload_identity_ready=true`. Other variables are as in
+After the cluster exists, `terraform apply ... -var gke_workload_identity_ready=true`. Other variables
+(`cloud_run`, `cloud_run_deployed`, `scheduled_ingest`) and installing as the vendor role alone are as in
 [`../byoc`](../byoc/README.md).
 
 **Revoke:** `terraform apply ... -var vendor_access_enabled=false`. Nothing in your network changes, and the

@@ -24,7 +24,9 @@ resource "google_project_service" "apis" {
   for_each = toset(concat(
     ["iam", "iamcredentials", "storage", "biglake", "aiplatform", "secretmanager", "compute"],
     var.gke ? ["container"] : [],
-    var.cloud_run ? ["run", "bigquery", "bigqueryconnection", "cloudscheduler"] : [],
+    # cloudidentity: the engine's group lookups. cloudresourcemanager: the project IAM policy, read to check grants.
+    var.cloud_run ? ["run", "bigquery", "bigqueryconnection", "cloudidentity", "cloudresourcemanager"] : [],
+    var.cloud_run && var.scheduled_ingest ? ["cloudscheduler"] : [],
   ))
   project            = var.project
   service            = "${each.key}.googleapis.com"
@@ -48,6 +50,7 @@ module "runtime" {
   agent_k8s_service_account           = var.agent_k8s_service_account
   gke_workload_identity_ready         = var.gke_workload_identity_ready
   cloud_run_deployed                  = var.cloud_run_deployed
+  scheduled_ingest                    = var.scheduled_ingest
   bigquery_connection_service_account = var.bigquery_connection_service_account
 
   depends_on = [google_project_service.apis, terraform_data.dedicated_project]
@@ -64,6 +67,7 @@ module "vendor" {
   vendor_access_enabled  = var.vendor_access_enabled
   gke                    = var.gke
   cloud_run              = var.cloud_run
+  scheduled_ingest       = var.scheduled_ingest
   secret_prefix          = var.secret_prefix
   bucket                 = module.runtime.bucket
   dataset                = module.runtime.dataset

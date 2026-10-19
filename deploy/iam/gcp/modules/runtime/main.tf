@@ -19,6 +19,7 @@ locals {
   load_job       = "${var.name}-load"
   ingest_job     = "${var.name}-ingest"
   run_bound      = var.cloud_run && var.cloud_run_deployed
+  ingest = var.cloud_run && var.scheduled_ingest
 }
 
 # --- data stores (customer-owned) -------------------------------------------------------------------------------
@@ -55,7 +56,7 @@ resource "google_service_account" "engine" {
 }
 
 resource "google_service_account" "ingest" {
-  count        = var.cloud_run ? 1 : 0
+  count        = local.ingest ? 1 : 0
   project      = var.project
   account_id   = "${var.name}-ingest"
   display_name = "memstore scheduled ingest (${var.name})"
@@ -131,7 +132,7 @@ resource "google_project_iam_custom_role" "connection" {
 }
 
 resource "google_project_iam_custom_role" "run_jobs" {
-  count       = var.cloud_run ? 1 : 0
+  count       = local.ingest ? 1 : 0
   project     = var.project
   role_id     = "${local.id}_ingest_run_jobs"
   title       = "memstore ingest: run its Cloud Run jobs"
@@ -141,7 +142,7 @@ resource "google_project_iam_custom_role" "run_jobs" {
 
 # Waiting on `gcloud run jobs execute --wait`: operation status. Cloud Run operations can't be bound per resource.
 resource "google_project_iam_custom_role" "run_operations" {
-  count       = var.cloud_run ? 1 : 0
+  count       = local.ingest ? 1 : 0
   project     = var.project
   role_id     = "${local.id}_run_operations"
   title       = "memstore ingest: read Cloud Run operation status"
@@ -221,21 +222,21 @@ resource "google_service_account_iam_member" "engine_workload_identity" {
 # --- scheduled ingest (Cloud Run) -------------------------------------------------------------------------------
 
 resource "google_storage_bucket_iam_member" "ingest" {
-  count  = var.cloud_run ? 1 : 0
+  count  = local.ingest ? 1 : 0
   bucket = google_storage_bucket.data.name
   role   = google_project_iam_custom_role.objects.id
   member = google_service_account.ingest[0].member
 }
 
 resource "google_project_iam_member" "ingest_job_user" {
-  count   = var.cloud_run ? 1 : 0
+  count   = local.ingest ? 1 : 0
   project = var.project
   role    = "roles/bigquery.jobUser"
   member  = google_service_account.ingest[0].member
 }
 
 resource "google_bigquery_dataset_iam_member" "ingest" {
-  count      = var.cloud_run ? 1 : 0
+  count      = local.ingest ? 1 : 0
   project    = var.project
   dataset_id = google_bigquery_dataset.api[0].dataset_id
   role       = "roles/bigquery.dataEditor"
@@ -243,14 +244,14 @@ resource "google_bigquery_dataset_iam_member" "ingest" {
 }
 
 resource "google_project_iam_member" "ingest_connection" {
-  count   = var.cloud_run ? 1 : 0
+  count   = local.ingest ? 1 : 0
   project = var.project
   role    = google_project_iam_custom_role.connection[0].id
   member  = google_service_account.ingest[0].member
 }
 
 resource "google_cloud_run_v2_job_iam_member" "ingest_runs_load" {
-  count    = local.run_bound ? 1 : 0
+  count    = local.run_bound && local.ingest ? 1 : 0
   project  = var.project
   location = var.region
   name     = local.load_job
@@ -260,7 +261,7 @@ resource "google_cloud_run_v2_job_iam_member" "ingest_runs_load" {
 
 # Cloud Scheduler starts the ingest job with the ingest account's token.
 resource "google_cloud_run_v2_job_iam_member" "scheduler_runs_ingest" {
-  count    = local.run_bound ? 1 : 0
+  count    = local.run_bound && local.ingest ? 1 : 0
   project  = var.project
   location = var.region
   name     = local.ingest_job
@@ -269,7 +270,7 @@ resource "google_cloud_run_v2_job_iam_member" "scheduler_runs_ingest" {
 }
 
 resource "google_project_iam_member" "ingest_run_operations" {
-  count   = var.cloud_run ? 1 : 0
+  count   = local.ingest ? 1 : 0
   project = var.project
   role    = google_project_iam_custom_role.run_operations[0].id
   member  = google_service_account.ingest[0].member

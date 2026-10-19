@@ -1,13 +1,3 @@
-# The vendor management identity: a service account in the customer's project that the vendor's own principal may
-# impersonate, and only while var.vendor_access_enabled is true. Its roles let it build and run memstore's
-# infrastructure (GKE or Cloud Run, the BigQuery surface, the network in BYOC) and nothing else:
-#
-#   - no IAM admin: it can't grant a role to anyone, itself included (no setIamPolicy anywhere);
-#   - no data: it can't read or write the memory bucket's objects (beyond the ingest script under _bin/), read
-#     BigQuery table data, or read a secret's value;
-#   - no deletion of data stores: the bucket and dataset belong to the customer (../runtime), not to it.
-#
-# Every permission is listed with its scope and reason in docs/privileges.md.
 
 locals {
   id = replace(var.name, "-", "_")
@@ -17,6 +7,7 @@ locals {
     "compute.zoneOperations.get"],
     var.gke ? local.gke : [],
     var.cloud_run ? local.cloud_run_project : [],
+    var.cloud_run && var.scheduled_ingest ? local.scheduler : [],
   )
 
   # GKE IAM permissions apply to the cluster's Kubernetes API too, in every namespace (GKE has no per-namespace
@@ -50,12 +41,17 @@ locals {
   # Project-level, for resources whose IAM can't be narrowed by name (or that don't exist yet).
   cloud_run_project = [
     "run.operations.get",
-    "cloudscheduler.jobs.create", "cloudscheduler.jobs.delete", "cloudscheduler.jobs.enable",
-    "cloudscheduler.jobs.get", "cloudscheduler.jobs.pause", "cloudscheduler.jobs.update",
     "bigquery.connections.create", "bigquery.connections.delegate", "bigquery.connections.delete",
     "bigquery.connections.get", "bigquery.connections.update",
     "bigquery.jobs.create",
     "biglake.catalogs.create", "biglake.catalogs.get",
+    "serviceusage.services.list", "resourcemanager.projects.getIamPolicy",
+  ]
+
+  # The scheduled-ingest trigger (deploy/gcp/terraform), only with var.scheduled_ingest.
+  scheduler = [
+    "cloudscheduler.jobs.create", "cloudscheduler.jobs.delete", "cloudscheduler.jobs.enable",
+    "cloudscheduler.jobs.get", "cloudscheduler.jobs.pause", "cloudscheduler.jobs.update",
   ]
 
   # Conditions fail closed: a grant applies only to a resource of the named type whose name matches. A resource
@@ -79,7 +75,8 @@ locals {
   # Service accounts the vendor attaches to workloads it creates (actAs), and nothing more on them.
   # (On GKE the engine and agent get their accounts through Workload Identity, which the customer binds.)
   act_as = merge(
-    var.cloud_run ? { engine = var.engine_service_account, ingest = var.ingest_service_account } : {},
+    var.cloud_run ? { engine = var.engine_service_account } : {},
+    var.cloud_run && var.scheduled_ingest ? { ingest = var.ingest_service_account } : {},
     var.gke ? { nodes = var.nodes_service_account } : {},
   )
 
@@ -109,7 +106,7 @@ resource "google_project_iam_custom_role" "base" {
   project     = var.project
   role_id     = "${local.id}_vendor_base"
   title       = "memstore vendor: infrastructure"
-  description = "GKE cluster and workloads, Cloud Scheduler, the BigQuery connection and DDL jobs, the BigLake catalog, operation polling."
+  description = "GKE cluster and workloads, Cloud Scheduler, the BigQuery connection and DDL jobs, the BigLake catalog, operation polling; reads of enabled APIs and the project IAM policy."
   permissions = local.base
 }
 
@@ -157,10 +154,12 @@ resource "google_project_iam_custom_role" "run" {
   project     = var.project
   role_id     = "${local.id}_vendor_run"
   title       = "memstore vendor: Cloud Run"
-  description = "Create, update and delete the engine service and the load and ingest jobs. No IAM, no executions."
+  description = "Create, update and delete the engine service and the load and ingest jobs; read a service's IAM policy. No IAM changes, no executions."
   permissions = [
     "run.jobs.create", "run.jobs.delete", "run.jobs.get", "run.jobs.update",
     "run.services.create", "run.services.delete", "run.services.get", "run.services.update",
+    # Read only: the engine service must stay private, and its grants (../runtime) must be there.
+    "run.services.getIamPolicy",
   ]
 }
 
@@ -211,7 +210,7 @@ resource "google_storage_bucket_iam_member" "bucket" {
 }
 
 resource "google_project_iam_custom_role" "bin" {
-  count       = var.cloud_run ? 1 : 0
+  count       = var.cloud_run && var.scheduled_ingest ? 1 : 0
   project     = var.project
   role_id     = "${local.id}_vendor_bin"
   title       = "memstore vendor: the ingest script"
@@ -220,7 +219,7 @@ resource "google_project_iam_custom_role" "bin" {
 }
 
 resource "google_storage_bucket_iam_member" "bin" {
-  count  = var.cloud_run ? 1 : 0
+  count  = var.cloud_run && var.scheduled_ingest ? 1 : 0
   bucket = var.bucket
   role   = google_project_iam_custom_role.bin[0].id
   member = google_service_account.vendor.member
