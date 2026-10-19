@@ -4180,12 +4180,6 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         let store = state.store.read().unwrap().clone();
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {
-                if let (Some(a), Some(id)) = (
-                    auth.auth0(),
-                    dir.orgs.get(o).and_then(|x| x.auth0_org.as_deref()),
-                ) {
-                    return Some(auth0_meta(a, Some((o, id))));
-                }
                 if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
                     use crate::people::directory::ClientType;
                     // A confidential client's secret is never handed out, however it got into the
@@ -4209,6 +4203,13 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
                         secret,
                         Some(o),
                     ));
+                }
+                // An org's own provider comes first: one it requires takes no Auth0 sign-in.
+                if let (Some(a), Some(id)) = (
+                    auth.auth0(),
+                    dir.orgs.get(o).and_then(|x| x.auth0_org.as_deref()),
+                ) {
+                    return Some(auth0_meta(a, Some((o, id))));
                 }
             }
             Err(e) => eprintln!("directory unavailable: {e:#}"),
