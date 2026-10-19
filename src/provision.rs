@@ -154,6 +154,10 @@ pub fn rows_not_yet(target: &str) -> Option<&'static [&'static str]> {
 const SERVICE: &str = "memstore-engine";
 const JOB: &str = "memstore-load";
 const CONNECTION: &str = "memstore";
+/// The description `init` gives each routine it creates: in a dataset that isn't memstore's, it replaces only routines
+/// carrying it.
+pub const MARKER: &str = "Created by memstore init; replaced on each apply.";
+
 /// The dataset `init` creates when the customer brings none (the IAM templates' `<name>_api`, name `memstore`).
 pub const DATASET: &str = "memstore_api";
 /// The group every caller is in (the Terraform module's `audience` default).
@@ -214,6 +218,9 @@ pub struct Gcp {
     pub dataset: String,
     /// The dataset is the customer's: checked, never created.
     pub dataset_existing: bool,
+    /// Names to adopt that only the plan gave (the control plane chose them, no flag here confirmed them): each
+    /// as its flag and value. `init` adopts none of them unconfirmed.
+    pub unconfirmed: Vec<(&'static str, String)>,
     /// The engine image; when the plan names none, the one an existing service runs.
     pub image: Option<String>,
     pub org: String,
@@ -261,6 +268,17 @@ impl Gcp {
         };
         let existing_bucket = adopt(&existing.bucket, "existingBucket", "existing_bucket");
         let existing_dataset = adopt(&existing.dataset, "existingDataset", "existing_dataset");
+        let mut unconfirmed = vec![];
+        if existing.bucket.is_none()
+            && let Some(b) = &existing_bucket
+        {
+            unconfirmed.push(("--existing-bucket", b.clone()));
+        }
+        if existing.dataset.is_none()
+            && let Some(d) = &existing_dataset
+        {
+            unconfirmed.push(("--existing-dataset", d.clone()));
+        }
         let lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
         let image = image
             .map(str::to_string)
@@ -301,6 +319,7 @@ impl Gcp {
                 1..=1024,
             )?,
             dataset_existing: existing_dataset.is_some(),
+            unconfirmed,
             image,
             org: org.into(),
             admin: admin.map(str::to_string),
@@ -786,7 +805,7 @@ impl Gcp {
             .unwrap_or_default();
         let sql = format!(
             "CREATE OR REPLACE FUNCTION `{p}.{d}.{name}`({args}) RETURNS {returns} REMOTE WITH CONNECTION \
-             `{c}` OPTIONS (endpoint = '{url}{path}'{batching})",
+             `{c}` OPTIONS (endpoint = '{url}{path}'{batching}, description = '{MARKER}')",
             p = self.project,
             d = self.dataset,
             c = self.connection(),
@@ -972,6 +991,20 @@ impl<'a> Apply<'a> {
             service_url: None,
             service_image: None,
         }
+    }
+
+    /// The retry, less `flag` and its value (for a fix that gives the flag another value).
+    fn retry_without(&self, flag: &str) -> String {
+        let mut out: Vec<&str> = vec![];
+        let mut words = self.retry.split(' ');
+        while let Some(w) = words.next() {
+            if w == flag {
+                words.next();
+            } else {
+                out.push(w);
+            }
+        }
+        out.join(" ")
     }
 
     fn run(&mut self, cmd: &Cmd) -> Step<Output> {
@@ -1444,7 +1477,8 @@ impl<'a> Apply<'a> {
                     ),
                     fix: format!(
                         "{} --existing-dataset <a dataset in {}>",
-                        self.retry, g.region
+                        self.retry_without("--existing-dataset"),
+                        g.region
                     ),
                 });
             }
@@ -1459,8 +1493,26 @@ impl<'a> Apply<'a> {
                     self.exec(&g.function_create(f, &url))?;
                     created = true;
                 }
+                // In the customer's dataset, a routine of that name that init didn't make is someone else's:
+                // never replaced.
+                Some(r) if g.dataset_existing && r["description"].as_str() != Some(MARKER) => {
+                    let id = format!("{}.{}", g.dataset_ref(), f.0);
+                    return Err(Failed {
+                        reason: format!(
+                            "routine {id} exists and memstore didn't create it (its description isn't memstore's \
+                             marker); init won't replace it"
+                        ),
+                        fix: format!(
+                            "{} --existing-dataset <a dataset for memstore alone>   # or, if {id} is memstore's \
+                             and may go: bq rm --routine {id}; then {}",
+                            self.retry_without("--existing-dataset"),
+                            self.retry
+                        ),
+                    });
+                }
                 Some(r)
-                    if r["remoteFunctionOptions"]["endpoint"].as_str() != Some(want.as_str()) =>
+                    if r["remoteFunctionOptions"]["endpoint"].as_str() != Some(want.as_str())
+                        || r["description"].as_str() != Some(MARKER) =>
                 {
                     self.exec(&g.function_create(f, &url))?;
                     fixed.push(f.0);

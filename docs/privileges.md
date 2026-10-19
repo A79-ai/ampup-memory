@@ -59,8 +59,6 @@ terraform -chdir=deploy/gcp/terraform apply -var project=acme-memstore -var imag
   -var existing_bucket=acme-memstore-memory -var existing_dataset=memstore_api
 ```
 
-(The wizard's plan can carry them too, as `inputs.existingBucket` and `inputs.existingDataset`; a flag wins.)
-
 ## Revoking access
 
 One variable cuts the vendor off without touching data or the running engine:
