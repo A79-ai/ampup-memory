@@ -32,11 +32,14 @@ pub struct TypeCost {
 pub struct GoalStats {
     pub goal: String,
     pub version: u32,
+    /// Whether the goal extracts its facts (`extract: true`). One that doesn't reads nothing, so nothing is
+    /// pending for it.
+    pub extracts: bool,
     /// Episodes the goal's sources match.
     pub episodes: usize,
     /// Of those, read by the goal (any version).
     pub read: usize,
-    /// Matched and not yet read.
+    /// Matched and not yet read, by a goal that extracts.
     pub pending: usize,
     /// Episodes the goal tried and failed to read, not yet given up on, and those given up on.
     pub failing: usize,
@@ -151,9 +154,14 @@ pub async fn stats(
         aggregation_cost: agg,
         goal: goal_id.to_string(),
         version: g.version,
+        extracts: g.goal.extracts(),
         episodes: mine.len(),
         read: read_mine,
-        pending: mine.len() - read_mine,
+        pending: if g.goal.extracts() {
+            mine.len() - read_mine
+        } else {
+            0
+        },
         ..Default::default()
     };
     for (ep, _) in failed.iter().filter(|(e, _)| mine.contains_key(e.as_str())) {

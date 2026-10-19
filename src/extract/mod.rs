@@ -35,8 +35,8 @@
 //!   `anthropic`, `bedrock`, `vertex` or `cortex`, or `off`. Unset: OpenRouter, with `OPENROUTER_API_KEY`; with
 //!   no key, no extraction. OpenRouter runs any model, through the organization's own provider keys where its
 //!   account holds them (BYOK). An OpenRouter model named with its `:batch` suffix goes through the Batch API too.
-//! - `MEMSTORE_EXTRACT_MODEL`: the model (defaults: `anthropic/claude-haiku-5.5` on OpenRouter, `gpt-5-mini`,
-//!   `claude-haiku-5-5`, and the rest below).
+//! - `MEMSTORE_EXTRACT_MODEL`: the model (defaults: `anthropic/claude-opus-5.5` on OpenRouter, `gpt-5-mini`,
+//!   `claude-opus-5-5`, and the rest below).
 //! - `MEMSTORE_EXTRACT_URL`: the API's base URL (defaults to the vendor's).
 //! - `MEMSTORE_EXTRACT_KEY`: the API key; else `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`.
 //!   None is sent when there is none (a local server).
@@ -249,6 +249,16 @@ impl Usage {
     }
 }
 
+/// Which of a backend's default models a role gets when its `_MODEL` is unset. Everything that learns runs on the
+/// strongest (extracting facts, compiling AIP procedures, learning and judging advice): what it writes is read on
+/// every later task. Routing a task to its advice is one short call an agent waits on, so it runs small. Backends
+/// without a known pair keep their one default for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier {
+    Small,
+    Strong,
+}
+
 impl Extractor {
     /// The same API and credentials with another model (a stronger one to summarise, say).
     pub fn with_model(&self, model: &str) -> Self {
@@ -261,9 +271,11 @@ impl Extractor {
 
     /// The extractor the environment configures, if any.
     pub fn from_env() -> Result<Option<Self>> {
-        Self::from_vars("MEMSTORE_EXTRACT", |k| {
-            std::env::var(k).ok().filter(|v| !v.trim().is_empty())
-        })
+        Self::from_vars(
+            "MEMSTORE_EXTRACT",
+            |k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()),
+            Tier::Strong,
+        )
     }
 
     /// The model that compiles goals' AIP procedures, skills and their step graphs (`crate::compile`):
@@ -271,27 +283,76 @@ impl Extractor {
     /// extractor's (`MEMSTORE_EXTRACT…`), then to the same default. `MEMSTORE_COMPILE=off` turns compiling off.
     pub fn compile_from_env() -> Result<Option<Self>> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars("MEMSTORE_COMPILE", |k| {
-            var(k).or_else(|| var(&k.replacen("MEMSTORE_COMPILE", "MEMSTORE_EXTRACT", 1)))
-        })
+        Self::from_vars(
+            "MEMSTORE_COMPILE",
+            |k| var(k).or_else(|| var(&k.replacen("MEMSTORE_COMPILE", "MEMSTORE_EXTRACT", 1))),
+            Tier::Strong,
+        )
     }
 
-    /// The model that learns advice from runs (`crate::advice`): `MEMSTORE_ADVICE` and its `_MODEL`, `_URL`,
-    /// `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to compile's (`MEMSTORE_COMPILE…`), then to the
-    /// extractor's. `MEMSTORE_ADVICE=off` turns learning off.
+    /// The model that learns advice from runs and judges them (`crate::advice`, `crate::advice_loop`):
+    /// `MEMSTORE_ADVICE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to compile's
+    /// (`MEMSTORE_COMPILE…`), then to the extractor's, so learning stays on the backend and credentials a
+    /// deployment chose. Its model is `MEMSTORE_ADVICE_MODEL` alone, else the backend's strong default (Claude
+    /// Opus 5.5 on OpenRouter and Anthropic): learning is a few long calls that need the strongest model, and
+    /// never the small one extraction runs on. `MEMSTORE_ADVICE=off` turns learning off.
     pub fn advice_from_env() -> Result<Option<Self>> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars("MEMSTORE_ADVICE", |k| {
-            var(k)
-                .or_else(|| var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_COMPILE", 1)))
-                .or_else(|| var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_EXTRACT", 1)))
-        })
+        Self::from_vars(
+            "MEMSTORE_ADVICE",
+            |k| {
+                var(k).or_else(|| {
+                    (k != "MEMSTORE_ADVICE_MODEL")
+                        .then(|| {
+                            var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_COMPILE", 1)).or_else(
+                                || var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_EXTRACT", 1)),
+                            )
+                        })
+                        .flatten()
+                })
+            },
+            Tier::Strong,
+        )
+    }
+
+    /// The model that routes a task to its advice (`crate::advice::get`): `MEMSTORE_ADVICE_ROUTE` and its `_URL`,
+    /// `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's. Its model is
+    /// `MEMSTORE_ADVICE_ROUTE_MODEL` alone, else the backend's small default (Claude Haiku 5.5 on OpenRouter and
+    /// Anthropic): one short call on every `get_advice`, where latency counts. `MEMSTORE_ADVICE_ROUTE=off` turns
+    /// `get_advice` off.
+    pub fn route_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars(
+            "MEMSTORE_ADVICE_ROUTE",
+            |k| {
+                let v = var(k).or_else(|| {
+                    (k != "MEMSTORE_ADVICE_ROUTE_MODEL")
+                        .then(|| var(&k.replacen("MEMSTORE_ADVICE_ROUTE", "MEMSTORE_EXTRACT", 1)))
+                        .flatten()
+                });
+                // An agent waits on the route: never through the Batch API, whose answers take minutes.
+                match v {
+                    Some(c)
+                        if k == "MEMSTORE_ADVICE_ROUTE"
+                            && c.eq_ignore_ascii_case("openrouter-batch") =>
+                    {
+                        Some("openrouter".into())
+                    }
+                    v => v,
+                }
+            },
+            Tier::Small,
+        )
     }
 
     /// The model `prefix` (`MEMSTORE_EXTRACT`, `MEMSTORE_COMPILE`) and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
-    /// and `_KEY_FILE` name. Unset, OpenRouter (Claude Haiku 5.5, or any model `_MODEL` names) when there is
+    /// and `_KEY_FILE` name. Unset, OpenRouter (Claude Opus 5.5, Haiku 5.5 to route, or any model `_MODEL` names) when there is
     /// an OpenRouter key; `off`, none.
-    fn from_vars(prefix: &str, var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+    fn from_vars(
+        prefix: &str,
+        var: impl Fn(&str) -> Option<String>,
+        tier: Tier,
+    ) -> Result<Option<Self>> {
         let own_key =
             var(&format!("{prefix}_KEY")).is_some() || var(&format!("{prefix}_KEY_FILE")).is_some();
         let choice = match var(prefix) {
@@ -311,13 +372,19 @@ impl Extractor {
             "openrouter" | "openrouter-batch" => (
                 Api::OpenAi,
                 "https://openrouter.ai/api/v1".to_string(),
-                "anthropic/claude-haiku-5.5",
+                match tier {
+                    Tier::Small => "anthropic/claude-haiku-5.5",
+                    Tier::Strong => "anthropic/claude-opus-5.5",
+                },
                 Auth::Key(var("OPENROUTER_API_KEY")),
             ),
             "anthropic" => (
                 Api::Anthropic,
                 "https://api.anthropic.com/v1".to_string(),
-                "claude-haiku-5-5",
+                match tier {
+                    Tier::Small => "claude-haiku-5-5",
+                    Tier::Strong => "claude-opus-5-5",
+                },
                 Auth::Key(var("ANTHROPIC_API_KEY")),
             ),
             // Converse with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), in `<prefix>_REGION` or
@@ -993,9 +1060,9 @@ impl Run {
     }
 }
 
-/// Whether the episodes no active goal reads are extracted too, with the goal-blind prompt
-/// (`MEMSTORE_EXTRACT_GOAL_BLIND=1`, or `on`, `true`, `yes`). By default memory is built for goals, and only
-/// what they read is extracted.
+/// Whether the episodes no goal extracts are extracted too, with the goal-blind prompt
+/// (`MEMSTORE_EXTRACT_GOAL_BLIND=1`, or `on`, `true`, `yes`). By default only what a goal that asks for it
+/// (`extract: true`) reads is extracted.
 pub fn goal_blind() -> bool {
     std::env::var("MEMSTORE_EXTRACT_GOAL_BLIND").is_ok_and(|v| {
         matches!(
@@ -1026,13 +1093,14 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
 }
 
 /// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
-/// those an active goal reads, with the goal ([`goals`]), then, with [`goal_blind`], the rest.
+/// those an active goal that extracts (`extract: true`) reads, with the goal ([`goals`]), then, with
+/// [`goal_blind`], the rest.
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
     run_on(store, scope, MAIN, ex, limit).await
 }
 
-/// [`run`] on `branch`: the goals active there, their facts committed there. Goal-blind extraction reads main
-/// only (it reconciles with main's facts), so on another branch only goals are extracted.
+/// [`run`] on `branch`: the goals active there that extract, their facts committed there. Goal-blind extraction
+/// reads main only (it reconciles with main's facts), so on another branch only goals are extracted.
 pub async fn run_on(
     store: &Store,
     scope: &Scope,
@@ -1040,7 +1108,7 @@ pub async fn run_on(
     ex: &Extractor,
     limit: usize,
 ) -> Result<Run> {
-    let active = goals::active_on(store, scope, branch).await?;
+    let active = goals::extracting_on(store, scope, branch).await?;
     let mut done = goals::run(store, scope, branch, ex, &active, limit, None).await?;
     let rest = limit.saturating_sub(done.episodes + done.failed);
     if rest > 0 && goal_blind() && branch == MAIN {
@@ -1070,7 +1138,7 @@ pub async fn dry_run_on(
     limit: usize,
 ) -> Result<(Run, Vec<Value>)> {
     let mut report = vec![];
-    let active = goals::active_on(store, scope, branch).await?;
+    let active = goals::extracting_on(store, scope, branch).await?;
     let mut r = goals::run(store, scope, branch, ex, &active, limit, Some(&mut report)).await?;
     let rest = limit.saturating_sub(r.episodes + r.failed);
     if rest > 0 && goal_blind() && branch == MAIN {
@@ -1088,7 +1156,7 @@ async fn run_with(
     mut dry: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
     let id = ex.id();
-    // Episodes an active goal reads are the goal's to extract.
+    // Episodes a goal that extracts reads are the goal's to extract; a goal that doesn't claims none.
     // A goal's own document is a goal, not memory: nothing reads it for facts.
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
         &|e| !goals::claimed(active, e) && !e.source.starts_with("goal:") && typed(scope, e);

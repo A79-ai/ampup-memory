@@ -9,8 +9,11 @@
 //!   memstore session is opened for it (`start_session`, [`crate::sessions`]).
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it are added, and
 //!   the advice for it (`get_advice` in the session).
-//! - `end` (SessionEnd) also ends the memstore session (`end_session`) with the condensed transcript,
-//!   so the advice served in it can be judged by how it went.
+//! - `end` (SessionEnd) also ends the memstore session (`end_session`) with its trace: each prompt, each answer
+//!   (short) and each tool call with the start of its result, secrets redacted, and its last answer as the
+//!   outcome, so the advice served in it can be judged and learned from. Claude Code gives SessionEnd hooks
+//!   1.5 s together, so `end` hands its work to a copy of itself that runs on.
+//! - `outcome` (`/memstore:outcome good|bad [why]`, no stdin): rewards this session, which advice learns from.
 //! - `status`: where the memory is and whether it answers.
 //!
 //! A hook never gets in the session's way: whatever fails is said on stderr and the hook exits 0 with no
@@ -32,6 +35,15 @@ const HEAD: usize = 10_000;
 const RECALL: usize = 8;
 /// The Stop hook remembers the session again once it has this many new prompts.
 const EVERY: usize = 5;
+/// Longest run trace sent, under the server's 20,000 characters: its start and (most of all) its end, which is
+/// what advice learning reads.
+const MAX_TRACE: usize = 19_000;
+const TRACE_HEAD: usize = 5_000;
+/// Longest advice added to a session's context: Claude Code takes at most 10,000 characters of added context,
+/// and the recalled facts follow it.
+const MAX_ADVICE: usize = 7_500;
+/// Set on the copy of a session-end hook that runs on after the hook itself returned.
+const DETACHED: &str = "MEMSTORE_HOOK_DETACHED";
 
 /// A memstore server over HTTP.
 pub struct Client {
@@ -225,9 +237,9 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
         return status(&Client::from_env(Duration::from_secs(5))).await;
     }
-    let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
-    let input: Value = serde_json::from_str(&input).context("hook input is not JSON")?;
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let input: Value = serde_json::from_str(&raw).context("hook input is not JSON")?;
     // Claude Code gives all SessionEnd hooks 1.5 s together and Codex 1 to 3 s, then cancels them.
     let ending = ["SessionEnd", "sessionEnd"]
         .iter()
@@ -238,9 +250,15 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     } else {
         event
     };
-    let timeout = match ending || event == "end" {
-        true => Duration::from_millis(900),
-        false => Duration::from_secs(10),
+    // The end of a session runs on in a copy of this process, past the harness's budget.
+    let detached = std::env::var_os(DETACHED).is_some();
+    if event == "end" && !detached && detach(&raw, event, harness).is_ok() {
+        return Ok(());
+    }
+    let timeout = match (ending || event == "end", detached) {
+        (_, true) => Duration::from_secs(30),
+        (true, false) => Duration::from_millis(900),
+        (false, false) => Duration::from_secs(10),
     };
     let client = Client::from_env(timeout);
     match event {
@@ -420,7 +438,7 @@ async fn open_session(
     let text = client
         .tool(
             "start_session",
-            json!({"harness": harness.name(), "context": context}),
+            json!({"harness": harness.name(), "context": context, "max_chars": MAX_ADVICE}),
         )
         .await?;
     let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
@@ -434,7 +452,10 @@ async fn open_session(
     );
     if let Some(a) = v["advice"].as_str() {
         let situation = v["situation"].as_str().unwrap_or_default();
-        context.push_str(&format!("\n{ADVICE_LEAD} (situation `{situation}`):\n{a}"));
+        context.push_str(&format!(
+            "\n{ADVICE_LEAD} (situation `{situation}`):\n{}",
+            capped(a)
+        ));
     }
     Ok(Some(context))
 }
@@ -451,12 +472,27 @@ async fn advise(
         return open_session(client, input, harness, prompt).await;
     };
     let text = client
-        .tool("get_advice", json!({"session_id": id, "question": prompt}))
+        .tool(
+            "get_advice",
+            json!({"session_id": id, "question": prompt, "max_chars": MAX_ADVICE}),
+        )
         .await?;
     if !text.starts_with("Situation: ") {
         return Ok(None);
     }
-    Ok(Some(format!("{ADVICE_LEAD}:\n{text}")))
+    Ok(Some(format!("{ADVICE_LEAD}:\n{}", capped(&text))))
+}
+
+/// Advice as added to the context: the server fits it to [`MAX_ADVICE`] (`max_chars`), leaving out what an agent
+/// needs least; this cut is a backstop for a server that doesn't.
+fn capped(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= MAX_ADVICE {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(MAX_ADVICE).collect();
+    cut.push_str("\n[…] (cut here: get_advice returns it whole)");
+    cut
 }
 
 /// Ends this harness session's memstore session (`end_session`) with the condensed transcript (none with
@@ -466,20 +502,359 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
         return Ok(());
     };
     let capture = std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() != "off";
-    let transcript = transcript_of(input)
+    let seg = transcript_of(input)
         .filter(|_| capture)
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| condense_in(&t, &repo_name(input), session_of(input), harness))
-        .map(|(body, _)| body);
+        .map(|t| segment(&entries_of(&t, harness), harness));
     let mut args = json!({"session_id": id});
-    if let Some(t) = transcript {
-        args["transcript"] = json!(t);
+    if let Some(seg) = seg {
+        if !seg.trace.trim().is_empty() {
+            args["transcript"] = json!(seg.trace);
+        }
+        if let Some(o) = seg.outcome {
+            args["outcome"] = json!(o);
+        }
     }
     client.tool("end_session", args).await?;
     if let Some(m) = marker("session", session_of(input)) {
         let _ = std::fs::remove_file(m);
     }
     Ok(())
+}
+
+/// Hands a session-end hook to a copy of this process that outlives it, and returns at once: the copy gets the
+/// same input on its stdin and runs in a process group of its own, so cancelling the hook never reaches it. What
+/// it fails at goes to `log-session-end` beside the markers.
+#[cfg(unix)]
+fn detach(input: &str, event: &str, harness: Harness) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    // Started again once it passes a megabyte.
+    let log = marker("log", "session-end").and_then(|p| {
+        let full = std::fs::metadata(&p).is_ok_and(|m| m.len() > 1 << 20);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(!full)
+            .write(true)
+            .truncate(full)
+            .open(p)
+            .ok()
+    });
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["hook", event, "--harness", harness.name()])
+        .env(DETACHED, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log.map_or_else(Stdio::null, Stdio::from))
+        .process_group(0)
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("no stdin")?
+        .write_all(input.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn detach(_: &str, _: &str, _: Harness) -> Result<()> {
+    bail!("runs in the hook itself")
+}
+
+/// `memstore hook outcome <good|bad> [why...]` (`/memstore:outcome`): rewards this session's memstore session, +1 or
+/// -1 with the reason given; advice learns from it once the session ends. With no arguments, they are read from
+/// stdin: the command hands over what was typed in a quoted heredoc, since Claude Code puts it into the shell line
+/// as it stands and a quote in it would break the line. The command gets no hook input, so the session is the one
+/// named (Claude Code puts its id into the command), else `CLAUDE_CODE_SESSION_ID`, else the newest one the hooks
+/// opened.
+pub async fn outcome(session: Option<&str>, args: &[String]) -> Result<()> {
+    use std::io::IsTerminal;
+    let usage = "memstore hook outcome good|bad [why]";
+    let mut args = args.to_vec();
+    if args.is_empty() && !std::io::stdin().is_terminal() {
+        let mut typed = String::new();
+        std::io::stdin().read_to_string(&mut typed)?;
+        args = typed.split_whitespace().map(String::from).collect();
+    }
+    let (verdict, why) = args.split_first().context(usage)?;
+    let reward = match verdict.to_ascii_lowercase().as_str() {
+        "good" | "+1" | "1" => 1.0,
+        "bad" | "-1" => -1.0,
+        _ => bail!("{usage}, not {verdict:?}"),
+    };
+    let id = session_here(session)?;
+    let reason = clip(&redact(why.join(" ").trim()), 490);
+    let mut body = json!({"run_id": id, "reward": reward});
+    if !reason.trim().is_empty() {
+        body["reason"] = json!(reason.trim());
+    }
+    Client::from_env(Duration::from_secs(30))
+        .post("/runs/reward", &body)
+        .await?;
+    let said = match reason.trim() {
+        "" => String::new(),
+        r => format!(": {r}"),
+    };
+    let verdict = if reward > 0.0 { "good" } else { "bad" };
+    println!("memstore: rated this session ({id}) {verdict}{said}");
+    Ok(())
+}
+
+/// The memstore session `outcome` is about: the named harness session's, else `CLAUDE_CODE_SESSION_ID`'s, else
+/// the one the hooks opened last.
+fn session_here(named: Option<&str>) -> Result<String> {
+    let named = named
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CLAUDE_CODE_SESSION_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+    };
+    if let Some(s) = named {
+        let m = marker("session", &s).with_context(|| format!("no session {s:?}"))?;
+        return read(&m).with_context(|| {
+            format!("memstore's hooks opened no session for {s}: is the plugin on in it?")
+        });
+    }
+    let dir = marker("session", "x")
+        .and_then(|m| m.parent().map(|p| p.to_path_buf()))
+        .context("the hooks' directory isn't usable")?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for e in std::fs::read_dir(&dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("session-") {
+            continue;
+        }
+        let Some(id) = read(&e.path()) else {
+            continue;
+        };
+        let when = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| when > *t) {
+            best = Some((when, id));
+        }
+    }
+    best.map(|(_, id)| id)
+        .context("no session that memstore's hooks opened")
+}
+
+/// A transcript's entries: its JSON lines (only whole ones: a line being written is left for the next read), or
+/// the messages of one JSON document (Gemini CLI's saved chats). A line that doesn't parse stays, as null, so
+/// counts of lines stay true.
+fn entries_of(transcript: &str, harness: Harness) -> Vec<Value> {
+    if harness != Harness::ClaudeCode
+        && let Some(m) = serde_json::from_str::<Value>(transcript)
+            .ok()
+            .and_then(|d| d["messages"].as_array().cloned())
+    {
+        return m;
+    }
+    transcript
+        .split_inclusive('\n')
+        .filter(|l| l.ends_with('\n'))
+        .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
+        .collect()
+}
+
+/// A stretch of a session as a run: the prompts typed in it, its trace, its last answer, and how many tool
+/// calls and answers it holds.
+struct Segment {
+    prompts: Vec<String>,
+    trace: String,
+    outcome: Option<String>,
+    calls: usize,
+    said: usize,
+}
+
+enum Step {
+    Asked(String),
+    Said(String),
+    Call {
+        id: String,
+        line: String,
+        result: Option<String>,
+    },
+}
+
+/// `entries` as a run trace: each prompt, each answer (short) and each tool call (its name and compact
+/// arguments) with the start of its result, secret-looking words redacted, its start and end kept when it is
+/// long. Claude Code's transcripts carry the tool calls; another harness's give what was said.
+fn segment(entries: &[Value], harness: Harness) -> Segment {
+    let mut steps: Vec<Step> = vec![];
+    let label = match harness {
+        Harness::ClaudeCode => "Claude",
+        h => h.label(),
+    };
+    for v in entries {
+        if [&v["isMeta"], &v["isSidechain"], &v["isCompactSummary"]]
+            .iter()
+            .any(|f| f.as_bool() == Some(true))
+        {
+            continue;
+        }
+        let v = match harness {
+            Harness::ClaudeCode => v.clone(),
+            _ => normalized(v.clone()),
+        };
+        let content = &v["message"]["content"];
+        match v["type"].as_str() {
+            Some("user") if !content.is_null() => {
+                let mut typed = vec![];
+                match content {
+                    Value::String(s) => typed.push(s.as_str()),
+                    Value::Array(blocks) => {
+                        for b in blocks {
+                            match b["type"].as_str() {
+                                Some("text") => typed.extend(b["text"].as_str()),
+                                Some("tool_result") => {
+                                    let id = b["tool_use_id"].as_str().unwrap_or_default();
+                                    let mut r = one_line(&result_text(&b["content"]), 200);
+                                    if b["is_error"].as_bool() == Some(true) {
+                                        r = format!("error: {r}");
+                                    }
+                                    for s in steps.iter_mut().rev() {
+                                        if let Step::Call {
+                                            id: i,
+                                            result: res @ None,
+                                            ..
+                                        } = s
+                                            && i == id
+                                        {
+                                            *res = Some(r);
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let text = typed.join("\n");
+                let text = text.trim();
+                if !injected(text) {
+                    steps.push(Step::Asked(text.to_string()));
+                }
+            }
+            Some("assistant") => {
+                for b in content.as_array().into_iter().flatten() {
+                    match b["type"].as_str() {
+                        Some("text") => {
+                            let t = b["text"].as_str().unwrap_or_default().trim();
+                            if !t.is_empty() {
+                                steps.push(Step::Said(t.to_string()));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = b["name"].as_str().unwrap_or("tool");
+                            // `/memstore:outcome` run as a tool is about the run, not part of it.
+                            if b["input"]["command"].as_str().is_some_and(|c| {
+                                c.trim_start().starts_with("memstore hook outcome")
+                            }) {
+                                continue;
+                            }
+                            steps.push(Step::Call {
+                                id: b["id"].as_str().unwrap_or_default().to_string(),
+                                line: format!("{name} {}", compact(&b["input"])),
+                                result: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => match message_of(&v) {
+                Some(("user", text)) if !injected(text.trim()) => {
+                    steps.push(Step::Asked(text.trim().to_string()))
+                }
+                Some(("assistant" | "model", text)) if !text.trim().is_empty() => {
+                    steps.push(Step::Said(text.trim().to_string()))
+                }
+                _ => {}
+            },
+        }
+    }
+    let mut seg = Segment {
+        prompts: vec![],
+        trace: String::new(),
+        outcome: None,
+        calls: 0,
+        said: 0,
+    };
+    let mut lines = vec![];
+    for s in steps {
+        match s {
+            Step::Asked(t) => {
+                lines.push(format!("User: {}", clip(&t, 1_000)));
+                seg.prompts.push(t);
+            }
+            Step::Said(t) => {
+                lines.push(format!("{label}: {}", clip(&t, 600)));
+                seg.said += 1;
+                seg.outcome = Some(t);
+            }
+            Step::Call { line, result, .. } => {
+                seg.calls += 1;
+                lines.push(match result {
+                    Some(r) => format!("  tool {line}\n    -> {r}"),
+                    None => format!("  tool {line}"),
+                });
+            }
+        }
+    }
+    seg.trace = shorten_to(&redact(&lines.join("\n")), MAX_TRACE, TRACE_HEAD);
+    seg.outcome = seg.outcome.map(|o| redact(&clip(&o, 2_000)));
+    seg
+}
+
+/// A tool result's text: a string, or its text blocks.
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// A tool call's arguments as compact JSON, each string cut short.
+fn compact(input: &Value) -> String {
+    fn cut(v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(clip(s, 160)),
+            Value::Array(a) => Value::Array(a.iter().take(5).map(cut).collect()),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), cut(v))).collect()),
+            v => v.clone(),
+        }
+    }
+    clip(&cut(input).to_string(), 300)
+}
+
+/// `text` on one line, at most `n` characters.
+fn one_line(text: &str, n: usize) -> String {
+    clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), n)
+}
+
+/// At most `n` characters of `text`, marked when cut.
+fn clip(text: &str, n: usize) -> String {
+    match text.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    }
 }
 
 /// The facts best matching `query`, as context.
@@ -784,24 +1159,32 @@ pub fn condense_in(
 
 /// The start and the end of a long body.
 fn shorten(body: &str) -> String {
+    shorten_to(body, MAX_BODY, HEAD)
+}
+
+/// At most about `max` characters of `body`: its first `head` and its end.
+fn shorten_to(body: &str, max: usize, head: usize) -> String {
     let n = body.chars().count();
-    if n <= MAX_BODY {
+    if n <= max {
         return body.to_string();
     }
-    let head: String = body.chars().take(HEAD).collect();
-    let tail: String = body.chars().skip(n - (MAX_BODY - HEAD)).collect();
-    format!("{head}\n\n[…]\n\n{tail}")
+    let start: String = body.chars().take(head).collect();
+    let tail: String = body.chars().skip(n - (max - head)).collect();
+    format!("{start}\n\n[…]\n\n{tail}")
 }
 
 /// Words that look like credentials, replaced by `[redacted]`: known key prefixes, JWTs, long random-looking
-/// strings (hex digests such as commit ids stay), and the value of `password=`, `token:` and the like.
+/// strings (hex digests such as commit ids stay, and so do paths), and the value of `password=`, `token:` and the
+/// like, as one word or as JSON (`"token": "…"`) and YAML (`password: …`) write it. A word is read piece by piece
+/// between quotes, brackets and commas, so a secret inside JSON is found as one standing alone would be.
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
+    let mut named = Named::No;
     for c in text.chars().chain(std::iter::once(' ')) {
         if c.is_whitespace() {
             if !word.is_empty() {
-                out.push_str(&redact_word(&word));
+                out.push_str(&redact_word(&word, &mut named));
                 word.clear();
             }
             out.push(c);
@@ -813,14 +1196,72 @@ pub fn redact(text: &str) -> String {
     out
 }
 
-fn redact_word(w: &str) -> String {
-    const SECRET_KEYS: [&str; 6] = ["password", "passwd", "secret", "token", "apikey", "api_key"];
-    if let Some(i) = w.find(['=', ':']) {
-        let key = w[..i].to_ascii_lowercase();
-        let value = &w[i + 1..];
-        if value.len() >= 4 && SECRET_KEYS.iter().any(|k| key.contains(k)) {
-            return format!("{}[redacted]", &w[..=i]);
+/// Whether what came last named a secret: `token` (its `:` or `=` still to come) or `token:` (its value next).
+#[derive(Clone, Copy, PartialEq)]
+enum Named {
+    No,
+    Key,
+    Value,
+}
+
+const SECRET_KEYS: [&str; 6] = ["password", "passwd", "secret", "token", "apikey", "api_key"];
+
+fn secret_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    SECRET_KEYS.iter().any(|s| k.contains(s))
+}
+
+fn redact_word(w: &str, named: &mut Named) -> String {
+    const SPLIT: &[char] = &[
+        '"', '\'', '`', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>',
+    ];
+    let mut out = String::with_capacity(w.len());
+    let mut rest = w;
+    while !rest.is_empty() {
+        let split = rest.starts_with(SPLIT);
+        let end = rest
+            .find(|c: char| SPLIT.contains(&c) != split)
+            .unwrap_or(rest.len());
+        let (p, r) = rest.split_at(end);
+        rest = r;
+        if split {
+            out.push_str(p);
+            continue;
         }
+        if p == ":" || p == "=" {
+            *named = if *named == Named::Key {
+                Named::Value
+            } else {
+                Named::No
+            };
+            out.push_str(p);
+            continue;
+        }
+        if *named == Named::Value && p.len() >= 4 {
+            *named = Named::No;
+            out.push_str("[redacted]");
+            continue;
+        }
+        let (r, n) = redact_piece(p);
+        *named = n;
+        out.push_str(&r);
+    }
+    out
+}
+
+/// One piece of a word, with whether it names a secret.
+fn redact_piece(w: &str) -> (String, Named) {
+    if let Some(i) = w.find(['=', ':']) {
+        let value = &w[i + 1..];
+        if secret_key(&w[..i]) {
+            return match value.len() {
+                0 => (w.to_string(), Named::Value),
+                n if n >= 4 => (format!("{}[redacted]", &w[..=i]), Named::No),
+                _ => (w.to_string(), Named::No),
+            };
+        }
+    } else if secret_key(w) {
+        return (w.to_string(), Named::Key);
     }
     let core = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !"-_+/=.".contains(c));
     let prefixes = [
@@ -844,6 +1285,7 @@ fn redact_word(w: &str) -> String {
     ];
     let keyish = core.len() >= 20 && prefixes.iter().any(|p| core.starts_with(p));
     let random = core.len() >= 32
+        && !core.starts_with(['/', '~', '.'])
         && core
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_+/=".contains(c))
@@ -851,9 +1293,8 @@ fn redact_word(w: &str) -> String {
         && core.chars().any(|c| c.is_ascii_digit())
         && core.chars().any(|c| c.is_ascii_uppercase())
         && core.chars().any(|c| c.is_ascii_lowercase());
-    if keyish || random {
-        w.replace(core, "[redacted]")
-    } else {
-        w.to_string()
+    match keyish || random {
+        true => (w.replace(core, "[redacted]"), Named::No),
+        false => (w.to_string(), Named::No),
     }
 }

@@ -60,6 +60,7 @@ pub struct Goal {
     pub budget: Budget,
     /// How the goal's facts are summarised per subject (GM4): which predicates feed which elements of a
     /// methodology, what statuses items take, when facts go stale. Status is derived here, never extracted.
+    /// Only a goal that extracts (`extract: true`) has facts of its own to summarise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregates: Option<Aggregates>,
     /// Named fixed lookups (`review`: the queries a reviewer runs, how many facts and episodes each), served
@@ -75,10 +76,15 @@ pub struct Goal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cadence: Option<String>,
     /// Whether the engine compiles this goal's skills and AIP graphs as episodes come in (`crate::compile`).
-    /// Unset: as the scope's org or team settings say (`set_settings`; off unless an admin turned it on).
+    /// Unset: as the scope's org or team settings say (`set_settings`; on unless an admin turned it off).
     /// False turns it off for this goal even where the scope compiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile: Option<bool>,
+    /// Whether the engine extracts this goal's typed facts from its sources (goal-oriented fact extraction,
+    /// `crate::extract::goals`). Unset or false: it doesn't; the goal's sources feed its AIP procedures and
+    /// advice. True: extracted as its sources come in, and `goal backfill` reads its history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract: Option<bool>,
 }
 
 /// A goal's additive part of a schema.
@@ -242,6 +248,11 @@ impl Goal {
 
     pub fn key(&self) -> String {
         format!("{PREFIX}{}", self.id)
+    }
+
+    /// Whether the engine extracts this goal's facts: only when it asks to (`extract: true`).
+    pub fn extracts(&self) -> bool {
+        self.extract == Some(true)
     }
 
     /// Whether an episode is one of this goal's sources: its source has one of the goal's prefixes (any,

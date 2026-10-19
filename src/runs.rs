@@ -1,10 +1,12 @@
 //! Runs (G11, GM11): an agent's task run kept so its outcome can teach the memory later. `record_run` (MCP)
-//! and `POST /runs {task, trace, used, goal?, outcome?}` keep:
+//! and `POST /runs {task, trace, used, goal?, outcome?, advice?}` keep:
 //!
 //! - what the run used: an entry in the answer log ([`crate::qa_log`]) naming the facts it read, checked
 //!   against what the caller may read; its id is the run's id;
 //! - its trace: an episode of the caller's own, readable by them alone (a teammate never sees another
-//!   person's runs), signed like `remember_memory` with the source `run:<id>`.
+//!   person's runs), signed like `remember_memory` with the source `run:<id>`. The situation key `get_advice`
+//!   named for the task (`advice`) is a line of its own, `Advice: <key>`, between the task and the trace, so
+//!   a run can be told apart by the advice it was given.
 //!
 //! `reward_run {run_id, reward, reason?}` (`POST /runs/reward`) attaches the outcome later, from -1 to 1: only
 //! the person who recorded the run may. Only a person records runs: a service key has no ACL id of its own, so
@@ -19,6 +21,8 @@ use crate::{Episode, Principal, Scope, Store};
 const MAX_TRACE: usize = 20_000;
 /// Longest reward reason kept, in characters.
 const MAX_REASON: usize = 500;
+/// Longest advice key kept, in characters: a situation key is a category and a situation, a few words each.
+const MAX_ADVICE: usize = 200;
 
 /// A caller's mistake, said back to them as is.
 #[derive(Debug)]
@@ -73,6 +77,7 @@ pub async fn record(
         .as_str()
         .map(str::trim)
         .filter(|o| !o.is_empty());
+    let advice = advice_key(&args["advice"])?;
     // What it used must be facts the caller may read: checked before anything is written.
     let entry =
         json!({"question": task, "cited": args["used"], "goal": args["goal"], "answer": outcome});
@@ -90,7 +95,9 @@ pub async fn record(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let mut body = format!("Run {id}\n\nTask: {task}\n\nTrace:\n{trace}\n");
+    // The advice line sits before `Trace:`, which the advice learner splits the body on.
+    let advice = advice.map_or(String::new(), |a| format!("Advice: {a}\n\n"));
+    let mut body = format!("Run {id}\n\nTask: {task}\n\n{advice}Trace:\n{trace}\n");
     if !used.is_empty() {
         body.push_str(&format!("\nUsed facts: {}\n", used.join(", ")));
     }
@@ -108,6 +115,29 @@ pub async fn record(
         .await
         .map_err(relay)?;
     Ok(id)
+}
+
+/// The situation key `get_advice` named, as `record_run` is given it: one line of at most [`MAX_ADVICE`]
+/// characters, with the backticks the advice's `Situation:` line wraps it in taken off. None when absent or empty.
+fn advice_key(v: &Value) -> Result<Option<String>> {
+    let key = match v {
+        Value::Null => return Ok(None),
+        Value::String(s) => s.trim().trim_matches('`').trim(),
+        _ => {
+            return Err(refuse(
+                "advice is the situation key get_advice named, as a string".into(),
+            ));
+        }
+    };
+    if key.chars().any(char::is_control) {
+        return Err(refuse(
+            "advice is one line: the situation key get_advice named".into(),
+        ));
+    }
+    if key.chars().count() > MAX_ADVICE {
+        return Err(refuse(format!("advice is at most {MAX_ADVICE} characters")));
+    }
+    Ok((!key.is_empty()).then(|| key.to_string()))
 }
 
 /// Rewards a run the caller recorded.

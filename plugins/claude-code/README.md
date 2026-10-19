@@ -1,12 +1,17 @@
 # memstore for Claude Code
 
-This plugin connects Claude Code to memstore. Sessions are remembered as they go, and what the memory knows comes back into new sessions:
+This plugin connects Claude Code to memstore. Each session starts with what the memory has learned about the task, and each session teaches the memory something when it ends:
 
-- **Remembered as you go.** A session is remembered before it compacts, every five prompts, and when it ends. It is condensed to what was asked, what Claude said and the files it changed. Tool output and thinking are left out, and words that look like secrets are redacted. With goal-blind extraction on (`MEMSTORE_EXTRACT_GOAL_BLIND=1`), the server turns it into facts; a session is read by no goal, so memstore's default extracts nothing from it. A session remembered again as it grows adds only what is new.
-- **Recalled at the start.** When a session starts, the facts the memory holds about the repo are added to Claude's context. The first prompt adds the facts that best match it.
-- **Advice, and whether it helped.** Each Claude Code session is a memstore session. It opens when the session starts, the first prompt gets any advice the memory learned for that kind of task, and when the session ends, its transcript closes it so the server can judge whether the advice was applied and helped. The `memstore-advice` skill tells Claude how to ask for advice again when the task changes. A compaction doesn't end the session.
-- **Commands.** `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` says where the memory is and whether sessions are being remembered.
-- **Tools.** The memstore MCP server's tools are available to Claude: `search_memory`, `get_episode`, `query_memory`, `remember_memory` and `forget_memory`.
+- **Each Claude Code session is a memstore session.** It opens when the session starts (`start_session`), and the session id is added to Claude's context. A compaction doesn't end it.
+- **Advice at the first prompt.** On a session's first prompt, the hook asks for advice on that task in the session (`get_advice`): the procedure and lessons for this kind of task, from the org's documents and past sessions. If the memory has some, it is added to Claude's context first, fitted to its share of the context (`max_chars`), with an instruction to follow it unless the evidence contradicts it. The hook calls it every time, so it doesn't depend on Claude choosing to call a tool. Routing takes one small model call on the server, usually 1 to 3 seconds. The `memstore-advice` skill tells Claude how to ask again when the task changes.
+- **Recalled at the start.** When a session starts, the facts the memory holds about the repo are added to Claude's context. The first prompt also adds the facts that best match it, after any advice.
+- **Ended with its trace.** When the session ends, the hook ends the memstore session (`end_session`) with its trace and outcome (Claude's last answer). The trace lists each prompt, each answer (shortened) and each tool call with its arguments (shortened) and the first 200 characters of its result. The server judges whether the advice served in it was applied and helped, and a rated session teaches advice like a recorded run. Claude Code gives SessionEnd hooks 1.5 seconds, so the hook hands this to a copy of itself that runs on (failures go to `log-session-end` in the hooks' directory).
+- **Rated with `/memstore:outcome`.** `/memstore:outcome good it fixed the flaky test` or `/memstore:outcome bad wrong file` rewards the session with +1 or -1, and your words become the reason. Rated sessions teach the memory the most, because they show which steps got the right outcome.
+- **Remembered as you go.** A session is also remembered as a note before it compacts, every five prompts, and when it ends. The note is condensed to what was asked, what Claude said and the files it changed, without tool output or thinking. With goal-blind extraction on (`MEMSTORE_EXTRACT_GOAL_BLIND=1`), the server turns it into facts. A session read by no goal extracts nothing by memstore's default. A session remembered again as it grows adds only what is new.
+- **Commands.** `/memstore:outcome good|bad [why]` rates the session, `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` says where the memory is and whether sessions are being recorded.
+- **Tools.** The memstore MCP server's tools are available to Claude: by default `start_session`, `get_advice`, `end_session`, `search_memory`, `get_episode` and `remember_memory`, and the rest with `MEMSTORE_MCP_TOOLS=all` on the server.
+
+Words that look like secrets are redacted from everything the hooks send: notes, session traces, prompts and outcomes. That covers known key prefixes, JWTs, long random-looking strings, and the value of `password=`, `token:` and the like, including inside JSON and YAML.
 
 ## Install
 
@@ -30,12 +35,14 @@ To use a team server instead, set `MEMSTORE_URL`, and set `MEMSTORE_TOKEN` to yo
 | `MEMSTORE_URL` | `http://127.0.0.1:8080` | Where the memory is. |
 | `MEMSTORE_TOKEN` | none | A bearer token for a server with token auth. |
 | `MEMSTORE_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |
-| `MEMSTORE_CAPTURE` | on | Set it to `off` to stop sessions being remembered. Recall still works. |
+| `MEMSTORE_CAPTURE` | on | Set it to `off` to stop sessions being remembered, and to end them without their trace. Advice and recall still work. |
+| `MEMSTORE_RECALL` | first prompt | `every` recalls facts on every prompt. Advice comes on the first prompt only. |
 
 ## Notes
 
-- **Who can read a session.** A remembered session is readable by everyone who reads the scope, as with `remember_memory`. On `serve --local` that is just you.
-- **Hooks never block.** A hook never gets in a session's way. If the memory is down, it says so on stderr and adds nothing.
-- **Session end is best-effort.** Claude Code gives all session-end hooks 1.5 seconds together, so that capture can be cut off. The pre-compact and every-five-prompts captures are the ones to rely on.
-- **The transcript format can change.** The session text comes from Claude Code's transcript file, whose format is internal and can change between releases. Lines the hook can't read are skipped, so a change loses detail rather than breaking the session.
-- **Other clients.** Cursor, Codex and other MCP clients use the same server without the hooks: point them at `$MEMSTORE_URL/mcp`.
+- **Who can read what.** A session's trace is readable by the person whose session it was alone, never by teammates. Advice learning reads every rewarded session and run in the scope, and only an org's admins start it or turn it on. A remembered session note is readable by everyone who reads the scope, as with `remember_memory`. On `serve --local` that is just you.
+- **A session is a person's.** With token auth, sessions are kept under your own token. A service key can't keep sessions, so with one the server refuses them and the hook says so on stderr. The session is still remembered if the key may write.
+- **Finding the session to rate.** `/memstore:outcome` gets the session id from Claude Code. Run by hand in a terminal (`memstore hook outcome good "why"`), it rates the session the hooks opened last. The hooks keep each session's memstore id in an owner-only directory under your temp directory.
+- **The transcript format can change.** The session's trace and its note come from Claude Code's transcript file, whose format is internal and can change between releases. Lines the hook can't read are skipped, so a change loses detail rather than breaking the session.
+- **Hosts without hooks.** Other MCP clients (Claude Desktop, Cursor and others) can use the same server without the hooks: point them at `$MEMSTORE_URL/mcp`. The [`memstore-advice`](skills/memstore-advice/SKILL.md) skill describes the loop for them: `start_session` first, `get_advice` when a task starts, `end_session` with a condensed transcript and the outcome at the end. Add it as a skill where the host takes skills, or put it in the agent's instructions.
+- **Codex, Gemini CLI, Cursor and Copilot.** `memstore hooks install --harness <name>` registers the same hooks. Codex and Gemini get the advice at the first prompt; Cursor and Copilot can't add context at a prompt, so they get no advice. All four end their session with its trace when it ends. Their traces hold what was said, without tool calls, because those transcripts are read for text only. You can rate the last session from a terminal with `memstore hook outcome good|bad [why]`.

@@ -127,10 +127,10 @@ async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
     port
 }
 
-/// The goal: deals, scored on pain and competition, summarised as soon as a call comes in.
+/// The goal: deals, its facts extracted, scored on pain and competition, summarised as soon as a call comes in.
 fn goal(version_adds_budget: bool) -> memstore::goal::Goal {
     let mut g = json!({
-        "id": "deals", "statement": "Know where every deal stands.", "status": "active",
+        "id": "deals", "statement": "Know where every deal stands.", "status": "active", "extract": true,
         "sources": {"prefixes": ["ampup:meeting:"]},
         "aggregates": {"subject": "deal", "every": 1,
                        "elements": {"pain": ["pain"], "competition": ["competitor"]}},
@@ -196,6 +196,8 @@ fn memstore(dir: &std::path::Path, model_port: u16) -> Command {
         .env("MEMSTORE_EXTRACT_MODEL", "fake-model")
         .env("MEMSTORE_EXTRACT_SECS", "1")
         .env("MEMSTORE_EXTRACT_PRICE", "3,15")
+        // Extraction is under test: the server's own scope would compile the goal's skills by default.
+        .env("MEMSTORE_COMPILE", "off")
         .env_remove("MEMSTORE_AGGREGATE_MODEL")
         .env_remove("MEMSTORE_EXTRACT_KEY")
         .env_remove("OPENAI_API_KEY")
@@ -756,7 +758,7 @@ async fn a_goal_is_tried_on_episodes_the_caller_reads_and_nothing_is_kept() {
     let server = serve(dir.path(), port, model_port).await;
     let tried = json!({
         "id": "tried", "statement": "Know what each deal's calls say about budget.", "status": "proposed",
-        "sources": {"prefixes": ["ampup:meeting:"]},
+        "extract": true, "sources": {"prefixes": ["ampup:meeting:"]},
         "schema": {"types": {"deal": {"predicates": {
             "budget_note": {"type": "string", "description": "the budget as stated"}}}}},
     });

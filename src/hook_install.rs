@@ -4,10 +4,13 @@
 //!
 //! | harness | hooks file | MCP file | recall |
 //! |---|---|---|---|
-//! | codex | `~/.codex/hooks.json` | `~/.codex/config.toml` | session start and first prompt |
-//! | gemini | `~/.gemini/settings.json` | the same | session start and first prompt |
+//! | codex | `~/.codex/hooks.json` | `~/.codex/config.toml` | session start; advice and facts at the first prompt |
+//! | gemini | `~/.gemini/settings.json` | the same | session start; advice and facts at the first prompt |
 //! | cursor | `~/.cursor/hooks.json` | `~/.cursor/mcp.json` | session start (Cursor's prompt hook can't add context) |
 //! | copilot | `~/.copilot/hooks/memstore.json` | `~/.copilot/mcp-config.json` | session start (the same) |
+//!
+//! Every harness records its sessions as runs when they compact or end, as the Claude Code plugin does; its
+//! session-end hook hands the work to a copy of itself, so a harness's short session-end budget never cuts it off.
 //!
 //! Claude Code installs through its plugin (`/plugin install memstore@memstore`) instead.
 //!

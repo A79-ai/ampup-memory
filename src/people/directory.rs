@@ -588,23 +588,31 @@ fn domain_of(user: &str) -> Option<&str> {
 }
 
 /// How an org's (or a team's) memory runs, as its admins set it (`set_settings`). A team's setting wins over
-/// its org's; one set by neither is off.
+/// its org's; one set by neither takes its default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     /// Whether the engine compiles active goals' skills and AIP graphs as their sources come in
-    /// (`crate::compile`): a model call per batch of sources, and documents written back into the scope.
+    /// (`crate::compile`): a model call per batch of sources, and documents written back into the scope. On
+    /// unless set false: AIP procedures are what a goal gets by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile: Option<bool>,
+    /// Whether the engine learns advice from the scope's rewarded runs on its own, and judges runs nobody
+    /// rewarded (`crate::advice_loop`): model calls over every recorder's traces, so an admin opts in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice: Option<bool>,
 }
 
 impl Settings {
     pub fn is_empty(&self) -> bool {
-        self.compile.is_none()
+        self.compile.is_none() && self.advice.is_none()
     }
     /// What `other` sets, over this.
     fn merge(&mut self, other: Settings) {
         if other.compile.is_some() {
             self.compile = other.compile;
+        }
+        if other.advice.is_some() {
+            self.advice = other.advice;
         }
     }
 }
@@ -1311,19 +1319,38 @@ impl Directory {
     }
 
     /// Whether the engine compiles goals' skills in `scope` (`crate::compile`): its team's `compile` setting,
-    /// else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    /// else its org's; on where neither sets it. A scope the directory doesn't hold (a `serve --local` server's
+    /// own, a user's) has no admin to set it, so it compiles too.
     pub fn compiles(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.compile, true)
+    }
+
+    /// Whether the engine learns advice in `scope` on its own and judges its unrewarded runs
+    /// (`crate::advice_loop`): its team's `advice` setting, else its org's; off where neither sets it, and in
+    /// a scope the directory doesn't hold.
+    pub fn learns_advice(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.advice, false)
+    }
+
+    /// A setting in `scope`: its team's, else its org's, else `default`, which a scope the directory doesn't hold
+    /// also gets.
+    fn setting(
+        &self,
+        scope: &crate::Scope,
+        pick: impl Fn(&Settings) -> Option<bool>,
+        default: bool,
+    ) -> bool {
         let Some(org) = scope.org_name().and_then(|o| self.orgs.get(o)) else {
-            return false;
+            return default;
         };
         let team = match scope {
             crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
             _ => None,
         };
         team.and_then(|t| org.team_settings.get(t))
-            .and_then(|s| s.compile)
-            .or(org.settings.compile)
-            .unwrap_or(false)
+            .and_then(&pick)
+            .or(pick(&org.settings))
+            .unwrap_or(default)
     }
 
     /// The org that recorded Auth0 Organization `id`. Two that both hold it (written past `plan`, by
@@ -2043,7 +2070,9 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         }
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
-                refuse!("settings names nothing to set (settings: {{\"compile\": true|false}})");
+                refuse!(
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false}})"
+                );
             }
             let mut e = ev("org.settings").detail(&serde_json::to_string(settings)?);
             if let Some(t) = team {

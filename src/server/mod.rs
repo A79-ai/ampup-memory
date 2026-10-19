@@ -569,9 +569,9 @@ pub async fn serve_with(
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
-    // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what an active goal reads turns
-    // into the goal's facts within a few seconds, read by the model once per episode; the rest too, goal-blind, with
-    // `MEMSTORE_EXTRACT_GOAL_BLIND=1`.
+    // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what an active goal that
+    // extracts (`extract: true`) reads turns into the goal's facts within a few seconds, read by the model once per
+    // episode; the rest too, goal-blind, with `MEMSTORE_EXTRACT_GOAL_BLIND=1`.
     let extractor = crate::extract::Extractor::from_env()?;
     if extractor.is_none() {
         let off = std::env::var("MEMSTORE_EXTRACT").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
@@ -591,7 +591,7 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!(
-            "extracting facts with {}{} for active goals{}",
+            "extracting facts with {}{} for active goals that extract{}",
             ex.id(),
             if ex.batched() {
                 " through OpenRouter's Batch API"
@@ -671,7 +671,8 @@ pub async fn serve_with(
         });
     }
     // AIP (`crate::compile`), which subsumes corpus-to-skill: each active goal's skills and their AIP graphs
-    // follow its sources as they come in, compiled once per episode.
+    // follow its sources as they come in, compiled once per episode. On by default, as a goal's procedures are
+    // what it gets by default; `MEMSTORE_COMPILE=off` turns it off for the server.
     if let Some(cx) = crate::extract::Extractor::compile_from_env()? {
         let st = state.clone();
         let every = std::env::var("MEMSTORE_COMPILE_SECS")
@@ -694,7 +695,8 @@ pub async fn serve_with(
                 tokio::time::sleep(wait).await;
                 let store = st.store.read().unwrap().clone();
                 let scopes = walk.next(&st, &store).await;
-                // Only where an org's or a team's admins turned it on (`set_settings`): off by default.
+                // Everywhere but where an org's or a team's admins turned it off (`set_settings`). A scope the
+                // directory doesn't hold (a `serve --local` server's own) compiles.
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
                 let scopes = scopes
                     .into_iter()
@@ -724,6 +726,65 @@ pub async fn serve_with(
                 }
                 wait = if down > 0 && read == 0 {
                     (wait * 2).min(Duration::from_secs(600).max(every))
+                } else {
+                    every
+                };
+            }
+        });
+    }
+    // Advice that learns itself (`crate::advice_loop`): runs nobody rewarded are judged, and advice is learned
+    // once enough rewarded runs are new. It reads every recorder's traces, so only where an org's or a team's
+    // admins turned it on (`set_settings {advice}`), and in the own scope of a server that identifies no one
+    // (one caller owns every trace there), unless `MEMSTORE_ADVICE_LEARN=off`.
+    if crate::advice_loop::enabled()
+        && let Some(cx) = crate::extract::Extractor::advice_from_env()?
+    {
+        let st = state.clone();
+        let every = crate::advice_loop::every();
+        eprintln!(
+            "learning advice from runs with {} every {}s where it's turned on{}",
+            cx.model(),
+            every.as_secs(),
+            if st.fixed() {
+                format!(" (here: {})", st.scope)
+            } else {
+                String::new()
+            }
+        );
+        tokio::spawn(async move {
+            let mut wait = every;
+            let mut walk = ScopeWalk::default();
+            let mut tried: HashMap<Scope, std::collections::BTreeSet<String>> = HashMap::new();
+            loop {
+                tokio::time::sleep(wait).await;
+                let store = st.store.read().unwrap().clone();
+                let scopes = walk.next(&st, &store).await;
+                let dir = crate::people::directory::Directory::load(&store).await.ok();
+                let scopes = scopes.into_iter().filter(|s| {
+                    (st.fixed() && *s == st.scope)
+                        || dir.as_ref().is_some_and(|d| d.learns_advice(s))
+                });
+                let (mut answered, mut down) = (false, false);
+                for scope in scopes {
+                    // The admin op may be learning here already: this round leaves the scope to it.
+                    let Some(_claim) = crate::advice_loop::claim(&scope) else {
+                        continue;
+                    };
+                    let tried = tried.entry(scope.clone()).or_default();
+                    match crate::advice_loop::round(&store, &scope, &cx, tried).await {
+                        Ok(r) => {
+                            if r.did() {
+                                eprintln!("advice {scope}: {}", json!(r));
+                            }
+                            answered |= r.answered();
+                            down |= r.unavailable();
+                        }
+                        Err(e) => eprintln!("advice {scope}: failed: {e:#}"),
+                    }
+                }
+                // While the API is down, twice as long each round, up to an hour.
+                wait = if down && !answered {
+                    (wait * 2).min(Duration::from_secs(3600).max(every))
                 } else {
                     every
                 };
@@ -3901,9 +3962,10 @@ async fn handle(
     if advice_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
-        let question = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| v["question"].as_str().map(|q| q.trim().to_string()))
+        let args = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+        let question = args["question"]
+            .as_str()
+            .map(|q| q.trim().to_string())
             .filter(|q| !q.is_empty());
         let Some(question) = question else {
             return Ok(reply(
@@ -3911,7 +3973,21 @@ async fn handle(
                 json!({"error": "POST {question} to /advice"}),
             ));
         };
-        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        // `max_chars` fits the answer to a caller's cap (a hook's context), leaving out what matters least first.
+        let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
+        // `format` (notes or checklist) chooses how this answer is written; the server's setting otherwise.
+        let format = match args["format"].as_str() {
+            None => crate::advice::Format::from_env(),
+            Some(f) => match crate::advice::Format::parse(f) {
+                Some(f) => f,
+                None => {
+                    return Ok(reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "format is notes or checklist"}),
+                    ));
+                }
+            },
+        };
         if let Some(id) = args["session_id"]
             .as_str()
             .map(str::trim)
@@ -3932,8 +4008,16 @@ async fn handle(
             }
             let conversation = args["conversation_so_far"].as_str();
             return Ok(
-                match session_advice(&session, &store, (&who, &via), id, &question, conversation)
-                    .await
+                match session_advice(
+                    &session,
+                    &store,
+                    (&who, &via),
+                    id,
+                    &question,
+                    conversation,
+                    (format, max_chars),
+                )
+                .await
                 {
                     Ok(served) => reply(StatusCode::OK, served_json(&served)),
                     Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
@@ -3944,19 +4028,21 @@ async fn handle(
                 },
             );
         }
-        return Ok(match advice(&session, &store, &who, &question).await {
-            Ok(found) => reply(StatusCode::OK, crate::advice::served(found)),
-            Err(e) => match e.downcast_ref::<ToolError>() {
-                Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
-                None => {
-                    eprintln!("advice failed: {e:#}");
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "advice failed"}),
-                    )
-                }
+        return Ok(
+            match advice(&session, &store, &who, &question, format, max_chars).await {
+                Ok(found) => reply(StatusCode::OK, crate::advice::served(found)),
+                Err(e) => match e.downcast_ref::<ToolError>() {
+                    Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
+                    None => {
+                        eprintln!("advice failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "advice failed"}),
+                        )
+                    }
+                },
             },
-        });
+        );
     }
     if brief_route {
         let who = who.expect("public port");
@@ -4761,8 +4847,13 @@ async fn directory_change(
         let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
             return Err(Refused("this server has no model to learn advice with".into()).into());
         };
+        // One learn at a time in a scope: the server's own timer (`crate::advice_loop`) may be learning there.
+        let Some(claim) = crate::advice_loop::claim(&scope) else {
+            return Ok(json!({"org": org, "team": req["team"], "learning": true, "already": true}));
+        };
         let s = scope.clone();
         tokio::spawn(async move {
+            let _claim = claim;
             match crate::advice::learn(&store, &s, &cx, &acl, min_wrong).await {
                 Ok(done) => eprintln!("advice {s:?}: {}", json!(done)),
                 Err(e) => eprintln!("advice {s:?}: failed: {e:#}"),
@@ -5874,15 +5965,22 @@ async fn mcp(
             "instructions": "Memory, write only: remember_memory adds text to it. This key reads nothing.",
         })),
         "initialize" => {
-            let mut instructions = "Memory: facts extracted from the organization's conversations, documents \
+            let listed = Listed::from_env();
+            let mut instructions = if listed == Listed::Default {
+                loop_instructions(offers_advice(&listed), writes == Writes::Scope)
+            } else {
+                "Memory: facts extracted from the organization's conversations, documents \
                 and systems, each citing its source episodes. query_memory filters typed entities (its \
                 description lists this memory's types); search_memory is free-text search over facts; \
                 read an episode when you need the source text."
-                .to_string();
+                .to_string()
+            };
             // Where sessions are kept, the lifecycle comes first: a client may read only the instructions' start.
             if writes == Writes::Scope {
-                instructions =
-                    format!("{}\n\n{instructions}", lifecycle_instructions(session, who));
+                instructions = format!(
+                    "{}\n\n{instructions}",
+                    lifecycle_instructions(offers_advice(&listed))
+                );
             }
             // What this org told `memstore org init` it wants from memory.
             let store = state.store.read().unwrap().clone();
@@ -5901,12 +5999,18 @@ async fn mcp(
         }
         "ping" => ok(json!({})),
         "tools/list" => {
+            let listed = Listed::from_env();
             let mut tools = if may_read {
-                // The schema with every active goal's predicates, so an agent can ask for them by name.
-                let store = state.store.read().unwrap().clone();
-                let served = crate::goal::served_schema(session, &store, who)
-                    .await
-                    .unwrap_or_else(|_| session.schema());
+                // The schema with every active goal's predicates, so an agent can ask for them by name. Only
+                // query_memory's description shows it: unlisted, it isn't worked out.
+                let served = if listed.offers("query_memory") {
+                    let store = state.store.read().unwrap().clone();
+                    crate::goal::served_schema(session, &store, who)
+                        .await
+                        .unwrap_or_else(|_| session.schema())
+                } else {
+                    None
+                };
                 tools(served.as_deref())
             } else {
                 json!([])
@@ -5919,6 +6023,7 @@ async fn mcp(
             }
             // Skills compiled for a goal (`crate::compile`), and their AIP graphs.
             if may_read
+                && listed.offers("skills")
                 && session
                     .documents(who, crate::goal::PREFIX, None)
                     .iter()
@@ -5926,21 +6031,21 @@ async fn mcp(
             {
                 tools.as_array_mut().unwrap().push(skills_tool());
             }
-            // Advice learned from the scope's rewarded runs (`crate::advice`).
-            if may_read
-                && session
-                    .documents(who, crate::advice::PREFIX, None)
-                    .iter()
-                    .any(|k| k == crate::advice::INDEX)
-            {
+            // The entry point: a goal's AIP procedures and the advice learned from runs (`crate::advice`).
+            if may_read && offers_advice(&listed) {
                 tools.as_array_mut().unwrap().push(advice_tool());
             }
-            // A scope with no active goal lists the tools it always has.
+            // A scope with no active goal lists the tools it always has (the goals are read only when a tool
+            // they decide on is listed).
             if may_read {
-                let store = state.store.read().unwrap().clone();
-                let goals = crate::goal::list(session, &store, who, false)
-                    .await
-                    .unwrap_or_default();
+                let goals = if listed.offers("goals") || listed.offers("get_brief") {
+                    let store = state.store.read().unwrap().clone();
+                    crate::goal::list(session, &store, who, false)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
                 if !goals.is_empty() {
                     tools.as_array_mut().unwrap().push(goals_tool());
                 }
@@ -5979,6 +6084,13 @@ async fn mcp(
                         "acl": {"type": "array", "items": {"type": "string"}},
                     }, "required": ["fact_id", "reason"]},
                 }));
+            }
+            // What the caller may call, narrowed to the surface the server lists; the default one in its own
+            // order, the entry point first.
+            let tools = tools.as_array_mut().unwrap();
+            tools.retain(|t| listed.offers(t["name"].as_str().unwrap_or_default()));
+            if listed == Listed::Default {
+                tools.sort_by_key(|t| DEFAULT_TOOLS.iter().position(|n| t["name"] == *n));
             }
             ok(json!({"tools": tools}))
         }
@@ -6194,8 +6306,20 @@ async fn mcp(
                         Err(ToolError("question is required".into()).into())
                     } else if let Some(id) = id {
                         if writes == Writes::Scope {
-                            session_advice(session, &store, (who, via), id, question, conversation)
-                                .await
+                            session_advice(
+                                session,
+                                &store,
+                                (who, via),
+                                id,
+                                question,
+                                conversation,
+                                // A hook fits the advice to its context's cap (not offered to agents).
+                                (
+                                    crate::advice::Format::from_env(),
+                                    args["max_chars"].as_u64().map(|n| n.max(500) as usize),
+                                ),
+                            )
+                            .await
                                 .map(|served| served_text(&served))
                                 .map_err(runs_error)
                         } else {
@@ -6217,10 +6341,10 @@ async fn mcp(
                             })
                             .map_err(runs_error)
                     } else {
-                        advice(session, &store, who, question)
+                        advice(session, &store, who, question, crate::advice::Format::from_env(), None)
                             .await
                             .map(|found| match found {
-                                Some((k, note)) => format!("Situation: `{k}`\n\n{note}"),
+                                Some((k, text)) => format!("Situation: `{k}`\n\n{text}"),
                                 None => "No advice for this kind of question.".into(),
                             })
                     }
@@ -6410,6 +6534,84 @@ fn article(word: &str) -> &'static str {
     }
 }
 
+/// The MCP tools listed by default: a conversation is a session (`start_session` ... `end_session`, whose
+/// transcript teaches the next one), each task in it starts with the procedure and lessons for it (`get_advice`),
+/// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
+/// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
+const DEFAULT_TOOLS: [&str; 6] = [
+    "start_session",
+    "get_advice",
+    "end_session",
+    "search_memory",
+    "get_episode",
+    "remember_memory",
+];
+
+/// Which tools `tools/list` offers, as `MEMSTORE_MCP_TOOLS` says.
+#[derive(PartialEq)]
+enum Listed {
+    /// Unset: [`DEFAULT_TOOLS`].
+    Default,
+    /// `all`: every tool the caller may call.
+    All,
+    /// Comma-separated names: those alone.
+    Named(Vec<String>),
+}
+
+impl Listed {
+    /// Read on each call, as the other tool switches are (`MEMSTORE_ANSWER_MODEL`).
+    fn from_env() -> Self {
+        match std::env::var("MEMSTORE_MCP_TOOLS") {
+            Ok(v) if v.trim().eq_ignore_ascii_case("all") => Listed::All,
+            Ok(v) if !v.trim().is_empty() => Listed::Named(
+                v.split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+            ),
+            _ => Listed::Default,
+        }
+    }
+
+    /// Whether `tools/list` offers `name`, before the caller's permissions, which still apply (a reader key isn't
+    /// offered remember_memory, whatever is named). Listing picks the surface, never the rights: `tools/call`
+    /// runs a tool the caller may call by name, listed or not, since benchmark arms and older clients call them.
+    fn offers(&self, name: &str) -> bool {
+        match self {
+            Listed::Default => DEFAULT_TOOLS.contains(&name),
+            Listed::All => true,
+            Listed::Named(names) => names.iter().any(|n| n == name),
+        }
+    }
+}
+
+/// Whether a reader is offered `get_advice`. It needs no advice learned yet, since it serves a goal's AIP
+/// procedures before any run is rewarded, only a model to route the task with; with none it can't answer, so
+/// it's listed then only where `MEMSTORE_MCP_TOOLS` names it.
+fn offers_advice(listed: &Listed) -> bool {
+    match listed {
+        Listed::Named(_) => listed.offers("get_advice"),
+        _ => {
+            listed.offers("get_advice")
+                && matches!(crate::extract::Extractor::route_from_env(), Ok(Some(_)))
+        }
+    }
+}
+
+/// The MCP instructions with the default tools, after the session lifecycle where sessions are kept
+/// (`sessions`). Without sessions (a read-only view), `advice` says whether `get_advice` is still offered.
+fn loop_instructions(advice: bool, sessions: bool) -> String {
+    let first = if advice && !sessions {
+        "Start each task with get_advice, once, with the task and any instructions that came with it. "
+    } else {
+        ""
+    };
+    format!(
+        "{first}Use search_memory for facts from the organization's conversations, documents and systems, \
+         and get_episode for the source text a fact cites."
+    )
+}
+
 fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     let types = match schema {
         Some(s) => format!("\n\nThis memory's {}", s.summary()),
@@ -6557,21 +6759,25 @@ async fn advice(
     store: &Store,
     who: &Principal,
     question: &str,
+    format: crate::advice::Format,
+    max_chars: Option<usize>,
 ) -> Result<Option<(String, String)>> {
-    let Some(router) = crate::extract::Extractor::from_env()? else {
+    let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
     };
-    crate::advice::get(session, store, who, &router, question).await
+    crate::advice::get(session, store, who, &router, question, format, max_chars).await
 }
 
-/// The `get_advice` tool, offered when the scope has advice the caller may read.
+/// The `get_advice` tool, offered to readers where a model routes it ([`offers_advice`]).
 fn advice_tool() -> Value {
     json!({
         "name": "get_advice",
-        "description": "Advice learned from this organization's past runs and how they turned out: for the kind of \
-            task this question is, the steps that got the right outcome and the pitfalls of the runs that didn't. \
-            Call it once, before you start, with the question (and any policy or instructions that came with it); \
-            follow the advice unless the data contradicts it. It may say it has none: then carry on as usual.",
+        "description": "Where every task starts. Call it once, before you start, with the task (and any policy or \
+            instructions that came with it). It returns the procedure compiled from the organization's documents \
+            for this kind of task, and the lessons learned from past runs: the steps that got the right outcome \
+            and the pitfalls of the runs that didn't. Follow it unless the data contradicts it. It may say it has \
+            none: then carry on as usual. Its reply starts with `Situation: <key>`; when you finish, pass that key \
+            as `advice` to record_run.",
         "inputSchema": {"type": "object", "required": ["question"], "properties": {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
             "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
@@ -6581,12 +6787,9 @@ fn advice_tool() -> Value {
     })
 }
 
-/// What an agent is told first, where sessions are kept: the calls that open, advise and close one.
-fn lifecycle_instructions(session: &Session, who: &Principal) -> String {
-    let advised = session
-        .documents(who, crate::advice::PREFIX, None)
-        .iter()
-        .any(|k| k == crate::advice::INDEX);
+/// What an agent is told first, where sessions are kept: the calls that open, advise and close one. `advised`:
+/// whether `get_advice` is offered, which serves a goal's procedures before any advice is learned.
+fn lifecycle_instructions(advised: bool) -> String {
     format!(
         "Every conversation is a session: call start_session first, before answering, with what the user \
          asked; it answers with a session_id{}. {}When the conversation is over, call end_session with the \
@@ -6684,7 +6887,17 @@ async fn start_session(
     let found = if context.is_empty() {
         None
     } else {
-        match advice(session, store, who, context).await {
+        let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
+        match advice(
+            session,
+            store,
+            who,
+            context,
+            crate::advice::Format::from_env(),
+            max_chars,
+        )
+        .await
+        {
             Err(e) if e.downcast_ref::<ToolError>().is_some() => None,
             found => found?,
         }
@@ -6704,6 +6917,7 @@ async fn session_advice(
     id: &str,
     question: &str,
     conversation: Option<&str>,
+    (format, max_chars): (crate::advice::Format, Option<usize>),
 ) -> Result<crate::sessions::Served> {
     if !via.may_write() {
         return Err(
@@ -6711,7 +6925,7 @@ async fn session_advice(
         );
     }
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
-    let found = advice(session, store, who, question).await?;
+    let found = advice(session, store, who, question, format, max_chars).await?;
     let signed = provenance(who, "");
     crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
 }
@@ -6852,15 +7066,17 @@ fn runs_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "record_run",
-            "description": "After a task, record the run: the task, a condensed trace of what you did, the fact \
-                ids you used (only facts you read here), and the outcome if known. The trace is kept for you alone; \
-                attach a reward later with reward_run. Answers with the run_id.",
+            "description": "Call it once, at the end of a task, to record the run: the task; a condensed trace, \
+                each step what you did, the tool calls you made and the key result; the outcome; and the advice \
+                key get_advice named. Also the fact ids you used, if any (only facts you read here). The trace is \
+                kept for you alone, and once its outcome is scored it teaches get_advice. Answers with the run_id.",
             "inputSchema": {"type": "object", "properties": {
-                "task": {"type": "string"},
-                "trace": {"type": "string", "description": "What was done, step by step, condensed"},
+                "task": {"type": "string", "description": "The task, as you were given it"},
+                "trace": {"type": "string", "description": "Each step, condensed: what you did, the tool calls and the key result"},
+                "outcome": {"type": "string", "description": "How it ended: the answer or result"},
+                "advice": {"type": "string", "description": "The situation key get_advice named (its reply starts with `Situation: <key>`)"},
                 "used": {"type": "array", "items": {"type": "string"}, "description": "Fact ids the run relied on"},
                 "goal": {"type": "string", "description": "The goal id it served, if any"},
-                "outcome": {"type": "string"},
             }, "required": ["task", "trace"]},
         }),
         json!({

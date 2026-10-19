@@ -186,15 +186,22 @@ enum Cmd {
     },
     /// A coding agent's hook (`memstore hooks install` registers them; the Claude Code plugin too):
     /// session-start, prompt, stop, session-end or status, reading the hook's JSON on stdin and talking to
-    /// MEMSTORE_URL. Never fails the session: errors go to stderr and it exits 0
+    /// MEMSTORE_URL; `outcome good|bad [why]` rates the session's run (`/memstore:outcome`). Never fails the
+    /// session: errors go to stderr and it exits 0
     Hook {
         event: String,
+        /// outcome: good or bad, then why
+        args: Vec<String>,
         /// The agent it runs in: claude-code, codex, gemini, cursor or copilot
         #[arg(long, default_value = "claude-code")]
         harness: String,
+        /// outcome: the session to rate (else CLAUDE_CODE_SESSION_ID, else the one last active in this repo)
+        #[arg(long)]
+        session: Option<String>,
     },
-    /// Read the episodes an active goal reads that it hasn't read yet, and commit the facts found;
-    /// with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
+    /// Read the episodes an active goal that extracts ("extract": true) reads that it hasn't read yet, and
+    /// commit the facts found; with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the
+    /// backend (default OpenRouter, Claude Opus 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -204,8 +211,8 @@ enum Cmd {
         /// Print what the run would add and end, one JSON line per episode, and commit nothing
         #[arg(long)]
         dry_run: bool,
-        /// Extract the goals active on this branch (a workspace branch an arm's goal is set on), committing
-        /// their facts there; goal-blind extraction runs on main only
+        /// Extract the goals active on this branch that extract (a workspace branch an arm's goal is set on),
+        /// committing their facts there; goal-blind extraction runs on main only
         #[arg(long, default_value = memstore::MAIN)]
         branch: String,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
@@ -264,7 +271,8 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
-    /// Summarise what active goals' facts add up to, per subject (item statuses, element scores, flags)
+    /// Summarise what active goals' facts add up to, per subject (item statuses, element scores, flags), for
+    /// the goals that extract
     Aggregate {
         #[arg(default_value = "org")]
         scope: String,
@@ -570,7 +578,7 @@ enum GoalCmd {
     },
     /// Compile a goal's AIP procedures, skills and their step graphs (which subsumes corpus-to-skill), from the
     /// sources it hasn't yet, on a branch; `memstore serve` does this on its own as sources come in. Uses
-    /// MEMSTORE_COMPILE (or MEMSTORE_EXTRACT; default OpenRouter, Claude Haiku 5.5)
+    /// MEMSTORE_COMPILE (or MEMSTORE_EXTRACT; default OpenRouter, Claude Opus 5.5)
     Compile {
         scope: String,
         id: String,
@@ -579,11 +587,14 @@ enum GoalCmd {
         /// At most this many sources this time
         #[arg(long, default_value_t = 100_000)]
         limit: usize,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// Read the history a goal's sources name with what its current version offers: episodes no version read
     /// are read whole, those an earlier version read are asked only what was added since. Newest first,
-    /// resumable; a second run reads nothing. Uses MEMSTORE_EXTRACT; MEMSTORE_EXTRACT_PRICE=<$/M in>,<$/M out>
-    /// turns tokens into dollars
+    /// resumable; a second run reads nothing. Only a goal that extracts ("extract": true). Uses MEMSTORE_EXTRACT;
+    /// MEMSTORE_EXTRACT_PRICE=<$/M in>,<$/M out> turns tokens into dollars
     Backfill {
         scope: String,
         id: String,
@@ -766,7 +777,7 @@ fn main() -> Result<()> {
 }
 
 /// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
-const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Haiku 5.5 (or the model \
+const NO_MODEL: &str = "set OPENROUTER_API_KEY for the default, OpenRouter with Claude Opus 5.5 (or the model \
 MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-batch, openai, anthropic, bedrock, vertex or cortex)";
 
 /// `memstore qa-log`: the answer log, as JSON lines.
@@ -898,12 +909,12 @@ async fn extract(
     let on_main = branch == memstore::MAIN;
     // Goal-blind extraction reads main only (it reconciles with main's facts): on a branch, goals alone.
     if !(on_main && memstore::extract::goal_blind())
-        && memstore::extract::goals::active_on(store, &scope, branch)
+        && memstore::extract::goals::extracting_on(store, &scope, branch)
             .await?
             .is_empty()
     {
         eprintln!(
-            "{scope} has no active goal on {branch}, so nothing is extracted{}",
+            "{scope} has no active goal on {branch} that extracts (\"extract\": true), so nothing is extracted{}",
             if on_main {
                 " (MEMSTORE_EXTRACT_GOAL_BLIND=1 extracts without one)"
             } else {
@@ -1008,9 +1019,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             return Ok(());
         }
         Cmd::Goal(
-            g @ GoalCmd::Set {
+            g @ (GoalCmd::Set {
                 local: Some(dir), ..
-            },
+            }
+            | GoalCmd::Compile {
+                local: Some(dir), ..
+            }),
         ) => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return goal(&store, g.clone()).await;
@@ -1092,8 +1106,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             return Ok(());
         }
-        Cmd::Hook { event, harness } => {
+        Cmd::Hook {
+            event,
+            args,
+            harness,
+            session,
+        } => {
             let r = match memstore::hook::Harness::parse(harness) {
+                Ok(_) if event == "outcome" => {
+                    memstore::hook::outcome(session.as_deref(), args).await
+                }
                 Ok(h) => memstore::hook::run_in(event, h).await,
                 Err(e) => Err(e),
             };
@@ -1863,6 +1885,7 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             id,
             branch,
             limit,
+            local: _,
         } => {
             let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
                 anyhow::anyhow!(

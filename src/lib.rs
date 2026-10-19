@@ -4,6 +4,7 @@
 //! visible to a principal only if they can see every episode it was derived from.
 
 pub mod advice;
+pub mod advice_loop;
 pub mod agent;
 pub mod aggregate;
 pub mod alerts;
@@ -1257,6 +1258,30 @@ impl Session {
             }
         }
         Ok(out)
+    }
+
+    /// The newest version of document `key` that isn't gone, whoever may read it: for the engine's own
+    /// documents (`advice/map`), which it reads whatever audience it last wrote them for.
+    pub(crate) async fn engine_document(
+        &self,
+        store: &Store,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let newest = self
+            .vis
+            .documents
+            .versions
+            .get(key)
+            .into_iter()
+            .flatten()
+            .find(|(_, id)| !self.vis.is_gone(id));
+        let Some((_, id)) = newest else {
+            return Ok(None);
+        };
+        Ok(store
+            .episode_bodies(&self.scope, vec![id.clone()])
+            .await?
+            .remove(id))
     }
 
     async fn key(

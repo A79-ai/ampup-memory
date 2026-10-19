@@ -245,6 +245,22 @@ async fn sessions_of(dir: &Path, harness: &str) -> Vec<memstore::qa_log::Logged>
         .collect()
 }
 
+/// The harness's sessions once its newest has ended: the SessionEnd hook hands the end to a copy of itself that
+/// runs on past the harness's budget, so the end lands a moment after the hook returns.
+async fn ended_sessions_of(dir: &Path, harness: &str) -> Vec<memstore::qa_log::Logged> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let s = sessions_of(dir, harness).await;
+        let ended = s
+            .first()
+            .is_some_and(|l| l.session.as_ref().is_some_and(|p| p.ended_at.is_some()));
+        if ended || std::time::Instant::now() > until {
+            return s;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 fn command_for(doc: &Value, event: &str) -> String {
     let entries = doc["hooks"][event]
         .as_array()
@@ -462,7 +478,7 @@ async fn each_harness_installs_recalls_remembers_and_uninstalls() {
             "{}",
             h.name
         );
-        let s = sessions_of(dir.path(), h.name).await;
+        let s = ended_sessions_of(dir.path(), h.name).await;
         assert!(
             s[0].session.as_ref().unwrap().ended_at.is_some(),
             "{}: {s:#?}",

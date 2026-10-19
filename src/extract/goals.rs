@@ -1,6 +1,7 @@
 //! Extraction per goal (GM2): an episode an active goal reads is extracted with what its episode type can say
 //! (the type's catalog) plus what the goal adds (its schema slice), and each fact is one simple, typed
-//! statement that cites the moment it comes from.
+//! statement that cites the moment it comes from. Only a goal that asks for it (`extract: true`) is extracted:
+//! by default a goal's sources feed its AIP procedures and advice, and no facts are extracted for it.
 //!
 //! For each episode, the episode type ([`crate::episode_types`]) gives its units (a call's turns, a thread's
 //! messages), how a citation points into them, the item types it opens and the facts the engine knows without
@@ -58,21 +59,35 @@ pub fn version_key(goal_id: &str, version: u32) -> String {
     format!("goal:{goal_id}@v{version}")
 }
 
-/// The active goals of a scope on main, as the engine reads them (goals are readable by everyone who reads
-/// the scope).
-pub async fn active(store: &Store, scope: &Scope) -> Result<Vec<Stored>> {
-    active_on(store, scope, MAIN).await
+/// The active goals of a scope on main whose facts the engine extracts (`extract: true`), as the engine reads
+/// them (goals are readable by everyone who reads the scope).
+pub async fn extracting(store: &Store, scope: &Scope) -> Result<Vec<Stored>> {
+    extracting_on(store, scope, MAIN).await
 }
 
-/// The active goals of a scope on `branch` (a workspace branch an arm's goal is set on).
-pub async fn active_on(store: &Store, scope: &Scope, branch: &str) -> Result<Vec<Stored>> {
+/// The active goals of a scope on `branch` (a workspace branch an arm's goal is set on) that extract.
+pub async fn extracting_on(store: &Store, scope: &Scope, branch: &str) -> Result<Vec<Stored>> {
     let session = store.pin(scope, branch).await?;
-    goal::list(&session, store, &Principal::new("extract", &[]), false).await
+    let all = goal::list(&session, store, &Principal::new("extract", &[]), false).await?;
+    Ok(all.into_iter().filter(|g| g.goal.extracts()).collect())
 }
 
-/// Whether some active goal reads this episode: then the goal path owns it and today's extractor leaves it.
+/// Whether one of `goals` (those that extract) reads this episode: then the goal path owns it and goal-blind
+/// extraction leaves it. A goal that doesn't extract claims nothing, so goal-blind extraction reads its
+/// sources as if no goal did.
 pub fn claimed(goals: &[Stored], ep: &Episode) -> bool {
-    goals.iter().any(|g| g.goal.sources.matches(ep))
+    goals
+        .iter()
+        .any(|g| g.goal.extracts() && g.goal.sources.matches(ep))
+}
+
+/// Why goal `id` isn't extracted: it doesn't ask to be. What a backfill and a try refuse with.
+fn not_extracting(id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "goal {id} doesn't extract facts (its \"extract\" isn't true): set \"extract\": true in a new version \
+         of the goal (memstore goal set, or POST /goals) to extract them. By default a goal's sources feed only \
+         its AIP procedures and advice"
+    )
 }
 
 /// `add` laid over `base`, additively: new types, and new predicates on existing types. A predicate both
@@ -627,9 +642,9 @@ fn settle(
     }
 }
 
-/// Extract, with each active goal, up to `limit` episodes in all that the goal reads and hasn't yet, on
-/// `branch`: its schema, its reads and its commits. With `report`, commit nothing and describe what would be
-/// written.
+/// Extract, with each of `goals` (the active ones that extract), up to `limit` episodes in all that the goal
+/// reads and hasn't yet, on `branch`: its schema, its reads and its commits. With `report`, commit nothing and
+/// describe what would be written.
 pub(super) async fn run(
     store: &Store,
     scope: &Scope,
@@ -790,7 +805,7 @@ pub const TRY_MAX: usize = 5;
 /// Read `episodes` with `goal` as written, set or not, and commit nothing: per episode, what it would write
 /// and drop (as a dry run describes it), its type, the tokens it took and the start of its text; or why it
 /// couldn't be read. The goal is tried as it would run on main: its slice on each episode type's catalog,
-/// checked against the scope's schema.
+/// checked against the scope's schema. A goal that doesn't extract is refused: it would write nothing.
 pub async fn try_goal(
     store: &Store,
     scope: &Scope,
@@ -798,6 +813,9 @@ pub async fn try_goal(
     goal: goal::Goal,
     episodes: Vec<Episode>,
 ) -> Result<Vec<Value>> {
+    if !goal.extracts() {
+        return Err(not_extracting(&goal.id));
+    }
     let base = store.schema(scope, MAIN).await?;
     let g = Stored {
         goal,
@@ -895,6 +913,7 @@ const REPLY_TOKENS_GUESS: u64 = 3_000;
 /// read are read whole; episodes an earlier version read are asked only for what was added since, so nothing
 /// is extracted twice. Newest first, a batch at a time; each batch commits its facts with its reads, so a run
 /// that stops resumes where it stopped and a second run reads nothing. Stops at `max_episodes` or the budget.
+/// Only a goal that extracts (`extract: true`) is backfilled.
 pub async fn backfill(
     store: &Store,
     scope: &Scope,
@@ -913,6 +932,9 @@ pub async fn backfill(
         "goal {goal_id} is {:?}: only an active goal is backfilled",
         g.goal.status
     );
+    if !g.goal.extracts() {
+        return Err(not_extracting(goal_id));
+    }
     if opts.max_usd.is_some() && opts.price.is_none() {
         bail!(
             "a dollar budget needs a price (MEMSTORE_EXTRACT_PRICE=<$ per M input>,<$ per M output>)"

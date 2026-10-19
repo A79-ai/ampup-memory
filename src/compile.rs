@@ -363,11 +363,13 @@ fn markdown(goal: &str, meta: &Meta, s: &Skill) -> String {
     out
 }
 
-fn skill_key(goal: &str, slug: &str) -> String {
+/// A skill's document key.
+pub(crate) fn skill_key(goal: &str, slug: &str) -> String {
     format!("{}{goal}/skills/{slug}", goal::PREFIX)
 }
 
-fn aip_key(goal: &str, slug: &str) -> String {
+/// A skill's AIP graph's document key.
+pub(crate) fn aip_key(goal: &str, slug: &str) -> String {
     format!("{}{goal}/aip/{slug}", goal::PREFIX)
 }
 

@@ -332,12 +332,12 @@ pub async fn reward(
             who.user()
         )));
     }
-    let Some(was) = list(store, scope, None)
-        .await?
-        .into_iter()
-        .find(|l| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some("run"))
-    else {
-        return Err(refuse(format!("no run {id} that you recorded")));
+    let Some(was) = list(store, scope, None).await?.into_iter().find(|l| {
+        l.answer_id == id
+            && l.asker == who.user()
+            && matches!(l.kind.as_deref(), Some("run" | "session"))
+    }) else {
+        return Err(refuse(format!("no run or session {id} that you recorded")));
     };
     store
         .write_qa(
@@ -350,6 +350,64 @@ pub async fn reward(
             },
         )
         .await
+}
+
+/// What a judgement of a run says (`crate::advice_loop`): its reward, none when the judge couldn't tell, and
+/// why, starting with [`JUDGED`].
+pub struct Judgement {
+    pub run: String,
+    pub reward: Option<f64>,
+    pub reason: String,
+}
+
+/// How a judged reward's reason starts, so the log shows it as a model's opinion, not the recorder's.
+pub const JUDGED: &str = "judged: ";
+
+/// Writes the engine's judgements of runs nobody rewarded, each as a row of the run's own recorder (its
+/// asker), so it counts where the recorder's reward would. Unlike [`reward`], nothing checks that a caller is
+/// the asker: there is no caller. Only the engine's own judge calls this, and only a run that still has no
+/// reward, rating or judgement when its row is written (the log is read fresh here, just before) gets one, so
+/// it never replaces what a recorder said. A reward the recorder gives later is a newer row, and the newest row
+/// is the entry ([`list`]). The row counts toward the recorder's day of entries, once per run at most.
+/// Returns the judgements written.
+pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> Result<usize> {
+    store.invalidate(&scope.namespace(), QA_LOG);
+    let open: BTreeMap<String, Logged> = list(store, scope, None)
+        .await?
+        .into_iter()
+        .filter(|l| {
+            l.kind.as_deref() == Some("run")
+                && l.reward.is_none()
+                && l.rating.is_none()
+                && !l
+                    .reward_reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(JUDGED))
+        })
+        .map(|l| (l.answer_id.clone(), l))
+        .collect();
+    let mut written = 0;
+    for j in judgements {
+        let Some(was) = open.get(&j.run) else {
+            continue;
+        };
+        if !j.reason.starts_with(JUDGED) || j.reward.is_some_and(|r| !(-1.0..=1.0).contains(&r)) {
+            continue;
+        }
+        store
+            .write_qa(
+                scope,
+                "advice:judge",
+                &Logged {
+                    reward: j.reward,
+                    reward_reason: Some(j.reason.clone()),
+                    ..was.clone()
+                },
+            )
+            .await?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one.

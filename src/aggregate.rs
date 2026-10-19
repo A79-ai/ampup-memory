@@ -803,7 +803,8 @@ async fn summarise(
 }
 
 /// Summarise the subjects of every active goal with `aggregates` that are due (or all of them, with `force`;
-/// or only `only`). With `report`, commit nothing and describe what would be written.
+/// or only `only`). Only goals that extract (`extract: true`): one that doesn't has no facts to summarise. With
+/// `report`, commit nothing and describe what would be written.
 pub async fn run(
     store: &Store,
     scope: &Scope,
@@ -812,7 +813,7 @@ pub async fn run(
     only: Option<&str>,
     mut report: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
-    let goals: Vec<Stored> = crate::extract::goals::active(store, scope)
+    let goals: Vec<Stored> = crate::extract::goals::extracting(store, scope)
         .await?
         .into_iter()
         .filter(|g| g.goal.aggregates.is_some())

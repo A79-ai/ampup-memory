@@ -6,7 +6,7 @@
     {
       "name": "memstore",
       "source": "./plugins/claude-code",
-      "description": "Remember Claude Code sessions in memstore and recall what the team knows into new ones"
+      "description": "Advice from memstore at each Claude Code session's first prompt, sessions recorded as runs to learn from, and what the team knows recalled into new ones"
     }
   ]
 }
