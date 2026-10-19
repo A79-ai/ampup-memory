@@ -17,7 +17,7 @@ pub(crate) fn free_port() -> u16 {
         .port()
 }
 
-pub(crate) struct Server(Child);
+pub(crate) struct Server(pub(crate) Child);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -61,7 +61,7 @@ pub(crate) async fn serve(dir: &std::path::Path, port: u16) -> Server {
 
 /// Run `memstore hook <event>` as Claude Code would: the hook's JSON on stdin. Returns its stdout; the
 /// hook must always exit 0.
-fn hook(event: &str, input: &Value, url: &str, tmp: &std::path::Path) -> String {
+pub(crate) fn hook(event: &str, input: &Value, url: &str, tmp: &std::path::Path) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_memstore"))
         .args(["hook", event])
         .env("MEMSTORE_URL", url)
@@ -86,10 +86,12 @@ fn hook(event: &str, input: &Value, url: &str, tmp: &std::path::Path) -> String 
         "hook {event} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // What it said went wrong, shown with a failing test.
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn context(out: &str) -> String {
+pub(crate) fn context(out: &str) -> String {
     let v: Value = serde_json::from_str(out).unwrap_or_else(|_| panic!("not JSON: {out:?}"));
     v["hookSpecificOutput"]["additionalContext"]
         .as_str()

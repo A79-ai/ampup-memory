@@ -524,6 +524,47 @@ pub async fn serve_with(
             usage_persist,
         ));
     }
+    // Sessions left open end once idle, and ended sessions that were routed advice are judged by the advice
+    // model (`crate::sessions`), every `MEMSTORE_SESSION_SWEEP_SECS` (default 60).
+    {
+        let st = state.clone();
+        let every = std::env::var("MEMSTORE_SESSION_SWEEP_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::from_secs(60), Duration::from_secs);
+        let judge = crate::extract::Extractor::advice_from_env().unwrap_or_else(|e| {
+            eprintln!("sessions aren't judged: {e:#}");
+            None
+        });
+        tokio::spawn(async move {
+            let mut walk = ScopeWalk::default();
+            loop {
+                tokio::time::sleep(every).await;
+                let store = st.store.read().unwrap().clone();
+                for scope in walk.next(&st, &store).await {
+                    let signed = |asker: &str| format!("{REMEMBER_SOURCE}:{asker}:");
+                    match crate::sessions::sweep(
+                        &store,
+                        &scope,
+                        judge.as_ref(),
+                        crate::sessions::idle(),
+                        signed,
+                    )
+                    .await
+                    {
+                        Ok(d) if d.ended + d.judged > 0 => {
+                            eprintln!(
+                                "sessions {scope}: {} ended idle, {} judged",
+                                d.ended, d.judged
+                            )
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("sessions {scope}: {e:#}"),
+                    }
+                }
+            }
+        });
+    }
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -2738,6 +2779,13 @@ async fn handle(
             json!({"error": "POST {task, trace, used, goal?, outcome?} to /runs, {run_id, reward, reason?} to /runs/reward"}),
         ));
     }
+    let sessions_route = !internal && (path == "/sessions" || path == "/sessions/end");
+    if sessions_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end"}),
+        ));
+    }
     let feedback_route = !internal && path == "/feedback";
     if feedback_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -2805,6 +2853,7 @@ async fn handle(
         && !log_route
         && !feedback_route
         && !runs_route
+        && !sessions_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -3736,6 +3785,44 @@ async fn handle(
             },
         });
     }
+    if sessions_route {
+        let who = who.expect("public port");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_read() || writes != Writes::Scope || !view.is_main() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("sessions on {scope} aren't kept here: keep them where its memory is read and written, on main")}),
+            ));
+        }
+        if path == "/sessions/end" && !via.may_write() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{} only reads: it is a reader key", who.user())}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let done = match path.as_str() {
+            "/sessions/end" => end_session(&store, &scope, &who, &args).await,
+            _ => start_session(&state, &session, &store, &who, &via, &args)
+                .await
+                .map(|(l, served)| {
+                    let mut v = served_json(&served);
+                    v["session_id"] = json!(l.answer_id);
+                    v
+                }),
+        };
+        return Ok(match done {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => sessions_reply(e),
+        });
+    }
     if feedback_route {
         let who = who.expect("public port");
         let writes = writes_for(
@@ -3823,6 +3910,37 @@ async fn handle(
                 json!({"error": "POST {question} to /advice"}),
             ));
         };
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if let Some(id) = args["session_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+        {
+            let writes = writes_for(
+                &state,
+                &via,
+                &scope,
+                sel_org.as_deref(),
+                sel_team.as_deref(),
+            );
+            if !via.may_read() || writes != Writes::Scope || !view.is_main() {
+                return Ok(reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": format!("sessions on {scope} aren't kept here: keep them where its memory is read and written, on main")}),
+                ));
+            }
+            let conversation = args["conversation_so_far"].as_str();
+            return Ok(
+                match session_advice(&session, &store, &who, id, &question, conversation).await {
+                    Ok(served) => reply(StatusCode::OK, served_json(&served)),
+                    Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": e.to_string()}),
+                    ),
+                    Err(e) => sessions_reply(e),
+                },
+            );
+        }
         return Ok(match advice(&session, &store, &who, &question).await {
             Ok(found) => reply(StatusCode::OK, crate::advice::served(found)),
             Err(e) => match e.downcast_ref::<ToolError>() {
@@ -5714,6 +5832,11 @@ async fn mcp(
                 description lists this memory's types); search_memory is free-text search over facts; \
                 read an episode when you need the source text."
                 .to_string();
+            // Where sessions are kept, the lifecycle comes first: a client may read only the instructions' start.
+            if writes == Writes::Scope {
+                instructions =
+                    format!("{}\n\n{instructions}", lifecycle_instructions(session, who));
+            }
             // What this org told `memstore org init` it wants from memory.
             let store = state.store.read().unwrap().clone();
             if let Some(org) = scope.org_name()
@@ -5783,6 +5906,7 @@ async fn mcp(
                     tools.as_array_mut().unwrap().push(log_answer_tool());
                     tools.as_array_mut().unwrap().push(feedback_tool());
                     tools.as_array_mut().unwrap().extend(runs_tools());
+                    tools.as_array_mut().unwrap().extend(session_tools());
                 }
             }
             // An ingest key calls nothing but remember_memory.
@@ -5997,10 +6121,54 @@ async fn mcp(
                             None => e,
                         })
                 }
+                "start_session" if writes == Writes::Scope => {
+                    start_session(state, session, &store, who, via, args)
+                        .await
+                        .map(|(l, served)| session_started(&l, &served))
+                        .map_err(runs_error)
+                }
+                "end_session" if !may_write => Err(ToolError(format!(
+                    "{} only reads: it is a reader key",
+                    who.user()
+                ))
+                .into()),
+                "end_session" if writes == Writes::Scope => end_session(&store, scope, who, args)
+                    .await
+                    .map(|v| v.to_string())
+                    .map_err(runs_error),
                 "get_advice" => {
                     let question = args["question"].as_str().unwrap_or_default().trim();
+                    let id = args["session_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|i| !i.is_empty());
+                    let conversation = args["conversation_so_far"].as_str();
                     if question.is_empty() {
                         Err(ToolError("question is required".into()).into())
+                    } else if let Some(id) = id {
+                        if writes == Writes::Scope {
+                            session_advice(session, &store, who, id, question, conversation)
+                                .await
+                                .map(|served| served_text(&served))
+                                .map_err(runs_error)
+                        } else {
+                            Err(ToolError(format!("sessions on {scope} aren't kept here")).into())
+                        }
+                    } else if writes == Writes::Scope && (via.person || state.fixed()) {
+                        // No session yet: this call opens one, so an agent that skipped start_session is
+                        // still followed to its end.
+                        let opening = json!({"harness": "mcp", "context": question});
+                        start_session(state, session, &store, who, via, &opening)
+                            .await
+                            .map(|(l, served)| {
+                                format!(
+                                    "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
+                                     and end_session from now on)",
+                                    served_text(&served),
+                                    l.answer_id
+                                )
+                            })
+                            .map_err(runs_error)
                     } else {
                         advice(session, &store, who, question)
                             .await
@@ -6359,8 +6527,218 @@ fn advice_tool() -> Value {
             follow the advice unless the data contradicts it. It may say it has none: then carry on as usual.",
         "inputSchema": {"type": "object", "required": ["question"], "properties": {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
+            "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
+            "conversation_so_far": {"type": "string", "description": "A condensed account of the conversation so far"},
         }},
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
     })
+}
+
+/// What an agent is told first, where sessions are kept: the calls that open, advise and close one.
+fn lifecycle_instructions(session: &Session, who: &Principal) -> String {
+    let advised = session
+        .documents(who, crate::advice::PREFIX, None)
+        .iter()
+        .any(|k| k == crate::advice::INDEX);
+    format!(
+        "Every conversation is a session: call start_session first, before answering, with what the user \
+         asked; it answers with a session_id{}. {}When the conversation is over, call end_session with the \
+         session_id, a condensed transcript and the outcome.",
+        if advised {
+            " and any advice for that kind of task"
+        } else {
+            ""
+        },
+        if advised {
+            "When a new task starts, call get_advice with the session_id and the task. "
+        } else {
+            ""
+        }
+    )
+}
+
+/// `start_session` and `end_session`, offered where the memory is written.
+fn session_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "start_session",
+            "description": "Call first in every conversation, before you answer, with what the user asked. It \
+                opens this conversation's session and answers with its session_id and any advice learned from \
+                this organization's past sessions for that kind of task (follow it unless the data contradicts \
+                it). Pass the session_id to get_advice and end_session.",
+            "inputSchema": {"type": "object", "properties": {
+                "context": {"type": "string", "description": "What the user asked, with what came with it"},
+                "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
+            }},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+        }),
+        json!({
+            "name": "end_session",
+            "description": "Call last, once the conversation is over (the user is done, or the task finished or \
+                was abandoned), with the session_id, a condensed transcript of what happened and the outcome. \
+                The advice served in the session is then judged by how it went. A session left open is ended \
+                by the server after a while.",
+            "inputSchema": {"type": "object", "properties": {
+                "session_id": {"type": "string"},
+                "transcript": {"type": "string", "description": "What was asked and done, condensed"},
+                "outcome": {"type": "string", "description": "How it turned out"},
+                "reward": {"type": "number", "minimum": -1, "maximum": 1, "description": "If known: -1 it went wrong, 1 it worked"},
+                "reason": {"type": "string", "description": "Why the reward"},
+            }, "required": ["session_id"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+        }),
+    ]
+}
+
+/// The ACL a caller's own record (a run's trace, a session's transcript) is kept to: theirs alone (a server
+/// that identifies no one has one caller, so its groups there, never `*`).
+fn own_acl(state: &State, who: &Principal, via: &SignIn, what: &str) -> Result<Vec<String>> {
+    if !(via.person || state.fixed()) {
+        return Err(crate::runs::Refused(format!(
+            "a {what} is a person's: {} is a key",
+            who.user()
+        ))
+        .into());
+    }
+    if crate::auth::is_acl_id(who.user()) {
+        Ok(vec![format!("user:{}", who.user())])
+    } else if state.fixed() && !who.groups().is_empty() {
+        // The one caller of a server that identifies no one, by its groups: never `*`, which every reader would
+        // see if the catalog were later served to people.
+        Ok(who.groups().iter().map(|g| format!("group:{g}")).collect())
+    } else {
+        Err(crate::runs::Refused(format!(
+            "{} can't be named in an ACL, so its {what}s couldn't be kept to it",
+            who.user()
+        ))
+        .into())
+    }
+}
+
+/// Opens a session (`crate::sessions::start`) and serves the advice for its opening context, if any. With no
+/// routing model there is no advice, and the session is kept all the same.
+async fn start_session(
+    state: &State,
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    via: &SignIn,
+    args: &Value,
+) -> Result<(crate::qa_log::Logged, crate::sessions::Served)> {
+    let acl = own_acl(state, who, via, "session")?;
+    let l = crate::sessions::start(store, session.scope(), who, &acl, args).await?;
+    let context = args["context"].as_str().unwrap_or_default().trim();
+    let found = if context.is_empty() {
+        None
+    } else {
+        match advice(session, store, who, context).await {
+            Err(e) if e.downcast_ref::<ToolError>().is_some() => None,
+            found => found?,
+        }
+    };
+    let served =
+        crate::sessions::advise(store, session.scope(), who, l.clone(), found, None).await?;
+    Ok((l, served))
+}
+
+/// An advice step of session `id`: the note `question` routes to, recorded in it.
+async fn session_advice(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    id: &str,
+    question: &str,
+    conversation: Option<&str>,
+) -> Result<crate::sessions::Served> {
+    let l = crate::sessions::find(store, session.scope(), who, id).await?;
+    let found = advice(session, store, who, question).await?;
+    crate::sessions::advise(store, session.scope(), who, l, found, conversation).await
+}
+
+/// Ends session `args.session_id` of the caller (`crate::sessions::end`).
+async fn end_session(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<Value> {
+    let id = args["session_id"].as_str().unwrap_or_default().trim();
+    if id.is_empty() {
+        return Err(crate::runs::Refused("session_id is required".into()).into());
+    }
+    let l = crate::sessions::find(store, scope, who, id).await?;
+    let l = crate::sessions::end(store, scope, who.user(), &provenance(who, ""), l, args).await?;
+    let served = l.session.map(|s| s.served).unwrap_or_default();
+    Ok(json!({"session_id": id, "ended": true, "served": served}))
+}
+
+/// `start_session`'s answer: the session id, and the advice for the opening context.
+fn session_started(l: &crate::qa_log::Logged, served: &crate::sessions::Served) -> String {
+    let mut v = served_json(served);
+    v["session_id"] = json!(l.answer_id);
+    v["next"] = json!(
+        "Pass session_id to get_advice when a new task starts, and to end_session when the \
+        conversation is over."
+    );
+    serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+/// A session's advice step as an agent reads it. Advice given earlier, withheld or none at all read alike, so the
+/// agent can't tell the arms apart by asking twice.
+fn served_text(served: &crate::sessions::Served) -> String {
+    use crate::sessions::Served;
+    match served {
+        Served::Note {
+            situation,
+            note,
+            evidence,
+        } => format!("Situation: `{situation}`\n\n{note}\n\n{}", evidence.line()),
+        Served::Again { .. } | Served::Withheld | Served::None => NO_NEW_ADVICE.into(),
+    }
+}
+
+/// A session's advice step with nothing new to serve.
+const NO_NEW_ADVICE: &str =
+    "No new advice for this kind of question (any given earlier in this session still applies).";
+
+fn served_json(served: &crate::sessions::Served) -> Value {
+    use crate::sessions::Served;
+    match served {
+        Served::Note {
+            situation,
+            note,
+            evidence,
+        } => json!({"situation": situation, "advice": note, "evidence": evidence}),
+        Served::Again { .. } | Served::Withheld | Served::None => {
+            json!({"situation": null, "advice": null})
+        }
+    }
+}
+
+/// A sessions route's error as its HTTP answer.
+fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
+    let reply = |code, body: Value| {
+        Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap()
+    };
+    match e.downcast_ref::<crate::runs::Refused>() {
+        Some(r) if r.0.contains("is a key") || r.0.contains("can't be named") => {
+            reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
+        }
+        Some(r) if r.0.starts_with("no session") => {
+            reply(StatusCode::NOT_FOUND, json!({"error": r.to_string()}))
+        }
+        Some(r) if r.0.contains("the most a day") => reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": r.to_string()}),
+        ),
+        Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+        None => {
+            eprintln!("sessions failed: {e:#}");
+            reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "sessions failed"}),
+            )
+        }
+    }
 }
 
 /// The `get_brief` tool, offered when an active goal summarises its subjects.
@@ -6384,24 +6762,7 @@ async fn record_run(
     via: &SignIn,
     args: &Value,
 ) -> Result<String> {
-    if !(via.person || state.fixed()) {
-        return Err(
-            crate::runs::Refused(format!("a run is a person's: {} is a key", who.user())).into(),
-        );
-    }
-    let acl = if crate::auth::is_acl_id(who.user()) {
-        vec![format!("user:{}", who.user())]
-    } else if state.fixed() && !who.groups().is_empty() {
-        // The one caller of a server that identifies no one, by its groups: never `*`, which every reader would
-        // see if the catalog were later served to people.
-        who.groups().iter().map(|g| format!("group:{g}")).collect()
-    } else {
-        return Err(crate::runs::Refused(format!(
-            "{} can't be named in an ACL, so its runs couldn't be kept to it",
-            who.user()
-        ))
-        .into());
-    };
+    let acl = own_acl(state, who, via, "run")?;
     crate::runs::record(
         store,
         scope,

@@ -66,7 +66,7 @@ fn ours_command(cmd: &str) -> bool {
     {
         words.remove(0);
     }
-    let events = ["session-start", "prompt", "stop", "session-end"];
+    let events = ["session-start", "prompt", "stop", "session-end", "end"];
     words.len() == 5
         && Path::new(&words[0])
             .file_name()
@@ -223,7 +223,7 @@ fn hooks_for(harness: Harness, url: Option<&str>) -> Vec<(&'static str, Value)> 
             ),
             (
                 "SessionEnd",
-                json!({"hooks": [{"type": "command", "command": c("session-end"), "timeout": 3}]}),
+                json!({"hooks": [{"type": "command", "command": c("end"), "timeout": 3}]}),
             ),
         ],
         // The same shape; timeouts in milliseconds.
@@ -246,7 +246,7 @@ fn hooks_for(harness: Harness, url: Option<&str>) -> Vec<(&'static str, Value)> 
             ),
             (
                 "SessionEnd",
-                json!({"hooks": [{"type": "command", "command": c("session-end"), "timeout": 30000}]}),
+                json!({"hooks": [{"type": "command", "command": c("end"), "timeout": 30000}]}),
             ),
         ],
         // event → [{command, timeout}]; no prompt hook (it can't add context).
@@ -260,10 +260,7 @@ fn hooks_for(harness: Harness, url: Option<&str>) -> Vec<(&'static str, Value)> 
                 "preCompact",
                 json!({"command": c("session-end"), "timeout": 30}),
             ),
-            (
-                "sessionEnd",
-                json!({"command": c("session-end"), "timeout": 30}),
-            ),
+            ("sessionEnd", json!({"command": c("end"), "timeout": 30})),
         ],
         // event → [{type, bash, timeoutSec}]; no prompt hook (the same).
         Harness::Copilot => vec![
@@ -281,7 +278,7 @@ fn hooks_for(harness: Harness, url: Option<&str>) -> Vec<(&'static str, Value)> 
             ),
             (
                 "sessionEnd",
-                json!({"type": "command", "bash": c("session-end"), "timeoutSec": 30}),
+                json!({"type": "command", "bash": c("end"), "timeoutSec": 30}),
             ),
         ],
         Harness::ClaudeCode => vec![],

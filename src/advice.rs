@@ -223,7 +223,7 @@ async fn runs(store: &Store, scope: &Scope) -> Result<Vec<Run>> {
     // A run's trace is its first episode (`crate::runs::record`); the engine reads it whatever its ACL.
     let traces: Vec<String> = logged
         .iter()
-        .filter(|l| l.kind.as_deref() == Some("run"))
+        .filter(|l| matches!(l.kind.as_deref(), Some("run" | "session")))
         .filter_map(|l| l.episodes.first().cloned())
         .collect();
     let bodies = store.episode_bodies(scope, traces).await?;
@@ -231,7 +231,7 @@ async fn runs(store: &Store, scope: &Scope) -> Result<Vec<Run>> {
         .into_iter()
         .map(|l| {
             let trace = match (l.kind.as_deref(), l.episodes.first()) {
-                (Some("run"), Some(e)) => bodies
+                (Some("run" | "session"), Some(e)) => bodies
                     .get(e)
                     .map(|b| {
                         let b = String::from_utf8_lossy(b);

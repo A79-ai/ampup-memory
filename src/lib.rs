@@ -33,6 +33,7 @@ pub mod retention;
 pub mod runs;
 pub mod search;
 pub mod server;
+pub mod sessions;
 pub mod telemetry;
 pub mod usage;
 pub mod workspace;
@@ -5438,8 +5439,19 @@ fn qa_log_schema() -> Result<Schema> {
         // A run's reward (`record_run`, `reward_run`), -1 to 1, and why; set when its outcome is known.
         ("reward", false, PrimitiveType::Double),
         ("reward_reason", false, PrimitiveType::String),
-        // `run` for a run's entry; none for an answer.
+        // `run` for a run's entry, `session` for an agent session's (`crate::sessions`); none for an answer.
         ("kind", false, PrimitiveType::String),
+        // A session's: the harness it ran in, its arm (`advice`, or `holdout`: advice routed but withheld),
+        // the advice situations served and withheld (comma-joined), the conversation so far while it is open,
+        // when it ended, the judge's verdicts (JSON), and the ACL its transcript episode is kept to.
+        ("harness", false, PrimitiveType::String),
+        ("arm", false, PrimitiveType::String),
+        ("served", false, PrimitiveType::String),
+        ("withheld", false, PrimitiveType::String),
+        ("conversation", false, PrimitiveType::String),
+        ("ended_at", false, PrimitiveType::Timestamptz),
+        ("verdicts", false, PrimitiveType::String),
+        ("acl", false, PrimitiveType::String),
     ])
 }
 
