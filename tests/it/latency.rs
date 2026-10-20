@@ -13,9 +13,10 @@
 //! reach about 1 in 10 of them, so the reads restrict to what they may see (the ACL prefilter).
 //!
 //! Each path is called a few times before it is timed: the first search loads the embedding model and opens
-//! the indexes, which a deployment does once. The budgets are 2.5 to 4 times a CI runner's p95 and still clear of a
-//! laptop's (each says both, in the dev profile), and no tighter than 10 ms p50 and 20 ms p95 for a path that
-//! takes under a millisecond: runner noise passes and a real slowdown doesn't. Under
+//! the indexes, which a deployment does once. Each path's budget is 2.5 to 4 times a CI runner's p95 and still clear
+//! of a laptop's (each says both, in the dev profile), and no tighter than 10 ms p50 and 20 ms p95 for a path that
+//! takes under a millisecond; every budget is then multiplied by [`slack`] (4 by default), since runners vary two
+//! to three times from run to run: runner noise passes, and a read gone several times slower doesn't. Under
 //! nextest's `ci` profile this test runs alone (`.config/nextest.toml`): the rest of the suite running beside it
 //! would be timed too.
 //!
@@ -139,6 +140,21 @@ const REST_AFTER_WRITE: (Duration, Duration) = (ms(100), ms(170));
 /// episode` 16 ms, `/query entities` 15 ms, each against 15) while the local step passed. What this test exists
 /// to catch, a read gone back to the catalog or re-reading every manifest, costs several times its budget.
 const REST_SLACK: f64 = 1.5;
+
+/// Every budget, times this: `MEMSTORE_LATENCY_SLACK`, default 4. CI runners vary two to three times from run to
+/// run on the same commit (`mcp get_entity`'s p50 measured 6.6 ms on one run of main and 13 to 24 ms on others of
+/// the same code, and `mcp search_memory after a write` 29 ms against 113 ms, Oct 2026), so the budgets below are
+/// kept loose enough that a busy runner never fails a change that didn't slow anything. What still fails is a
+/// read gone several times slower: one that goes back to the catalog on every call, or that re-reads every
+/// manifest and grows with each write. `MEMSTORE_LATENCY_SLACK=1` times against the tight budgets each path
+/// documents, to look into a path by hand.
+fn slack() -> f64 {
+    std::env::var("MEMSTORE_LATENCY_SLACK")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&f| f > 0.0)
+        .unwrap_or(4.0)
+}
 
 /// Three words for call `j`.
 fn words(j: usize) -> String {
@@ -710,6 +726,7 @@ async fn each_read_path_answers_within_its_budget() {
                 (true, false) => (path.p50.mul_f64(REST_SLACK), path.p95.mul_f64(REST_SLACK)),
                 (false, _) => (path.p50, path.p95),
             };
+            let (b50, b95) = (b50.mul_f64(slack()), b95.mul_f64(slack()));
             // A path over budget is timed again after a pause, up to TRIES times in all: a moment's contention
             // (under plain `cargo test` the rest of the suite runs beside this test) passes, a slowdown doesn't.
             for t in 1..=TRIES {
