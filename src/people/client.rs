@@ -181,17 +181,40 @@ impl Config {
     }
 }
 
-/// Written readable by the owner only: credentials sit beside the config.
+/// Written readable by the owner only: credentials sit beside the config. Written whole to a file of its own and
+/// renamed into place, so a reader (a hook starting while another renews) never sees half a file, and the file
+/// ends up owner-only even if it was looser before.
 fn write_private(name: &str, text: &str) -> Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(name);
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(&path)?.write_all(text.as_bytes())?;
-    Ok(())
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
+/// Held while a sign-in is renewed: the hooks and `memstore mcp` are separate processes that renew the same
+/// sign-in, and a refresh token used twice (where the provider rotates them) can sign the person out everywhere.
+fn renewal_lock() -> Result<std::fs::File> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let f = opts.open(dir.join("credentials.lock"))?;
+    f.lock()?;
+    Ok(f)
 }
 
 /// One server's sign-in, in `credentials.json`: a person's tokens from the identity provider, or an
@@ -564,6 +587,16 @@ impl Credentials {
         if let Some(k) = &self.api_key {
             return Ok(k.clone());
         }
+        if self.expires_at > now() + 60 {
+            return Ok(self.current());
+        }
+        let _held = renewal_lock()?;
+        // Another process may have renewed while this one waited, or since this one read the file (a
+        // long-lived `memstore mcp`): take its sign-in, renewed or not, so its refresh token is the newest.
+        if let Some(mut disk) = credential_file()?.remove(&self.server) {
+            disk.server = std::mem::take(&mut self.server);
+            *self = disk;
+        }
         if self.expires_at <= now() + 60 {
             let refresh = self
                 .refresh_token
@@ -583,10 +616,14 @@ impl Credentials {
             self.take(&t)?;
             self.save()?;
         }
-        Ok(self
-            .id_token
+        Ok(self.current())
+    }
+
+    /// The ID token (what servers verify), else the access token.
+    fn current(&self) -> String {
+        self.id_token
             .clone()
-            .unwrap_or_else(|| self.access_token.clone()))
+            .unwrap_or_else(|| self.access_token.clone())
     }
 }
 

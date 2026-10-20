@@ -15,25 +15,29 @@ Words that look like secrets are redacted from everything the hooks send: notes,
 
 ## Install
 
-You need the `memstore` binary on your `PATH`, because the hooks run `memstore hook <event>`. You also need a memstore server. On a laptop, run one with goal-blind extraction on (Claude Haiku 5.5 on OpenRouter, the default model):
+You need the `memstore` binary on your `PATH`: the hooks run `memstore hook <event>`, and the plugin's MCP server is `memstore mcp` (stdio). Sign in to your team's server once, then install the plugin:
 
 ```bash
-MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
+memstore join https://memstore.example.com --org acme    # a browser sign-in; the CLI keeps and renews it
 ```
-
-Then add this repository's marketplace and install the plugin from it:
 
 ```text
 /plugin marketplace add A79-ai/ampup-memory
 /plugin install memstore@memstore
 ```
 
-To use a team server instead, set `MEMSTORE_URL`, and set `MEMSTORE_TOKEN` to your API key, in the environment Claude Code starts in.
+That is all: the hooks and the MCP server find the server, org and team in the CLI's context (`memstore use` switches it), sign in as you, and renew the token before it expires. `/memstore:status` says where the memory is, who you are calling as and in which org.
+
+On a laptop with no team server, run one with goal-blind extraction on (Claude Haiku 5.5 on OpenRouter, the default model); with no context, the plugin uses it:
+
+```bash
+MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
+```
 
 | Variable | Default | What it does |
 |---|---|---|
-| `MEMSTORE_URL` | `http://127.0.0.1:8080` | Where the memory is. |
-| `MEMSTORE_TOKEN` | none | A bearer token for a server with token auth. |
+| `MEMSTORE_URL` | the CLI context's server, else `http://127.0.0.1:8080` | Where the memory is. |
+| `MEMSTORE_TOKEN` | the CLI's sign-in to that server | A bearer token to send to `MEMSTORE_URL` instead (an API key, for CI); ignored without `MEMSTORE_URL`. |
 | `MEMSTORE_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |
 | `MEMSTORE_CAPTURE` | on | Set it to `off` to stop sessions being remembered, and to end them without their trace. Advice and recall still work. |
 | `MEMSTORE_RECALL` | first prompt | `every` recalls facts on every prompt. Advice comes on the first prompt only. |
@@ -44,5 +48,5 @@ To use a team server instead, set `MEMSTORE_URL`, and set `MEMSTORE_TOKEN` to yo
 - **A session is a person's.** With token auth, sessions are kept under your own token. A service key can't keep sessions, so with one the server refuses them and the hook says so on stderr. The session is still remembered if the key may write.
 - **Finding the session to rate.** `/memstore:outcome` gets the session id from Claude Code. Run by hand in a terminal (`memstore hook outcome good "why"`), it rates the session the hooks opened last. The hooks keep each session's memstore id in an owner-only directory under your temp directory.
 - **The transcript format can change.** The session's trace and its note come from Claude Code's transcript file, whose format is internal and can change between releases. Lines the hook can't read are skipped, so a change loses detail rather than breaking the session.
-- **Hosts without hooks.** Other MCP clients (Claude Desktop, Cursor and others) can use the same server without the hooks: point them at `$MEMSTORE_URL/mcp`. The [`memstore-advice`](skills/memstore-advice/SKILL.md) skill describes the loop for them: `start_session` first, `get_advice` when a task starts, `end_session` with a condensed transcript and the outcome at the end. Add it as a skill where the host takes skills, or put it in the agent's instructions.
+- **Hosts without hooks.** Other MCP clients (Claude Desktop, Cursor and others) can use the same server without the hooks: run `memstore mcp` (signed in as the CLI is) where the host starts a command, or point it at `<server>/mcp`. The [`memstore-advice`](skills/memstore-advice/SKILL.md) skill describes the loop for them: `start_session` first, `get_advice` when a task starts, `end_session` with a condensed transcript and the outcome at the end. Add it as a skill where the host takes skills, or put it in the agent's instructions.
 - **Codex, Gemini CLI, Cursor and Copilot.** `memstore hooks install --harness <name>` registers the same hooks. Codex and Gemini get the advice at the first prompt; Cursor and Copilot can't add context at a prompt, so they get no advice. All four end their session with its trace when it ends. Their traces hold what was said, without tool calls, because those transcripts are read for text only. You can rate the last session from a terminal with `memstore hook outcome good|bad [why]`.

@@ -19,11 +19,11 @@ use memstore::auth;
 use serde_json::{Value, json};
 use sha2::Digest;
 
-const ADMIN_KEY: &str = "msk_platform_admin_for_auth0_cli_login";
+pub(crate) const ADMIN_KEY: &str = "msk_platform_admin_for_auth0_cli_login";
 /// The console's Auth0 application.
-const CONSOLE_APP: &str = "auth0-console-app";
+pub(crate) const CONSOLE_APP: &str = "auth0-console-app";
 /// The CLI's Auth0 application (native, loopback callback).
-const CLI_APP: &str = "auth0-cli-app";
+pub(crate) const CLI_APP: &str = "auth0-cli-app";
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -34,13 +34,22 @@ fn free_port() -> u16 {
 }
 
 /// The stand-in Auth0: whoever `signs_in` is approves the next sign-in at once, into the Organization the
-/// CLI asked for (`organization=`), if any. Each authorize request's query is kept.
-struct Auth0 {
+/// CLI asked for (`organization=`), if any. Each authorize request's query is kept. ID tokens last
+/// `lifetime` seconds. A refresh token is traded once for a new ID token and a new refresh token (counted in
+/// `refreshes`), as Auth0 rotates them; one used again is refused and counted in `reuses`, where Auth0 would
+/// revoke the whole family.
+pub(crate) struct Auth0 {
     /// Its issuer, with Auth0's trailing slash.
-    issuer: String,
+    pub(crate) issuer: String,
     signs_in: Arc<Mutex<String>>,
     asked: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    pub(crate) lifetime: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) refreshes: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) reuses: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// The refresh tokens not yet traded in.
+type Live = Arc<Mutex<std::collections::HashSet<String>>>;
 
 /// code -> (user, PKCE challenge, Organization)
 type Codes = Arc<Mutex<HashMap<String, (String, String, Option<String>)>>>;
@@ -53,13 +62,17 @@ fn url_pairs(s: &str) -> HashMap<String, String> {
         .collect()
 }
 
-fn id_token(issuer: &str, user: &str, org_id: Option<&str>) -> String {
+pub(crate) fn id_token(issuer: &str, user: &str, org_id: Option<&str>) -> String {
+    id_token_for(issuer, user, org_id, 3600)
+}
+
+fn id_token_for(issuer: &str, user: &str, org_id: Option<&str>, lifetime: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let mut claims = json!({"iss": issuer, "aud": CLI_APP, "sub": format!("auth0|{user}"), "email": user,
-                            "email_verified": true, "iat": now, "exp": now + 3600});
+                            "email_verified": true, "iat": now, "exp": now + lifetime});
     if let Some(o) = org_id {
         claims["org_id"] = json!(o);
     }
@@ -74,7 +87,7 @@ fn id_token(issuer: &str, user: &str, org_id: Option<&str>) -> String {
     .unwrap()
 }
 
-async fn start_auth0() -> Auth0 {
+pub(crate) async fn start_auth0() -> Auth0 {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -83,7 +96,13 @@ async fn start_auth0() -> Auth0 {
     let signs_in = Arc::new(Mutex::new(String::new()));
     let asked: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
     let codes: Codes = Arc::default();
+    let lifetime = Arc::new(std::sync::atomic::AtomicU64::new(3600));
+    let refreshes: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let reuses: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let live: Live = Arc::default();
     let (iss, who, seen) = (issuer.clone(), signs_in.clone(), asked.clone());
+    let (life, refreshed) = (lifetime.clone(), refreshes.clone());
+    let (reused, live) = (reuses.clone(), live.clone());
     tokio::spawn(async move {
         loop {
             let (conn, _) = listener.accept().await.unwrap();
@@ -94,6 +113,8 @@ async fn start_auth0() -> Auth0 {
                 seen.clone(),
                 codes.clone(),
             );
+            let (life, refreshed) = (life.clone(), refreshed.clone());
+            let (reused, live) = (reused.clone(), live.clone());
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(
                     move |req: hyper::Request<hyper::body::Incoming>| {
@@ -104,7 +125,15 @@ async fn start_auth0() -> Auth0 {
                             seen.clone(),
                             codes.clone(),
                         );
+                        let (life, refreshed) = (life.clone(), refreshed.clone());
+                        let (reused, live) = (reused.clone(), live.clone());
                         async move {
+                            let mint = |user: &str, org: &str| {
+                                let t = format!("refresh|{user}|{org}|{}", uuid::Uuid::new_v4());
+                                live.lock().unwrap().insert(t.clone());
+                                t
+                            };
+                            let lifetime = life.load(std::sync::atomic::Ordering::SeqCst);
                             let path = req.uri().path().to_string();
                             let query = url_pairs(req.uri().query().unwrap_or(""));
                             let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -173,9 +202,29 @@ async fn start_auth0() -> Auth0 {
                                     if proof != challenge {
                                         return Ok(refuse("invalid_grant"));
                                     }
+                                    let refresh = mint(&user, org.as_deref().unwrap_or_default());
                                     ok(json!({"access_token": "opaque", "token_type": "Bearer",
-                                              "expires_in": 3600, "refresh_token": format!("refresh-{user}"),
-                                              "id_token": id_token(&iss, &user, org.as_deref())}))
+                                              "expires_in": lifetime, "refresh_token": refresh,
+                                              "id_token": id_token_for(&iss, &user, org.as_deref(), lifetime)}))
+                                }
+                                // A refresh token names who it was issued to and the Organization: a new
+                                // ID token for the same, as Auth0 renews one.
+                                "/oauth/token" if form["grant_type"] == "refresh_token" => {
+                                    let parts: Vec<&str> =
+                                        form["refresh_token"].split('|').collect();
+                                    let ["refresh", user, org, _] = parts[..] else {
+                                        return Ok(refuse("invalid_grant"));
+                                    };
+                                    if !live.lock().unwrap().remove(&form["refresh_token"]) {
+                                        reused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        return Ok(refuse("invalid_grant"));
+                                    }
+                                    refreshed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let next = mint(user, org);
+                                    let org = (!org.is_empty()).then_some(org);
+                                    ok(json!({"access_token": "opaque", "token_type": "Bearer",
+                                              "expires_in": lifetime, "refresh_token": next,
+                                              "id_token": id_token_for(&iss, user, org, lifetime)}))
                                 }
                                 _ => refuse("unsupported"),
                             })
@@ -192,13 +241,16 @@ async fn start_auth0() -> Auth0 {
         issuer,
         signs_in,
         asked,
+        lifetime,
+        refreshes,
+        reuses,
     }
 }
 
 /// `memstore serve` as a process of its own, on a local catalog in `dir`; killed when dropped.
-struct Serve {
+pub(crate) struct Serve {
     child: Child,
-    url: String,
+    pub(crate) url: String,
     log: std::path::PathBuf,
 }
 
@@ -209,7 +261,7 @@ impl Drop for Serve {
     }
 }
 
-async fn serve(dir: &std::path::Path, env: &[(&str, &str)]) -> Serve {
+pub(crate) async fn serve(dir: &std::path::Path, env: &[(&str, &str)]) -> Serve {
     let keys = json!([{"id": "platform", "user": "svc:platform", "admin": true,
                        "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes()))}]);
     let keys_file = dir.join("keys.json");
@@ -259,7 +311,7 @@ async fn serve(dir: &std::path::Path, env: &[(&str, &str)]) -> Serve {
 static CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(reqwest::Client::new);
 
-async fn admin(s: &Serve, req: Value) -> Value {
+pub(crate) async fn admin(s: &Serve, req: Value) -> Value {
     let r = CLIENT
         .post(format!("{}/admin", s.url))
         .bearer_auth(ADMIN_KEY)
@@ -298,18 +350,18 @@ async fn reads(s: &Serve, bearer: &str, org: &str) -> u16 {
 }
 
 /// Someone running the CLI, with a config directory of their own.
-struct Person {
-    home: tempfile::TempDir,
+pub(crate) struct Person {
+    pub(crate) home: tempfile::TempDir,
 }
 
 impl Person {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Person {
             home: tempfile::tempdir().unwrap(),
         }
     }
 
-    fn cmd(&self, args: &[&str]) -> Command {
+    pub(crate) fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
         c.args(args)
             .env("MEMSTORE_CONFIG_DIR", self.home.path())
@@ -319,7 +371,7 @@ impl Person {
     }
 
     /// Run `memstore <args>`: (succeeded, stdout + stderr).
-    async fn run(&self, args: &[&str]) -> (bool, String) {
+    pub(crate) async fn run(&self, args: &[&str]) -> (bool, String) {
         let mut c = self.cmd(args);
         let out = tokio::task::spawn_blocking(move || c.output().unwrap())
             .await
@@ -334,7 +386,7 @@ impl Person {
 
     /// Run a command that signs in through the browser, approving at `auth0` as `email`: its stdout, and
     /// the authorize request the browser made.
-    async fn sign_in(
+    pub(crate) async fn sign_in(
         &self,
         auth0: &Auth0,
         email: &str,

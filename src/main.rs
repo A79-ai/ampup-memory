@@ -199,6 +199,9 @@ enum Cmd {
         #[arg(long)]
         session: Option<String>,
     },
+    /// The server's MCP endpoint over stdio, signed in as the CLI is (`memstore join`): for MCP clients
+    /// that start a command, such as the Claude Code plugin. MEMSTORE_URL and MEMSTORE_TOKEN override
+    Mcp,
     /// Read the episodes an active goal that extracts ("extract": true) reads that it hasn't read yet, and
     /// commit the facts found; with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the
     /// backend (default OpenRouter, Claude Haiku 5.5)
@@ -1124,6 +1127,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::Mcp => return memstore::hook::bridge().await,
         Cmd::People(p) if !memstore::people::cli::needs_catalog(p, direct)? => {
             return memstore::people::cli::run(p, None).await;
         }
@@ -1661,6 +1665,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
         | Cmd::Hook { .. }
+        | Cmd::Mcp
         | Cmd::Hooks { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }

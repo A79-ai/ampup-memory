@@ -17,8 +17,9 @@
 //! - `status`: where the memory is and whether it answers.
 //!
 //! A hook never gets in the session's way: whatever fails is said on stderr and the hook exits 0 with no
-//! output. `MEMSTORE_URL` (default `http://127.0.0.1:8080`) and `MEMSTORE_TOKEN` (a bearer token, for a
-//! server with token auth) say where the memory is, and `MEMSTORE_SCOPE=mine` keeps sessions in the caller's own
+//! output. Where the memory is and who calls it come from the CLI's context and sign-in (`memstore join`),
+//! renewed as needed; `MEMSTORE_URL` and `MEMSTORE_TOKEN` (a bearer token, such as a CI key) override them, and
+//! with neither the memory is `http://127.0.0.1:8080`. `MEMSTORE_SCOPE=mine` keeps sessions in the caller's own
 //! memory rather than their team's; `MEMSTORE_CAPTURE=off` stops sessions being remembered.
 
 use std::io::Read;
@@ -45,25 +46,135 @@ const MAX_ADVICE: usize = 7_500;
 /// Set on the copy of a session-end hook that runs on after the hook itself returned.
 const DETACHED: &str = "MEMSTORE_HOOK_DETACHED";
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `memstore mcp`: the server's MCP endpoint over stdio, for clients that start a command (the Claude Code
+/// plugin's `.mcp.json`, Cursor, Codex). Each JSON-RPC message read is sent to `/mcp` as [`Client::from_env`]
+/// would send it, signed in as the CLI is, and the answer written back on its own line; a notification's
+/// empty answer writes nothing. A request that fails is answered with a JSON-RPC error, so the client sees
+/// why instead of hanging.
+pub async fn bridge() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let client = Client::from_env(Duration::from_secs(120));
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("memstore mcp: not JSON: {e}");
+                continue;
+            }
+        };
+        // A notification (no id) is answered by nothing, whatever the server sends back for it; a batch is
+        // answered when any of it is a request.
+        let has_id = |m: &Value| m.get("id").is_some_and(|id| !id.is_null());
+        let asks = match &msg {
+            Value::Array(batch) => batch.iter().any(has_id),
+            m => has_id(m),
+        };
+        let id = msg.get("id").filter(|id| !id.is_null()).cloned();
+        let answer = match client.send("/mcp", &msg).await {
+            Ok(a) => a.filter(|_| asks),
+            Err(e) => id.map(|id| {
+                json!({"jsonrpc": "2.0", "id": id,
+                       "error": {"code": -32603, "message": format!("{e:#}")}})
+            }),
+        };
+        if let Some(a) = answer {
+            out.write_all(format!("{a}\n").as_bytes()).await?;
+            out.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+/// How requests are signed: a token given (`MEMSTORE_TOKEN`, or none), or the CLI's sign-in to the server
+/// (`memstore join` / `memstore auth login`), renewed before it expires.
+enum Auth {
+    Fixed(Option<String>),
+    SignedIn(Box<tokio::sync::Mutex<crate::people::client::Credentials>>),
+}
+
 /// A memstore server over HTTP.
 pub struct Client {
     url: String,
-    token: Option<String>,
+    auth: Auth,
+    /// The org and team selected (`x-memstore-org`, `x-memstore-team`): the CLI context's, on its server.
+    org: Option<String>,
+    team: Option<String>,
     /// `MEMSTORE_SCOPE` (`mine`: the caller's own memory), sent as `?scope=`.
     scope: Option<String>,
+    /// Where `url` came from, for `status`: MEMSTORE_URL, or which context in which config directory.
+    from: String,
     http: reqwest::Client,
 }
 
 impl Client {
+    /// Where the memory is and how to sign in to it: `MEMSTORE_URL` (with `MEMSTORE_TOKEN`, if set) when set;
+    /// otherwise the CLI's current context (its server, org and team) and its sign-in there, so after
+    /// `memstore join` nothing needs setting and the token never goes stale; otherwise a local server, unsigned.
+    /// A `MEMSTORE_TOKEN` without `MEMSTORE_URL` is ignored: it was meant for some server, not necessarily the
+    /// context's, and is never sent to one it wasn't given with.
     pub fn from_env(timeout: Duration) -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let config = crate::people::client::Config::load().ok();
+        let ctx = config.as_ref().map(|c| c.context());
+        let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
+        let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
+        let url = var("MEMSTORE_URL")
+            .or_else(|| ctx_server.clone())
+            .unwrap_or_else(|| "http://127.0.0.1:8080".into())
+            .trim_end_matches('/')
+            .to_string();
+        // The context's org and team select only on the context's own server.
+        let (org, team) = match ctx_server.as_deref() == Some(url.as_str()) {
+            true => (ctx_get("org"), ctx_get("team")),
+            false => (None, None),
+        };
+        let from = match var("MEMSTORE_URL") {
+            Some(_) => "MEMSTORE_URL".to_string(),
+            None if ctx_server.is_some() => format!(
+                "context {} in {}",
+                config
+                    .as_ref()
+                    .and_then(|c| c.current_name())
+                    .unwrap_or_else(|| "default".into()),
+                crate::people::client::config_dir().display()
+            ),
+            None => "the default (no MEMSTORE_URL, no CLI context)".into(),
+        };
+        let given = var("MEMSTORE_TOKEN");
+        if given.is_some() && var("MEMSTORE_URL").is_none() {
+            eprintln!(
+                "memstore: MEMSTORE_TOKEN is ignored without MEMSTORE_URL; using the CLI's sign-in to {url}"
+            );
+        }
+        let auth = match given.filter(|_| var("MEMSTORE_URL").is_some()) {
+            Some(t) => Auth::Fixed(Some(t)),
+            None => match crate::people::client::Credentials::load_for(&url, org.as_deref()) {
+                Ok(Some(c)) => Auth::SignedIn(Box::new(tokio::sync::Mutex::new(c))),
+                Ok(None) => Auth::Fixed(None),
+                Err(e) => {
+                    eprintln!("memstore: the CLI's sign-in can't be read: {e:#}");
+                    Auth::Fixed(None)
+                }
+            },
+        };
         Client {
-            url: var("MEMSTORE_URL")
-                .unwrap_or_else(|| "http://127.0.0.1:8080".into())
-                .trim_end_matches('/')
-                .to_string(),
-            token: var("MEMSTORE_TOKEN"),
+            url,
+            auth,
+            org,
+            team,
             scope: var("MEMSTORE_SCOPE"),
+            from,
             http: reqwest::Client::builder()
                 .timeout(timeout)
                 .build()
@@ -71,7 +182,35 @@ impl Client {
         }
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+    /// Who this client calls as, for `status`: the signed-in user, a given token, or nobody.
+    async fn caller(&self) -> String {
+        match &self.auth {
+            Auth::Fixed(Some(_)) => "the token in MEMSTORE_TOKEN".into(),
+            Auth::Fixed(None) => "nobody signed in".into(),
+            Auth::SignedIn(c) => {
+                let c = c.lock().await;
+                let left = c.expires_at.saturating_sub(now_secs());
+                match c.api_key.is_some() {
+                    true => format!("{} (API key)", c.user),
+                    false => format!(
+                        "{} (signed in; token renews itself, {}m left on this one)",
+                        c.user,
+                        left / 60
+                    ),
+                }
+            }
+        }
+    }
+
+    async fn bearer(&self) -> Result<Option<String>> {
+        Ok(match &self.auth {
+            Auth::Fixed(t) => t.clone(),
+            Auth::SignedIn(c) => Some(c.lock().await.bearer().await?),
+        })
+    }
+
+    /// POST `body` to `path`: the answer's JSON, or None for an empty answer (a JSON-RPC notification's).
+    async fn send(&self, path: &str, body: &Value) -> Result<Option<Value>> {
         let mut req = self
             .http
             .post(match &self.scope {
@@ -80,8 +219,14 @@ impl Client {
             })
             .header("content-type", "application/json")
             .body(body.to_string());
-        if let Some(t) = &self.token {
+        if let Some(t) = self.bearer().await? {
             req = req.bearer_auth(t);
+        }
+        if let Some(o) = &self.org {
+            req = req.header("x-memstore-org", o);
+        }
+        if let Some(t) = &self.team {
+            req = req.header("x-memstore-team", t);
         }
         let res = req
             .send()
@@ -96,7 +241,18 @@ impl Client {
                 text.chars().take(300).collect::<String>()
             );
         }
-        serde_json::from_str(&text).with_context(|| format!("{}{path} answered no JSON", self.url))
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("{}{path} answered no JSON", self.url))
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(path, body)
+            .await?
+            .with_context(|| format!("{}{path} answered nothing", self.url))
     }
 
     /// An MCP tool's text answer.
@@ -325,7 +481,14 @@ async fn status(client: &Client) -> Result<()> {
         .flatten()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    println!("memstore at {}: up", client.url);
+    println!("memstore at {}: up (from {})", client.url, client.from);
+    println!("calling as {}", client.caller().await);
+    if let Some(o) = &client.org {
+        match &client.team {
+            Some(t) => println!("org {o}, team {t}"),
+            None => println!("org {o}"),
+        }
+    }
     println!("tools: {}", tools.join(", "));
     let capture = std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() != "off";
     println!(
