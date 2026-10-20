@@ -608,12 +608,13 @@ async fn report(client: &Client) -> Result<()> {
             return Ok(());
         }
         println!(
-            "extraction {}{}; goals compile: {}",
-            on(&d["extraction"]),
-            if d["extraction"] == true {
-                ""
-            } else {
-                " (no model: episodes are kept, no facts taken)"
+            "extraction {}; goals compile: {}",
+            match (d["extraction"] == true, d["extract_unclaimed"] == true) {
+                (false, _) => "off (no model: episodes are kept, no facts taken)",
+                (true, true) => "on, for everything remembered",
+                (true, false) =>
+                    "on for goals that extract only: sessions and notes no goal reads aren't (an admin's \
+                     set_settings {extract: true} turns it on)",
             },
             on(&d["compile"])
         );

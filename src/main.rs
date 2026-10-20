@@ -915,7 +915,7 @@ async fn extract(
     store.ensure_scope(&scope).await?;
     let on_main = branch == memstore::MAIN;
     // Goal-blind extraction reads main only (it reconciles with main's facts): on a branch, goals alone.
-    if !(on_main && memstore::extract::goal_blind())
+    if !(on_main && memstore::extract::goal_blind_in(store, &scope).await)
         && memstore::extract::goals::extracting_on(store, &scope, branch)
             .await?
             .is_empty()
@@ -923,7 +923,7 @@ async fn extract(
         eprintln!(
             "{scope} has no active goal on {branch} that extracts (\"extract\": true), so nothing is extracted{}",
             if on_main {
-                " (MEMSTORE_EXTRACT_GOAL_BLIND=1 extracts without one)"
+                " (an org's admins' set_settings {extract: true}, or MEMSTORE_EXTRACT_GOAL_BLIND=1, extracts without one)"
             } else {
                 " (goal-blind extraction reads main only)"
             }

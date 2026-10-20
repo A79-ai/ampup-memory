@@ -41,6 +41,7 @@ mod passages;
 mod rest_catalog;
 mod retention;
 mod security_review;
+mod session_facts;
 mod session_lifecycle;
 mod signed_in_clients;
 mod supersession;

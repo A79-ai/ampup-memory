@@ -1116,9 +1116,18 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     false
 }
 
+/// Whether `scope`'s episodes no goal reads are extracted goal-blind: everywhere with [`goal_blind`], else where
+/// the scope's admins turned it on (`set_settings {extract: true}`).
+pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
+    goal_blind()
+        || crate::people::directory::Directory::load(store)
+            .await
+            .is_ok_and(|d| d.extracts_unclaimed(scope))
+}
+
 /// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
-/// those an active goal that extracts (`extract: true`) reads, with the goal ([`goals`]), then, with
-/// [`goal_blind`], the rest.
+/// those an active goal that extracts (`extract: true`) reads, with the goal ([`goals`]), then, where
+/// [`goal_blind_in`], the rest.
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
     run_on(store, scope, MAIN, ex, limit).await
 }
@@ -1135,7 +1144,7 @@ pub async fn run_on(
     let active = goals::extracting_on(store, scope, branch).await?;
     let mut done = goals::run(store, scope, branch, ex, &active, limit, None).await?;
     let rest = limit.saturating_sub(done.episodes + done.failed);
-    if rest > 0 && goal_blind() && branch == MAIN {
+    if rest > 0 && branch == MAIN && goal_blind_in(store, scope).await {
         done.add(&run_with(store, scope, ex, rest, &active, None).await?);
     }
     Ok(done)
@@ -1165,7 +1174,7 @@ pub async fn dry_run_on(
     let active = goals::extracting_on(store, scope, branch).await?;
     let mut r = goals::run(store, scope, branch, ex, &active, limit, Some(&mut report)).await?;
     let rest = limit.saturating_sub(r.episodes + r.failed);
-    if rest > 0 && goal_blind() && branch == MAIN {
+    if rest > 0 && branch == MAIN && goal_blind_in(store, scope).await {
         r.add(&run_with(store, scope, ex, rest, &active, Some(&mut report)).await?);
     }
     Ok((r, report))

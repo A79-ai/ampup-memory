@@ -6820,6 +6820,8 @@ async fn doctor_report(
         "scope": scope.to_string(),
         "may": may,
         "extraction": set(Extractor::from_env()),
+        // Whether what's remembered with no goal reading it (a Claude Code session, a note) becomes facts.
+        "extract_unclaimed": crate::extract::goal_blind_in(&store, scope).await,
         "compile": dir.as_ref().is_none_or(|d| d.compiles(scope)),
         "advice": {
             "routing": set(Extractor::route_from_env()),

@@ -600,11 +600,17 @@ pub struct Settings {
     /// rewarded (`crate::advice_loop`): model calls over every recorder's traces, so an admin opts in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice: Option<bool>,
+    /// Whether the engine reads every episode of the scope no goal extracts for facts, goal-blind
+    /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no goal
+    /// set up. A model call per episode, so an admin opts in; `MEMSTORE_EXTRACT_GOAL_BLIND=1` turns it on
+    /// everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract: Option<bool>,
 }
 
 impl Settings {
     pub fn is_empty(&self) -> bool {
-        self.compile.is_none() && self.advice.is_none()
+        self.compile.is_none() && self.advice.is_none() && self.extract.is_none()
     }
     /// What `other` sets, over this.
     fn merge(&mut self, other: Settings) {
@@ -613,6 +619,9 @@ impl Settings {
         }
         if other.advice.is_some() {
             self.advice = other.advice;
+        }
+        if other.extract.is_some() {
+            self.extract = other.extract;
         }
     }
 }
@@ -1323,6 +1332,12 @@ impl Directory {
     /// own, a user's) has no admin to set it, so it compiles too.
     pub fn compiles(&self, scope: &crate::Scope) -> bool {
         self.setting(scope, |s| s.compile, true)
+    }
+
+    /// Whether the engine extracts `scope`'s episodes no goal reads, goal-blind (`crate::extract`): its team's
+    /// `extract` setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn extracts_unclaimed(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.extract, false)
     }
 
     /// Whether the engine learns advice in `scope` on its own and judges its unrewarded runs
@@ -2071,7 +2086,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false, \"extract\": true|false}})"
                 );
             }
             let mut e = ev("org.settings").detail(&serde_json::to_string(settings)?);
