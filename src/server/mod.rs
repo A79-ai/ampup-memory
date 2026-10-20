@@ -685,8 +685,15 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(60), Duration::from_secs);
         eprintln!(
-            "compiling goals' skills and AIP graphs with {}{}",
+            "compiling goals' skills and AIP graphs with {}{}{}",
             cx.model(),
+            std::env::var("MEMSTORE_AIP_MODEL")
+                .ok()
+                .filter(|m| !m.trim().is_empty())
+                .map_or(String::new(), |m| format!(
+                    " (AIP graphs with {})",
+                    m.trim()
+                )),
             if cx.batched() {
                 " through OpenRouter's Batch API"
             } else {
