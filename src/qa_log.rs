@@ -159,6 +159,22 @@ async fn checked(
     args: &Value,
     rating: Option<String>,
 ) -> Result<Logged> {
+    let mut l = checked_all(store, scope, who, &[args], None)
+        .await?
+        .remove(0);
+    l.rating = rating;
+    Ok(l)
+}
+
+/// An entry's own fields, checked without reading the store.
+struct Fields<'a> {
+    question: &'a str,
+    answer: Option<&'a str>,
+    cited: BTreeSet<String>,
+    goal: Option<&'a str>,
+}
+
+fn fields(args: &Value) -> Result<Fields<'_>> {
     let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
     let question = args["question"].as_str().unwrap_or_default().trim();
     if question.is_empty() || question.chars().count() > MAX_QUESTION {
@@ -185,47 +201,105 @@ async fn checked(
     if cited.len() > MAX_CITED {
         return Err(refuse(format!("at most {MAX_CITED} cited facts")));
     }
-    // Only facts the caller may read: the log never names one its writer couldn't see. Unknown and unreadable
-    // ids are refused alike, so the answer says nothing about facts the caller can't see.
-    let seen = store.facts_seen(scope, who, &cited).await?;
-    let episodes: BTreeSet<String> = seen
-        .values()
-        .flat_map(|f| f.source_episodes.iter().cloned())
-        .collect();
-    let not_yours: Vec<String> = cited
-        .iter()
-        .filter(|id| !seen.contains_key(*id))
-        .cloned()
-        .collect();
-    if !not_yours.is_empty() {
-        return Err(refuse(format!(
-            "not facts you can read in {scope}: {}",
-            not_yours.join(", ")
-        )));
-    }
     let goal = args["goal"]
         .as_str()
         .map(str::trim)
         .filter(|g| !g.is_empty());
-    if let Some(g) = goal {
-        let session = store.pin(scope, MAIN).await?;
-        if crate::goal::get(&session, store, who, g).await?.is_none() {
-            return Err(refuse(format!("no goal {g} in {scope}")));
+    Ok(Fields {
+        question,
+        answer,
+        cited,
+        goal,
+    })
+}
+
+/// A refusal about the `i`th of a batch's entries, said of it as `<label>[i]: ...`; with no label (one entry, not
+/// a batch), as is.
+pub(crate) fn of_item(label: Option<&str>, i: usize, e: anyhow::Error) -> anyhow::Error {
+    match (label, e.downcast_ref::<Refused>()) {
+        (Some(l), Some(r)) => Refused(format!("{l}[{i}]: {}", r.0)).into(),
+        _ => e,
+    }
+}
+
+/// Entries checked as [`checked`] checks one, all before any is written: one read of the facts they cite, one of
+/// each goal they name. A refusal names the entry it is about ([`of_item`]).
+async fn checked_all(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    entries: &[&Value],
+    label: Option<&str>,
+) -> Result<Vec<Logged>> {
+    let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
+    let fields: Vec<Fields> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, a)| fields(a).map_err(|e| of_item(label, i, e)))
+        .collect::<Result<_>>()?;
+    // Only facts the caller may read: the log never names one its writer couldn't see. Unknown and unreadable
+    // ids are refused alike, so the answer says nothing about facts the caller can't see.
+    let all: BTreeSet<String> = fields
+        .iter()
+        .flat_map(|f| f.cited.iter().cloned())
+        .collect();
+    let seen = if all.is_empty() {
+        Default::default()
+    } else {
+        store.facts_seen(scope, who, &all).await?
+    };
+    for (i, f) in fields.iter().enumerate() {
+        let not_yours: Vec<String> = f
+            .cited
+            .iter()
+            .filter(|id| !seen.contains_key(*id))
+            .cloned()
+            .collect();
+        if !not_yours.is_empty() {
+            return Err(of_item(
+                label,
+                i,
+                refuse(format!(
+                    "not facts you can read in {scope}: {}",
+                    not_yours.join(", ")
+                )),
+            ));
         }
     }
-    let l = Logged {
-        answer_id: uuid::Uuid::new_v4().to_string(),
-        asker: who.user().to_string(),
-        goal: goal.map(String::from),
-        question: question.to_string(),
-        answer: answer.map(String::from),
-        rating,
-        cited: cited.into_iter().collect(),
-        episodes: episodes.into_iter().collect(),
-        asked_at: now_micros(),
-        ..Default::default()
-    };
-    Ok(l)
+    let mut goals: BTreeMap<&str, bool> = BTreeMap::new();
+    for (i, f) in fields.iter().enumerate() {
+        let Some(g) = f.goal else { continue };
+        if !goals.contains_key(g) {
+            let session = store.pin(scope, MAIN).await?;
+            let known = crate::goal::get(&session, store, who, g).await?.is_some();
+            goals.insert(g, known);
+        }
+        if goals.get(g) == Some(&false) {
+            return Err(of_item(label, i, refuse(format!("no goal {g} in {scope}"))));
+        }
+    }
+    Ok(fields
+        .into_iter()
+        .map(|f| {
+            let episodes: BTreeSet<String> = f
+                .cited
+                .iter()
+                .filter_map(|id| seen.get(id))
+                .flat_map(|fact| fact.source_episodes.iter().cloned())
+                .collect();
+            Logged {
+                answer_id: uuid::Uuid::new_v4().to_string(),
+                asker: who.user().to_string(),
+                goal: f.goal.map(String::from),
+                question: f.question.to_string(),
+                answer: f.answer.map(String::from),
+                cited: f.cited.into_iter().collect(),
+                episodes: episodes.into_iter().collect(),
+                asked_at: now_micros(),
+                ..Default::default()
+            }
+        })
+        .collect())
 }
 
 /// Checks an entry as [`log`] would, writing nothing.
@@ -233,24 +307,54 @@ pub async fn check(store: &Store, scope: &Scope, who: &Principal, args: &Value) 
     checked(store, scope, who, args, None).await.map(|_| ())
 }
 
+/// Checks a batch's entries as [`log`] would check each, writing nothing; a refusal names its entry
+/// ([`of_item`]).
+pub async fn check_all(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    entries: &[&Value],
+    label: Option<&str>,
+) -> Result<()> {
+    checked_all(store, scope, who, entries, label)
+        .await
+        .map(|_| ())
+}
+
 /// Refused once `who` has added a day's most rows to the scope's log (answers, runs, sessions and their steps).
 pub(crate) async fn daily_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<()> {
+    entries_cap(store, scope, who, 1).await
+}
+
+/// Refused when `adding` more rows would pass the day's most `who` may add to the scope's log.
+pub(crate) async fn entries_cap(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    adding: usize,
+) -> Result<()> {
     let today = store
         .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
         .await?;
-    if today >= max_per_day() {
-        return Err(Refused(format!(
-            "{} has logged {today} entries in {scope} today, the most a day",
-            who.user()
-        ))
+    let max = max_per_day();
+    if today + adding > max {
+        let who = who.user();
+        return Err(Refused(if adding == 1 {
+            format!("{who} has logged {today} entries in {scope} today, the most a day")
+        } else {
+            format!(
+                "{who} has logged {today} entries in {scope} today: {adding} more would pass the most a day, {max}"
+            )
+        })
         .into());
     }
     Ok(())
 }
 
-/// Refused once `who` has recorded [`max_runs_per_day`] runs in the scope in the last day. Counted from every
-/// row ever written, forgotten and erased runs included: forgetting a run must not free its place.
-pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<()> {
+/// Refused when `adding` more runs would pass the [`max_runs_per_day`] `who` may record in the scope in a day.
+/// Counted from every row ever written, forgotten and erased runs included: forgetting a run must not free its
+/// place.
+pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal, adding: usize) -> Result<()> {
     let since = now_micros() - 86_400_000_000;
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let mut ids = BTreeSet::new();
@@ -270,12 +374,16 @@ pub async fn runs_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<(
             }
         }
     }
-    if ids.len() >= max_runs_per_day() {
-        return Err(Refused(format!(
-            "{} has recorded {} runs in {scope} today, the most a day",
-            who.user(),
-            ids.len()
-        ))
+    let max = max_runs_per_day();
+    if ids.len() + adding > max {
+        let (who, had) = (who.user(), ids.len());
+        return Err(Refused(if adding == 1 {
+            format!("{who} has recorded {had} runs in {scope} today, the most a day")
+        } else {
+            format!(
+                "{who} has recorded {had} runs in {scope} today: {adding} more would pass the most a day, {max}"
+            )
+        })
         .into());
     }
     Ok(())
@@ -290,24 +398,56 @@ fn max_runs_per_day() -> usize {
         .unwrap_or(100)
 }
 
-/// Logs run `id` of `who` (see [`crate::runs`]): the task as the question, the facts it used (checked like an
-/// answer's), and the run's trace episode among its episodes, so forgetting the trace drops the entry too.
-pub async fn log_run(
+/// A run to log ([`log_runs`]).
+pub struct RunEntry<'a> {
+    pub id: &'a str,
+    /// Its entry, as [`log`] takes one: the task as the question, the facts it used as `cited`, its goal, its
+    /// outcome as the answer.
+    pub entry: &'a Value,
+    pub trace_episode: &'a str,
+    /// The reward (-1 to 1, checked by the caller) and its reason, when the run comes with its outcome known.
+    pub reward: Option<(f64, Option<&'a str>)>,
+}
+
+/// Logs runs of `who` (see [`crate::runs`]) in one commit: each its task as the question, the facts it used
+/// (checked like an answer's) and its trace episode last among its episodes, so forgetting the trace drops the
+/// entry too; then, for each run given with a reward, the reward's row, as [`reward`] would add it later (the
+/// newest row is the entry). Runs are asked a microsecond apart in their order, so the log, and advice reading
+/// runs oldest first, keep it. A refusal names its run ([`of_item`]); nothing is written then.
+pub async fn log_runs(
     store: &Store,
     scope: &Scope,
     who: &Principal,
-    id: &str,
-    args: &Value,
-    trace_episode: &str,
+    runs: &[RunEntry<'_>],
+    label: Option<&str>,
 ) -> Result<()> {
-    runs_cap(store, scope, who).await?;
-    let mut l = checked(store, scope, who, args, None).await?;
-    l.answer_id = id.to_string();
-    l.kind = Some("run".into());
-    if !l.episodes.iter().any(|e| e == trace_episode) {
-        l.episodes.push(trace_episode.to_string());
+    runs_cap(store, scope, who, runs.len()).await?;
+    let rewards = runs.iter().filter(|r| r.reward.is_some()).count();
+    if rewards > 0 {
+        entries_cap(store, scope, who, runs.len() + rewards).await?;
     }
-    store.write_qa(scope, who.user(), &l).await
+    let entries: Vec<&Value> = runs.iter().map(|r| r.entry).collect();
+    let checked = checked_all(store, scope, who, &entries, label).await?;
+    let at = now_micros();
+    let (mut rows, mut rewarded) = (Vec::with_capacity(runs.len() + rewards), vec![]);
+    for (i, (r, mut l)) in runs.iter().zip(checked).enumerate() {
+        l.answer_id = r.id.to_string();
+        l.kind = Some("run".into());
+        l.asked_at = at + i as i64;
+        if !l.episodes.iter().any(|e| e == r.trace_episode) {
+            l.episodes.push(r.trace_episode.to_string());
+        }
+        if let Some((reward, reason)) = r.reward {
+            rewarded.push(Logged {
+                reward: Some(reward),
+                reward_reason: reason.map(String::from),
+                ..l.clone()
+            });
+        }
+        rows.push(l);
+    }
+    rows.extend(rewarded);
+    store.write_qa_rows(scope, who.user(), &rows).await
 }
 
 /// Attaches a reward (-1 to 1) and its reason to an answer or run `who` logged; the newest row is the entry.
@@ -319,37 +459,51 @@ pub async fn reward(
     reward: f64,
     reason: Option<&str>,
 ) -> Result<()> {
+    reward_all(store, scope, who, &[(id, reward, reason)], None).await
+}
+
+/// Attaches rewards, as [`reward`] attaches one, in one commit: `(run or session id, reward, reason)` each, in
+/// order (a run rewarded twice keeps the later). A refusal names its item ([`of_item`]); nothing is written then.
+pub async fn reward_all(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    rewards: &[(&str, f64, Option<&str>)],
+    label: Option<&str>,
+) -> Result<()> {
     let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
-    if !(-1.0..=1.0).contains(&reward) {
-        return Err(refuse(format!("reward is from -1 to 1, not {reward}")));
+    for (i, (_, r, _)) in rewards.iter().enumerate() {
+        if !(-1.0..=1.0).contains(r) {
+            return Err(of_item(
+                label,
+                i,
+                refuse(format!("reward is from -1 to 1, not {r}")),
+            ));
+        }
     }
-    let today = store
-        .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
-        .await?;
-    if today >= max_per_day() {
-        return Err(refuse(format!(
-            "{} has logged {today} entries in {scope} today, the most a day",
-            who.user()
-        )));
+    entries_cap(store, scope, who, rewards.len()).await?;
+    let mine: BTreeMap<String, Logged> = list(store, scope, None)
+        .await?
+        .into_iter()
+        .filter(|l| l.asker == who.user() && matches!(l.kind.as_deref(), Some("run" | "session")))
+        .map(|l| (l.answer_id.clone(), l))
+        .collect();
+    let mut rows = Vec::with_capacity(rewards.len());
+    for (i, (id, r, reason)) in rewards.iter().enumerate() {
+        let Some(was) = mine.get(*id) else {
+            return Err(of_item(
+                label,
+                i,
+                refuse(format!("no run or session {id} that you recorded")),
+            ));
+        };
+        rows.push(Logged {
+            reward: Some(*r),
+            reward_reason: reason.map(String::from),
+            ..was.clone()
+        });
     }
-    let Some(was) = list(store, scope, None).await?.into_iter().find(|l| {
-        l.answer_id == id
-            && l.asker == who.user()
-            && matches!(l.kind.as_deref(), Some("run" | "session"))
-    }) else {
-        return Err(refuse(format!("no run or session {id} that you recorded")));
-    };
-    store
-        .write_qa(
-            scope,
-            who.user(),
-            &Logged {
-                reward: Some(reward),
-                reward_reason: reason.map(String::from),
-                ..was
-            },
-        )
-        .await
+    store.write_qa_rows(scope, who.user(), &rows).await
 }
 
 /// What a judgement of a run says (`crate::advice_loop`): its reward, none when the judge couldn't tell, and
@@ -519,44 +673,74 @@ impl Store {
     }
 
     pub(crate) async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {
+        self.write_qa_rows(scope, actor, std::slice::from_ref(l))
+            .await
+    }
+
+    /// Rows in one commit, recorded a microsecond apart in their order, so a later row of an entry (its reward)
+    /// is the newer one.
+    pub(crate) async fn write_qa_rows(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        rows: &[Logged],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
         let id = uuid::Uuid::new_v4().to_string();
         let table = self.write_target(&ns, QA_LOG).await?;
-        let one = |v: String| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
-        let opt = |v: Option<String>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
-        let sp = l.session.as_ref();
-        let list = |f: fn(&SessionPart) -> &Vec<String>| sp.map(|s| f(s).join(","));
+        let at = now_micros();
+        let col = |f: &dyn Fn(&Logged) -> String| -> ArrayRef {
+            Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let opt = |f: &dyn Fn(&Logged) -> Option<String>| -> ArrayRef {
+            Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let sp =
+            |l: &Logged, f: &dyn Fn(&SessionPart) -> Option<String>| l.session.as_ref().and_then(f);
         append(
             &*self.catalog(),
             &table,
             vec![
-                ("commit_id", one(id.clone())),
-                ("answer_id", one(l.answer_id.clone())),
-                ("asker", one(l.asker.clone())),
-                ("goal", opt(l.goal.clone())),
-                ("question", one(l.question.clone())),
-                ("answer", opt(l.answer.clone())),
-                ("rating", opt(l.rating.clone())),
-                ("cited", one(l.cited.join(","))),
-                ("episodes", one(l.episodes.join(","))),
-                ("asked_at", ts([Some(l.asked_at)].into_iter())),
-                ("recorded_at", ts([Some(now_micros())].into_iter())),
+                ("commit_id", col(&|_| id.clone())),
+                ("answer_id", col(&|l| l.answer_id.clone())),
+                ("asker", col(&|l| l.asker.clone())),
+                ("goal", opt(&|l| l.goal.clone())),
+                ("question", col(&|l| l.question.clone())),
+                ("answer", opt(&|l| l.answer.clone())),
+                ("rating", opt(&|l| l.rating.clone())),
+                ("cited", col(&|l| l.cited.join(","))),
+                ("episodes", col(&|l| l.episodes.join(","))),
+                ("asked_at", ts(rows.iter().map(|l| Some(l.asked_at)))),
+                (
+                    "recorded_at",
+                    ts((0..rows.len()).map(|i| Some(at + i as i64))),
+                ),
                 (
                     "reward",
-                    Arc::new(Float64Array::from(vec![l.reward])) as ArrayRef,
+                    Arc::new(Float64Array::from(
+                        rows.iter().map(|l| l.reward).collect::<Vec<_>>(),
+                    )) as ArrayRef,
                 ),
-                ("reward_reason", opt(l.reward_reason.clone())),
-                ("kind", opt(l.kind.clone())),
-                ("harness", opt(sp.and_then(|s| s.harness.clone()))),
-                ("arm", opt(sp.map(|s| s.arm.clone()))),
-                ("served", opt(list(|s| &s.served))),
-                ("withheld", opt(list(|s| &s.withheld))),
-                ("conversation", opt(sp.and_then(|s| s.conversation.clone()))),
-                ("ended_at", ts([sp.and_then(|s| s.ended_at)].into_iter())),
-                ("verdicts", opt(sp.and_then(|s| s.verdicts.clone()))),
-                ("acl", opt(list(|s| &s.acl))),
-                ("ended_by", opt(sp.and_then(|s| s.ended_by.clone()))),
+                ("reward_reason", opt(&|l| l.reward_reason.clone())),
+                ("kind", opt(&|l| l.kind.clone())),
+                ("harness", opt(&|l| sp(l, &|s| s.harness.clone()))),
+                ("arm", opt(&|l| sp(l, &|s| Some(s.arm.clone())))),
+                ("served", opt(&|l| sp(l, &|s| Some(s.served.join(","))))),
+                ("withheld", opt(&|l| sp(l, &|s| Some(s.withheld.join(","))))),
+                ("conversation", opt(&|l| sp(l, &|s| s.conversation.clone()))),
+                (
+                    "ended_at",
+                    ts(rows
+                        .iter()
+                        .map(|l| l.session.as_ref().and_then(|s| s.ended_at))),
+                ),
+                ("verdicts", opt(&|l| sp(l, &|s| s.verdicts.clone()))),
+                ("acl", opt(&|l| sp(l, &|s| Some(s.acl.join(","))))),
+                ("ended_by", opt(&|l| sp(l, &|s| s.ended_by.clone()))),
             ],
             OnConflict::Recommit,
         )

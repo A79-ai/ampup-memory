@@ -250,6 +250,9 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Runs for advice to learn from: `runs load` records a file of them, scored or not, in one batch
+    #[command(subcommand)]
+    Runs(RunsCmd),
     /// The answer log: what agents asked this memory and the facts their answers cited (`log_answer`), newest
     /// first, as JSON lines
     QaLog {
@@ -548,6 +551,29 @@ enum IndexCmd {
 }
 
 #[derive(Clone, Subcommand)]
+enum RunsCmd {
+    /// Record runs from a JSON-lines file, one `{task, trace, used?, goal?, outcome?, advice?, reward?, reason?}` a
+    /// line (the items `POST /runs {runs: [...]}` takes), as one batch: every line is checked before any is
+    /// written, then the traces go in one commit and the answer-log entries, with their rewards, in another.
+    /// Prints the run ids in the file's order. The way to load historical runs whose outcomes are known
+    Load {
+        scope: String,
+        file: PathBuf,
+        /// The person the runs are, `user` (or `user:group,...`, the groups the facts they used are read as):
+        /// their traces are readable by them alone. Needed unless --local, whose runs are by default its one
+        /// caller's, as `serve --local` records them
+        #[arg(long = "as", value_name = "USER")]
+        as_user: Option<String>,
+        /// With --local and no --as: the groups `serve --local` was given (default `local`)
+        #[arg(long, value_delimiter = ',')]
+        groups: Vec<String>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
 enum GoalCmd {
     /// Check a goal file without a catalog: against a schema (a built-in name or a JSON file), or an
     /// untyped scope; prints what its slice adds and the schema its writer would extract with
@@ -809,6 +835,81 @@ async fn advice(store: &Store, scope: &str, acl: &[String], min_wrong: usize) ->
     Ok(())
 }
 
+/// `memstore runs load`: the file as one batch ([`memstore::runs::load`]); a refused line is named by its number.
+async fn runs(store: &Store, cmd: RunsCmd) -> Result<()> {
+    let RunsCmd::Load {
+        scope,
+        file,
+        as_user,
+        groups,
+        local,
+    } = cmd;
+    let person = match (&as_user, &local) {
+        (Some(u), _) => Some(principal(u)),
+        (None, Some(_)) => None,
+        (None, None) => anyhow::bail!(
+            "runs are a person's: name whose with --as <user> (only a --local store has a caller of its own)"
+        ),
+    };
+    let groups = if groups.is_empty() {
+        vec!["local".to_string()]
+    } else {
+        groups
+    };
+    let text =
+        std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    let (mut items, mut lines) = (vec![], vec![]);
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| anyhow::anyhow!("{} line {}: not JSON: {e}", file.display(), n + 1))?;
+        anyhow::ensure!(
+            v.is_object(),
+            "{} line {}: a run is a JSON object",
+            file.display(),
+            n + 1
+        );
+        items.push(v);
+        lines.push(n + 1);
+    }
+    anyhow::ensure!(!items.is_empty(), "{}: no runs", file.display());
+    let t = std::time::Instant::now();
+    let rewarded = items.iter().filter(|v| !v["reward"].is_null()).count();
+    let ids = memstore::runs::load(
+        store,
+        &Scope::parse(&scope)?,
+        person.as_ref(),
+        &groups,
+        &items,
+    )
+    .await
+    .map_err(|e| match e.downcast_ref::<memstore::runs::Refused>() {
+        Some(r) => {
+            let at =
+                r.0.strip_prefix("runs[")
+                    .and_then(|rest| rest.split_once(']'))
+                    .and_then(|(i, _)| i.parse::<usize>().ok())
+                    .and_then(|i| lines.get(i));
+            match at {
+                Some(n) => anyhow::anyhow!("{} line {n}: {}", file.display(), r.reason()),
+                None => anyhow::anyhow!("{r}"),
+            }
+        }
+        None => e,
+    })?;
+    for id in &ids {
+        println!("{id}");
+    }
+    eprintln!(
+        "recorded {} runs ({rewarded} with rewards) in {scope} in {:.1}s",
+        ids.len(),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 async fn qa_log(store: &Store, scope: &str, goal: Option<&str>) -> Result<()> {
     for l in memstore::qa_log::list(store, &Scope::parse(scope)?, goal).await? {
         println!("{}", serde_json::to_string(&l)?);
@@ -1049,6 +1150,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return advice(&store, scope, acl, *min_wrong).await;
+        }
+        Cmd::Runs(
+            r @ RunsCmd::Load {
+                local: Some(dir), ..
+            },
+        ) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return runs(&store, r.clone()).await;
         }
         Cmd::QaLog {
             scope,
@@ -1493,6 +1602,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::QaLog { scope, goal, .. } => qa_log(&store, &scope, goal.as_deref()).await?,
+        Cmd::Runs(r) => runs(&store, r).await?,
         Cmd::Advice {
             scope,
             acl,

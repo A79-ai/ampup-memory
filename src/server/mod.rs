@@ -36,6 +36,8 @@ const SNIPPET_EPISODES: usize = 8;
 const MAX_BODY: usize = 1 << 20;
 /// `/ingest` carries record bodies, so it takes more per request than the query routes.
 const MAX_INGEST_BODY: usize = 8 << 20;
+/// `/runs` carries a batch of runs' traces (up to [`crate::runs::MAX_BATCH`]), so it takes more still.
+const MAX_RUNS_BODY: usize = 16 << 20;
 /// Most episodes one `/ingest` request commits; a connector splits larger batches.
 const MAX_INGEST_EPISODES: usize = 500;
 const MAX_ROWS: usize = 100;
@@ -43,7 +45,7 @@ const MAX_ROWS: usize = 100;
 const MAX_K: usize = 500;
 const MAX_DEPTH: usize = 2000;
 /// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
-const SERVICE_PRINCIPAL: &str = "service caller";
+pub(crate) const SERVICE_PRINCIPAL: &str = "service caller";
 
 struct State {
     /// See [`Options::loopback_only`].
@@ -2846,7 +2848,7 @@ async fn handle(
     if runs_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {task, trace, used, goal?, outcome?} to /runs, {run_id, reward, reason?} to /runs/reward"}),
+            json!({"error": "POST {task, trace, used, goal?, outcome?} (or {runs: [...]}) to /runs, {run_id, reward, reason?} (or {rewards: [...]}) to /runs/reward"}),
         ));
     }
     let sessions_route = !internal && (path == "/sessions" || path == "/sessions/end");
@@ -2936,7 +2938,13 @@ async fn handle(
         .unwrap_or("-")
         .to_string();
     let (source, caller_token, via_iap) = state.pick(req.headers());
-    let max_body = if ingest { MAX_INGEST_BODY } else { MAX_BODY };
+    let max_body = if ingest {
+        MAX_INGEST_BODY
+    } else if runs_route {
+        MAX_RUNS_BODY
+    } else {
+        MAX_BODY
+    };
     if req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
@@ -3845,18 +3853,32 @@ async fn handle(
         }
         let store = state.store.read().unwrap().clone();
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let done = match path.as_str() {
-            "/runs/reward" => crate::runs::reward(&store, &scope, &who, &args).await,
-            _ => record_run(&state, &store, &scope, &who, &via, &args).await,
+        // A batch (`{runs: [...]}`, `{rewards: [...]}`) answers with every id, in order; one, with its id.
+        let ids = |r: Result<Vec<String>>| r.map(|ids| json!({"run_ids": ids}));
+        let one = |r: Result<String>| r.map(|id| json!({"run_id": id}));
+        let done = match (path.as_str(), &args["runs"], &args["rewards"]) {
+            ("/runs/reward", _, Value::Null) => {
+                one(crate::runs::reward(&store, &scope, &who, &args).await)
+            }
+            ("/runs/reward", _, batch) => match batch_of(batch, "rewards") {
+                Ok(b) => ids(crate::runs::reward_many(&store, &scope, &who, b).await),
+                Err(e) => Err(e),
+            },
+            (_, Value::Null, _) => one(record_run(&state, &store, &scope, &who, &via, &args).await),
+            (_, batch, _) => match batch_of(batch, "runs") {
+                Ok(b) => ids(record_runs(&state, &store, &scope, &who, &via, b).await),
+                Err(e) => Err(e),
+            },
         };
         return Ok(match done {
-            Ok(id) => reply(StatusCode::OK, json!({"run_id": id})),
+            Ok(v) => reply(StatusCode::OK, v),
             Err(e) => match e.downcast_ref::<crate::runs::Refused>() {
-                Some(r) if r.0.contains("is a key") => {
+                Some(r) if r.0.starts_with("a run is a person's:") => {
                     reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
                 }
                 Some(r)
-                    if r.0.starts_with("no run") || r.0.starts_with("not facts you can read") =>
+                    if r.reason().starts_with("no run")
+                        || r.reason().starts_with("not facts you can read") =>
                 {
                     reply(StatusCode::NOT_FOUND, json!({"error": r.to_string()}))
                 }
@@ -7150,6 +7172,40 @@ async fn record_run(
         args,
     )
     .await
+}
+
+/// `POST /runs {runs: [...]}`: a batch of runs, each as [`record_run`] records one, with its reward if given.
+async fn record_runs(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    runs: &[Value],
+) -> Result<Vec<String>> {
+    let acl = own_acl(state, who, via, "run")?;
+    crate::runs::record_many(
+        store,
+        scope,
+        who,
+        via.person || state.fixed(),
+        &acl,
+        &provenance(who, ""),
+        runs,
+    )
+    .await
+}
+
+/// A batch's items: a list of 1 to [`crate::runs::MAX_BATCH`].
+fn batch_of<'a>(v: &'a Value, what: &str) -> Result<&'a [Value]> {
+    match v.as_array() {
+        Some(a) if !a.is_empty() && a.len() <= crate::runs::MAX_BATCH => Ok(a),
+        _ => Err(crate::runs::Refused(format!(
+            "{what} is a list of 1 to {} items; send more in several requests",
+            crate::runs::MAX_BATCH
+        ))
+        .into()),
+    }
 }
 
 fn runs_error(e: anyhow::Error) -> anyhow::Error {

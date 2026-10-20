@@ -11,6 +11,16 @@
 //! `reward_run {run_id, reward, reason?}` (`POST /runs/reward`) attaches the outcome later, from -1 to 1: only
 //! the person who recorded the run may. Only a person records runs: a service key has no ACL id of its own, so
 //! its trace couldn't be kept to itself.
+//!
+//! **Many at once.** Loading runs whose outcomes are already known (historical or practice runs, for advice to
+//! learn from) is a batch: `POST /runs {runs: [{task, trace, used?, goal?, outcome?, advice?, reward?, reason?},
+//! ...]}` ([`record_many`]), or `memstore runs load` from a JSON-lines file of the same items. Every run is checked
+//! as one alone would be, all before anything is written, and one refused refuses the batch, named by its index
+//! (`runs[3]: ...`). Then all the traces go in one commit, and all the log entries, with the rewards given
+//! inline, in another: a scored run needs no second call, and 400 runs cost two commits, not 800. The day's caps
+//! count the whole batch. `POST /runs/reward {rewards: [{run_id, reward, reason?}, ...]}` ([`reward_many`])
+//! rewards runs recorded earlier, in one commit. One request takes at most [`MAX_BATCH`] runs or rewards; MCP
+//! `record_run` records one, as an agent finishes it, on the same path.
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -23,6 +33,9 @@ const MAX_TRACE: usize = 20_000;
 const MAX_REASON: usize = 500;
 /// Longest advice key kept, in characters: a situation key is a category and a situation, a few words each.
 const MAX_ADVICE: usize = 200;
+/// Most runs one `POST /runs` records, and rewards one `POST /runs/reward` attaches: a batch is checked whole in
+/// memory before it's written. `memstore runs load` isn't a request, and loads a whole file as one batch.
+pub const MAX_BATCH: usize = 1_000;
 
 /// A caller's mistake, said back to them as is.
 #[derive(Debug)]
@@ -36,8 +49,30 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+impl Refused {
+    /// What was refused, without the batch item it names (`runs[3]: `), if any.
+    pub fn reason(&self) -> &str {
+        ["runs[", "rewards["]
+            .iter()
+            .find_map(|l| {
+                let (i, rest) = self.0.strip_prefix(l)?.split_once("]: ")?;
+                i.bytes().all(|b| b.is_ascii_digit()).then_some(rest)
+            })
+            .unwrap_or(&self.0)
+    }
+}
+
 fn refuse(m: String) -> anyhow::Error {
     Refused(m).into()
+}
+
+/// A refusal about the `i`th item of a batch, said of it as `<label>[i]: ...`; with no label (one item, not a
+/// batch), as is.
+fn of_item(label: Option<&str>, i: usize, e: anyhow::Error) -> anyhow::Error {
+    match (label, e.downcast_ref::<Refused>()) {
+        (Some(l), Some(r)) => refuse(format!("{l}[{i}]: {}", r.0)),
+        _ => e,
+    }
 }
 
 /// The answer log's refusals as this module's.
@@ -59,62 +94,219 @@ pub async fn record(
     signed: &str,
     args: &Value,
 ) -> Result<String> {
-    if !person {
-        return Err(refuse(format!(
-            "a run is a person's: {} is a key",
-            who.user()
-        )));
+    let rec = Recorder {
+        who,
+        person,
+        acl,
+        signed,
+    };
+    Ok(rec
+        .write(store, scope, std::slice::from_ref(args), None)
+        .await?
+        .remove(0))
+}
+
+/// Records a batch of runs, each as [`record`] records one and each with its reward if it comes with one
+/// (`reward` -1 to 1, `reason`): all checked before anything is written, then the traces in one commit and the
+/// log entries and rewards in another. Returns the run ids, in order. A refusal names its run (`runs[i]: ...`).
+pub async fn record_many(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    person: bool,
+    acl: &[String],
+    signed: &str,
+    runs: &[Value],
+) -> Result<Vec<String>> {
+    if runs.is_empty() {
+        return Err(refuse("runs is a list of at least one run".into()));
     }
-    let task = args["task"].as_str().unwrap_or_default().trim();
-    let trace = args["trace"].as_str().unwrap_or_default().trim();
-    if task.is_empty() || trace.is_empty() {
-        return Err(refuse("task and trace are required".into()));
+    let rec = Recorder {
+        who,
+        person,
+        acl,
+        signed,
+    };
+    rec.write(store, scope, runs, Some("runs")).await
+}
+
+/// Records a batch of runs from outside a request (`memstore runs load`), as a server would record them for their
+/// person: `person` by their id, their traces readable by `user:<id>` alone; or, with none, the one caller of
+/// `serve --local`, reading as `groups`, their traces readable by those groups, as that server keeps its runs.
+pub async fn load(
+    store: &Store,
+    scope: &Scope,
+    person: Option<&Principal>,
+    groups: &[String],
+    runs: &[Value],
+) -> Result<Vec<String>> {
+    let local;
+    let (who, acl) = match person {
+        Some(p) if crate::auth::is_acl_id(p.user()) => (p, vec![format!("user:{}", p.user())]),
+        Some(p) => {
+            return Err(refuse(format!(
+                "{} can't be named in an ACL, so its runs couldn't be kept to it",
+                p.user()
+            )));
+        }
+        None if groups.is_empty() => {
+            return Err(refuse(
+                "the local caller's runs are kept to its groups: name at least one".into(),
+            ));
+        }
+        None => {
+            let gs: Vec<&str> = groups.iter().map(String::as_str).collect();
+            local = Principal::new(crate::server::SERVICE_PRINCIPAL, &gs);
+            (
+                &local,
+                groups.iter().map(|g| format!("group:{g}")).collect(),
+            )
+        }
+    };
+    let signed = format!("{}:{}:", crate::server::REMEMBER_SOURCE, who.user());
+    // A store no server has opened yet (a fresh `--local` directory) gets its tables, as `serve` would make them.
+    store.ensure_scope(scope).await?;
+    record_many(store, scope, who, true, &acl, &signed, runs).await
+}
+
+/// Who records: the caller, whether they are a person, the ACL keeping their traces to them, and how the traces
+/// are signed.
+struct Recorder<'a> {
+    who: &'a Principal,
+    person: bool,
+    acl: &'a [String],
+    signed: &'a str,
+}
+
+/// A run checked and ready to write.
+struct Checked {
+    id: String,
+    /// Its answer-log entry, as `qa_log` checks one.
+    entry: Value,
+    episode: Episode,
+    reward: Option<(f64, Option<String>)>,
+}
+
+impl Recorder<'_> {
+    /// `label` names a batch's runs in its refusals; a run alone has none, and no reward.
+    async fn write(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        runs: &[Value],
+        label: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let who = self.who;
+        if !self.person {
+            return Err(refuse(format!(
+                "a run is a person's: {} is a key",
+                who.user()
+            )));
+        }
+        let runs: Vec<Checked> = runs
+            .iter()
+            .enumerate()
+            .map(|(i, args)| {
+                self.checked(args, label.is_some())
+                    .map_err(|e| of_item(label, i, e))
+            })
+            .collect::<Result<_>>()?;
+        // What they used must be facts the caller may read: checked before anything is written.
+        let entries: Vec<&Value> = runs.iter().map(|r| &r.entry).collect();
+        crate::qa_log::check_all(store, scope, who, &entries, label)
+            .await
+            .map_err(relay)?;
+        // The day's caps before anything is written: a refused batch leaves no trace behind. Rewards given with
+        // runs count as `reward_run`'s do, after the runs' own entries.
+        crate::qa_log::runs_cap(store, scope, who, runs.len())
+            .await
+            .map_err(relay)?;
+        let rewards = runs.iter().filter(|r| r.reward.is_some()).count();
+        if rewards > 0 {
+            crate::qa_log::entries_cap(store, scope, who, runs.len() + rewards)
+                .await
+                .map_err(relay)?;
+        }
+        // The traces first, then the log entries naming them: a trace forgotten takes its entry with it, and
+        // traces that couldn't be written (a cap) leave no entry behind.
+        let episodes: Vec<Episode> = runs.iter().map(|r| r.episode.clone()).collect();
+        store.commit(scope, who.user(), &episodes, &[]).await?;
+        let logged: Vec<crate::qa_log::RunEntry> = runs
+            .iter()
+            .map(|r| crate::qa_log::RunEntry {
+                id: &r.id,
+                entry: &r.entry,
+                trace_episode: &r.episode.episode_id,
+                reward: r
+                    .reward
+                    .as_ref()
+                    .map(|(reward, reason)| (*reward, reason.as_deref())),
+            })
+            .collect();
+        crate::qa_log::log_runs(store, scope, who, &logged, label)
+            .await
+            .map_err(relay)?;
+        Ok(runs.into_iter().map(|r| r.id).collect())
     }
-    if trace.chars().count() > MAX_TRACE {
-        return Err(refuse(format!("trace is at most {MAX_TRACE} characters")));
+
+    /// A run's own fields checked, and its trace episode made; `rewarded`: it may come with its reward.
+    fn checked(&self, args: &Value, rewarded: bool) -> Result<Checked> {
+        let task = args["task"].as_str().unwrap_or_default().trim();
+        let trace = args["trace"].as_str().unwrap_or_default().trim();
+        if task.is_empty() || trace.is_empty() {
+            return Err(refuse("task and trace are required".into()));
+        }
+        if trace.chars().count() > MAX_TRACE {
+            return Err(refuse(format!("trace is at most {MAX_TRACE} characters")));
+        }
+        let outcome = args["outcome"]
+            .as_str()
+            .map(str::trim)
+            .filter(|o| !o.is_empty());
+        let advice = advice_key(&args["advice"])?;
+        let reward = if rewarded {
+            match (&args["reward"], &args["reason"]) {
+                (Value::Null, Value::Null) => None,
+                (Value::Null, _) => {
+                    return Err(refuse(
+                        "a reason goes with a reward: give reward too".into(),
+                    ));
+                }
+                (r, reason) => Some(reward_of(r, reason)?),
+            }
+        } else {
+            None
+        };
+        let entry = json!({"question": task, "cited": args["used"], "goal": args["goal"], "answer": outcome});
+        let id = uuid::Uuid::new_v4().to_string();
+        let used: Vec<&str> = args["used"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        // The advice line sits before `Trace:`, which the advice learner splits the body on.
+        let advice = advice.map_or(String::new(), |a| format!("Advice: {a}\n\n"));
+        let mut body = format!("Run {id}\n\nTask: {task}\n\n{advice}Trace:\n{trace}\n");
+        if !used.is_empty() {
+            body.push_str(&format!("\nUsed facts: {}\n", used.join(", ")));
+        }
+        if let Some(o) = outcome {
+            body.push_str(&format!("\nOutcome: {o}\n"));
+        }
+        let entries: Vec<&str> = self.acl.iter().map(String::as_str).collect();
+        let episode = Episode::sourced(
+            &format!("{}run:{id}", self.signed),
+            body.as_bytes(),
+            &entries,
+        );
+        Ok(Checked {
+            id,
+            entry,
+            episode,
+            reward,
+        })
     }
-    let outcome = args["outcome"]
-        .as_str()
-        .map(str::trim)
-        .filter(|o| !o.is_empty());
-    let advice = advice_key(&args["advice"])?;
-    // What it used must be facts the caller may read: checked before anything is written.
-    let entry =
-        json!({"question": task, "cited": args["used"], "goal": args["goal"], "answer": outcome});
-    crate::qa_log::check(store, scope, who, &entry)
-        .await
-        .map_err(relay)?;
-    // The day's cap before anything is written: a refused run leaves no trace behind.
-    crate::qa_log::runs_cap(store, scope, who)
-        .await
-        .map_err(relay)?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let used: Vec<&str> = args["used"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    // The advice line sits before `Trace:`, which the advice learner splits the body on.
-    let advice = advice.map_or(String::new(), |a| format!("Advice: {a}\n\n"));
-    let mut body = format!("Run {id}\n\nTask: {task}\n\n{advice}Trace:\n{trace}\n");
-    if !used.is_empty() {
-        body.push_str(&format!("\nUsed facts: {}\n", used.join(", ")));
-    }
-    if let Some(o) = outcome {
-        body.push_str(&format!("\nOutcome: {o}\n"));
-    }
-    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
-    let ep = Episode::sourced(&format!("{signed}run:{id}"), body.as_bytes(), &entries);
-    // The trace first, then the log entry naming it: a trace forgotten takes its entry with it, and a trace
-    // that couldn't be written (a cap) leaves no entry behind.
-    store
-        .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
-        .await?;
-    crate::qa_log::log_run(store, scope, who, &id, &entry, &ep.episode_id)
-        .await
-        .map_err(relay)?;
-    Ok(id)
 }
 
 /// The situation key `get_advice` named, as `record_run` is given it: one line of at most [`MAX_ADVICE`]
@@ -140,24 +332,73 @@ fn advice_key(v: &Value) -> Result<Option<String>> {
     Ok((!key.is_empty()).then(|| key.to_string()))
 }
 
-/// Rewards a run the caller recorded.
-pub async fn reward(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<String> {
+/// A reward and its reason, as `reward_run` takes them: a number from -1 to 1, and at most [`MAX_REASON`]
+/// characters of reason (none when absent or empty).
+fn reward_of(reward: &Value, reason: &Value) -> Result<(f64, Option<String>)> {
+    let Some(r) = reward.as_f64() else {
+        return Err(refuse("reward is a number from -1 to 1".into()));
+    };
+    let reason = reason.as_str().map(str::trim).filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| r.chars().count() > MAX_REASON) {
+        return Err(refuse(format!("reason is at most {MAX_REASON} characters")));
+    }
+    if !(-1.0..=1.0).contains(&r) {
+        return Err(refuse(format!("reward is from -1 to 1, not {r}")));
+    }
+    Ok((r, reason.map(String::from)))
+}
+
+/// A `reward_run` item: the run's id, its reward and reason.
+fn reward_item(args: &Value) -> Result<(String, f64, Option<String>)> {
     let id = args["run_id"].as_str().unwrap_or_default().trim();
     if id.is_empty() {
         return Err(refuse("run_id is required".into()));
     }
-    let Some(r) = args["reward"].as_f64() else {
-        return Err(refuse("reward is a number from -1 to 1".into()));
-    };
-    let reason = args["reason"]
-        .as_str()
-        .map(str::trim)
-        .filter(|r| !r.is_empty());
-    if reason.is_some_and(|r| r.chars().count() > MAX_REASON) {
-        return Err(refuse(format!("reason is at most {MAX_REASON} characters")));
+    let (r, reason) = reward_of(&args["reward"], &args["reason"])?;
+    Ok((id.to_string(), r, reason))
+}
+
+/// Rewards a run the caller recorded.
+pub async fn reward(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<String> {
+    Ok(
+        reward_items(store, scope, who, std::slice::from_ref(args), None)
+            .await?
+            .remove(0),
+    )
+}
+
+/// Rewards runs the caller recorded, as [`reward`] rewards one, in one commit. Returns their ids, in order. A
+/// refusal names its item (`rewards[i]: ...`); nothing is written then.
+pub async fn reward_many(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    rewards: &[Value],
+) -> Result<Vec<String>> {
+    if rewards.is_empty() {
+        return Err(refuse("rewards is a list of at least one reward".into()));
     }
-    crate::qa_log::reward(store, scope, who, id, r, reason)
+    reward_items(store, scope, who, rewards, Some("rewards")).await
+}
+
+async fn reward_items(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    items: &[Value],
+    label: Option<&str>,
+) -> Result<Vec<String>> {
+    let items: Vec<(String, f64, Option<String>)> = items
+        .iter()
+        .enumerate()
+        .map(|(i, a)| reward_item(a).map_err(|e| of_item(label, i, e)))
+        .collect::<Result<_>>()?;
+    let rewards: Vec<(&str, f64, Option<&str>)> = items
+        .iter()
+        .map(|(id, r, reason)| (id.as_str(), *r, reason.as_deref()))
+        .collect();
+    crate::qa_log::reward_all(store, scope, who, &rewards, label)
         .await
         .map_err(relay)?;
-    Ok(id.to_string())
+    Ok(items.into_iter().map(|(id, ..)| id).collect())
 }
