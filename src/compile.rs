@@ -69,8 +69,12 @@ fn env_count(var: &str, default: usize) -> usize {
 const MAX_SOURCE: usize = 12_000;
 /// Existing skills shown in full with a batch (the closest to its text); the rest by title only.
 const CONTEXT_SKILLS: usize = 8;
-/// AIP compiles in flight at once.
-const PARALLEL: usize = 4;
+/// AIP compiles in flight at once: `MEMSTORE_COMPILE_PARALLEL` (default 4). Each changed skill's graph is its own
+/// call, so a round that changes many skills (a large corpus, big batches) waits on them; more in flight finishes
+/// sooner, up to the API's rate limit.
+fn parallel() -> usize {
+    env_count("MEMSTORE_COMPILE_PARALLEL", 4)
+}
 
 const C2S_PROMPT: &str = "You maintain a skill library for one goal of an organization's memory. A skill is \
 what a future agent should do in one situation the goal meets.
@@ -766,7 +770,7 @@ async fn compile_batch(
     let graphs: Vec<(String, Result<Option<Aip>>, Vec<String>)> =
         futures::stream::iter(written.iter().cloned())
             .map(|(slug, text, srcs)| async move { (slug, cx.aip(&text).await, srcs) })
-            .buffer_unordered(cx.parallel(PARALLEL))
+            .buffer_unordered(cx.parallel(parallel()))
             .collect()
             .await;
     let mut aip_n = 0;
