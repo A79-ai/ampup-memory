@@ -62,13 +62,13 @@ fn max_per_day() -> usize {
 }
 
 /// The share of new sessions in the holdout arm: `MEMSTORE_ADVICE_HOLDOUT`, 0 to 1, default 0.
-fn holdout_share() -> f64 {
+pub fn holdout_share() -> f64 {
     share("MEMSTORE_ADVICE_HOLDOUT", 0.0)
 }
 
 /// The share of new sessions in the trial arm, served candidate notes too: `MEMSTORE_ADVICE_TRIAL`, 0 to 1,
 /// default 0.2. With the holdout, at most every session.
-fn trial_share() -> f64 {
+pub fn trial_share() -> f64 {
     share("MEMSTORE_ADVICE_TRIAL", 0.2).min(1.0 - holdout_share())
 }
 

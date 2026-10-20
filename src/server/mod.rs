@@ -2787,6 +2787,7 @@ async fn handle(
     let closure = !internal && path == "/closure";
     let acl_feed = !internal && path == "/acl";
     let me = !internal && path == "/me";
+    let doctor = !internal && path == "/doctor";
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
     let installations = !internal && path == "/installations";
@@ -2905,6 +2906,7 @@ async fn handle(
         && !closure
         && !acl_feed
         && !me
+        && !doctor
         && !admin
         && !team_csv
         && !installations
@@ -3302,6 +3304,21 @@ async fn handle(
             ));
         }
     };
+    if doctor {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        return Ok(match doctor_report(&state, &who, &via, &scope).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                eprintln!("doctor failed: {e:#}");
+                reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "doctor failed"}),
+                )
+            }
+        });
+    }
     if goals_write {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
@@ -6758,6 +6775,62 @@ async fn skills_text(
     } else {
         out.join("\n")
     })
+}
+
+/// `GET /doctor`: how the caller's memory in `scope` runs, for `memstore doctor` and `/memstore:status`: what
+/// they may do there, whether a model extracts, routes advice and learns it, whether goals compile and advice is
+/// learned on its own there, and the notes the caller may read (how many passed the evidence bar), with the bar
+/// and the session arms.
+async fn doctor_report(
+    state: &State,
+    who: &Principal,
+    via: &SignIn,
+    scope: &Scope,
+) -> Result<Value> {
+    use crate::extract::Extractor;
+    let may = json!({"read": via.may_read(), "write": via.may_write()});
+    // An ingest key learns who it is and what it may do, nothing about the memory (as on `/me`).
+    if !via.may_read() {
+        return Ok(json!({"user": who.user(), "scope": scope.to_string(), "may": may}));
+    }
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store).await.ok();
+    let set = |m: Result<Option<Extractor>>| m.ok().flatten().is_some();
+    let session = store.pin(scope, crate::MAIN).await?;
+    // A note is `advice/<category>/<situation>`; the index and the map sit right under the prefix.
+    let notes: Vec<String> = session
+        .documents(who, crate::advice::PREFIX, None)
+        .into_iter()
+        .filter_map(|k| {
+            k.strip_prefix(crate::advice::PREFIX)
+                .filter(|s| s.contains('/'))
+                .map(String::from)
+        })
+        .collect();
+    let ratified = match crate::sessions::notes_for(&store, scope, None).await? {
+        None => notes.len(),
+        Some(r) => notes.iter().filter(|k| r.contains(*k)).count(),
+    };
+    let learning = crate::advice_loop::enabled()
+        && set(Extractor::advice_from_env())
+        && ((state.fixed() && *scope == state.scope)
+            || dir.as_ref().is_some_and(|d| d.learns_advice(scope)));
+    Ok(json!({
+        "user": who.user(),
+        "scope": scope.to_string(),
+        "may": may,
+        "extraction": set(Extractor::from_env()),
+        "compile": dir.as_ref().is_none_or(|d| d.compiles(scope)),
+        "advice": {
+            "routing": set(Extractor::route_from_env()),
+            "learning": learning,
+            "notes": notes.len(),
+            "ratified": ratified,
+            "evidence_bar": crate::sessions::min_evidence(),
+            "trial": crate::sessions::trial_share(),
+            "holdout": crate::sessions::holdout_share(),
+        },
+    }))
 }
 
 /// The advice for `question` (`crate::advice::get`), routed by the extraction model, for a session in `arm` (none:

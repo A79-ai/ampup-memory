@@ -211,14 +211,30 @@ impl Client {
 
     /// POST `body` to `path`: the answer's JSON, or None for an empty answer (a JSON-RPC notification's).
     async fn send(&self, path: &str, body: &Value) -> Result<Option<Value>> {
-        let mut req = self
-            .http
-            .post(match &self.scope {
-                Some(sc) => format!("{}{path}?scope={sc}", self.url),
-                None => format!("{}{path}", self.url),
-            })
-            .header("content-type", "application/json")
-            .body(body.to_string());
+        self.request(path, Some(body)).await
+    }
+
+    /// GET `path`: the answer's JSON.
+    async fn get(&self, path: &str) -> Result<Value> {
+        self.request(path, None)
+            .await?
+            .with_context(|| format!("{}{path} answered nothing", self.url))
+    }
+
+    /// POST `body` to `path`, or GET it with none.
+    async fn request(&self, path: &str, body: Option<&Value>) -> Result<Option<Value>> {
+        let url = match &self.scope {
+            Some(sc) => format!("{}{path}?scope={sc}", self.url),
+            None => format!("{}{path}", self.url),
+        };
+        let mut req = match body {
+            Some(b) => self
+                .http
+                .post(url)
+                .header("content-type", "application/json")
+                .body(b.to_string()),
+            None => self.http.get(url),
+        };
         if let Some(t) = self.bearer().await? {
             req = req.bearer_auth(t);
         }
@@ -388,11 +404,41 @@ pub async fn run(event: &str) -> Result<()> {
     run_in(event, Harness::ClaudeCode).await
 }
 
+/// What went wrong in a hook without failing it (a step that didn't work), said on stderr and kept for
+/// [`LAST`].
+static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn warn(m: String) {
+    eprintln!("memstore: {m}");
+    WARNINGS.lock().unwrap().push(m);
+}
+
+/// The last hook's run, under the CLI's config directory, for `memstore doctor`: a harness shows the person
+/// nothing a hook says on stderr.
+const LAST: &str = "hooks/last.json";
+
+/// Keeps how hook `event` went, for `memstore doctor`.
+fn record(event: &str, harness: Harness, r: &Result<()>) {
+    let path = crate::people::client::config_dir().join(LAST);
+    let warnings = std::mem::take(&mut *WARNINGS.lock().unwrap());
+    let v = json!({"event": event, "harness": format!("{harness:?}"), "at": now_secs(),
+                   "error": r.as_ref().err().map(|e| format!("{e:#}")), "warnings": warnings});
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::write(&path, v.to_string());
+}
+
 /// Run one hook for `harness`.
 pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
-        return status(&Client::from_env(Duration::from_secs(5))).await;
+        return doctor().await;
     }
+    let r = run_event(event, harness).await;
+    // An end detached into a copy of this process is recorded again by the copy, as it went.
+    record(event, harness, &r);
+    r
+}
+
+async fn run_event(event: &str, harness: Harness) -> Result<()> {
     let mut raw = String::new();
     std::io::stdin().read_to_string(&mut raw)?;
     let input: Value = serde_json::from_str(&raw).context("hook input is not JSON")?;
@@ -425,7 +471,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
                 end_session(&client, &input, harness)
             );
             if let Err(e) = ended {
-                eprintln!("memstore: the session wasn't ended: {e:#}");
+                warn(format!("the session wasn't ended: {e:#}"));
             }
             remembered
         }
@@ -439,7 +485,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
                 recall(&client, &repo, &about)
             );
             let opened = opened.unwrap_or_else(|e| {
-                eprintln!("memstore: no session: {e:#}");
+                warn(format!("no session: {e:#}"));
                 None
             });
             say(harness, true, &[opened, recalled_or_none(recalled)])
@@ -457,7 +503,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
                 recall(&client, prompt, "that may bear on this")
             );
             let advised = advised.unwrap_or_else(|e| {
-                eprintln!("memstore: no advice: {e:#}");
+                warn(format!("no advice: {e:#}"));
                 None
             });
             say(harness, false, &[advised, recalled_or_none(recalled)])
@@ -468,13 +514,65 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     }
 }
 
-async fn status(client: &Client) -> Result<()> {
-    let v = client
+/// `memstore doctor` (and `memstore hook status`, `/memstore:status`): where the memory is and whether it's up,
+/// who is calling and until when, the org, what the caller may do there, what the memory runs (extraction,
+/// compiling, advice and its evidence bar), and how the last hook went. Fails when the server can't be used.
+pub async fn doctor() -> Result<()> {
+    let client = Client::from_env(Duration::from_secs(5));
+    let r = report(&client).await;
+    match std::fs::read_to_string(crate::people::client::config_dir().join(LAST))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        Some(l) => {
+            let ago = now_secs().saturating_sub(l["at"].as_u64().unwrap_or(0));
+            let how = match l["error"].as_str() {
+                Some(e) => format!("failed: {e}"),
+                None => "ok".into(),
+            };
+            println!(
+                "last hook: {} {} ago: {how}",
+                l["event"].as_str().unwrap_or("?"),
+                ago_text(ago)
+            );
+            for w in l["warnings"].as_array().into_iter().flatten() {
+                println!("  {}", w.as_str().unwrap_or_default());
+            }
+        }
+        None => println!("last hook: none has run here yet"),
+    }
+    r
+}
+
+fn ago_text(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s}s"),
+        s if s < 7_200 => format!("{}m", s / 60),
+        s if s < 172_800 => format!("{}h", s / 3_600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+async fn report(client: &Client) -> Result<()> {
+    let listed = client
         .post(
             "/mcp",
             &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
         )
-        .await?;
+        .await;
+    let v = match listed {
+        Ok(v) => v,
+        Err(e) => {
+            println!("memstore at {} (from {}): down", client.url, client.from);
+            println!("calling as {}", client.caller().await);
+            return Err(e);
+        }
+    };
+    if let Some(e) = v["error"]["message"].as_str() {
+        println!("memstore at {} (from {}): refused", client.url, client.from);
+        println!("calling as {}", client.caller().await);
+        bail!("{e}");
+    }
     let tools: Vec<&str> = v["result"]["tools"]
         .as_array()
         .into_iter()
@@ -488,6 +586,49 @@ async fn status(client: &Client) -> Result<()> {
             Some(t) => println!("org {o}, team {t}"),
             None => println!("org {o}"),
         }
+    }
+    // A server older than `/doctor` says nothing more.
+    if let Ok(d) = client.get("/doctor").await {
+        let on = |b: &Value| if b == true { "on" } else { "off" };
+        let may = &d["may"];
+        println!(
+            "the server sees you as {} in {}: {}",
+            d["user"].as_str().unwrap_or("?"),
+            d["scope"].as_str().unwrap_or("?"),
+            match (may["read"] == true, may["write"] == true) {
+                (true, true) => "reads and writes",
+                (true, false) => "reads only",
+                (false, true) => "writes only",
+                (false, false) => "neither reads nor writes",
+            }
+        );
+        // A caller who can't read (an ingest key) is told nothing of what the memory runs.
+        if d.get("advice").is_none() {
+            println!("tools: {}", tools.join(", "));
+            return Ok(());
+        }
+        println!(
+            "extraction {}{}; goals compile: {}",
+            on(&d["extraction"]),
+            if d["extraction"] == true {
+                ""
+            } else {
+                " (no model: episodes are kept, no facts taken)"
+            },
+            on(&d["compile"])
+        );
+        let a = &d["advice"];
+        println!(
+            "advice: {} notes, {} past the evidence bar (helped {} people); learning {}, routing {}; \
+             sessions: {}% trial, {}% holdout",
+            a["notes"],
+            a["ratified"],
+            a["evidence_bar"],
+            on(&a["learning"]),
+            on(&a["routing"]),
+            (a["trial"].as_f64().unwrap_or(0.0) * 100.0).round(),
+            (a["holdout"].as_f64().unwrap_or(0.0) * 100.0).round()
+        );
     }
     println!("tools: {}", tools.join(", "));
     let capture = std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() != "off";
@@ -557,7 +698,7 @@ fn first_prompt(session: &str) -> bool {
 /// say) must not cost the session the parts that did work, such as its id.
 fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
     recalled.unwrap_or_else(|e| {
-        eprintln!("memstore hook: {e:#}");
+        warn(format!("{e:#}"));
         None
     })
 }
