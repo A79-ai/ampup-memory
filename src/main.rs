@@ -776,11 +776,16 @@ fn main() -> Result<()> {
     }
     // Debug builds poll deep futures (nested query sub-queries over Lance scans) with large
     // frames; tokio's default 2 MiB worker stacks are too small for them.
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 << 20)
-        .build()?
-        .block_on(Box::pin(run(cli.command, cli.direct)))
+        .build()?;
+    let done = rt.block_on(Box::pin(run(cli.command, cli.direct)));
+    // Dropping the runtime would wait for every blocking thread still running, however long: a command that is
+    // done (a server told to stop) must not be kept alive by work no one waits for. Ten seconds lets a short
+    // one (a file write) finish.
+    rt.shutdown_timeout(std::time::Duration::from_secs(10));
+    done
 }
 
 /// What to say when no model is configured for extraction (and, through it, aggregation and compiling).

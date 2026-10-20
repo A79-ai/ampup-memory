@@ -331,9 +331,19 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
     } else {
         &EMBEDDER
     };
+    // The batch runs on a blocking thread, which nothing can stop from outside: dropping this future (an index
+    // update given up, or the runtime shutting down on SIGTERM) only stops waiting for it, and the runtime waits
+    // for blocking threads before the process can exit. So the thread looks between slices whether anyone still
+    // wants the vectors, and stops if not: a server on a fresh corpus, embedding thousands of passages, exits on
+    // SIGTERM within a slice instead of after the whole batch.
+    let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _unwanted_when_dropped = Unwanted(wanted.clone());
     tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
         let mut v = Vec::with_capacity(texts.len());
         for slice in texts.chunks(EMBED_SLICE) {
+            if !wanted.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("embedding stopped: no one is waiting for it");
+            }
             let mut m = which.lock();
             if m.is_none() {
                 let dir = std::env::var("MEMSTORE_MODEL_DIR").unwrap_or_else(|_| {
@@ -356,6 +366,15 @@ async fn embed_local(provider: &Provider, texts: Vec<String>) -> Result<Vec<Vec<
         Ok(v)
     })
     .await?
+}
+
+/// Clears its flag when dropped: the future that waits for a blocking batch holds one.
+struct Unwanted(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Unwanted {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn normalize(e: &mut [f32]) {
