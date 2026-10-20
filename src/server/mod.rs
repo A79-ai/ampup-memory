@@ -403,6 +403,7 @@ pub async fn serve_with(
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
     metrics.register(Box::new(crate::extract::MODEL_TOKENS.clone()));
+    metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     let recorder = audit::Recorder::new();

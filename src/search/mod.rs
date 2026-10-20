@@ -11,6 +11,7 @@
 //! freshness never waits on indexing (NFR-3). Every hit is post-filtered like a read.
 
 pub mod embed;
+pub mod embed_cache;
 pub mod manage;
 pub mod passages;
 
@@ -511,7 +512,8 @@ fn fact_text(entity: &str, predicate: &str, value: &str) -> String {
 }
 
 /// Facts table rows of one Iceberg data file, as Lance rows.
-/// `known` holds vectors already computed for a fact text; only other texts are embedded.
+/// `known` holds vectors already computed for a fact text; only other texts are embedded (or found in the
+/// embedding cache, `embed_cache`).
 async fn to_lance(
     data_file: &str,
     b: &RecordBatch,
@@ -539,7 +541,7 @@ async fn to_lance(
     let fresh: HashMap<String, Vec<f32>> = missing
         .iter()
         .cloned()
-        .zip(embed(missing.clone()).await?)
+        .zip(embed_cache::embed_cached(missing.clone()).await?)
         .collect();
     let vecs: Vec<Vec<f32>> = text
         .iter()

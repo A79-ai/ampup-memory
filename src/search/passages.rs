@@ -577,7 +577,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         known.extend(
             part.iter()
                 .cloned()
-                .zip(search::embed(part.to_vec()).await?),
+                .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
         );
     }
     let mut batches = vec![];

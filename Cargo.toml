@@ -30,6 +30,8 @@ futures = "0.3.34"
 iceberg = "0.10.1"
 iceberg-catalog-rest = "0.10.1"
 iceberg-storage-opendal = { version = "0.10.1", features = ["opendal-gcs", "opendal-azdls", "opendal-fs", "opendal-s3"] }
+# The embedding cache's object store (src/search/embed_cache.rs): the opendal iceberg-storage-opendal already builds.
+opendal = { version = "0.57", features = ["services-gcs", "services-s3", "services-fs"] }
 lance = "13"
 lance-index = "13"
 lance-tokenizer = "13"
@@ -62,8 +64,6 @@ ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 p256 = { version = "0.13", features = ["jwk", "pem"] }
 
 [dev-dependencies]
-# The catalog tests list the object store's files (the version iceberg-storage-opendal already builds).
-opendal = { version = "0.57", default-features = false, features = ["services-s3"] }
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3.27.0"

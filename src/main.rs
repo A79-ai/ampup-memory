@@ -1268,10 +1268,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Embed { text } => {
             let v = memstore::search::embed_text(&text.join(" ")).await?;
             println!(
-                "{}: {} dims, first {:?}",
+                "{}: {} dims, first {:?}; embedding cache: {}",
                 memstore::search::embed::provider().describe(),
                 v.len(),
-                &v[..3.min(v.len())]
+                &v[..3.min(v.len())],
+                memstore::search::embed_cache::describe()
             );
             return Ok(());
         }
@@ -1656,17 +1657,29 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             ..
         }) => {
             let scope = Scope::parse(&scope)?;
-            let t = std::time::Instant::now();
+            // Texts embedded by the model and reused from the embedding cache, during what follows.
+            let since = |(h0, m0): (u64, u64)| {
+                let (h, m) = memstore::search::embed_cache::counts();
+                (m - m0, h - h0)
+            };
+            let (t, c) = (
+                std::time::Instant::now(),
+                memstore::search::embed_cache::counts(),
+            );
             let (rows, files) = memstore::search::update(&store, &scope).await?;
+            let (embedded, reused) = since(c);
             println!(
-                "indexed {rows} rows from {files} new data files in {:.1}s",
+                "indexed {rows} rows from {files} new data files ({embedded} embedded, {reused} from the embedding cache) in {:.1}s",
                 t.elapsed().as_secs_f64()
             );
-            let t = std::time::Instant::now();
-            let (passages, files, embedded) =
-                memstore::search::passages::update(&store, &scope).await?;
+            let (t, c) = (
+                std::time::Instant::now(),
+                memstore::search::embed_cache::counts(),
+            );
+            let (passages, files, _) = memstore::search::passages::update(&store, &scope).await?;
+            let (embedded, reused) = since(c);
             println!(
-                "indexed {passages} passages ({embedded} embedded, the rest kept their vectors) from {files} new episodes files in {:.1}s",
+                "indexed {passages} passages ({embedded} embedded, {reused} from the embedding cache, the rest kept their vectors) from {files} new episodes files in {:.1}s",
                 t.elapsed().as_secs_f64()
             );
         }
@@ -2461,6 +2474,9 @@ async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) ->
         );
     }
     let catalog = memstore::platform::local_dir(&dir).await?;
+    // Unless MEMSTORE_EMBED_CACHE says otherwise, index updates keep the vectors they compute beside the index, so
+    // the same text in another scope, workspace or branch of this store, or a rebuilt index, isn't embedded again.
+    memstore::search::embed_cache::default_to(dir.join("embeddings").display().to_string());
     let groups = if groups.is_empty() {
         vec!["local".to_string()]
     } else {
