@@ -126,6 +126,20 @@ const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// A read right after a write, on a REST catalog (Polaris over S3 in CI): the refresh it pays for is a catalog
+/// round trip and a manifest read, and its cost follows the runner's load. CI runners measured p50 33 to 48 ms
+/// on runs that passed and 70 to 99 ms (p95 up to 156 ms) on runs of the same commits that didn't; a laptop
+/// under load, 39 to 124 ms, with no difference between main before and after #197 or with the session sweep
+/// off (Oct 2026). The regression this path guards against, a refresh that re-reads every manifest, measured
+/// 107 ms on the first try and more on each, so it still fails all three tries here.
+const REST_AFTER_WRITE: (Duration, Duration) = (ms(100), ms(170));
+
+/// Every budget on a REST catalog, times this: each read there can cost a catalog round trip, and the CI runner's
+/// Polaris step varies run to run. Its failures moved from path to path (`mcp get_entity` 18-19 ms, `/browse
+/// episode` 16 ms, `/query entities` 15 ms, each against 15) while the local step passed. What this test exists
+/// to catch, a read gone back to the catalog or re-reading every manifest, costs several times its budget.
+const REST_SLACK: f64 = 1.5;
+
 /// Three words for call `j`.
 fn words(j: usize) -> String {
     (0..3)
@@ -678,6 +692,14 @@ async fn each_read_path_answers_within_its_budget() {
     );
     for (reader, key) in [("wide", WIDE), ("narrow", NARROW)] {
         for path in PATHS {
+            let (b50, b95) = match (rest, path.after_write) {
+                (true, true) => (
+                    path.p50.mul_f64(REST_SLACK).max(REST_AFTER_WRITE.0),
+                    path.p95.mul_f64(REST_SLACK).max(REST_AFTER_WRITE.1),
+                ),
+                (true, false) => (path.p50.mul_f64(REST_SLACK), path.p95.mul_f64(REST_SLACK)),
+                (false, _) => (path.p50, path.p95),
+            };
             // A path over budget is timed again after a pause, up to TRIES times in all: a moment's contention
             // (under plain `cargo test` the rest of the suite runs beside this test) passes, a slowdown doesn't.
             for t in 1..=TRIES {
@@ -700,21 +722,21 @@ async fn each_read_path_answers_within_its_budget() {
                     p50,
                     p95,
                     took[took.len() - 1],
-                    path.p50,
-                    path.p95,
+                    b50,
+                    b95,
                     if t > 1 {
                         format!(" (try {t})")
                     } else {
                         "".into()
                     }
                 );
-                if p50 <= path.p50 && p95 <= path.p95 {
+                if p50 <= b50 && p95 <= b95 {
                     break;
                 }
                 if t == TRIES {
                     over.push(format!(
-                        "{} ({reader} reader, {TRIES} tries): p50 {p50:?} (budget {:?}), p95 {p95:?} (budget {:?})",
-                        path.name, path.p50, path.p95
+                        "{} ({reader} reader, {TRIES} tries): p50 {p50:?} (budget {b50:?}), p95 {p95:?} (budget {b95:?})",
+                        path.name
                     ));
                 }
             }
