@@ -7,6 +7,7 @@
 
 mod access_flow;
 mod admin_cli;
+mod advice_evidence;
 mod alerts;
 mod audit_log;
 mod auth0_cli_login;

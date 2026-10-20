@@ -4036,7 +4036,7 @@ async fn handle(
             );
         }
         return Ok(
-            match advice(&session, &store, &who, &question, format, max_chars).await {
+            match advice(&session, &store, &who, &question, (format, max_chars), None).await {
                 Ok(found) => reply(StatusCode::OK, crate::advice::served(found)),
                 Err(e) => match e.downcast_ref::<ToolError>() {
                     Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
@@ -6348,10 +6348,10 @@ async fn mcp(
                             })
                             .map_err(runs_error)
                     } else {
-                        advice(session, &store, who, question, crate::advice::Format::from_env(), None)
+                        advice(session, &store, who, question, (crate::advice::Format::from_env(), None), None)
                             .await
                             .map(|found| match found {
-                                Some((k, text)) => format!("Situation: `{k}`\n\n{text}"),
+                                Some(a) => format!("Situation: `{}`\n\n{}", a.key, a.text),
                                 None => "No advice for this kind of question.".into(),
                             })
                     }
@@ -6760,19 +6760,31 @@ async fn skills_text(
     })
 }
 
-/// The advice for `question` (`crate::advice::get`), routed by the extraction model.
+/// The advice for `question` (`crate::advice::get`), routed by the extraction model, for a session in `arm` (none:
+/// a caller outside sessions), with the notes it may be served (`crate::sessions::notes_for`).
 async fn advice(
     session: &Session,
     store: &Store,
     who: &Principal,
     question: &str,
-    format: crate::advice::Format,
-    max_chars: Option<usize>,
-) -> Result<Option<(String, String)>> {
+    (format, max_chars): (crate::advice::Format, Option<usize>),
+    arm: Option<&str>,
+) -> Result<Option<crate::advice::Advised>> {
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
     };
-    crate::advice::get(session, store, who, &router, question, format, max_chars).await
+    let notes = crate::sessions::notes_for(store, session.scope(), arm).await?;
+    crate::advice::get(
+        session,
+        store,
+        who,
+        &router,
+        question,
+        format,
+        max_chars,
+        notes.as_ref(),
+    )
+    .await
 }
 
 /// The `get_advice` tool, offered to readers where a model routes it ([`offers_advice`]).
@@ -6895,13 +6907,14 @@ async fn start_session(
         None
     } else {
         let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
+        let arm = l.session.as_ref().map(|s| s.arm.as_str());
         match advice(
             session,
             store,
             who,
             context,
-            crate::advice::Format::from_env(),
-            max_chars,
+            (crate::advice::Format::from_env(), max_chars),
+            arm,
         )
         .await
         {
@@ -6932,7 +6945,8 @@ async fn session_advice(
         );
     }
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
-    let found = advice(session, store, who, question, format, max_chars).await?;
+    let arm = l.session.as_ref().map(|s| s.arm.as_str());
+    let found = advice(session, store, who, question, (format, max_chars), arm).await?;
     let signed = provenance(who, "");
     crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
 }
@@ -6970,6 +6984,7 @@ fn served_text(served: &crate::sessions::Served) -> String {
             note,
             evidence,
         } => format!("Situation: `{situation}`\n\n{note}\n\n{}", evidence.line()),
+        Served::Procedures { situation, text } => format!("Situation: `{situation}`\n\n{text}"),
         Served::Again { .. } | Served::Withheld | Served::None => NO_NEW_ADVICE.into(),
     }
 }
@@ -6986,6 +7001,7 @@ fn served_json(served: &crate::sessions::Served) -> Value {
             note,
             evidence,
         } => json!({"situation": situation, "advice": note, "evidence": evidence}),
+        Served::Procedures { situation, text } => json!({"situation": situation, "advice": text}),
         Served::Again { .. } | Served::Withheld | Served::None => {
             json!({"situation": null, "advice": null})
         }

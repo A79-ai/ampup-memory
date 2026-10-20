@@ -65,8 +65,12 @@ async fn serve(dir: &std::path::Path, port: u16, model_port: u16, env: &[(&str, 
             std::env::var("MEMSTORE_MODEL_DIR").unwrap_or(models),
         );
     model_env(&mut c, model_port);
+    // These flows serve a note as soon as it is learned, in the advice arm: the evidence bar and the trial arm
+    // are `advice_evidence`'s.
     c.env("MEMSTORE_SESSION_SWEEP_SECS", "1")
         .env("MEMSTORE_METRICS_PORT", free_port().to_string())
+        .env("MEMSTORE_ADVICE_EVIDENCE", "0")
+        .env("MEMSTORE_ADVICE_TRIAL", "0")
         .env_remove("MEMSTORE_ADVICE_HOLDOUT")
         .env_remove("MEMSTORE_SESSION_IDLE_SECS")
         .env_remove("MEMSTORE_CALLER_IDENTITY")

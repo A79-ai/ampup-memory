@@ -14,7 +14,8 @@
 //! Once ended, the judge (the advice model) reads the transcript and the notes served and says, for each,
 //! whether the agent applied it and whether it helped, and how the session turned out. Its verdicts are kept
 //! on the entry, as candidate evidence: [`evidence`] tallies them per situation, with the outcomes of the
-//! sessions in each arm.
+//! sessions in each arm. A note is served only once its tally ratifies it ([`Tally::ratified`]), except in the
+//! trial arm (`MEMSTORE_ADVICE_TRIAL`, default 0.2 of sessions), whose sessions are where a candidate is tried.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -62,10 +63,29 @@ fn max_per_day() -> usize {
 
 /// The share of new sessions in the holdout arm: `MEMSTORE_ADVICE_HOLDOUT`, 0 to 1, default 0.
 fn holdout_share() -> f64 {
-    std::env::var("MEMSTORE_ADVICE_HOLDOUT")
+    share("MEMSTORE_ADVICE_HOLDOUT", 0.0)
+}
+
+/// The share of new sessions in the trial arm, served candidate notes too: `MEMSTORE_ADVICE_TRIAL`, 0 to 1,
+/// default 0.2. With the holdout, at most every session.
+fn trial_share() -> f64 {
+    share("MEMSTORE_ADVICE_TRIAL", 0.2).min(1.0 - holdout_share())
+}
+
+fn share(var: &str, default: f64) -> f64 {
+    std::env::var(var)
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .map_or(0.0, |s| s.clamp(0.0, 1.0))
+        .map_or(default, |s| s.clamp(0.0, 1.0))
+}
+
+/// The people a note must have helped before it is served outside the trial arm: `MEMSTORE_ADVICE_EVIDENCE`,
+/// default 3 (0 serves every note).
+pub fn min_evidence() -> usize {
+    std::env::var("MEMSTORE_ADVICE_EVIDENCE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(3)
 }
 
 /// How long a session may go without a step before the server ends it: `MEMSTORE_SESSION_IDLE_SECS`, default
@@ -126,6 +146,8 @@ pub async fn start(
     let draw = u32::from_be_bytes(id.as_bytes()[..4].try_into().unwrap()) as f64 / u32::MAX as f64;
     let arm = if draw < holdout_share() {
         "holdout"
+    } else if draw < holdout_share() + trial_share() {
+        "trial"
     } else {
         "advice"
     };
@@ -164,6 +186,9 @@ pub enum Served {
         note: String,
         evidence: Tally,
     },
+    /// A situation's procedures without its note, which isn't ratified yet: not recorded, as the judge
+    /// judges notes.
+    Procedures { situation: String, text: String },
     /// A note the session was served before.
     Again { situation: String },
     /// Withheld: the session is in the holdout arm.
@@ -181,7 +206,7 @@ pub async fn advise(
     who: &Principal,
     signed: &str,
     mut l: Logged,
-    found: Option<(String, String)>,
+    found: Option<crate::advice::Advised>,
     conversation: Option<&str>,
 ) -> Result<Served> {
     let id = l.answer_id.clone();
@@ -210,15 +235,21 @@ pub async fn advise(
     }
     let served = match found {
         None => Served::None,
-        Some((k, _)) if s.arm == "holdout" => {
-            if !s.withheld.contains(&k) {
-                s.withheld.push(k);
+        Some(a) if s.arm == "holdout" => {
+            if !s.withheld.contains(&a.key) {
+                s.withheld.push(a.key);
                 changed = true;
             }
             Served::Withheld
         }
-        Some((k, _)) if s.served.contains(&k) => Served::Again { situation: k },
-        Some((k, note)) => {
+        Some(a) if !a.note => Served::Procedures {
+            situation: a.key,
+            text: a.text,
+        },
+        Some(a) if s.served.contains(&a.key) => Served::Again { situation: a.key },
+        Some(crate::advice::Advised {
+            key: k, text: note, ..
+        }) => {
             s.served.push(k.clone());
             changed = true;
             let evidence = evidence(store, scope).await?.remove(&k).unwrap_or_default();
@@ -495,15 +526,27 @@ pub struct Tally {
 }
 
 impl Tally {
+    /// Whether the note has the evidence to be served outside the trial arm: it helped at least
+    /// [`min_evidence`] people (each by their latest judged session), more than it didn't help.
+    pub fn ratified(&self) -> bool {
+        let n = min_evidence();
+        n == 0 || (self.helped >= n && self.helped > self.not_helped)
+    }
+
     /// The tally in a line, as an agent is shown it with the note.
     pub fn line(&self) -> String {
         if self.served + self.withheld == 0 {
             return "Evidence: none yet (a candidate: no judged session has used it).".into();
         }
         format!(
-            "Evidence so far (each person's latest judged session): served to {}, applied by {}, helped {}, \
+            "{} so far (each person's latest judged session): served to {}, applied by {}, helped {}, \
              didn't help {}; sessions it was served in: {} succeeded, {} failed; withheld (holdout): {} sessions, \
              {} succeeded, {} failed.",
+            if self.ratified() {
+                "Evidence (ratified)"
+            } else {
+                "Evidence (a candidate, still being tried)"
+            },
             self.served,
             self.applied,
             self.helped,
@@ -597,6 +640,26 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
         }
     }
     Ok(o)
+}
+
+/// The notes a session in `arm` (none: a caller outside sessions) may be served: in the trial arm, or with no
+/// bar, every one (`None`); else those [`Tally::ratified`].
+pub async fn notes_for(
+    store: &Store,
+    scope: &Scope,
+    arm: Option<&str>,
+) -> Result<Option<std::collections::BTreeSet<String>>> {
+    if arm == Some("trial") || min_evidence() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        evidence(store, scope)
+            .await?
+            .into_iter()
+            .filter(|(_, t)| t.ratified())
+            .map(|(k, _)| k)
+            .collect(),
+    ))
 }
 
 /// Each situation's evidence from the scope's judged sessions: each person's latest judged session with it

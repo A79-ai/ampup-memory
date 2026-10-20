@@ -1007,9 +1007,21 @@ enum Candidate {
     Skill(SkillRef),
 }
 
-/// The advice for `question`, as (its key, the text), if one kind of task the caller may be advised on fits;
-/// the routing model `router` picks it. The key is a situation's (`<category>/<situation>`) or an unlinked
-/// skill's (`skill:<goal>/<slug>`). With `max_chars`, the text is fitted to that length (see [`fit`]).
+/// The advice [`get`] serves for a question.
+#[derive(Clone, Debug)]
+pub struct Advised {
+    /// A situation's (`<category>/<situation>`) or an unlinked skill's (`skill:<goal>/<slug>`).
+    pub key: String,
+    pub text: String,
+    /// Whether the text holds the situation's note (else only its procedures).
+    pub note: bool,
+}
+
+/// The advice for `question`, if one kind of task the caller may be advised on fits; the routing model `router`
+/// picks it. `notes` names the situations whose notes may be served (`None`: every one): a situation whose note
+/// may not is offered for its procedures alone, if it links any. With `max_chars`, the text is fitted to that
+/// length (see [`fit`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn get(
     session: &Session,
     store: &Store,
@@ -1018,7 +1030,8 @@ pub async fn get(
     question: &str,
     format: Format,
     max_chars: Option<usize>,
-) -> Result<Option<(String, String)>> {
+    notes: Option<&BTreeSet<String>>,
+) -> Result<Option<Advised>> {
     let map = read_map(session, store, who).await?;
     let catalog = skills(session, store, who).await?;
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();
@@ -1034,7 +1047,7 @@ pub async fn get(
                     .filter(|p| known.contains(*p))
                     .cloned()
                     .collect();
-                let note = map.notes.contains_key(&k);
+                let note = map.notes.contains_key(&k) && notes.is_none_or(|n| n.contains(&k));
                 if !note && skills.is_empty() {
                     continue;
                 }
@@ -1134,7 +1147,11 @@ pub async fn get(
     if note.is_none() && procedures.is_empty() {
         return Ok(None);
     }
-    Ok(Some((said, fit(note, procedures, more, format, max_chars))))
+    Ok(Some(Advised {
+        key: said,
+        note: note.is_some(),
+        text: fit(note, procedures, more, format, max_chars),
+    }))
 }
 
 /// The answer, fitted to `max_chars` (a hook's context has a cap) by leaving out what an agent needs least, in
@@ -1378,9 +1395,9 @@ async fn procedure(
 }
 
 /// [`get`]'s answer as JSON.
-pub fn served(found: Option<(String, String)>) -> Value {
+pub fn served(found: Option<Advised>) -> Value {
     match found {
-        Some((k, advice)) => json!({"situation": k, "advice": advice}),
+        Some(a) => json!({"situation": a.key, "advice": a.text}),
         None => json!({"situation": null, "advice": null}),
     }
 }
