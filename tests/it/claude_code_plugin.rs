@@ -66,6 +66,8 @@ pub(crate) fn hook(event: &str, input: &Value, url: &str, tmp: &std::path::Path)
         .args(["hook", event])
         .env("MEMSTORE_URL", url)
         .env("TMPDIR", tmp)
+        // The hook keeps its outcome under the CLI's config directory: the test's, never the developer's.
+        .env("MEMSTORE_CONFIG_DIR", tmp)
         .env_remove("MEMSTORE_TOKEN")
         .env_remove("MEMSTORE_CAPTURE")
         .env_remove("MEMSTORE_PLATFORM")

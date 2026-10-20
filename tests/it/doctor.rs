@@ -160,6 +160,20 @@ async fn doctor_says_who_where_what_runs_and_how_the_last_hook_went() {
         out.contains(&format!("memstore at {gone} (from MEMSTORE_URL): down")),
         "{out}"
     );
+    // A server that answers but refuses the caller is up, and doctor says it refused them.
+    let env = [
+        ("MEMSTORE_URL", s.url.as_str()),
+        ("MEMSTORE_TOKEN", "not-a-token"),
+    ];
+    let (ok, refused) = run(&alice, &env, &["doctor"], "").await;
+    assert!(!ok, "{refused}");
+    assert!(
+        refused.contains(&format!(
+            "memstore at {} (from MEMSTORE_URL): up, but it refused this caller",
+            s.url
+        )),
+        "{refused}"
+    );
     assert!(out.contains("last hook: session-start "), "{out}");
     assert!(
         out.contains(&format!("no session: no memstore at {gone}")),

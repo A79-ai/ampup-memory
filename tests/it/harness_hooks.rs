@@ -46,6 +46,8 @@ fn run(command: &str, input: &Value, tmp: &Path) -> String {
     let mut child = Command::new("sh")
         .args(["-c", command])
         .env("TMPDIR", tmp)
+        // The CLI's config directory is the test's: never the developer's context, sign-in or last hook.
+        .env("MEMSTORE_CONFIG_DIR", tmp)
         .env_remove("MEMSTORE_URL")
         .env_remove("MEMSTORE_TOKEN")
         .env_remove("MEMSTORE_CAPTURE")

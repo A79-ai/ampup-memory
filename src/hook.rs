@@ -563,7 +563,13 @@ async fn report(client: &Client) -> Result<()> {
     let v = match listed {
         Ok(v) => v,
         Err(e) => {
-            println!("memstore at {} (from {}): down", client.url, client.from);
+            // Down is no answer at all; an answer that's an error (401, 403) is a server refusing this caller.
+            let how = if format!("{e:#}").contains("no memstore at") {
+                "down"
+            } else {
+                "up, but it refused this caller"
+            };
+            println!("memstore at {} (from {}): {how}", client.url, client.from);
             println!("calling as {}", client.caller().await);
             return Err(e);
         }
