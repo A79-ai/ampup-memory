@@ -506,11 +506,20 @@ impl Auth0 {
         // The operators' Organization signs in to no org, even one bound to it past the server's check
         // (another replica's settings, the catalog owner's CLI): operators manage orgs, they don't read them.
         let orgs = if operator { Default::default() } else { orgs };
+        // The tenant vouches for the email itself only through the connections the platform runs: its own
+        // database, passwordless email and the social providers. An Organization's enterprise connection
+        // (SAML, OIDC, Okta, Azure AD) is the customer's, and asserts whatever email it likes: it signs its
+        // people in to its org, and vouches for no one beyond it (no own memory, `?scope=mine`).
+        let platform = claims["sub"].as_str().is_some_and(|s| {
+            PLATFORM_CONNECTIONS
+                .iter()
+                .any(|c| s.split_once('|').is_some_and(|(k, _)| k == *c))
+        });
         Ok(Caller {
             aliases: vec![user.clone()],
             user,
             person: true,
-            email_verified: true,
+            email_verified: platform,
             orgs: Some(orgs),
             auth0: true,
             auth0_org: org_id,
@@ -519,6 +528,17 @@ impl Auth0 {
         })
     }
 }
+
+/// The Auth0 connections whose emails the platform's tenant vouches for, by the strategy a user id (`sub`)
+/// begins with: its database (`auth0|`), passwordless email, and social providers that verify the address.
+const PLATFORM_CONNECTIONS: [&str; 6] = [
+    "auth0",
+    "email",
+    "google-oauth2",
+    "github",
+    "windowslive",
+    "apple",
+];
 
 /// What is known of an org's provider: its keys, or that reading them failed (and when).
 enum Issuer {

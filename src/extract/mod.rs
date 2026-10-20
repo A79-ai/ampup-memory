@@ -3,7 +3,9 @@
 //!
 //! Memory is built for goals. By default only the episodes an active goal reads are extracted, each with what
 //! the goal asks for ([`goals`]). The goal-blind prompt below reads the episodes no active goal reads only with
-//! `MEMSTORE_EXTRACT_GOAL_BLIND=1` ([`goal_blind`]). No episode is read by both. The engine's own documents
+//! `MEMSTORE_EXTRACT_GOAL_BLIND=1` ([`goal_blind`]). No episode is read by both. Starter documents (a repo's
+//! CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind everywhere: they
+//! are few and small, and a new team's first sessions recall them. The engine's own documents
 //! (goals, what is compiled for them) are never read ([`typed`]).
 //!
 //! The prompt and the grounding rule are the GCP ingest's (`deploy/gcp/ingest.sh`): nine kinds of fact a
@@ -1116,6 +1118,48 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     false
 }
 
+/// Where starter documents live: what the hooks import from a repo (`starter/<repo>/<path>`) and from a person's
+/// agent memory files (`starter/<repo>/memory/<file>`, in their own memory). Extracted even where nothing else
+/// no goal reads is.
+pub const STARTER: &str = "starter/";
+
+/// The most starter documents a scope's extraction reads where nothing else no goal reads is: a scope's repos'
+/// instructions and its people's memory files, not a corpus.
+const STARTER_DOCUMENTS: usize = 200;
+
+/// Which of `scope`'s episodes no goal reads are extracted: all of them (`Some(None)`) where [`goal_blind_in`],
+/// else its starter documents (`Some(Some(ids))`): the newest version of each of the first [`STARTER_DOCUMENTS`],
+/// written as the hooks write them (a person's note, `/remember` or `remember_memory`: ingest can't sign one), so
+/// rewriting one over and over is read once per change and a corpus can't pass for one; none where the scope's
+/// admins turned extraction off in so many words (`set_settings {extract: false}`).
+async fn unclaimed(store: &Store, scope: &Scope) -> Result<Option<Option<HashSet<String>>>> {
+    if goal_blind_in(store, scope).await {
+        return Ok(Some(None));
+    }
+    // Off unless the directory says otherwise: one that can't be read turns nothing on.
+    let on = crate::people::directory::Directory::load(store)
+        .await
+        .is_ok_and(|d| d.extracts_starter(scope));
+    if !on {
+        return Ok(None);
+    }
+    let ids = store
+        .pin(scope, MAIN)
+        .await?
+        .newest_versions_under(STARTER, STARTER_DOCUMENTS);
+    Ok((!ids.is_empty()).then_some(Some(ids)))
+}
+
+/// Whether `ep` is one of the starter documents `ids`, written as the hooks write it.
+fn starter(ep: &Episode, ids: &HashSet<String>) -> bool {
+    ids.contains(&ep.episode_id)
+        && ep.source.starts_with("mcp:remember_memory:")
+        && ep
+            .document
+            .as_deref()
+            .is_some_and(|d| d.starts_with(STARTER))
+}
+
 /// Whether `scope`'s episodes no goal reads are extracted goal-blind: everywhere with [`goal_blind`], else where
 /// the scope's admins turned it on (`set_settings {extract: true}`).
 pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
@@ -1127,7 +1171,7 @@ pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
 
 /// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
 /// those an active goal that extracts (`extract: true`) reads, with the goal ([`goals`]), then, where
-/// [`goal_blind_in`], the rest.
+/// [`goal_blind_in`], the rest, and elsewhere the starter documents ([`STARTER`]).
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
     run_on(store, scope, MAIN, ex, limit).await
 }
@@ -1144,8 +1188,11 @@ pub async fn run_on(
     let active = goals::extracting_on(store, scope, branch).await?;
     let mut done = goals::run(store, scope, branch, ex, &active, limit, None).await?;
     let rest = limit.saturating_sub(done.episodes + done.failed);
-    if rest > 0 && branch == MAIN && goal_blind_in(store, scope).await {
-        done.add(&run_with(store, scope, ex, rest, &active, None).await?);
+    if rest > 0
+        && branch == MAIN
+        && let Some(only) = unclaimed(store, scope).await?
+    {
+        done.add(&run_with(store, scope, ex, rest, &active, only.as_ref(), None).await?);
     }
     Ok(done)
 }
@@ -1174,8 +1221,22 @@ pub async fn dry_run_on(
     let active = goals::extracting_on(store, scope, branch).await?;
     let mut r = goals::run(store, scope, branch, ex, &active, limit, Some(&mut report)).await?;
     let rest = limit.saturating_sub(r.episodes + r.failed);
-    if rest > 0 && branch == MAIN && goal_blind_in(store, scope).await {
-        r.add(&run_with(store, scope, ex, rest, &active, Some(&mut report)).await?);
+    if rest > 0
+        && branch == MAIN
+        && let Some(only) = unclaimed(store, scope).await?
+    {
+        r.add(
+            &run_with(
+                store,
+                scope,
+                ex,
+                rest,
+                &active,
+                only.as_ref(),
+                Some(&mut report),
+            )
+            .await?,
+        );
     }
     Ok((r, report))
 }
@@ -1186,13 +1247,19 @@ async fn run_with(
     ex: &Extractor,
     limit: usize,
     active: &[crate::goal::Stored],
+    only: Option<&HashSet<String>>,
     mut dry: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
     let id = ex.id();
     // Episodes a goal that extracts reads are the goal's to extract; a goal that doesn't claims none.
-    // A goal's own document is a goal, not memory: nothing reads it for facts.
-    let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
-        &|e| !goals::claimed(active, e) && !e.source.starts_with("goal:") && typed(scope, e);
+    // A goal's own document is a goal, not memory: nothing reads it for facts. `only` narrows it further
+    // (to the starter documents, where nothing else no goal reads is extracted).
+    let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
+        !goals::claimed(active, e)
+            && !e.source.starts_with("goal:")
+            && only.is_none_or(|ids| starter(e, ids))
+            && typed(scope, e)
+    };
     let actor = format!("extract:{id}");
     let schema = store.schema(scope, MAIN).await?;
     // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.

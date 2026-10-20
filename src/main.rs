@@ -1027,7 +1027,7 @@ async fn extract(
             .is_empty()
     {
         eprintln!(
-            "{scope} has no active goal on {branch} that extracts (\"extract\": true), so nothing is extracted{}",
+            "{scope} has no active goal on {branch} that extracts (\"extract\": true), so nothing but its starter documents is extracted{}",
             if on_main {
                 " (an org's admins' set_settings {extract: true}, or MEMSTORE_EXTRACT_GOAL_BLIND=1, extracts without one)"
             } else {

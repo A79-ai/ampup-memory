@@ -375,6 +375,54 @@ async fn auth0_tokens_count_in_the_org_bound_to_their_organization_and_operators
     admin(s, json!({"op": "remove_provider", "org": "acme"})).await;
     assert_eq!(reads(s, &alice_a, "acme").await, 200);
 
+    // Her own memory (`scope=mine`): an Auth0 sign-in to an org she belongs to has one. Refused: a sign-in
+    // through an org's own provider (it vouches for its members only, and could name anyone), an Auth0
+    // sign-in bound to no org, and an operator.
+    let mine = |bearer: String| async move {
+        let q = json!({"data": [[0, {"find": "facts", "time": "all", "limit": 5}]]});
+        post(s, "/query?scope=mine", &bearer, &q).await
+    };
+    let (status, body) = mine(alice_a.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let theirs = start_idp().await;
+    admin(
+        s,
+        json!({"op": "set_provider", "org": "acme", "provider": {"kind": "oidc", "issuer": theirs,
+               "client_ids": ["acme-own"], "required": false}}),
+    )
+    .await;
+    let via_acme = token(&theirs, "carol@acme.com", json!({"aud": "acme-own"}));
+    assert_eq!(reads(s, &via_acme, "acme").await, 200);
+    // Through an Organization's enterprise connection (the customer's SAML or OIDC, which asserts any email it
+    // likes), alice reads acme as its member, and has no own memory: it vouches for her in acme only.
+    let via_saml = token(
+        &auth0_iss,
+        "alice@acme.com",
+        json!({"org_id": "org_A", "sub": "samlp|acme-okta|alice"}),
+    );
+    assert_eq!(reads(s, &via_saml, "acme").await, 200);
+    for (what, t) in [
+        ("an enterprise connection", via_saml),
+        ("an org's own provider", via_acme),
+        (
+            "bound to no org",
+            token(
+                &auth0_iss,
+                "alice@acme.com",
+                json!({"org_id": "org_Nobody"}),
+            ),
+        ),
+        (
+            "an operator",
+            token(&auth0_iss, "olga@example.com", json!({"org_id": OPERATORS})),
+        ),
+    ] {
+        let (status, body) = mine(t).await;
+        assert_ne!(status, 200, "{what}: {body}");
+        assert!(body.to_string().contains("scope=mine"), "{what}: {body}");
+    }
+    admin(s, json!({"op": "remove_provider", "org": "acme"})).await;
+
     // An operator: `/me` says admin, and they manage orgs.
     let op = token(&auth0_iss, "olga@example.com", json!({"org_id": OPERATORS}));
     let (status, m) = me(s, &op, "acme").await;

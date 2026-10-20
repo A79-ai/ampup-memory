@@ -45,6 +45,7 @@ mod security_review;
 mod session_facts;
 mod session_lifecycle;
 mod signed_in_clients;
+mod starter_memory;
 mod supersession;
 mod support_session;
 mod table_refresh;

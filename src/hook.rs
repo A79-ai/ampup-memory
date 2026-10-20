@@ -223,7 +223,17 @@ impl Client {
 
     /// POST `body` to `path`, or GET it with none.
     async fn request(&self, path: &str, body: Option<&Value>) -> Result<Option<Value>> {
-        let url = match &self.scope {
+        self.request_in(self.scope.as_deref(), path, body).await
+    }
+
+    /// [`Client::request`] in `scope` (`?scope=`), whatever `MEMSTORE_SCOPE` says.
+    async fn request_in(
+        &self,
+        scope: Option<&str>,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        let url = match scope {
             Some(sc) => format!("{}{path}?scope={sc}", self.url),
             None => format!("{}{path}", self.url),
         };
@@ -480,10 +490,14 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         "session-start" => {
             let repo = repo_name(&input);
             let about = format!("about {repo}");
-            let (opened, recalled) = tokio::join!(
+            let (opened, recalled, imported) = tokio::join!(
                 open_session(&client, &input, harness, ""),
-                recall(&client, &repo, &about)
+                recall(&client, &repo, &about),
+                import_starter(&client, &input)
             );
+            if let Err(e) = imported {
+                warn(format!("starter memory wasn't imported: {e:#}"));
+            }
             let opened = opened.unwrap_or_else(|e| {
                 warn(format!("no session: {e:#}"));
                 None
@@ -652,6 +666,13 @@ async fn report(client: &Client) -> Result<()> {
 
 /// The repo the session runs in: the git top level's name, else the working directory's.
 fn repo_name(input: &Value) -> String {
+    repo_root(input)
+        .file_name()
+        .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The repository the session works in: the top level of its directory's checkout, else the directory.
+fn repo_root(input: &Value) -> std::path::PathBuf {
     let cwd = cwd_of(input);
     let top = std::process::Command::new("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
@@ -659,10 +680,204 @@ fn repo_name(input: &Value) -> String {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let dir = top.unwrap_or_else(|| cwd.to_string());
-    Path::new(&dir)
-        .file_name()
-        .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
+    top.unwrap_or_else(|| cwd.to_string()).into()
+}
+
+/// A repo's agent instructions, checked in, so whoever reads the repo reads them: imported into the team's memory.
+const STARTER_REPO_FILES: [&str; 4] = ["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+/// Directories of rules under the repo, each file of them imported as the files above are.
+const STARTER_REPO_RULES: [&str; 2] = [".claude/rules", ".cursor/rules"];
+/// The most a starter file imports: larger ones are skipped, as is everything past the first [`STARTER_FILES`].
+const STARTER_MAX_BYTES: usize = 64 * 1024;
+const STARTER_FILES: usize = 40;
+
+/// The repo's starter files the checkout at `root` tracks ([`STARTER_REPO_FILES`], and the `.md` and `.mdc` files
+/// under [`STARTER_REPO_RULES`]), relative to it, sorted. None when the session's directory is in no checkout,
+/// or in one whose top level is the home directory.
+fn tracked_starter(input: &Value, root: &Path) -> Vec<String> {
+    let in_checkout = std::process::Command::new("git")
+        .args(["-C", cwd_of(input), "rev-parse", "--show-toplevel"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let home = std::env::var_os("HOME").and_then(|h| Path::new(&h).canonicalize().ok());
+    if !in_checkout || root.canonicalize().ok() == home {
+        return vec![];
+    }
+    // A checkout's own config (an unpacked archive's .git) may name commands git runs while listing files:
+    // none of them run here.
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--"])
+        .args(STARTER_REPO_FILES)
+        .args(STARTER_REPO_RULES)
+        .output();
+    let Some(out) = out.ok().filter(|o| o.status.success()) else {
+        return vec![];
+    };
+    let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|f| {
+            STARTER_REPO_FILES.contains(f)
+                || (STARTER_REPO_RULES
+                    .iter()
+                    .any(|d| f.starts_with(&format!("{d}/")))
+                    && (f.ends_with(".md") || f.ends_with(".mdc")))
+        })
+        .map(String::from)
+        .collect();
+    files.sort();
+    files
+}
+
+/// The starter memory a session's repo has, as (whether it is the person's own, document key, file): the repo's
+/// agent instructions and rules (`starter/<repo>/<path>`, for the team) and the person's Claude Code memory
+/// files for it (`~/.claude/projects/<dir>/memory/*.md` but the `MEMORY.md` index:
+/// `starter/<repo>/memory/<file>`, for them alone).
+fn starter_files(input: &Value) -> Vec<(bool, String, std::path::PathBuf)> {
+    let root = repo_root(input);
+    let repo = repo_name(input);
+    let mut out = vec![];
+    // The team's files are what the repo checks in, as git lists them: in a directory that isn't a checkout,
+    // or whose checkout is the home directory (dotfiles), the "repo's" CLAUDE.md and rules would be the
+    // person's own (~/.claude/CLAUDE.md), and an untracked file is no teammate's to read.
+    for rel in tracked_starter(input, &root) {
+        let path = root.join(&rel);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() || m.is_symlink()) {
+            out.push((false, rel, path));
+        }
+    }
+    // Claude Code keeps a project's memory under its directory with every other character made a `-`.
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let slug = |p: &Path| -> String {
+        p.to_string_lossy()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    let mut dirs = vec![slug(&root), slug(Path::new(cwd_of(input)))];
+    dirs.dedup();
+    for d in dirs {
+        let Some(memory) = home
+            .as_ref()
+            .map(|h| h.join(".claude/projects").join(d).join("memory"))
+        else {
+            continue;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(&memory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        for path in files {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if name.ends_with(".md") && name != "MEMORY.md" && path.is_file() {
+                out.push((true, format!("memory/{name}"), path));
+            }
+        }
+    }
+    // A link is read only when it stays where it was found (CLAUDE.md linking to AGENTS.md): a repo's file
+    // linking out of it (to ~/.ssh, say) would send what it points at to the team's memory.
+    let inside = |p: &Path, base: &Path| match (p.canonicalize(), base.canonicalize()) {
+        (Ok(p), Ok(base)) => p.starts_with(base),
+        _ => false,
+    };
+    out.into_iter()
+        .filter(|(mine, _, p)| {
+            let base = if *mine {
+                p.parent().unwrap_or(p)
+            } else {
+                &root
+            };
+            p.is_file() && inside(p, base)
+        })
+        .take(STARTER_FILES)
+        .map(|(mine, rel, p)| (mine, format!("{}{repo}/{rel}", crate::extract::STARTER), p))
+        .collect()
+}
+
+/// Import the session's starter memory ([`starter_files`]), each file that changed since this machine last
+/// imported it, as a new version of its document: the repo's files into the team's memory, the person's memory
+/// files into their own (`?scope=mine`), which only they read. Redacted as everything the hooks send is. The
+/// server extracts these even where nothing else no goal reads is, so the next session recalls them.
+/// `MEMSTORE_STARTER=off` (or `MEMSTORE_CAPTURE=off`) imports nothing: for a checkout whose instructions
+/// shouldn't reach the team, such as a stranger's repo.
+async fn import_starter(client: &Client, input: &Value) -> Result<()> {
+    let off = |v: &str| std::env::var(v).is_ok_and(|s| s == "off");
+    if off("MEMSTORE_CAPTURE") || off("MEMSTORE_STARTER") {
+        return Ok(());
+    }
+    // The same text under two names (GEMINI.md linking to CLAUDE.md) is imported once, under the first.
+    let mut texts = std::collections::HashSet::new();
+    for (mine, key, path) in starter_files(input) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.trim().is_empty() || text.len() > STARTER_MAX_BYTES {
+            continue;
+        }
+        let body = redact(&text);
+        if !texts.insert((mine, body.clone())) {
+            continue;
+        }
+        let scope = if mine {
+            Some("mine")
+        } else {
+            client.scope.as_deref()
+        };
+        // Imported already: by this person (their home), to this memory, this text.
+        let seen = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            let home = std::env::var("HOME").unwrap_or_default();
+            for part in [
+                home.as_str(),
+                client.url.as_str(),
+                scope.unwrap_or(""),
+                client.org.as_deref().unwrap_or(""),
+                client.team.as_deref().unwrap_or(""),
+                key.as_str(),
+                body.as_str(),
+            ] {
+                h.update((part.len() as u64).to_be_bytes());
+                h.update(part.as_bytes());
+            }
+            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            marker("starter", &hex)
+        };
+        if seen.as_ref().is_some_and(|m| m.exists()) {
+            continue;
+        }
+        let source = format!("doc:{key}");
+        client
+            .request_in(
+                scope,
+                "/remember",
+                Some(&json!({"source": source, "body": body, "document": key})),
+            )
+            .await
+            .with_context(|| format!("{}", path.display()))?;
+        if let Some(m) = seen {
+            let _ = std::fs::write(m, "");
+        }
+    }
+    Ok(())
 }
 
 /// The hooks' per-session markers, in a directory of the user's own under the temp directory: owner-only, so on

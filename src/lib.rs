@@ -1243,6 +1243,27 @@ impl Session {
         self.vis.documents_under(prefix, who, at)
     }
 
+    /// The episode of each document's newest version under `prefix`, whoever may read it, for the first `limit`
+    /// keys in order: for the engine's own work.
+    pub fn newest_versions_under(&self, prefix: &str, limit: usize) -> HashSet<String> {
+        let mut keys: Vec<&String> = self
+            .vis
+            .documents
+            .versions
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .collect();
+        keys.sort();
+        keys.into_iter()
+            .take(limit)
+            .filter_map(|k| {
+                self.vis.documents.versions[k]
+                    .first()
+                    .map(|(_, id)| id.clone())
+            })
+            .collect()
+    }
+
     /// Every version of document `key` that `who` may read in this session, newest first, as (episode id,
     /// occurred_at, body): its history, where [`Session::document`] gives one version.
     pub async fn versions(

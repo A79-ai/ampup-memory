@@ -1340,6 +1340,13 @@ impl Directory {
         self.setting(scope, |s| s.extract, false)
     }
 
+    /// Whether the engine extracts `scope`'s starter documents (`crate::extract::STARTER`) where it extracts
+    /// nothing else no goal reads: unless its admins turned extraction off in so many words
+    /// (`set_settings {extract: false}`).
+    pub fn extracts_starter(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.extract, true)
+    }
+
     /// Whether the engine learns advice in `scope` on its own and judges its unrewarded runs
     /// (`crate::advice_loop`): its team's `advice` setting, else its org's; off where neither sets it, and in
     /// a scope the directory doesn't hold.

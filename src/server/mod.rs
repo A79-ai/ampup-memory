@@ -2259,6 +2259,9 @@ const RESERVED_SOURCES: [&str; 4] = ["mcp:", "goal:", "compile:", "advice:"];
 /// and learned advice ([`crate::advice::PREFIX`]), which `get_advice` serves as the scope's own.
 const RESERVED_DOCUMENTS: [&str; 2] = [crate::goal::PREFIX, crate::advice::PREFIX];
 
+/// The largest version of a starter document a note may write (the hooks send files of up to this).
+const STARTER_MAX_BYTES: usize = 64 * 1024;
+
 /// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
 fn reserved_source(source: &str) -> bool {
     let family = source
@@ -4281,10 +4284,11 @@ async fn mine_scope(state: &State, who: &Principal, via: &SignIn) -> Result<Scop
             who.user()
         );
         // The scope is named from the caller's id, so the id must be one the deployment vouches for: its own
-        // provider, not an org's (which vouches for its own members only, and could name anyone), and an
-        // email the provider says is verified.
+        // provider or the platform's Auth0 tenant (whose sign-ins carry the org their Organization binds, and
+        // only with an email said to be verified), not an org's (which vouches for its own members only, and
+        // could name anyone), and an email the provider says is verified.
         anyhow::ensure!(
-            via.orgs.is_none() && via.verified_email,
+            (via.orgs.is_none() || via.auth0) && via.verified_email,
             "scope=mine needs a sign-in through this deployment's identity provider with a verified email"
         );
         // And a person the directory still holds: one removed from every org loses it too.
@@ -7685,14 +7689,45 @@ async fn commit_remembered(
     // The id covers the source, and with it the author: the same text from someone else is another
     // episode, so nobody can re-ACL (hide or widen) or take over an episode another author wrote by
     // writing its body again. The newest ACL row of an id wins (`Store::episode_acls`).
-    let ep = crate::Episode::sourced(&provenance(who, source), body.as_bytes(), &entries);
+    let mut ep = crate::Episode::sourced(&provenance(who, source), body.as_bytes(), &entries);
     crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
-    let id = ep.episode_id.clone();
-    store.commit(scope, who.user(), &[ep], &[]).await?;
     let readers = match entries.as_slice() {
         ["*"] => format!("everyone who reads {scope}"),
         _ => acl.join(", "),
     };
+    // `document`: the text is a new version of that document. The same text as the version the caller
+    // sees now is no new version (teammates importing the same CLAUDE.md add it once).
+    match &args["document"] {
+        Value::Null => {}
+        Value::String(d) if !d.trim().is_empty() && d.len() <= 512 => {
+            // Only starter memory is kept in versions through a note: any other document (a goal's, advice, a
+            // connector's) is written by what owns it.
+            if !d.starts_with(crate::extract::STARTER) || reserved_document(d) {
+                return Err(ToolError(format!(
+                    "document: a note keeps only starter memory in versions, under {}",
+                    crate::extract::STARTER
+                ))
+                .into());
+            }
+            // Starter memory is extracted where nothing else is: a repo's instructions, not a corpus.
+            if body.len() > STARTER_MAX_BYTES {
+                return Err(ToolError(format!(
+                    "document: starter memory is at most {} KB",
+                    STARTER_MAX_BYTES / 1024
+                ))
+                .into());
+            }
+            if let Some((id, _, current)) = store.document(scope, who, d, None).await?
+                && current == body.as_bytes()
+            {
+                return Ok((id, readers));
+            }
+            ep.document = Some(d.clone());
+        }
+        _ => return Err(ToolError("document is a key of at most 512 bytes".into()).into()),
+    }
+    let id = ep.episode_id.clone();
+    store.commit(scope, who.user(), &[ep], &[]).await?;
     Ok((id, readers))
 }
 
