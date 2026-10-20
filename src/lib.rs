@@ -7,6 +7,14 @@
 // them: the server, the agent loop, extraction and the CLI's commands. Every core item is here at the same path.
 pub use memstore_core::*;
 
+// The `dylib` feature links every dependency from crates/memstore-deps, a dynamic library (dev builds only).
+#[cfg(feature = "dylib")]
+extern crate memstore_deps;
+#[cfg(all(feature = "dylib", not(debug_assertions)))]
+compile_error!(
+    "the dylib feature is for dev builds: a release binary built with it needs target/'s dylib to run"
+);
+
 pub mod advice;
 pub mod advice_loop;
 pub mod agent;

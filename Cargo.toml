@@ -72,8 +72,13 @@ name = "memstore"
 path = "src/main.rs"
 test = false
 
+[features]
+# Dev builds: link the dependencies from one dylib (crates/memstore-deps). Release builds stay static.
+dylib = ["dep:memstore-deps"]
+
 [dependencies]
 memstore-core = { path = "crates/memstore-core" }
+memstore-deps = { path = "crates/memstore-deps", optional = true }
 aes-gcm.workspace = true
 base64.workspace = true
 anyhow.workspace = true
