@@ -15,10 +15,12 @@ Words that look like secrets are redacted from everything the hooks send: notes,
 
 ## Install
 
-You need the `memstore` binary on your `PATH`: the hooks run `memstore hook <event>`, and the plugin's MCP server is `memstore mcp` (stdio). Sign in to your team's server once, then install the plugin:
+You need the `memstore` binary on your `PATH`: the hooks run `memstore hook <event>`, and the plugin's MCP server is `memstore mcp` (stdio). Install it from the releases (macOS or Linux, arm64 or x86_64; the repository is private, so through the GitHub CLI signed in as someone who can read it), sign in to your team's server once, then install the plugin:
 
 ```bash
+gh api -H 'Accept: application/vnd.github.raw' repos/A79-ai/ampup-memory/contents/install.sh | sh   # to ~/.local/bin
 memstore join https://memstore.example.com --org acme    # a browser sign-in; the CLI keeps and renews it
+memstore doctor                                          # checks it all
 ```
 
 ```text
