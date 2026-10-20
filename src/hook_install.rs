@@ -42,15 +42,19 @@ fn home() -> Result<PathBuf> {
         .context("HOME is not set")
 }
 
-/// The hook command for `event`: this binary, by its absolute path when it has one, so a harness that runs hooks
-/// without the user's PATH still finds it. Every part is shell-quoted.
-fn command(harness: Harness, event: &str, url: Option<&str>) -> String {
-    let exe = std::env::current_exe()
+/// This binary, by its absolute path when it has one, so a harness that runs hooks or MCP servers without the
+/// user's PATH still finds it.
+fn exe() -> String {
+    std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(String::from))
-        .unwrap_or_else(|| "memstore".into());
+        .unwrap_or_else(|| "memstore".into())
+}
+
+/// The hook command for `event`: [`exe`], every part shell-quoted.
+fn command(harness: Harness, event: &str, url: Option<&str>) -> String {
     let q = |s: &str| shlex::try_quote(s).map_or_else(|_| "memstore".into(), |q| q.into_owned());
-    let mut c = format!("{} hook {event} --harness {}", q(&exe), harness.name());
+    let mut c = format!("{} hook {event} --harness {}", q(&exe()), harness.name());
     if let Some(u) = url {
         c = format!("MEMSTORE_URL={} {c}", q(u));
     }
@@ -346,9 +350,36 @@ fn mcp_url(url: Option<&str>) -> String {
     }
 }
 
+/// How the agent reaches the memory's MCP server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mcp {
+    /// Over HTTP, at `--url` (else `MEMSTORE_URL`), with `MEMSTORE_TOKEN` where the harness can't read it from
+    /// the environment.
+    Http,
+    /// `memstore mcp`, a command the agent starts: it signs in as the CLI does (`memstore join`) and renews the
+    /// token itself, so no URL or token is written anywhere. What `memstore setup` installs.
+    SignedIn,
+}
+
 /// Install (or, with `remove`, uninstall) memstore in `harness`'s user config. Returns what changed.
 pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Result<Vec<Change>> {
+    apply_with(harness, url, Mcp::Http, remove, dry)
+}
+
+/// [`apply`], reaching the MCP server as `mcp` says. With [`Mcp::SignedIn`] the hooks carry no URL either: they
+/// read the CLI's context when they run.
+pub fn apply_with(
+    harness: Harness,
+    url: Option<&str>,
+    mcp: Mcp,
+    remove: bool,
+    dry: bool,
+) -> Result<Vec<Change>> {
     let home = home()?;
+    let signed_in = mcp == Mcp::SignedIn;
+    let url = if signed_in { None } else { url };
+    // The stdio entry each harness takes: the command and its arguments.
+    let stdio = json!({"command": exe(), "args": ["mcp"]});
     if let Some(u) = url {
         let p = url::Url::parse(u).with_context(|| format!("--url {u} is not a URL"))?;
         if !matches!(p.scheme(), "http" | "https") || p.host_str().is_none() {
@@ -361,7 +392,7 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
     };
     let token = std::env::var("MEMSTORE_TOKEN")
         .ok()
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty() && !signed_in);
     let mut out = vec![];
     let mut done = |path: PathBuf, changed: bool, what: &str| {
         if changed {
@@ -404,8 +435,15 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
             servers.remove("memstore");
             if !remove {
                 let mut t = toml_edit::Table::new();
-                t["url"] = toml_edit::value(mcp_url(url));
-                t["bearer_token_env_var"] = toml_edit::value("MEMSTORE_TOKEN");
+                if signed_in {
+                    t["command"] = toml_edit::value(exe());
+                    let mut args = toml_edit::Array::new();
+                    args.push("mcp");
+                    t["args"] = toml_edit::value(args);
+                } else {
+                    t["url"] = toml_edit::value(mcp_url(url));
+                    t["bearer_token_env_var"] = toml_edit::value("MEMSTORE_TOKEN");
+                }
                 servers.insert("memstore", toml_edit::Item::Table(t));
             }
             let changed = write(&path, &toml.to_string(), dry, false)?;
@@ -418,7 +456,10 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
             let servers = object_at(&mut doc, "mcpServers", &path)?;
             servers.remove("memstore");
             if !remove {
-                let mut entry = json!({"httpUrl": mcp_url(url)});
+                let mut entry = match signed_in {
+                    true => stdio.clone(),
+                    false => json!({"httpUrl": mcp_url(url)}),
+                };
                 if let Some(t) = &token {
                     entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
                 }
@@ -449,8 +490,11 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
             if !remove {
                 servers.insert(
                     "memstore".into(),
-                    json!({"url": mcp_url(url),
-                           "headers": {"Authorization": "Bearer ${env:MEMSTORE_TOKEN}"}}),
+                    match signed_in {
+                        true => stdio.clone(),
+                        false => json!({"url": mcp_url(url),
+                                        "headers": {"Authorization": "Bearer ${env:MEMSTORE_TOKEN}"}}),
+                    },
                 );
             }
             prune(&mut doc, "mcpServers");
@@ -481,7 +525,12 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
             let servers = object_at(&mut doc, "mcpServers", &path)?;
             servers.remove("memstore");
             if !remove {
-                let mut entry = json!({"type": "http", "url": mcp_url(url), "tools": ["*"]});
+                let mut entry = match signed_in {
+                    true => {
+                        json!({"type": "local", "command": exe(), "args": ["mcp"], "tools": ["*"]})
+                    }
+                    false => json!({"type": "http", "url": mcp_url(url), "tools": ["*"]}),
+                };
                 if let Some(t) = &token {
                     entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
                 }
@@ -504,4 +553,71 @@ pub fn apply(harness: Harness, url: Option<&str>, remove: bool, dry: bool) -> Re
 /// from the environment).
 pub fn writes_token(harness: Harness) -> bool {
     matches!(harness, Harness::Gemini | Harness::Copilot)
+}
+
+/// Where Claude Code finds the memstore plugin: this repository is its marketplace (`.claude-plugin/`).
+const MARKETPLACE: &str = "memstore";
+const MARKETPLACE_REPO: &str = "A79-ai/ampup-memory";
+const PLUGIN: &str = "memstore@memstore";
+
+/// Declares the memstore plugin in Claude Code's user settings (`~/.claude/settings.json`): its marketplace in
+/// `extraKnownMarketplaces` and the plugin in `enabledPlugins`. At its next start Claude Code clones the
+/// marketplace (with the machine's git credentials: the repository is private) and installs the plugin, with no
+/// prompt. With `remove`, takes both out. Everything else in the file is kept, and it's backed up first.
+pub fn claude_code(remove: bool, dry: bool) -> Result<Vec<Change>> {
+    let path = home()?.join(".claude/settings.json");
+    let mut doc = read_json(&path)?;
+    let markets = object_at(&mut doc, "extraKnownMarketplaces", &path)?;
+    markets.remove(MARKETPLACE);
+    if !remove {
+        markets.insert(
+            MARKETPLACE.into(),
+            json!({"source": {"source": "github", "repo": MARKETPLACE_REPO}}),
+        );
+    }
+    prune(&mut doc, "extraKnownMarketplaces");
+    let plugins = object_at(&mut doc, "enabledPlugins", &path)?;
+    plugins.remove(PLUGIN);
+    if !remove {
+        plugins.insert(PLUGIN.into(), json!(true));
+    }
+    prune(&mut doc, "enabledPlugins");
+    let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
+    Ok(match changed {
+        true => vec![Change {
+            path,
+            what: format!(
+                "the plugin {}",
+                if remove {
+                    "removed"
+                } else {
+                    "declared: Claude Code installs it at its next start"
+                }
+            ),
+        }],
+        false => vec![],
+    })
+}
+
+/// The coding agents set up on this machine: those whose user config directory exists (Claude Code also when
+/// `claude` is on the PATH).
+pub fn detected() -> Vec<Harness> {
+    let Ok(home) = home() else {
+        return vec![];
+    };
+    let on_path = |cmd: &str| {
+        std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+    };
+    [
+        (Harness::ClaudeCode, ".claude"),
+        (Harness::Codex, ".codex"),
+        (Harness::Gemini, ".gemini"),
+        (Harness::Cursor, ".cursor"),
+        (Harness::Copilot, ".copilot"),
+    ]
+    .into_iter()
+    .filter(|(h, dir)| home.join(dir).is_dir() || (*h == Harness::ClaudeCode && on_path("claude")))
+    .map(|(h, _)| h)
+    .collect()
 }

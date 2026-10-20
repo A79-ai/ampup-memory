@@ -28,7 +28,7 @@ memstore doctor                                          # checks it all
 /plugin install memstore@memstore
 ```
 
-That is all: the hooks and the MCP server find the server, org and team in the CLI's context (`memstore use` switches it), sign in as you, and renew the token before it expires. `memstore doctor` (or `/memstore:status`) checks it all.
+Or `memstore setup <server> --org <org>` does both (and sets up the other coding agents found). That is all: the hooks and the MCP server find the server, org and team in the CLI's context (`memstore use` switches it), sign in as you, and renew the token before it expires. `memstore doctor` (or `/memstore:status`) checks it all.
 
 On a laptop with no team server, run one with goal-blind extraction on (Claude Haiku 5.5 on OpenRouter, the default model); with no context, the plugin uses it:
 

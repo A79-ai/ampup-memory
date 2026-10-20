@@ -58,6 +58,25 @@ pub enum PeopleCmd {
         #[arg(long)]
         no_browser: bool,
     },
+    /// Set this machine up for a team's memory in one go: sign in (as `join`, unless already signed in to that
+    /// org there), then install memstore in every coding agent found here (Claude Code's plugin; the hooks and
+    /// the `memstore mcp` server for Codex, Gemini, Cursor and Copilot, signed in as the CLI is: no URL or token
+    /// is written anywhere), then check it all (`memstore doctor`)
+    Setup {
+        server: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        team: Option<String>,
+        /// Only these agents (claude-code, codex, gemini, cursor, copilot), comma-separated; else every one found
+        #[arg(long, value_delimiter = ',')]
+        harness: Vec<String>,
+        #[arg(long)]
+        no_browser: bool,
+        /// Say what would change, and change nothing (no sign-in either)
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Switch context: a context's name, or `<org>` / `<org>/<team>` on the current server
     Use { target: String },
     /// Who you are and which memory you're pointed at
@@ -731,6 +750,24 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             team,
             no_browser,
         } => join(server, org.as_deref(), team.as_deref(), *no_browser).await?,
+        PeopleCmd::Setup {
+            server,
+            org,
+            team,
+            harness,
+            no_browser,
+            dry_run,
+        } => {
+            set_up_machine(
+                server,
+                org.as_deref(),
+                team.as_deref(),
+                harness,
+                *no_browser,
+                *dry_run,
+            )
+            .await?
+        }
         PeopleCmd::Use { target } => {
             let mut config = Config::load()?;
             if config.contexts.contains_key(target) {
@@ -1579,6 +1616,74 @@ async fn join(server: &str, org: Option<&str>, team: Option<&str>, no_browser: b
     config.save()?;
     println!("Switched to context {name}");
     Ok(())
+}
+
+/// `memstore setup`: sign in unless already signed in to `org` on `server`, install memstore in each coding agent
+/// (`harnesses`, else every one found), then `memstore doctor`.
+async fn set_up_machine(
+    server: &str,
+    org: Option<&str>,
+    team: Option<&str>,
+    harnesses: &[String],
+    no_browser: bool,
+    dry: bool,
+) -> Result<()> {
+    use crate::hook::Harness;
+    use crate::hook_install::{self, Mcp};
+    let server = server.trim_end_matches('/');
+    let agents: Vec<Harness> = match harnesses {
+        [] => hook_install::detected(),
+        named => named
+            .iter()
+            .map(|h| Harness::parse(h))
+            .collect::<Result<_>>()?,
+    };
+    if agents.is_empty() {
+        anyhow::bail!(
+            "no coding agent found here (Claude Code, Codex, Gemini CLI, Cursor or Copilot): name one with --harness"
+        );
+    }
+    // Already signed in there, as a member of the org: keep that sign-in and point the context at it.
+    let signed_in = match org {
+        Some(o) => client::call_on(server, Some(o), team, "GET", "/me", None)
+            .await
+            .is_ok_and(|me| me["memberships"].get(o).is_some()),
+        None => false,
+    };
+    match (dry, signed_in) {
+        (true, true) => println!("signed in to {server} already: would keep it"),
+        (true, false) => println!("would sign in to {server} (memstore join)"),
+        (false, true) => {
+            let mut ctx = Context::default();
+            ctx.set("server", Some(server))?;
+            ctx.set("org", org)?;
+            ctx.set("team", team)?;
+            let name = ctx.default_name();
+            let mut config = Config::load()?;
+            config.put_context(&name, ctx);
+            config.save()?;
+            println!("Signed in to {server} already; switched to context {name}");
+        }
+        (false, false) => join(server, org, team, no_browser).await?,
+    }
+    let lead = if dry { "would change" } else { "changed" };
+    for h in &agents {
+        let changes = match h {
+            Harness::ClaudeCode => hook_install::claude_code(false, dry)?,
+            h => hook_install::apply_with(*h, None, Mcp::SignedIn, false, dry)?,
+        };
+        if changes.is_empty() {
+            println!("{}: already set up", h.name());
+        }
+        for c in &changes {
+            println!("{lead} {}: {}", c.path.display(), c.what);
+        }
+    }
+    if dry {
+        return Ok(());
+    }
+    println!("restart each agent to load memstore. Checking:");
+    crate::hook::doctor().await
 }
 
 /// Suggested answers, by the kind of memory.

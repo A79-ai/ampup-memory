@@ -363,8 +363,11 @@ impl Person {
 
     pub(crate) fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
+        // Their own home too: what a command writes for a coding agent (`memstore setup`) lands there, never in
+        // the developer's.
         c.args(args)
             .env("MEMSTORE_CONFIG_DIR", self.home.path())
+            .env("HOME", self.home.path())
             .env_remove("MEMSTORE_PLATFORM")
             .env_remove("MEMSTORE_LOGIN_PORT");
         c
@@ -432,7 +435,7 @@ impl Person {
     }
 
     /// The bearer the CLI holds for its context.
-    async fn token(&self) -> String {
+    pub(crate) async fn token(&self) -> String {
         let (ok, out) = self.run(&["auth", "print-token"]).await;
         assert!(ok, "{out}");
         out.trim().to_string()

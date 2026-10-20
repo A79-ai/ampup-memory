@@ -33,6 +33,7 @@ mod isolation;
 mod latency;
 mod load;
 mod local_serve;
+mod memstore_setup;
 mod offboarding;
 mod operations;
 mod org_team_flow;
