@@ -606,11 +606,29 @@ pub struct Settings {
     /// everywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<bool>,
+    /// The model the scope's episodes are extracted with, on the server's extraction backend, instead of the
+    /// server's (`MEMSTORE_EXTRACT_MODEL`). The operator's to set: a model spends the platform's budget.
+    /// Empty: back to the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_model: Option<String>,
+    /// The model goals' skill libraries are compiled with, on the compile backend (`MEMSTORE_COMPILE_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_model: Option<String>,
+    /// The model each skill's AIP graph is compiled with, on the compile backend (`MEMSTORE_AIP_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aip_model: Option<String>,
 }
 
 impl Settings {
     pub fn is_empty(&self) -> bool {
-        self.compile.is_none() && self.advice.is_none() && self.extract.is_none()
+        self.compile.is_none()
+            && self.advice.is_none()
+            && self.extract.is_none()
+            && !self.sets_models()
+    }
+    /// Whether it names a model (the operator's to set).
+    pub fn sets_models(&self) -> bool {
+        self.extract_model.is_some() || self.compile_model.is_some() || self.aip_model.is_some()
     }
     /// What `other` sets, over this.
     fn merge(&mut self, other: Settings) {
@@ -623,7 +641,24 @@ impl Settings {
         if other.extract.is_some() {
             self.extract = other.extract;
         }
+        for (mine, theirs) in [
+            (&mut self.extract_model, other.extract_model),
+            (&mut self.compile_model, other.compile_model),
+            (&mut self.aip_model, other.aip_model),
+        ] {
+            if theirs.is_some() {
+                *mine = theirs;
+            }
+        }
     }
+}
+
+/// A model id as the backends name them (`anthropic/claude-haiku-5.5`, `qwen/qwen3.7-plus`, `gpt-5-mini`), or
+/// empty for the server's own.
+pub fn valid_model(m: &str) -> bool {
+    m.len() <= 128
+        && m.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._:-@".contains(&b))
 }
 
 /// What an org told `memstore org init` it wants from memory.
@@ -1354,6 +1389,25 @@ impl Directory {
         self.setting(scope, |s| s.advice, false)
     }
 
+    /// The model `scope` runs a job on (`pick`: [`Settings::extract_model`], `compile_model` or `aip_model`):
+    /// its team's, else its org's; none (the server's own) where neither names one, or in a scope the
+    /// directory doesn't hold.
+    pub fn model(
+        &self,
+        scope: &crate::Scope,
+        pick: impl Fn(&Settings) -> Option<&String>,
+    ) -> Option<String> {
+        let org = scope.org_name().and_then(|o| self.orgs.get(o))?;
+        let named = |s: &Settings| pick(s).filter(|m| !m.is_empty()).cloned();
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(named)
+            .or_else(|| named(&org.settings))
+    }
+
     /// A setting in `scope`: its team's, else its org's, else `default`, which a scope the directory doesn't hold
     /// also gets.
     fn setting(
@@ -1666,8 +1720,8 @@ pub fn valid_auth0_org(id: &str) -> bool {
 
 impl Change {
     /// Whether an operator (`SignIn::operator`) may make this change in `dir`, as an admin key would:
-    /// create an org, bind (or rebind) it to Auth0, set its admins and members, and make or revoke its
-    /// `ingest` keys (the control plane's feed into a new org; an ingest key only writes). Nothing else an
+    /// create an org, bind (or rebind) it to Auth0, set its admins and members, choose its models, and make or
+    /// revoke its `ingest` keys (the control plane's feed into a new org; an ingest key only writes). Nothing else an
     /// admin key may do (delete an org, its teams, other keys, providers, domains, profile, imports) is
     /// theirs directly, but an admin they make, themselves included, holds everything an org admin holds
     /// there: an ingest key reaches no further than that.
@@ -1678,6 +1732,13 @@ impl Change {
             | Change::AddMember { .. }
             | Change::RemoveMember { .. }
             | Change::Invite { .. } => true,
+            // An org's models, and nothing else of its settings.
+            Change::SetSettings { settings, .. } => {
+                settings.sets_models()
+                    && settings.compile.is_none()
+                    && settings.advice.is_none()
+                    && settings.extract.is_none()
+            }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } => dir
                 .orgs
@@ -2093,8 +2154,28 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false, \"extract\": true|false}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
+            }
+            // A model spends the platform's model budget: the operator's to choose, never an org admin's.
+            if settings.sets_models() && !superuser {
+                refuse!(
+                    "{me} may not set org {org_name}'s models: they spend the platform's model budget, so only the operator (an admin key or an operator sign-in) may"
+                );
+            }
+            for m in [
+                &settings.extract_model,
+                &settings.compile_model,
+                &settings.aip_model,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !valid_model(m) {
+                    refuse!(
+                        "invalid model {m:?}: a backend's model id, such as anthropic/claude-haiku-5.5"
+                    );
+                }
             }
             let mut e = ev("org.settings").detail(&serde_json::to_string(settings)?);
             if let Some(t) = team {

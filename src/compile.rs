@@ -59,13 +59,16 @@ fn batch_chars() -> usize {
 fn max_tokens() -> u32 {
     env_count("MEMSTORE_COMPILE_MAX_TOKENS", 16_000) as u32
 }
-/// The model each skill's AIP graph is compiled with (`MEMSTORE_AIP_MODEL`), on the compile backend; otherwise
-/// the compile model. A graph restates one skill, so a smaller model can write it while another writes the library.
-fn aip_model() -> Option<String> {
-    std::env::var("MEMSTORE_AIP_MODEL")
-        .ok()
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
+/// The model each skill's AIP graph is compiled with: the one `cx` was given (an org's `aip_model`), else
+/// `MEMSTORE_AIP_MODEL`, on the compile backend; otherwise the compile model. A graph restates one skill, so a
+/// smaller model can write it while another writes the library.
+fn aip_model(cx: &Extractor) -> Option<String> {
+    cx.aip_model().map(str::to_string).or_else(|| {
+        std::env::var("MEMSTORE_AIP_MODEL")
+            .ok()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+    })
 }
 fn env_count(var: &str, default: usize) -> usize {
     std::env::var(var)
@@ -206,7 +209,7 @@ fn short_hash(bytes: &[u8]) -> String {
 pub fn compiler_id(goal: &Stored, cx: &Extractor) -> String {
     let g = serde_json::to_vec(&goal.goal).unwrap_or_default();
     let prompts = format!("{C2S_PROMPT}{AIP_PROMPT}");
-    let model = match aip_model() {
+    let model = match aip_model(cx) {
         Some(m) => format!("{}+aip={m}", cx.model()),
         None => cx.model().to_string(),
     };
@@ -779,7 +782,7 @@ async fn compile_batch(
         written.push((slug, text, meta.sources));
     }
     // Each changed skill's AIP graph.
-    let ax = aip_model().map(|m| cx.with_model(&m));
+    let ax = aip_model(cx).map(|m| cx.with_model(&m));
     let ax = ax.as_ref().unwrap_or(cx);
     let graphs: Vec<(String, Result<Option<Aip>>, Vec<String>)> =
         futures::stream::iter(written.iter().cloned())

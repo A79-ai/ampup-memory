@@ -203,6 +203,39 @@ pub enum OrgCmd {
         #[arg(long, conflicts_with = "rules")]
         clear: bool,
     },
+    /// Show the org's settings, or set them (the org's, or with --team one team's): whether it compiles goals,
+    /// learns advice and extracts goal-blind (org admins), and the models it runs on, on the server's backends
+    /// (the operator only, as a model spends the platform's budget; "" puts one back to the server's)
+    Settings {
+        org: String,
+        #[arg(long)]
+        team: Option<String>,
+        /// Compile active goals' skills and AIP graphs (default true)
+        #[arg(long)]
+        compile: Option<bool>,
+        /// Learn advice from rewarded runs on its own (default false)
+        #[arg(long)]
+        advice: Option<bool>,
+        /// Extract episodes no goal reads, goal-blind (default false)
+        #[arg(long)]
+        extract: Option<bool>,
+        /// The model facts are extracted with (e.g. anthropic/claude-haiku-5.5)
+        #[arg(long)]
+        extract_model: Option<String>,
+        /// The model goals' skill libraries are compiled with (e.g. qwen/qwen3.7-plus)
+        #[arg(long)]
+        compile_model: Option<String>,
+        /// The model each skill's AIP graph is compiled with (e.g. anthropic/claude-haiku-5.5)
+        #[arg(long)]
+        aip_model: Option<String>,
+    },
+    /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
+    /// tenant counts in the org only from that Organization (for an AmpUp org, its webapp org id)
+    BindAuth0 {
+        org: String,
+        /// The Organization's id, org_…
+        auth0_org: String,
+    },
     /// Make the org's members, roles and teams match an IdP export (JSON or CSV `user,role,team;team`)
     Sync {
         file: PathBuf,
@@ -894,6 +927,53 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         }
         PeopleCmd::Org(OrgCmd::List) => print_json(&to.view(None).await?)?,
         PeopleCmd::Org(OrgCmd::Show { org }) => print_json(&to.view(Some(&org_of(org)?)).await?)?,
+        PeopleCmd::Org(OrgCmd::Settings {
+            org,
+            team,
+            compile,
+            advice,
+            extract,
+            extract_model,
+            compile_model,
+            aip_model,
+        }) => {
+            let settings = directory::Settings {
+                compile: *compile,
+                advice: *advice,
+                extract: *extract,
+                extract_model: extract_model.clone(),
+                compile_model: compile_model.clone(),
+                aip_model: aip_model.clone(),
+            };
+            if settings.is_empty() {
+                let view = to.view(Some(org)).await?;
+                let v = match team {
+                    Some(t) => &view["team_settings"][t],
+                    None => &view["settings"],
+                };
+                print_json(v)?;
+            } else {
+                to.change(
+                    Change::SetSettings {
+                        org: org.clone(),
+                        team: team.clone(),
+                        settings,
+                    },
+                    false,
+                )
+                .await?;
+            }
+        }
+        PeopleCmd::Org(OrgCmd::BindAuth0 { org, auth0_org }) => {
+            to.change(
+                Change::SetAuth0Org {
+                    org: org.clone(),
+                    auth0_org: Some(auth0_org.clone()),
+                },
+                false,
+            )
+            .await?;
+        }
         PeopleCmd::Team(TeamCmd::List { org }) => {
             let view = to.view(Some(&org_of(org)?)).await?;
             for (t, members) in view["teams"].as_object().into_iter().flatten() {

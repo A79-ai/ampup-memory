@@ -220,6 +220,8 @@ pub struct Extractor {
     model: String,
     /// Through OpenRouter's Batch API ([`batch`]) rather than one call at a time.
     batch: bool,
+    /// When it compiles: the model for AIP graphs, over `MEMSTORE_AIP_MODEL` (an org's setting).
+    aip_model: Option<String>,
     /// Tokens its replies reported using, shared by its clones (not by [`Extractor::with_model`]'s).
     usage: Arc<Usage>,
 }
@@ -489,12 +491,26 @@ impl Extractor {
             auth,
             model,
             batch,
+            aip_model: None,
             usage: Arc::default(),
         }))
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// The same, with AIP graphs on `model` (an org's `aip_model`) instead of `MEMSTORE_AIP_MODEL`.
+    pub fn with_aip_model(&self, model: &str) -> Self {
+        Extractor {
+            aip_model: Some(model.to_string()),
+            ..self.clone()
+        }
+    }
+
+    /// The model AIP graphs go to, when one was given ([`Extractor::with_aip_model`]).
+    pub(crate) fn aip_model(&self) -> Option<&str> {
+        self.aip_model.as_deref()
     }
 
     /// Whether requests go through OpenRouter's Batch API.

@@ -627,13 +627,19 @@ pub async fn serve_with(
                 tokio::time::sleep(wait).await;
                 let store = st.store.read().unwrap().clone();
                 let scopes = walk.next(&st, &store).await;
-                let (ex, agg, store) = (&ex, &agg, &store);
+                let dir = crate::people::directory::Directory::load(&store).await.ok();
+                let (ex, agg, store, dir) = (&ex, &agg, &store, &dir);
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
                 use futures::StreamExt;
                 let done: Vec<(usize, usize, usize)> = futures::stream::iter(scopes)
                     .map(|scope| async move {
                         let (mut read, mut down, mut waiting) = (0, 0, 0);
+                        // The org's (or team's) extraction model, where the operator chose one.
+                        let ex = &match dir.as_ref().and_then(|d| d.model(&scope, |s| s.extract_model.as_ref())) {
+                            Some(m) => ex.with_model(&m),
+                            None => ex.clone(),
+                        };
                         match crate::extract::run(store, &scope, ex, 200).await {
                             Ok(r) => {
                                 if r.episodes + r.failed > 0 {
@@ -715,6 +721,8 @@ pub async fn serve_with(
                     .filter(|s| dir.as_ref().is_some_and(|d| d.compiles(s)));
                 let (mut read, mut down) = (0, 0);
                 for scope in scopes {
+                    // The org's (or team's) models, where the operator chose them (`set_settings`).
+                    let cx = scoped_models(&cx, dir.as_ref(), &scope);
                     match crate::compile::run_goals(&store, &scope, crate::MAIN, &cx, 100).await {
                         Ok(runs) => {
                             for (goal, r) in runs {
@@ -1931,6 +1939,26 @@ impl std::error::Error for BadRequest {}
 
 /// `source_prefix` must be at least this long.
 const MIN_PREFIX: usize = 4;
+
+/// The compiler for `scope`: `cx` with the skill-library and AIP-graph models its org (or team) names
+/// (`set_settings {compile_model, aip_model}`), on `cx`'s backend; as it is where neither names one.
+fn scoped_models(
+    cx: &crate::extract::Extractor,
+    dir: Option<&crate::people::directory::Directory>,
+    scope: &Scope,
+) -> crate::extract::Extractor {
+    let Some(dir) = dir else {
+        return cx.clone();
+    };
+    let cx = match dir.model(scope, |s| s.compile_model.as_ref()) {
+        Some(m) => cx.with_model(&m),
+        None => cx.clone(),
+    };
+    match dir.model(scope, |s| s.aip_model.as_ref()) {
+        Some(m) => cx.with_aip_model(&m),
+        None => cx,
+    }
+}
 
 /// `/installations` (public port, an admin API key): who owns each connector installation, kept in
 /// `memory_system.installations`. Body `{"op": ...}`:
