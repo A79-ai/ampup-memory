@@ -352,13 +352,14 @@ fn tail(text: &str, max: usize) -> &str {
     }
 }
 
+/// A fence none of `texts` holds, made from them ([`crate::extract::fence`]).
 fn fence(texts: &[&str]) -> String {
-    loop {
-        let f = format!("----- {} -----", uuid::Uuid::new_v4().simple());
-        if !texts.iter().any(|t| t.contains(&f)) {
-            return f;
-        }
-    }
+    crate::extract::fence(texts)
+}
+
+/// Whether a reply holds a JSON object.
+fn has_json(reply: &str) -> bool {
+    json_object(reply).is_some()
 }
 
 /// The JSON object in a model's reply, which may wrap it in prose or a code fence.
@@ -564,7 +565,8 @@ async fn sort(cx: &Extractor, map: &mut Map, goals: &str, todo: &[&Run]) -> Resu
                 .replace("{map}", &serde_json::to_string_pretty(&sort_view(map))?)
                 .replace("{fence}", &f)
                 .replace("{tasks}", &tasks);
-            let reply = cx.complete(&prompt).await?;
+            // A reply with no JSON fails the learn, which asks again next time: the cache keeps only one with.
+            let reply = cx.complete_if(&prompt, 16_000, has_json).await?;
             let Some(v) = json_object(&reply) else {
                 return Err(Refused("the advice sort reply has no JSON".into()).into());
             };
@@ -682,7 +684,7 @@ async fn link(cx: &Extractor, map: &mut Map, goals: &str, catalog: &[SkillRef]) 
             .replace("{fence}", &f)
             .replace("{situations}", &situations)
             .replace("{procedures}", &procedures);
-        let reply = cx.complete(&prompt).await?;
+        let reply = cx.complete_if(&prompt, 16_000, has_json).await?;
         let Some(v) = json_object(&reply) else {
             return Err(Refused("the advice link reply has no JSON".into()).into());
         };
@@ -806,7 +808,16 @@ async fn note(
         .replace("{procedures}", &procedures)
         .replace("{fence}", &f)
         .replace("{runs}", &text);
-    let reply = cx.complete(&prompt).await?;
+    // An answer that isn't a note is dropped, and the next learn asks again: the cache keeps only a note.
+    let reply = cx
+        .complete_if(&prompt, 16_000, |r| as_note(r).is_some())
+        .await?;
+    Ok(as_note(&reply).map(String::from))
+}
+
+/// The note in an advisor's answer: markdown with the sections asked for, out of any code fence; none when it
+/// isn't one.
+fn as_note(reply: &str) -> Option<&str> {
     let body = reply
         .trim()
         .trim_start_matches("```markdown")
@@ -817,7 +828,7 @@ async fn note(
         && ["## When", "## Steps", "## Pitfalls"]
             .iter()
             .all(|s| body.contains(s));
-    Ok(ok.then(|| body.to_string()))
+    ok.then_some(body)
 }
 
 /// The routing index over the situations that have a note or a linked procedure.

@@ -806,7 +806,21 @@ fn main() -> Result<()> {
         .enable_all()
         .thread_stack_size(8 << 20)
         .build()?;
-    let done = rt.block_on(Box::pin(run(cli.command, cli.direct)));
+    // The command itself is polled by the thread that blocks on it, not a worker: in a debug build its frames (the
+    // command's own, then a compile's reading the catalog) outgrow the 8 MiB a process's main thread gets, and
+    // `goal compile` overflowed it. So it blocks on a thread of its own, with room to spare.
+    let done = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("main".into())
+            .stack_size(64 << 20)
+            .spawn_scoped(s, || rt.block_on(Box::pin(run(cli.command, cli.direct))))
+            .map(|t| t.join())
+    });
+    let done = match done {
+        Ok(Ok(done)) => done,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(e) => Err(anyhow::Error::from(e).context("a thread for the command")),
+    };
     // Dropping the runtime would wait for every blocking thread still running, however long: a command that is
     // done (a server told to stop) must not be kept alive by work no one waits for. Ten seconds lets a short
     // one (a file write) finish.
@@ -828,9 +842,13 @@ async fn advice(store: &Store, scope: &str, acl: &[String], min_wrong: usize) ->
     })?;
     let done = memstore::advice::learn(store, &Scope::parse(scope)?, &cx, acl, min_wrong).await?;
     let (tin, tout) = cx.usage();
+    let calls = cx.calls();
+    // Tokens paid for, and those of the replies the model-call cache gave (paid for once, by an earlier build).
     println!(
         "{}",
-        serde_json::json!({"learned": done, "tokens": {"in": tin, "out": tout}})
+        serde_json::json!({"learned": done,
+            "tokens": {"in": tin, "out": tout, "cached": {"in": calls.cached_in, "out": calls.cached_out}},
+            "calls": {"paid": calls.paid, "cached": calls.cached}})
     );
     Ok(())
 }
@@ -998,12 +1016,13 @@ async fn aggregate(
     }
     let r = memstore::aggregate::run(store, &scope, &ex, now, subject, None).await?;
     println!(
-        "{}: {} subjects summarised, {} rows, {} waiting for a fuller batch, {} failed",
+        "{}: {} subjects summarised, {} rows, {} waiting for a fuller batch, {} failed; {}",
         ex.model(),
         r.subjects,
         r.rows,
         r.waiting,
-        r.failed
+        r.failed,
+        ex.calls()
     );
     Ok(())
 }
@@ -1052,12 +1071,13 @@ async fn extract(
         memstore::extract::run_on(store, &scope, branch, &ex, limit).await?
     };
     println!(
-        "{}: read {} episodes, {} facts, ended {}, {} failed (retried next run)",
+        "{}: read {} episodes, {} facts, ended {}, {} failed (retried next run); {}",
         ex.id(),
         r.episodes,
         r.facts,
         r.closed,
-        r.failed
+        r.failed,
+        ex.calls()
     );
     Ok(())
 }
@@ -1069,7 +1089,25 @@ fn principal(user: &str) -> Principal {
     Principal::new(user, &groups)
 }
 
+/// Whether `cmd` builds a memory: what it asks the models is kept in the model-call cache unless
+/// `MEMSTORE_MODEL_CACHE` says otherwise, so building the same memory again (a fresh store of the same inputs, a
+/// rebuild) pays for no call twice. A server serving people keeps none unless told.
+fn builds(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Goal(GoalCmd::Compile { .. } | GoalCmd::Backfill { .. })
+            | Cmd::Extract { .. }
+            | Cmd::Advice { .. }
+            | Cmd::Aggregate { .. }
+            | Cmd::Load { .. }
+            | Cmd::Serve { local: Some(_), .. }
+    )
+}
+
 async fn run(cmd: Cmd, direct: bool) -> Result<()> {
+    if builds(&cmd) {
+        memstore::extract::cache::default_to(memstore::extract::cache::build_location());
+    }
     // Commands that need no catalog.
     match &cmd {
         // Brings its own: everything under one directory.
@@ -2047,7 +2085,7 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             );
             let r = memstore::compile::run(store, &scope_, &branch, &g, &cx, limit).await?;
             println!(
-                "{scope} on {branch}: goal {id} with {}: {} sources compiled ({} not its sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down)",
+                "{scope} on {branch}: goal {id} with {}: {} sources compiled ({} not its sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
                 cx.model(),
                 r.episodes,
                 r.skipped,
@@ -2055,7 +2093,8 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
                 r.aip,
                 r.dropped,
                 r.failed,
-                r.unavailable
+                r.unavailable,
+                cx.calls()
             );
             anyhow::ensure!(
                 r.unavailable == 0,
@@ -2477,6 +2516,8 @@ async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) ->
     // Unless MEMSTORE_EMBED_CACHE says otherwise, index updates keep the vectors they compute beside the index, so
     // the same text in another scope, workspace or branch of this store, or a rebuilt index, isn't embedded again.
     memstore::search::embed_cache::default_to(dir.join("embeddings").display().to_string());
+    // Its store is a build (a benchmark's, a laptop's): the model calls it makes are kept in the model-call cache
+    // builds share (`run` set it), so serving the same store rebuilt asks nothing twice.
     let groups = if groups.is_empty() {
         vec!["local".to_string()]
     } else {

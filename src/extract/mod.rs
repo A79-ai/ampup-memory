@@ -48,6 +48,8 @@
 //! - `MEMSTORE_EXTRACT_PARALLEL`: requests in flight at once (default 8).
 //! - `MEMSTORE_EXTRACT_GOAL_BLIND=1` (or `on`, `true`): also extract the episodes no active goal reads, with the
 //!   prompt below. Unset, only what active goals read is extracted.
+//! - `MEMSTORE_MODEL_CACHE`: where replies are kept by the request that asked for them, so a request asked again
+//!   (a store rebuilt from the same inputs) costs nothing ([`cache`]).
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -60,6 +62,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod batch;
+pub mod cache;
 pub mod goals;
 
 use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
@@ -222,6 +225,9 @@ pub struct Extractor {
     batch: bool,
     /// When it compiles: the model for AIP graphs, over `MEMSTORE_AIP_MODEL` (an org's setting).
     aip_model: Option<String>,
+    /// The backend as configured (`openrouter`, `anthropic`, ...; the Batch API is `openrouter`): with the model
+    /// and the body, what the model-call cache keeps a reply under ([`cache`]).
+    backend: String,
     /// Tokens its replies reported using, shared by its clones (not by [`Extractor::with_model`]'s).
     usage: Arc<Usage>,
 }
@@ -232,24 +238,76 @@ tokio::task_local! {
     pub(crate) static CALL_TOKENS: std::cell::Cell<(u64, u64)>;
 }
 
-/// Tokens a model's replies reported, as its API counts them.
+/// Tokens a model's replies reported, as its API counts them: those paid for, and those of the replies the
+/// model-call cache answered ([`cache`]), which cost nothing this time.
 #[derive(Debug, Default)]
 pub struct Usage {
     input: std::sync::atomic::AtomicU64,
     output: std::sync::atomic::AtomicU64,
+    paid: std::sync::atomic::AtomicU64,
+    cached: std::sync::atomic::AtomicU64,
+    cached_input: std::sync::atomic::AtomicU64,
+    cached_output: std::sync::atomic::AtomicU64,
+}
+
+/// What a model's calls came to: how many replies were paid for and how many the model-call cache gave, and the
+/// tokens the cached ones reported when they were paid for (what the cache saved).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Calls {
+    pub paid: u64,
+    pub cached: u64,
+    pub cached_in: u64,
+    pub cached_out: u64,
+}
+
+impl std::fmt::Display for Calls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} model calls paid, {} from the cache",
+            self.paid, self.cached
+        )?;
+        if self.cached > 0 {
+            write!(
+                f,
+                " (saving {} tokens in, {} out)",
+                self.cached_in, self.cached_out
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Usage {
-    /// Input and output tokens so far.
+    /// Input and output tokens paid for so far.
     pub fn tokens(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.input.load(Relaxed), self.output.load(Relaxed))
+    }
+
+    /// Replies paid for and from the cache so far.
+    pub fn calls(&self) -> Calls {
+        use std::sync::atomic::Ordering::Relaxed;
+        Calls {
+            paid: self.paid.load(Relaxed),
+            cached: self.cached.load(Relaxed),
+            cached_in: self.cached_input.load(Relaxed),
+            cached_out: self.cached_output.load(Relaxed),
+        }
     }
 
     fn add(&self, input: u64, output: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         self.input.fetch_add(input, Relaxed);
         self.output.fetch_add(output, Relaxed);
+        self.paid.fetch_add(1, Relaxed);
+    }
+
+    fn add_cached(&self, input: u64, output: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.cached_input.fetch_add(input, Relaxed);
+        self.cached_output.fetch_add(output, Relaxed);
+        self.cached.fetch_add(1, Relaxed);
     }
 }
 
@@ -482,6 +540,10 @@ impl Extractor {
             Some(m) if openrouter => (m.to_string(), true),
             _ => (model, choice.eq_ignore_ascii_case("openrouter-batch")),
         };
+        let backend = match choice.to_ascii_lowercase() {
+            c if c.starts_with("openrouter") => "openrouter".to_string(),
+            c => c,
+        };
         Ok(Some(Self {
             api,
             url: var(&format!("{prefix}_URL"))
@@ -492,6 +554,7 @@ impl Extractor {
             model,
             batch,
             aip_model: None,
+            backend,
             usage: Arc::default(),
         }))
     }
@@ -529,9 +592,14 @@ impl Extractor {
         if self.batch { 5_000 } else { n }
     }
 
-    /// Tokens its replies have reported so far.
+    /// Tokens its replies have reported so far, of those paid for (the cache's are in [`Extractor::calls`]).
     pub fn usage(&self) -> (u64, u64) {
         self.usage.tokens()
+    }
+
+    /// How many of its calls were paid for and how many the model-call cache answered ([`cache`]).
+    pub fn calls(&self) -> Calls {
+        self.usage.calls()
     }
 
     /// Who extracted: the model and a hash of the prompt. A new prompt or model reads every episode again.
@@ -551,8 +619,23 @@ impl Extractor {
 
     /// The model's reply to one prompt, in at most `max_tokens` (where the API takes a cap).
     pub(crate) async fn complete_with(&self, prompt: &str, max_tokens: u32) -> Result<String> {
+        self.complete_if(prompt, max_tokens, |_| true).await
+    }
+
+    /// [`Extractor::complete_with`], for a caller that asks again later for a reply it can't use (a compile round
+    /// whose reply has no JSON costs its sources a try, and the next run asks the same): the model-call cache keeps
+    /// only a reply `usable` takes, and answers only with one, so the next try asks the model again ([`cache`]).
+    pub(crate) async fn complete_if(
+        &self,
+        prompt: &str,
+        max_tokens: u32,
+        usable: fn(&str) -> bool,
+    ) -> Result<String> {
         let temperature = takes_temperature(&self.model);
-        match self.complete_once(prompt, max_tokens, temperature).await {
+        match self
+            .complete_once(prompt, max_tokens, temperature, usable)
+            .await
+        {
             // A model that refuses a temperature (newer Claude models deprecate it) is asked again without
             // one, and isn't sent one again. Every call that sent one retries: calls in flight together are
             // all refused, not only the first.
@@ -563,7 +646,7 @@ impl Extractor {
                         self.model
                     );
                 }
-                self.complete_once(prompt, max_tokens, false).await
+                self.complete_once(prompt, max_tokens, false, usable).await
             }
             r => r,
         }
@@ -574,6 +657,7 @@ impl Extractor {
         prompt: &str,
         max_tokens: u32,
         temperature: bool,
+        usable: fn(&str) -> bool,
     ) -> Result<String> {
         let (url, body) = match self.api {
             Api::OpenAi => {
@@ -606,23 +690,67 @@ impl Extractor {
                 (format!("{}/model/{}/converse", self.url, self.model), body)
             }
         };
+        let mut body = body;
+        if self.batch {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        // The same request, asked before and answered in full, is answered from the model-call cache: the reply
+        // the API gave then, read as a fresh one is, and counted as cached rather than paid.
+        let cached = cache::key(&self.backend, &self.model, &body.to_string());
+        let mut replace = false;
+        if let Some(k) = &cached
+            && let Some(raw) = cache::get(k).await
+        {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(v) if self.finished(&v) => match self.text(&url, &v) {
+                    Ok(t) if usable(&t) => {
+                        self.count(&v, true);
+                        return Ok(t);
+                    }
+                    _ => replace = true,
+                },
+                _ => replace = true,
+            }
+        }
         let key = match &self.auth {
             Auth::Key(k) => k.clone(),
             // A token-fetch failure is the API being unreachable for now, not the episode's fault.
             Auth::Google => Some(google_token().await?),
         };
-        let v = if self.batch {
-            let mut body = body;
-            body["max_tokens"] = json!(max_tokens);
-            batch::ask(&self.url, key.as_deref(), &self.model, body).await?
+        let (v, raw) = if self.batch {
+            let v = batch::ask(&self.url, key.as_deref(), &self.model, body).await?;
+            let raw = v.to_string();
+            (v, raw)
         } else {
             self.send(&url, &body, key.as_deref()).await?
         };
-        self.reply_text(&url, &v)
+        self.count(&v, false);
+        let text = self.text(&url, &v)?;
+        if let Some(k) = &cached
+            && self.finished(&v)
+            && usable(&text)
+        {
+            cache::put(k, &raw, replace).await;
+        }
+        Ok(text)
     }
 
-    /// One synchronous call: the reply's JSON.
-    async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<Value> {
+    /// Whether a reply is a whole answer the model-call cache may keep: no error in it, and the model stopped on
+    /// its own, not at the token cap, a refusal or a content filter.
+    fn finished(&self, v: &Value) -> bool {
+        if !v["error"].is_null() {
+            return false;
+        }
+        let stop = match self.api {
+            Api::OpenAi => &v["choices"][0]["finish_reason"],
+            Api::Anthropic => &v["stop_reason"],
+            Api::Bedrock => &v["stopReason"],
+        };
+        matches!(stop.as_str(), Some("stop" | "end_turn" | "stop_sequence"))
+    }
+
+    /// One synchronous call: the reply's JSON, and its body as the API sent it.
+    async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
         let mut req = HTTP
             .post(url)
             .header("content-type", "application/json")
@@ -682,13 +810,14 @@ impl Extractor {
                 Refused(msg).into()
             });
         }
-        Ok(serde_json::from_str(&text)
-            .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?)
+        let v = serde_json::from_str(&text)
+            .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?;
+        Ok((v, text))
     }
 
-    /// The text of a reply, counting what it cost.
-    fn reply_text(&self, url: &str, v: &Value) -> Result<String> {
-        // What the reply cost, as the API counted it: what a model run costs, and later its credits.
+    /// Counts what a reply cost, as the API counted it: what a model run costs, and later its credits. A reply
+    /// from the model-call cache (`cached`) cost nothing now: its tokens are counted as saved, and nowhere else.
+    fn count(&self, v: &Value, cached: bool) {
         let (read, wrote) = match self.api {
             Api::OpenAi => (
                 &v["usage"]["prompt_tokens"],
@@ -698,6 +827,12 @@ impl Extractor {
             Api::Bedrock => (&v["usage"]["inputTokens"], &v["usage"]["outputTokens"]),
         };
         let (read, wrote) = (read.as_u64().unwrap_or(0), wrote.as_u64().unwrap_or(0));
+        if cached {
+            cache::CALLS.with_label_values(&["hit"]).inc();
+            self.usage.add_cached(read, wrote);
+            return;
+        }
+        cache::CALLS.with_label_values(&["miss"]).inc();
         MODEL_TOKENS.with_label_values(&["in"]).inc_by(read);
         MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
         // And the hour's usage, by the model's family (`crate::usage`).
@@ -708,6 +843,10 @@ impl Extractor {
             let (i, o) = t.get();
             t.set((i + read, o + wrote));
         });
+    }
+
+    /// The text of a reply.
+    fn text(&self, url: &str, v: &Value) -> Result<String> {
         // A reply may open with blocks that aren't its answer (a Claude 5 model's thinking): the text is the
         // text blocks', in order.
         let blocks = match self.api {
@@ -739,13 +878,8 @@ impl Extractor {
             Some((i, _)) => &body[..i],
             None => &body,
         };
-        // A fence the text can't contain, and its author couldn't have guessed.
-        let fence = loop {
-            let f = format!("----- {} -----", uuid::Uuid::new_v4().simple());
-            if !text.contains(&f) {
-                break f;
-            }
-        };
+        // A fence the text can't contain, and its author couldn't have written into it.
+        let fence = fence(&[text]);
         let prompt = format!(
             "{}{fence}\n{text}\n{fence}\n",
             PROMPT.replace("FENCE", &fence)
@@ -895,17 +1029,18 @@ impl Extractor {
                 flat(&f.value)
             )
         };
-        let fence = format!("----- {} -----", uuid::Uuid::new_v4().simple());
+        let mut facts = "\nNew facts:\n".to_string();
+        for (i, (f, _)) in ask.iter().enumerate() {
+            facts.push_str(&format!("N{} | {}\n", i + 1, line(f)));
+        }
+        facts.push_str("\nKnown facts:\n");
+        for (i, f) in existing.iter().enumerate() {
+            facts.push_str(&format!("E{} | {}\n", i + 1, line(f)));
+        }
+        let fence = fence(&[&facts]);
         let mut prompt = RECONCILE.replace("FENCE", &fence);
         prompt.push_str(&fence);
-        prompt.push_str("\nNew facts:\n");
-        for (i, (f, _)) in ask.iter().enumerate() {
-            prompt.push_str(&format!("N{} | {}\n", i + 1, line(f)));
-        }
-        prompt.push_str("\nKnown facts:\n");
-        for (i, f) in existing.iter().enumerate() {
-            prompt.push_str(&format!("E{} | {}\n", i + 1, line(f)));
-        }
+        prompt.push_str(&facts);
         prompt.push_str(&fence);
         prompt.push('\n');
         let reply = self.complete(&prompt).await?;
@@ -945,6 +1080,26 @@ impl Extractor {
             }
         }
         Ok(out)
+    }
+}
+
+/// A fence for `texts`: a line that none of them holds and that their authors couldn't have written into them. It
+/// is made from the texts themselves (their SHA-256), so a text holding its own fence would be a fixed point of
+/// the hash; and the same texts get the same fence, so asking about them again is the same request, which the
+/// model-call cache answers ([`cache`]). A random fence would make every request new.
+pub(crate) fn fence(texts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for t in texts {
+        h.update((t.len() as u64).to_be_bytes());
+        h.update(t.as_bytes());
+    }
+    let mut seed: [u8; 32] = h.finalize().into();
+    loop {
+        let f = format!("----- {} -----", crate::auth::hex(&seed[..16]));
+        if !texts.iter().any(|t| t.contains(&f)) {
+            return f;
+        }
+        seed = Sha256::digest(seed).into();
     }
 }
 
@@ -1350,7 +1505,9 @@ async fn run_with(
         // holding an earlier episode with a fact of the same feature and kind, so it is reconciled against
         // what that one committed (a new owner in the same batch still ends the old one). Episodes with
         // nothing in common share a wave and reconcile in parallel.
-        ok.sort_by_key(|(ep, _, _)| ep.occurred_at);
+        ok.sort_by(|(a, _, _), (b, _, _)| {
+            (a.occurred_at, &a.episode_id).cmp(&(b.occurred_at, &b.episode_id))
+        });
         let mut wave_of: std::collections::HashMap<(String, String), usize> = Default::default();
         let mut waves: Vec<Vec<(Episode, Vec<Fact>, usize)>> = vec![];
         for (ep, facts, refused) in ok {

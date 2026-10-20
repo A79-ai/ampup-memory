@@ -402,13 +402,9 @@ fn tail(text: &str, max: usize) -> &str {
     }
 }
 
+/// A fence none of `texts` holds, made from them ([`crate::extract::fence`]).
 fn fence(texts: &[&str]) -> String {
-    loop {
-        let f = format!("----- {} -----", uuid::Uuid::new_v4().simple());
-        if !texts.iter().any(|t| t.contains(&f)) {
-            return f;
-        }
-    }
+    crate::extract::fence(texts)
 }
 
 /// The JSON object in a model's reply, which may wrap it in prose or a code fence.

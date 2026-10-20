@@ -301,7 +301,11 @@ impl Extractor {
         // What this read costs, counted apart from the reads running beside it.
         let (reply, (i, o)) = super::CALL_TOKENS
             .scope(std::cell::Cell::new((0, 0)), async {
-                let r = self.complete_with(&prompt, MAX_REPLY_TOKENS).await;
+                // A reply with no JSON costs the episode a try, and a later run asks again: the cache keeps
+                // only one that parses.
+                let r = self
+                    .complete_if(&prompt, MAX_REPLY_TOKENS, json_parses)
+                    .await;
                 (r, super::CALL_TOKENS.with(|t| t.get()))
             })
             .await;
@@ -315,6 +319,14 @@ impl Extractor {
             tokens: Some((i as i64, o as i64)),
             ..settle(offer, ep, &p.units, &p.known, engine, &v)
         })
+    }
+}
+
+/// Whether a reply holds a JSON object that parses, as [`Extractor::extract_offer`] reads it.
+fn json_parses(reply: &str) -> bool {
+    match (reply.find('{'), reply.rfind('}')) {
+        (Some(a), Some(b)) if a <= b => serde_json::from_str::<Value>(&reply[a..=b]).is_ok(),
+        _ => false,
     }
 }
 
@@ -365,12 +377,7 @@ fn prepare(offer: &Offer, ep: &Episode) -> Result<Prepared> {
     let day = chrono::DateTime::from_timestamp_micros(ep.occurred_at)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default();
-    let fence = loop {
-        let f = format!("----- {} -----", uuid::Uuid::new_v4().simple());
-        if !rendered.contains(&f) {
-            break f;
-        }
-    };
+    let fence = super::fence(&[&rendered]);
     let guidance = match offer.offered.guidance.as_slice() {
         [] => String::new(),
         g => format!(

@@ -211,8 +211,9 @@ fn space(p: &Provider) -> String {
 }
 
 /// An operator rooted at `location`: `gs://bucket/prefix`, `s3://bucket/prefix`, or a directory (`file://` or a
-/// path; `~/` is the home directory), made if missing.
-fn operator(location: &str) -> Result<opendal::Operator> {
+/// path; `~/` is the home directory), made if missing. The model-call cache (`memstore::extract::cache`) lives the
+/// same way.
+pub fn operator(location: &str) -> Result<opendal::Operator> {
     opendal::init_default_registry();
     let bucket_and_root = |rest: &str| {
         let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
@@ -247,7 +248,7 @@ fn operator(location: &str) -> Result<opendal::Operator> {
         )
     };
     Ok(opendal::Operator::via_iter(scheme, config)
-        .with_context(|| format!("embedding cache {location}"))?
+        .with_context(|| format!("object store {location}"))?
         .layer(opendal::layers::RetryLayer::new()))
 }
 

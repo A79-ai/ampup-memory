@@ -21,6 +21,13 @@
 //! count the whole batch. `POST /runs/reward {rewards: [{run_id, reward, reason?}, ...]}` ([`reward_many`])
 //! rewards runs recorded earlier, in one commit. One request takes at most [`MAX_BATCH`] runs or rewards; MCP
 //! `record_run` records one, as an agent finishes it, on the same path.
+//!
+//! **Ids of runs loaded together.** A run recorded alone gets a random id. A run of a batch gets one made from what
+//! it is ([`batch_id`]): the scope, its recorder, the run as given and how many identical runs came before it in the
+//! batch. So loading the same runs into a fresh store gives them the same ids, their traces the same bodies, and
+//! advice learned from them the same prompts, which the model-call cache answers (`crate::extract::cache`); and
+//! loading the same file twice records each run once. A batch item may name its own `id` (a UUID) instead: one
+//! another person recorded is refused.
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -203,11 +210,13 @@ impl Recorder<'_> {
                 who.user()
             )));
         }
+        let ids = self.ids(store, scope, runs, label).await?;
         let runs: Vec<Checked> = runs
             .iter()
+            .zip(ids)
             .enumerate()
-            .map(|(i, args)| {
-                self.checked(args, label.is_some())
+            .map(|(i, (args, id))| {
+                self.checked(args, label.is_some(), id)
                     .map_err(|e| of_item(label, i, e))
             })
             .collect::<Result<_>>()?;
@@ -249,8 +258,73 @@ impl Recorder<'_> {
         Ok(runs.into_iter().map(|r| r.id).collect())
     }
 
-    /// A run's own fields checked, and its trace episode made; `rewarded`: it may come with its reward.
-    fn checked(&self, args: &Value, rewarded: bool) -> Result<Checked> {
+    /// Each run's id: for a run alone, a random one; for a batch's, the `id` it names or else [`batch_id`]. An id
+    /// named twice in the batch, or naming a run another person recorded, is refused.
+    async fn ids(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        runs: &[Value],
+        label: Option<&str>,
+    ) -> Result<Vec<String>> {
+        if label.is_none() {
+            return Ok(runs
+                .iter()
+                .map(|_| uuid::Uuid::new_v4().to_string())
+                .collect());
+        }
+        let mut ids = Vec::with_capacity(runs.len());
+        let mut seen: std::collections::HashMap<String, usize> = Default::default();
+        let mut named = false;
+        for (i, args) in runs.iter().enumerate() {
+            let id = match &args["id"] {
+                Value::Null => {
+                    // The nth run identical to one before it in the batch.
+                    let n = seen.entry(args.to_string()).or_default();
+                    *n += 1;
+                    batch_id(scope, self.who.user(), args, *n - 1)
+                }
+                Value::String(s) => {
+                    named = true;
+                    uuid::Uuid::parse_str(s.trim())
+                        .map_err(|_| of_item(label, i, refuse(format!("id is a UUID, not {s:?}"))))?
+                        .hyphenated()
+                        .to_string()
+                }
+                _ => {
+                    return Err(of_item(
+                        label,
+                        i,
+                        refuse("id is a UUID, as a string".into()),
+                    ));
+                }
+            };
+            if ids.contains(&id) {
+                return Err(of_item(label, i, refuse(format!("id {id} is named twice"))));
+            }
+            ids.push(id);
+        }
+        if named {
+            // A run another person recorded keeps its id: a batch can't put its own in its place.
+            let theirs: std::collections::HashSet<String> = crate::qa_log::list(store, scope, None)
+                .await?
+                .into_iter()
+                .filter(|l| l.asker != self.who.user())
+                .map(|l| l.answer_id)
+                .collect();
+            if let Some(i) = ids.iter().position(|id| theirs.contains(id)) {
+                return Err(of_item(
+                    label,
+                    i,
+                    refuse(format!("id {} is another person's", ids[i])),
+                ));
+            }
+        }
+        Ok(ids)
+    }
+
+    /// A run's own fields checked, and its trace episode made under `id`; `rewarded`: it may come with its reward.
+    fn checked(&self, args: &Value, rewarded: bool, id: String) -> Result<Checked> {
         let task = args["task"].as_str().unwrap_or_default().trim();
         let trace = args["trace"].as_str().unwrap_or_default().trim();
         if task.is_empty() || trace.is_empty() {
@@ -278,7 +352,6 @@ impl Recorder<'_> {
             None
         };
         let entry = json!({"question": task, "cited": args["used"], "goal": args["goal"], "answer": outcome});
-        let id = uuid::Uuid::new_v4().to_string();
         let used: Vec<&str> = args["used"]
             .as_array()
             .into_iter()
@@ -307,6 +380,30 @@ impl Recorder<'_> {
             reward,
         })
     }
+}
+
+/// The id of the `nth` (from 0) run of a batch identical to `run`, as `recorder` gives it in `scope`: a UUID made
+/// from the SHA-256 of the four (version 8, the kind whose bits an application defines). The same run loaded again
+/// by the same person into the same scope, in this store or a fresh one, gets the same id; anyone else's doesn't.
+pub fn batch_id(scope: &Scope, recorder: &str, run: &Value, nth: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let (ns, run, nth) = (scope.namespace(), run.to_string(), nth.to_string());
+    let mut h = Sha256::new();
+    for part in [
+        "memstore run v1",
+        ns.as_str(),
+        recorder,
+        run.as_str(),
+        nth.as_str(),
+    ] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let b: [u8; 32] = h.finalize().into();
+    uuid::Builder::from_custom_bytes(b[..16].try_into().unwrap())
+        .into_uuid()
+        .hyphenated()
+        .to_string()
 }
 
 /// The situation key `get_advice` named, as `record_run` is given it: one line of at most [`MAX_ADVICE`]

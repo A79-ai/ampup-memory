@@ -722,7 +722,13 @@ async fn summarise(
     // What this run costs, counted apart from any other running beside it.
     let (reply, (tin, tout)) = crate::extract::CALL_TOKENS
         .scope(std::cell::Cell::new((0, 0)), async {
-            let r = ex.complete_with(&prompt, MAX_REPLY_TOKENS).await;
+            // A reply with no JSON fails the run, which asks again: the cache keeps only one that parses.
+            let r = ex
+                .complete_if(&prompt, MAX_REPLY_TOKENS, |r| {
+                    matches!((r.find('{'), r.rfind('}')), (Some(a), Some(b))
+                        if a <= b && serde_json::from_str::<Value>(&r[a..=b]).is_ok())
+                })
+                .await;
             (r, crate::extract::CALL_TOKENS.with(|t| t.get()))
         })
         .await;

@@ -335,13 +335,9 @@ fn json_object(reply: &str) -> Option<Value> {
     serde_json::from_str(reply.get(a..=b)?).ok()
 }
 
+/// A fence none of `texts` holds, made from them ([`crate::extract::fence`]).
 fn fence(texts: &[&str]) -> String {
-    loop {
-        let f = format!("----- {} -----", uuid::Uuid::new_v4().simple());
-        if !texts.iter().any(|t| t.contains(&f)) {
-            return f;
-        }
-    }
+    crate::extract::fence(texts)
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -457,7 +453,10 @@ impl Extractor {
             prompt += &format!("[{handle}]\n{text}\n\n");
         }
         prompt += &format!("{f}\n");
-        let reply = self.complete_with(&prompt, max_tokens()).await?;
+        // A reply with no JSON costs the batch a try, and the next run asks again: the cache keeps only one with.
+        let reply = self
+            .complete_if(&prompt, max_tokens(), |r| json_object(r).is_some())
+            .await?;
         let v =
             json_object(&reply).ok_or_else(|| Refused("the compile reply has no JSON".into()))?;
         Ok(serde_json::from_value::<Vec<Skill>>(v["skills"].clone()).unwrap_or_default())

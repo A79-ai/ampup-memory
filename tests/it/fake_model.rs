@@ -25,6 +25,9 @@ pub(crate) struct Model {
     pub prompts: Vec<String>,
     /// Requests refused for carrying a temperature the model doesn't take.
     pub temperature_refused: usize,
+    /// Replies say the model stopped on its own (`finish_reason`, `stop_reason`), as a real API's do, so the
+    /// model-call cache keeps them. Off, a reply says nothing of it, and nothing is kept.
+    pub finished: bool,
 }
 
 impl Model {
@@ -111,13 +114,20 @@ pub(crate) async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
                             None => format!("Here you go:\n```json\n{rows}\n```"),
                         };
                         // Every reply says what it cost, as both APIs do.
-                        let reply = if anthropic {
+                        let mut reply = if anthropic {
                             json!({"content": [{"type": "text", "text": content}],
                                    "usage": {"input_tokens": 1000, "output_tokens": 50}})
                         } else {
                             json!({"choices": [{"message": {"role": "assistant", "content": content}}],
                                    "usage": {"prompt_tokens": 1000, "completion_tokens": 50}})
                         };
+                        if m.finished {
+                            if anthropic {
+                                reply["stop_reason"] = json!("end_turn");
+                            } else {
+                                reply["choices"][0]["finish_reason"] = json!("stop");
+                            }
+                        }
                         Ok::<_, hyper::Error>(
                             Response::builder()
                                 .status(status)

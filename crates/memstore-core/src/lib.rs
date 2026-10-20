@@ -2275,10 +2275,15 @@ impl Store {
                 Err(id) => unreadable.push(id),
             }
         }
-        read.sort_by_key(|e: &Episode| e.occurred_at);
+        // Bodies come back in whatever order they were read: episodes of the same time keep the id order they were
+        // picked in, so a run over the same episodes reads them in the same order (and asks a model the same).
+        read.sort_by(|a: &Episode, b: &Episode| {
+            (a.occurred_at, &a.episode_id).cmp(&(b.occurred_at, &b.episode_id))
+        });
         if newest_first {
             read.reverse();
         }
+        unreadable.sort();
         Ok((read, unreadable))
     }
 
