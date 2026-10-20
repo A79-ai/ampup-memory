@@ -475,13 +475,13 @@ const CAP_RECOUNT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Room for a commit's episodes under the deployment cap, held until it lands (and then counted) or fails
 /// (and then given back). The queued commit owns it: a caller that goes away doesn't give it back early.
-pub(crate) struct CapReservation {
+pub struct CapReservation {
     episodes: u64,
     landed: bool,
 }
 
 impl CapReservation {
-    pub(crate) fn landed(mut self) {
+    pub fn landed(mut self) {
         self.landed = true;
     }
 }
@@ -499,7 +499,7 @@ impl Drop for CapReservation {
 }
 
 /// Refuse a write that would take the deployment past `MEMSTORE_MAX_EPISODES`; else reserve its room.
-pub(crate) async fn reserve(store: &Store, episodes: usize) -> Result<Option<CapReservation>> {
+pub async fn reserve(store: &Store, episodes: usize) -> Result<Option<CapReservation>> {
     let Some(cap) = deployment_cap()? else {
         return Ok(None);
     };
@@ -583,7 +583,7 @@ static WS_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, WsPendin
 
 /// A write's room under its workspace's caps, given back when its commit has landed (the catalog counts it
 /// from then on) or failed. The queued commit owns it.
-pub(crate) struct WsReservation {
+pub struct WsReservation {
     ws: String,
     episodes: u64,
     facts: u64,
@@ -598,7 +598,7 @@ impl Drop for WsReservation {
     }
 }
 
-pub(crate) async fn check_write(
+pub async fn check_write(
     store: &Store,
     scope: &Scope,
     episodes: usize,
@@ -663,7 +663,7 @@ pub(crate) async fn check_write(
 }
 
 /// Refuse an index update of a workspace scope whose workspace's indexes are at their byte cap already.
-pub(crate) async fn check_index(store: &Store, scope: &Scope) -> Result<()> {
+pub async fn check_index(store: &Store, scope: &Scope) -> Result<()> {
     let Some(ws) = scope.org_name().filter(|o| *o != DEFAULT_ORG) else {
         return Ok(());
     };
@@ -699,13 +699,13 @@ pub fn parse_ttl(s: &str) -> Result<std::time::Duration> {
 
 impl Store {
     /// The rows a table holds now, from its current snapshot's summary (no data read); 0 without a table.
-    pub(crate) async fn total_rows(&self, ns: &str, name: &str) -> Result<u64> {
+    pub async fn total_rows(&self, ns: &str, name: &str) -> Result<u64> {
         Ok(self.snapshot_totals(ns, name).await?.0)
     }
 
     /// A table's rows and the bytes of its data files, from its current snapshot's summary (no data read);
     /// zeros when it has none.
-    pub(crate) async fn snapshot_totals(&self, ns: &str, name: &str) -> Result<(u64, u64)> {
+    pub async fn snapshot_totals(&self, ns: &str, name: &str) -> Result<(u64, u64)> {
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
         if !self.has_table(&ident).await? {
             return Ok((0, 0));

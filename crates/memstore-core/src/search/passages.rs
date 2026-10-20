@@ -697,7 +697,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
 }
 
 /// The dataset version of each part of the scope's passage index that reads use now; empty without one.
-pub(crate) async fn current_versions(
+pub async fn current_versions(
     store: &Store,
     scope: &Scope,
 ) -> Result<std::collections::BTreeMap<String, u64>> {
@@ -819,7 +819,7 @@ pub fn query_terms(text: &str, extra: &[String]) -> HashSet<String> {
 /// kinds), newest first otherwise. At most `k`, one hit per episode: its best chunk, or its first
 /// without text.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn search(
+pub async fn search(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
@@ -1130,7 +1130,7 @@ fn diversify(
 /// When the newest episode the reader may see occurred by `by`, over the whole scope (passages or
 /// not), so an answer can say how far its memory reaches; an episode dated later (a meeting not
 /// held yet) says nothing about that. None when they may see nothing.
-pub(crate) async fn newest_visible(
+pub async fn newest_visible(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
@@ -1267,7 +1267,7 @@ pub fn title(body: &str) -> String {
 }
 
 /// Titles of these episodes, read from their bodies once per process.
-pub(crate) async fn titles(
+pub async fn titles(
     store: &Store,
     scope: &Scope,
     ids: &[String],
@@ -1300,7 +1300,7 @@ pub(crate) async fn titles(
 
 /// The episode an id names (a whole episode id or its start, at least 8 characters), if
 /// exactly one committed episode the principal may see starts with it.
-pub(crate) fn resolve(vis: &Vis, who: &Principal, id: &str) -> Result<Option<String>, String> {
+pub fn resolve(vis: &Vis, who: &Principal, id: &str) -> Result<Option<String>, String> {
     let id = id.trim();
     if id.len() < 8 {
         return Err(format!(
@@ -1335,7 +1335,7 @@ pub struct Read {
 
 /// The text of these (visible, resolved) episodes: all of it when it fits in [`READ_BYTES`],
 /// else the chunk asked for with its neighbours, or the first chunks.
-pub(crate) async fn read(
+pub async fn read(
     store: &Store,
     scope: &Scope,
     wanted: &[(String, Option<i32>)],
@@ -1388,6 +1388,6 @@ pub(crate) async fn read(
 }
 
 /// Forget this process's open passage indexes under `prefix` (their files are being deleted).
-pub(crate) fn forget_open(prefix: &str) {
+pub fn forget_open(prefix: &str) {
     OPEN.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
 }

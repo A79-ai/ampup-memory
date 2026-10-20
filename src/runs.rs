@@ -163,7 +163,7 @@ pub async fn load(
             )
         }
     };
-    let signed = format!("{}:{}:", crate::server::REMEMBER_SOURCE, who.user());
+    let signed = format!("{}:{}:", crate::REMEMBER_SOURCE, who.user());
     // A store no server has opened yet (a fresh `--local` directory) gets its tables, as `serve` would make them.
     store.ensure_scope(scope).await?;
     record_many(store, scope, who, true, &acl, &signed, runs).await

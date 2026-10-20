@@ -43,7 +43,7 @@ pub enum FetchPolicy {
 
 impl FetchPolicy {
     /// Read `url` as JSON. `what` names it in the server's log.
-    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
+    pub async fn get_json<T: serde::de::DeserializeOwned>(
         self,
         url: &str,
         what: &str,

@@ -1,19 +1,9 @@
-[package]
-name = "memstore"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+members = ["crates/memstore-core"]
+# `cargo test`, `cargo clippy` and `cargo build` cover both crates.
+default-members = [".", "crates/memstore-core"]
 
-# No doctests (the doc code blocks are text and json), and the binary has no unit tests of its own: without
-# these `cargo test` would run rustdoc over the crate and link an empty test binary as big as the server.
-[lib]
-doctest = false
-
-[[bin]]
-name = "memstore"
-path = "src/main.rs"
-test = false
-
-[dependencies]
+[workspace.dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
 anyhow = "1.0.104"
@@ -62,11 +52,75 @@ schemars = { version = "1", features = ["chrono04"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 # The deployment agent checks cosign image signatures (ECDSA P-256); the tests also use its JWKs.
 p256 = { version = "0.13", features = ["jwk", "pem"] }
-
-[dev-dependencies]
-rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3.27.0"
+
+[package]
+name = "memstore"
+version = "0.1.0"
+edition = "2024"
+
+# No doctests (the doc code blocks are text and json), and the binary has no unit tests of its own: without
+# these `cargo test` would run rustdoc over the crate and link an empty test binary as big as the server.
+[lib]
+doctest = false
+
+[[bin]]
+name = "memstore"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+memstore-core = { path = "crates/memstore-core" }
+aes-gcm.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+arrow-arith.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+csv.workspace = true
+futures.workspace = true
+iceberg.workspace = true
+iceberg-catalog-rest.workspace = true
+iceberg-storage-opendal.workspace = true
+opendal.workspace = true
+lance.workspace = true
+lance-index.workspace = true
+lance-tokenizer.workspace = true
+toml_edit.workspace = true
+shlex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+reqwest.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+typetag.workspace = true
+uuid.workspace = true
+fastembed.workspace = true
+lance-linalg.workspace = true
+roaring.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
+parking_lot.workspace = true
+libc.workspace = true
+prometheus.workspace = true
+schemars.workspace = true
+ed25519-dalek.workspace = true
+p256.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+rsa.workspace = true
+tempfile.workspace = true
 
 [profile.dev]
 debug = false

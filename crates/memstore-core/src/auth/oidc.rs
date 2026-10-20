@@ -11,7 +11,7 @@ pub struct OidcConfig {
     pub issuer: String,
     /// The client ids tokens may be issued to (the CLI's, Claude's, ...).
     pub audiences: Vec<String>,
-    pub(crate) jwks_uri: String,
+    pub jwks_uri: String,
     keys: tokio::sync::RwLock<(Option<std::time::Instant>, jsonwebtoken::jwk::JwkSet)>,
     /// Keys this old are re-read on the next token, so a key the issuer retired stops verifying.
     ttl: std::time::Duration,
@@ -37,7 +37,7 @@ impl OidcConfig {
     /// An org's provider: its client ids come with each check ([`Self::verify_for`]). With
     /// [`FetchPolicy::Vetted`], the discovery document and the keys (whose URL the document names, maybe
     /// on another host) are each vetted, and a failure says only [`super::fetch::UNREADABLE`].
-    pub(crate) async fn discover_issuer(
+    pub async fn discover_issuer(
         issuer: &str,
         audiences: Vec<String>,
         fetch: FetchPolicy,
@@ -70,7 +70,7 @@ impl OidcConfig {
     }
 
     /// Keys at a known URL, no discovery (Google's IAP publishes a JWK set and no OpenID configuration).
-    pub(crate) fn with_keys(issuer: &str, jwks_uri: &str, audiences: Vec<String>) -> Self {
+    pub fn with_keys(issuer: &str, jwks_uri: &str, audiences: Vec<String>) -> Self {
         OidcConfig {
             issuer: issuer.trim_end_matches('/').to_string(),
             audiences,
@@ -83,13 +83,13 @@ impl OidcConfig {
 
     /// Re-read the keys once they are `ttl` old (an hour by default). An unknown key re-reads them at most
     /// once a minute, or once per `ttl` if that is shorter.
-    pub(crate) fn with_ttl(mut self, ttl: std::time::Duration) -> Self {
+    pub fn with_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.ttl = ttl;
         self
     }
 
     /// Re-read the key set now; how many keys it holds.
-    pub(crate) async fn fetch_keys(&self) -> Result<usize> {
+    pub async fn fetch_keys(&self) -> Result<usize> {
         let set = self.read_keys().await?;
         let n = set.keys.len();
         *self.keys.write().await = (Some(std::time::Instant::now()), set);
@@ -140,7 +140,7 @@ impl OidcConfig {
         Ok(jsonwebtoken::DecodingKey::from_jwk(j)?)
     }
 
-    pub(crate) async fn read_keys(&self) -> Result<jsonwebtoken::jwk::JwkSet> {
+    pub async fn read_keys(&self) -> Result<jsonwebtoken::jwk::JwkSet> {
         self.fetch
             .get_json(&self.jwks_uri, "issuer's signing keys")
             .await
@@ -153,7 +153,7 @@ impl OidcConfig {
     }
 
     /// [`Self::verify`] for tokens issued to one of `audiences`; also returns the token's claims.
-    pub(crate) async fn verify_for(
+    pub async fn verify_for(
         &self,
         token: &str,
         audiences: &[String],
@@ -168,7 +168,7 @@ impl OidcConfig {
     }
 
     /// [`Self::verify_for`] accepting only `algs` (an issuer that signs one way, like IAP's ES256, pins it).
-    pub(crate) async fn verify_with(
+    pub async fn verify_with(
         &self,
         token: &str,
         audiences: &[String],
@@ -203,7 +203,7 @@ impl OidcConfig {
 }
 
 /// The issuer a JWT names, unverified (only to pick who checks it).
-pub(crate) fn token_issuer(token: &str) -> Option<String> {
+pub fn token_issuer(token: &str) -> Option<String> {
     jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
         .ok()
         .and_then(|t| {

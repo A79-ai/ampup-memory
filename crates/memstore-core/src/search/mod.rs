@@ -39,12 +39,12 @@ use crate::{Fact, Principal, Scope, Store};
 
 const FTS_INDEX: &str = "facts_text";
 /// Embedding width of the process's provider (see `crate::search::embed`).
-pub(crate) fn dims() -> i32 {
+pub fn dims() -> i32 {
     crate::search::embed::dims()
 }
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
-pub(crate) const RRF_K: f32 = 60.0;
+pub const RRF_K: f32 = 60.0;
 /// A hit's keyword and vector scores are scaled by `max(1 / (1 + age in years), RECENCY_FLOOR)`
 /// before ranking (see [`Rank`]): recency reorders near-ties and never outranks a clearly better match.
 pub const RECENCY_FLOOR: f32 = 0.75;
@@ -93,14 +93,14 @@ pub fn recency_bias(at: i64, as_of: Option<i64>) -> f32 {
     (1.0 / (1.0 + years)).max(RECENCY_FLOOR as f64) as f32
 }
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
-pub(crate) const VEC_INDEX_ROWS: usize = 20_000;
+pub const VEC_INDEX_ROWS: usize = 20_000;
 /// IVF partitions probed per vector search: all of them (a part has ~sqrt(rows) partitions,
 /// so up to ~260k rows). Measured on 87k facts: probing 32 of 295 changed 22% of the top 15
 /// and cost 8 points on R1; probing all gives the exact top 15 at 58 ms vs 132 ms for a scan
 /// without the index, whose layout is what makes it faster.
-pub(crate) const NPROBES: usize = 512;
+pub const NPROBES: usize = 512;
 /// Most unindexed facts one search embeds (see `search_with`).
-pub(crate) const TAIL_EMBED_MAX: usize = 500;
+pub const TAIL_EMBED_MAX: usize = 500;
 /// Vectors of unindexed facts and passages by text, so repeated searches don't re-embed the same
 /// tail. Cleared when it passes TAIL_CACHE_MAX entries (about 1.5 KB each).
 static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
@@ -113,7 +113,7 @@ static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 
 /// Unit-length embeddings of unindexed text (`texts`, in order): from the tail cache, embedding
 /// only what it lacks, once however many searches ask at the same time.
-pub(crate) async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
+pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
     // What's cached now, copied: a search may clear the cache while another embeds.
     let cached = |texts: &[String]| -> (HashMap<String, Vec<f32>>, Vec<String>) {
         let cache = TAIL_CACHE.lock().unwrap();
@@ -172,11 +172,11 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
 }
 
 /// Unit-length embeddings of `texts`, from the process's provider (`crate::search::embed`).
-pub(crate) async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+pub async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     crate::search::embed::embed(texts).await
 }
 
-pub(crate) fn vec_field() -> Field {
+pub fn vec_field() -> Field {
     Field::new(
         "vec",
         DataType::FixedSizeList(
@@ -343,7 +343,7 @@ pub async fn coverage(dir: &str) -> Result<Vec<Coverage>> {
 }
 
 /// Record an update in the manifest of the index in `dir`, unless the newest record already says the same.
-pub(crate) async fn record_coverage(
+pub async fn record_coverage(
     dir: &str,
     heads: BTreeMap<String, Vec<String>>,
     versions: BTreeMap<String, u64>,
@@ -390,7 +390,7 @@ pub(crate) async fn record_coverage(
 
 /// The newest update in `records` that covers nothing a snapshot doesn't reach: every head it records is in
 /// `reach`, the commits reachable from the snapshot's heads.
-pub(crate) fn newest_within(records: &[Coverage], reach: &HashSet<String>) -> Option<Coverage> {
+pub fn newest_within(records: &[Coverage], reach: &HashSet<String>) -> Option<Coverage> {
     records
         .iter()
         .rev()
@@ -399,7 +399,7 @@ pub(crate) fn newest_within(records: &[Coverage], reach: &HashSet<String>) -> Op
 }
 
 /// Keep the dataset versions `c` names from being cleaned up, by tagging each with `tag` (a snapshot id).
-pub(crate) async fn tag_versions(dir: &str, c: &Coverage, tag: &str) -> Result<()> {
+pub async fn tag_versions(dir: &str, c: &Coverage, tag: &str) -> Result<()> {
     for (part, v) in &c.versions {
         let ds = Dataset::open(&format!("{dir}/{part}.lance")).await?;
         if let Err(e) = ds.tags().create(tag, *v).await
@@ -412,7 +412,7 @@ pub(crate) async fn tag_versions(dir: &str, c: &Coverage, tag: &str) -> Result<(
 }
 
 /// A part of an index as a pinned read sees it: the dataset at the version `c` names.
-pub(crate) async fn checkout(dir: &str, c: &Coverage, part: &str) -> Result<Option<Dataset>> {
+pub async fn checkout(dir: &str, c: &Coverage, part: &str) -> Result<Option<Dataset>> {
     let Some(v) = c.versions.get(part) else {
         return Ok(None);
     };
@@ -426,7 +426,7 @@ pub(crate) async fn checkout(dir: &str, c: &Coverage, part: &str) -> Result<Opti
 
 /// Refuse a pinned index built with another configuration than this store reads with (another embedding
 /// model's vectors can't be searched with this one's).
-pub(crate) fn check_config(c: &Coverage, now: &IndexConfig) -> Result<()> {
+pub fn check_config(c: &Coverage, now: &IndexConfig) -> Result<()> {
     anyhow::ensure!(
         c.config.dir == now.dir,
         "the snapshot's {} index was built as {} and this server reads {}: serve it with that configuration",
@@ -498,7 +498,7 @@ fn lance_schema() -> Arc<Schema> {
     ]))
 }
 
-pub(crate) fn files_schema() -> Arc<Schema> {
+pub fn files_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new(
         "data_file",
         DataType::Utf8,
@@ -667,10 +667,7 @@ fn key_hash(ekey: &str) -> u64 {
 }
 
 /// The dataset version of each part of the scope's facts index that reads use now; empty without an index.
-pub(crate) async fn current_versions(
-    store: &Store,
-    scope: &Scope,
-) -> Result<BTreeMap<String, u64>> {
+pub async fn current_versions(store: &Store, scope: &Scope) -> Result<BTreeMap<String, u64>> {
     let o = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     let mut out = BTreeMap::new();
     if let Some(v) = o.files_version {
@@ -778,7 +775,7 @@ async fn open_cached(
 }
 
 /// File keys a dataset holds rows for.
-pub(crate) async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
+pub async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
     let batches: Vec<RecordBatch> = ds
         .scan()
         .project(&["data_file"])?
@@ -797,7 +794,7 @@ pub(crate) async fn covered(ds: &Dataset) -> Result<HashSet<String>> {
         .collect())
 }
 
-pub(crate) fn in_list(keys: &[String]) -> String {
+pub fn in_list(keys: &[String]) -> String {
     let list = keys
         .iter()
         .map(|k| format!("'{}'", k.replace('\'', "''")))
@@ -1268,7 +1265,7 @@ const FACT_COLUMNS: &[&str] = &[
 /// index (the filter as a prefilter, served by its scalar indexes) for files it holds that are
 /// still current, and from the unindexed tail in memory. With `history`, superseded rows (the
 /// closed part) are read too.
-pub(crate) async fn scan(
+pub async fn scan(
     store: &Store,
     scope: &Scope,
     filter: &Filter,
@@ -1312,7 +1309,7 @@ pub(crate) async fn scan(
 /// The facts table's current files as a number: what reads of `scope`'s facts would read now, the index
 /// standing in for the files it holds. Something kept from an earlier read holds while this stays the same
 /// (and so does the visibility state it was read under).
-pub(crate) async fn files_stamp(store: &Store, scope: &Scope) -> Result<u64> {
+pub async fn files_stamp(store: &Store, scope: &Scope) -> Result<u64> {
     use std::hash::{Hash, Hasher};
     let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     let (current, _) = store.fact_files(scope, &index.held).await?;
@@ -1325,7 +1322,7 @@ pub(crate) async fn files_stamp(store: &Store, scope: &Scope) -> Result<u64> {
 }
 
 /// An (entity, predicate) pair: the key a one-valued attribute's versions share.
-pub(crate) type VersionKey = (String, String);
+pub type VersionKey = (String, String);
 
 /// For each key, the newest version `who` can see that began by `t`, as (valid_from, fact_id).
 /// That version is the attribute's value at `t` (if it is still valid then); every older version
@@ -1335,7 +1332,7 @@ pub(crate) type VersionKey = (String, String);
 /// ends. History is read (superseded rows live in the closed part): when the keys of one predicate
 /// are more than a chunk and their entities are all of type `ty`, in one scan of that type's
 /// versions of the predicate; the other keys, by the key index, a chunk of keys per scan.
-pub(crate) async fn newest_versions(
+pub async fn newest_versions(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
@@ -1405,7 +1402,7 @@ pub(crate) async fn newest_versions(
 }
 
 /// Facts of entities of type `ty`, and of any written before their scope had a schema (no type).
-pub(crate) fn of_type(ty: &str) -> Filter {
+pub fn of_type(ty: &str) -> Filter {
     Filter::Or(vec![
         Filter::Eq(Col::EntityType, Lit::Str(ty.to_string())),
         Filter::Null(Col::EntityType),
@@ -1432,7 +1429,7 @@ pub struct Hit {
     pub from_tail: bool,
 }
 
-pub(crate) fn terms(s: &str) -> HashSet<String> {
+pub fn terms(s: &str) -> HashSet<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase)
@@ -1441,7 +1438,7 @@ pub(crate) fn terms(s: &str) -> HashSet<String> {
 
 /// `s`'s words as the full-text index holds them: its own analyzer (lower case, English stemming, stop words
 /// removed, ASCII folding), so a match here is a match there.
-pub(crate) fn stems(s: &str) -> HashSet<String> {
+pub fn stems(s: &str) -> HashSet<String> {
     use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
     use lance_tokenizer::TokenStream;
     thread_local! {
@@ -1468,7 +1465,7 @@ pub(crate) fn stems(s: &str) -> HashSet<String> {
 
 /// Words that carry no topic: question words, articles, auxiliaries, and pure digits (date parts
 /// like 2026 / 04 / 02 match half the corpus; time is answered by valid-time, not by text).
-pub(crate) fn informative(t: &str) -> bool {
+pub fn informative(t: &str) -> bool {
     const STOP: &[&str] = &[
         "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do", "does", "for", "from",
         "has", "have", "how", "i", "in", "is", "it", "its", "of", "on", "or", "our", "that", "the",
@@ -1504,13 +1501,13 @@ pub async fn search(
 /// Index rows fetched per search part start at this multiple of `k`, and grow by 4x while too
 /// few of them are visible to the principal (a selective filter or a narrow ACL), up to
 /// MAX_FETCH, so a principal who may see few facts still gets their top `k`.
-pub(crate) const FETCH_MULTIPLE: usize = 20;
-pub(crate) const MAX_FETCH: usize = 20_000;
+pub const FETCH_MULTIPLE: usize = 20;
+pub const MAX_FETCH: usize = 20_000;
 
 /// [`search`] against an already-pinned visibility state, optionally restricted by `filter`
 /// (applied before ranking), ordered by `rank`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn search_with(
+pub async fn search_with(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
@@ -1803,11 +1800,7 @@ pub(crate) async fn search_with(
 /// Every fact row with this key, as (commit id, fact), before visibility filtering: from the
 /// index's BTree key index for files it holds that are still current, and by scanning the
 /// unindexed tail for the rest.
-pub(crate) async fn key_lookup(
-    store: &Store,
-    scope: &Scope,
-    key: Key<'_>,
-) -> Result<Vec<(String, Fact)>> {
+pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Vec<(String, Fact)>> {
     let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let mut out = vec![];
@@ -1893,7 +1886,7 @@ pub async fn bytes_under(dir: &str) -> Result<u64> {
 }
 
 /// The names of the directories directly under `dir`, sorted; none when it doesn't exist.
-pub(crate) async fn subdirs(dir: &str) -> Result<Vec<String>> {
+pub async fn subdirs(dir: &str) -> Result<Vec<String>> {
     let local = dir.strip_prefix("file://").unwrap_or(dir);
     let mut out: Vec<String> = if !local.contains("://") {
         match std::fs::read_dir(local) {
@@ -1913,7 +1906,7 @@ pub(crate) async fn subdirs(dir: &str) -> Result<Vec<String>> {
 }
 
 /// Delete `dir` and everything under it, and forget this process's open handles there.
-pub(crate) async fn remove_dir(dir: &str) -> Result<()> {
+pub async fn remove_dir(dir: &str) -> Result<()> {
     let prefix = format!("{}/", dir.trim_end_matches('/'));
     OPEN.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
     passages::forget_open(&prefix);

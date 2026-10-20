@@ -124,7 +124,7 @@ pub fn describe() -> String {
 /// model (and then into the cache). Searches embed with [`super::embed`] instead: a query is one short text
 /// (and the last 1024 are kept in memory already), and a lookup in a shard not yet read would add object-store
 /// round trips to a search's latency.
-pub(crate) async fn embed_cached(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+pub async fn embed_cached(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     let Some(cache) = CACHE.as_ref().filter(|_| !texts.is_empty()) else {
         LOOKUPS
             .with_label_values(&["miss"])

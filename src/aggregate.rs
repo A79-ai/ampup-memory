@@ -104,12 +104,34 @@ struct Ep {
 }
 
 /// The engine's view of a scope on main: committed, unretracted episodes, and the facts citing them.
-struct View {
+pub(crate) struct View {
     episodes: Vec<Ep>,
     facts: Vec<Fact>,
 }
 
-impl Store {
+/// The aggregate tables' reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
+pub(crate) trait StoreAggregates {
+    async fn write_aggregates(&self, scope: &Scope, actor: &str, rows: &[Row]) -> Result<String>;
+    async fn aggregate_runs(
+        &self,
+        scope: &Scope,
+        vis: &Vis,
+    ) -> Result<HashMap<(String, String, String), (i64, Vec<Row>)>>;
+    async fn aggregation_view(&self, scope: &Scope) -> Result<View>;
+    async fn aggregate_requests(
+        &self,
+        scope: &Scope,
+    ) -> Result<HashMap<(String, String), BTreeSet<String>>>;
+    async fn request_aggregate(
+        &self,
+        scope: &Scope,
+        goal: &str,
+        subject: &str,
+        audience: &str,
+    ) -> Result<bool>;
+}
+
+impl StoreAggregates for Store {
     async fn aggregation_view(&self, scope: &Scope) -> Result<View> {
         let ns = scope.namespace();
         let (vis, eps, facts) = tokio::try_join!(
@@ -274,6 +296,74 @@ impl Store {
             .await?;
         Ok(id)
     }
+
+    /// Ask for a summary of `subject` for `audience` (once: an audience asked for already is left as is).
+    async fn request_aggregate(
+        &self,
+        scope: &Scope,
+        goal: &str,
+        subject: &str,
+        audience: &str,
+    ) -> Result<bool> {
+        let asked = self.aggregate_requests(scope).await?;
+        if asked
+            .get(&(goal.to_string(), subject.to_string()))
+            .is_some_and(|a| a.contains(audience))
+        {
+            return Ok(false);
+        }
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let id = uuid::Uuid::new_v4().to_string();
+        let table = self.write_target(&ns, AGG_REQUESTS).await?;
+        let one = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        append(
+            &*self.catalog(),
+            &table,
+            vec![
+                ("commit_id", one(&id)),
+                ("goal", one(goal)),
+                ("subject", one(subject)),
+                ("audience", one(audience)),
+                ("recorded_at", ts([Some(now_micros())].into_iter())),
+            ],
+            OnConflict::Recommit,
+        )
+        .await?;
+        self.invalidate(&ns, AGG_REQUESTS);
+        self.append_ledger(&id, scope, MAIN, "brief", &|l: &Ledger| Ok(l.heads(MAIN)))
+            .await?;
+        Ok(true)
+    }
+
+    /// The audiences asked for, per (goal, subject), on main.
+    async fn aggregate_requests(
+        &self,
+        scope: &Scope,
+    ) -> Result<HashMap<(String, String), BTreeSet<String>>> {
+        let ns = scope.namespace();
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.side_rows(&ns, AGG_REQUESTS)
+        )?;
+        let mut out: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+        for b in rows.iter() {
+            let (commit, goal, subject, audience) = (
+                strings(b, "commit_id"),
+                strings(b, "goal"),
+                strings(b, "subject"),
+                strings(b, "audience"),
+            );
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i]) {
+                    out.entry((goal[i].clone(), subject[i].clone()))
+                        .or_default()
+                        .insert(audience[i].clone());
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// What `who` may read of `subject`'s current aggregates as `session` sees them (its branch, or the snapshot it is
@@ -359,14 +449,7 @@ pub fn audience_of(who: &Principal) -> String {
     format!("for:{}", serde_json::to_string(&tokens).unwrap_or_default())
 }
 
-/// The ACL tokens an audience names: a request's `for:[...]`, or a single entry (a per-entry run's). An audience
-/// that doesn't parse names no one.
-pub fn audience_tokens(audience: &str) -> Vec<String> {
-    match audience.strip_prefix("for:") {
-        Some(json) => serde_json::from_str(json).unwrap_or_default(),
-        None => vec![audience.to_string()],
-    }
-}
+pub use crate::offboard::audience_tokens;
 
 /// Whether an episode with `acl` is one `audience` (a request's tokens) may read.
 fn audience_reads(audience: &str, acl: &[String]) -> bool {
@@ -375,76 +458,6 @@ fn audience_reads(audience: &str, acl: &[String]) -> bool {
         && acl
             .iter()
             .any(|a| a == EVERYONE || tokens.contains(&crate::auth::acl::norm_entry(a)))
-}
-
-impl Store {
-    /// Ask for a summary of `subject` for `audience` (once: an audience asked for already is left as is).
-    pub async fn request_aggregate(
-        &self,
-        scope: &Scope,
-        goal: &str,
-        subject: &str,
-        audience: &str,
-    ) -> Result<bool> {
-        let asked = self.aggregate_requests(scope).await?;
-        if asked
-            .get(&(goal.to_string(), subject.to_string()))
-            .is_some_and(|a| a.contains(audience))
-        {
-            return Ok(false);
-        }
-        self.ensure_scope(scope).await?;
-        let ns = scope.namespace();
-        let id = uuid::Uuid::new_v4().to_string();
-        let table = self.write_target(&ns, AGG_REQUESTS).await?;
-        let one = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
-        append(
-            &*self.catalog(),
-            &table,
-            vec![
-                ("commit_id", one(&id)),
-                ("goal", one(goal)),
-                ("subject", one(subject)),
-                ("audience", one(audience)),
-                ("recorded_at", ts([Some(now_micros())].into_iter())),
-            ],
-            OnConflict::Recommit,
-        )
-        .await?;
-        self.invalidate(&ns, AGG_REQUESTS);
-        self.append_ledger(&id, scope, MAIN, "brief", &|l: &Ledger| Ok(l.heads(MAIN)))
-            .await?;
-        Ok(true)
-    }
-
-    /// The audiences asked for, per (goal, subject), on main.
-    async fn aggregate_requests(
-        &self,
-        scope: &Scope,
-    ) -> Result<HashMap<(String, String), BTreeSet<String>>> {
-        let ns = scope.namespace();
-        let (vis, rows) = tokio::try_join!(
-            self.visibility(scope, MAIN),
-            self.side_rows(&ns, AGG_REQUESTS)
-        )?;
-        let mut out: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
-        for b in rows.iter() {
-            let (commit, goal, subject, audience) = (
-                strings(b, "commit_id"),
-                strings(b, "goal"),
-                strings(b, "subject"),
-                strings(b, "audience"),
-            );
-            for i in 0..b.num_rows() {
-                if vis.committed.contains(&commit[i]) {
-                    out.entry((goal[i].clone(), subject[i].clone()))
-                        .or_default()
-                        .insert(audience[i].clone());
-                }
-            }
-        }
-        Ok(out)
-    }
 }
 
 /// Every current run's rows on main, each with when the newest episode about its subject happened (µs): what

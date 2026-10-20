@@ -132,7 +132,7 @@ impl Store {
 
     /// Remove every ledger row of `org`'s scopes from the system ledger (after its memory is purged): the
     /// ledger then holds nothing of it either. Returns how many rows went.
-    pub(crate) async fn forget_ledger(&self, org: &str) -> Result<usize> {
+    pub async fn forget_ledger(&self, org: &str) -> Result<usize> {
         let own = Scope::org(org)?.namespace();
         let teams = format!("{own}__team_");
         let mut keep = |b: &arrow_array::RecordBatch| -> Result<arrow_array::BooleanArray> {
@@ -173,7 +173,7 @@ impl Store {
     /// reads and writes fail and their callers retry; a write that loses the race is re-applied onto the
     /// new table by its own conflict retry. A rewrite that stopped halfway is undone or finished
     /// ([`Store::recover_rewrite`]) the next time the table is rewritten.
-    pub(crate) async fn rewrite_table(
+    pub async fn rewrite_table(
         &self,
         ns: &str,
         name: &str,
@@ -423,11 +423,8 @@ impl Store {
             format!("user:{}", crate::auth::acl::norm_id(user.trim())),
             format!("user:{}", user.trim()),
         ];
-        let names_them = |audience: &str| {
-            crate::aggregate::audience_tokens(audience)
-                .iter()
-                .any(|t| theirs.contains(t))
-        };
+        let names_them =
+            |audience: &str| audience_tokens(audience).iter().any(|t| theirs.contains(t));
         for table in [AGG_REQUESTS, AGGREGATES] {
             self.rewrite_table(ns, table, &mut |b| {
                 Ok(optional_strings(b, "audience")
@@ -455,7 +452,7 @@ impl Store {
                     .collect())
             })
             .await?;
-        let prefix = format!("{}:{}:", crate::server::REMEMBER_SOURCE, user_id(user));
+        let prefix = format!("{}:{}:", crate::REMEMBER_SOURCE, user_id(user));
         let authored = |source: &str| source.to_lowercase().starts_with(&prefix);
         let episodes = self.table(ns, EPISODES).await?;
         let rows = read_files(&episodes, HashMap::new()).await?;
@@ -687,7 +684,7 @@ async fn append_batches(
 
 /// Purge every namespace of `org` (its own and its teams') with its search indexes: (namespaces,
 /// tables) purged. Never the default org's.
-pub(crate) async fn purge_memory(store: &Store, org: &str) -> Result<(usize, usize)> {
+pub async fn purge_memory(store: &Store, org: &str) -> Result<(usize, usize)> {
     anyhow::ensure!(org != DEFAULT_ORG, "the default org can't be deleted");
     let mut tables = 0;
     let namespaces = store.org_namespaces(org).await?;
@@ -1074,4 +1071,13 @@ async fn export_episodes(
         out.push(v);
     }
     Ok(out)
+}
+
+/// The ACL tokens an audience names: a request's `for:[...]`, or a single entry (a per-entry run's). An audience
+/// that doesn't parse names no one.
+pub fn audience_tokens(audience: &str) -> Vec<String> {
+    match audience.strip_prefix("for:") {
+        Some(json) => serde_json::from_str(json).unwrap_or_default(),
+        None => vec![audience.to_string()],
+    }
 }

@@ -656,7 +656,14 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
     Ok(out)
 }
 
-impl Store {
+/// The QA log's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
+pub(crate) trait StoreQaLog {
+    async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()>;
+    async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()>;
+    async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize>;
+}
+
+impl StoreQaLog for Store {
     /// Rows `asker` added to the log since `since` (µs), ratings included.
     async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize> {
         let rows = self.side_rows(&scope.namespace(), QA_LOG).await?;
@@ -672,19 +679,14 @@ impl Store {
             .sum())
     }
 
-    pub(crate) async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {
+    async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {
         self.write_qa_rows(scope, actor, std::slice::from_ref(l))
             .await
     }
 
     /// Rows in one commit, recorded a microsecond apart in their order, so a later row of an entry (its reward)
     /// is the newer one.
-    pub(crate) async fn write_qa_rows(
-        &self,
-        scope: &Scope,
-        actor: &str,
-        rows: &[Logged],
-    ) -> Result<()> {
+    async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }

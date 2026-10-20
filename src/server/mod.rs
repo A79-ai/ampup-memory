@@ -3,12 +3,14 @@
 //! (`{"data": [[row, query, k?], ...]}` in, `{"data": [[row, hits], ...]}` out), which plain
 //! HTTP clients can use too.
 
+use crate::browse::StoreBrowse as _;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::REMEMBER_SOURCE;
 use crate::people::directory::SignIn;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -7386,9 +7388,6 @@ fn remember_tool(writes: Writes, scope: &Scope) -> Value {
 fn provenance(who: &Principal, source: &str) -> String {
     format!("{REMEMBER_SOURCE}:{}:{source}", who.user())
 }
-
-/// The tool every `remember_memory` episode's source starts with.
-pub(crate) const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 
 /// `close_memory` and `/close`: end a fact the caller can see, with their reason as the closure's evidence,
 /// remembered as their own episode (signed like `remember_memory`, and readable by `acl`, default everyone

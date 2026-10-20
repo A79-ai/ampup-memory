@@ -265,7 +265,7 @@ pub fn check_all(episodes: &[Episode]) -> Result<()> {
 /// What the store requires of every commit of new episodes, whoever wrote them: each body reads as its type,
 /// [`of`] it, so an unclaimed source (a loaded corpus's) is a document. The engine's own documents
 /// ([`ENGINE_SOURCES`]) aside. The callers' own paths ([`check`]) also require a claimed source.
-pub(crate) fn check_stored(episodes: &[Episode]) -> Result<()> {
+pub fn check_stored(episodes: &[Episode]) -> Result<()> {
     for (i, ep) in episodes
         .iter()
         .enumerate()
@@ -347,7 +347,7 @@ pub fn locate<'a>(units: &'a [Unit], quote: &str, hint: Option<usize>) -> Option
 }
 
 /// `[mm:ss] Speaker: text`, `[h:mm:ss] Speaker: text` or `Speaker: text` lines: (ms, speaker, text).
-pub(crate) fn speaker_lines(body: &str) -> Vec<(Option<u64>, Option<String>, String)> {
+pub fn speaker_lines(body: &str) -> Vec<(Option<u64>, Option<String>, String)> {
     let mut out = vec![];
     for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (at, rest) = match line.strip_prefix('[').and_then(|l| l.split_once(']')) {

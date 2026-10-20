@@ -494,7 +494,7 @@ struct Pending {
 
 impl Pending {
     /// Buffered rows: refusals, and the rest.
-    fn rows(&self) -> (usize, usize) {
+    pub fn rows(&self) -> (usize, usize) {
         (
             self.refusals.len() + self.retry_refusals.len(),
             self.signins.len() + self.keys.len() + self.retry.len() + self.support.len(),
@@ -995,7 +995,7 @@ pub struct SupportEvent {
     pub session: String,
     /// `cmd-` and 16 hex digits (a command's only).
     pub command: Option<String>,
-    /// One of [`crate::agent::support::DIAGNOSTICS`], else `other` (a command's only).
+    /// One of [`DIAGNOSTICS`], else `other` (a command's only).
     pub diagnostic: Option<&'static str>,
     pub outcome: &'static str,
     /// `^[a-z][a-z0-9_]{0,47}$` (a command's only).
@@ -1074,18 +1074,14 @@ impl SupportEvent {
             let command = command.unwrap_or_default();
             anyhow::ensure!(hex_id("cmd-", command), "command is cmd- and 16 hex digits");
             if let Some(c) = code {
-                anyhow::ensure!(crate::agent::is_code(c), "not a code");
+                anyhow::ensure!(is_code(c), "not a code");
             }
             SupportEvent {
                 kind,
                 session: session.into(),
                 command: Some(command.into()),
                 diagnostic: Some(
-                    one_of(
-                        &crate::agent::support::DIAGNOSTICS,
-                        diagnostic.unwrap_or_default(),
-                    )
-                    .unwrap_or("other"),
+                    one_of(&DIAGNOSTICS, diagnostic.unwrap_or_default()).unwrap_or("other"),
                 ),
                 outcome: one_of(&COMMAND_OUTCOMES, outcome)
                     .ok_or_else(|| anyhow::anyhow!("a command is ok, failed or refused"))?,
@@ -1168,3 +1164,24 @@ impl SupportEvent {
         Self::from_json(&v).ok()
     }
 }
+
+/// A code (the deployment agent's, as the control plane takes it): `^[a-z][a-z0-9_]{0,47}$`.
+pub fn is_code(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 48
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// The diagnostics a support session (the deployment agent's) may ask for, by name. Every other name is refused.
+pub const DIAGNOSTICS: [&str; 7] = [
+    "health",
+    "telemetry",
+    "metrics",
+    "index_status",
+    "catalog_status",
+    "config",
+    "logs",
+];

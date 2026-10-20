@@ -1,8 +1,5 @@
-//! People: orgs, teams and members ([`directory`]), and the CLI that signs them in and points them at
-//! their memory ([`client`], [`cli`]); a team pilot from a csv, before there is an IdP ([`team`]).
+//! People and orgs (memstore_core::people), plus the `memstore people` commands.
+
+pub use memstore_core::people::*;
 
 pub mod cli;
-pub mod client;
-pub mod directory;
-pub mod installations;
-pub mod team;

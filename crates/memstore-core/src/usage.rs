@@ -22,7 +22,7 @@ use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::telemetry::{ModelFamily, Usage, UsageCounters};
+use schemars::JsonSchema;
 
 /// Closed hours the control plane hasn't taken are kept this long, then dropped.
 pub const KEEP_DAYS: i64 = 35;
@@ -275,6 +275,127 @@ impl Meter {
                     book.dirty.insert(hour);
                 }
             }
+        }
+    }
+}
+
+/// Counts keyed by a closed set: a key outside it fails to read, and the schema says so.
+pub type Counts<K> = std::collections::BTreeMap<K, u64>;
+
+/// One hour of the deployment's use (this module), the hour named by its start. The hour's counters are
+/// sent as they stand, again as they grow, and once more after the hour ends: each send replaces the last
+/// for that hour on the control plane, so a resent hour is never counted twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "UsageFields")]
+#[schemars(with = "UsageFields")]
+pub struct Usage {
+    /// The hour's start (UTC, on the hour).
+    pub hour: chrono::DateTime<chrono::Utc>,
+    pub counters: UsageCounters,
+}
+
+/// [`Usage`] as read, checked into one: `hour` on an hour's start.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Usage")]
+struct UsageFields {
+    /// The hour's start (RFC 3339, UTC, minutes, seconds and fractions all zero).
+    hour: chrono::DateTime<chrono::Utc>,
+    counters: UsageCounters,
+}
+
+impl TryFrom<UsageFields> for Usage {
+    type Error = &'static str;
+    fn try_from(f: UsageFields) -> Result<Self, Self::Error> {
+        if !Usage::on_the_hour(f.hour) {
+            return Err("usage names an hour by its start: minutes, seconds and fractions zero");
+        }
+        Ok(Usage {
+            hour: f.hour,
+            counters: f.counters,
+        })
+    }
+}
+
+impl Usage {
+    /// Whether `t` is an hour's start.
+    pub fn on_the_hour(t: chrono::DateTime<chrono::Utc>) -> bool {
+        use chrono::Timelike;
+        t.minute() == 0 && t.second() == 0 && t.nanosecond() == 0
+    }
+}
+
+/// What one hour counted. Operations are counted when they are served; `facts_stored` and `storage_bytes`
+/// are gauges, as last measured while the hour ran; `active_seats` counts distinct callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UsageCounters {
+    /// Searches: `/search`, `/query`, MCP `search_memory` and `query_memory`.
+    pub searches: u64,
+    /// `ask_memory` answers, on a model key that isn't the customer's own.
+    pub asks: u64,
+    /// `ask_memory` answers on the customer's own model key (`MEMSTORE_BYOK=on`).
+    pub asks_byok: u64,
+    /// Episodes ingested through `/ingest`.
+    pub ingested_episodes: u64,
+    /// Started 4 KB blocks of those episodes' bodies: `ceil(bytes / 4096)` each.
+    pub ingested_units: u64,
+    /// An agent's turns remembered: `/remember` and MCP `remember_memory`.
+    pub turns: u64,
+    /// Reads by id: `/episode`, `/document`, `/browse`, MCP `get_episode` and `get_entity`.
+    pub reads: u64,
+    /// Fact rows stored, as last measured in the hour.
+    pub facts_stored: u64,
+    /// Bytes of the episode and fact tables' data files, as last measured in the hour.
+    pub storage_bytes: u64,
+    /// Distinct callers of the operations above in the hour.
+    pub active_seats: u64,
+    /// Tokens the extraction model read and wrote, by its family ([`ModelFamily::of`]).
+    pub extraction_tokens: Counts<ModelFamily>,
+}
+
+/// A model's family, from its name ([`ModelFamily::of`]). No doc comments on variants, as for
+/// the episode kinds in telemetry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    Claude,
+    Gpt,
+    Gemini,
+    Llama,
+    Mistral,
+    Other,
+}
+
+impl ModelFamily {
+    /// The family of a model as a provider names it: `anthropic/claude-haiku-5.5`,
+    /// `us.anthropic.claude-…` (Bedrock), `gpt-5-mini`, `openai/o3`, `google/gemini-2.5-flash`,
+    /// `meta-llama/llama-4`, `mistralai/mixtral-8x22b`. Anything else is `other`.
+    pub fn of(model: &str) -> Self {
+        let m = model.to_ascii_lowercase();
+        let name = m.rsplit('/').next().unwrap_or(&m);
+        let o_series = |n: &str| {
+            n.strip_prefix('o')
+                .and_then(|r| r.chars().next())
+                .is_some_and(|c| c.is_ascii_digit())
+        };
+        if m.contains("claude") {
+            ModelFamily::Claude
+        } else if m.contains("gpt") || m.starts_with("openai/") || o_series(name) {
+            ModelFamily::Gpt
+        } else if m.contains("gemini") {
+            ModelFamily::Gemini
+        } else if m.contains("llama") {
+            ModelFamily::Llama
+        } else if ["mistral", "mixtral", "codestral", "ministral", "pixtral"]
+            .iter()
+            .any(|f| m.contains(f))
+        {
+            ModelFamily::Mistral
+        } else {
+            ModelFamily::Other
         }
     }
 }

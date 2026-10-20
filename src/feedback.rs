@@ -194,7 +194,21 @@ pub async fn tallies(
         .collect())
 }
 
-impl Store {
+/// The feedback table's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
+pub(crate) trait StoreFeedback {
+    async fn write_feedback(
+        &self,
+        scope: &Scope,
+        giver: &str,
+        fact_id: &str,
+        signal: &str,
+        reason: Option<&str>,
+        episodes: &[String],
+    ) -> Result<()>;
+    async fn feedback_rows_since(&self, scope: &Scope, giver: &str, since: i64) -> Result<usize>;
+}
+
+impl StoreFeedback for Store {
     /// Votes `giver` gave in the scope since `since` (µs).
     async fn feedback_rows_since(&self, scope: &Scope, giver: &str, since: i64) -> Result<usize> {
         let rows = self.side_rows(&scope.namespace(), FEEDBACK).await?;

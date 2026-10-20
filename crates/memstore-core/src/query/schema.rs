@@ -163,9 +163,9 @@ pub enum Card {
 /// The schemas in `schemas/`, built in so `memstore schema set org sales` needs no file.
 pub fn builtin(name: &str) -> Option<&'static str> {
     match name {
-        "sales" => Some(include_str!("../../schemas/sales.json")),
-        "engineering" => Some(include_str!("../../schemas/engineering.json")),
-        "corpus" => Some(include_str!("../../schemas/corpus.json")),
+        "sales" => Some(include_str!("../../../../schemas/sales.json")),
+        "engineering" => Some(include_str!("../../../../schemas/engineering.json")),
+        "corpus" => Some(include_str!("../../../../schemas/corpus.json")),
         _ => None,
     }
 }

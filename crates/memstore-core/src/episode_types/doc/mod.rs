@@ -30,7 +30,7 @@ impl EpisodeType for Doc {
         ]
     }
     fn catalog_json(&self) -> &'static str {
-        include_str!("../../../schemas/engineering.json")
+        include_str!("../../../../../schemas/engineering.json")
     }
     fn instructions(&self) -> &'static str {
         "Running text: a note, a doc or a pull request. Write durable facts a teammate would want remembered, each \

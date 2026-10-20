@@ -328,10 +328,15 @@ async fn episodes(store: &Store, session: &Session, who: &Principal) -> Result<V
     Ok(out.into_values().collect())
 }
 
-impl Store {
+/// Browsing a [`Store`]'s scopes (an inherent impl until the store moved to memstore-core).
+pub(crate) trait StoreBrowse {
+    async fn scopes(&self) -> Result<Vec<Scope>>;
+}
+
+impl StoreBrowse for Store {
     /// Every scope in the catalog, from its namespaces (see [`Scope::namespace`]); org and team names hold no
     /// `__`, so each namespace names one scope.
-    pub async fn scopes(&self) -> Result<Vec<Scope>> {
+    async fn scopes(&self) -> Result<Vec<Scope>> {
         let mut out: Vec<Scope> = self
             .catalog()
             .list_namespaces(None)

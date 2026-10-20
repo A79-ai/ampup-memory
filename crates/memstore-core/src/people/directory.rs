@@ -72,7 +72,7 @@ pub struct Event {
 pub const EVENT_VERSION: i64 = 1;
 
 impl Event {
-    pub(crate) fn new(actor: &str, op: &str, org: &str) -> Self {
+    pub fn new(actor: &str, op: &str, org: &str) -> Self {
         Event {
             at: 0,
             actor: actor.into(),
@@ -89,7 +89,7 @@ impl Event {
         self.team = Some(team.into());
         self
     }
-    pub(crate) fn user(mut self, user: &str) -> Self {
+    pub fn user(mut self, user: &str) -> Self {
         self.user = Some(user.into());
         self
     }
@@ -97,7 +97,7 @@ impl Event {
         self.role = Some(role.as_str().into());
         self
     }
-    pub(crate) fn detail(mut self, detail: &str) -> Self {
+    pub fn detail(mut self, detail: &str) -> Self {
         self.detail = Some(detail.into());
         self
     }

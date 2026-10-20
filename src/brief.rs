@@ -11,6 +11,7 @@
 //! much was left out. Each fact is one compact line (its statement, where it was said, a short quote); its id
 //! leads back to the rest.
 
+use crate::aggregate::StoreAggregates as _;
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;

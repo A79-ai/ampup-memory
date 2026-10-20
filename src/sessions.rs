@@ -17,6 +17,7 @@
 //! sessions in each arm. A note is served only once its tally ratifies it ([`Tally::ratified`]), except in the
 //! trial arm (`MEMSTORE_ADVICE_TRIAL`, default 0.2 of sessions), whose sessions are where a candidate is tried.
 
+use crate::qa_log::StoreQaLog as _;
 use std::collections::BTreeMap;
 use std::time::Duration;
 

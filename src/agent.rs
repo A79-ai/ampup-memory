@@ -265,15 +265,7 @@ pub fn should_apply(handled: u64, offered: u64) -> bool {
     offered > handled
 }
 
-/// A code, as the control plane takes it: `^[a-z][a-z0-9_]{0,47}$`.
-pub fn is_code(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty()
-        && b.len() <= 48
-        && b[0].is_ascii_lowercase()
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
-}
+pub use crate::audit::is_code;
 
 fn is_tag(s: &str) -> bool {
     let b = s.as_bytes();

@@ -32,16 +32,7 @@ use super::{Agent, Kind, Outcome};
 use crate::deployment::Credential;
 use crate::telemetry::{Envelope, Payload};
 
-/// The diagnostics a support session may ask for, by name. Every other name is refused.
-pub const DIAGNOSTICS: [&str; 7] = [
-    "health",
-    "telemetry",
-    "metrics",
-    "index_status",
-    "catalog_status",
-    "config",
-    "logs",
-];
+pub use crate::audit::DIAGNOSTICS;
 
 /// The only requests the agent makes of the engine for a diagnostic: GETs of these paths. Anything else
 /// is refused before it is sent.
