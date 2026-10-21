@@ -792,3 +792,44 @@ async fn the_claude_code_hooks_open_a_session_put_its_advice_in_context_and_end_
     assert_eq!(hook("end", &end, &url, tmp.path()).await, "");
     assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
 }
+
+/// Routing models often shorten a key to its last part (a situation's without its category, a skill's slug without
+/// `skill:<goal>/`), or write the key after a line of prose. `POST /advice` serves the one line such a name means;
+/// a name that is no line's last part is still served nothing.
+#[tokio::test]
+async fn a_key_the_router_shortens_is_still_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = model(helped());
+    {
+        let mut m = model.lock().unwrap();
+        m.raw.push(("ZSHORT", "`refund-a-charge`".into()));
+        m.raw.push((
+            "ZPROSE",
+            format!("The customer wants one charge back, which is this line:\n\n{SITUATION}"),
+        ));
+        m.raw.push(("ZOTHER", "`refund-an-order`".into()));
+    }
+    let model_port = fake_model(model.clone()).await;
+    advised(dir.path(), model_port).await;
+    let port = free_port();
+    let _server = serve(dir.path(), port, model_port, &[]).await;
+    for (marker, served) in [("ZSHORT", true), ("ZPROSE", true), ("ZOTHER", false)] {
+        let res = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/advice"))
+            .header("content-type", "application/json")
+            .body(json!({"question": format!("{marker}: refund charge ch_4 for Cy")}).to_string())
+            .send()
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+        if served {
+            assert_eq!(v["situation"], SITUATION, "{marker}: {v:#}");
+            assert!(
+                v["advice"].as_str().unwrap().contains("refund_charge"),
+                "{marker}: {v:#}"
+            );
+        } else {
+            assert_eq!(v["situation"], Value::Null, "{marker}: {v:#}");
+        }
+    }
+}

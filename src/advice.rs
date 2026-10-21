@@ -1114,7 +1114,7 @@ pub async fn get(
         .unwrap_or(reply.trim())
         .trim()
         .to_string();
-    let Some(i) = lines.iter().position(|(k, _)| *k == said) else {
+    let Some(i) = named_line(&lines, &said) else {
         if said != "none" {
             eprintln!(
                 "advice: the router named {said:?}, not one of the {} lines",
@@ -1159,10 +1159,43 @@ pub async fn get(
         return Ok(None);
     }
     Ok(Some(Advised {
-        key: said,
+        key: lines[i].0.clone(),
         note: note.is_some(),
         text: fit(note, procedures, more, format, max_chars),
     }))
+}
+
+/// The line the router named: its key as written; else, when the reply ends with a key after a line of prose, that
+/// key; else the one key whose last part the name is, or the line's words for it. Routing models often shorten a key
+/// to its last part (a situation's without its category, a skill's slug without `skill:<goal>/`), and the task got no
+/// advice. A name that more than one key ends in names none of them, as does `none`.
+fn named_line(lines: &[(String, String)], said: &str) -> Option<usize> {
+    let at = |k: &str| lines.iter().position(|(key, _)| key == k);
+    if let Some(i) = at(said) {
+        return Some(i);
+    }
+    let last = said
+        .lines()
+        .next_back()
+        .unwrap_or_default()
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '*' | '.') || c.is_whitespace());
+    if last == "none" {
+        return None;
+    }
+    if let Some(i) = at(last) {
+        return Some(i);
+    }
+    let tail = last.rsplit('/').next().unwrap_or(last);
+    for t in [tail.to_string(), slug(tail)] {
+        let mut ends = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, (k, _))| !t.is_empty() && k.rsplit('/').next() == Some(t.as_str()));
+        if let (Some((i, _)), None) = (ends.next(), ends.next()) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// The answer, fitted to `max_chars` (a hook's context has a cap) by leaving out what an agent needs least, in
