@@ -4703,11 +4703,22 @@ impl Store {
         actor: &str,
         target: &AclTarget,
     ) -> Result<Vec<String>> {
+        self.retract_all(scope, actor, std::slice::from_ref(target))
+            .await
+    }
+
+    /// [`Store::retract_episodes`] for several targets at once, in one commit: what any of them names.
+    pub async fn retract_all(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+    ) -> Result<Vec<String>> {
         let mut ids: Vec<String> = self
             .current_episodes(scope)
             .await?
             .into_values()
-            .filter(|e| target.matches(&e.episode_id, &e.source))
+            .filter(|e| targets.iter().any(|t| t.matches(&e.episode_id, &e.source)))
             .map(|e| e.episode_id)
             .collect();
         ids.sort();
@@ -4715,17 +4726,24 @@ impl Store {
         // purge removes, and what stays retracted if it is written again under another source.
         let vis = self.visibility(scope, MAIN).await?;
         let mut rows: Vec<(Option<&str>, Option<&str>)> = vec![];
-        match target {
-            AclTarget::Episode(id) if !vis.retraction_targets.contains(&format!("id:{id}")) => {
-                rows.push((Some(id.as_str()), None))
+        for target in targets {
+            match target {
+                AclTarget::Episode(id) if !vis.retraction_targets.contains(&format!("id:{id}")) => {
+                    rows.push((Some(id.as_str()), None))
+                }
+                AclTarget::Source(s)
+                    if !vis.retraction_targets.contains(&format!("source:{s}")) =>
+                {
+                    rows.push((None, Some(s.as_str())))
+                }
+                _ => {}
             }
-            AclTarget::Source(s) if !vis.retraction_targets.contains(&format!("source:{s}")) => {
-                rows.push((None, Some(s.as_str())))
-            }
-            _ => {}
         }
         for id in &ids {
-            if !matches!(target, AclTarget::Episode(t) if t == id) {
+            if !targets
+                .iter()
+                .any(|t| matches!(t, AclTarget::Episode(e) if e == id))
+            {
                 rows.push((Some(id.as_str()), None));
             }
         }

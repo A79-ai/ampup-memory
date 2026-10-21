@@ -59,8 +59,10 @@ pub struct Event {
     /// the key, JSON ([`KeyDetail`]; an imported file key names the row it came from). `key.revoke`: the
     /// key's name. `member.forget`: what was removed, as counts ([`Forgotten`]), never content.
     pub detail: Option<String>,
-    /// The format of this change ([`EVENT_VERSION`] for every change this engine writes; a row from
-    /// before versions is 1). A change of a newer version is never folded: see [`Folded::apply`].
+    /// The format of this change: 1 for every change an older engine folds right (a row from before
+    /// versions is 1 too), else the version that gave it its meaning (2: a key's source prefixes, which an
+    /// engine before them would ignore, letting the key write anything). A change of a version newer than
+    /// [`EVENT_VERSION`] is never folded: see [`Folded::apply`].
     pub version: i64,
 }
 
@@ -68,8 +70,14 @@ pub struct Event {
 /// change's meaning changes in a way an older engine would get wrong (a new field it would ignore, a
 /// new op whose absence would widen access). Rolling deploys upgrade every reader before any writer
 /// writes the new version: an older reader that meets it stops folding there (it serves the directory
-/// as of the change before, refuses directory writes, and raises `memstore_directory_blocked`).
-pub const EVENT_VERSION: i64 = 1;
+/// as of the change before, refuses directory writes, and raises `memstore_directory_blocked`). Only a
+/// change that needs it is written at it ([`SOURCES_VERSION`]); every other change stays at 1, so an
+/// older reader folds on until a change it would get wrong.
+pub const EVENT_VERSION: i64 = 2;
+
+/// The version of a change that holds a key to source prefixes (`key.create` with sources, `key.sources`):
+/// an engine before it would fold the key without them, free to write any source.
+pub const SOURCES_VERSION: i64 = 2;
 
 impl Event {
     pub fn new(actor: &str, op: &str, org: &str) -> Self {
@@ -82,7 +90,7 @@ impl Event {
             user: None,
             role: None,
             detail: None,
-            version: EVENT_VERSION,
+            version: 1,
         }
     }
     fn team(mut self, team: &str) -> Self {
@@ -183,23 +191,36 @@ impl Event {
                 .as_deref()
                 .and_then(|d| serde_json::from_str::<KeyDetail>(d).ok())
             {
-                Some(k) => format!(
-                    "{} {} key {} for {}{}",
-                    match (&k.imported_from, k.verified) {
-                        (Some(f), true) => format!("import file key {f} as"),
-                        (Some(f), false) => format!("import file key {f} (unverified) as"),
-                        (None, _) => "create".into(),
-                    },
-                    k.role.as_str(),
-                    k.name,
-                    k.team
-                        .as_deref()
-                        .map_or(org.clone(), |t| format!("{org}/{t}")),
-                    k.expires_at
-                        .map(|t| format!(", expiring at {t} (seconds since epoch)"))
-                        .unwrap_or_default()
-                ),
+                Some(k) => {
+                    format!(
+                        "{} {} key {} for {}{}",
+                        match (&k.imported_from, k.verified) {
+                            (Some(f), true) => format!("import file key {f} as"),
+                            (Some(f), false) => format!("import file key {f} (unverified) as"),
+                            (None, _) => "create".into(),
+                        },
+                        k.role.as_str(),
+                        k.name,
+                        k.team
+                            .as_deref()
+                            .map_or(org.clone(), |t| format!("{org}/{t}")),
+                        k.expires_at
+                            .map(|t| format!(", expiring at {t} (seconds since epoch)"))
+                            .unwrap_or_default()
+                    ) + &sources_note(&k.sources)
+                }
                 None => format!("create a key for {org}"),
+            },
+            "key.sources" => match self
+                .detail
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<KeySources>(d).ok())
+            {
+                Some(k) if k.sources.is_empty() => {
+                    format!("key {} of {org} writes any source", k.name)
+                }
+                Some(k) => format!("key {} of {org}{}", k.name, sources_note(&k.sources)),
+                None => format!("change a key's sources in {org}"),
             },
             "key.revoke" => format!(
                 "revoke key {} of {org}",
@@ -359,6 +380,9 @@ pub struct ServiceKey {
     pub role: KeyRole,
     /// When it stops working, in seconds since the epoch.
     pub expires_at: Option<i64>,
+    /// An ingest key writes (and retracts) only sources starting with one of these; none: any source.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     pub created_by: String,
     /// µs since the epoch, like every event's time.
     pub created_at: i64,
@@ -383,6 +407,9 @@ pub struct KeyDetail {
     pub team: Option<String>,
     pub role: KeyRole,
     pub expires_at: Option<i64>,
+    /// The source prefixes an ingest key is held to ([`ServiceKey::sources`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     pub created_by: String,
     /// Imported from a keys file: the row's id and the user it acted as (`ci (svc:ci)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -391,6 +418,14 @@ pub struct KeyDetail {
     /// (the row matched it), or by the catalog's owner. Only such a key takes the file key's place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verified: bool,
+}
+
+/// A `key.sources` event's detail: the key's source prefixes from now on (none: any source).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeySources {
+    pub name: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 /// One row of a keys file (`MEMSTORE_API_KEYS`, `memstore keys new`), as `memstore apikey import` reads
@@ -733,6 +768,8 @@ struct SnapKey {
     team: Option<String>,
     role: KeyRole,
     expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<String>,
     created_by: String,
     created_at: i64,
     sha256: String,
@@ -808,7 +845,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 5;
+pub const SNAPSHOT_FORMAT: i64 = 6;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -1117,6 +1154,7 @@ impl Directory {
                                 team: k.team,
                                 role: k.role,
                                 expires_at: k.expires_at,
+                                sources: k.sources,
                                 created_by: k.created_by,
                                 created_at: e.at,
                                 sha256: k.sha256,
@@ -1124,6 +1162,16 @@ impl Directory {
                                 verified_import,
                             },
                         );
+                    }
+                }
+                ("key.sources", _, _) => {
+                    if let Some(d) = e
+                        .detail
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str::<KeySources>(d).ok())
+                        && let Some(k) = org.keys.get_mut(&d.name)
+                    {
+                        k.sources = d.sources;
                     }
                 }
                 ("key.revoke", _, _) => {
@@ -1159,6 +1207,7 @@ impl Directory {
                             team: k.team.clone(),
                             role: k.role,
                             expires_at: k.expires_at,
+                            sources: k.sources.clone(),
                             created_by: k.created_by.clone(),
                             created_at: k.created_at,
                             sha256: k.sha256.clone(),
@@ -1214,6 +1263,7 @@ impl Directory {
                             team: k.team,
                             role: k.role,
                             expires_at: k.expires_at,
+                            sources: k.sources,
                             created_by: k.created_by,
                             created_at: k.created_at,
                             sha256: k.sha256,
@@ -1680,6 +1730,17 @@ pub enum Change {
         /// Seconds since the epoch.
         expires_at: Option<i64>,
         key: NewKey,
+        /// An ingest key's source prefixes: it writes and retracts only sources starting with one of
+        /// them (`email:`, `slack:acme:`). None: any source it may write.
+        #[serde(default)]
+        sources: Vec<String>,
+    },
+    /// Set an ingest key's source prefixes (an empty list: any source again). The list must be there: a
+    /// change that leaves it out (or misspells it) is refused, never taken for "any source".
+    SetKeySources {
+        org: String,
+        name: String,
+        sources: Vec<String>,
     },
     RevokeKey {
         org: String,
@@ -1700,6 +1761,14 @@ pub enum Change {
         #[serde(default, rename = "self")]
         self_import: bool,
     },
+}
+
+/// `, writing only sources under a, b` for a key held to sources, else nothing.
+fn sources_note(sources: &[String]) -> String {
+    match sources.is_empty() {
+        true => String::new(),
+        false => format!(", writing only sources under {}", sources.join(", ")),
+    }
 }
 
 fn writer() -> KeyRole {
@@ -1740,7 +1809,7 @@ impl Change {
                     && settings.extract.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
-            Change::RevokeKey { org, name } => dir
+            Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
                 .orgs
                 .get(org)
                 .and_then(|o| o.keys.get(name))
@@ -1773,6 +1842,7 @@ impl Change {
             | Change::UnmapGroup { org, .. }
             | Change::CreateKey { org, .. }
             | Change::RevokeKey { org, .. }
+            | Change::SetKeySources { org, .. }
             | Change::ImportKeys { org, .. } => org,
         }
     }
@@ -1810,6 +1880,27 @@ impl std::error::Error for Refused {}
 
 macro_rules! refuse {
     ($($t:tt)*) => { return Err(Refused(format!($($t)*)).into()) };
+}
+
+/// A key's source prefixes as given, checked: an ingest key's only (they bound `/ingest` and `/retract`,
+/// which no other key reaches), each non-empty and outside the server's own families, sorted, once each.
+fn key_sources(role: KeyRole, sources: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = sources.iter().map(|s| s.trim().to_string()).collect();
+    if out.is_empty() {
+        return Ok(out);
+    }
+    if role != KeyRole::Ingest {
+        refuse!(
+            "source prefixes hold an ingest key to what it writes: a {} key writes no sources",
+            role.as_str()
+        );
+    }
+    if out.iter().any(|s| s.is_empty()) {
+        refuse!("a source prefix is not empty (it would match every source)");
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Ready `change` for the directory, where the server (or the catalog's owner) holds `key`: a provider's
@@ -2318,8 +2409,10 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             role,
             expires_at,
             key,
+            sources,
             ..
         } => {
+            let sources = key_sources(*role, sources)?;
             if check_name("key", name).is_err() {
                 refuse!(
                     "invalid key name {name:?}: use lower-case letters, digits and single underscores"
@@ -2368,6 +2461,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 team: team.clone(),
                 role: *role,
                 expires_at: *expires_at,
+                sources,
                 created_by: user_id(me),
                 imported_from: None,
                 verified: false,
@@ -2375,6 +2469,9 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
             e.team = team.clone();
             e.role = Some(role.as_str().into());
+            if !detail.sources.is_empty() {
+                e.version = SOURCES_VERSION;
+            }
             vec![e]
         }
         Change::RevokeKey { name, .. } => {
@@ -2382,6 +2479,23 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 refuse!("org {org_name} has no key {name}");
             }
             vec![ev("key.revoke").detail(name)]
+        }
+        Change::SetKeySources { name, sources, .. } => {
+            let Some(k) = org.keys.get(name) else {
+                refuse!("org {org_name} has no key {name}");
+            };
+            let sources = key_sources(k.role, sources)?;
+            if sources == k.sources {
+                vec![]
+            } else {
+                let detail = KeySources {
+                    name: name.clone(),
+                    sources,
+                };
+                let mut e = ev("key.sources").detail(&serde_json::to_string(&detail)?);
+                e.version = SOURCES_VERSION;
+                vec![e]
+            }
         }
         Change::ImportKeys {
             team, role, keys, ..
@@ -2473,6 +2587,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                     team: team.clone(),
                     role: *role,
                     expires_at: None,
+                    sources: vec![],
                     created_by: user_id(me),
                     imported_from: Some(format!("{id} ({user})")),
                     verified,

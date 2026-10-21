@@ -1706,6 +1706,31 @@ async fn an_org_admin_creates_service_keys_that_read_only_their_scope_until_revo
         !list.contains(&hash(&reader)) && !list.contains(&reader),
         "{list}"
     );
+    // An ingest key held to source prefixes, listed with them; set again, then dropped. Only an ingest key
+    // takes them.
+    gina.ok(&[
+        "apikey",
+        "create",
+        "--name",
+        "feed",
+        "--role",
+        "ingest",
+        "--sources",
+        "email:,slack:globex:",
+    ])
+    .await;
+    let list = gina.ok(&["apikey", "list"]).await;
+    assert!(list.contains("\tsources email:,slack:globex:"), "{list}");
+    gina.ok(&["apikey", "sources", "feed", "email:"]).await;
+    let list = gina.ok(&["apikey", "list"]).await;
+    assert!(list.contains("\tsources email:\n"), "{list}");
+    let out = gina
+        .refused(&["apikey", "sources", "deploy", "email:"])
+        .await;
+    assert!(out.contains("a writer key writes no sources"), "{out}");
+    gina.ok(&["apikey", "sources", "feed", "--any"]).await;
+    assert!(!gina.ok(&["apikey", "list"]).await.contains("sources"));
+    gina.ok(&["apikey", "revoke", "feed"]).await;
 
     // CI signs in with the sales key. Selecting nothing, it reads its team, and only that.
     let out = ci

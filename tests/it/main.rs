@@ -31,6 +31,7 @@ mod iap_flow;
 mod ingest_keys;
 mod installations;
 mod isolation;
+mod key_sources;
 mod latency;
 mod load;
 mod local_serve;

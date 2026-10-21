@@ -1280,6 +1280,7 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
                 team: k.team.clone(),
                 role: k.role,
                 expires_at: k.expires_at,
+                sources: k.sources.clone(),
                 sha256: k.sha256.clone(),
                 replaces_file_key: k.verified_import,
             })
@@ -2137,14 +2138,16 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
 ///
 /// The operator's admin key and an org's admins may retract anything in the scope. An org's `ingest` key may
 /// retract in its own scope only what it could write: one exact source, or one episode that exists, never
-/// under a source the server owns ([`RESERVED_SOURCES`]) and never by prefix (`limited`). Answers
+/// under a source the server owns ([`RESERVED_SOURCES`]), never outside its source prefixes if it has
+/// them, and never by prefix (`limited`). Nor does it place a standing delete: a plain `source` no episode
+/// has yet retracts nothing and holds nothing back (an admin may still pre-block one). Answers
 /// `{"retracted": n, "episode_ids": [...]}`; an ingest key, which reads nothing, gets only the count.
 async fn retract(
     state: &State,
     scope: &Scope,
     actor: &str,
     body: &[u8],
-    limited: bool,
+    limited: Option<&auth::OrgKey>,
 ) -> Result<Value> {
     let req: Value =
         serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
@@ -2170,7 +2173,7 @@ async fn retract(
         }
     }
     let store = state.store.read().unwrap().clone();
-    if limited {
+    if let Some(key) = limited {
         let refuse = |m: String| -> anyhow::Error { Forbidden(m).into() };
         match &target {
             crate::AclTarget::SourcePrefix(_) => {
@@ -2187,6 +2190,30 @@ async fn retract(
                     RESERVED_SOURCES.join(", ")
                 )));
             }
+            crate::AclTarget::Source(s) | crate::AclTarget::SourceExcept { source: s, .. }
+                if !key.may_write_source(s) =>
+            {
+                return Err(refuse(format!(
+                    "key {} retracts only sources under {}",
+                    key.name,
+                    key.sources.join(", ")
+                )));
+            }
+            // No standing delete from an ingest key: a source with no episode here yet retracts nothing,
+            // and stays writable.
+            crate::AclTarget::Source(s) => {
+                if !store
+                    .current_episodes(scope)
+                    .await?
+                    .values()
+                    .any(|e| &e.source == s)
+                {
+                    eprintln!(
+                        "retract by {actor} in {scope}: source {s:?}: no episodes, nothing held back"
+                    );
+                    return Ok(json!({"retracted": 0}));
+                }
+            }
             // An id it may write: one that is here now, under a source it could have written. One that
             // isn't gets the same answer whether it exists or not.
             crate::AclTarget::Episode(id) => {
@@ -2194,7 +2221,9 @@ async fn retract(
                     .current_episodes(scope)
                     .await?
                     .get(id)
-                    .is_some_and(|e| !reserved_source(&e.source));
+                    .is_some_and(|e| {
+                        !reserved_source(&e.source) && key.may_write_source(&e.source)
+                    });
                 if !ok {
                     return Err(refuse(format!("no episode {id} this key may retract here")));
                 }
@@ -2208,8 +2237,8 @@ async fn retract(
         ids.len()
     );
     Ok(match limited {
-        true => json!({"retracted": ids.len()}),
-        false => json!({"retracted": ids.len(), "episode_ids": ids}),
+        Some(_) => json!({"retracted": ids.len()}),
+        None => json!({"retracted": ids.len(), "episode_ids": ids}),
     })
 }
 
@@ -2253,15 +2282,20 @@ async fn change_acl(state: &State, scope: &Scope, body: &[u8]) -> Result<Value> 
 /// ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see each once,
 /// while the same text from two sources stays two episodes with their own ACLs. An org's key may not
 /// write a source or a document key the server owns ([`RESERVED_SOURCES`], [`RESERVED_DOCUMENTS`]): it would
-/// replace the server's own episode, or a goal's document. The operator's key may. Answers `{"committed": n, "episode_ids": [...]}`
-/// in request order.
+/// replace the server's own episode, or a goal's document. The operator's key may. A key held to source
+/// prefixes (`memstore apikey sources`) writes only sources under them: one outside refuses the whole batch
+/// (403). An episode sent with `"replaces_source": true` retires its source's other versions once the batch
+/// commits, as `/retract {"source", "except": [the batch's ids of that source]}` does (no standing delete),
+/// every such source in one more commit. Answers `{"committed": n, "episode_ids": [...]}` in request order,
+/// and `"retired": n` when an episode replaced its source.
 async fn ingest_episodes(
     state: &State,
     scope: &Scope,
     actor: &str,
     body: &[u8],
-    org_key: bool,
+    key: Option<&auth::OrgKey>,
 ) -> Result<Value> {
+    let org_key = key.is_some();
     let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
     let req: Value = serde_json::from_slice(body).map_err(|_| bad("body is not JSON".into()))?;
     let items = req["episodes"]
@@ -2286,12 +2320,34 @@ async fn ingest_episodes(
     };
     let mut episodes = Vec::with_capacity(items.len());
     let mut sizes = Vec::with_capacity(items.len());
+    let mut replaces = std::collections::BTreeSet::new();
     for (i, e) in items.iter().enumerate() {
         let source = e["source"].as_str().unwrap_or_default();
         let text = e["body"].as_str().unwrap_or_default();
         sizes.push(text.len());
         if source.is_empty() || text.is_empty() {
             return Err(bad(format!("episodes[{i}] needs a source and a body")));
+        }
+        if let Some(k) = key
+            && !k.may_write_source(source)
+        {
+            return Err(Forbidden(format!(
+                "episodes[{i}].source {source:?}: key {} writes only sources under {}",
+                k.name,
+                k.sources.join(", ")
+            ))
+            .into());
+        }
+        match &e["replaces_source"] {
+            Value::Null | Value::Bool(false) => {}
+            Value::Bool(true) => {
+                replaces.insert(source.to_string());
+            }
+            _ => {
+                return Err(bad(format!(
+                    "episodes[{i}].replaces_source is true or false"
+                )));
+            }
         }
         if org_key && reserved_source(source) {
             return Err(bad(format!(
@@ -2370,10 +2426,34 @@ async fn ingest_episodes(
         episodes.len()
     );
     crate::usage::METER.ingested(sizes);
-    Ok(json!({
+    let mut out = json!({
         "committed": episodes.len(),
         "episode_ids": episodes.iter().map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
-    }))
+    });
+    if !replaces.is_empty() {
+        // Each source was checked above (the key's prefixes, the server's own families), and the scope is
+        // the batch's: retiring its older versions retracts nothing the batch couldn't have written. Every
+        // version in the batch stays, so two sent together don't retire each other.
+        let targets: Vec<crate::AclTarget> = replaces
+            .into_iter()
+            .map(|source| crate::AclTarget::SourceExcept {
+                keep: episodes
+                    .iter()
+                    .filter(|e| e.source == source)
+                    .map(|e| e.episode_id.clone())
+                    .collect(),
+                source,
+            })
+            .collect();
+        let retired = store.retract_all(scope, actor, &targets).await?;
+        eprintln!(
+            "ingest by {actor} into {scope}: retired {} older versions of {} sources",
+            retired.len(),
+            targets.len()
+        );
+        out["retired"] = json!(retired.len());
+    }
+    Ok(out)
 }
 
 /// How far ahead of now an org's key may date an episode: clock skew and time zones, not years.
@@ -2598,6 +2678,9 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
             StatusCode::FORBIDDEN,
             json!({"error": c.0, "cap_reached": true}),
         ),
+        Err(ref e) if let Some(f) = e.downcast_ref::<Forbidden>() => {
+            (StatusCode::FORBIDDEN, json!({"error": f.0}))
+        }
         Err(e) => match e.downcast_ref::<BadRequest>() {
             Some(b) => (StatusCode::BAD_REQUEST, json!({"error": b.0})),
             None => {
@@ -3154,7 +3237,7 @@ async fn handle(
             .into())
         } else {
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
-                Ok(scope) => ingest_episodes(&state, &scope, &actor, &body, false).await,
+                Ok(scope) => ingest_episodes(&state, &scope, &actor, &body, None).await,
                 Err(e) => Err(e),
             }
         };
@@ -3169,7 +3252,7 @@ async fn handle(
         ))
         .await
         {
-            Ok(scope) => Box::pin(retract(&state, &scope, &actor, &body, false)).await,
+            Ok(scope) => Box::pin(retract(&state, &scope, &actor, &body, None)).await,
             Err(e) => Err(e),
         };
         let (status, v) = retract_reply(done);
@@ -3750,7 +3833,8 @@ async fn handle(
                 .key_use((&org, i), &key, &scope.to_string(), "/retract", true);
             count_key_use(&state, &via, &org).await;
         }
-        let done = Box::pin(retract(&state, &scope, &who, &body, ingest_key)).await;
+        let limited = via.key.as_ref().filter(|_| ingest_key);
+        let done = Box::pin(retract(&state, &scope, &who, &body, limited)).await;
         let (status, v) = retract_reply(done);
         return Ok(reply(status, v));
     }
@@ -3810,7 +3894,8 @@ async fn handle(
         if let Some(r) = stopped(&state, "ingest") {
             return Ok(r);
         }
-        let (status, v) = ingest_reply(ingest_episodes(&state, &scope, &who, &body, true).await);
+        let (status, v) =
+            ingest_reply(ingest_episodes(&state, &scope, &who, &body, via.key.as_ref()).await);
         return Ok(reply(status, v));
     }
     if remember_route || forget_route || close_route || facts_route {

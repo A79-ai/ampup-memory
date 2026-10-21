@@ -573,6 +573,22 @@ pub enum ApikeyCmd {
         /// How long it works: e.g. 90d, 12h, 30m, 45s (default: until revoked)
         #[arg(long)]
         expires: Option<String>,
+        /// An ingest key's source prefixes, comma-separated (e.g. email:,slack:acme:): it writes and
+        /// retracts only sources starting with one of them (default: any source)
+        #[arg(long)]
+        sources: Option<String>,
+    },
+    /// Hold an ingest key to source prefixes, or (--any) let it write any source again
+    Sources {
+        name: String,
+        #[arg(long)]
+        org: Option<String>,
+        /// Comma-separated prefixes (e.g. email:,ampup:meeting:,slack:ampup:)
+        #[arg(required_unless_present = "any", conflicts_with = "any")]
+        sources: Option<String>,
+        /// Drop the key's prefixes: it writes any source it may
+        #[arg(long)]
+        any: bool,
     },
     /// The org's keys, without their secrets
     List {
@@ -1076,6 +1092,7 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             team,
             role,
             expires,
+            sources,
         } => {
             let org = org_of(org)?;
             let role = directory::KeyRole::parse(role)?;
@@ -1103,6 +1120,10 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 role,
                 expires_at,
                 key: directory::NewKey(key.clone()),
+                sources: sources
+                    .as_deref()
+                    .map(crate::split_list)
+                    .unwrap_or_default(),
             };
             to.change(change, false).await?;
             let server = Config::load()?
@@ -1138,8 +1159,13 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             }
             for (name, k) in &keys {
                 let s = |f: &str| k[f].as_str().unwrap_or("-").to_string();
+                // Last, and only for a key held to sources: the columns before it stay as they were.
+                let sources = k["sources"].as_array().map_or(String::new(), |a| {
+                    let a: Vec<&str> = a.iter().filter_map(|v| v.as_str()).collect();
+                    format!("\tsources {}", a.join(","))
+                });
                 println!(
-                    "{name}\t{}\t{}\texpires {}\tcreated by {} at {}\tlast used {}",
+                    "{name}\t{}\t{}\texpires {}\tcreated by {} at {}\tlast used {}{sources}",
                     k["team"].as_str().unwrap_or("(org)"),
                     s("role"),
                     k["expires_at"]
@@ -1195,6 +1221,25 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                     "\nThe same keys work as before, now as the directory's: revoke them with `memstore apikey revoke`. Remove them from the keys file when the server next restarts."
                 );
             }
+        }
+        ApikeyCmd::Sources {
+            name,
+            org,
+            sources,
+            any,
+        } => {
+            let change = Change::SetKeySources {
+                org: org_of(org)?,
+                name: name.clone(),
+                sources: match any {
+                    true => vec![],
+                    false => sources
+                        .as_deref()
+                        .map(crate::split_list)
+                        .unwrap_or_default(),
+                },
+            };
+            to.change(change, false).await?;
         }
         ApikeyCmd::Revoke { name, org } => {
             let change = Change::RevokeKey {

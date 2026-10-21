@@ -354,6 +354,9 @@ pub struct OrgKey {
     pub role: crate::people::directory::KeyRole,
     /// Seconds since the epoch.
     pub expires_at: Option<i64>,
+    /// An ingest key writes and retracts only sources starting with one of these; none: any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     #[serde(skip)]
     pub sha256: String,
     /// A verified import of a file key: it, and only it, takes that file key's place.
@@ -362,6 +365,11 @@ pub struct OrgKey {
 }
 
 impl OrgKey {
+    /// Whether this key may write `source`: it is under one of its prefixes, or it has none.
+    pub fn may_write_source(&self, source: &str) -> bool {
+        self.sources.is_empty() || self.sources.iter().any(|p| source.starts_with(p.as_str()))
+    }
+
     /// The id requests made with this key run as.
     pub fn user(&self) -> String {
         format!("key:{}/{}", self.org, self.name)
