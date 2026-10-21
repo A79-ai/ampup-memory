@@ -570,3 +570,143 @@ async fn every_orgs_episodes_are_extracted_after_a_restart_and_the_walk_deletes_
         "acme's episode is gone"
     );
 }
+
+/// In a scope a strict schema types (sales), goal-blind extraction offers the model the schema's types and
+/// predicates, as a goal's read does, so what it finds is typed and kept: not the nine generic kinds, every one
+/// of which the schema would refuse. An episode whose facts the schema refused, every one, isn't recorded as
+/// read: it is tried again like a refused reply and then given up on, the refusals are counted on
+/// `/metrics`, and `/doctor` names it.
+#[tokio::test]
+async fn goal_blind_in_a_strictly_typed_scope_writes_typed_facts_and_says_when_all_are_refused() {
+    const KEPT: &str = "the next step is a security review with their CISO";
+    const REFUSED: &str = "Globex felt really good about the pilot";
+    let model = Arc::new(Mutex::new(Model {
+        replies: vec![
+            (
+                KEPT,
+                json!({"facts": [{"subject": "deal:acme", "predicate": "next_step",
+                                  "value": "a security review", "quote": KEPT, "at": 0}]}),
+            ),
+            (
+                REFUSED,
+                json!({"facts": [{"subject": "deal:globex", "predicate": "vibes",
+                                  "value": "good", "quote": REFUSED, "at": 0}]}),
+            ),
+        ],
+        ..Default::default()
+    }));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let refused_id = {
+        let store = crate::local_store(dir.path()).await;
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        store
+            .set_schema(
+                &Scope::Org,
+                memstore::MAIN,
+                "admin",
+                &memstore::query::schema::Schema::load("sales").unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let kept = Episode::sourced(
+            "note:acme",
+            format!("Acme renewal: {KEPT}.").as_bytes(),
+            &["*"],
+        );
+        // Someone else's note: the local caller may not read it.
+        let refused = Episode::sourced(
+            "note:globex",
+            format!("{REFUSED}.").as_bytes(),
+            &["user:rep@acme.com"],
+        );
+        let id = refused.episode_id.clone();
+        store
+            .commit(&Scope::Org, "import", &[kept, refused], &[])
+            .await
+            .unwrap();
+        id
+    };
+    let port = free_port();
+    let server = serve(dir.path(), port, model_port).await;
+
+    // The typed fact is kept, about the deal the note names.
+    let start = Instant::now();
+    loop {
+        let store = crate::local_store(dir.path()).await;
+        let session = store.pin(&Scope::Org, memstore::MAIN).await.unwrap();
+        let found = session
+            .lookup(
+                &store,
+                &memstore::Principal::new("amy", &[]),
+                "deal:acme",
+                "next_step",
+                None,
+            )
+            .await
+            .unwrap();
+        if let Some(f) = found.first() {
+            assert_eq!(f.value, "a security review");
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the typed fact was never kept"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let prompts = model.lock().unwrap().prompts.clone();
+    let asked = prompts.iter().find(|p| p.contains(KEPT)).unwrap();
+    assert!(
+        asked.contains("Predicates by subject") && asked.contains("  - next_step:"),
+        "the schema's predicates were offered: {asked}"
+    );
+
+    // The note whose every fact was refused is tried again, then given up on.
+    let start = Instant::now();
+    while Model::asked(&model, REFUSED) < memstore::EXTRACT_TRIES {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the refused note was asked {} times",
+            Model::asked(&model, REFUSED)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(Model::asked(&model, REFUSED), memstore::EXTRACT_TRIES);
+
+    let metrics = reqwest::get(format!("http://127.0.0.1:{}/metrics", server.1))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let refusals: u64 = metrics
+        .lines()
+        .filter(|l| l.starts_with("memstore_extraction_refused_facts_total{"))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum();
+    assert!(
+        refusals >= memstore::EXTRACT_TRIES as u64,
+        "{refusals} in:\n{metrics}"
+    );
+    let doctor: Value = reqwest::get(format!("http://127.0.0.1:{port}/doctor"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r = &doctor["extraction_refusals"];
+    assert!(
+        r["facts"]
+            .as_u64()
+            .is_some_and(|n| n >= memstore::EXTRACT_TRIES as u64),
+        "{doctor}"
+    );
+    // Refused: the caller may not read the episode whose every fact was refused, so the doctor says nothing of
+    // it (not its id, time or reason): only the counts.
+    assert!(r.get("last_all_refused").is_none(), "{doctor}");
+    assert!(!doctor.to_string().contains(&refused_id), "{doctor}");
+    assert!(!doctor.to_string().contains("vibes"), "{doctor}");
+}

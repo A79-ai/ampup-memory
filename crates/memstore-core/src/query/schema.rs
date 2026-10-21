@@ -671,6 +671,41 @@ fn parse_number(s: &str, unit: Option<&str>) -> Result<f64> {
     Ok(n)
 }
 
+/// `add` laid over `base`, additively: new types, and new predicates on existing types. Where both declare a
+/// predicate, `base`'s stands: what is laid over a scope's schema adds to it, never changes or retypes what it
+/// declares. A merge that doesn't check, or would still break `base`, is refused.
+pub fn overlay(base: Option<&Schema>, add: &Schema) -> Result<Schema> {
+    let Some(base) = base else {
+        return Ok(add.clone());
+    };
+    let mut merged = base.clone();
+    for (ty, def) in &add.types {
+        match merged.types.get_mut(ty) {
+            None => {
+                merged.types.insert(ty.clone(), def.clone());
+            }
+            Some(have) => {
+                for (p, pd) in &def.predicates {
+                    have.predicates
+                        .entry(p.clone())
+                        .or_insert_with(|| pd.clone());
+                }
+            }
+        }
+    }
+    merged.check()?;
+    let breaks = merged.breaking_changes(base);
+    if !breaks.is_empty() {
+        bail!(
+            "{} would change schema {}: {}",
+            add.name,
+            base.name,
+            breaks.join("; ")
+        );
+    }
+    Ok(merged)
+}
+
 pub fn format_number(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)

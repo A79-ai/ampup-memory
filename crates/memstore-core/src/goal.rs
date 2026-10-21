@@ -529,6 +529,28 @@ pub fn served(g: &Stored) -> Value {
     })
 }
 
+/// A goal as `GET /goals`, `memstore goal list` and `get`, and `/doctor` show it to the people running it: as
+/// stored, with whether the engine extracts its facts (`extracting`) and, when it doesn't, why
+/// (`extracting_reason`). Extraction is opt-in per goal, so an active goal without `"extract": true` reads its
+/// sources for its procedures and advice and writes no facts: said here, rather than left to be noticed.
+pub fn shown(g: &Stored) -> Value {
+    let mut v = serde_json::to_value(g).unwrap_or_default();
+    let why = match (g.goal.status, g.goal.extract) {
+        (Status::Active, Some(true)) => None,
+        (Status::Active, None) => {
+            Some("extract not set: goals extract only with \"extract\": true")
+        }
+        (Status::Active, Some(false)) => Some("extract is false"),
+        (Status::Proposed, _) => Some("proposed: only an active goal extracts"),
+        (Status::Closed, _) => Some("closed: only an active goal extracts"),
+    };
+    v["extracting"] = Value::Bool(why.is_none());
+    if let Some(why) = why {
+        v["extracting_reason"] = Value::String(why.into());
+    }
+    v
+}
+
 /// The schema a reader queries with: the branch's schema plus the slice of every active goal they see, in id
 /// order. A goal whose slice no longer fits (a later schema took its predicate) is left out, as extraction would
 /// refuse it. With no goal documents this is the branch's schema, without a read.

@@ -405,6 +405,7 @@ pub async fn serve_with(
     let metrics = Arc::new(metrics::Metrics::new());
     metrics.register_dir(store.directory_metrics());
     metrics.register(Box::new(crate::extract::MODEL_TOKENS.clone()));
+    metrics.register(Box::new(crate::extract::REFUSED_FACTS.clone()));
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
@@ -644,10 +645,21 @@ pub async fn serve_with(
                         match crate::extract::run(store, &scope, ex, 200).await {
                             Ok(r) => {
                                 if r.episodes + r.failed > 0 {
+                                    // Facts found and every one refused: an error, not a quiet round.
                                     eprintln!(
-                                        "extracted {scope}: {} episodes, {} facts ({} refused by the schema), {} failed ({} with the API down)",
+                                        "{}extracted {scope}: {} episodes, {} facts ({} refused by the schema), {} failed ({} with the API down)",
+                                        if r.facts == 0 && r.refused > 0 { "ERROR " } else { "" },
                                         r.episodes, r.facts, r.refused, r.failed, r.unavailable
                                     );
+                                }
+                                if r.refused > 0 {
+                                    // Labelled by an org the directory holds, else `-`.
+                                    let org = scope.org_name().filter(|o| {
+                                        dir.as_ref().is_some_and(|d| d.orgs.contains_key(*o))
+                                    });
+                                    crate::extract::REFUSED_FACTS
+                                        .with_label_values(&[org.unwrap_or("-")])
+                                        .inc_by(r.refused as u64);
                                 }
                                 read += r.episodes;
                                 down += r.unavailable;
@@ -4165,7 +4177,8 @@ async fn handle(
         return Ok(match crate::goal::list(&session, &store, &who, all).await {
             Ok(goals) => reply(
                 StatusCode::OK,
-                json!({"scope": scope.to_string(), "goals": goals}),
+                json!({"scope": scope.to_string(),
+                       "goals": goals.iter().map(crate::goal::shown).collect::<Vec<_>>()}),
             ),
             Err(e) => {
                 eprintln!("goals failed: {e:#}");
@@ -6880,6 +6893,17 @@ async fn doctor_report(
         && set(Extractor::advice_from_env())
         && ((state.fixed() && *scope == state.scope)
             || dir.as_ref().is_some_and(|d| d.learns_advice(scope)));
+    // The episode whose every fact was refused is shown only to a caller who may read it, as a read would check;
+    // anyone else gets the counts alone.
+    let mut refusals = crate::extract::refusals(scope);
+    if let Some(id) = refusals
+        .last_all_refused
+        .as_ref()
+        .and_then(|l| l.episode_id.clone())
+        && session.episode_body(&store, who, &id).await?.is_none()
+    {
+        refusals.last_all_refused = None;
+    }
     Ok(json!({
         "user": who.user(),
         "scope": scope.to_string(),
@@ -6887,6 +6911,9 @@ async fn doctor_report(
         "extraction": set(Extractor::from_env()),
         // Whether what's remembered with no goal reading it (a Claude Code session, a note) becomes facts.
         "extract_unclaimed": crate::extract::goal_blind_in(&store, scope).await,
+        // What extraction here refused since the server started: facts dropped, and the last episode whose
+        // every fact was refused.
+        "extraction_refusals": refusals,
         "compile": dir.as_ref().is_none_or(|d| d.compiles(scope)),
         "advice": {
             "routing": set(Extractor::route_from_env()),
@@ -6897,6 +6924,16 @@ async fn doctor_report(
             "trial": crate::sessions::trial_share(),
             "holdout": crate::sessions::holdout_share(),
         },
+        // The active goals, and whether each extracts facts (opt-in per goal) or why not.
+        "goals": crate::goal::list(&session, &store, who, false)
+            .await?
+            .iter()
+            .map(|g| {
+                let v = crate::goal::shown(g);
+                json!({"id": v["id"], "version": v["version"], "extracting": v["extracting"],
+                       "extracting_reason": v["extracting_reason"]})
+            })
+            .collect::<Vec<_>>(),
     }))
 }
 

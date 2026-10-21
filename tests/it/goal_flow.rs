@@ -81,6 +81,24 @@ fn answer(prompt: &str) -> Value {
                               "quote": "the budget is 50k for the year", "at": 0}));
         }
     }
+    // An email: a predicate only the email catalog declares, one the goal's slice adds, and one nothing
+    // declares.
+    if prompt.contains("meet next Tuesday") && offered("meeting_proposed") {
+        let quote = "Could we meet next Tuesday for a demo";
+        facts.push(
+            json!({"subject": "deal:D1", "predicate": "meeting_proposed",
+                          "value": "2026-10-27", "quote": quote, "at": 1}),
+        );
+        if offered("demo_format") {
+            facts.push(
+                json!({"subject": "deal:D1", "predicate": "demo_format", "value": "a live demo",
+                              "quote": quote, "at": 1}),
+            );
+        }
+        facts.push(
+            json!({"subject": "deal:D1", "predicate": "mood", "value": "keen", "quote": quote, "at": 1}),
+        );
+    }
     if prompt.contains("ten seats") && offered("requirement") {
         facts.push(
             json!({"subject": "deal:D1", "predicate": "requirement", "value": "ten seats",
@@ -823,4 +841,170 @@ async fn a_goal_is_tried_on_episodes_the_caller_reads_and_nothing_is_kept() {
     .await
     .unwrap();
     assert!(goals.iter().all(|g| g.goal.id != "tried"));
+}
+
+/// The values of `entity`'s `predicate` the local caller reads, on main.
+async fn values(dir: &std::path::Path, entity: &str, predicate: &str) -> Vec<String> {
+    let store = crate::local_store(dir).await;
+    let session = store.pin(&Scope::Org, MAIN).await.unwrap();
+    let who = memstore::Principal::new("amy@acme.com", &["local"]);
+    session
+        .lookup(&store, &who, entity, predicate, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.value)
+        .collect()
+}
+
+/// `GET <path>` on the local server, as JSON.
+async fn get(port: u16, path: &str) -> Value {
+    reqwest::get(format!("http://127.0.0.1:{port}{path}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// In a scope the sales schema types strictly, a goal over emails writes what the email catalog offers
+/// (`deal.meeting_proposed`, which the sales schema doesn't declare): the commit checks facts against what the
+/// read offered, not the bare schema, so the run goes on. A fact no type declares is dropped on its own and
+/// counted, and the facts beside it are kept. What the goal's slice adds is kept too, but a slice can only add:
+/// one that would retype what the stored schema declares is refused, and the stored schema has the last word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = crate::local_store(dir.path()).await;
+        let scope = Scope::Org;
+        store.ensure_scope(&scope).await.unwrap();
+        let sales = memstore::query::schema::Schema::load("sales").unwrap();
+        assert!(sales.predicate("deal", "meeting_proposed").is_none());
+        store
+            .set_schema(&scope, MAIN, "admin", &sales, false)
+            .await
+            .unwrap();
+        // A slice that would retype a predicate the schema declares is refused.
+        let retype = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
+                            "extract": true, "sources": {"prefixes": ["email:hubspot:"]},
+                            "schema": {"types": {"deal": {"predicates": {
+                                "next_step": {"type": "number", "description": "retyped"}}}}}});
+        let refused = memstore::goal::set(
+            &store,
+            &scope,
+            MAIN,
+            "admin",
+            memstore::goal::Goal::parse(&retype.to_string()).unwrap(),
+        )
+        .await;
+        assert!(refused.is_err(), "a slice retyped deal.next_step");
+        let g = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
+                       "extract": true, "sources": {"prefixes": ["email:hubspot:"]},
+                       "schema": {"types": {"deal": {"predicates": {
+                           "demo_format": {"type": "string", "description": "how the demo is run"}}}}}});
+        memstore::goal::set(
+            &store,
+            &scope,
+            MAIN,
+            "admin",
+            memstore::goal::Goal::parse(&g.to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let body = json!({"message_id": "m1", "from": "dana@prospect.com", "subject": "",
+                          "body": "Thanks for the call.\n\nCould we meet next Tuesday for a demo?"});
+        let mut e = Episode::sourced(
+            "email:hubspot:m1",
+            body.to_string().as_bytes(),
+            &["group:local"],
+        );
+        e.about = vec!["deal:D1".into()];
+        store.commit(&scope, "connector", &[e], &[]).await.unwrap();
+    }
+    let port = free_port();
+    let server = serve(dir.path(), port, model_port).await;
+    let start = Instant::now();
+    loop {
+        let v = values(dir.path(), "deal:D1", "meeting_proposed").await;
+        if !v.is_empty() {
+            assert_eq!(v, vec!["2026-10-27".to_string()]);
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the email's fact was never committed"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        values(dir.path(), "deal:D1", "demo_format").await,
+        vec!["a live demo".to_string()]
+    );
+    assert!(values(dir.path(), "deal:D1", "mood").await.is_empty());
+    // The fact nothing declares was counted, where the doctor shows it.
+    let doctor = get(port, "/doctor").await;
+    assert!(
+        doctor["extraction_refusals"]["facts"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "{doctor}"
+    );
+    drop(server);
+}
+
+/// A goal set active without `"extract": true` extracts nothing (extraction is opt-in per goal): `GET /goals`,
+/// `memstore goal list` and `get`, and `/doctor` say so, with why, rather than leaving it to be noticed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_active_goal_that_doesnt_extract_says_so_where_goals_are_listed() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = crate::local_store(dir.path()).await;
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        let mut quiet = goal(false);
+        quiet.extract = None;
+        let mut loud = goal(false);
+        loud.id = "loud".into();
+        for g in [quiet, loud] {
+            memstore::goal::set(&store, &Scope::Org, MAIN, "admin", g)
+                .await
+                .unwrap();
+        }
+    }
+    let says = |v: &Value, id: &str| -> Value {
+        v.as_array()
+            .unwrap_or_else(|| panic!("no list: {v}"))
+            .iter()
+            .find(|g| g["id"] == id)
+            .unwrap_or_else(|| panic!("no goal {id}: {v}"))
+            .clone()
+    };
+    let check = |v: &Value| {
+        let deals = says(v, "deals");
+        assert_eq!(deals["extracting"], false, "{deals}");
+        assert!(
+            deals["extracting_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("extract not set")),
+            "{deals}"
+        );
+        assert_eq!(says(v, "loud")["extracting"], true, "{v}");
+    };
+    let port = free_port();
+    let server = serve(dir.path(), port, model_port).await;
+    check(&get(port, "/goals").await["goals"]);
+    check(&get(port, "/doctor").await["goals"]);
+    drop(server);
+
+    let (ok, text) = cli(dir.path(), model_port, &["goal", "list", "org"]);
+    assert!(ok, "{text}");
+    let start = text.find('[').unwrap_or_else(|| panic!("{text}"));
+    check(&serde_json::from_str(&text[start..=text.rfind(']').unwrap()]).unwrap());
+    let (ok, text) = cli(dir.path(), model_port, &["goal", "get", "org", "deals"]);
+    assert!(ok, "{text}");
+    assert_eq!(json_of(&text)["extracting"], false, "{text}");
 }

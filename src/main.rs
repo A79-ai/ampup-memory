@@ -599,6 +599,9 @@ enum GoalCmd {
         branch: String,
         #[arg(long)]
         all: bool,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// One goal's newest version (with --history, every version, newest first)
     Get {
@@ -608,6 +611,9 @@ enum GoalCmd {
         branch: String,
         #[arg(long)]
         history: bool,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// Compile a goal's AIP procedures, skills and their step graphs (which subsumes corpus-to-skill), from the
     /// sources it hasn't yet, on a branch; `memstore serve` does this on its own as sources come in. Uses
@@ -1174,6 +1180,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 local: Some(dir), ..
             }
             | GoalCmd::Compile {
+                local: Some(dir), ..
+            }
+            | GoalCmd::List {
+                local: Some(dir), ..
+            }
+            | GoalCmd::Get {
                 local: Some(dir), ..
             }),
         ) => {
@@ -2033,25 +2045,34 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
                 s.goal.id, s.version, s.goal.status
             );
         }
-        GoalCmd::List { scope, branch, all } => {
+        // Each with whether it extracts facts (`extracting`) and, when it doesn't, why.
+        GoalCmd::List {
+            scope, branch, all, ..
+        } => {
             let session = store.pin(&Scope::parse(&scope)?, &branch).await?;
-            println!("{}", pretty(&goal::list(&session, store, &who, all).await?));
+            let goals = goal::list(&session, store, &who, all).await?;
+            println!(
+                "{}",
+                pretty(&goals.iter().map(goal::shown).collect::<Vec<_>>())
+            );
         }
         GoalCmd::Get {
             scope,
             id,
             branch,
             history,
+            ..
         } => {
             let session = store.pin(&Scope::parse(&scope)?, &branch).await?;
             if history {
+                let versions = goal::history(&session, store, &who, &id).await?;
                 println!(
                     "{}",
-                    pretty(&goal::history(&session, store, &who, &id).await?)
+                    pretty(&versions.iter().map(goal::shown).collect::<Vec<_>>())
                 );
             } else {
                 match goal::get(&session, store, &who, &id).await? {
-                    Some(g) => println!("{}", pretty(&g)),
+                    Some(g) => println!("{}", pretty(&goal::shown(&g))),
                     None => anyhow::bail!("{scope} has no goal {id} on {branch}"),
                 }
             }

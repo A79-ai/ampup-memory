@@ -1918,10 +1918,28 @@ impl Store {
     }
 
     /// Check facts against the branch's schema and fill their typed columns; unchanged when the
-    /// scope has no schema.
-    async fn typed(&self, scope: &Scope, branch: &str, facts: &[Fact]) -> Result<Vec<Fact>> {
+    /// scope has no schema. `adds`, when given, is what an extraction offered beyond the scope's schema (an
+    /// episode type's catalog, a goal's slice): laid over the branch's schema as it is now, additively, so the
+    /// stored schema keeps the last word: an addition can't change or retype what it declares.
+    async fn typed(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        facts: &[Fact],
+        adds: Option<&schema::Schema>,
+    ) -> Result<Vec<Fact>> {
         let mut out = facts.to_vec();
-        if let Some(schema) = self.write_schema(scope, branch).await? {
+        let stored = self.write_schema(scope, branch).await?;
+        let laid;
+        let schema = match adds {
+            None => stored.as_deref(),
+            Some(a) => {
+                laid = schema::overlay(stored.as_deref(), a)
+                    .context("what the extraction offered, on the scope's schema")?;
+                Some(&laid)
+            }
+        };
+        if let Some(schema) = schema {
             for f in &mut out {
                 schema.normalize(f)?;
             }
@@ -2029,7 +2047,7 @@ impl Store {
         facts: &[Fact],
     ) -> Result<String> {
         episode_types::check_stored(episodes)?;
-        self.commit_full(scope, branch, actor, episodes, facts, &[], &[])
+        self.commit_full(scope, branch, actor, episodes, facts, &[], &[], None)
             .await
     }
 
@@ -2046,10 +2064,14 @@ impl Store {
         read: &[Extraction],
     ) -> Result<String> {
         anyhow::ensure!(!read.is_empty(), "nothing compiled");
-        self.commit_full(scope, branch, actor, documents, &[], read, &[])
+        self.commit_full(scope, branch, actor, documents, &[], read, &[], None)
             .await
     }
 
+    /// `adds`: what the extraction offered beyond the scope's schema (an episode type's catalog, a goal's
+    /// slice). The commit checks the facts against the scope's schema as it is now with that laid over it
+    /// additively, as the read checked them, so a fact the read kept on a catalog predicate isn't refused here;
+    /// the scope's schema still has the last word. None: the scope's schema alone.
     pub async fn commit_extracted(
         &self,
         scope: &Scope,
@@ -2057,12 +2079,14 @@ impl Store {
         facts: &[Fact],
         extractions: &[Extraction],
         closures: &[Closure],
+        adds: Option<&schema::Schema>,
     ) -> Result<String> {
-        self.commit_extracted_on(scope, MAIN, actor, facts, extractions, closures)
+        self.commit_extracted_on(scope, MAIN, actor, facts, extractions, closures, adds)
             .await
     }
 
     /// [`Store::commit_extracted`] on `branch`: a goal set on a workspace branch has its facts there.
+    #[allow(clippy::too_many_arguments)]
     pub async fn commit_extracted_on(
         &self,
         scope: &Scope,
@@ -2071,10 +2095,20 @@ impl Store {
         facts: &[Fact],
         extractions: &[Extraction],
         closures: &[Closure],
+        adds: Option<&schema::Schema>,
     ) -> Result<String> {
         anyhow::ensure!(!extractions.is_empty(), "nothing extracted");
-        self.commit_full(scope, branch, actor, &[], facts, extractions, closures)
-            .await
+        self.commit_full(
+            scope,
+            branch,
+            actor,
+            &[],
+            facts,
+            extractions,
+            closures,
+            adds,
+        )
+        .await
     }
 
     /// The episodes `extractor` has already read on main, or given up on.
@@ -2297,6 +2331,7 @@ impl Store {
         facts: &[Fact],
         extractions: &[Extraction],
         closures: &[Closure],
+        adds: Option<&schema::Schema>,
     ) -> Result<String> {
         validate_write(episodes, facts)?;
         let capped = workspace::reserve(self, episodes.len()).await?;
@@ -2310,7 +2345,7 @@ impl Store {
             .map(|c| (c.episode_id.as_str(), episodes))
             .collect();
         self.check_closures(scope, branch, &ends, &cited).await?;
-        let facts = &self.typed(scope, branch, facts).await?;
+        let facts = &self.typed(scope, branch, facts, adds).await?;
         self.check_about(scope, branch, episodes).await?;
         // Main always exists; only a named branch needs a ledger read to check.
         if branch != MAIN {
@@ -2654,7 +2689,7 @@ impl Store {
     ) -> Result<String> {
         validate_write(episodes, facts)?;
         episode_types::check_stored(episodes)?;
-        let facts = &self.typed(scope, MAIN, facts).await?;
+        let facts = &self.typed(scope, MAIN, facts, None).await?;
         self.check_about(scope, MAIN, episodes).await?;
         let commit_id = uuid::Uuid::new_v4().to_string();
         let ns = scope.namespace();
@@ -4640,7 +4675,7 @@ impl Store {
             }
             // Not `commit_on`: these are stored episodes under a new ACL, typed or not (one written before
             // every write was typed must still be re-ACL'd).
-            self.commit_full(scope, MAIN, actor, &eps, &[], &[], &[])
+            self.commit_full(scope, MAIN, actor, &eps, &[], &[], &[], None)
                 .await?;
             changed += eps.len();
         }

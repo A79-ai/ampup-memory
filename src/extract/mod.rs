@@ -161,6 +161,70 @@ pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
         .unwrap()
     });
 
+/// Facts extraction dropped because the schema (or the read's other checks) refused them, by org (an org the
+/// directory holds; `-` otherwise). Served on `/metrics` as `memstore_extraction_refused_facts_total`.
+pub static REFUSED_FACTS: std::sync::LazyLock<prometheus::IntCounterVec> = std::sync::LazyLock::new(
+    || {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "memstore_extraction_refused_facts_total",
+                "Facts extraction found and dropped, refused by the schema or the read's checks, by org",
+            ),
+            &["org"],
+        )
+        .unwrap()
+    },
+);
+
+/// What extraction refused in one scope since the server started, as `/doctor` shows it.
+#[derive(Clone, Default, serde::Serialize)]
+pub struct Refusals {
+    /// Facts dropped.
+    pub facts: u64,
+    /// The last episode whose every fact was refused (tried again, then given up on). `/doctor` shows it only to
+    /// a caller who may read that episode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_all_refused: Option<AllRefused>,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct AllRefused {
+    /// Shown only to a caller who may read the episode (`/doctor` drops it otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
+    /// RFC 3339.
+    pub at: String,
+    pub refused: usize,
+    /// Why the first was refused: a reason code and the predicate.
+    pub why: String,
+}
+
+static REFUSALS: LazyLock<Mutex<std::collections::HashMap<String, Refusals>>> =
+    LazyLock::new(Default::default);
+
+/// Why a fact was dropped, as logs and `/doctor` name it: a reason code and the predicate, the predicate kept to
+/// `[A-Za-z0-9_]` and 64 characters (the model writes it, so it may carry the text's words otherwise). Never the
+/// subject, value or quote.
+pub(crate) fn refusal_note(code: &str, predicate: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(64)
+            .collect()
+    };
+    format!("{} ({})", clean(code), clean(predicate))
+}
+
+/// What extraction in `scope` refused since this server started.
+pub fn refusals(scope: &Scope) -> Refusals {
+    REFUSALS
+        .lock()
+        .unwrap()
+        .get(&scope.namespace())
+        .cloned()
+        .unwrap_or_default()
+}
+
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -889,8 +953,9 @@ impl Extractor {
     }
 }
 
-/// An episode's grounded facts the schema accepts, and how many it refused.
-type Found = (Vec<Fact>, usize);
+/// An episode's grounded facts the schema accepts, how many it refused, and why the first was refused (a reason
+/// code and the predicate: never the text's words).
+type Found = (Vec<Fact>, usize, Option<String>);
 
 /// What reading one episode came to.
 #[derive(Default)]
@@ -921,27 +986,45 @@ fn audience(acl: &[String]) -> Vec<Principal> {
 }
 
 impl Extractor {
-    /// One episode's grounded facts that the schema accepts, and how many it refused.
+    /// One episode's grounded facts that the schema accepts, and how many it refused. With `offer` (a scope a
+    /// strict schema types), read with the schema's types and predicates offered ([`goals::Offer::of_schema`]);
+    /// else with the generic prompt, the schema only filtering what it finds.
     async fn found(
         &self,
         schema: Option<&crate::query::schema::Schema>,
+        offer: Option<&goals::Offer>,
         ep: &Episode,
     ) -> Result<Found> {
-        let mut refused = 0;
+        if let Some(o) = offer {
+            let found = self.extract_offer(o, ep).await?;
+            for d in &found.dropped {
+                eprintln!(
+                    "extract {}: dropped a fact: {}",
+                    ep.episode_id,
+                    goals::drop_note(d)
+                );
+            }
+            let why = found.dropped.first().map(goals::drop_note);
+            return Ok((found.facts, found.dropped.len(), why));
+        }
+        let (mut refused, mut why) = (0, None);
         let facts = self
             .facts(ep)
             .await?
             .into_iter()
             .filter(|f| match schema.map(|s| s.normalize(&mut f.clone())) {
-                Some(Err(e)) => {
-                    eprintln!("extract {}: dropped a fact: {e:#}", ep.episode_id);
+                Some(Err(_)) => {
+                    // The entity and value are the text's words: the log names only the kind.
+                    let note = refusal_note("schema", &f.predicate);
+                    eprintln!("extract {}: dropped a fact: {note}", ep.episode_id);
+                    why.get_or_insert(note);
                     refused += 1;
                     false
                 }
                 _ => true,
             })
             .collect();
-        Ok((facts, refused))
+        Ok((facts, refused, why))
     }
 
     /// One episode's facts reconciled with what is known (committed) now.
@@ -1365,6 +1448,14 @@ pub async fn run_on(
     {
         done.add(&run_with(store, scope, ex, rest, &active, only.as_ref(), None).await?);
     }
+    if done.refused > 0 {
+        REFUSALS
+            .lock()
+            .unwrap()
+            .entry(scope.namespace())
+            .or_default()
+            .facts += done.refused as u64;
+    }
     Ok(done)
 }
 
@@ -1421,7 +1512,17 @@ async fn run_with(
     only: Option<&HashSet<String>>,
     mut dry: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
-    let id = ex.id();
+    let schema = store.schema(scope, MAIN).await?;
+    // A scope a strict schema types is read with the schema offered, as a goal reads (an open schema, or none,
+    // with the generic prompt): every generic fact would be refused there. It is another prompt, so another
+    // extractor: what the generic one read there, refused, is read again.
+    let strict = schema
+        .as_deref()
+        .filter(|s| s.mode == crate::query::schema::Mode::Strict);
+    let id = match strict {
+        Some(s) => format!("{}+schema:{}@{}", ex.id(), s.name, goals::PROMPT_VERSION),
+        None => ex.id(),
+    };
     // Episodes a goal that extracts reads are the goal's to extract; a goal that doesn't claims none.
     // A goal's own document is a goal, not memory: nothing reads it for facts. `only` narrows it further
     // (to the starter documents, where nothing else no goal reads is extracted).
@@ -1432,7 +1533,6 @@ async fn run_with(
             && typed(scope, e)
     };
     let actor = format!("extract:{id}");
-    let schema = store.schema(scope, MAIN).await?;
     // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.
     let mut engine: std::collections::HashSet<String> = store
         .fact_authors(scope)
@@ -1469,10 +1569,42 @@ async fn run_with(
                 .is_some_and(|d| d.starts_with(crate::goal::PREFIX))
         });
         let schema = schema.as_deref();
+        // In a strictly typed scope, one offer per episode type, and what they add to the schema (their
+        // catalogs), which the commit lays over the schema as the reads did.
+        let mut offers: std::collections::BTreeMap<&'static str, Arc<goals::Offer>> =
+            Default::default();
+        let mut adds: Option<crate::query::schema::Schema> = None;
+        if let Some(base) = strict {
+            for kind in todo.iter().filter_map(crate::episode_types::of) {
+                if offers.contains_key(kind.name()) {
+                    continue;
+                }
+                match goals::Offer::of_schema(ex, base, kind) {
+                    Ok(o) => {
+                        adds = Some(crate::query::schema::overlay(adds.as_ref(), &o.adds)?);
+                        offers.insert(kind.name(), Arc::new(o));
+                    }
+                    Err(e) => eprintln!("extract {scope}: {e:#}"),
+                }
+            }
+        }
+        // An episode whose type the schema can't be offered with waits: it isn't read with a prompt every
+        // fact of which the schema would refuse.
+        let todo: Vec<Episode> = todo
+            .into_iter()
+            .filter(|e| {
+                strict.is_none()
+                    || crate::episode_types::of(e).is_some_and(|k| offers.contains_key(k.name()))
+            })
+            .collect();
+        let offers = &offers;
         // First every episode's facts, in parallel: the model calls are the slow part.
         let found: Vec<(Episode, Result<Found>)> = futures::stream::iter(todo)
             .map(|ep| async move {
-                let r = ex.found(schema, &ep).await;
+                let offer = crate::episode_types::of(&ep)
+                    .and_then(|k| offers.get(k.name()))
+                    .map(|o| &**o);
+                let r = ex.found(schema, offer, &ep).await;
                 (ep, r)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))
@@ -1489,7 +1621,31 @@ async fn run_with(
             own.into_iter().map(|e| (e, vec![], 0)).collect();
         for (ep, r) in found {
             match r {
-                Ok((facts, refused)) => ok.push((ep, facts, refused)),
+                // Every fact it found refused: not read, but a failed try, so it is read again and then given
+                // up on ([`crate::EXTRACT_TRIES`]), said loudly rather than recorded as an episode with nothing.
+                Ok((facts, refused, why)) if facts.is_empty() && refused > 0 => {
+                    let why = why.unwrap_or_default();
+                    eprintln!(
+                        "ERROR extract {scope}: every fact of episode {} was refused ({refused}; the first: {why})",
+                        ep.episode_id
+                    );
+                    done.refused += refused;
+                    if dry.is_none() {
+                        REFUSALS
+                            .lock()
+                            .unwrap()
+                            .entry(scope.namespace())
+                            .or_default()
+                            .last_all_refused = Some(AllRefused {
+                            episode_id: Some(ep.episode_id.clone()),
+                            at: chrono::Utc::now().to_rfc3339(),
+                            refused,
+                            why,
+                        });
+                    }
+                    failed.push(try_failed(ep.episode_id));
+                }
+                Ok((facts, refused, _)) => ok.push((ep, facts, refused)),
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
                     eprintln!("extract {}: {e:#}", ep.episode_id);
                     failed.push(try_failed(ep.episode_id));
@@ -1592,7 +1748,7 @@ async fn run_with(
                 let n = read.iter().filter(|x| x.facts != FAILED_TRY).count();
                 if dry.is_none() {
                     store
-                        .commit_extracted(scope, &actor, &facts, &read, &closures)
+                        .commit_extracted(scope, &actor, &facts, &read, &closures, adds.as_ref())
                         .await?;
                     engine.extend(facts.iter().map(|f| f.fact_id.clone()));
                 }

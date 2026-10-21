@@ -638,6 +638,33 @@ async fn report(client: &Client) -> Result<()> {
             },
             on(&d["compile"])
         );
+        // A server older than these fields says nothing of them.
+        for g in d["goals"].as_array().into_iter().flatten() {
+            println!(
+                "goal {}: {}",
+                g["id"].as_str().unwrap_or("?"),
+                match g["extracting_reason"].as_str() {
+                    None => "extracts facts".to_string(),
+                    Some(why) => format!("extracts no facts ({why})"),
+                }
+            );
+        }
+        let r = &d["extraction_refusals"];
+        if r["facts"].as_u64().is_some_and(|n| n > 0) {
+            println!(
+                "extraction refused {} facts since the server started{}",
+                r["facts"],
+                match &r["last_all_refused"] {
+                    Value::Null => String::new(),
+                    l => format!(
+                        "; every fact of episode {} was refused at {} (the first: {})",
+                        l["episode_id"].as_str().unwrap_or("(one you can't read)"),
+                        l["at"].as_str().unwrap_or("?"),
+                        l["why"].as_str().unwrap_or("?")
+                    ),
+                }
+            );
+        }
         let a = &d["advice"];
         println!(
             "advice: {} notes, {} past the evidence bar (helped {} people); learning {}, routing {}; \

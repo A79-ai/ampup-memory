@@ -36,11 +36,11 @@ use sha2::{Digest, Sha256};
 use super::{Extractor, PARALLEL, Refused, Run};
 use crate::episode_types::{self, EpisodeType, Unit};
 use crate::goal::{self, Stored};
-use crate::query::schema::{self, Schema, ValueType};
+use crate::query::schema::{self, Schema, ValueType, overlay};
 use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
 
 /// Bumped whenever the prompt below changes meaning: it is part of every goal extractor's name.
-const PROMPT_VERSION: &str = "g1";
+pub(super) const PROMPT_VERSION: &str = "g1";
 /// Longest rendering of an episode's units sent in one request.
 const MAX_RENDER: usize = 180_000;
 /// A string value longer than this many words is prose, not a statement.
@@ -69,6 +69,23 @@ pub async fn extracting(store: &Store, scope: &Scope) -> Result<Vec<Stored>> {
 pub async fn extracting_on(store: &Store, scope: &Scope, branch: &str) -> Result<Vec<Stored>> {
     let session = store.pin(scope, branch).await?;
     let all = goal::list(&session, store, &Principal::new("extract", &[]), false).await?;
+    // An active goal that doesn't extract is said once per version (the server's first round, or when it's
+    // set): extraction is opt-in per goal, and a goal set without it would otherwise write nothing unseen.
+    static SAID: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    for g in all.iter().filter(|g| !g.goal.extracts()) {
+        let k = format!("{scope}@{branch}/{}@v{}", g.goal.id, g.version);
+        if SAID.lock().unwrap().insert(k) {
+            eprintln!(
+                "extract {scope}: active goal {} (v{}) extracts no facts: {}",
+                g.goal.id,
+                g.version,
+                goal::shown(g)["extracting_reason"]
+                    .as_str()
+                    .unwrap_or_default()
+            );
+        }
+    }
     Ok(all.into_iter().filter(|g| g.goal.extracts()).collect())
 }
 
@@ -90,48 +107,17 @@ fn not_extracting(id: &str) -> anyhow::Error {
     )
 }
 
-/// `add` laid over `base`, additively: new types, and new predicates on existing types. A predicate both
-/// declare must agree (the check `schema set` makes for a breaking change).
-fn overlay(base: Option<&Schema>, add: &Schema) -> Result<Schema> {
-    let Some(base) = base else {
-        return Ok(add.clone());
-    };
-    let mut merged = base.clone();
-    for (ty, def) in &add.types {
-        match merged.types.get_mut(ty) {
-            None => {
-                merged.types.insert(ty.clone(), def.clone());
-            }
-            Some(have) => {
-                for (p, pd) in &def.predicates {
-                    have.predicates
-                        .entry(p.clone())
-                        .or_insert_with(|| pd.clone());
-                }
-            }
-        }
-    }
-    merged.check()?;
-    let breaks = merged.breaking_changes(base);
-    if !breaks.is_empty() {
-        bail!(
-            "{} would change schema {}: {}",
-            add.name,
-            base.name,
-            breaks.join("; ")
-        );
-    }
-    Ok(merged)
-}
-
 /// What one goal offers for one episode type: the type's catalog with the goal's slice added.
-struct Offer {
+pub(super) struct Offer {
     goal: Stored,
     kind: &'static dyn EpisodeType,
     /// What the model is shown.
     offered: Schema,
     /// What facts are checked against: the scope's schema with the offer added.
     checked: Schema,
+    /// What the offer adds to the scope's schema (the catalog with the slice, whole even for a delta): the
+    /// commit lays it over the scope's schema as it is then, which keeps the last word.
+    pub(super) adds: Schema,
     /// The ledger actor of the commits it writes: model, prompt, goal version, a hash of what was offered.
     actor: String,
     /// For a backfill of episodes an earlier version read: that version. Only what was added since is offered.
@@ -190,9 +176,67 @@ impl Offer {
         Ok(Offer {
             goal: goal.clone(),
             kind,
+            adds: offered.clone(),
             offered,
             checked,
             actor,
+            delta_from: None,
+            discover,
+        })
+    }
+
+    /// What goal-blind extraction offers in a scope a strict schema types: the scope's schema with the episode
+    /// type's catalog added, as a goal with no slice would be offered, but the schema's own types first (where
+    /// both declare a predicate, the schema's stands, as the commit will check it). An episode about nothing (a
+    /// note) may name subjects of any of its types that aren't items, by what they are ([`discovered`]): with no
+    /// goal to say what to find, the schema is what does. Facts it finds are typed, not refused one by one.
+    pub(super) fn of_schema(
+        ex: &Extractor,
+        base: &Schema,
+        kind: &'static dyn EpisodeType,
+    ) -> Result<Self> {
+        let catalog = episode_types::catalog(kind)?;
+        let offered = overlay(Some(base), &catalog)
+            .with_context(|| format!("episode type {} on schema {}", kind.name(), base.name))?;
+        let items: HashSet<&str> = kind.items().iter().copied().collect();
+        let discover = offered
+            .types
+            .keys()
+            .filter(|t| !items.contains(t.as_str()))
+            .cloned()
+            .collect();
+        let goal = goal::Goal {
+            id: "schema".into(),
+            statement: format!("What schema {} records.", base.name),
+            owner: String::new(),
+            status: goal::Status::Active,
+            schema: Default::default(),
+            sources: Default::default(),
+            budget: Default::default(),
+            aggregates: None,
+            serve: Default::default(),
+            refs: Default::default(),
+            cadence: None,
+            compile: None,
+            extract: Some(true),
+        };
+        Ok(Offer {
+            goal: Stored {
+                goal,
+                version: 0,
+                set_by: "engine".into(),
+                set_at: String::new(),
+            },
+            kind,
+            checked: offered.clone(),
+            offered,
+            adds: catalog,
+            actor: format!(
+                "extract:{}@{PROMPT_VERSION}/schema:{}/{}",
+                ex.model,
+                base.name,
+                kind.name()
+            ),
             delta_from: None,
             discover,
         })
@@ -219,6 +263,7 @@ impl Offer {
             kind: self.kind,
             offered,
             checked: self.checked.clone(),
+            adds: self.adds.clone(),
             actor: format!("{}/since@v{}", self.actor, earlier.goal.version),
             delta_from: Some(earlier.goal.version),
             discover: self.discover.clone(),
@@ -272,15 +317,15 @@ impl Offer {
 }
 
 /// One episode's facts under one offer, and the rows it dropped with why.
-struct Found {
-    facts: Vec<Fact>,
-    dropped: Vec<Value>,
+pub(super) struct Found {
+    pub(super) facts: Vec<Fact>,
+    pub(super) dropped: Vec<Value>,
     /// The input and output tokens the read cost (none when no model was asked).
     tokens: Option<(i64, i64)>,
 }
 
 impl Extractor {
-    async fn extract_offer(&self, offer: &Offer, ep: &Episode) -> Result<Found> {
+    pub(super) async fn extract_offer(&self, offer: &Offer, ep: &Episode) -> Result<Found> {
         let p = prepare(offer, ep)?;
         // A delta reads only what was added since; the engine's facts were written by the first read.
         let engine = if offer.delta_from.is_some() {
@@ -530,7 +575,8 @@ fn settle(
         .map(|n| n as usize)
         .unwrap_or(usize::MAX);
     for r in rows {
-        let drop = |why: String| json!({"row": r, "why": why});
+        // `code` says why in a word, for logs: `why` may quote the text, and stays in the report.
+        let drop = |code: &str, why: String| json!({"row": r, "code": code, "why": why});
         let str_of = |k: &str| match &r[k] {
             Value::String(s) => s.trim().to_string(),
             Value::Null => String::new(),
@@ -544,7 +590,10 @@ fn settle(
         );
         if let Some(h) = label_of(&subject) {
             let Some(id) = handles.get(&h) else {
-                dropped.push(drop(format!("{subject} opens no item with {predicate}")));
+                dropped.push(drop(
+                    "no_item",
+                    format!("{subject} opens no item with {predicate}"),
+                ));
                 continue;
             };
             subject = id.clone();
@@ -563,7 +612,10 @@ fn settle(
             .is_some_and(|(t, _)| items.contains(t));
 
         if engine.contains(predicate.as_str()) {
-            dropped.push(drop(format!("{predicate} is written by the engine")));
+            dropped.push(drop(
+                "engine_predicate",
+                format!("{predicate} is written by the engine"),
+            ));
             continue;
         }
         // Facts are about what the episode is about (its `about` ids and the people on it) or about items it
@@ -575,14 +627,15 @@ fn settle(
         if let Some(id) = found {
             subject = id;
         } else if !is_item && !known.contains(&subject) {
-            dropped.push(drop(format!(
-                "{subject} is not an id this episode is about"
-            )));
+            dropped.push(drop(
+                "unknown_subject",
+                format!("{subject} is not an id this episode is about"),
+            ));
             continue;
         }
         let mut f = Fact::new(&subject, &predicate, &value).from_episodes(&[ep]);
         if let Err(e) = offer.checked.normalize(&mut f) {
-            dropped.push(drop(format!("{e:#}")));
+            dropped.push(drop("schema", format!("{e:#}")));
             continue;
         }
         let pd = offer
@@ -593,12 +646,18 @@ fn settle(
             .is_some_and(|d| matches!(d.value, ValueType::String | ValueType::Text))
             && f.value.split_whitespace().count() > MAX_WORDS
         {
-            dropped.push(drop(format!("a string of more than {MAX_WORDS} words")));
+            dropped.push(drop(
+                "too_long",
+                format!("a string of more than {MAX_WORDS} words"),
+            ));
             continue;
         }
         let at = r["at"].as_u64().map(|n| n as usize);
         let Some(unit) = episode_types::locate(units, &quote, at) else {
-            dropped.push(drop("the quote is in no unit of the episode".into()));
+            dropped.push(drop(
+                "no_quote",
+                "the quote is in no unit of the episode".into(),
+            ));
             continue;
         };
         f.quote = Some(quote.chars().take(300).collect());
@@ -626,7 +685,10 @@ fn settle(
             },
         );
         if facts.len() >= cap {
-            dropped.push(drop(format!("past the goal's write budget of {cap}")));
+            dropped.push(drop(
+                "over_budget",
+                format!("past the goal's write budget of {cap}"),
+            ));
             continue;
         }
         facts.push(f);
@@ -634,7 +696,10 @@ fn settle(
     for e in engine_facts {
         let mut f = Fact::new(&e.subject, &e.predicate, &e.value).from_episodes(&[ep]);
         if let Err(err) = offer.checked.normalize(&mut f) {
-            dropped.push(json!({"engine_fact": format!("{} {} {}", e.subject, e.predicate, e.value), "why": format!("{err:#}")}));
+            dropped.push(
+                json!({"engine_fact": format!("{} {} {}", e.subject, e.predicate, e.value),
+                "row": {"predicate": e.predicate}, "code": "schema", "why": format!("{err:#}")}),
+            );
             continue;
         }
         f.valid_from = ep.occurred_at;
@@ -647,6 +712,15 @@ fn settle(
         dropped,
         tokens: None,
     }
+}
+
+/// A dropped row as a log names it: why in a word and the predicate, never the subject, value or quote (they
+/// are the customer's words; the full reason stays in a dry run's report).
+pub(super) fn drop_note(d: &Value) -> String {
+    super::refusal_note(
+        d["code"].as_str().unwrap_or("?"),
+        d["row"]["predicate"].as_str().unwrap_or("?"),
+    )
 }
 
 /// Extract, with each of `goals` (the active ones that extract), up to `limit` episodes in all that the goal
@@ -731,13 +805,23 @@ pub(super) async fn run(
                 .await;
             // One commit per episode type: its facts and the episodes they were read from, under its actor.
             let mut by_actor: BTreeMap<String, (Vec<Fact>, Vec<Extraction>)> = BTreeMap::new();
+            let mut offer_of: HashMap<String, Arc<Offer>> = HashMap::new();
             for (ep, o, r) in results {
+                offer_of.entry(o.actor.clone()).or_insert_with(|| o.clone());
                 match r {
                     Ok(found) => {
                         if let Some(rep) = report.as_deref_mut() {
                             rep.push(described(&g.goal.id, &ep, &o, &found));
                         }
                         done.refused += found.dropped.len();
+                        for d in &found.dropped {
+                            eprintln!(
+                                "extract {} with goal {}: dropped a fact: {}",
+                                ep.episode_id,
+                                g.goal.id,
+                                drop_note(d)
+                            );
+                        }
                         let e = by_actor.entry(o.actor.clone()).or_default();
                         // The read's cost goes on one of its two rows: the goal's.
                         for extractor in [k.clone(), version_key(&g.goal.id, g.version)] {
@@ -779,9 +863,21 @@ pub(super) async fn run(
                     .filter(|x| x.facts != FAILED_TRY && x.extractor == k)
                     .count();
                 if report.is_none() {
-                    store
-                        .commit_extracted_on(scope, branch, &actor, &facts, &read, &[])
-                        .await?;
+                    // Checked as `settle` checked each fact: what the read offered, laid over the scope's
+                    // schema now. A commit that fails still fails only its own episodes: the goal's others,
+                    // and the org's other goals, go on, and these are read again next run.
+                    let adds = offer_of.get(&actor).map(|o| &o.adds);
+                    if let Err(e) = store
+                        .commit_extracted_on(scope, branch, &actor, &facts, &read, &[], adds)
+                        .await
+                    {
+                        eprintln!(
+                            "ERROR extract {scope} with goal {}: a commit of {n} episodes failed: {e:#}",
+                            g.goal.id
+                        );
+                        done.failed += n;
+                        continue;
+                    }
                 }
                 done.episodes += n;
                 done.facts += facts.len();
@@ -1073,8 +1169,10 @@ pub async fn backfill(
             .collect()
             .await;
         let mut by_actor: BTreeMap<String, (Vec<Fact>, Vec<Extraction>)> = BTreeMap::new();
+        let mut offer_of: HashMap<String, Arc<Offer>> = HashMap::new();
         let mut down = None;
         for (ep, o, r) in results {
+            offer_of.entry(o.actor.clone()).or_insert_with(|| o.clone());
             match r {
                 Ok(found) => {
                     let e = by_actor.entry(o.actor.clone()).or_default();
@@ -1125,8 +1223,10 @@ pub async fn backfill(
                 .append(&mut reads);
         }
         for (actor, (facts, read)) in by_actor {
+            // Checked as `settle` checked each fact: what the read offered, laid over the scope's schema now.
+            let adds = offer_of.get(&actor).map(|o| &o.adds);
             store
-                .commit_extracted(scope, &actor, &facts, &read, &[])
+                .commit_extracted(scope, &actor, &facts, &read, &[], adds)
                 .await?;
         }
         let (i, o) = ex.usage();
