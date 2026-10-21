@@ -320,7 +320,8 @@ pub fn render(units: &[Unit]) -> String {
         .join("\n")
 }
 
-fn squash(s: &str) -> String {
+/// A text's words, lower case, one space apart: what two quotes are compared on.
+pub fn squash(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for w in s
         .split(|c: char| !c.is_alphanumeric())

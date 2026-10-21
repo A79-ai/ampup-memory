@@ -83,12 +83,10 @@ fn answer(prompt: &str) -> Value {
     }
     // An email: a predicate only the email catalog declares, one the goal's slice adds, and one nothing
     // declares.
-    if prompt.contains("meet next Tuesday") && offered("meeting_proposed") {
-        let quote = "Could we meet next Tuesday for a demo";
-        facts.push(
-            json!({"subject": "deal:D1", "predicate": "meeting_proposed",
-                          "value": "2026-10-27", "quote": quote, "at": 1}),
-        );
+    if prompt.contains("attached the pricing deck") && offered("attachment_sent") {
+        let quote = "I attached the pricing deck for review";
+        facts.push(json!({"subject": "deal:D1", "predicate": "attachment_sent",
+                          "value": "pricing deck", "quote": quote, "at": 1}));
         if offered("demo_format") {
             facts.push(
                 json!({"subject": "deal:D1", "predicate": "demo_format", "value": "a live demo",
@@ -98,6 +96,50 @@ fn answer(prompt: &str) -> Value {
         facts.push(
             json!({"subject": "deal:D1", "predicate": "mood", "value": "keen", "quote": quote, "at": 1}),
         );
+    }
+    // An email that agrees a meeting: the meeting is an item with its time, and one fact nothing declares.
+    if prompt.contains("Thursday at 3pm CT works") && offered("starts_at") {
+        let quote = "Thursday at 3pm CT works for us, confirmed";
+        facts.push(
+            json!({"subject": "M1", "predicate": "step", "value": "confirms Thursday 3pm CT",
+                          "quote": quote, "at": 1}),
+        );
+        facts.push(json!({"subject": "M1", "predicate": "starts_at",
+                          "value": "2026-10-22T15:00:00-05:00", "quote": quote, "at": 1}));
+        facts.push(
+            json!({"subject": "M1", "predicate": "for_deal", "value": "deal:D1",
+                          "quote": quote, "at": 1}),
+        );
+        facts.push(
+            json!({"subject": "deal:D1", "predicate": "mood", "value": "keen",
+                          "quote": quote, "at": 1}),
+        );
+    }
+    // A promise whose owner is the bare address the email shows. A forward repeats it word for word, and
+    // adds a fact nothing declares.
+    if prompt.contains("calendar invite accordingly") && offered("owner") {
+        let quote = "Thursday works, talk then.";
+        facts.push(
+            json!({"subject": "C1", "predicate": "action", "value": "send the calendar invite",
+                          "quote": quote, "at": 2}),
+        );
+        facts.push(
+            json!({"subject": "C1", "predicate": "owner", "value": "dana@prospect.com",
+                          "quote": quote, "at": 2}),
+        );
+        if prompt.contains("Forwarded message") {
+            facts.push(
+                json!({"subject": "deal:D1", "predicate": "mood", "value": "glum",
+                              "quote": quote, "at": 2}),
+            );
+        }
+        // A forward that adds a due date to the promise it repeats.
+        if prompt.contains("by Friday please") {
+            facts.push(
+                json!({"subject": "C1", "predicate": "due", "value": "2026-10-23",
+                              "quote": quote, "at": 2}),
+            );
+        }
     }
     if prompt.contains("ten seats") && offered("requirement") {
         facts.push(
@@ -225,13 +267,18 @@ fn memstore(dir: &std::path::Path, model_port: u16) -> Command {
 }
 
 async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
+    serve_logging(dir, port, model_port, Stdio::inherit()).await
+}
+
+/// [`serve`], its log written to `log`.
+async fn serve_logging(dir: &std::path::Path, port: u16, model_port: u16, log: Stdio) -> Server {
     let child = memstore(dir, model_port)
         .args(["serve", "--local"])
         .arg(dir)
         .args(["org", &port.to_string()])
         .env("MEMSTORE_METRICS_PORT", free_port().to_string())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(log)
         .spawn()
         .unwrap();
     let server = Server(child);
@@ -868,7 +915,7 @@ async fn get(port: u16, path: &str) -> Value {
 }
 
 /// In a scope the sales schema types strictly, a goal over emails writes what the email catalog offers
-/// (`deal.meeting_proposed`, which the sales schema doesn't declare): the commit checks facts against what the
+/// (`deal.attachment_sent`, which the sales schema doesn't declare): the commit checks facts against what the
 /// read offered, not the bare schema, so the run goes on. A fact no type declares is dropped on its own and
 /// counted, and the facts beside it are kept. What the goal's slice adds is kept too, but a slice can only add:
 /// one that would retype what the stored schema declares is refused, and the stored schema has the last word.
@@ -882,7 +929,7 @@ async fn a_goal_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
         let scope = Scope::Org;
         store.ensure_scope(&scope).await.unwrap();
         let sales = memstore::query::schema::Schema::load("sales").unwrap();
-        assert!(sales.predicate("deal", "meeting_proposed").is_none());
+        assert!(sales.predicate("deal", "attachment_sent").is_none());
         store
             .set_schema(&scope, MAIN, "admin", &sales, false)
             .await
@@ -915,7 +962,7 @@ async fn a_goal_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
         .await
         .unwrap();
         let body = json!({"message_id": "m1", "from": "dana@prospect.com", "subject": "",
-                          "body": "Thanks for the call.\n\nCould we meet next Tuesday for a demo?"});
+                          "body": "Thanks for the call.\n\nI attached the pricing deck for review."});
         let mut e = Episode::sourced(
             "email:hubspot:m1",
             body.to_string().as_bytes(),
@@ -928,9 +975,9 @@ async fn a_goal_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
     let server = serve(dir.path(), port, model_port).await;
     let start = Instant::now();
     loop {
-        let v = values(dir.path(), "deal:D1", "meeting_proposed").await;
+        let v = values(dir.path(), "deal:D1", "attachment_sent").await;
         if !v.is_empty() {
-            assert_eq!(v, vec!["2026-10-27".to_string()]);
+            assert_eq!(v, vec!["pricing deck".to_string()]);
             break;
         }
         assert!(
@@ -952,6 +999,322 @@ async fn a_goal_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
             .is_some_and(|n| n >= 1),
         "{doctor}"
     );
+    drop(server);
+}
+
+/// The values of `entity`'s `predicate` that `who` reads, on main.
+async fn values_as(
+    dir: &std::path::Path,
+    who: &memstore::Principal,
+    entity: &str,
+    predicate: &str,
+) -> Vec<String> {
+    let store = crate::local_store(dir).await;
+    let session = store.pin(&Scope::Org, MAIN).await.unwrap();
+    session
+        .lookup(&store, who, entity, predicate, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.value)
+        .collect()
+}
+
+/// An email as the AmpUp sink sends it: headers above a blank line, then its own text, about deal D1 and our rep.
+fn sink_email(id: &str, head: &str, text: &str, acl: &[&str]) -> Episode {
+    let mut e = Episode::sourced(
+        &format!("email:hubspot:{id}"),
+        format!("{head}\n\n{text}").as_bytes(),
+        acl,
+    );
+    e.about = vec!["deal:D1".into(), format!("rep:{REP}")];
+    e
+}
+
+const AGREED: &str =
+    "Thursday at 3pm CT works for us, confirmed.\n\nThursday works, talk then.";
+
+/// A scope the sales schema types strictly, with the `deals` goal over HubSpot emails, a `deal.meeting_proposed`
+/// fact an earlier email catalog wrote, and one email (readable by the local team) that agrees a meeting and
+/// promises the invite. Its episode id.
+async fn sales_emails(dir: &std::path::Path) -> String {
+    let store = crate::local_store(dir).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let sales = memstore::query::schema::Schema::load("sales").unwrap();
+    store
+        .set_schema(&scope, MAIN, "admin", &sales, false)
+        .await
+        .unwrap();
+    let g = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
+                   "extract": true, "sources": {"prefixes": ["email:hubspot:"]}});
+    memstore::goal::set(
+        &store,
+        &scope,
+        MAIN,
+        "admin",
+        memstore::goal::Goal::parse(&g.to_string()).unwrap(),
+    )
+    .await
+    .unwrap();
+    // What the email catalog used to offer, written as its read wrote it, from an email the goal doesn't read.
+    let old = memstore::query::schema::Schema::parse(
+        &json!({"name": "email", "types": {"deal": {"predicates": {
+            "meeting_proposed": {"type": "date", "card": "many"}}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut e0 = Episode::sourced(
+        "email:gmail:old",
+        b"From: dana@prospect.com\n\nCould we meet on the 27th?",
+        &["group:local"],
+    );
+    e0.about = vec!["deal:D1".into()];
+    store
+        .commit(&scope, "connector", &[e0.clone()], &[])
+        .await
+        .unwrap();
+    let f = memstore::Fact::new("deal:D1", "meeting_proposed", "2026-10-27").from_episodes(&[&e0]);
+    store
+        .commit_extracted(
+            &scope,
+            "extract:old",
+            &[f],
+            &[memstore::Extraction {
+                episode_id: e0.episode_id.clone(),
+                extractor: "old".into(),
+                facts: 1,
+                tokens: None,
+            }],
+            &[],
+            Some(&old),
+        )
+        .await
+        .unwrap();
+    let e1 = sink_email(
+        "e1",
+        "From: dana@prospect.com\nTo: rep@acme.com\nDate: 2026-10-20T10:00:00+00:00\nSubject: Re: demo",
+        AGREED,
+        &["group:local", &format!("user:{REP}")],
+    );
+    store
+        .commit(&scope, "connector", std::slice::from_ref(&e1), &[])
+        .await
+        .unwrap();
+    e1.episode_id
+}
+
+/// Wait up to 30 seconds for `who` to read a value of `entity`'s `predicate`; its values.
+async fn eventually(
+    dir: &std::path::Path,
+    who: &memstore::Principal,
+    entity: &str,
+    predicate: &str,
+) -> Vec<String> {
+    let start = Instant::now();
+    loop {
+        let v = values_as(dir, who, entity, predicate).await;
+        if !v.is_empty() {
+            return v;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{entity} {predicate} was never committed"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// An email that agrees a meeting, in a scope the sales schema types strictly. The meeting is an item with its
+/// time (`meeting_plan`, whose status aggregation derives), not a date per proposal on the deal; a
+/// `deal.meeting_proposed` fact an earlier catalog wrote still reads. The promise's owner, which the sales schema
+/// types as a ref to a rep or contact, is offered as one, and the bare address the model writes becomes
+/// `contact:<address>`. A refused fact is logged with its subject and value, and `/doctor` shows it to a caller
+/// who may read its episode.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_records_the_meeting_it_agrees_and_who_owns_its_promise() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let e1 = sales_emails(dir.path()).await;
+    let amy = memstore::Principal::new("amy@acme.com", &["local"]);
+    let log_path = dir.path().with_extension("log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let port = free_port();
+    let server = serve_logging(dir.path(), port, model_port, log.into()).await;
+    // Items are numbered in the order the model opened them: the meeting, then the promise.
+    let item = |t: &str| format!("{t}:{}#{}", &e1[..8], if t == "commitment" { 2 } else { 1 });
+    assert_eq!(
+        eventually(dir.path(), &amy, &item("commitment"), "owner").await,
+        vec!["contact:dana@prospect.com".to_string()]
+    );
+    assert_eq!(
+        eventually(dir.path(), &amy, &item("meeting_plan"), "starts_at").await,
+        vec!["2026-10-22T20:00:00Z".to_string()]
+    );
+    assert_eq!(
+        values_as(dir.path(), &amy, &item("meeting_plan"), "step").await,
+        vec!["confirms Thursday 3pm CT".to_string()]
+    );
+    assert_eq!(
+        values_as(dir.path(), &amy, &item("meeting_plan"), "for_deal").await,
+        vec!["deal:D1".to_string()]
+    );
+    assert_eq!(
+        values_as(dir.path(), &amy, "deal:D1", "meeting_proposed").await,
+        vec!["2026-10-27".to_string()]
+    );
+    let prompts = model.lock().unwrap().prompts.join("\n");
+    assert!(
+        prompts.contains("  - owner: ref to rep/contact"),
+        "{prompts}"
+    );
+    assert!(!prompts.contains("meeting_proposed"), "{prompts}");
+    let doctor = get(port, "/doctor").await;
+    let last = &doctor["extraction_refusals"]["last_refused"];
+    assert_eq!(last["episode_id"], e1.as_str(), "{doctor}");
+    assert_eq!(last["why"], "schema (mood): deal:D1 = \"keen\"", "{doctor}");
+    drop(server);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains(&format!(
+            "extract {e1} with goal deals: dropped a fact: schema (mood): deal:D1 = \"keen\""
+        )),
+        "{log}"
+    );
+}
+
+/// The facts of `entity`'s `predicate` that `who` reads: each one's source episodes.
+async fn sources_as(
+    dir: &std::path::Path,
+    who: &memstore::Principal,
+    entity: &str,
+    predicate: &str,
+) -> Vec<Vec<String>> {
+    let store = crate::local_store(dir).await;
+    let session = store.pin(&Scope::Org, MAIN).await.unwrap();
+    session
+        .lookup(&store, who, entity, predicate, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.source_episodes)
+        .collect()
+}
+
+/// A forward repeats the email it forwards, so the model finds the same promise in it, with the same quote. A
+/// forward the first email's readers may read, whose promise says nothing new, adds its evidence to the
+/// commitment the first email opened rather than opening a second one, each email keeping its own fact on it.
+/// A forward that adds to the promise (a due date) opens its own commitment and leaves the first as it was. A
+/// forward to someone who can't read the first email opens its own too, so its reader never sees an item named
+/// after an email they can't read. Its refused fact is not shown by `/doctor` to the local team, who can't read
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forward_adds_its_evidence_to_the_commitment_it_repeats() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let e1 = sales_emails(dir.path()).await;
+    let amy = memstore::Principal::new("amy@acme.com", &["local"]);
+    let boss = memstore::Principal::new("boss@acme.com", &[]);
+    // The first email opens the meeting, then the promise; the forward opens only the promise.
+    let first = format!("commitment:{}#2", &e1[..8]);
+    {
+        let port = free_port();
+        let _server = serve(dir.path(), port, model_port).await;
+        eventually(dir.path(), &amy, &first, "action").await;
+    }
+    // The forwards arrive after the first email was read. Only its recipient may read the first; the local team
+    // may read the other two, and one of those adds a due date.
+    let forward = |id: &str, to: &str, text: &str, acl: &[&str]| {
+        sink_email(
+            id,
+            &format!(
+                "From: rep@acme.com\nTo: {to}\nDate: 2026-10-21T09:00:00+00:00\nSubject: Fwd: demo"
+            ),
+            &format!(
+                "{text}\n\nFrom: dana@prospect.com\n\nThursday works, talk then."
+            ),
+            acl,
+        )
+    };
+    let e2 = forward(
+        "e2",
+        "boss@acme.com",
+        "---------- Forwarded message ---------",
+        &["user:boss@acme.com"],
+    );
+    let e3 = forward("e3", "team@acme.com", "Passing this on.", &["group:local"]);
+    let e4 = forward(
+        "e4",
+        "team@acme.com",
+        "by Friday please, passing this on.",
+        &["group:local"],
+    );
+    {
+        let store = crate::local_store(dir.path()).await;
+        store
+            .commit(
+                &Scope::Org,
+                "connector",
+                &[e2.clone(), e3.clone(), e4.clone()],
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    let port = free_port();
+    let server = serve(dir.path(), port, model_port).await;
+    let own = |e: &Episode| format!("commitment:{}#1", &e.episode_id[..8]);
+    // The recipient reads the promise on a commitment of the forward's own, and nothing of the first email's.
+    assert_eq!(
+        eventually(dir.path(), &boss, &own(&e2), "owner").await,
+        vec!["contact:dana@prospect.com".to_string()]
+    );
+    assert!(
+        values_as(dir.path(), &boss, &first, "action")
+            .await
+            .is_empty()
+    );
+    // The forward that adds a due date has its own commitment; the first has none.
+    assert_eq!(
+        eventually(dir.path(), &amy, &own(&e4), "due").await,
+        vec!["2026-10-23".to_string()]
+    );
+    assert!(values_as(dir.path(), &amy, &first, "due").await.is_empty());
+    // The forward that repeats it adds its own fact to the first email's commitment.
+    let start = Instant::now();
+    while !sources_as(dir.path(), &amy, &first, "action")
+        .await
+        .contains(&vec![e3.episode_id.clone()])
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the repeat was never written on {first}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(
+        values_as(dir.path(), &amy, &own(&e3), "action")
+            .await
+            .is_empty()
+    );
+    // One promise, with a fact from each email that says it.
+    let mut said = sources_as(dir.path(), &amy, &first, "action").await;
+    said.sort();
+    let mut both = vec![vec![e1.clone()], vec![e3.episode_id.clone()]];
+    both.sort();
+    assert_eq!(said, both);
+    let mut values = values_as(dir.path(), &amy, &first, "action").await;
+    values.dedup();
+    assert_eq!(values, vec!["send the calendar invite".to_string()]);
+    let doctor = get(port, "/doctor").await;
+    let refusals = &doctor["extraction_refusals"];
+    assert!(
+        refusals["facts"].as_u64().is_some_and(|n| n >= 1),
+        "{doctor}"
+    );
+    assert!(refusals["last_refused"].is_null(), "{doctor}");
     drop(server);
 }
 

@@ -1,7 +1,7 @@
 {
  "name": "email",
- "version": 1,
- "description": "What an email can state: what was sent or proposed, prices, meetings and promises. Status is never extracted.",
+ "version": 2,
+ "description": "What an email can state: what was sent or proposed, prices, the meetings it plans and promises. Status is never extracted. Version 2 replaced deal.meeting_proposed (a date per proposal) with meeting_plan items; facts version 1 wrote still read.",
  "mode": "strict",
  "types": {
   "deal": {
@@ -22,11 +22,6 @@
      "unit": "USD per rep per month",
      "card": "many",
      "description": "a price stated in the email"
-    },
-    "meeting_proposed": {
-     "type": "date",
-     "card": "many",
-     "description": "a date proposed for a meeting"
     },
     "requirement": {
      "type": "string",
@@ -56,10 +51,30 @@
     },
     "owner": {
      "type": "string",
-     "description": "a person's id or name"
+     "description": "who promised it, by id: rep:<email> for one of ours, contact:<email> for someone at the prospect"
     },
     "due": {
      "type": "date"
+    },
+    "for_deal": {
+     "type": "ref",
+     "to": [
+      "deal"
+     ]
+    }
+   }
+  },
+  "meeting_plan": {
+   "description": "A meeting this email itself proposes, accepts, moves or cancels; never one only in quoted or forwarded history. An item: meeting_plan:<episode>#<n>, one per meeting. Whether it is agreed is not extracted: aggregation works it out across the thread, so a later acceptance settles earlier proposals.",
+   "predicates": {
+    "step": {
+     "type": "string",
+     "description": "what this email does about the meeting and when, e.g. 'proposes Tue or Wed afternoon', 'accepts Thu 3pm CT', 'cancels Friday's demo'"
+    },
+    "starts_at": {
+     "type": "timestamp",
+     "card": "many",
+     "description": "when the meeting would start, one fact per time this email names for it"
     },
     "for_deal": {
      "type": "ref",

@@ -35,12 +35,12 @@ impl EpisodeType for Email {
         include_str!("catalog.json")
     }
     fn items(&self) -> &'static [&'static str] {
-        &["commitment"]
+        &["commitment", "meeting_plan"]
     }
     fn instructions(&self) -> &'static str {
         "An email between our team and a prospect. Write simple statements it makes, each citing its paragraph: \
-         what was sent, proposed, priced or promised. Never judge whether something is done: that is worked out \
-         later from many episodes."
+         what was sent, proposed, priced or promised. Never judge whether something is done or agreed: that is \
+         worked out later from many episodes."
     }
     fn units(&self, ep: &Episode) -> Result<Vec<Unit>> {
         let text = String::from_utf8_lossy(&ep.body);

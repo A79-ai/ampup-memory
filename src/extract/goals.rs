@@ -12,14 +12,19 @@
 //! - keeps subjects to the ids the episode is about (its `about`, set by the connector, and the people on it)
 //!   and the items it opens; an episode about nothing can only open items, and its body can't add subjects;
 //! - type-checks each fact against the scope's schema with the catalog and the slice added (`normalize`:
-//!   the value parses, a number takes its unit from the predicate); strings are at most 20 words;
+//!   the value parses, a number takes its unit from the predicate); strings are at most 20 words. The model is
+//!   shown each predicate as it is checked: where the schema types one the catalog offers differently (a ref
+//!   where the catalog says string), the schema's type. A bare address where a rep or contact is expected is
+//!   that person's id;
 //! - finds the unit the quote comes from and stores it as the fact's citation; a quote in no unit drops it;
 //! - dates the fact: `valid_from` / `valid_to` as the model resolved them (`stated` or `inferred`), else as of
 //!   the episode (`as_of_source`);
-//! - caps the facts at the goal's `budget.write`, and adds the engine's facts (who was invited, who spoke).
+//! - caps the facts at the goal's `budget.write`, and adds the engine's facts (who was invited, who spoke);
+//! - writes an email's item that repeats, word for word, one an earlier email about the same deal opened (a
+//!   forward) on that item ([`merge_repeats`]).
 //!
-//! Status is never extracted: aggregation derives it. Repeats and supersession are left to aggregation too, so
-//! nothing here is reconciled. Each goal reads an episode once (`extractions` under `goal:<id>`, and under
+//! Status is never extracted: aggregation derives it. Other repeats and supersession are left to aggregation
+//! too, so nothing else here is reconciled. Each goal reads an episode once (`extractions` under `goal:<id>`, and under
 //! `goal:<id>@v<n>` for the version that read it): a new version of the goal reads new episodes with what it
 //! now offers, and earlier episodes are read again only by a backfill ([`backfill`], GM3), which asks them only
 //! what was added since. The ledger's actor for a commit names the model, the prompt, the goal's version and a
@@ -148,6 +153,8 @@ impl Offer {
         offered.guidance = goal.goal.schema.guidance.clone();
         let checked = overlay(base, &offered)
             .with_context(|| format!("goal {} on the scope's schema", goal.goal.id))?;
+        let adds = offered.clone();
+        as_checked(&mut offered, &checked);
         let h: String = Sha256::digest(serde_json::to_vec(&offered)?)
             .iter()
             .take(4)
@@ -176,7 +183,7 @@ impl Offer {
         Ok(Offer {
             goal: goal.clone(),
             kind,
-            adds: offered.clone(),
+            adds,
             offered,
             checked,
             actor,
@@ -434,7 +441,10 @@ fn prepare(offer: &Offer, ep: &Episode) -> Result<Prepared> {
     let prompt = format!(
         "{instr} It happened on {day}.\n{guidance}\nValue types: string = a short statement of at most {MAX_WORDS} words; \
          number and money = a number (the unit is the predicate's); date = YYYY-MM-DD (resolve relative dates \
-         against {day}); enum = one of its values; ref = an id from the list below or an item handle.\n\
+         against {day}); timestamp = RFC 3339 with the offset of the time zone the text gives (2026-10-22T15:00:00-05:00), \
+         or YYYY-MM-DD when it gives no time; enum = one of its values; ref = an id from the list below or an \
+         item handle, else `<type>:<id>` of a type it may name (a person as contact:<email>, one of ours as \
+         rep:<email>), never a bare name.\n\
          Predicates by subject:\n{preds}\n\
          Ids the facts may be about: {ids}.\n\n\
          Write each fact as {{\"subject\", \"predicate\", \"value\", \"valid_from\"?, \"valid_to\"?, \"time_basis\"?, \"quote\", \"at\"}}:\n\
@@ -466,6 +476,61 @@ fn prepare(offer: &Offer, ep: &Episode) -> Result<Prepared> {
         engine_facts,
         prompt: Some(prompt),
     })
+}
+
+/// Each predicate `offered` declares as `checked` (the scope's schema laid under it) will check it, where the two
+/// differ in kind: an email's `commitment.owner`, a `string` in the catalog, is a ref to a rep or contact in the
+/// sales schema, and a model told "string" writes a name the commit refuses. The type, ref targets, values, unit
+/// and cardinality are the schema's; the catalog's description stays unless the schema has one. A string and a
+/// text are one kind (both are short statements to the model).
+fn as_checked(offered: &mut Schema, checked: &Schema) {
+    let kind = |v: ValueType| match v {
+        ValueType::Text => ValueType::String,
+        v => v,
+    };
+    for (ty, def) in offered.types.iter_mut() {
+        for (p, pd) in def.predicates.iter_mut() {
+            let Some(c) = checked.predicate(ty, p) else {
+                continue;
+            };
+            if kind(c.value) != kind(pd.value) || c.to != pd.to {
+                let description = std::mem::take(&mut pd.description);
+                *pd = c;
+                if pd.description.is_empty() {
+                    pd.description = description;
+                }
+            }
+        }
+    }
+}
+
+/// A ref value written as a bare address (`dana@prospect.com`) where a person is expected, as the id the engine
+/// names people by: `rep:<address>` when the episode is about that rep (one of ours), else `contact:<address>`.
+/// None when the predicate isn't a ref to a rep or contact, or the value isn't one address.
+fn person_ref(pd: &schema::PredicateDef, value: &str, known: &[String]) -> Option<String> {
+    let v = value
+        .trim()
+        .trim_start_matches("mailto:")
+        .trim_matches(|c| c == '<' || c == '>')
+        .to_ascii_lowercase();
+    let (user, host) = v.split_once('@')?;
+    let address = !user.is_empty()
+        && host.contains('.')
+        && !v.contains(':')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@._+-'".contains(c));
+    if pd.value != ValueType::Ref || !address {
+        return None;
+    }
+    let to = |t: &str| pd.to.iter().any(|x| x == t);
+    let rep = format!("rep:{v}");
+    if to("rep") && known.contains(&rep) {
+        Some(rep)
+    } else if to("contact") {
+        Some(format!("contact:{v}"))
+    } else {
+        to("rep").then_some(rep)
+    }
 }
 
 /// A subject the goal discovers, named as the engine stores it: `<type>:<name>` with the name in lower case
@@ -554,13 +619,25 @@ fn settle(
                 .map(|(t, _)| t)
                 .filter(|t| items.contains(t))
                 .or_else(|| {
-                    items.iter().copied().find(|t| {
+                    // A bare handle is of the item type that declares what the model wrote about it: every
+                    // predicate if one type does (item types may share one, such as `for_deal`), else this one.
+                    let declares = |t: &str, p: &str| {
                         offer
                             .offered
                             .types
-                            .get(*t)
+                            .get(t)
                             .is_some_and(|d| d.predicates.contains_key(p))
-                    })
+                    };
+                    let written: Vec<&str> = rows
+                        .iter()
+                        .filter(|x| x["subject"].as_str().and_then(label_of).as_ref() == Some(&h))
+                        .filter_map(|x| x["predicate"].as_str())
+                        .collect();
+                    let kinds = offer.kind.items().iter().copied();
+                    kinds
+                        .clone()
+                        .find(|t| written.iter().all(|p| declares(t, p)))
+                        .or_else(|| kinds.clone().find(|t| declares(t, p)))
                 })
         {
             let n = handles.len() + 1;
@@ -632,6 +709,14 @@ fn settle(
                 format!("{subject} is not an id this episode is about"),
             ));
             continue;
+        }
+        if let Some(v) = offer
+            .checked
+            .entity_type(&subject)
+            .and_then(|t| offer.checked.predicate(t, &predicate))
+            .and_then(|pd| person_ref(&pd, &value, known))
+        {
+            value = v;
         }
         let mut f = Fact::new(&subject, &predicate, &value).from_episodes(&[ep]);
         if let Err(e) = offer.checked.normalize(&mut f) {
@@ -714,12 +799,19 @@ fn settle(
     }
 }
 
-/// A dropped row as a log names it: why in a word and the predicate, never the subject, value or quote (they
-/// are the customer's words; the full reason stays in a dry run's report).
+/// A dropped row as a log names it ([`super::refusal_note`]): why in a word, the predicate, and the subject and
+/// value as the model wrote them, never the quote (the full reason stays in a dry run's report).
 pub(super) fn drop_note(d: &Value) -> String {
+    let s = |k: &str| match &d["row"][k] {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        x => x.to_string(),
+    };
     super::refusal_note(
         d["code"].as_str().unwrap_or("?"),
         d["row"]["predicate"].as_str().unwrap_or("?"),
+        &s("subject"),
+        &s("value"),
     )
 }
 
@@ -803,6 +895,19 @@ pub(super) async fn run(
                 .buffer_unordered(ex.parallel(*PARALLEL))
                 .collect()
                 .await;
+            // Oldest first: an email's repeat of an item merges into the one the earliest email opened.
+            let mut results = results;
+            results.sort_by(|a, b| {
+                (a.0.occurred_at, &a.0.episode_id).cmp(&(b.0.occurred_at, &b.0.episode_id))
+            });
+            if report.is_none()
+                && let Err(e) = merge_repeats(store, scope, branch, &mut results).await
+            {
+                eprintln!(
+                    "ERROR extract {scope} with goal {}: repeated items were not merged: {e:#}",
+                    g.goal.id
+                );
+            }
             // One commit per episode type: its facts and the episodes they were read from, under its actor.
             let mut by_actor: BTreeMap<String, (Vec<Fact>, Vec<Extraction>)> = BTreeMap::new();
             let mut offer_of: HashMap<String, Arc<Offer>> = HashMap::new();
@@ -820,6 +925,14 @@ pub(super) async fn run(
                                 ep.episode_id,
                                 g.goal.id,
                                 drop_note(d)
+                            );
+                        }
+                        if let (Some(d), None) = (found.dropped.first(), &report) {
+                            super::record_refused(
+                                scope,
+                                &ep.episode_id,
+                                found.dropped.len(),
+                                drop_note(d),
                             );
                         }
                         let e = by_actor.entry(o.actor.clone()).or_default();
@@ -885,6 +998,160 @@ pub(super) async fn run(
         }
     }
     Ok(done)
+}
+
+/// The types of the people an episode is about. Sharing one of them is not sharing a thread: the same rep is on
+/// many deals.
+const PEOPLE: [&str; 2] = ["rep", "contact"];
+
+/// A forward, or a reply that quotes in full, repeats the email before it, so the model finds the same promise
+/// in both, word for word. On main, an email's item is written on an item an earlier email opened only when
+/// every fact of it repeats a fact already on that item (the same predicate and value, with the same quote's
+/// words), the earlier email is about a subject it is about (a deal or account: not a person), and every reader
+/// of this email may read each email the earlier item's facts cite. Anything less leaves it its own item: an
+/// item that adds or changes something (a new due date, another owner) never changes an earlier one, and a
+/// reader is never shown an item id naming an email they can't read. Each email keeps its own fact on the item:
+/// one fact citing both would be hidden from a reader of only one (a fact shows only to who may read all its
+/// evidence). An email carries no thread id to go by (the AmpUp sink sends no Message-ID or References), so the
+/// subject it shares stands in for the thread.
+async fn merge_repeats(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    results: &mut [(Episode, Arc<Offer>, Result<Found>)],
+) -> Result<()> {
+    let Some(kind) = results
+        .iter()
+        .map(|(_, o, _)| o.kind)
+        .find(|k| k.format() == episode_types::Format::Email)
+    else {
+        return Ok(());
+    };
+    let is_item = |entity: &str| {
+        entity
+            .split_once(':')
+            .is_some_and(|(t, _)| kind.items().contains(&t))
+    };
+    let opens_items = results.iter().any(|(_, o, r)| {
+        o.kind.name() == kind.name()
+            && r.as_ref()
+                .is_ok_and(|f| f.facts.iter().any(|x| is_item(&x.entity)))
+    });
+    // ponytail: on main only, where the stored items are read from; a workspace branch's emails aren't merged.
+    if branch != MAIN || !opens_items {
+        return Ok(());
+    }
+    let subjects = |about: &[String]| -> Vec<String> {
+        about
+            .iter()
+            .filter(|a| !a.split_once(':').is_some_and(|(t, _)| PEOPLE.contains(&t)))
+            .cloned()
+            .collect()
+    };
+    // What a fact of an item says: its predicate, value and quote's words. None without a quote.
+    type Says = (String, String, String);
+    let says = |f: &Fact| -> Option<Says> {
+        let q = episode_types::squash(f.quote.as_deref()?);
+        (!q.is_empty()).then(|| (f.predicate.clone(), f.value.clone(), q))
+    };
+    // An item emails opened: what its facts say, the subjects of those emails, and their ACLs.
+    #[derive(Default)]
+    struct Item {
+        says: HashSet<Says>,
+        subjects: HashSet<String>,
+        acls: Vec<Vec<String>>,
+        /// When it was first seen: stored items first, then this batch's, oldest email first.
+        order: usize,
+    }
+    let add = |items: &mut HashMap<String, Item>, f: &Fact, about: &[String], acl: &[String]| {
+        let order = items.len();
+        let it = items.entry(f.entity.clone()).or_insert_with(|| Item {
+            order,
+            ..Default::default()
+        });
+        // A fact with no quote says nothing another can repeat, so every item that repeats it differs.
+        it.says.insert(says(f).unwrap_or_default());
+        it.subjects.extend(subjects(about));
+        if !it.acls.iter().any(|a| a.as_slice() == acl) {
+            it.acls.push(acl.to_vec());
+        }
+    };
+    // ponytail: reads the scope's whole fact table, once per batch that opens an email item; index items by
+    // quote if extraction time shows it.
+    use crate::aggregate::StoreAggregates;
+    let view = store.aggregation_view(scope).await?;
+    let emails: HashMap<&str, &crate::aggregate::Ep> = view
+        .episodes
+        .iter()
+        .filter(|e| {
+            kind.source_prefixes()
+                .iter()
+                .any(|p| e.source.starts_with(p))
+        })
+        .map(|e| (e.id.as_str(), e))
+        .collect();
+    let mut items: HashMap<String, Item> = HashMap::new();
+    for f in view.facts.iter().filter(|f| is_item(&f.entity)) {
+        for e in f
+            .source_episodes
+            .iter()
+            .filter_map(|e| emails.get(e.as_str()))
+        {
+            add(&mut items, f, &e.about, &e.acl);
+        }
+    }
+    for (ep, o, r) in results.iter_mut() {
+        let Ok(found) = r else { continue };
+        if o.kind.name() != kind.name() {
+            continue;
+        }
+        let mine: HashSet<String> = subjects(&ep.about).into_iter().collect();
+        // Its ACL as stored (the newest, if it changed since it was written).
+        let acl: Vec<String> = emails
+            .get(ep.episode_id.as_str())
+            .map_or_else(|| ep.acl.clone(), |e| e.acl.clone());
+        let mut opened: BTreeMap<String, Vec<Option<Says>>> = BTreeMap::new();
+        for f in found.facts.iter().filter(|f| is_item(&f.entity)) {
+            opened.entry(f.entity.clone()).or_default().push(says(f));
+        }
+        let mut merged: HashMap<String, String> = HashMap::new();
+        for (id, said) in &opened {
+            let ty = id.split_once(':').map(|(t, _)| t);
+            let Some(said) = said.iter().cloned().collect::<Option<Vec<Says>>>() else {
+                continue;
+            };
+            let earlier = items
+                .iter()
+                .filter(|(other, it)| {
+                    *other != id
+                        && other.split_once(':').map(|(t, _)| t) == ty
+                        && said.iter().all(|s| it.says.contains(s))
+                        && it.subjects.iter().any(|s| mine.contains(s))
+                        && it.acls.iter().all(|a| acl.iter().all(|x| a.contains(x)))
+                })
+                .min_by_key(|(_, it)| it.order);
+            if let Some((other, _)) = earlier {
+                eprintln!(
+                    "extract {}: {id} repeats {other} of an earlier email: written on it",
+                    ep.episode_id
+                );
+                merged.insert(id.clone(), other.clone());
+            }
+        }
+        for f in found.facts.iter_mut() {
+            if let Some(id) = merged.get(&f.entity) {
+                f.entity = id.clone();
+            }
+            if let Some(id) = merged.get(&f.value) {
+                f.value = id.clone();
+                f.value_ref = Some(id.clone());
+            }
+            if is_item(&f.entity) {
+                add(&mut items, f, &ep.about, &acl);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a read found, as a dry run describes it: the facts it would write and the rows it dropped with why.

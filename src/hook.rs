@@ -664,6 +664,15 @@ async fn report(client: &Client) -> Result<()> {
                     ),
                 }
             );
+            if let l @ Value::Object(_) = &r["last_refused"] {
+                println!(
+                    "the last refused: {} of episode {} at {} (the first: {})",
+                    l["refused"],
+                    l["episode_id"].as_str().unwrap_or("?"),
+                    l["at"].as_str().unwrap_or("?"),
+                    l["why"].as_str().unwrap_or("?")
+                );
+            }
         }
         let a = &d["advice"];
         println!(

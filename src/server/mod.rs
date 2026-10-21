@@ -6893,16 +6893,15 @@ async fn doctor_report(
         && set(Extractor::advice_from_env())
         && ((state.fixed() && *scope == state.scope)
             || dir.as_ref().is_some_and(|d| d.learns_advice(scope)));
-    // The episode whose every fact was refused is shown only to a caller who may read it, as a read would check;
-    // anyone else gets the counts alone.
+    // The episodes refusals name, with the subject and value refused (the episode's words), are shown only to a
+    // caller who may read them, as a read would check; anyone else gets the counts alone.
     let mut refusals = crate::extract::refusals(scope);
-    if let Some(id) = refusals
-        .last_all_refused
-        .as_ref()
-        .and_then(|l| l.episode_id.clone())
-        && session.episode_body(&store, who, &id).await?.is_none()
-    {
-        refusals.last_all_refused = None;
+    for last in [&mut refusals.last_all_refused, &mut refusals.last_refused] {
+        if let Some(id) = last.as_ref().and_then(|l| l.episode_id.clone())
+            && session.episode_body(&store, who, &id).await?.is_none()
+        {
+            *last = None;
+        }
     }
     Ok(json!({
         "user": who.user(),

@@ -185,6 +185,10 @@ pub struct Refusals {
     /// a caller who may read that episode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_all_refused: Option<AllRefused>,
+    /// The last episode a fact was refused from, by any extraction path, and why the first of them was. Shown
+    /// only to a caller who may read that episode, like `last_all_refused`: its `why` holds the episode's words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_refused: Option<AllRefused>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -195,24 +199,62 @@ pub struct AllRefused {
     /// RFC 3339.
     pub at: String,
     pub refused: usize,
-    /// Why the first was refused: a reason code and the predicate.
+    /// Why the first was refused, as [`refusal_note`] says it: a reason code, the predicate, the subject and value.
     pub why: String,
 }
 
 static REFUSALS: LazyLock<Mutex<std::collections::HashMap<String, Refusals>>> =
     LazyLock::new(Default::default);
 
-/// Why a fact was dropped, as logs and `/doctor` name it: a reason code and the predicate, the predicate kept to
-/// `[A-Za-z0-9_]` and 64 characters (the model writes it, so it may carry the text's words otherwise). Never the
-/// subject, value or quote.
-pub(crate) fn refusal_note(code: &str, predicate: &str) -> String {
+/// Record that `refused` facts of episode `episode_id` were refused, the first for `why`, for `/doctor`.
+pub(crate) fn record_refused(scope: &Scope, episode_id: &str, refused: usize, why: String) {
+    REFUSALS
+        .lock()
+        .unwrap()
+        .entry(scope.namespace())
+        .or_default()
+        .last_refused = Some(AllRefused {
+        episode_id: Some(episode_id.to_string()),
+        at: chrono::Utc::now().to_rfc3339(),
+        refused,
+        why,
+    });
+}
+
+/// Why a fact was dropped, as logs and `/doctor` name it: `code (predicate): subject = "value"`. The code and
+/// predicate are kept to `[A-Za-z0-9_]` and 64 characters; the subject and value (the model's words, which may be
+/// the customer's) to 80 characters with control characters dropped, the value quoted and escaped, so neither can
+/// forge or break a log line. An empty subject or value is left out. They are the episode's words: `/doctor`
+/// shows a note only to a caller who may read its episode.
+pub(crate) fn refusal_note(code: &str, predicate: &str, subject: &str, value: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .take(64)
             .collect()
     };
-    format!("{} ({})", clean(code), clean(predicate))
+    let words = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(80)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let mut note = format!("{} ({})", clean(code), clean(predicate));
+    // The subject reads as one token: no spaces or quotes.
+    let subject: String = words(subject)
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '"')
+        .collect();
+    let value = words(value);
+    match (subject.is_empty(), value.is_empty()) {
+        (true, true) => {}
+        (false, true) => note.push_str(&format!(": {subject}")),
+        (true, false) => note.push_str(&format!(": {value:?}")),
+        (false, false) => note.push_str(&format!(": {subject} = {value:?}")),
+    }
+    note
 }
 
 /// What extraction in `scope` refused since this server started.
@@ -1014,8 +1056,7 @@ impl Extractor {
             .into_iter()
             .filter(|f| match schema.map(|s| s.normalize(&mut f.clone())) {
                 Some(Err(_)) => {
-                    // The entity and value are the text's words: the log names only the kind.
-                    let note = refusal_note("schema", &f.predicate);
+                    let note = refusal_note("schema", &f.predicate, &f.entity, &f.value);
                     eprintln!("extract {}: dropped a fact: {note}", ep.episode_id);
                     why.get_or_insert(note);
                     refused += 1;
@@ -1631,6 +1672,7 @@ async fn run_with(
                     );
                     done.refused += refused;
                     if dry.is_none() {
+                        record_refused(scope, &ep.episode_id, refused, why.clone());
                         REFUSALS
                             .lock()
                             .unwrap()
@@ -1645,7 +1687,12 @@ async fn run_with(
                     }
                     failed.push(try_failed(ep.episode_id));
                 }
-                Ok((facts, refused, _)) => ok.push((ep, facts, refused)),
+                Ok((facts, refused, why)) => {
+                    if let (Some(why), None) = (why, &dry) {
+                        record_refused(scope, &ep.episode_id, refused, why);
+                    }
+                    ok.push((ep, facts, refused))
+                }
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
                     eprintln!("extract {}: {e:#}", ep.episode_id);
                     failed.push(try_failed(ep.episode_id));

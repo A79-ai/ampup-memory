@@ -94,19 +94,19 @@ pub struct Run {
 
 /// An episode, as aggregation reads it.
 #[derive(Clone)]
-struct Ep {
-    id: String,
-    source: String,
+pub(crate) struct Ep {
+    pub(crate) id: String,
+    pub(crate) source: String,
     occurred_at: i64,
-    about: Vec<String>,
+    pub(crate) about: Vec<String>,
     /// Who may read it.
-    acl: Vec<String>,
+    pub(crate) acl: Vec<String>,
 }
 
 /// The engine's view of a scope on main: committed, unretracted episodes, and the facts citing them.
 pub(crate) struct View {
-    episodes: Vec<Ep>,
-    facts: Vec<Fact>,
+    pub(crate) episodes: Vec<Ep>,
+    pub(crate) facts: Vec<Fact>,
 }
 
 /// The aggregate tables' reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
