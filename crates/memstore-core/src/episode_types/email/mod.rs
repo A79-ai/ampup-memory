@@ -98,7 +98,8 @@ impl EpisodeType for Email {
             })
             .collect())
     }
-    /// The `Timezone:` hint, else the offset the `Date:` header carries (RFC 3339 or RFC 2822).
+    /// The `Timezone:` hint, else the offset the `Date:` header carries (RFC 3339 or RFC 2822). A `Date:` in
+    /// UTC says nothing about the writer: CRMs and mail servers stamp every message in UTC.
     fn time_zone(&self, ep: &Episode) -> Option<String> {
         let b = parse(ep).ok()?;
         if let Some(tz) = b.timezone.filter(|t| !t.trim().is_empty()) {
@@ -108,6 +109,6 @@ impl EpisodeType for Email {
         let t = chrono::DateTime::parse_from_rfc3339(date.trim())
             .or_else(|_| chrono::DateTime::parse_from_rfc2822(date.trim()))
             .ok()?;
-        Some(t.offset().to_string())
+        (t.offset().local_minus_utc() != 0).then(|| t.offset().to_string())
     }
 }

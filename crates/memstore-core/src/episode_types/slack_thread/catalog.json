@@ -57,7 +57,7 @@
     },
     "owner": {
      "type": "string",
-     "description": "a person's id or name"
+     "description": "who promised it, by id: rep:<email> for one of ours (the thread's people are listed by id), contact:<email> for someone at the customer; a name only for someone with no id here"
     },
     "due": {
      "type": "date"

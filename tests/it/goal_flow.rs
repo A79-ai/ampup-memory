@@ -132,6 +132,10 @@ fn answer(prompt: &str) -> Value {
         ),
         ("we meet at 9:00 am in the year 2999", "2999-01-01T09:00:00"),
         (
+            "Wednesday, Oct 28 at 9:30 am works for most",
+            "2026-10-28T09:30:00",
+        ),
+        (
             "we meet at 11:30 pm at the end of time",
             "+262143-12-31T23:30:00",
         ),
@@ -170,6 +174,18 @@ fn answer(prompt: &str) -> Value {
             facts.push(
                 json!({"subject": "C1", "predicate": "due", "value": "2026-10-23",
                               "quote": quote, "at": 2}),
+            );
+        }
+    }
+    // A Slack thread names the customer by name, and once by a CRM id the text alone gives.
+    if prompt.contains("export button fails") && offered("blocker") {
+        for (subject, value) in [
+            ("deal:Globex Capital", "export button fails"),
+            ("deal:9876543210", "latency on the workspace"),
+        ] {
+            facts.push(
+                json!({"subject": subject, "predicate": "blocker", "value": value,
+                              "quote": "the export button fails for them", "at": 0}),
             );
         }
     }
@@ -1259,6 +1275,13 @@ async fn a_meeting_keeps_the_time_of_day_its_email_states_in_the_writers_zone() 
         "From: rep@acme.com\nDate: 2026-10-19T18:09:00Z\nTimezone: America/Los_Angeles\nSubject: later",
         "Hi all,\n\nOK, we meet at 11:30 pm at the end of time.",
     );
+    // Someone outside, with no `Timezone:`, and a `Date:` in UTC as the CRM stamps every email: the writer's
+    // zone is unknown, so the time is refused rather than read as UTC.
+    let unzoned = email(
+        "tz6",
+        "From: sam@prospect.com\nTo: rep@acme.com\nDate: 2026-10-19T18:09:00Z\nSubject: test group",
+        "Hi all,\n\nWednesday, Oct 28 at 9:30 am works for most of the group.",
+    );
     {
         let store = crate::local_store(dir.path()).await;
         store
@@ -1271,6 +1294,7 @@ async fn a_meeting_keeps_the_time_of_day_its_email_states_in_the_writers_zone() 
                     dropped.clone(),
                     far.clone(),
                     end.clone(),
+                    unzoned.clone(),
                 ],
                 &[],
             )
@@ -1296,7 +1320,7 @@ async fn a_meeting_keeps_the_time_of_day_its_email_states_in_the_writers_zone() 
         eventually(dir.path(), &amy, &meeting(&dropped), "step").await,
         vec!["proposes a meeting".to_string()]
     );
-    for e in [&dropped, &far, &end] {
+    for e in [&dropped, &far, &end, &unzoned] {
         eventually(dir.path(), &amy, &meeting(e), "step").await;
         assert!(
             values_as(dir.path(), &amy, &meeting(e), "starts_at")
@@ -1331,7 +1355,114 @@ async fn a_meeting_keeps_the_time_of_day_its_email_states_in_the_writers_zone() 
         )),
         "{log}"
     );
+    assert!(
+        log.contains(&format!(
+            "extract {} with goal deals: dropped a fact: time_unzoned (starts_at)",
+            unzoned.episode_id
+        )),
+        "{log}"
+    );
     assert!(!log.contains("panicked"), "{log}");
+}
+
+/// A Slack thread is about the people in it: its connector has no CRM ids to give. The customer it talks about
+/// is named by what it is (`deal:globex_capital`, whatever case and spacing the model wrote), so every thread
+/// about Globex Capital writes to one deal; an id the text alone gives (`deal:9876543210`) is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_thread_names_the_customer_it_talks_about() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let thread = {
+        let store = crate::local_store(dir.path()).await;
+        let scope = Scope::Org;
+        store.ensure_scope(&scope).await.unwrap();
+        let sales = memstore::query::schema::Schema::load("sales").unwrap();
+        store
+            .set_schema(&scope, MAIN, "admin", &sales, false)
+            .await
+            .unwrap();
+        let g = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
+                       "extract": true, "sources": {"prefixes": ["slack:"]}});
+        memstore::goal::set(
+            &store,
+            &scope,
+            MAIN,
+            "admin",
+            memstore::goal::Goal::parse(&g.to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut e = Episode::sourced(
+            "slack:acme:thread:C1:1792513542.670099",
+            b"[2026-10-20 16:25] Sam: the export button fails for them on the trial workspace\n\
+              [2026-10-20 16:40] Lee: on it",
+            &["group:local"],
+        );
+        e.about = vec![format!("rep:{REP}"), "rep:lee@acme.com".into()];
+        // The same words in a thread someone outside is on: they can't steer facts onto a named deal.
+        let mut o = Episode::sourced(
+            "slack:acme:thread:C2:1792513542.670100",
+            b"[2026-10-20 16:25] Sam: the export button fails for them on the trial workspace",
+            &["group:local"],
+        );
+        o.about = vec![format!("rep:{REP}"), "contact:sam@prospect.com".into()];
+        store
+            .commit(&scope, "connector", &[e.clone(), o.clone()], &[])
+            .await
+            .unwrap();
+        (e, o)
+    };
+    let (thread, outside) = thread;
+    let amy = memstore::Principal::new("amy@acme.com", &["local"]);
+    let log_path = dir.path().with_extension("log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let server = serve_logging(dir.path(), free_port(), model_port, log.into()).await;
+    assert_eq!(
+        eventually(dir.path(), &amy, "deal:globex_capital", "blocker").await,
+        vec!["export button fails".to_string()]
+    );
+    assert!(
+        values_as(dir.path(), &amy, "deal:9876543210", "blocker")
+            .await
+            .is_empty()
+    );
+    let prompts = model.lock().unwrap().prompts.join("\n");
+    assert!(
+        prompts.contains("and a customer's or prospect's"),
+        "{prompts}"
+    );
+    let refused = format!(
+        "extract {} with goal deals: dropped a fact: unknown_subject (blocker): deal:Pure",
+        outside.episode_id
+    );
+    let start = Instant::now();
+    while !std::fs::read_to_string(&log_path)
+        .unwrap()
+        .contains(&refused)
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the outsider's thread was never read: {}",
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        values_as(dir.path(), &amy, "deal:globex_capital", "blocker")
+            .await
+            .len(),
+        1
+    );
+    drop(server);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains(&format!(
+            "extract {} with goal deals: dropped a fact: unknown_subject (blocker): deal:9876543210",
+            thread.episode_id
+        )),
+        "{log}"
+    );
 }
 
 /// The facts of `entity`'s `predicate` that `who` reads: each one's source episodes.
