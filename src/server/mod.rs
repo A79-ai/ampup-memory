@@ -1950,6 +1950,18 @@ impl std::fmt::Display for BadRequest {
 
 impl std::error::Error for BadRequest {}
 
+/// A request this caller may not make; its message goes back to them with a 403.
+#[derive(Debug)]
+struct Forbidden(String);
+
+impl std::fmt::Display for Forbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Forbidden {}
+
 /// `source_prefix` must be at least this long.
 const MIN_PREFIX: usize = 4;
 
@@ -2113,29 +2125,99 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
     Ok((target, kind, name))
 }
 
-/// `/retract` (public port, an admin API key): the source deleted some records (a Slack message, a CRM
-/// record). Body: `{"source_prefix" | "source" | "episode_id": "..."}`. Every episode named is retracted,
-/// with every fact citing it, for every reader and at every time, from their next read; the same episode
-/// arriving again later (a late retry) stays retracted. Answers `{"retracted": n, "episode_ids": [...]}`;
-/// replaying a delete retracts nothing.
-async fn retract(state: &State, actor: &str, body: &[u8]) -> Result<Value> {
+/// `/retract` (public port): the source deleted some records (a Slack message, a CRM record), or replaced one
+/// with a new version. Body: `{"source_prefix" | "source" | "episode_id": "..."}`, or
+/// `{"source": "...", "except": [episode ids]}`. In the org or team the caller selects (`x-memstore-org`,
+/// `x-memstore-team`; else the caller's own, or the operator's served scope). Every episode named is retracted
+/// for every reader and at every time, from their next read, with every fact citing it; facts other episodes
+/// wrote stay. A plain `source` or `episode_id` also holds for that record arriving again later (a late
+/// retry stays retracted); `except` retracts the source's other versions as they are now and keeps the ones
+/// named, so a record re-sent with a new body keeps its new version and every later one. Replaying a delete
+/// retracts nothing.
+///
+/// The operator's admin key and an org's admins may retract anything in the scope. An org's `ingest` key may
+/// retract in its own scope only what it could write: one exact source, or one episode that exists, never
+/// under a source the server owns ([`RESERVED_SOURCES`]) and never by prefix (`limited`). Answers
+/// `{"retracted": n, "episode_ids": [...]}`; an ingest key, which reads nothing, gets only the count.
+async fn retract(
+    state: &State,
+    scope: &Scope,
+    actor: &str,
+    body: &[u8],
+    limited: bool,
+) -> Result<Value> {
     let req: Value =
         serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
-    let (target, kind, name) = episode_target(&req)?;
+    let (mut target, kind, name) = episode_target(&req)?;
+    let name = name.to_string();
+    match &req["except"] {
+        Value::Null => {}
+        Value::Array(a) if kind == "source" => {
+            let keep = a
+                .iter()
+                .map(|e| e.as_str().map(String::from))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| BadRequest("except is a list of episode ids".into()))?;
+            target = crate::AclTarget::SourceExcept {
+                source: name.clone(),
+                keep,
+            };
+        }
+        _ => {
+            return Err(
+                BadRequest("except is a list of episode ids, sent with source".into()).into(),
+            );
+        }
+    }
     let store = state.store.read().unwrap().clone();
-    let ids = store.retract_episodes(&state.scope, actor, &target).await?;
+    if limited {
+        let refuse = |m: String| -> anyhow::Error { Forbidden(m).into() };
+        match &target {
+            crate::AclTarget::SourcePrefix(_) => {
+                return Err(refuse(
+                    "an ingest key retracts one source or one episode: a prefix is for an admin"
+                        .into(),
+                ));
+            }
+            crate::AclTarget::Source(s) | crate::AclTarget::SourceExcept { source: s, .. }
+                if reserved_source(s) =>
+            {
+                return Err(refuse(format!(
+                    "{} sources are the server's own: an ingest key retracts only what it may write",
+                    RESERVED_SOURCES.join(", ")
+                )));
+            }
+            // An id it may write: one that is here now, under a source it could have written. One that
+            // isn't gets the same answer whether it exists or not.
+            crate::AclTarget::Episode(id) => {
+                let ok = store
+                    .current_episodes(scope)
+                    .await?
+                    .get(id)
+                    .is_some_and(|e| !reserved_source(&e.source));
+                if !ok {
+                    return Err(refuse(format!("no episode {id} this key may retract here")));
+                }
+            }
+            _ => {}
+        }
+    }
+    let ids = store.retract_episodes(scope, actor, &target).await?;
     eprintln!(
-        "retract by {actor}: {kind} {name:?}: {} episodes",
+        "retract by {actor} in {scope}: {kind} {name:?}: {} episodes",
         ids.len()
     );
-    Ok(json!({"retracted": ids.len(), "episode_ids": ids}))
+    Ok(match limited {
+        true => json!({"retracted": ids.len()}),
+        false => json!({"retracted": ids.len(), "episode_ids": ids}),
+    })
 }
 
 /// `/acl` (public port, an admin API key): the source changed who may read some episodes (a Slack channel
 /// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
 /// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
 /// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
-async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
+async fn change_acl(state: &State, scope: &Scope, body: &[u8]) -> Result<Value> {
     let req: Value =
         serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
     let (target, kind, name) = episode_target(&req)?;
@@ -2153,13 +2235,13 @@ async fn change_acl(state: &State, body: &[u8]) -> Result<Value> {
     let store = state.store.read().unwrap().clone();
     // An entry the engine doesn't accept is the caller's mistake; anything else is ours, and stays in the log.
     let changed = store
-        .change_acl(&state.scope, "acl-feed", &target, &acl)
+        .change_acl(scope, "acl-feed", &target, &acl)
         .await
         .map_err(|e| match e.to_string().starts_with("invalid ACL entry") {
             true => BadRequest(e.to_string()).into(),
             false => e,
         })?;
-    eprintln!("acl change: {kind} {name:?} -> {acl:?}: {changed} episodes");
+    eprintln!("acl change in {scope}: {kind} {name:?} -> {acl:?}: {changed} episodes");
     Ok(json!({"changed": changed}))
 }
 
@@ -2466,6 +2548,45 @@ async fn operator_ingest_scope(
         state.served.lock().unwrap().insert(scope.clone());
     }
     Ok(scope)
+}
+
+/// The scope the operator's `/retract` or `/acl` acts in: the org or team it selects, else the served scope; on
+/// main as it is now.
+async fn retract_scope(
+    state: &State,
+    view: &View,
+    query: &str,
+    org: &Option<String>,
+    team: &Option<String>,
+) -> Result<Scope> {
+    if !view.is_main() || named_scope(query).is_some() {
+        return Err(BadRequest(
+            "this acts on main as it is now, in the org or team selected (x-memstore-org, x-memstore-team): drop the branch, snapshot and scope".into(),
+        )
+        .into());
+    }
+    operator_ingest_scope(state, org.as_deref(), team.as_deref()).await
+}
+
+/// What `/retract` (and `/acl`'s scope) answers for an outcome.
+fn retract_reply(done: Result<Value>) -> (StatusCode, Value) {
+    match done {
+        Ok(v) => (StatusCode::OK, v),
+        Err(e) => {
+            if let Some(b) = e.downcast_ref::<BadRequest>() {
+                return (StatusCode::BAD_REQUEST, json!({"error": b.0}));
+            }
+            if let Some(f) = e.downcast_ref::<Forbidden>() {
+                return (StatusCode::FORBIDDEN, json!({"error": f.0}));
+            }
+            // Details stay in the log; the connector retries a 5xx.
+            eprintln!("retract failed: {e:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "retract failed"}),
+            )
+        }
+    }
 }
 
 /// What `/ingest` answers for a batch's outcome.
@@ -3040,32 +3161,19 @@ async fn handle(
         let (status, v) = ingest_reply(done);
         return Ok(reply(status, v));
     }
-    if retract_route {
-        let actor = match require_admin(&state, caller_token.as_deref()).await {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("retract refused: {e:#}");
-                refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
-                return Ok(reply(
-                    StatusCode::UNAUTHORIZED,
-                    json!({"error": "unauthorized"}),
-                ));
-            }
+    // `/retract` with the operator's admin key: in the org or team it selects, else the served scope. Any
+    // other credential is authenticated like every caller, and answered once its scope is resolved (below).
+    if retract_route && let Ok(actor) = require_admin(&state, caller_token.as_deref()).await {
+        let done = match Box::pin(retract_scope(
+            &state, &view, &req_query, &sel_org, &sel_team,
+        ))
+        .await
+        {
+            Ok(scope) => Box::pin(retract(&state, &scope, &actor, &body, false)).await,
+            Err(e) => Err(e),
         };
-        return Ok(match retract(&state, &actor, &body).await {
-            Ok(v) => reply(StatusCode::OK, v),
-            Err(e) => match e.downcast_ref::<BadRequest>() {
-                Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
-                None => {
-                    // Details stay in the log; the connector retries a 5xx.
-                    eprintln!("retract failed: {e:#}");
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "retract failed"}),
-                    )
-                }
-            },
-        });
+        let (status, v) = retract_reply(done);
+        return Ok(reply(status, v));
     }
     if acl_feed {
         if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
@@ -3076,7 +3184,18 @@ async fn handle(
                 json!({"error": "unauthorized"}),
             ));
         }
-        return Ok(match change_acl(&state, &body).await {
+        let scope = match Box::pin(retract_scope(
+            &state, &view, &req_query, &sel_org, &sel_team,
+        ))
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let (status, v) = retract_reply(Err(e));
+                return Ok(reply(status, v));
+            }
+        };
+        return Ok(match change_acl(&state, &scope, &body).await {
             Ok(v) => reply(StatusCode::OK, v),
             Err(e) => {
                 eprintln!("acl change failed: {e:#}");
@@ -3580,6 +3699,60 @@ async fn handle(
                 }
             },
         );
+    }
+    // `/retract` by anyone but the operator (answered above): an admin of the org whose memory the request
+    // selected, or that org's (or team's) ingest key in its own memory, which may retract only what it could
+    // write (`retract`). Nobody else: a member, a writer or reader key, another org's key.
+    if retract_route {
+        use crate::people::directory::KeyRole;
+        let who = who.as_ref().map_or("-", |w| w.user()).to_string();
+        let scope = scope.clone();
+        let own = via.key.as_ref().map(|k| match &k.team {
+            Some(t) => Scope::team(&k.org, t),
+            None => Scope::org(&k.org),
+        });
+        let ingest_key = matches!((&via.key, own), (Some(k), Some(Ok(own)))
+            if k.role == KeyRole::Ingest
+                && own == scope
+                && named_scope(&req_query).is_none()
+                && !matches!(scope, Scope::Org | Scope::User(_)));
+        let org_admin = !ingest_key
+            && via.key.is_none()
+            && via.file_key.is_none()
+            && named_scope(&req_query).is_none()
+            && match scope.org_name() {
+                Some(org) => {
+                    let store = state.store.read().unwrap().clone();
+                    Box::pin(crate::people::directory::Directory::load(&store))
+                        .await
+                        .is_ok_and(|d| d.is_admin(&who, &via, org))
+                }
+                None => false,
+            };
+        if !ingest_key && !org_admin && !superuser {
+            let why = format!(
+                "{who} may not retract in {scope}: its admins may, and its own ingest key what it writes"
+            );
+            eprintln!("refused {path} for {who}: {why}");
+            let mine = member_org(&state, None, &via, scope.org_name()).await;
+            refused(mine, &who, 403, audit::Reason::AdminDenied);
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "a retract is on main as it is now: drop the branch and snapshot (at)"}),
+            ));
+        }
+        if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await {
+            state
+                .audit
+                .key_use((&org, i), &key, &scope.to_string(), "/retract", true);
+            count_key_use(&state, &via, &org).await;
+        }
+        let done = Box::pin(retract(&state, &scope, &who, &body, ingest_key)).await;
+        let (status, v) = retract_reply(done);
+        return Ok(reply(status, v));
     }
     // `/ingest` with an org's key (the operator's was answered above): an `ingest` key writes into its own
     // org's memory, or its team's, as the directory resolved it for the selection; a key that selected another

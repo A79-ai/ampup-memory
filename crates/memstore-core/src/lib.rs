@@ -400,6 +400,9 @@ pub enum AclTarget {
     Source(String),
     /// Every episode whose source starts with this (`slack:C09:`, a whole channel).
     SourcePrefix(String),
+    /// Every episode from this source but those kept: the versions a record's newer body replaced. Unlike
+    /// [`AclTarget::Source`], it holds only for what exists now, so the record's next version stays.
+    SourceExcept { source: String, keep: Vec<String> },
 }
 
 impl AclTarget {
@@ -408,6 +411,9 @@ impl AclTarget {
             AclTarget::Episode(id) => id == episode_id,
             AclTarget::Source(s) => s == source,
             AclTarget::SourcePrefix(p) => source.starts_with(p.as_str()),
+            AclTarget::SourceExcept { source: s, keep } => {
+                s == source && !keep.iter().any(|k| k == episode_id)
+            }
         }
     }
 }

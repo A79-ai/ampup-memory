@@ -7,6 +7,7 @@
 
 mod access_flow;
 mod admin_cli;
+mod advice_compiled;
 mod advice_evidence;
 mod alerts;
 mod audit_log;
@@ -37,6 +38,7 @@ mod memstore_setup;
 mod model_cache;
 mod offboarding;
 mod operations;
+mod org_retract;
 mod org_team_flow;
 mod org_wide_reads;
 mod passages;

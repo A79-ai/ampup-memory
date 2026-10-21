@@ -221,6 +221,15 @@ pub(crate) fn record_refused(scope: &Scope, episode_id: &str, refused: usize, wh
     });
 }
 
+/// Whether `f`, of a timestamp predicate, is a bare date where its quote states a time of day.
+fn drops_time(s: &crate::query::schema::Schema, f: &Fact) -> bool {
+    use crate::query::schema;
+    s.entity_type(&f.entity)
+        .and_then(|t| s.predicate(t, &f.predicate))
+        .is_some_and(|pd| pd.value == schema::ValueType::Timestamp)
+        && schema::drops_stated_time(&f.value, f.quote.as_deref().unwrap_or_default())
+}
+
 /// Why a fact was dropped, as logs and `/doctor` name it: `code (predicate): subject = "value"`. The code and
 /// predicate are kept to `[A-Za-z0-9_]` and 64 characters; the subject and value (the model's words, which may be
 /// the customer's) to 80 characters with control characters dropped, the value quoted and escaped, so neither can
@@ -1054,15 +1063,20 @@ impl Extractor {
             .facts(ep)
             .await?
             .into_iter()
-            .filter(|f| match schema.map(|s| s.normalize(&mut f.clone())) {
-                Some(Err(_)) => {
-                    let note = refusal_note("schema", &f.predicate, &f.entity, &f.value);
-                    eprintln!("extract {}: dropped a fact: {note}", ep.episode_id);
-                    why.get_or_insert(note);
-                    refused += 1;
-                    false
-                }
-                _ => true,
+            .filter(|f| {
+                let code = match schema {
+                    None => None,
+                    Some(s) if drops_time(s, f) => Some("time_dropped"),
+                    Some(s) => s.normalize(&mut f.clone()).err().map(|_| "schema"),
+                };
+                let Some(code) = code else {
+                    return true;
+                };
+                let note = refusal_note(code, &f.predicate, &f.entity, &f.value);
+                eprintln!("extract {}: dropped a fact: {note}", ep.episode_id);
+                why.get_or_insert(note);
+                refused += 1;
+                false
             })
             .collect();
         Ok((facts, refused, why))

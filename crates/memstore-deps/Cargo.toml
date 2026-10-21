@@ -21,6 +21,7 @@ arrow-select.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 clap.workspace = true
 csv.workspace = true
 futures.workspace = true

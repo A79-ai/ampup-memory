@@ -1,0 +1,305 @@
+//! `/retract` in an org's memory, end to end: a real `memstore serve` over HTTP on a local catalog, every caller
+//! selecting an org (`MEMSTORE_DIRECTORY=required`), two orgs (`acme`, admin alice and member bob, and `globex`),
+//! each with its connector's `ingest` key.
+//!
+//! The rule (`/retract`): it acts in the org the request selects, as reads do. The operator's admin key and the
+//! org's admins retract anything there, by prefix too. The org's ingest key retracts in its own memory only what
+//! it could write: one exact source (or its other versions, `except` the current one), or one episode that is
+//! there, never under a source the server owns, never by prefix, and it is told only how many. A member, a writer
+//! or reader key and another org's key are refused, and change nothing. Facts an episode alone supports go with
+//! it; facts another episode wrote stay.
+
+use std::time::{Duration, Instant};
+
+use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::server::{Options, serve_with};
+use memstore::{Episode, Fact, Principal, Scope, Store, platform};
+use serde_json::{Value, json};
+use sha2::Digest;
+
+use crate::ingest_keys::{CLIENT_ID, batch, id_token, post, start_idp};
+
+const ADMIN_KEY: &str = "msk_platform_admin_for_org_retract";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            token_auth: Some(auth),
+            directory_only: true,
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let key = async |org: &str, name: &str, role: &str| {
+        let k = format!("msk_{}{name}", uuid::Uuid::new_v4().simple());
+        let change = json!({"op": "create_key", "org": org, "name": name, "role": role, "key": k});
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+        k
+    };
+    let a_ingest = key("acme", "feed", "ingest").await;
+    let a_writer = key("acme", "bot", "writer").await;
+    let a_reader = key("acme", "dash", "reader").await;
+    let b_ingest = key("globex", "feed", "ingest").await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let bob = id_token(&issuer, "bob@acme.com");
+    let acme = Scope::org("acme").unwrap();
+    let in_acme = [("x-memstore-org", "acme")];
+
+    // What acme's connector wrote: an email and the newer body it was re-sent with, another email, two test
+    // notes; and one episode under a source the server owns, which only the operator writes.
+    let sent = [
+        ("email:hubspot:1", "Meet Tuesday?"),
+        ("email:hubspot:1", "Meet Tuesday at 3pm?"),
+        ("email:hubspot:2", "Pricing attached."),
+        ("note:test:1", "a test record"),
+        ("note:test:2", "another test record"),
+    ];
+    let mut ids = vec![];
+    for (source, text) in sent {
+        let (status, v) = post(
+            &format!("{s}/ingest"),
+            &a_ingest,
+            &[],
+            &batch(source, text, &["group:sales"]),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        ids.push(v["episode_ids"][0].as_str().unwrap().to_string());
+    }
+    let (old, new, other, note1, note2) = (&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]);
+    let (status, v) = post(
+        &format!("{s}/ingest"),
+        ADMIN_KEY,
+        &in_acme,
+        &batch(
+            "mcp:remember_memory:svc:probe",
+            "the server's own",
+            &["group:sales"],
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let owned = v["episode_ids"][0].as_str().unwrap().to_string();
+    // A fact each version of the first email supports.
+    let ep = |source: &str, text: &str| Episode::sourced(source, text.as_bytes(), &["group:sales"]);
+    let facts = [
+        Fact::new("deal:D1", "meeting_proposed", "Tuesday")
+            .from_episodes(&[&ep(sent[0].0, sent[0].1)]),
+        Fact::new("deal:D1", "meeting_proposed", "Tuesday at 3pm")
+            .from_episodes(&[&ep(sent[1].0, sent[1].1)]),
+    ];
+    store
+        .commit(&acme, "extract:test", &[], &facts)
+        .await
+        .unwrap();
+
+    let retract = async |bearer: &str, sel: &[(&str, &str)], body: Value| {
+        post(&format!("{s}/retract"), bearer, sel, &body).await
+    };
+    let live = async || -> Vec<String> {
+        let mut v: Vec<String> = store
+            .current_episodes(&acme)
+            .await
+            .unwrap()
+            .into_keys()
+            .collect();
+        v.sort();
+        v
+    };
+    let before = live().await;
+    assert_eq!(before.len(), 6, "{before:?}");
+
+    // Refused, and nothing changes: callers who aren't acme's admins or its connector, and what the connector
+    // may not retract.
+    let refused = [
+        (
+            "no credential",
+            "",
+            vec![],
+            json!({"source": "email:hubspot:2"}),
+            401,
+        ),
+        (
+            "an unknown key",
+            "msk_nobody_knows_this",
+            vec![],
+            json!({"source": "email:hubspot:2"}),
+            401,
+        ),
+        (
+            "acme's writer key",
+            a_writer.as_str(),
+            vec![],
+            json!({"source": "email:hubspot:2"}),
+            403,
+        ),
+        (
+            "acme's reader key",
+            a_reader.as_str(),
+            vec![],
+            json!({"source": "email:hubspot:2"}),
+            403,
+        ),
+        (
+            "an acme member",
+            bob.as_str(),
+            in_acme.to_vec(),
+            json!({"source": "email:hubspot:2"}),
+            403,
+        ),
+        (
+            "globex's key, acme selected",
+            b_ingest.as_str(),
+            in_acme.to_vec(),
+            json!({"source": "email:hubspot:2"}),
+            403,
+        ),
+        (
+            "acme's key, globex selected",
+            a_ingest.as_str(),
+            vec![("x-memstore-org", "globex")],
+            json!({"source": "email:hubspot:2"}),
+            403,
+        ),
+        (
+            "acme's key, by prefix",
+            a_ingest.as_str(),
+            vec![],
+            json!({"source_prefix": "email:hubspot:"}),
+            403,
+        ),
+        (
+            "acme's key, the server's source",
+            a_ingest.as_str(),
+            vec![],
+            json!({"source": "mcp:remember_memory:svc:probe"}),
+            403,
+        ),
+        (
+            "acme's key, the server's episode",
+            a_ingest.as_str(),
+            vec![],
+            json!({"episode_id": owned}),
+            403,
+        ),
+        (
+            "acme's key, an episode not here",
+            a_ingest.as_str(),
+            vec![],
+            json!({"episode_id": "0".repeat(64)}),
+            403,
+        ),
+        (
+            "acme's key, except without a source",
+            a_ingest.as_str(),
+            vec![],
+            json!({"episode_id": note1, "except": [new]}),
+            400,
+        ),
+    ];
+    for (who, bearer, sel, body, want) in &refused {
+        let (status, v) = retract(bearer, sel, body.clone()).await;
+        assert_eq!(status, *want, "{who}: {v}");
+    }
+    // Two not-here answers look alike, whether the episode exists or not.
+    let not_here = |id: &str| format!("no episode {id} this key may retract here");
+    let (_, v) = retract(&a_ingest, &[], json!({"episode_id": owned})).await;
+    assert_eq!(v["error"], not_here(&owned));
+    // Globex's key in its own memory finds nothing of acme's.
+    let (status, v) = retract(&b_ingest, &[], json!({"source": "email:hubspot:2"})).await;
+    assert_eq!((status, v["retracted"].as_u64()), (200, Some(0)), "{v}");
+    assert_eq!(live().await, before);
+
+    // Acme's connector replaces the first email's old body: the old version and the fact it alone supports
+    // go, the new version and its fact stay. It learns how many, not which.
+    let (status, v) = retract(
+        &a_ingest,
+        &[],
+        json!({"source": "email:hubspot:1", "except": [new]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v, json!({"retracted": 1}));
+    let amy = Principal::new("amy@acme.com", &["sales"]);
+    let t = Instant::now();
+    loop {
+        let values: Vec<String> = store
+            .read(&acme, &amy, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.value)
+            .collect();
+        if values == ["Tuesday at 3pm"] {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "{values:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The same email re-sent with its newer body again stays: only the versions that were there went.
+    let (status, _) = post(
+        &format!("{s}/ingest"),
+        &a_ingest,
+        &[],
+        &batch("email:hubspot:1", "Meet Tuesday at 3pm?", &["group:sales"]),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // One test note by id.
+    let (status, v) = retract(&a_ingest, &[], json!({"episode_id": note1})).await;
+    assert_eq!((status, v), (200, json!({"retracted": 1})));
+    // Acme's admin sweeps the rest of the test notes by prefix, and sees which.
+    let (status, v) = retract(&alice, &in_acme, json!({"source_prefix": "note:test:"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["episode_ids"], json!([note2]), "{v}");
+    // The operator, with acme selected, deletes the other email.
+    let (status, v) = retract(ADMIN_KEY, &in_acme, json!({"source": "email:hubspot:2"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["episode_ids"], json!([other]), "{v}");
+    let mut left = vec![new.clone(), owned.clone()];
+    left.sort();
+    assert_eq!(live().await, left);
+    assert!(!live().await.contains(old));
+}

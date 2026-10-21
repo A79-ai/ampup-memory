@@ -14,6 +14,8 @@ arrow-select = "58"
 async-trait = "0.1.92"
 bytes = "1.12.1"
 chrono = "0.4.45"
+# Time zones an episode names (an email's `Timezone:` hint): already built for arrow.
+chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 csv = "1.3"
 futures = "0.3.34"
@@ -90,6 +92,7 @@ arrow-select.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 clap.workspace = true
 csv.workspace = true
 futures.workspace = true

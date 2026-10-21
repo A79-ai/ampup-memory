@@ -735,17 +735,75 @@ pub fn parse_instant(s: &str) -> Result<i64> {
         return Ok(t.timestamp_micros());
     }
     // A date and time with no zone is read as UTC.
-    for format in [
+    if let Some(t) = parse_naive(s) {
+        return Ok(t.and_utc().timestamp_micros());
+    }
+    Ok(day_micros(parse_day(s)?))
+}
+
+/// A date and time with no zone (`2026-10-21T09:30:00`, `2026-10-21 09:30`).
+pub fn parse_naive(s: &str) -> Option<chrono::NaiveDateTime> {
+    let s = s.trim();
+    [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, format) {
-            return Ok(t.and_utc().timestamp_micros());
+    ]
+    .into_iter()
+    .find_map(|f| chrono::NaiveDateTime::parse_from_str(s, f).ok())
+}
+
+/// Whether a timestamp written as `value` drops the clock time its `quote` states: a bare date
+/// (`2026-10-21`) would be stored as midnight UTC for "9:30 am this Wednesday".
+pub fn drops_stated_time(value: &str, quote: &str) -> bool {
+    let v = value.trim();
+    chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok() && states_clock_time(quote)
+}
+
+/// Whether `text` gives a time of day: `9:30`, `15:00`, `3pm`, `9 a.m.`, `3pmEST`, `noon`, `midnight`.
+pub fn states_clock_time(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if ["noon", "midnight", "o'clock"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return true;
+    }
+    // Byte offsets agree: lowering ASCII changes no length.
+    let (b, raw) = (lower.as_bytes(), text.as_bytes());
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let mut i = 0;
+    while i < b.len() {
+        if !digit(i) || (i > 0 && digit(i - 1)) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while digit(i) {
+            i += 1;
+        }
+        if i - start > 2 {
+            continue;
+        }
+        // H:MM or HH:MM.
+        if b.get(i) == Some(&b':') && digit(i + 1) && digit(i + 2) && !digit(i + 3) {
+            return true;
+        }
+        // H am / Hpm / H a.m., not "3 amazing" (a lower-case letter after it); "3pmEST" names a zone.
+        let mut j = i;
+        while b.get(j) == Some(&b' ') {
+            j += 1;
+        }
+        for m in ["a.m", "p.m", "am", "pm"] {
+            if lower[j..].starts_with(m)
+                && !raw.get(j + m.len()).is_some_and(u8::is_ascii_lowercase)
+            {
+                return true;
+            }
         }
     }
-    Ok(day_micros(parse_day(s)?))
+    false
 }
 
 pub fn format_instant(us: i64) -> String {

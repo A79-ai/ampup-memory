@@ -1,5 +1,6 @@
 //! An email. The body is the message, as JSON (`message_id`, `from`, `sent_at`, `subject`, `body`) or as text
-//! with `From:`, `Date:` and `Message-ID:` headers above a blank line. Facts cite a paragraph of the body.
+//! with `From:`, `Date:` and `Message-ID:` headers above a blank line. Facts cite a paragraph of the body. A
+//! `Timezone:` header (`timezone` in JSON), an IANA name, says what zone the writer's times are in.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -18,7 +19,34 @@ struct Body {
     sent_at: Option<String>,
     #[serde(default)]
     subject: String,
+    #[serde(default)]
+    timezone: Option<String>,
     body: String,
+}
+
+/// The message: its JSON, or its headers and the text below them.
+fn parse(ep: &Episode) -> Result<Body> {
+    let text = String::from_utf8_lossy(&ep.body);
+    if text.trim_start().starts_with('{') {
+        return serde_json::from_str::<Body>(&text).context("email body: not a message");
+    }
+    let (head, body) = text.split_once("\n\n").unwrap_or(("", &text));
+    let header = |name: &str| {
+        head.lines()
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            })
+            .map(|(_, v)| v.trim().to_string())
+    };
+    Ok(Body {
+        message_id: header("Message-ID").unwrap_or_default(),
+        from: header("From").unwrap_or_default(),
+        sent_at: header("Date"),
+        subject: header("Subject").unwrap_or_default(),
+        timezone: header("Timezone"),
+        body: body.to_string(),
+    })
 }
 
 impl EpisodeType for Email {
@@ -43,27 +71,7 @@ impl EpisodeType for Email {
          worked out later from many episodes."
     }
     fn units(&self, ep: &Episode) -> Result<Vec<Unit>> {
-        let text = String::from_utf8_lossy(&ep.body);
-        let b = if text.trim_start().starts_with('{') {
-            serde_json::from_str::<Body>(&text).context("email body: not a message")?
-        } else {
-            let (head, body) = text.split_once("\n\n").unwrap_or(("", &text));
-            let header = |name: &str| {
-                head.lines()
-                    .find_map(|l| {
-                        l.split_once(':')
-                            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
-                    })
-                    .map(|(_, v)| v.trim().to_string())
-            };
-            Body {
-                message_id: header("Message-ID").unwrap_or_default(),
-                from: header("From").unwrap_or_default(),
-                sent_at: header("Date"),
-                subject: header("Subject").unwrap_or_default(),
-                body: body.to_string(),
-            }
-        };
+        let b = parse(ep)?;
         let mut paragraphs: Vec<String> = vec![];
         if !b.subject.is_empty() {
             paragraphs.push(format!("Subject: {}", b.subject));
@@ -89,5 +97,17 @@ impl EpisodeType for Email {
                 },
             })
             .collect())
+    }
+    /// The `Timezone:` hint, else the offset the `Date:` header carries (RFC 3339 or RFC 2822).
+    fn time_zone(&self, ep: &Episode) -> Option<String> {
+        let b = parse(ep).ok()?;
+        if let Some(tz) = b.timezone.filter(|t| !t.trim().is_empty()) {
+            return Some(tz.trim().to_string());
+        }
+        let date = b.sent_at?;
+        let t = chrono::DateTime::parse_from_rfc3339(date.trim())
+            .or_else(|_| chrono::DateTime::parse_from_rfc2822(date.trim()))
+            .ok()?;
+        Some(t.offset().to_string())
     }
 }

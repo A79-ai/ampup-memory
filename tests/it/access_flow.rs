@@ -484,9 +484,11 @@ async fn a_message_deleted_at_its_source_is_gone_for_everyone_and_stays_gone() {
     let retract = async |token: Option<&str>, body: Value| env.post("/retract", token, body).await;
     let one = json!({"source": deleted.source});
 
-    // Only an admin key may send it; everything else is refused and changes nothing.
-    for token in [None, Some(APP_KEY), Some(ben.as_str()), Some(amy.as_str())] {
-        assert_eq!(retract(token, one.clone()).await.0, 401, "{token:?}");
+    // Only an admin may send it; everything else is refused and changes nothing: no credential is
+    // unauthorized, and a caller who signed in but isn't an admin is forbidden.
+    assert_eq!(retract(None, one.clone()).await.0, 401);
+    for token in [APP_KEY, ben.as_str(), amy.as_str()] {
+        assert_eq!(retract(Some(token), one.clone()).await.0, 403, "{token:?}");
     }
     // A malformed delete is rejected whole.
     for bad in [

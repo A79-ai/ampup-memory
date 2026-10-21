@@ -165,6 +165,11 @@ pub trait EpisodeType: Send + Sync {
     fn engine_facts(&self, _ep: &Episode, _units: &[Unit]) -> Result<Vec<EngineFact>> {
         Ok(vec![])
     }
+    /// The zone a clock time the text gives without one is in: an IANA name (`America/Los_Angeles`) or an
+    /// offset (`-05:00`). None: UTC.
+    fn time_zone(&self, _ep: &Episode) -> Option<String> {
+        None
+    }
 }
 
 static ALL: LazyLock<Vec<&'static dyn EpisodeType>> = LazyLock::new(|| {

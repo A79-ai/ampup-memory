@@ -1,6 +1,6 @@
 //! Advice: what a scope's agents should do for a kind of task, served before the next run. It joins the two
 //! things the memory learns about the work:
-//! - **procedures from the organization's documents**: each active goal's AIP skills (`crate::compile`);
+//! - **procedures from the organization's documents**: each active goal's AIP skills (`crate::compile`), none of a goal set to `"compile": false`;
 //! - **lessons from the agents' own runs**: what separated the runs that got the rewarded outcome from those that
 //!   didn't (this module's notes).
 //!
@@ -482,12 +482,14 @@ async fn goals_text(session: &Session, store: &Store, who: &Principal) -> Result
     })
 }
 
-/// Every AIP skill of an active goal that `who` may read, from the goals' routing indexes
-/// (`- `slug`: when (`aip key`)`, as `crate::compile` writes them).
+/// Every AIP skill of an active goal that compiles that `who` may read, from the goals' routing indexes
+/// (`- `slug`: when (`aip key`)`, as `crate::compile` writes them). A goal set to `"compile": false` has its
+/// skills kept but neither served nor linked, until it compiles again.
 async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec<SkillRef>> {
     let active: BTreeSet<String> = crate::goal::list(session, store, who, false)
         .await?
         .into_iter()
+        .filter(|g| g.goal.compile != Some(false))
         .map(|g| g.goal.id)
         .collect();
     let mut out = vec![];
@@ -918,7 +920,11 @@ pub async fn learn(
         let sit = &map.categories[c].situations[s];
         // The procedures the audience is served with this situation's note, as the advisor sees them.
         let mut procedures = vec![];
-        for sk in &sit.skills {
+        for sk in sit
+            .skills
+            .iter()
+            .filter(|k| catalog.iter().any(|c| c.key() == **k))
+        {
             if let Some((goal, slug)) = sk.split_once('/')
                 && let Some(p) = procedure(&session, store, &who, goal, slug, Format::Notes).await?
             {

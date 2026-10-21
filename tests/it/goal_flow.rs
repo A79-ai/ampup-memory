@@ -115,6 +115,38 @@ fn answer(prompt: &str) -> Value {
                           "quote": quote, "at": 1}),
         );
     }
+    // Meetings at a clock time the text gives with no zone: the model writes it as stated, with no offset; and
+    // one with a zone it drops the time of.
+    for (quote, value) in [
+        (
+            "schedule a meeting with this group for 9:30 am this Wednesday",
+            "2026-10-21T09:30:00",
+        ),
+        (
+            "Could we do 9:30 am Thursday instead",
+            "2026-10-22T09:30:00",
+        ),
+        (
+            "available tomorrow, Tuesday, October 20 at 3pmEST",
+            "2026-10-20",
+        ),
+        ("we meet at 9:00 am in the year 2999", "2999-01-01T09:00:00"),
+        (
+            "we meet at 11:30 pm at the end of time",
+            "+262143-12-31T23:30:00",
+        ),
+    ] {
+        if prompt.contains(quote) && offered("starts_at") {
+            facts.push(
+                json!({"subject": "M1", "predicate": "step", "value": "proposes a meeting",
+                              "quote": quote, "at": 1}),
+            );
+            facts.push(
+                json!({"subject": "M1", "predicate": "starts_at", "value": value,
+                              "quote": quote, "at": 1}),
+            );
+        }
+    }
     // A promise whose owner is the bare address the email shows. A forward repeats it word for word, and
     // adds a fact nothing declares.
     if prompt.contains("calendar invite accordingly") && offered("owner") {
@@ -1182,6 +1214,124 @@ async fn an_email_records_the_meeting_it_agrees_and_who_owns_its_promise() {
         )),
         "{log}"
     );
+}
+
+/// A meeting time the email gives with no zone is the writer's: in the zone its `Timezone:` header names, else in
+/// the offset of its `Date:` header (here an RFC 2822 one), and the model is told which and when the email was
+/// sent there. A timestamp the model writes as a bare date for a quote that states a time of day is refused
+/// (`time_dropped`) rather than stored as midnight, and logged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_meeting_keeps_the_time_of_day_its_email_states_in_the_writers_zone() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    sales_emails(dir.path()).await;
+    // Sent 2026-10-19T18:09Z: 11:09 in Los Angeles.
+    let sent = 1_792_433_340_000_000;
+    let email = |id: &str, head: &str, text: &str| {
+        let mut e = sink_email(id, head, text, &["group:local"]);
+        e.occurred_at = sent;
+        e
+    };
+    let la = email(
+        "tz1",
+        "From: rep@acme.com\nTo: dana@prospect.com\nDate: 2026-10-19T18:09:00Z\nTimezone: America/Los_Angeles\nSubject: next steps",
+        "Hi all,\n\nCan you schedule a meeting with this group for 9:30 am this Wednesday?",
+    );
+    let offset = email(
+        "tz2",
+        "From: rep@acme.com\nTo: dana@prospect.com\nDate: Mon, 19 Oct 2026 11:09:00 -0700\nSubject: next steps",
+        "Hi all,\n\nCould we do 9:30 am Thursday instead?",
+    );
+    let dropped = email(
+        "tz3",
+        "From: rep@acme.com\nTo: dana@prospect.com\nDate: 2026-10-19T18:09:00Z\nSubject: Penny",
+        "Hi all,\n\nPenny is available tomorrow, Tuesday, October 20 at 3pmEST.",
+    );
+    // Times no meeting is at: refused, and the reader goes on.
+    let far = email(
+        "tz4",
+        "From: rep@acme.com\nDate: 2026-10-19T18:09:00Z\nTimezone: America/Los_Angeles\nSubject: later",
+        "Hi all,\n\nOK, we meet at 9:00 am in the year 2999.",
+    );
+    let end = email(
+        "tz5",
+        "From: rep@acme.com\nDate: 2026-10-19T18:09:00Z\nTimezone: America/Los_Angeles\nSubject: later",
+        "Hi all,\n\nOK, we meet at 11:30 pm at the end of time.",
+    );
+    {
+        let store = crate::local_store(dir.path()).await;
+        store
+            .commit(
+                &Scope::Org,
+                "connector",
+                &[
+                    la.clone(),
+                    offset.clone(),
+                    dropped.clone(),
+                    far.clone(),
+                    end.clone(),
+                ],
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    let amy = memstore::Principal::new("amy@acme.com", &["local"]);
+    let log_path = dir.path().with_extension("log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let port = free_port();
+    let server = serve_logging(dir.path(), port, model_port, log.into()).await;
+    let meeting = |e: &Episode| format!("meeting_plan:{}#1", &e.episode_id[..8]);
+    assert_eq!(
+        eventually(dir.path(), &amy, &meeting(&la), "starts_at").await,
+        vec!["2026-10-21T16:30:00Z".to_string()]
+    );
+    assert_eq!(
+        eventually(dir.path(), &amy, &meeting(&offset), "starts_at").await,
+        vec!["2026-10-22T16:30:00Z".to_string()]
+    );
+    // The meeting opened, with no time rather than midnight.
+    assert_eq!(
+        eventually(dir.path(), &amy, &meeting(&dropped), "step").await,
+        vec!["proposes a meeting".to_string()]
+    );
+    for e in [&dropped, &far, &end] {
+        eventually(dir.path(), &amy, &meeting(e), "step").await;
+        assert!(
+            values_as(dir.path(), &amy, &meeting(e), "starts_at")
+                .await
+                .is_empty()
+        );
+    }
+    let prompts = model.lock().unwrap().prompts.join("\n");
+    assert!(
+        prompts.contains("It happened on 2026-10-19 at 11:09 America/Los_Angeles (UTC-07:00)."),
+        "{prompts}"
+    );
+    assert!(
+        prompts.contains("It happened on 2026-10-19 at 11:09 UTC-07:00 (UTC-07:00)."),
+        "{prompts}"
+    );
+    assert!(
+        prompts.contains("it is read in America/Los_Angeles"),
+        "{prompts}"
+    );
+    drop(server);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let want = format!(
+        "extract {} with goal deals: dropped a fact: time_dropped (starts_at): M1 = \"2026-10-20\"",
+        dropped.episode_id
+    );
+    assert!(log.contains(&want), "{log}");
+    assert!(
+        log.contains(&format!(
+            "extract {} with goal deals: dropped a fact: time_out_of_range (starts_at)",
+            far.episode_id
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("panicked"), "{log}");
 }
 
 /// The facts of `entity`'s `predicate` that `who` reads: each one's source episodes.
