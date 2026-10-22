@@ -620,6 +620,39 @@ pub async fn serve_with(
             None => ex.clone(),
         };
         let parallel = background_parallel()?;
+        // Scopes whose last extraction round found nothing left to read: only these are summarised, so a summary
+        // never covers half of what's being read.
+        let settled: Arc<std::sync::Mutex<std::collections::BTreeSet<Scope>>> = Default::default();
+        // What the goals' facts add up to, for subjects with a full batch or a long wait: a loop of its own, so a
+        // long summarising pass never holds up the next episodes' extraction.
+        let ast = state.clone();
+        let ready = settled.clone();
+        tokio::spawn(async move {
+            let mut walk = ScopeWalk::default();
+            loop {
+                tokio::time::sleep(every).await;
+                let store = ast.store.read().unwrap().clone();
+                let scopes: Vec<Scope> = {
+                    let all = walk.next(&ast, &store).await;
+                    let ready = ready.lock().unwrap();
+                    all.into_iter().filter(|s| ready.contains(s)).collect()
+                };
+                let (agg, store) = (&agg, &store);
+                use futures::StreamExt;
+                futures::stream::iter(scopes)
+                    .for_each_concurrent(parallel, |scope| async move {
+                        match crate::aggregate::run(store, &scope, agg, false, None, None).await {
+                            Ok(r) if r.subjects + r.failed > 0 => eprintln!(
+                                "aggregated {scope}: {} subjects, {} rows, {} failed",
+                                r.subjects, r.rows, r.failed
+                            ),
+                            Ok(_) => {}
+                            Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
+                        }
+                    })
+                    .await;
+            }
+        });
         tokio::spawn(async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
             // each round, up to five minutes, rather than asking it about every episode every few seconds.
@@ -630,7 +663,7 @@ pub async fn serve_with(
                 let store = st.store.read().unwrap().clone();
                 let scopes = walk.next(&st, &store).await;
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
-                let (ex, agg, store, dir) = (&ex, &agg, &store, &dir);
+                let (ex, store, dir, settled) = (&ex, &store, &dir, &settled);
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
                 use futures::StreamExt;
@@ -642,7 +675,12 @@ pub async fn serve_with(
                             Some(m) => ex.with_model(&m),
                             None => ex.clone(),
                         };
-                        match crate::extract::run(store, &scope, ex, 200).await {
+                        settled.lock().unwrap().remove(&scope);
+                        let round = crate::extract::run(store, &scope, ex, 200).await;
+                        if !round.as_ref().is_ok_and(|r| r.episodes > 0) {
+                            settled.lock().unwrap().insert(scope.clone());
+                        }
+                        match round {
                             Ok(r) => {
                                 if r.episodes + r.failed > 0 {
                                     // Facts found and every one refused: an error, not a quiet round.
@@ -666,15 +704,6 @@ pub async fn serve_with(
                                 waiting += r.episodes + r.failed;
                             }
                             Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
-                        }
-                        // Then what the goals' facts add up to, for subjects with a full batch or a long wait.
-                        match crate::aggregate::run(store, &scope, agg, false, None, None).await {
-                            Ok(r) if r.subjects + r.failed > 0 => eprintln!(
-                                "aggregated {scope}: {} subjects, {} rows, {} failed",
-                                r.subjects, r.rows, r.failed
-                            ),
-                            Ok(_) => {}
-                            Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
                         }
                         (read, down, waiting)
                     })
