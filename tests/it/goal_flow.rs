@@ -1705,6 +1705,51 @@ async fn a_goal_says_how_far_its_extraction_has_got() {
     );
     assert!(of("quiet").get("progress").is_none(), "{goals}");
     // Without asking, no goal says it: the list stays as cheap as it was.
-    let plain = get(port, "/goals").await["goals"].clone();
-    assert!(plain[0].get("progress").is_none(), "{plain}");
+    let plain = get(port, "/goals").await;
+    assert!(plain["goals"][0].get("progress").is_none(), "{plain}");
+    assert!(
+        plain.get("base_schema").is_none() && plain.get("episode_types").is_none(),
+        "{plain}"
+    );
+
+    // `schema=1`: what the slices are laid over. No schema is stored, so each episode type's catalog is
+    // what a goal adds to; a meeting's (what `deals` reads) offers its own types.
+    let with = get(port, "/goals?schema=1").await;
+    assert_eq!(with["base_schema"], Value::Null, "{with}");
+    let types = with["episode_types"].as_array().unwrap();
+    let meeting = types
+        .iter()
+        .find(|t| {
+            t["source_prefixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| "ampup:meeting:x".starts_with(p.as_str().unwrap()))
+        })
+        .unwrap_or_else(|| panic!("no type reads ampup:meeting: {with}"));
+    assert!(
+        meeting["catalog"]["types"]
+            .as_object()
+            .is_some_and(|t| !t.is_empty()),
+        "{meeting}"
+    );
+    drop(_server);
+
+    // With a schema stored, it is the base.
+    {
+        let store = crate::local_store(dir.path()).await;
+        let sales = memstore::query::schema::Schema::parse(
+            memstore::query::schema::builtin("sales").unwrap(),
+        )
+        .unwrap();
+        store
+            .set_schema(&Scope::Org, MAIN, "admin", &sales, false)
+            .await
+            .unwrap();
+    }
+    let port = free_port();
+    let _server = serve(dir.path(), port, model_port).await;
+    let with = get(port, "/goals?schema=1").await;
+    assert_eq!(with["base_schema"]["name"], "sales", "{with}");
+    assert!(with["base_schema"]["types"]["deal"].is_object(), "{with}");
 }

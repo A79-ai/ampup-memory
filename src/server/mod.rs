@@ -4489,9 +4489,14 @@ async fn handle(
         let all = req_query.split('&').any(|p| p == "status=all");
         // `progress=1`: each goal that extracts also says how far it has read its sources on main.
         let progress = req_query.split('&').any(|p| p == "progress=1");
+        // `schema=1`: what a goal's slice is laid over, too: the scope's stored schema and each episode type's
+        // catalog.
+        let schema = req_query.split('&').any(|p| p == "schema=1");
         // Boxed: the handler's own future is large, and this one loops over the goals.
-        let (code, body) =
-            Box::pin(goals_reply(&session, &store, &who, &scope, all, progress)).await;
+        let (code, body) = Box::pin(goals_reply(
+            &session, &store, &who, &scope, all, progress, schema,
+        ))
+        .await;
         return Ok(reply(code, body));
     }
     if browse {
@@ -5788,7 +5793,9 @@ fn stopped_why(state: &State, what: &str) -> Option<String> {
 }
 
 /// `GET /goals`: the scope's goals as `crate::goal::shown` shows them; with `progress`, each goal that extracts
-/// also says how far it has read its sources on main.
+/// also says how far it has read its sources on main. With `schema`, what each goal's slice is laid over when it
+/// reads an episode: the scope's stored schema on main (`base_schema`, null when none is set), and each episode
+/// type with its catalog (`episode_types`), which is the same for every scope.
 async fn goals_reply(
     session: &Session,
     store: &Store,
@@ -5796,6 +5803,7 @@ async fn goals_reply(
     scope: &Scope,
     all: bool,
     progress: bool,
+    schema: bool,
 ) -> (StatusCode, Value) {
     let goals = match crate::goal::list(session, store, who, all).await {
         Ok(g) => g,
@@ -5818,10 +5826,31 @@ async fn goals_reply(
         }
         shown.push(v);
     }
-    (
-        StatusCode::OK,
-        json!({"scope": scope.to_string(), "goals": shown}),
-    )
+    let mut out = json!({"scope": scope.to_string(), "goals": shown});
+    if schema {
+        out["base_schema"] = match store.schema(scope, MAIN).await {
+            Ok(s) => s.map_or(Value::Null, |s| json!(&*s)),
+            Err(e) => {
+                eprintln!("goals: {scope}'s schema failed: {e:#}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "goals failed"}),
+                );
+            }
+        };
+        out["episode_types"] = crate::episode_types::all()
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name(),
+                    "source_prefixes": t.source_prefixes(),
+                    "uses_model": t.uses_model(),
+                    "catalog": crate::episode_types::catalog(*t).ok(),
+                })
+            })
+            .collect();
+    }
+    (StatusCode::OK, out)
 }
 
 /// What the alert rules read (`crate::alerts`): this server's request metrics, the disks under `dirs`,
