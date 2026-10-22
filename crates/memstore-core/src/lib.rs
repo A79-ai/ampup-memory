@@ -5871,7 +5871,13 @@ pub async fn append(
     let mut table = table.clone();
     for attempt in 0u32.. {
         let tx = Transaction::new(&table);
-        let tx = tx.fast_append().add_data_files(files.clone()).apply(tx)?;
+        // No duplicate scan: it reads every manifest of the table on every append, and our files are fresh
+        // UUIDs; a commit whose answer was lost is resolved below (`contains_files`).
+        let tx = tx
+            .fast_append()
+            .with_check_duplicate(false)
+            .add_data_files(files.clone())
+            .apply(tx)?;
         let result = match on_conflict {
             OnConflict::Recommit => tx.commit(catalog).await,
             OnConflict::Fail => {
