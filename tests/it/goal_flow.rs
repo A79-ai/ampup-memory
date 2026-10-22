@@ -1652,3 +1652,59 @@ async fn an_active_goal_that_doesnt_extract_says_so_where_goals_are_listed() {
     assert!(ok, "{text}");
     assert_eq!(json_of(&text)["extracting"], false, "{text}");
 }
+
+/// How far a goal's extraction has got: of the episodes it reads, how many it has read and how many wait.
+/// `GET /goals?progress=1` says so for each goal that extracts, and for no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_says_how_far_its_extraction_has_got() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path()).await;
+    let progress = |dir: std::path::PathBuf| async move {
+        let store = crate::local_store(&dir).await;
+        let g = memstore::extract::goals::extracting(&store, &Scope::Org)
+            .await
+            .unwrap()
+            .remove(0);
+        memstore::extract::goals::progress(&store, &Scope::Org, &g)
+            .await
+            .unwrap()
+    };
+    // Both calls are the goal's sources, and nothing has read them yet.
+    assert_eq!(progress(dir.path().to_path_buf()).await, (0, 2));
+    {
+        let store = crate::local_store(dir.path()).await;
+        let mut quiet = goal(false);
+        quiet.id = "quiet".into();
+        quiet.extract = None;
+        memstore::goal::set(&store, &Scope::Org, MAIN, "admin", quiet)
+            .await
+            .unwrap();
+    }
+
+    read_and_summarise(dir.path(), model_port).await;
+    assert_eq!(progress(dir.path().to_path_buf()).await, (2, 0));
+
+    let port = free_port();
+    let _server = serve(dir.path(), port, model_port).await;
+    let goals = get(port, "/goals?status=all&progress=1").await["goals"].clone();
+    let of = |id: &str| {
+        goals
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["id"] == id)
+            .unwrap_or_else(|| panic!("no goal {id}: {goals}"))
+            .clone()
+    };
+    assert_eq!(
+        of("deals")["progress"],
+        json!({"read": 2, "pending": 0}),
+        "{goals}"
+    );
+    assert!(of("quiet").get("progress").is_none(), "{goals}");
+    // Without asking, no goal says it: the list stays as cheap as it was.
+    let plain = get(port, "/goals").await["goals"].clone();
+    assert!(plain[0].get("progress").is_none(), "{plain}");
+}

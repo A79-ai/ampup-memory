@@ -2266,42 +2266,12 @@ impl Store {
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
         newest_first: bool,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
-        let ns = scope.namespace();
         let done = self.extracted_on(scope, branch, extractor).await?;
-        let vis = self.visibility(scope, branch).await?;
-        let snap = self.rows(&ns, EPISODES).await?;
-        let mut todo: BTreeMap<String, Episode> = BTreeMap::new();
-        for b in snap.rows.iter() {
-            let (commit, id, source) = (
-                strings(b, "commit_id"),
-                strings(b, "episode_id"),
-                strings(b, "source"),
-            );
-            let at = timestamps(b, "occurred_at");
-            let about = optional_strings(b, "about");
-            let docs = optional_strings(b, "document");
-            for i in 0..b.num_rows() {
-                if !vis.committed.contains(&commit[i])
-                    || done.contains(&id[i])
-                    || vis.is_retracted(&id[i])
-                {
-                    continue;
-                }
-                let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
-                todo.entry(id[i].clone()).or_insert_with(|| Episode {
-                    episode_id: id[i].clone(),
-                    source: source[i].clone(),
-                    occurred_at: at[i].unwrap_or_default(),
-                    acl,
-                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
-                    index_text: true,
-                    body: vec![],
-                    recorded_at: None,
-                    document: docs[i].clone(),
-                });
-            }
-        }
-        let mut todo: Vec<Episode> = todo.into_values().filter(|e| keep(e)).collect();
+        let (heads, snap) = self.episode_heads(scope, branch).await?;
+        let mut todo: Vec<Episode> = heads
+            .into_iter()
+            .filter(|e| !done.contains(&e.episode_id) && keep(e))
+            .collect();
         todo.sort_by_key(|e| e.occurred_at);
         if newest_first {
             todo.reverse();
@@ -2344,6 +2314,66 @@ impl Store {
         }
         unreadable.sort();
         Ok((read, unreadable))
+    }
+
+    /// Every committed, unretracted episode of the scope on `branch`, once each, without its body; and the
+    /// episodes table it was read from (for the bodies).
+    async fn episode_heads(&self, scope: &Scope, branch: &str) -> Result<(Vec<Episode>, Snapshot)> {
+        let ns = scope.namespace();
+        let vis = self.visibility(scope, branch).await?;
+        let snap = self.rows(&ns, EPISODES).await?;
+        let mut todo: BTreeMap<String, Episode> = BTreeMap::new();
+        for b in snap.rows.iter() {
+            let (commit, id, source) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            let at = timestamps(b, "occurred_at");
+            let about = optional_strings(b, "about");
+            let docs = optional_strings(b, "document");
+            for i in 0..b.num_rows() {
+                if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
+                    continue;
+                }
+                let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
+                todo.entry(id[i].clone()).or_insert_with(|| Episode {
+                    episode_id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: at[i].unwrap_or_default(),
+                    acl,
+                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                    index_text: true,
+                    body: vec![],
+                    recorded_at: None,
+                    document: docs[i].clone(),
+                });
+            }
+        }
+        Ok((todo.into_values().collect(), snap))
+    }
+
+    /// How far `extractor` has read the episodes `keep` takes on `branch`: how many it has read, and how many
+    /// are still to read. Counted from the episodes' heads alone, no body is read.
+    pub async fn extraction_progress_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+    ) -> Result<(usize, usize)> {
+        let done = self.extracted_on(scope, branch, extractor).await?;
+        let (heads, _) = self.episode_heads(scope, branch).await?;
+        Ok(heads
+            .iter()
+            .filter(|e| keep(e))
+            .fold((0, 0), |(read, left), e| {
+                if done.contains(&e.episode_id) {
+                    (read + 1, left)
+                } else {
+                    (read, left + 1)
+                }
+            }))
     }
 
     #[allow(clippy::too_many_arguments)]

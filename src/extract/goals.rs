@@ -94,6 +94,18 @@ pub async fn extracting_on(store: &Store, scope: &Scope, branch: &str) -> Result
     Ok(all.into_iter().filter(|g| g.goal.extracts()).collect())
 }
 
+/// How far a goal's extraction has got on main: of the episodes it reads (its sources, of an episode type),
+/// how many it has read and how many are still to read. Episodes its extraction tried and gave up on count as
+/// read. Counted without reading any episode's body.
+pub async fn progress(store: &Store, scope: &Scope, g: &Stored) -> Result<(usize, usize)> {
+    let sources = &g.goal.sources;
+    let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
+        &|e| sources.matches(e) && super::typed(scope, e);
+    store
+        .extraction_progress_on(scope, MAIN, &key(&g.goal.id), keep)
+        .await
+}
+
 /// Whether one of `goals` (those that extract) reads this episode: then the goal path owns it and goal-blind
 /// extraction leaves it. A goal that doesn't extract claims nothing, so goal-blind extraction reads its
 /// sources as if no goal did.

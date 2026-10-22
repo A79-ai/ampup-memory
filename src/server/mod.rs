@@ -4487,20 +4487,12 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let all = req_query.split('&').any(|p| p == "status=all");
-        return Ok(match crate::goal::list(&session, &store, &who, all).await {
-            Ok(goals) => reply(
-                StatusCode::OK,
-                json!({"scope": scope.to_string(),
-                       "goals": goals.iter().map(crate::goal::shown).collect::<Vec<_>>()}),
-            ),
-            Err(e) => {
-                eprintln!("goals failed: {e:#}");
-                reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "goals failed"}),
-                )
-            }
-        });
+        // `progress=1`: each goal that extracts also says how far it has read its sources on main.
+        let progress = req_query.split('&').any(|p| p == "progress=1");
+        // Boxed: the handler's own future is large, and this one loops over the goals.
+        let (code, body) =
+            Box::pin(goals_reply(&session, &store, &who, &scope, all, progress)).await;
+        return Ok(reply(code, body));
     }
     if browse {
         let who = who.expect("public port");
@@ -5793,6 +5785,43 @@ fn stopped_why(state: &State, what: &str) -> Option<String> {
             _ => "Asking",
         })
     })
+}
+
+/// `GET /goals`: the scope's goals as `crate::goal::shown` shows them; with `progress`, each goal that extracts
+/// also says how far it has read its sources on main.
+async fn goals_reply(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    scope: &Scope,
+    all: bool,
+    progress: bool,
+) -> (StatusCode, Value) {
+    let goals = match crate::goal::list(session, store, who, all).await {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("goals failed: {e:#}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "goals failed"}),
+            );
+        }
+    };
+    let mut shown = Vec::with_capacity(goals.len());
+    for g in &goals {
+        let mut v = crate::goal::shown(g);
+        if progress && v["extracting"] == true {
+            match crate::extract::goals::progress(store, scope, g).await {
+                Ok((read, pending)) => v["progress"] = json!({"read": read, "pending": pending}),
+                Err(e) => eprintln!("goal {} progress failed: {e:#}", g.goal.id),
+            }
+        }
+        shown.push(v);
+    }
+    (
+        StatusCode::OK,
+        json!({"scope": scope.to_string(), "goals": shown}),
+    )
 }
 
 /// What the alert rules read (`crate::alerts`): this server's request metrics, the disks under `dirs`,
