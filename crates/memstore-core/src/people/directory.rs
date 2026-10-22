@@ -635,6 +635,11 @@ pub struct Settings {
     /// rewarded (`crate::advice_loop`): model calls over every recorder's traces, so an admin opts in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice: Option<bool>,
+    /// Whether advice serves a situation's note with the procedures linked to it (`crate::advice`), as it did
+    /// before notes were served alone. Off unless set true: on ORCA-bench the note alone scored 55% where the
+    /// note with its procedures scored 42%.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_procedures: Option<bool>,
     /// Whether the engine reads every episode of the scope no goal extracts for facts, goal-blind
     /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no goal
     /// set up. A model call per episode, so an admin opts in; `MEMSTORE_EXTRACT_GOAL_BLIND=1` turns it on
@@ -658,6 +663,7 @@ impl Settings {
     pub fn is_empty(&self) -> bool {
         self.compile.is_none()
             && self.advice.is_none()
+            && self.advice_procedures.is_none()
             && self.extract.is_none()
             && !self.sets_models()
     }
@@ -672,6 +678,9 @@ impl Settings {
         }
         if other.advice.is_some() {
             self.advice = other.advice;
+        }
+        if other.advice_procedures.is_some() {
+            self.advice_procedures = other.advice_procedures;
         }
         if other.extract.is_some() {
             self.extract = other.extract;
@@ -1439,6 +1448,13 @@ impl Directory {
         self.setting(scope, |s| s.advice, false)
     }
 
+    /// Whether advice in `scope` serves a situation's note with its linked procedures (`crate::advice`): its
+    /// team's `advice_procedures` setting, else its org's; off (the note alone) where neither sets it, and in a
+    /// scope the directory doesn't hold.
+    pub fn advises_procedures(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.advice_procedures, false)
+    }
+
     /// The model `scope` runs a job on (`pick`: [`Settings::extract_model`], `compile_model` or `aip_model`):
     /// its team's, else its org's; none (the server's own) where neither names one, or in a scope the
     /// directory doesn't hold.
@@ -1834,6 +1850,7 @@ impl Change {
                 settings.sets_models()
                     && settings.compile.is_none()
                     && settings.advice.is_none()
+                    && settings.advice_procedures.is_none()
                     && settings.extract.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
@@ -2273,7 +2290,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false, \"advice_procedures\": true|false, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             // A model spends the platform's model budget: the operator's to choose, never an org admin's.

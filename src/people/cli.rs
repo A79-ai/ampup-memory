@@ -204,7 +204,8 @@ pub enum OrgCmd {
         clear: bool,
     },
     /// Show the org's settings, or set them (the org's, or with --team one team's): whether it compiles goals,
-    /// learns advice and extracts goal-blind (org admins), and the models it runs on, on the server's backends
+    /// learns advice, serves a note with its procedures and extracts goal-blind (org admins), and the models it
+    /// runs on, on the server's backends
     /// (the operator only, as a model spends the platform's budget; "" puts one back to the server's)
     Settings {
         org: String,
@@ -216,6 +217,9 @@ pub enum OrgCmd {
         /// Learn advice from rewarded runs on its own (default false)
         #[arg(long)]
         advice: Option<bool>,
+        /// Serve a situation's learned note with its linked procedures (default false: the note alone)
+        #[arg(long)]
+        advice_procedures: Option<bool>,
         /// Extract episodes no goal reads, goal-blind (default false)
         #[arg(long)]
         extract: Option<bool>,
@@ -948,6 +952,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             team,
             compile,
             advice,
+            advice_procedures,
             extract,
             extract_model,
             compile_model,
@@ -956,6 +961,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             let settings = directory::Settings {
                 compile: *compile,
                 advice: *advice,
+                advice_procedures: *advice_procedures,
                 extract: *extract,
                 extract_model: extract_model.clone(),
                 compile_model: compile_model.clone(),

@@ -33,6 +33,7 @@ mod installations;
 mod isolation;
 mod key_sources;
 mod latency;
+mod learned_skills;
 mod load;
 mod local_serve;
 mod memstore_setup;

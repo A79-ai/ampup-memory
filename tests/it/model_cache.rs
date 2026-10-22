@@ -53,7 +53,12 @@ fn model() -> Arc<Mutex<Model>> {
 
 /// `memstore <args>` for a `--local` store, every model the fake on `port`, `HOME` (where builds keep the cache)
 /// `home`, and `env` set: its stdout, after it succeeded.
-async fn memstore(args: &[&str], home: &Path, port: u16, env: &[(&str, &str)]) -> String {
+pub(crate) async fn memstore(
+    args: &[&str],
+    home: &Path,
+    port: u16,
+    env: &[(&str, &str)],
+) -> String {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
     c.args(args)
@@ -216,7 +221,18 @@ async fn a_memory_built_again_from_the_same_inputs_pays_for_no_model_call() {
         second.runs, first.runs,
         "runs loaded in a batch get ids made from what they are"
     );
-    assert_eq!(second.advice["learned"], first.advice["learned"]);
+    // The same notes, each saying what it cost: paid for the first time, nothing from the cache.
+    let (mut one, mut two) = (
+        first.advice["learned"].clone(),
+        second.advice["learned"].clone(),
+    );
+    for (learned, tokens) in [(&mut one, 1000), (&mut two, 0)] {
+        for w in learned["written"].as_array_mut().unwrap() {
+            assert_eq!(w["tokens"]["in"], tokens, "{w}");
+            w.as_object_mut().unwrap().remove("tokens");
+        }
+    }
+    assert_eq!(two, one);
 
     // With the cache off, the same build pays again.
     build(

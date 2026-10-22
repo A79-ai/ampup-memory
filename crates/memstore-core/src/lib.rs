@@ -1224,6 +1224,25 @@ impl Session {
         self.vis.documents_under(prefix, who, at)
     }
 
+    /// Which version of document `key` [`Session::document`] gives `who` at `at`: its number, counting from 1 the
+    /// versions they may read up to it, and when it occurred. Read without any body.
+    pub fn version_number(
+        &self,
+        who: &Principal,
+        key: &str,
+        at: Option<i64>,
+    ) -> Option<(usize, i64)> {
+        let mut seen = self
+            .vis
+            .documents
+            .versions
+            .get(key)?
+            .iter()
+            .filter(|(t, id)| at.is_none_or(|at| *t <= at) && self.vis.can_see_episode(id, who));
+        let (t, _) = seen.next()?;
+        Some((seen.count() + 1, *t))
+    }
+
     /// The episode of each document's newest version under `prefix`, whoever may read it, for the first `limit`
     /// keys in order: for the engine's own work.
     pub fn newest_versions_under(&self, prefix: &str, limit: usize) -> HashSet<String> {

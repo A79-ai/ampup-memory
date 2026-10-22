@@ -4355,6 +4355,14 @@ async fn handle(
                 }
             },
         };
+        // `procedures: true` serves a note with its linked procedures, false the note alone; the scope's
+        // `advice_procedures` setting otherwise.
+        let Ok(procedures) = advice_procedures(&args) else {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "procedures is true or false"}),
+            ));
+        };
         if let Some(id) = args["session_id"]
             .as_str()
             .map(str::trim)
@@ -4382,7 +4390,7 @@ async fn handle(
                     id,
                     &question,
                     conversation,
-                    (format, max_chars),
+                    (format, max_chars, procedures),
                 )
                 .await
                 {
@@ -4396,7 +4404,16 @@ async fn handle(
             );
         }
         return Ok(
-            match advice(&session, &store, &who, &question, (format, max_chars), None).await {
+            match advice(
+                &session,
+                &store,
+                &who,
+                &question,
+                (format, max_chars, procedures),
+                None,
+            )
+            .await
+            {
                 Ok(found) => reply(StatusCode::OK, crate::advice::served(found)),
                 Err(e) => match e.downcast_ref::<ToolError>() {
                     Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
@@ -6390,13 +6407,18 @@ async fn mcp(
                     .unwrap()
                     .push(remember_tool(writes, scope));
             }
-            // Skills compiled for a goal (`crate::compile`), and their AIP graphs.
+            // Skills compiled for a goal (`crate::compile`), and their AIP graphs, and those learned from runs
+            // (`crate::advice`: a note is `advice/<category>/<situation>`).
             if may_read
                 && listed.offers("skills")
-                && session
+                && (session
                     .documents(who, crate::goal::PREFIX, None)
                     .iter()
                     .any(|k| k.contains("/skills/"))
+                    || session
+                        .documents(who, crate::advice::PREFIX, None)
+                        .iter()
+                        .any(|k| k[crate::advice::PREFIX.len()..].contains('/')))
             {
                 tools.as_array_mut().unwrap().push(skills_tool());
             }
@@ -6671,8 +6693,12 @@ async fn mcp(
                         .map(str::trim)
                         .filter(|i| !i.is_empty());
                     let conversation = args["conversation_so_far"].as_str();
+                    // A harness may ask for a note's procedures too, or not (not offered to agents).
+                    let procedures = advice_procedures(args);
                     if question.is_empty() {
                         Err(ToolError("question is required".into()).into())
+                    } else if procedures.is_err() {
+                        Err(ToolError("procedures is true or false".into()).into())
                     } else if let Some(id) = id {
                         if writes == Writes::Scope {
                             session_advice(
@@ -6686,6 +6712,7 @@ async fn mcp(
                                 (
                                     crate::advice::Format::from_env(),
                                     args["max_chars"].as_u64().map(|n| n.max(500) as usize),
+                                    procedures.unwrap_or_default(),
                                 ),
                             )
                             .await
@@ -6697,7 +6724,10 @@ async fn mcp(
                     } else if writes == Writes::Scope && (via.person || state.fixed()) {
                         // No session yet: this call opens one, so an agent that skipped start_session is
                         // still followed to its end.
-                        let opening = json!({"harness": "mcp", "context": question});
+                        let mut opening = json!({"harness": "mcp", "context": question});
+                        if let Ok(Some(p)) = procedures {
+                            opening["procedures"] = json!(p);
+                        }
                         start_session(state, session, &store, who, via, &opening)
                             .await
                             .map(|(l, served)| {
@@ -6710,10 +6740,20 @@ async fn mcp(
                             })
                             .map_err(runs_error)
                     } else {
-                        advice(session, &store, who, question, (crate::advice::Format::from_env(), None), None)
+                        let asked = (
+                            crate::advice::Format::from_env(),
+                            None,
+                            procedures.unwrap_or_default(),
+                        );
+                        advice(session, &store, who, question, asked, None)
                             .await
                             .map(|found| match found {
-                                Some(a) => format!("Situation: `{}`\n\n{}", a.key, a.text),
+                                Some(a) => format!(
+                                    "Situation: `{}`\n{}\n\n{}",
+                                    a.key,
+                                    crate::advice::named(&a.skills),
+                                    a.text
+                                ),
                                 None => "No advice for this kind of question.".into(),
                             })
                     }
@@ -7056,22 +7096,25 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     json!(tools)
 }
 
-/// The `skills` tool, offered when a goal has compiled skills.
+/// The `skills` tool, offered when a goal has compiled skills or a note was learned from runs.
 fn skills_tool() -> Value {
     json!({
         "name": "skills",
-        "description": "Skills compiled for this memory's goals from its sources: what to do in a situation the \
-            goal meets, as numbered steps with the exact tools, values and checks, and an AIP step graph for each. \
-            With no arguments: each goal's routing index (when to use each skill). With goal and skill: that skill \
-            in full, with its AIP graph.",
+        "description": "Skills this memory has: those learned from this organization's past runs (what got the \
+            right outcome in a kind of task, and the pitfalls of the runs that didn't), and those compiled for its \
+            goals from its sources (numbered steps with the exact tools, values and checks, and an AIP step graph \
+            for each). With no arguments: the learned skills, each with when it applies, then each goal's routing \
+            index. With skill alone: that learned skill in full. With goal and skill: that compiled skill in full, \
+            with its AIP graph.",
         "inputSchema": {"type": "object", "properties": {
-            "goal": {"type": "string", "description": "A goal id"},
-            "skill": {"type": "string", "description": "A skill's slug, from the index"},
+            "goal": {"type": "string", "description": "A goal id, for a compiled skill"},
+            "skill": {"type": "string", "description": "A learned skill's key, or with goal a compiled skill's slug, from the list"},
         }},
     })
 }
 
-/// The `skills` tool: the routing indexes the caller may read, or one skill with its AIP graph.
+/// The `skills` tool: the learned skills and the routing indexes the caller may read, or one skill (a learned one
+/// with where it came from, or a compiled one with its AIP graph).
 async fn skills_text(
     session: &Session,
     store: &Store,
@@ -7079,7 +7122,20 @@ async fn skills_text(
     args: &Value,
 ) -> Result<String> {
     let goal = args["goal"].as_str().filter(|g| !g.is_empty());
-    if let (Some(g), Some(slug)) = (goal, args["skill"].as_str().filter(|s| !s.is_empty())) {
+    let skill = args["skill"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (None, Some(k)) = (goal, skill) {
+        let Some((s, note)) = crate::advice::learned_one(session, store, who, k).await? else {
+            return Err(ToolError(format!(
+                "no skill {k} learned from runs that you may read (a compiled skill is named with its goal)"
+            ))
+            .into());
+        };
+        return Ok(format!("{}\n\n{}", s.line(), note.trim()));
+    }
+    if let (Some(g), Some(slug)) = (goal, skill) {
         let skill = session
             .document(
                 store,
@@ -7106,6 +7162,28 @@ async fn skills_text(
         return Ok(format!("{text}\n## AIP step graph\n\n{graph}"));
     }
     let mut out = vec![];
+    // The skills learned from runs, unless the caller asked for one goal's.
+    if goal.is_none() {
+        let learned = crate::advice::learned(session, store, who).await?;
+        if !learned.is_empty() {
+            let lines: Vec<String> = learned
+                .iter()
+                .map(|(s, when)| {
+                    format!(
+                        "- `{}`: {when} (version {}, {})",
+                        s.key,
+                        s.version,
+                        s.provenance()
+                    )
+                })
+                .collect();
+            out.push(format!(
+                "# Skills learned from runs\n\nOne line per kind of task this memory learned from past runs, by its \
+                 key (pass it as skill to read it), with when it applies.\n\n{}\n",
+                lines.join("\n")
+            ));
+        }
+    }
     for key in session.documents(who, crate::goal::PREFIX, None) {
         let in_goal = goal.is_none_or(|g| key.starts_with(&format!("{}{g}/", crate::goal::PREFIX)));
         if in_goal
@@ -7116,7 +7194,7 @@ async fn skills_text(
         }
     }
     Ok(if out.is_empty() {
-        "no skills compiled yet".into()
+        "no skills learned or compiled yet".into()
     } else {
         out.join("\n")
     })
@@ -7203,28 +7281,53 @@ async fn doctor_report(
     }))
 }
 
+/// How a caller asks for advice: its format, a cap on its length, and whether a note comes with its linked
+/// procedures (none: as the scope's `advice_procedures` setting says).
+type Asked = (crate::advice::Format, Option<usize>, Option<bool>);
+
+/// A call's `procedures` (`POST /advice`, `get_advice`, `start_session`): none when it doesn't say, an error when
+/// it isn't a boolean.
+fn advice_procedures(args: &Value) -> Result<Option<bool>, ()> {
+    match &args["procedures"] {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(*b)),
+        _ => Err(()),
+    }
+}
+
 /// The advice for `question` (`crate::advice::get`), routed by the extraction model, for a session in `arm` (none:
-/// a caller outside sessions), with the notes it may be served (`crate::sessions::notes_for`).
+/// a caller outside sessions), with the notes it may be served (`crate::sessions::notes_for`). A note comes alone
+/// unless the call or the scope's admins (`set_settings {advice_procedures: true}`) ask for its procedures too.
 async fn advice(
     session: &Session,
     store: &Store,
     who: &Principal,
     question: &str,
-    (format, max_chars): (crate::advice::Format, Option<usize>),
+    (format, max_chars, procedures): Asked,
     arm: Option<&str>,
 ) -> Result<Option<crate::advice::Advised>> {
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
     };
     let notes = crate::sessions::notes_for(store, session.scope(), arm).await?;
+    let procedures = match procedures {
+        Some(p) => p,
+        None => crate::people::directory::Directory::load(store)
+            .await
+            .is_ok_and(|d| d.advises_procedures(session.scope())),
+    };
+    let serving = crate::advice::Serving {
+        format,
+        max_chars,
+        procedures,
+    };
     crate::advice::get(
         session,
         store,
         who,
         &router,
         question,
-        format,
-        max_chars,
+        serving,
         notes.as_ref(),
     )
     .await
@@ -7235,11 +7338,11 @@ fn advice_tool() -> Value {
     json!({
         "name": "get_advice",
         "description": "Where every task starts. Call it once, before you start, with the task (and any policy or \
-            instructions that came with it). It returns the procedure compiled from the organization's documents \
-            for this kind of task, and the lessons learned from past runs: the steps that got the right outcome \
-            and the pitfalls of the runs that didn't. Follow it unless the data contradicts it. It may say it has \
-            none: then carry on as usual. Its reply starts with `Situation: <key>`; when you finish, pass that key \
-            as `advice` to record_run.",
+            instructions that came with it). It returns the skill the organization has for this kind of task: the \
+            lessons learned from its past runs (the steps that got the right outcome and the pitfalls of the runs \
+            that didn't), or, until runs teach one, the procedure compiled from its documents. Follow it unless the \
+            data contradicts it. It may say it has none: then carry on as usual. Its reply starts with \
+            `Situation: <key>` and names the skill; when you finish, pass that key as `advice` to record_run.",
         "inputSchema": {"type": "object", "required": ["question"], "properties": {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
             "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
@@ -7350,13 +7453,14 @@ async fn start_session(
         None
     } else {
         let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
+        let procedures = advice_procedures(args).unwrap_or_default();
         let arm = l.session.as_ref().map(|s| s.arm.as_str());
         match advice(
             session,
             store,
             who,
             context,
-            (crate::advice::Format::from_env(), max_chars),
+            (crate::advice::Format::from_env(), max_chars, procedures),
             arm,
         )
         .await
@@ -7380,7 +7484,7 @@ async fn session_advice(
     id: &str,
     question: &str,
     conversation: Option<&str>,
-    (format, max_chars): (crate::advice::Format, Option<usize>),
+    asked: Asked,
 ) -> Result<crate::sessions::Served> {
     if !via.may_write() {
         return Err(
@@ -7389,7 +7493,7 @@ async fn session_advice(
     }
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
     let arm = l.session.as_ref().map(|s| s.arm.as_str());
-    let found = advice(session, store, who, question, (format, max_chars), arm).await?;
+    let found = advice(session, store, who, question, asked, arm).await?;
     let signed = provenance(who, "");
     crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
 }
@@ -7426,8 +7530,20 @@ fn served_text(served: &crate::sessions::Served) -> String {
             situation,
             note,
             evidence,
-        } => format!("Situation: `{situation}`\n\n{note}\n\n{}", evidence.line()),
-        Served::Procedures { situation, text } => format!("Situation: `{situation}`\n\n{text}"),
+            skills,
+        } => format!(
+            "Situation: `{situation}`\n{}\n\n{note}\n\n{}",
+            crate::advice::named(skills),
+            evidence.line()
+        ),
+        Served::Procedures {
+            situation,
+            text,
+            skills,
+        } => format!(
+            "Situation: `{situation}`\n{}\n\n{text}",
+            crate::advice::named(skills)
+        ),
         Served::Again { .. } | Served::Withheld | Served::None => NO_NEW_ADVICE.into(),
     }
 }
@@ -7443,8 +7559,15 @@ fn served_json(served: &crate::sessions::Served) -> Value {
             situation,
             note,
             evidence,
-        } => json!({"situation": situation, "advice": note, "evidence": evidence}),
-        Served::Procedures { situation, text } => json!({"situation": situation, "advice": text}),
+            skills,
+        } => {
+            json!({"situation": situation, "advice": note, "evidence": evidence, "skills": skills})
+        }
+        Served::Procedures {
+            situation,
+            text,
+            skills,
+        } => json!({"situation": situation, "advice": text, "skills": skills}),
         Served::Again { .. } | Served::Withheld | Served::None => {
             json!({"situation": null, "advice": null})
         }

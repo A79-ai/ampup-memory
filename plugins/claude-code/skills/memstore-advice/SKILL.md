@@ -22,8 +22,10 @@ session and will end it. Use the `session_id` it gives, skip step 1, and leave s
    client (`claude-ai`, `chatgpt`, `copilot`). Keep the `session_id` it returns for the whole conversation.
 2. **Follow the advice.** If it returns advice, follow its steps and avoid its pitfalls, unless the data or the
    user says otherwise. When you deviate, say why in your answer. If it returns none, carry on as usual. Its
-   evidence line says how often it has helped before. Advice with no evidence yet is a candidate, so check
-   its steps against the data before relying on them.
+   `Skill:` line names the skill it served: learned from past runs (how many, right and wrong) or compiled from
+   the org's documents. Its evidence line says how often it has helped before. Advice with no evidence yet is a
+   candidate, so check its steps against the data before relying on them. The memstore `skills` tool, where it
+   is offered, lists every skill the memory has learned.
 3. **New task, new advice.** When the user moves to a different kind of task, call `get_advice` with the
    `session_id`, the new task as `question`, and a few lines of `conversation_so_far`. Don't call it again
    for the same task. It tells you when the advice was given earlier in the session.

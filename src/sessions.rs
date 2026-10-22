@@ -181,15 +181,21 @@ pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Re
 
 /// What a session's advice step shows the agent.
 pub enum Served {
-    /// A note, served for the first time in the session, with its evidence so far.
+    /// A note, served for the first time in the session, with its evidence so far, and the skills it serves
+    /// (`crate::advice::Skill`).
     Note {
         situation: String,
         note: String,
         evidence: Tally,
+        skills: Vec<crate::advice::Skill>,
     },
-    /// A situation's procedures without its note, which isn't ratified yet: not recorded, as the judge
-    /// judges notes.
-    Procedures { situation: String, text: String },
+    /// Procedures without a note: a situation's that has none (or none ratified yet), or a skill's no situation
+    /// links. Not recorded, as the judge judges notes.
+    Procedures {
+        situation: String,
+        text: String,
+        skills: Vec<crate::advice::Skill>,
+    },
     /// A note the session was served before.
     Again { situation: String },
     /// Withheld: the session is in the holdout arm.
@@ -246,10 +252,14 @@ pub async fn advise(
         Some(a) if !a.note => Served::Procedures {
             situation: a.key,
             text: a.text,
+            skills: a.skills,
         },
         Some(a) if s.served.contains(&a.key) => Served::Again { situation: a.key },
         Some(crate::advice::Advised {
-            key: k, text: note, ..
+            key: k,
+            text: note,
+            skills,
+            ..
         }) => {
             s.served.push(k.clone());
             changed = true;
@@ -258,6 +268,7 @@ pub async fn advise(
                 situation: k,
                 note,
                 evidence,
+                skills,
             }
         }
     };

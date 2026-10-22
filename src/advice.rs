@@ -28,8 +28,32 @@
 //! [`get`] serves them (MCP `get_advice`, `POST /advice`). The routing model reads one line per kind of task the
 //! caller may be advised on: each situation with a note or linked procedures, and each AIP skill no such situation
 //! links (so a scope with skills and no runs yet is served its procedures). It names one, or none, and the answer
-//! is that situation's note with its procedures, or that skill's procedure, in one text ([`Format`]: notes, or a
-//! checklist to work through).
+//! is one text ([`Format`]: notes, or a checklist to work through):
+//! - a situation with a note: **the note alone**. Its linked procedures come with it only where the scope's
+//!   admins set `advice_procedures` (`set_settings`), or the call asks (`procedures: true`), as every answer did
+//!   before. The note is still written with its procedures in the advisor's view (step 3), as the notes below were.
+//! - a situation with no note (or none the caller may be served yet): its linked procedures;
+//! - a skill no situation links: its procedure.
+//!
+//! Why the note alone. On ORCA-bench's mini (132 tasks, Claude Haiku 5.5 as the agent, the notes learned from its
+//! own practice runs on 2 day folds, session `2026-10-21-mini-orca-passages-split`), by what `get_advice` served:
+//!
+//! | served                                   | neutral goal | task goal |
+//! |------------------------------------------|--------------|-----------|
+//! | nothing                                  | 12.9%        | 12.9%     |
+//! | the note and its linked procedures       | 41.7%        | 34.8%     |
+//! | the note alone                           | 55.3%        | 50.0%     |
+//! | the linked procedures alone              | 11.4%        | 9.1%      |
+//! | compiled procedures, routed with no runs | 11.4%        | 8.3%      |
+//!
+//! What the memory learns from graded runs carries the whole gain; the procedures compiled from documents add
+//! nothing alone, and appended to a note they cost 13 to 15 points. On SWE-ContextBench Lite the notes alone
+//! score about the same as the whole answer (`2026-10-21-swe-split`).
+//!
+//! **Skills.** A note is a skill learned from runs, as a compiled procedure is one compiled from documents: the
+//! answer names each skill it serves ([`Skill`]: its key, where it came from, with how many runs right and wrong
+//! or the goal, and its version), and the MCP tool `skills` lists the learned ones beside the goals' (by the
+//! note's *When*, [`learned`]).
 //!
 //! **Audience.** A run's trace is its recorder's alone, but advice is for many: [`learn`] reads every rewarded
 //! run in the scope and writes the advice for the audience it is given (the whole scope, `*`, by default), and
@@ -254,6 +278,8 @@ struct Run {
 #[derive(Clone)]
 struct SkillRef {
     goal: String,
+    /// The active version of its goal.
+    goal_version: u32,
     slug: String,
     when: String,
 }
@@ -280,12 +306,123 @@ pub struct Learned {
     pub linked: usize,
     /// Notes written or rewritten.
     pub notes: usize,
+    /// Which notes those were, by key, and what each cost. A note not here was left as it was, unread by the
+    /// model: its runs didn't change, or not yet enough (`waiting`).
+    pub written: Vec<Wrote>,
     /// Situations without enough wrong runs for a note.
     pub too_few: usize,
     /// Notes whose runs changed, but not yet enough to rewrite them (`MEMSTORE_ADVICE_NOTE_MIN_NEW`).
     pub waiting: usize,
     /// Notes the advisor model refused or answered without the sections.
     pub dropped: usize,
+}
+
+/// A note a [`learn`] wrote, and what it cost.
+#[derive(Debug, Default, Serialize)]
+pub struct Wrote {
+    /// Its situation's key, `<category>/<situation>`.
+    pub key: String,
+    /// Whether its situation had no note before (else this one replaced its last).
+    pub new: bool,
+    /// Its situation's runs, right and wrong, when it was written.
+    pub runs: usize,
+    pub right: usize,
+    pub wrong: usize,
+    /// The tokens its model call paid for, as the API counted them (retries included); none when the model-call
+    /// cache answered it.
+    pub tokens: Tokens,
+}
+
+/// Input and output tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Tokens {
+    #[serde(rename = "in")]
+    pub input: u64,
+    #[serde(rename = "out")]
+    pub output: u64,
+}
+
+/// A skill an answer serves ([`get`]): a situation's note, learned from the scope's runs, or a goal's procedure,
+/// compiled from the documents its sources select.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Skill {
+    /// A situation's key (`<category>/<situation>`), as the answer's `situation` names it, or a compiled skill's
+    /// (`skill:<goal>/<slug>`).
+    pub key: String,
+    #[serde(flatten)]
+    pub origin: Origin,
+    /// Which version of its document: 1 for the first, counting the versions the caller may read.
+    pub version: usize,
+    /// When that version was written (RFC 3339).
+    pub written_at: String,
+}
+
+/// Where a [`Skill`] came from: `"from": "runs"` or `"from": "documents"`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "from", rename_all = "lowercase")]
+pub enum Origin {
+    /// Learned from runs: its situation's runs when the note was written, right and wrong (unknown for a note
+    /// written before memstore kept them).
+    Runs {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        runs: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        right: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wrong: Option<usize>,
+    },
+    /// Compiled from documents, for a goal: its id, and its active version.
+    Documents { goal: String, goal_version: u32 },
+}
+
+impl Skill {
+    /// The skill as one line of an answer's text.
+    pub fn line(&self) -> String {
+        format!(
+            "Skill: `{}` (version {}), {}.",
+            self.key,
+            self.version,
+            self.provenance()
+        )
+    }
+
+    /// Where it came from, in words.
+    pub fn provenance(&self) -> String {
+        match &self.origin {
+            Origin::Runs {
+                runs: Some(n),
+                right: Some(r),
+                wrong: Some(w),
+            } => format!(
+                "learned from {n} run{} of this kind of task ({r} right, {w} wrong)",
+                if *n == 1 { "" } else { "s" }
+            ),
+            Origin::Runs { .. } => "learned from runs of this kind of task".to_string(),
+            Origin::Documents { goal, goal_version } => {
+                format!("compiled from the documents of goal `{goal}` (version {goal_version})")
+            }
+        }
+    }
+}
+
+/// The skills an answer served, one line each.
+pub fn named(skills: &[Skill]) -> String {
+    skills
+        .iter()
+        .map(Skill::line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How [`get`] serves an answer: its format, a length to fit it to, and whether a note comes with its linked
+/// procedures.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Serving {
+    pub format: Format,
+    /// The longest text served, in characters ([`fit`]).
+    pub max_chars: Option<usize>,
+    /// A note with its linked procedures, as advice was served before (`advice_procedures`); else the note alone.
+    pub procedures: bool,
 }
 
 /// How an answer is written: the note and procedures as they are, or as a checklist the agent works through.
@@ -486,11 +623,11 @@ async fn goals_text(session: &Session, store: &Store, who: &Principal) -> Result
 /// (`- `slug`: when (`aip key`)`, as `crate::compile` writes them). A goal set to `"compile": false` has its
 /// skills kept but neither served nor linked, until it compiles again.
 async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec<SkillRef>> {
-    let active: BTreeSet<String> = crate::goal::list(session, store, who, false)
+    let active: BTreeMap<String, u32> = crate::goal::list(session, store, who, false)
         .await?
         .into_iter()
         .filter(|g| g.goal.compile != Some(false))
-        .map(|g| g.goal.id)
+        .map(|g| (g.goal.id, g.version))
         .collect();
     let mut out = vec![];
     let mut seen = BTreeSet::new();
@@ -501,7 +638,10 @@ async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec
         else {
             continue;
         };
-        if !rest.starts_with("skills/index") || !active.contains(goal) {
+        let Some(&goal_version) = active.get(goal) else {
+            continue;
+        };
+        if !rest.starts_with("skills/index") {
             continue;
         }
         let Some((_, _, body)) = session.document(store, who, &k, None).await? else {
@@ -516,6 +656,7 @@ async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec
             if seen.insert((goal.to_string(), slug.to_string())) {
                 out.push(SkillRef {
                     goal: goal.into(),
+                    goal_version,
                     slug: slug.into(),
                     when: when.into(),
                 });
@@ -964,29 +1105,42 @@ pub async fn learn(
         ));
     }
     // The futures are made here, not in a stream's closure: a closure over borrowed runs would keep the
-    // server's spawned learning from being `Send`.
+    // server's spawned learning from being `Send`. Each counts its own call's tokens, apart from the others'.
     let mut calls = vec![];
     for (k, h, w, c, s, when, procedures, rs) in jobs {
         let goals = &goals;
         calls.push(async move {
-            let n = note(cx, &c, &s, &when, goals, &procedures, &rs).await;
-            (k, h, w, n)
+            let (n, (input, output)) = crate::extract::CALL_TOKENS
+                .scope(std::cell::Cell::new((0, 0)), async {
+                    let n = note(cx, &c, &s, &when, goals, &procedures, &rs).await;
+                    (n, crate::extract::CALL_TOKENS.with(|t| t.get()))
+                })
+                .await;
+            (k, h, w, n, Tokens { input, output })
         });
     }
-    let written: Vec<(String, String, Written, Result<Option<String>>)> =
-        futures::stream::iter(calls)
-            .buffer_unordered(cx.parallel(PARALLEL))
-            .collect()
-            .await;
+    let mut written: Vec<_> = futures::stream::iter(calls)
+        .buffer_unordered(cx.parallel(PARALLEL))
+        .collect()
+        .await;
+    written.sort_by(|a, b| a.0.cmp(&b.0));
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     let mut docs = vec![];
-    for (k, h, w, n) in written {
+    for (k, h, w, n, tokens) in written {
         match n {
             Ok(Some(text)) => {
                 docs.push(
                     Episode::sourced(SOURCE, text.as_bytes(), &entries)
                         .version_of(&format!("{PREFIX}{k}")),
                 );
+                done.written.push(Wrote {
+                    key: k.clone(),
+                    new: !map.notes.contains_key(&k),
+                    runs: w.runs,
+                    right: w.runs - w.wrong,
+                    wrong: w.wrong,
+                    tokens,
+                });
                 map.written.insert(k.clone(), w);
                 map.notes.insert(k, h);
                 done.notes += 1;
@@ -1032,26 +1186,35 @@ pub struct Advised {
     pub text: String,
     /// Whether the text holds the situation's note (else only its procedures).
     pub note: bool,
+    /// The skills the text holds, in its order: the note's, then each procedure served in full.
+    pub skills: Vec<Skill>,
 }
 
 /// The advice for `question`, if one kind of task the caller may be advised on fits; the routing model `router`
 /// picks it. `notes` names the situations whose notes may be served (`None`: every one): a situation whose note
-/// may not is offered for its procedures alone, if it links any. With `max_chars`, the text is fitted to that
-/// length (see [`fit`]).
-#[allow(clippy::too_many_arguments)]
+/// may not is offered for its procedures alone, if it links any. A note is served alone unless `serving` asks
+/// for its procedures too; with `max_chars`, the text is fitted to that length (see [`fit`]).
 pub async fn get(
     session: &Session,
     store: &Store,
     who: &Principal,
     router: &Extractor,
     question: &str,
-    format: Format,
-    max_chars: Option<usize>,
+    serving: Serving,
     notes: Option<&BTreeSet<String>>,
 ) -> Result<Option<Advised>> {
+    let Serving {
+        format,
+        max_chars,
+        procedures: with_procedures,
+    } = serving;
     let map = read_map(session, store, who).await?;
     let catalog = skills(session, store, who).await?;
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();
+    let goal_versions: HashMap<String, u32> = catalog
+        .iter()
+        .map(|s| (s.goal.clone(), s.goal_version))
+        .collect();
     let mut candidates = vec![];
     let mut linked = BTreeSet::new();
     if let Some(map) = &map {
@@ -1131,6 +1294,7 @@ pub async fn get(
         }
         return Ok(None);
     };
+    let mut served = vec![];
     let (note, skills) = match &candidates[i] {
         Candidate::Situation {
             key, note, skills, ..
@@ -1143,7 +1307,21 @@ pub async fn get(
             } else {
                 None
             };
-            (note, skills.clone())
+            if note.is_some()
+                && let Some(s) = map
+                    .as_ref()
+                    .and_then(|m| learned_skill(session, who, m, key))
+            {
+                served.push(s);
+            }
+            // The note alone, unless its procedures were asked for too: on ORCA-bench they cost the note 13 to
+            // 15 points (the module's doc).
+            let skills = if note.is_some() && !with_procedures {
+                vec![]
+            } else {
+                skills.clone()
+            };
+            (note, skills)
         }
         Candidate::Skill(s) => (None, vec![s.key()]),
     };
@@ -1159,16 +1337,123 @@ pub async fn get(
         }
         if let Some(p) = procedure(session, store, who, goal, slug, format).await? {
             procedures.push(p);
+            if let Some((version, at)) =
+                session.version_number(who, &crate::compile::skill_key(goal, slug), None)
+            {
+                served.push(Skill {
+                    key: format!("{SKILL}{sk}"),
+                    origin: Origin::Documents {
+                        goal: goal.to_string(),
+                        goal_version: goal_versions.get(goal).copied().unwrap_or_default(),
+                    },
+                    version,
+                    written_at: crate::audit::rfc3339(at),
+                });
+            }
         }
     }
     if note.is_none() && procedures.is_empty() {
         return Ok(None);
     }
+    let noted = note.is_some();
+    let (text, dropped) = fit(note, procedures, more, format, max_chars);
+    // A procedure left out to fit is named in the text, not served.
+    served.truncate(served.len().saturating_sub(dropped));
     Ok(Some(Advised {
         key: lines[i].0.clone(),
-        note: note.is_some(),
-        text: fit(note, procedures, more, format, max_chars),
+        note: noted,
+        text,
+        skills: served,
     }))
+}
+
+/// Situation `key`'s note as a skill, as `who` sees it: where it came from (`map`) and its version.
+fn learned_skill(session: &Session, who: &Principal, map: &Map, key: &str) -> Option<Skill> {
+    let (version, at) = session.version_number(who, &format!("{PREFIX}{key}"), None)?;
+    let w = map.written.get(key);
+    Some(Skill {
+        key: key.to_string(),
+        origin: Origin::Runs {
+            runs: w.map(|w| w.runs),
+            right: w.map(|w| w.runs.saturating_sub(w.wrong)),
+            wrong: w.map(|w| w.wrong),
+        },
+        version,
+        written_at: crate::audit::rfc3339(at),
+    })
+}
+
+/// The skills learned from runs that `who` may read: each situation's note, as a skill, with its *When* (the
+/// note's own, else its situation's line). The MCP tool `skills` lists them beside the goals' compiled skills.
+pub async fn learned(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+) -> Result<Vec<(Skill, String)>> {
+    let Some(map) = read_map(session, store, who).await? else {
+        return Ok(vec![]);
+    };
+    let mut out = vec![];
+    for (c, cat) in &map.categories {
+        for (s, sit) in &cat.situations {
+            let k = key(c, s);
+            if !map.notes.contains_key(&k) {
+                continue;
+            }
+            let Some((_, _, body)) = session
+                .document(store, who, &format!("{PREFIX}{k}"), None)
+                .await?
+            else {
+                continue;
+            };
+            let Some(skill) = learned_skill(session, who, &map, &k) else {
+                continue;
+            };
+            let when = section(&String::from_utf8_lossy(&body), "## When");
+            let when = if when.is_empty() {
+                sit.when.clone()
+            } else {
+                when
+            };
+            out.push((skill, when));
+        }
+    }
+    Ok(out)
+}
+
+/// The note of situation `key` that `who` may read, as a skill, with its text.
+pub async fn learned_one(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    key: &str,
+) -> Result<Option<(Skill, String)>> {
+    let Some(map) = read_map(session, store, who).await? else {
+        return Ok(None);
+    };
+    if !map.notes.contains_key(key) {
+        return Ok(None);
+    }
+    let Some((_, _, body)) = session
+        .document(store, who, &format!("{PREFIX}{key}"), None)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(learned_skill(session, who, &map, key)
+        .map(|s| (s, String::from_utf8_lossy(&body).into_owned())))
+}
+
+/// A markdown section's text (after `heading`, up to the next heading of its level), on one line.
+fn section(md: &str, heading: &str) -> String {
+    md.lines()
+        .skip_while(|l| l.trim() != heading)
+        .skip(1)
+        .take_while(|l| !l.starts_with("## ") && !l.starts_with("# "))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The line the router named: its key as written; else, when the reply ends with a key after a line of prose, that
@@ -1206,22 +1491,24 @@ fn named_line(lines: &[(String, String)], said: &str) -> Option<usize> {
 
 /// The answer, fitted to `max_chars` (a hook's context has a cap) by leaving out what an agent needs least, in
 /// turn: the note's Evidence, the procedures after the first, then every procedure (each named instead, to read
-/// with get_episode), and only then cutting the text, with a line saying where the whole answer is.
+/// with get_episode), and only then cutting the text, with a line saying where the whole answer is. With how many
+/// procedures it left out.
 fn fit(
     note: Option<String>,
     mut procedures: Vec<String>,
     mut more: Vec<String>,
     format: Format,
     max_chars: Option<usize>,
-) -> String {
+) -> (String, usize) {
     let text = compose(note.clone(), &procedures, &more, format);
     let Some(max) = max_chars else {
-        return text;
+        return (text, 0);
     };
     let fits = |t: &str| t.chars().count() <= max;
     if fits(&text) {
-        return text;
+        return (text, 0);
     }
+    let given = procedures.len();
     let note = note.map(|n| without_section(&n, "## Evidence"));
     // A procedure left out is named by where the whole skill is, as its text says.
     let named = |p: &String| -> String {
@@ -1237,8 +1524,9 @@ fn fit(
     loop {
         let text = compose(note.clone(), &procedures, &more, format);
         if fits(&text) || procedures.is_empty() {
+            let dropped = given - procedures.len();
             if fits(&text) {
-                return text;
+                return (text, dropped);
             }
             let pointer = "\n[…] (cut to fit: get_advice returns the whole answer)\n";
             let keep = max.saturating_sub(pointer.chars().count());
@@ -1246,7 +1534,7 @@ fn fit(
             if let Some(i) = cut.rfind('\n') {
                 cut.truncate(i);
             }
-            return cut + pointer;
+            return (cut + pointer, dropped);
         }
         let p = procedures.pop().expect("not empty");
         more.insert(0, named(&p));
@@ -1444,10 +1732,10 @@ async fn procedure(
     Ok(Some(out))
 }
 
-/// [`get`]'s answer as JSON.
+/// [`get`]'s answer as JSON: the key routed to, the text, and the skills it serves.
 pub fn served(found: Option<Advised>) -> Value {
     match found {
-        Some(a) => json!({"situation": a.key, "advice": a.text}),
+        Some(a) => json!({"situation": a.key, "advice": a.text, "skills": a.skills}),
         None => json!({"situation": null, "advice": null}),
     }
 }
