@@ -605,6 +605,101 @@ async fn auth0_tokens_count_in_the_org_bound_to_their_organization_and_operators
     );
 }
 
+// A sign-in for no Organization learns where its person belongs (`auth0_orgs`), and still reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_for_no_organization_learns_where_it_belongs_and_reaches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth0 = start_idp().await;
+    let own = start_idp().await;
+    let auth0_iss = format!("{auth0}/");
+    let env = [
+        ("MEMSTORE_OIDC_ISSUER", own.as_str()),
+        ("MEMSTORE_OIDC_AUDIENCE", CLI_CLIENT),
+        ("MEMSTORE_AUTH0_ISSUER", auth0_iss.as_str()),
+        ("MEMSTORE_AUTH0_CLIENT_IDS", AUTH0_CLIENT),
+        ("MEMSTORE_AUTH0_OPERATORS_ORG", OPERATORS),
+    ];
+    let s = &serve(dir.path(), &env).await;
+    // alice is in acme (org_A) and beta (org_B), and was in gamma (org_G) until removed; delta has no
+    // Auth0 Organization; epsilon (org_E) admits acme.com by domain only.
+    admin(
+        s,
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com", "auth0_org": "org_A"}),
+    )
+    .await;
+    for (org, id) in [
+        ("beta", Some("org_B")),
+        ("gamma", Some("org_G")),
+        ("delta", None),
+        ("epsilon", Some("org_E")),
+    ] {
+        admin(s, json!({"op": "create_org", "org": org})).await;
+        if let Some(id) = id {
+            admin(
+                s,
+                json!({"op": "set_auth0_org", "org": org, "auth0_org": id}),
+            )
+            .await;
+        }
+    }
+    for org in ["beta", "gamma", "delta"] {
+        admin(
+            s,
+            json!({"op": "add_member", "org": org, "user": "alice@acme.com", "role": "member"}),
+        )
+        .await;
+    }
+    admin(
+        s,
+        json!({"op": "remove_member", "org": "gamma", "user": "alice@acme.com"}),
+    )
+    .await;
+    admin(
+        s,
+        json!({"op": "add_domain", "org": "epsilon", "domain": "acme.com"}),
+    )
+    .await;
+
+    let none = token(&auth0_iss, "alice@acme.com", json!({}));
+    let (status, m) = me(s, &none, "acme").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        m["auth0_orgs"],
+        json!([{"org": "acme", "auth0_org": "org_A"}, {"org": "beta", "auth0_org": "org_B"}]),
+        "{m}"
+    );
+    // It grants nothing.
+    assert_eq!(m["memberships"], json!({}), "{m}");
+    assert!(m["scope"].is_null(), "{m}");
+    assert_eq!(reads(s, &none, "acme").await, 403);
+
+    // Named only to a sign-in for no Organization through the tenant's own connections.
+    for (what, t) in [
+        (
+            "an Organization's sign-in",
+            token(&auth0_iss, "alice@acme.com", json!({"org_id": "org_A"})),
+        ),
+        (
+            "an enterprise connection, which vouches for no email",
+            token(
+                &auth0_iss,
+                "alice@acme.com",
+                json!({"sub": "oidc|acme-okta|alice"}),
+            ),
+        ),
+        (
+            "an operator",
+            token(&auth0_iss, "alice@acme.com", json!({"org_id": OPERATORS})),
+        ),
+    ] {
+        let (_, m) = me(s, &t, "acme").await;
+        assert_eq!(m["auth0_orgs"], json!([]), "{what}: {m}");
+    }
+    // Someone in no org belongs nowhere.
+    let (_, m) = me(s, &token(&auth0_iss, "mallory@acme.com", json!({})), "acme").await;
+    assert_eq!(m["auth0_orgs"], json!([]), "{m}");
+}
+
 #[tokio::test]
 async fn with_the_tenant_unset_its_tokens_are_nobodys_and_nothing_else_changes() {
     let dir = tempfile::tempdir().unwrap();

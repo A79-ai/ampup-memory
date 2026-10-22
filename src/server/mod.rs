@@ -3530,6 +3530,14 @@ async fn handle(
             .ok()
             .filter(|_| reads)
             .map_or(json!({}), |d| d.memberships(who.user(), &via));
+        // A sign-in through the Auth0 tenant for no Organization: where the person belongs, to sign in to.
+        let auth0_orgs: Vec<Value> = dir
+            .as_ref()
+            .map(|d| d.auth0_orgs_of(who.user(), &via))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(org, auth0_org)| json!({"org": org, "auth0_org": auth0_org}))
+            .collect();
         let profile = match (&dir, &scope) {
             (Ok(d), Ok(s)) if reads => json!(
                 s.org_name()
@@ -3547,7 +3555,8 @@ async fn handle(
             // `admin`: may manage orgs (an admin key, or an operator; the control plane's operator screens).
             json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator, "scope": scope,
                    "refused": refused, "memberships": memberships, "profile": profile,
-                   "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key}),
+                   "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key,
+                   "auth0_orgs": auth0_orgs}),
         ));
     }
     let scope = match scope {

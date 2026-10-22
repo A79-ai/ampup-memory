@@ -1493,6 +1493,34 @@ impl Directory {
         }
     }
 
+    /// Where a person signed in through the platform's Auth0 tenant for no Organization belongs: each org
+    /// whose own members include them, with the Auth0 Organization it is bound to. Only for an email the
+    /// tenant vouches for itself (its own connections: `verified_email`), never an Organization's
+    /// enterprise connection, which asserts whatever email it likes. It grants nothing: such a sign-in
+    /// still reaches no org ([`Directory::vouched`]). The control plane makes the person a member of those
+    /// Organizations, so their next sign-in lands in one; a domain admits nobody through Auth0, so only the
+    /// directory's own members are named, and never in an org that requires its own provider.
+    pub fn auth0_orgs_of(&self, user: &str, via: &SignIn) -> Vec<(String, String)> {
+        if !(via.auth0 && via.person && via.verified_email)
+            || via.auth0_org.is_some()
+            || via.operator
+            || via.key.is_some()
+        {
+            return Vec::new();
+        }
+        let user = user_id(user);
+        self.orgs
+            .iter()
+            .filter(|(_, o)| o.members.contains_key(&user) && !o.removed.contains(&user))
+            .filter(|(_, o)| o.provider.as_ref().is_none_or(|p| !p.required))
+            .filter_map(|(name, o)| {
+                let id = o.auth0_org.as_deref()?;
+                (self.auth0_bound(Some(id)) == Some(name.as_str()))
+                    .then(|| (name.clone(), id.to_string()))
+            })
+            .collect()
+    }
+
     pub fn is_admin(&self, user: &str, via: &SignIn, org: &str) -> bool {
         self.access(user, via).get(org).map(|a| a.role) == Some(Role::Admin)
     }
