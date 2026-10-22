@@ -248,9 +248,9 @@ fn each_rule_holds_at_its_thresholds() {
         Some(Severity::Critical)
     );
     assert_eq!(
-        sev(&mut ev, 0, &timed(0, 10.0, 19), AlertName::P99Latency),
+        sev(&mut ev, 0, &timed(0, 10.0, 99), AlertName::P99Latency),
         None,
-        "fewer than 20 requests"
+        "fewer than 100 timed reads"
     );
 
     // disk_usage.

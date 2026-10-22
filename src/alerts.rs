@@ -9,7 +9,7 @@
 //! | alert | condition | warning | critical |
 //! |---|---|---|---|
 //! | `http_5xx_rate` | share of 5xx answers over the last 5 min, with at least 20 requests | above 5% | above 20% |
-//! | `p99_latency` | p99 request duration over the last 5 min, with at least 20 requests | above 2 s | above 5 s |
+//! | `p99_latency` | p99 duration of reads (every route but [`UNTIMED_ROUTES`]) over the last 5 min, with at least 100 of them | above 2 s | above 5 s |
 //! | `disk_usage` | the fullest of the disks the server writes (warehouse, index, telemetry, temp) | above 85% | above 95% |
 //! | `directory_blocked` | the directory log holds a change newer than this engine reads | | while it holds |
 //! | `extraction_backlog` | episodes the extraction round finds waiting, above 100 for 15 min | while it holds | |
@@ -37,9 +37,28 @@ pub const RESEND_EVERY: u64 = 10;
 pub const EVAL_SECS: u64 = 60;
 pub const MIN_EVAL_SECS: u64 = 10;
 
-/// `http_5xx_rate` and `p99_latency` look back this far, and need this many requests in it.
+/// `http_5xx_rate` and `p99_latency` look back this far; `http_5xx_rate` needs this many requests in it.
 pub const HTTP_WINDOW: TimeDelta = TimeDelta::minutes(5);
 pub const HTTP_MIN_REQUESTS: u64 = 20;
+/// Timed reads `p99_latency` needs in its window: under 100, the p99 is the slowest one, and a single slow
+/// call would page.
+pub const P99_MIN_REQUESTS: u64 = 100;
+/// Routes `p99_latency` doesn't time: writes, whose time is the object store's commit (seconds, more when a
+/// bulk ingest queues them), the operator's console and the server's own plumbing. A slow write shows as
+/// `extraction_backlog` or `store_commit_failures`, not as a slow read.
+pub const UNTIMED_ROUTES: [&str; 11] = [
+    "/ingest",
+    "/admin",
+    "/acl",
+    "/retract",
+    "/team",
+    "/closure",
+    "/acl_roles",
+    "/metrics",
+    "/telemetry",
+    "/log_answer",
+    "/goals/try",
+];
 /// Shares of 5xx answers above which `http_5xx_rate` is a warning, and critical.
 pub const HTTP_5XX_WARNING: f64 = 0.05;
 pub const HTTP_5XX_CRITICAL: f64 = 0.20;
@@ -64,8 +83,8 @@ pub struct Readings {
     pub requests: u64,
     /// Of those, answered with a 5xx.
     pub requests_5xx: u64,
-    /// The request-duration histogram over every route: (upper bound in seconds, requests at or under it),
-    /// bounds ascending, the last one infinite.
+    /// The request-duration histogram over every route but [`UNTIMED_ROUTES`]: (upper bound in seconds,
+    /// requests at or under it), bounds ascending, the last one infinite.
     pub latency: Vec<(f64, u64)>,
     /// The fullest disk the server writes, as the share used (0 to 1); none when none could be read.
     pub disk_used: Option<f64>,
@@ -78,7 +97,8 @@ pub struct Readings {
 }
 
 impl Readings {
-    /// The request counts and the duration histogram from a server's metrics, over every route.
+    /// The request counts from a server's metrics, over every route, and the duration histogram, over its
+    /// reads.
     pub fn from_metrics(&mut self, m: &crate::metrics::Metrics) {
         use prometheus::core::Collector;
         let (mut all, mut bad) = (0, 0);
@@ -98,6 +118,12 @@ impl Readings {
         let mut total = 0;
         for f in m.request_seconds.collect() {
             for h in f.get_metric() {
+                if h.get_label()
+                    .iter()
+                    .any(|l| l.name() == "route" && UNTIMED_ROUTES.contains(&l.value()))
+                {
+                    continue;
+                }
                 let h = h.get_histogram();
                 total += h.get_sample_count();
                 for (i, b) in h.get_bucket().iter().enumerate() {
@@ -248,7 +274,7 @@ impl Evaluator {
             })
             .collect();
         let timed = latency.last().map_or(0, |b| b.1);
-        let p99 = (timed >= HTTP_MIN_REQUESTS)
+        let p99 = (timed >= P99_MIN_REQUESTS)
             .then(|| quantile(0.99, &latency))
             .flatten();
         let commits = self.before(now, COMMIT_WINDOW).unwrap_or(&zero);
