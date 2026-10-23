@@ -17,6 +17,7 @@ compile_error!(
 
 pub mod advice;
 pub mod advice_loop;
+pub mod advice_route;
 pub mod agent;
 pub mod aggregate;
 pub mod alerts;

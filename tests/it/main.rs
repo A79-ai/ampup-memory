@@ -9,6 +9,7 @@ mod access_flow;
 mod admin_cli;
 mod advice_compiled;
 mod advice_evidence;
+mod advice_routing;
 mod alerts;
 mod audit_log;
 mod auth0_cli_login;

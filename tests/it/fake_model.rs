@@ -16,6 +16,8 @@ pub(crate) struct Model {
     pub replies: Vec<(&'static str, Value)>,
     /// Texts containing a key are answered with its text as is (a model's prose, not JSON).
     pub raw: Vec<(&'static str, String)>,
+    /// Texts containing both keys are answered with the text as is, before `raw` (asked counts the first key).
+    pub both: Vec<(&'static str, &'static str, String)>,
     /// Texts containing this key fail once with a 500, then succeed.
     pub flaky: Option<&'static str>,
     /// Texts containing a key always fail with its status.
@@ -86,7 +88,14 @@ pub(crate) async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
                         // A JSON reply's key wins over a raw one's.
                         let raw = match hit {
                             Some(_) => None,
-                            None => m.raw.iter().find(|(k, _)| prompt.contains(k)).cloned(),
+                            None => m
+                                .both
+                                .iter()
+                                .find(|(a, b, _)| prompt.contains(a) && prompt.contains(b))
+                                .map(|(a, _, t)| (*a, t.clone()))
+                                .or_else(|| {
+                                    m.raw.iter().find(|(k, _)| prompt.contains(k)).cloned()
+                                }),
                         };
                         if let Some((key, _)) = &raw {
                             *m.asked.entry(key).or_default() += 1;
