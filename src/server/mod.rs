@@ -4532,8 +4532,9 @@ async fn handle(
                 json!({"scopes": scopes, "scope": scope.to_string()}),
             ));
         }
+        // Boxed: browse's future is large, and inline it would grow the handler's for every request.
         return Ok(
-            match crate::browse::run(&store, &session, &who, &req).await {
+            match Box::pin(crate::browse::run(&store, &session, &who, &req)).await {
                 Ok(v) => {
                     crate::usage::METER.op(crate::usage::Op::Read, who.user());
                     reply(StatusCode::OK, v)
