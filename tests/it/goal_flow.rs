@@ -1,7 +1,9 @@
-//! Goal-oriented extraction end to end: recorded calls about a deal are read by a goal into cited facts,
-//! summarised per audience (a rep on both calls, a teammate on one, an outsider on none), read back in a brief,
-//! backfilled when the goal's next version adds a predicate (asking only that), costed per episode type, rolled
-//! back by withdrawing the extractor, and cited by logged answers only where the caller may read the facts.
+//! Goal-oriented extraction end to end, from the scope schema's `extract` section: recorded calls about a deal are
+//! read into cited facts, summarised per audience (a rep on both calls, a teammate on one, an outsider on none),
+//! read back in a brief, backfilled when the schema's next version adds a predicate (asking only that), rolled back
+//! by withdrawing the extractor, and cited by logged answers only where the caller may read the facts. Emails and
+//! Slack threads in a scope the sales schema types strictly are read the same way. The goal-only surfaces (trying,
+//! listing and progress) still set goals of their own.
 //!
 //! A real `memstore serve --local` reads and summarises; the model is a fake OpenAI-compatible server that
 //! answers extraction and summary prompts from what they contain, and reports what each reply cost.
@@ -251,14 +253,60 @@ fn goal(version_adds_budget: bool) -> memstore::goal::Goal {
     memstore::goal::Goal::parse(&g.to_string()).unwrap()
 }
 
-/// Two calls about deal D1: A is the team's (the local caller's group) and the rep's; B is the rep's alone.
+/// The scope's schema for the calls: deals and the calls about them, read from recorded AmpUp meetings, scored on
+/// pain and competition, summarised as soon as a call comes in; `budget` adds `deal.budget_note`.
+fn deals_schema(budget: bool) -> memstore::query::schema::Schema {
+    let mut deal = json!({"description": "A sales deal", "predicates": {
+        "stage": {"type": "string", "description": "where the deal stands"}}});
+    if budget {
+        deal["predicates"]["budget_note"] =
+            json!({"type": "string", "description": "the budget as stated"});
+    }
+    memstore::query::schema::Schema::parse(
+        &json!({"name": "deals", "description": "Know where every deal stands.",
+                "types": {"deal": deal, "meeting": {"description": "A recorded call", "predicates": {
+                    "title": {"type": "string", "description": "what the call was called"}}}},
+                "extract": {"sources": {"prefixes": ["ampup:meeting:"]},
+                            "aggregates": {"subject": "deal", "every": 1,
+                                           "elements": {"pain": ["pain"], "competition": ["competitor"]}}}})
+        .to_string(),
+    )
+    .unwrap()
+}
+
+/// The sales schema, reading the episodes whose source starts with `prefix`.
+fn sales_extracting(prefix: &str) -> memstore::query::schema::Schema {
+    let mut sales = memstore::query::schema::Schema::load("sales").unwrap();
+    sales.extract =
+        Some(serde_json::from_value(json!({"sources": {"prefixes": [prefix]}})).unwrap());
+    sales
+}
+
+/// Two calls about deal D1, under [`deals_schema`]: A is the team's (the local caller's group) and the rep's; B is
+/// the rep's alone.
 async fn fill(dir: &std::path::Path) {
+    fill_calls(dir, false).await
+}
+
+/// The same two calls under the `deals` goal instead, for the goal-only tests.
+async fn fill_goal(dir: &std::path::Path) {
+    fill_calls(dir, true).await
+}
+
+async fn fill_calls(dir: &std::path::Path, with_goal: bool) {
     let store = crate::local_store(dir).await;
     let scope = Scope::Org;
     store.ensure_scope(&scope).await.unwrap();
-    memstore::goal::set(&store, &scope, MAIN, "admin", goal(false))
-        .await
-        .unwrap();
+    if with_goal {
+        memstore::goal::set(&store, &scope, MAIN, "admin", goal(false))
+            .await
+            .unwrap();
+    } else {
+        store
+            .set_schema(&scope, MAIN, "admin", &deals_schema(false), false)
+            .await
+            .unwrap();
+    }
     let call = |id: &str, said: &str, acl: &[&str]| {
         let body = json!({"meeting": format!("meeting:{id}"),
                           "participants": [{"id": format!("rep:{REP}"), "name": "Rep"}],
@@ -476,22 +524,23 @@ async fn calls_become_cited_facts_and_each_reader_gets_the_widest_summary_they_m
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_goal_version_backfills_only_what_it_adds_and_can_be_withdrawn_and_rerun() {
+async fn a_new_schema_version_backfills_only_what_it_adds_and_can_be_withdrawn_and_rerun() {
     let model = Arc::new(Mutex::new(Model::default()));
     let model_port = fake_model(model.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     fill(dir.path()).await;
     read_and_summarise(dir.path(), model_port).await;
 
-    // Version 2 adds deal.budget_note.
+    // The schema's version 2 adds deal.budget_note.
     {
         let store = crate::local_store(dir.path()).await;
-        memstore::goal::set(&store, &Scope::Org, MAIN, "admin", goal(true))
+        store
+            .set_schema(&Scope::Org, MAIN, "admin", &deals_schema(true), false)
             .await
             .unwrap();
     }
     let backfill = |args: &[&str]| {
-        let mut a = vec!["goal", "backfill", "org", "deals"];
+        let mut a = vec!["backfill", "org"];
         a.extend_from_slice(args);
         let (ok, text) = cli(dir.path(), model_port, &a);
         assert!(ok, "{text}");
@@ -536,38 +585,11 @@ async fn a_new_goal_version_backfills_only_what_it_adds_and_can_be_withdrawn_and
         "{again}"
     );
 
-    // What the goal's reads cost, by episode type: two first reads and two backfill reads of sales calls.
-    let (ok, text) = cli(dir.path(), model_port, &["goal", "stats", "org", "deals"]);
-    assert!(ok, "{text}");
-    let stats = json_of(&text);
-    let calls = &stats["cost_by_episode_type"]["sales_call"];
-    assert_eq!(calls["reads"], 4, "{stats}");
-    assert_eq!(calls["input_tokens"], 4000, "{stats}");
-    assert_eq!(calls["output_tokens"], 200, "{stats}");
-    assert_eq!(calls["usd_per_read"], json!(0.0038), "{stats}");
-    assert_eq!(
-        (
-            stats["episodes"].clone(),
-            stats["read"].clone(),
-            stats["pending"].clone()
-        ),
-        (json!(2), json!(2), json!(0))
-    );
-    assert_eq!(stats["facts"]["v2"], 1, "{stats}");
-    // And what summarising cost: one model call per audience's run (the rep's and the team's).
-    let agg = &stats["aggregation_cost"];
-    assert_eq!(agg["reads"], 2, "{stats}");
-    assert_eq!(
-        (agg["input_tokens"].clone(), agg["output_tokens"].clone()),
-        (json!(2000), json!(100)),
-        "{stats}"
-    );
-
     // Withdrawing version 2's extractor takes its facts and its reads back: the backfill is owed again.
     let refused = cli(
         dir.path(),
         model_port,
-        &["retract-facts", "org", "--extractor", "goal:deals"],
+        &["retract-facts", "org", "--extractor", "schema"],
     );
     assert!(!refused.0, "only an extractor is withdrawn: {}", refused.1);
     let none = cli(
@@ -577,7 +599,7 @@ async fn a_new_goal_version_backfills_only_what_it_adds_and_can_be_withdrawn_and
             "retract-facts",
             "org",
             "--extractor",
-            "extract:fake-model@g1/goal:deals@v",
+            "extract:fake-model@g1/schema:deals@v",
         ],
     );
     assert!(
@@ -592,7 +614,7 @@ async fn a_new_goal_version_backfills_only_what_it_adds_and_can_be_withdrawn_and
             "retract-facts",
             "org",
             "--extractor",
-            "extract:fake-model@g1/goal:deals@v2",
+            "extract:fake-model@g1/schema:deals@v2",
         ],
     );
     assert!(ok && text.contains(" 1 facts"), "{text}");
@@ -661,8 +683,13 @@ async fn answers_are_logged_only_with_facts_the_caller_may_read() {
     let port = free_port();
     {
         let _server = serve(dir.path(), port, model_port).await;
-        let (ok, text) = mcp(port, "log_answer", json!({"question": "What hurts at D1?", "cited": [on_a],
-                                                         "goal": "deals", "answer": "Manual call scoring."})).await;
+        let (ok, text) = mcp(
+            port,
+            "log_answer",
+            json!({"question": "What hurts at D1?", "cited": [on_a],
+                                                         "answer": "Manual call scoring."}),
+        )
+        .await;
         assert!(ok, "{text}");
         let id = json_of(&text)["answer_id"].as_str().unwrap().to_string();
         // Refused: citing a fact from call B, which the local caller can't read, alone or beside A's; and an
@@ -672,13 +699,6 @@ async fn answers_are_logged_only_with_facts_the_caller_may_read() {
                 mcp(port, "log_answer", json!({"question": "q", "cited": cited})).await;
             assert!(!ok && text.contains("not facts you can read"), "{text}");
         }
-        let (ok, text) = mcp(
-            port,
-            "log_answer",
-            json!({"question": "q", "cited": [], "goal": "nope"}),
-        )
-        .await;
-        assert!(!ok, "{text}");
         let (ok, text) = mcp(
             port,
             "log_answer",
@@ -695,7 +715,7 @@ async fn answers_are_logged_only_with_facts_the_caller_may_read() {
         assert!(!ok);
     }
     let log = |dir: &std::path::Path| -> Vec<Value> {
-        let (ok, text) = cli(dir, model_port, &["qa-log", "org", "--goal", "deals"]);
+        let (ok, text) = cli(dir, model_port, &["qa-log", "org"]);
         assert!(ok, "{text}");
         text.lines()
             .filter(|l| l.starts_with('{'))
@@ -812,7 +832,7 @@ async fn a_reader_on_calls_reached_two_ways_gets_a_summary_over_both_after_askin
     let first = brief(dir.path(), model_port, amy);
     assert_eq!(
         first["covers"],
-        json!([{"goal": "deals", "episodes": 1, "of": 2}]),
+        json!([{"goal": "schema", "episodes": 1, "of": 2}]),
         "{first}"
     );
     assert!(first["partial"].is_string(), "{first}");
@@ -822,7 +842,7 @@ async fn a_reader_on_calls_reached_two_ways_gets_a_summary_over_both_after_askin
     let after = brief(dir.path(), model_port, amy);
     assert_eq!(
         after["covers"],
-        json!([{"goal": "deals", "episodes": 2, "of": 2}]),
+        json!([{"goal": "schema", "episodes": 2, "of": 2}]),
         "{after}"
     );
     assert!(after.get("partial").is_none(), "{after}");
@@ -963,13 +983,12 @@ async fn get(port: u16, path: &str) -> Value {
         .unwrap()
 }
 
-/// In a scope the sales schema types strictly, a goal over emails writes what the email catalog offers
-/// (`deal.attachment_sent`, which the sales schema doesn't declare): the commit checks facts against what the
-/// read offered, not the bare schema, so the run goes on. A fact no type declares is dropped on its own and
-/// counted, and the facts beside it are kept. What the goal's slice adds is kept too, but a slice can only add:
-/// one that would retype what the stored schema declares is refused, and the stored schema has the last word.
+/// In a scope the sales schema types strictly, reading emails, the read writes what the email catalog offers
+/// (`deal.attachment_sent`, which the sales schema doesn't declare): the commit checks facts against what the read
+/// offered, not the bare schema, so the run goes on. A fact no type declares is dropped on its own and counted, and
+/// the facts beside it are kept. What the schema adds (`deal.demo_format`) is offered and kept too.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_goal_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
+async fn a_read_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
     let model = Arc::new(Mutex::new(Model::default()));
     let model_port = fake_model(model.clone()).await;
     let dir = tempfile::tempdir().unwrap();
@@ -977,39 +996,17 @@ async fn a_goal_keeps_what_its_episode_type_offers_in_a_strictly_typed_scope() {
         let store = crate::local_store(dir.path()).await;
         let scope = Scope::Org;
         store.ensure_scope(&scope).await.unwrap();
-        let sales = memstore::query::schema::Schema::load("sales").unwrap();
+        let mut sales = sales_extracting("email:hubspot:");
         assert!(sales.predicate("deal", "attachment_sent").is_none());
+        sales.types.get_mut("deal").unwrap().predicates.insert(
+            "demo_format".into(),
+            serde_json::from_value(json!({"type": "string", "description": "how the demo is run"}))
+                .unwrap(),
+        );
         store
             .set_schema(&scope, MAIN, "admin", &sales, false)
             .await
             .unwrap();
-        // A slice that would retype a predicate the schema declares is refused.
-        let retype = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
-                            "extract": true, "sources": {"prefixes": ["email:hubspot:"]},
-                            "schema": {"types": {"deal": {"predicates": {
-                                "next_step": {"type": "number", "description": "retyped"}}}}}});
-        let refused = memstore::goal::set(
-            &store,
-            &scope,
-            MAIN,
-            "admin",
-            memstore::goal::Goal::parse(&retype.to_string()).unwrap(),
-        )
-        .await;
-        assert!(refused.is_err(), "a slice retyped deal.next_step");
-        let g = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
-                       "extract": true, "sources": {"prefixes": ["email:hubspot:"]},
-                       "schema": {"types": {"deal": {"predicates": {
-                           "demo_format": {"type": "string", "description": "how the demo is run"}}}}}});
-        memstore::goal::set(
-            &store,
-            &scope,
-            MAIN,
-            "admin",
-            memstore::goal::Goal::parse(&g.to_string()).unwrap(),
-        )
-        .await
-        .unwrap();
         let body = json!({"message_id": "m1", "from": "dana@prospect.com", "subject": "",
                           "body": "Thanks for the call.\n\nI attached the pricing deck for review."});
         let mut e = Episode::sourced(
@@ -1083,30 +1080,24 @@ fn sink_email(id: &str, head: &str, text: &str, acl: &[&str]) -> Episode {
 const AGREED: &str =
     "Thursday at 3pm CT works for us, confirmed.\n\nThursday works, talk then.";
 
-/// A scope the sales schema types strictly, with the `deals` goal over HubSpot emails, a `deal.meeting_proposed`
-/// fact an earlier email catalog wrote, and one email (readable by the local team) that agrees a meeting and
-/// promises the invite. Its episode id.
+/// A scope the sales schema types strictly, reading HubSpot emails (its `extract` section), with a
+/// `deal.meeting_proposed` fact an earlier email catalog wrote, and one email (readable by the local team) that
+/// agrees a meeting and promises the invite. Its episode id.
 async fn sales_emails(dir: &std::path::Path) -> String {
     let store = crate::local_store(dir).await;
     let scope = Scope::Org;
     store.ensure_scope(&scope).await.unwrap();
-    let sales = memstore::query::schema::Schema::load("sales").unwrap();
     store
-        .set_schema(&scope, MAIN, "admin", &sales, false)
+        .set_schema(
+            &scope,
+            MAIN,
+            "admin",
+            &sales_extracting("email:hubspot:"),
+            false,
+        )
         .await
         .unwrap();
-    let g = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
-                   "extract": true, "sources": {"prefixes": ["email:hubspot:"]}});
-    memstore::goal::set(
-        &store,
-        &scope,
-        MAIN,
-        "admin",
-        memstore::goal::Goal::parse(&g.to_string()).unwrap(),
-    )
-    .await
-    .unwrap();
-    // What the email catalog used to offer, written as its read wrote it, from an email the goal doesn't read.
+    // What the email catalog used to offer, written as its read wrote it, from an email the schema doesn't read.
     let old = memstore::query::schema::Schema::parse(
         &json!({"name": "email", "types": {"deal": {"predicates": {
             "meeting_proposed": {"type": "date", "card": "many"}}}}})
@@ -1227,7 +1218,7 @@ async fn an_email_records_the_meeting_it_agrees_and_who_owns_its_promise() {
     let log = std::fs::read_to_string(&log_path).unwrap();
     assert!(
         log.contains(&format!(
-            "extract {e1} with goal deals: dropped a fact: schema (mood): deal:D1 = \"keen\""
+            "extract {e1} with schema sales: dropped a fact: schema (mood): deal:D1 = \"keen\""
         )),
         "{log}"
     );
@@ -1345,20 +1336,20 @@ async fn a_meeting_keeps_the_time_of_day_its_email_states_in_the_writers_zone() 
     drop(server);
     let log = std::fs::read_to_string(&log_path).unwrap();
     let want = format!(
-        "extract {} with goal deals: dropped a fact: time_dropped (starts_at): M1 = \"2026-10-20\"",
+        "extract {} with schema sales: dropped a fact: time_dropped (starts_at): M1 = \"2026-10-20\"",
         dropped.episode_id
     );
     assert!(log.contains(&want), "{log}");
     assert!(
         log.contains(&format!(
-            "extract {} with goal deals: dropped a fact: time_out_of_range (starts_at)",
+            "extract {} with schema sales: dropped a fact: time_out_of_range (starts_at)",
             far.episode_id
         )),
         "{log}"
     );
     assert!(
         log.contains(&format!(
-            "extract {} with goal deals: dropped a fact: time_unzoned (starts_at)",
+            "extract {} with schema sales: dropped a fact: time_unzoned (starts_at)",
             unzoned.episode_id
         )),
         "{log}"
@@ -1378,22 +1369,10 @@ async fn a_slack_thread_names_the_customer_it_talks_about() {
         let store = crate::local_store(dir.path()).await;
         let scope = Scope::Org;
         store.ensure_scope(&scope).await.unwrap();
-        let sales = memstore::query::schema::Schema::load("sales").unwrap();
         store
-            .set_schema(&scope, MAIN, "admin", &sales, false)
+            .set_schema(&scope, MAIN, "admin", &sales_extracting("slack:"), false)
             .await
             .unwrap();
-        let g = json!({"id": "deals", "statement": "Know where every deal stands.", "status": "active",
-                       "extract": true, "sources": {"prefixes": ["slack:"]}});
-        memstore::goal::set(
-            &store,
-            &scope,
-            MAIN,
-            "admin",
-            memstore::goal::Goal::parse(&g.to_string()).unwrap(),
-        )
-        .await
-        .unwrap();
         let mut e = Episode::sourced(
             "slack:acme:thread:C1:1792513542.670099",
             b"[2026-10-20 16:25] Sam: the export button fails for them on the trial workspace\n\
@@ -1434,7 +1413,7 @@ async fn a_slack_thread_names_the_customer_it_talks_about() {
         "{prompts}"
     );
     let refused = format!(
-        "extract {} with goal deals: dropped a fact: unknown_subject (blocker): deal:Pure",
+        "extract {} with schema sales: dropped a fact: unknown_subject (blocker): deal:Pure",
         outside.episode_id
     );
     let start = Instant::now();
@@ -1459,7 +1438,7 @@ async fn a_slack_thread_names_the_customer_it_talks_about() {
     let log = std::fs::read_to_string(&log_path).unwrap();
     assert!(
         log.contains(&format!(
-            "extract {} with goal deals: dropped a fact: unknown_subject (blocker): deal:9876543210",
+            "extract {} with schema sales: dropped a fact: unknown_subject (blocker): deal:9876543210",
             thread.episode_id
         )),
         "{log}"
@@ -1661,7 +1640,7 @@ async fn a_goal_says_how_far_its_extraction_has_got() {
     let model = Arc::new(Mutex::new(Model::default()));
     let model_port = fake_model(model.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    fill(dir.path()).await;
+    fill_goal(dir.path()).await;
     let progress = |dir: std::path::PathBuf| async move {
         let store = crate::local_store(&dir).await;
         let g = memstore::extract::goals::extracting(&store, &Scope::Org)
