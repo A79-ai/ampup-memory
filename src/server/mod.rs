@@ -6564,8 +6564,10 @@ async fn mcp(
                 if !goals.is_empty() {
                     tools.as_array_mut().unwrap().push(goals_tool());
                 }
-                // The brief, once a goal summarises its subjects.
-                if goals.iter().any(|g| g.goal.aggregates.is_some()) {
+                // The brief, once a goal (or the schema's `extract` section) summarises its subjects.
+                let schema_summarises = crate::extract::goals::session_schema_contract(session)
+                    .is_some_and(|c| c.goal.aggregates.is_some());
+                if schema_summarises || goals.iter().any(|g| g.goal.aggregates.is_some()) {
                     tools.as_array_mut().unwrap().push(brief_tool());
                 }
                 // Logging answers, where this memory is written (any reader may log).
@@ -7785,7 +7787,7 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
     }
 }
 
-/// The `get_brief` tool, offered when an active goal summarises its subjects.
+/// The `get_brief` tool, offered when an active goal (or the schema's `extract` section) summarises its subjects.
 fn brief_tool() -> Value {
     json!({
         "name": "get_brief",

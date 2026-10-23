@@ -1,5 +1,7 @@
 //! Aggregation (GM4): what a goal's facts add up to, per subject, derived in batches. Extraction writes simple
-//! statements and never a status; this is where status comes from.
+//! statements and never a status; this is where status comes from. The scope's schema summarises what its own
+//! `extract` section extracts the same way, from `extract.aggregates` (`crate::extract::goals::SCHEMA`), as its
+//! rows' goal.
 //!
 //! A goal's `aggregates` names the entity type it summarises (`deal`). A subject's batch is every fact of every
 //! episode about it (`about`), of any episode type, so a promise made on a call and its follow-up in Slack are
@@ -13,7 +15,7 @@
 //! batch are dropped).
 //!
 //! The results are rows of the scope's `aggregates` table, committed through the ledger by the aggregator
-//! (`aggregate:<model>@a1/goal:<id>@v<n>`); a subject's newest run replaces its previous one. A row names every
+//! (`aggregate:<model>@a1/goal:<id>@v<n>`, or `.../schema@v<n>`); a subject's newest run replaces its previous one. A row names every
 //! episode of its batch, and a reader sees it only if they may read all of them: its notes may draw on any of
 //! them. Nothing is rewritten, so a retracted episode or a changed ACL takes effect on the next read.
 //!
@@ -643,10 +645,15 @@ async fn summarise(
     flagged: &BTreeMap<String, String>,
     now: i64,
 ) -> Result<Vec<Row>> {
+    // The schema's contract (its `extract` section) is named by its version, as a goal is by its own.
+    let by = if g.goal.id == crate::extract::goals::SCHEMA {
+        "schema".to_string()
+    } else {
+        format!("goal:{}", g.goal.id)
+    };
     let aggregator = format!(
-        "aggregate:{}@{PROMPT_VERSION}/goal:{}@v{}",
+        "aggregate:{}@{PROMPT_VERSION}/{by}@v{}",
         ex.model(),
-        g.goal.id,
         g.version
     );
     let episodes: Vec<String> = eps.iter().map(|e| e.id.clone()).collect();

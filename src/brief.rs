@@ -122,11 +122,12 @@ pub async fn brief(
             .collect();
         (shown, all.len().saturating_sub(EVIDENCE))
     };
-    // The goals behind the rows, for their scales and budgets.
+    // The goals behind the rows, for their scales and budgets, and the schema's contract (its `extract` section).
     let goals: BTreeMap<String, crate::goal::Stored> =
         crate::goal::list(session, store, who, false)
             .await?
             .into_iter()
+            .chain(crate::extract::goals::session_schema_contract(session))
             .map(|g| (g.goal.id.clone(), g))
             .collect();
     let mut scorecard = vec![];
@@ -211,7 +212,7 @@ pub async fn brief(
         "summarised": summarised,
         "aggregator": rows.first().map(|r| r.aggregator.clone()),
         "as_of": rows.first().map(|r| r.as_of),
-        "covers": coverage.iter().map(|c| json!({"goal": c.goal, "episodes": c.covers, "of": c.of})).collect::<Vec<_>>(),
+        "covers": coverage.iter().map(|c| json!({"goal": shown_goal(&c.goal), "episodes": c.covers, "of": c.of})).collect::<Vec<_>>(),
         "scorecard": scorecard,
         "gaps": gaps,
         "open_items": open,
@@ -301,4 +302,13 @@ pub async fn brief(
         out["omitted"] = json!(omitted);
     }
     Ok(out)
+}
+
+/// A summary's goal as the brief names it: the schema's contract is `schema`.
+fn shown_goal(goal: &str) -> &str {
+    if goal == crate::extract::goals::SCHEMA {
+        "schema"
+    } else {
+        goal
+    }
 }

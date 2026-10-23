@@ -4,8 +4,11 @@
 //! sources is never read. The schema's next version adds a predicate, and `memstore backfill` asks the calls only
 //! that, once.
 //!
+//! With `extract.aggregates` the schema also summarises what it extracts per subject, and the brief reads that
+//! summary, as a goal's.
+//!
 //! A real `memstore serve --local` reads; the model is goal_flow's fake, which answers only the predicates a
-//! prompt offers.
+//! prompt offers, and scores a summary by which calls' facts it was shown.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +18,8 @@ use memstore::{Episode, MAIN, Scope};
 use serde_json::json;
 
 use crate::goal_flow::{
-    CALL_A, CALL_B, Model, REP, cli, fake_model, free_port, json_of, serve, values,
+    CALL_A, CALL_B, Model, REP, brief, cli, fake_model, free_port, json_of, note_of,
+    read_and_summarise, serve, values,
 };
 
 /// The scope's schema: deals and the calls about them, read from recorded AmpUp meetings; `budget` adds
@@ -40,11 +44,16 @@ fn schema(budget: bool) -> Schema {
 
 /// Two calls about deal D1 and a handbook page, under the first schema.
 async fn fill(dir: &std::path::Path) {
+    fill_with(dir, &schema(false)).await
+}
+
+/// Two calls about deal D1 and a handbook page, under `first`.
+async fn fill_with(dir: &std::path::Path, first: &Schema) {
     let store = crate::local_store(dir).await;
     let scope = Scope::Org;
     store.ensure_scope(&scope).await.unwrap();
     store
-        .set_schema(&scope, MAIN, "admin", &schema(false), false)
+        .set_schema(&scope, MAIN, "admin", first, false)
         .await
         .unwrap();
     let call = |id: &str, said: &str| {
@@ -195,4 +204,45 @@ async fn a_schemas_extract_section_reads_its_sources_and_its_next_version_backfi
     }
     let (ok, text) = cli(dir.path(), model_port, &["backfill", "org"]);
     assert!(!ok && text.contains("extracts nothing"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schemas_extract_section_summarises_its_subjects_and_the_brief_reads_the_summary() {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let model_port = fake_model(model.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = schema(false);
+    first.extract.as_mut().unwrap().aggregates = Some(
+        serde_json::from_value(json!({"subject": "deal", "every": 1,
+                                      "elements": {"pain": ["pain"], "competition": ["competitor"]}}))
+        .unwrap(),
+    );
+    fill_with(dir.path(), &first).await;
+    read_and_summarise(dir.path(), model_port).await;
+
+    // The local caller's group reads both calls: the summary over both, made under the schema's version.
+    let b = brief(dir.path(), model_port, "amy@acme.com:local");
+    assert_eq!(b["summarised"], true, "{b}");
+    assert_eq!(note_of(&b, "pain"), "both calls", "{b}");
+    assert!(
+        b["aggregator"].as_str().unwrap().ends_with("/schema@v1"),
+        "{b}"
+    );
+    assert_eq!(b["covers"][0]["goal"], "schema", "{b}");
+    // Summarised with what the memory is for, the schema's description, and no goal.
+    let summaries: Vec<String> = model
+        .lock()
+        .unwrap()
+        .prompts
+        .iter()
+        .filter(|p| p.contains("You derive the state of"))
+        .cloned()
+        .collect();
+    assert!(!summaries.is_empty());
+    for p in &summaries {
+        assert!(p.contains("Goal: Know where every deal stands"), "{p}");
+    }
+    // Someone on neither call reads nothing about D1.
+    let outsider = brief(dir.path(), model_port, "eve@other.com");
+    assert_eq!(outsider["summarised"], false, "{outsider}");
 }

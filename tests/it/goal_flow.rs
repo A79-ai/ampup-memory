@@ -389,7 +389,7 @@ async fn mcp(port: u16, tool: &str, args: Value) -> (bool, String) {
 }
 
 /// Serve until the local caller's brief on D1 is summarised, then stop.
-async fn read_and_summarise(dir: &std::path::Path, model_port: u16) {
+pub(crate) async fn read_and_summarise(dir: &std::path::Path, model_port: u16) {
     let port = free_port();
     let _server = serve(dir, port, model_port).await;
     let start = Instant::now();
@@ -406,13 +406,13 @@ async fn read_and_summarise(dir: &std::path::Path, model_port: u16) {
     }
 }
 
-fn brief(dir: &std::path::Path, model_port: u16, reader: &str) -> Value {
+pub(crate) fn brief(dir: &std::path::Path, model_port: u16, reader: &str) -> Value {
     let (ok, text) = cli(dir, model_port, &["brief", "org", reader, "deal:D1"]);
     assert!(ok, "{text}");
     json_of(&text)
 }
 
-fn note_of(b: &Value, element: &str) -> String {
+pub(crate) fn note_of(b: &Value, element: &str) -> String {
     b["scorecard"]
         .as_array()
         .unwrap()

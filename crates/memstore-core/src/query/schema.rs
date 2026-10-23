@@ -64,6 +64,11 @@ pub struct Extract {
     /// Facts each episode may write at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts_per_episode: Option<u32>,
+    /// How what it extracts is summarised per subject (GM4): the entity type summarised (`deal`), which
+    /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
+    /// extracted; the brief (`get_brief`) reads the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregates: Option<crate::goal::Aggregates>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -239,6 +244,9 @@ impl Schema {
                 "schema {}: extract.facts_per_episode must be at least 1",
                 self.name
             );
+            if let Some(a) = &x.aggregates {
+                a.check(&format!("schema {} extract", self.name))?;
+            }
         }
         ensure!(
             !self.types.is_empty(),

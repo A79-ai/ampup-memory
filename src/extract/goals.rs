@@ -112,7 +112,7 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Stored> {
                 write: x.facts_per_episode,
                 ..Default::default()
             },
-            aggregates: None,
+            aggregates: x.aggregates.clone(),
             serve: Default::default(),
             refs: Default::default(),
             cadence: None,
@@ -140,6 +140,14 @@ pub async fn schema_contracts(
         .rev()
         .filter_map(|(i, s)| schema_contract(s, i as u32 + 1).map(|c| (c, s.clone())))
         .collect())
+}
+
+/// The schema's contract as `session` (pinned to a branch) sees it now, if its schema extracts.
+pub fn session_schema_contract(session: &crate::Session) -> Option<Stored> {
+    let history = &session.vis().schemas;
+    history
+        .last()
+        .and_then(|s| schema_contract(s, history.len() as u32))
 }
 
 /// The schema's contract on `branch` as it stands now, if the schema there extracts.

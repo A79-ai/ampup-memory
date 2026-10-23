@@ -212,6 +212,32 @@ pub struct Aggregates {
 }
 
 impl Aggregates {
+    /// A subject type, statuses for every item type, predicates for every element, `every` at least 1. `owner`
+    /// names what holds it in an error (`goal deals`, `schema deals`).
+    pub fn check(&self, owner: &str) -> Result<()> {
+        ensure!(
+            !self.subject.trim().is_empty() && !self.subject.contains(':'),
+            "{owner}: aggregates.subject names an entity type, such as deal"
+        );
+        for (item, statuses) in &self.items {
+            ensure!(
+                !statuses.is_empty(),
+                "{owner}: aggregates.items.{item} lists no statuses"
+            );
+        }
+        for (el, preds) in &self.elements {
+            ensure!(
+                !el.trim().is_empty() && !preds.is_empty(),
+                "{owner}: aggregates.elements.{el:?} needs predicates"
+            );
+        }
+        ensure!(
+            self.every.is_none_or(|n| n > 0),
+            "{owner}: aggregates.every must be at least 1"
+        );
+        Ok(())
+    }
+
     /// The element scale, or the default one.
     pub fn scale(&self) -> Vec<String> {
         if self.scale.is_empty() {
@@ -294,30 +320,7 @@ impl Goal {
             self.id
         );
         if let Some(a) = &self.aggregates {
-            ensure!(
-                !a.subject.trim().is_empty() && !a.subject.contains(':'),
-                "goal {}: aggregates.subject names an entity type, such as deal",
-                self.id
-            );
-            for (item, statuses) in &a.items {
-                ensure!(
-                    !statuses.is_empty(),
-                    "goal {}: aggregates.items.{item} lists no statuses",
-                    self.id
-                );
-            }
-            for (el, preds) in &a.elements {
-                ensure!(
-                    !el.trim().is_empty() && !preds.is_empty(),
-                    "goal {}: aggregates.elements.{el:?} needs predicates",
-                    self.id
-                );
-            }
-            ensure!(
-                a.every.is_none_or(|n| n > 0),
-                "goal {}: aggregates.every must be at least 1",
-                self.id
-            );
+            a.check(&format!("goal {}", self.id))?;
         }
         for (end, t) in [("from", &self.sources.from), ("to", &self.sources.to)] {
             if let Some(t) = t {
