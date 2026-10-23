@@ -21,7 +21,8 @@
 //! Service accounts (`memstore apikey create`) are API keys an org's admins create for CI and other
 //! non-people. Only a key's sha256 is stored. A key reads its org's memory, or only its team's, never
 //! more, and writes there only if its role is `writer`. An `ingest` key only writes: it reads nothing, so
-//! a connector that feeds memory can't be used to read it back.
+//! a connector that feeds memory can't be used to read it back. A `recorder` key does nothing as itself: it
+//! records runs and asks advice for a member of its org (or team) that it names ([`Directory::holds_member`]).
 //!
 //! Keys an operator kept in a keys file (`MEMSTORE_API_KEYS`, `memstore keys new`) move here with
 //! `memstore apikey import`: each file row becomes a directory key with the same sha256, so its holder
@@ -349,6 +350,10 @@ pub enum KeyRole {
     /// removes members (never admins), and makes, deletes and fills teams through `/admin`, and reads the
     /// org's `show`. It reads and writes no memory. Org-wide only: never a team's.
     Directory,
+    /// Acts for a member of its org (or its team) it names in `x-memstore-as`, on runs, rewards, advice and
+    /// sessions only (a CI job recording a pull request's review as the request's author): the request is then
+    /// that member's. As itself it reads and writes nothing.
+    Recorder,
 }
 
 impl KeyRole {
@@ -358,6 +363,7 @@ impl KeyRole {
             KeyRole::Writer => "writer",
             KeyRole::Ingest => "ingest",
             KeyRole::Directory => "directory",
+            KeyRole::Recorder => "recorder",
         }
     }
 
@@ -367,7 +373,10 @@ impl KeyRole {
             "writer" => Ok(KeyRole::Writer),
             "ingest" => Ok(KeyRole::Ingest),
             "directory" => Ok(KeyRole::Directory),
-            _ => anyhow::bail!("a key's role is reader, writer, ingest or directory, got {s:?}"),
+            "recorder" => Ok(KeyRole::Recorder),
+            _ => anyhow::bail!(
+                "a key's role is reader, writer, ingest, directory or recorder, got {s:?}"
+            ),
         }
     }
 }
@@ -588,23 +597,35 @@ pub struct SignIn {
 }
 
 impl SignIn {
-    /// Whether this caller may write memory: anyone but a reader key or a directory key.
+    /// Whether this caller may write memory: anyone but a reader, directory or recorder key (a recorder
+    /// writes as the member it acts for, never as itself).
     pub fn may_write(&self) -> bool {
-        self.key
-            .as_ref()
-            .is_none_or(|k| !matches!(k.role, KeyRole::Reader | KeyRole::Directory))
+        self.key.as_ref().is_none_or(|k| {
+            !matches!(
+                k.role,
+                KeyRole::Reader | KeyRole::Directory | KeyRole::Recorder
+            )
+        })
     }
 
-    /// Whether this caller may read memory: anyone but an ingest key or a directory key.
+    /// Whether this caller may read memory: anyone but an ingest, directory or recorder key.
     pub fn may_read(&self) -> bool {
-        self.key
-            .as_ref()
-            .is_none_or(|k| !matches!(k.role, KeyRole::Ingest | KeyRole::Directory))
+        self.key.as_ref().is_none_or(|k| {
+            !matches!(
+                k.role,
+                KeyRole::Ingest | KeyRole::Directory | KeyRole::Recorder
+            )
+        })
     }
 
     /// The directory key this caller signed in with, if they did (`KeyRole::Directory`).
     pub fn directory_key(&self) -> Option<&crate::auth::OrgKey> {
         self.key.as_ref().filter(|k| k.role == KeyRole::Directory)
+    }
+
+    /// The recorder key this caller signed in with, if they did (`KeyRole::Recorder`).
+    pub fn recorder_key(&self) -> Option<&crate::auth::OrgKey> {
+        self.key.as_ref().filter(|k| k.role == KeyRole::Recorder)
     }
 }
 
@@ -1560,6 +1581,20 @@ impl Directory {
                     .then(|| (name.clone(), id.to_string()))
             })
             .collect()
+    }
+
+    /// Whether `user` is a member the directory itself holds in `org`, and in `team` when one is given: one an
+    /// invite, a sync or `add_member` made, never one only an email domain or a provider's group admits (that
+    /// takes a sign-in proving the email or the group). Whom a recorder key may act for (`x-memstore-as`): it
+    /// names people, and proves nothing about them.
+    pub fn holds_member(&self, user: &str, org: &str, team: Option<&str>) -> bool {
+        let user = user_id(user);
+        let Some(o) = self.orgs.get(org) else {
+            return false;
+        };
+        o.members.contains_key(&user)
+            && !o.removed.contains(&user)
+            && team.is_none_or(|t| o.teams.get(t).is_some_and(|m| m.contains(&user)))
     }
 
     pub fn is_admin(&self, user: &str, via: &SignIn, org: &str) -> bool {
@@ -2582,9 +2617,11 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::ImportKeys {
             team, role, keys, ..
         } => {
-            if *role == KeyRole::Directory {
+            if matches!(role, KeyRole::Directory | KeyRole::Recorder) {
                 refuse!(
-                    "a file key is imported as a reader, writer or ingest key, never a directory key (make one with `memstore apikey create --role directory`)"
+                    "a file key is imported as a reader, writer or ingest key, never a {} key (make one with `memstore apikey create --role {}`)",
+                    role.as_str(),
+                    role.as_str()
                 );
             }
             if let Some(t) = team {

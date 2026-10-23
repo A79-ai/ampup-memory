@@ -573,9 +573,10 @@ pub enum ApikeyCmd {
         /// Read (and write) only this team's memory; otherwise the org's own
         #[arg(long)]
         team: Option<String>,
-        /// reader; writer (may also add memory); ingest (only adds memory, reads nothing); or directory
+        /// reader; writer (may also add memory); ingest (only adds memory, reads nothing); directory
         /// (a SCIM bridge's: adds and removes the org's non-admin members and manages its teams through
-        /// /admin, touches no memory; org-wide, so no --team)
+        /// /admin, touches no memory; org-wide, so no --team); or recorder (a CI job's: records runs and
+        /// asks advice as a member it names in x-memstore-as, does nothing as itself)
         #[arg(long, default_value = "reader")]
         role: String,
         /// How long it works: e.g. 90d, 12h, 30m, 45s (default: until revoked)
@@ -1159,6 +1160,16 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 );
                 return Ok(());
             }
+            if role == directory::KeyRole::Recorder {
+                println!(
+                    "\nA recorder key records runs, rewards them and asks advice as a member of {org}{} it names, and does nothing as itself:",
+                    team.as_deref().map(|t| format!("/{t}")).unwrap_or_default()
+                );
+                println!(
+                    "  curl -X POST {server}/advice -H 'Authorization: Bearer <key>' -H 'x-memstore-as: ada@example.com' \\\n    -H 'content-type: application/json' -d '{{\"question\": \"...\"}}'"
+                );
+                return Ok(());
+            }
             println!("\nUse it:");
             println!("  memstore auth login --server {server} --api-key {key}");
             println!(
@@ -1345,9 +1356,13 @@ async fn audit(
                 }
             ),
             "key" => format!(
-                "{} on {}: {} reads, {} writes in the hour",
+                "{} on {}{}: {} reads, {} writes in the hour",
                 s("path"),
                 s("scope"),
+                match e["as"].as_str() {
+                    Some(_) => format!(" as {}", s("as")),
+                    None => String::new(),
+                },
                 n("reads"),
                 n("writes")
             ),

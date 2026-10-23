@@ -6,7 +6,8 @@
 //! - its trace: an episode of the caller's own, readable by them alone (a teammate never sees another
 //!   person's runs), signed like `remember_memory` with the source `run:<id>`. The situation key `get_advice`
 //!   named for the task (`advice`) is a line of its own, `Advice: <key>`, between the task and the trace, so
-//!   a run can be told apart by the advice it was given.
+//!   a run can be told apart by the advice it was given. A run that asked several questions (a review asks one
+//!   per changed area) names every key it was served, separated by `; `: `Advice: <key>; <key>`.
 //!
 //! `reward_run {run_id, reward, reason?}` (`POST /runs/reward`) attaches the outcome later, from -1 to 1: only
 //! the person who recorded the run may. Only a person records runs: a service key has no ACL id of its own, so
@@ -40,6 +41,8 @@ const MAX_TRACE: usize = 20_000;
 const MAX_REASON: usize = 500;
 /// Longest advice key kept, in characters: a situation key is a category and a situation, a few words each.
 const MAX_ADVICE: usize = 200;
+/// Most advice keys one run names: one per question it asked `get_advice`.
+const MAX_ADVICE_KEYS: usize = 10;
 /// Most runs one `POST /runs` records, and rewards one `POST /runs/reward` attaches: a batch is checked whole in
 /// memory before it's written. `memstore runs load` isn't a request, and loads a whole file as one batch.
 pub const MAX_BATCH: usize = 1_000;
@@ -407,27 +410,43 @@ pub fn batch_id(scope: &Scope, recorder: &str, run: &Value, nth: usize) -> Strin
         .to_string()
 }
 
-/// The situation key `get_advice` named, as `record_run` is given it: one line of at most [`MAX_ADVICE`]
-/// characters, with the backticks the advice's `Situation:` line wraps it in taken off. None when absent or empty.
+/// The situation keys `get_advice` named, as `record_run` is given them: one line, one key or several
+/// separated by `;` (a run that asked several questions), at most [`MAX_ADVICE_KEYS`] of at most [`MAX_ADVICE`]
+/// characters each, with the backticks the advice's `Situation:` line wraps a key in taken off
+/// ([`crate::advice::advice_keys`]). Kept once each, in order, joined by `; `. None when absent or empty.
 fn advice_key(v: &Value) -> Result<Option<String>> {
-    let key = match v {
+    let line = match v {
         Value::Null => return Ok(None),
-        Value::String(s) => s.trim().trim_matches('`').trim(),
+        Value::String(s) => s.as_str(),
         _ => {
             return Err(refuse(
                 "advice is the situation key get_advice named, as a string".into(),
             ));
         }
     };
-    if key.chars().any(char::is_control) {
+    if line.chars().any(char::is_control) {
         return Err(refuse(
-            "advice is one line: the situation key get_advice named".into(),
+            "advice is one line: the situation key get_advice named (several separated by `; `)"
+                .into(),
         ));
     }
-    if key.chars().count() > MAX_ADVICE {
-        return Err(refuse(format!("advice is at most {MAX_ADVICE} characters")));
+    let mut keys: Vec<&str> = vec![];
+    for k in crate::advice::advice_keys(line) {
+        if k.chars().count() > MAX_ADVICE {
+            return Err(refuse(format!(
+                "advice is at most {MAX_ADVICE} characters a key"
+            )));
+        }
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
     }
-    Ok((!key.is_empty()).then(|| key.to_string()))
+    if keys.len() > MAX_ADVICE_KEYS {
+        return Err(refuse(format!(
+            "advice names at most {MAX_ADVICE_KEYS} situation keys"
+        )));
+    }
+    Ok((!keys.is_empty()).then(|| keys.join("; ")))
 }
 
 /// A reward and its reason, as `reward_run` takes them: a number from -1 to 1, and at most [`MAX_REASON`]

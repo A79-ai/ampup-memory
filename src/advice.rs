@@ -279,7 +279,7 @@ struct Run {
     reward: f64,
     reason: Option<String>,
     trace: String,
-    /// The situation `get_advice` named for it, as `record_run` was told.
+    /// The situations `get_advice` named for it, as `record_run` was told: one key, or several separated by `; `.
     advice: Option<String>,
 }
 
@@ -477,6 +477,16 @@ fn key(category: &str, situation: &str) -> String {
     format!("{}/{}", slug(category), slug(situation))
 }
 
+/// The situation keys in a run's `advice` (`record_run`): one, or several separated by `;` (a run that asked
+/// several questions), each without the backticks a `Situation:` line wraps it in. No key holds a `;`: a
+/// situation's is two slugs, a skill's `skill:<slug>`.
+pub fn advice_keys(advice: &str) -> impl Iterator<Item = &str> {
+    advice
+        .split(';')
+        .map(|k| k.trim().trim_matches('`').trim())
+        .filter(|k| !k.is_empty())
+}
+
 fn cut(text: &str, max: usize) -> &str {
     match text.char_indices().nth(max) {
         Some((i, _)) => &text[..i],
@@ -565,7 +575,7 @@ async fn runs(store: &Store, scope: &Scope) -> Result<Vec<Run>> {
             let advice = advice.or_else(|| {
                 l.session
                     .as_ref()
-                    .map(|s| s.served.join(", "))
+                    .map(|s| s.served.join("; "))
                     .filter(|s| !s.is_empty())
             });
             let reward = l.reward.unwrap_or(match l.rating.as_deref() {
@@ -882,14 +892,17 @@ async fn note(
                 cut(&r.task, NOTE_TASK)
             );
             if let Some(a) = &r.advice {
-                t += &format!(
-                    "Advice it was given: {}\n",
-                    if *a == this {
-                        "this situation's earlier note"
-                    } else {
-                        a.as_str()
+                // A run given several situations' advice (a question each) names this one's note as such.
+                let keys: Vec<&str> = advice_keys(a).collect();
+                let others: Vec<&str> = keys.iter().copied().filter(|k| *k != this).collect();
+                let given = match (others.len() < keys.len(), others.is_empty()) {
+                    (true, true) => "this situation's earlier note".to_string(),
+                    (true, false) => {
+                        format!("this situation's earlier note, and {}", others.join("; "))
                     }
-                );
+                    (false, _) => others.join("; "),
+                };
+                t += &format!("Advice it was given: {given}\n");
             }
             if let Some(o) = &r.outcome {
                 t += &format!("Answered: {}\n", cut(o, 500));

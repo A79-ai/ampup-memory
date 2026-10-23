@@ -7,7 +7,8 @@
 //! - `signin`: a person's identity-provider token, first seen by a server in an hour for an org.
 //! - `refusal`: a 401 or 403: the caller (`-` when no credential proved who they are), the route, the
 //!   status and why ([`Reason`]).
-//! - `key`: a service key's use, per key, route and hour: how many reads and writes.
+//! - `key`: a service key's use, per key, route and hour: how many reads and writes. A recorder key's use
+//!   for a member it named (`x-memstore-as`) is its own row, per member, naming them.
 //! - `support`: a break-glass support session the deployment agent saw open, close or expire, and each
 //!   diagnostic it ran in one (`crate::agent::support`). The agent writes them with the operator's admin
 //!   key (the `/admin` op `support_event`, [`SupportEvent`]); they belong to no org, so they show in the
@@ -111,9 +112,12 @@ pub enum Reason {
     RateLimited,
     OperatorOnly,
     DirectoryKeyData,
+    AsDenied,
+    AsNotMember,
+    RecorderAlone,
 }
 
-const REASONS: [Reason; 16] = [
+const REASONS: [Reason; 19] = [
     Reason::NoCredential,
     Reason::Unauthenticated,
     Reason::Expired,
@@ -130,6 +134,9 @@ const REASONS: [Reason; 16] = [
     Reason::RateLimited,
     Reason::OperatorOnly,
     Reason::DirectoryKeyData,
+    Reason::AsDenied,
+    Reason::AsNotMember,
+    Reason::RecorderAlone,
 ];
 
 impl Reason {
@@ -151,6 +158,9 @@ impl Reason {
             Reason::RateLimited => "rate_limited",
             Reason::OperatorOnly => "operator_only",
             Reason::DirectoryKeyData => "directory_key_data",
+            Reason::AsDenied => "as_denied",
+            Reason::AsNotMember => "as_not_member",
+            Reason::RecorderAlone => "recorder_alone",
         }
     }
 
@@ -180,6 +190,15 @@ impl Reason {
             Reason::DirectoryKeyData => {
                 "a directory key manages members only: it reads and writes no memory"
             }
+            Reason::AsDenied => {
+                "x-memstore-as is a recorder key's, on runs, rewards, advice and sessions only"
+            }
+            Reason::AsNotMember => {
+                "x-memstore-as named no member of the recorder key's org or team (or a disabled one)"
+            }
+            Reason::RecorderAlone => {
+                "a recorder key acts only for a member it names in x-memstore-as"
+            }
         }
     }
 
@@ -200,7 +219,7 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 19] = [
+const ROUTES: [&str; 23] = [
     "/search",
     "/query",
     "/episode",
@@ -220,6 +239,10 @@ const ROUTES: [&str; 19] = [
     "/ingest",
     "/log_answer",
     "/advice",
+    "/runs",
+    "/runs/reward",
+    "/sessions",
+    "/sessions/end",
 ];
 
 /// A request path as it may be stored: one of the server's routes, never the caller's own text.
@@ -308,7 +331,8 @@ pub struct Entry {
     pub scope: Option<String>,
     /// `refusal`, `key`: the route (`/search`; `/mcp search_memory` for a tool call).
     pub path: Option<String>,
-    /// `change`: what changed (made when read). `signin`: a provider code. `refusal`: a reason code.
+    /// `change`: what changed (made when read). `signin`: a provider code. `refusal`: a reason code. `key`:
+    /// the member a recorder key acted for (`x-memstore-as`), if it did.
     pub detail: Option<String>,
     /// `refusal`: the HTTP status.
     pub status: Option<i64>,
@@ -387,6 +411,9 @@ impl Entry {
             Kind::Key => {
                 o.insert("reads".into(), json!(self.reads));
                 o.insert("writes".into(), json!(self.writes));
+                if let Some(person) = &self.detail {
+                    o.insert("as".into(), json!(person));
+                }
             }
             Kind::Support => match SupportEvent::from_row(self) {
                 Some(e) => {
@@ -469,8 +496,16 @@ fn org_name(org: OrgOf) -> Option<(String, i64)> {
 
 /// Refusals buffered: (org and incarnation, actor, route, status, reason) -> (first at, count).
 type RefusalKey = (Option<(String, i64)>, String, &'static str, i64, Reason);
-/// Key uses buffered: (org and incarnation, key, scope, route, hour) -> (reads, writes).
-type KeyUseKey = ((String, i64), String, String, &'static str, i64);
+/// Key uses buffered: (org and incarnation, key, scope, route, hour, the member it acted for) -> (reads,
+/// writes).
+type KeyUseKey = (
+    (String, i64),
+    String,
+    String,
+    &'static str,
+    i64,
+    Option<String>,
+);
 
 #[derive(Default)]
 struct Pending {
@@ -522,10 +557,11 @@ impl Pending {
             e.count = *n;
             rows.push(e);
         }
-        for ((org, key, scope, path, hour), (r, w)) in &self.keys {
+        for ((org, key, scope, path, hour, person), (r, w)) in &self.keys {
             let mut e = Entry::new(*hour, Kind::Key, Some(org.clone()), key.clone());
             e.scope = Some(scope.clone());
             e.path = Some(path.to_string());
+            e.detail = person.clone();
             e.reads = *r;
             e.writes = *w;
             rows.push(e);
@@ -595,11 +631,37 @@ impl Recorder {
         route: &'static str,
         write: bool,
     ) {
+        self.key_use_for(org, key, scope, route, write, None)
+    }
+
+    /// A recorder key of `org` read (or wrote) `scope` through `route` for `person`, a member it named
+    /// (`x-memstore-as`) that the directory holds: counted apart from its other members' uses.
+    pub fn key_use_as(
+        &self,
+        org: (&str, i64),
+        key: &str,
+        scope: &str,
+        route: &'static str,
+        write: bool,
+        person: &str,
+    ) {
+        self.key_use_for(org, key, scope, route, write, Some(clean(person)))
+    }
+
+    fn key_use_for(
+        &self,
+        org: (&str, i64),
+        key: &str,
+        scope: &str,
+        route: &'static str,
+        write: bool,
+        person: Option<String>,
+    ) {
         let Some(org) = org_name(Some(org)) else {
             return;
         };
         let hour = now_us().div_euclid(HOUR_US) * HOUR_US;
-        let k = (org, clean(key), clean(scope), route, hour);
+        let k = (org, clean(key), clean(scope), route, hour, person);
         let mut p = self.pending.lock().unwrap();
         if !p.keys.contains_key(&k) && !p.room(false) {
             return;
@@ -929,8 +991,10 @@ pub async fn collect(
                 if e.at + HOUR_US <= since {
                     continue;
                 }
+                // A recorder key's uses for each member it acted for stay apart.
                 match keys.iter_mut().find(|k| {
-                    (k.at, &k.actor, &k.scope, &k.path) == (e.at, &e.actor, &e.scope, &e.path)
+                    (k.at, &k.actor, &k.scope, &k.path, &k.detail)
+                        == (e.at, &e.actor, &e.scope, &e.path, &e.detail)
                 }) {
                     Some(k) => {
                         k.reads += e.reads;

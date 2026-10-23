@@ -23,7 +23,7 @@ use crate::fake_model::{Model, fake_model};
 pub(crate) const SITUATION: &str = "refunds/refund-a-charge";
 /// In a question, routes it to [`SITUATION`]; nowhere else in a prompt.
 pub(crate) const ROUTED: &str = "ZREFUND";
-const NOTE: &str = "# Advice: refund a charge\n\n## When\nA customer wants one charge refunded.\n\n## Steps\n\
+pub(crate) const NOTE: &str = "# Advice: refund a charge\n\n## When\nA customer wants one charge refunded.\n\n## Steps\n\
 1. Find the charge with get_charge.\n2. Refund it with refund_charge(charge_id, amount).\n\n## Pitfalls\n\
 Refunding the whole order instead of the one charge.\n\n## Triggers\n\
 - tool: refund_charge — check amount is the one charge's, not the order's total\n\
@@ -64,7 +64,12 @@ pub(crate) fn helped() -> Value {
 }
 
 /// `memstore serve --local dir` on `port`, its models the fake on `model_port`, with `env` set.
-async fn serve(dir: &std::path::Path, port: u16, model_port: u16, env: &[(&str, &str)]) -> Server {
+pub(crate) async fn serve(
+    dir: &std::path::Path,
+    port: u16,
+    model_port: u16,
+    env: &[(&str, &str)],
+) -> Server {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
     c.args(["serve", "--local"])

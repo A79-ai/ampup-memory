@@ -45,6 +45,7 @@ mod org_retract;
 mod org_team_flow;
 mod org_wide_reads;
 mod passages;
+mod recorder_keys;
 mod rest_catalog;
 mod retention;
 mod schema_extraction;

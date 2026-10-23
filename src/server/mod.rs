@@ -798,8 +798,9 @@ pub async fn serve_with(
     }
     // Advice that learns itself (`crate::advice_loop`): runs nobody rewarded are judged, and advice is learned
     // once enough rewarded runs are new. It reads every recorder's traces, so only where an org's or a team's
-    // admins turned it on (`set_settings {advice}`), and in the own scope of a server that identifies no one
-    // (one caller owns every trace there), unless `MEMSTORE_ADVICE_LEARN=off`.
+    // admins turned it on (`set_settings {advice}`), and in the own scope of a server that identifies no one,
+    // whose operator owns every trace there: its one caller's, and those of each person a request named in
+    // `x-memstore-as` (operator trust), every one of which it learns from. Unless `MEMSTORE_ADVICE_LEARN=off`.
     if crate::advice_loop::enabled()
         && let Some(cx) = crate::extract::Extractor::advice_from_env()?
     {
@@ -2980,6 +2981,26 @@ async fn handle(
             ));
         }
     }
+    // `x-memstore-as`: the member a recorder key acts for ([`act_as`]), on the runs, advice and sessions routes
+    // only. Anywhere else it is refused, never ignored, before anything else is done. Unreadable (not UTF-8)
+    // reads as empty, which is refused once the caller is known.
+    let acting_as: Option<String> = req
+        .headers()
+        .get(AS_HEADER)
+        .map(|v| v.to_str().map(|s| s.trim().to_string()).unwrap_or_default());
+    if acting_as.is_some()
+        && (internal
+            || !matches!(
+                path.as_str(),
+                "/runs" | "/runs/reward" | "/advice" | "/sessions" | "/sessions/end"
+            ))
+    {
+        refused(None, "-", 403, audit::Reason::AsDenied);
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            json!({"error": "x-memstore-as is taken on /runs, /runs/reward, /advice, /sessions and /sessions/end only"}),
+        ));
+    }
     if path == "/mcp" && req.method() != hyper::Method::POST {
         // Stateless server: no server-initiated stream to open.
         return Ok(reply(
@@ -3449,6 +3470,20 @@ async fn handle(
         );
         return Ok(r);
     }
+    // `x-memstore-as` from anyone but a recorder key, and a recorder key without it, are refused.
+    if let Some(r) = recorder_refusal(
+        &state,
+        route,
+        (who.as_ref(), &via),
+        acting_as.as_deref(),
+        (superuser, me),
+        sel_org.as_deref(),
+        &path,
+    )
+    .await
+    {
+        return Ok(r);
+    }
     if admin {
         let who = who.expect("public port");
         // An `/admin` request is about the org it names (else the one selected): the audit's only if the
@@ -3607,6 +3642,22 @@ async fn handle(
                 json!({"error": e.to_string()}),
             ));
         }
+    };
+    // `x-memstore-as`, from a recorder key (or the one caller of a server that identifies no one, as is): from
+    // here on the request is the member's, read and written as theirs, and counted as theirs.
+    let (who, via, acting) = match (&acting_as, who) {
+        (Some(named), Some(w)) => {
+            let named_scope = named_scope(&req_query).is_some();
+            let req = (route, path.as_str(), !advice_route);
+            match acting_for(&state, req, (&w, &via), &scope, named_scope, named).await {
+                Ok((person, as_via)) => {
+                    let acting = Some(person.user().to_string());
+                    (Some(person), as_via, acting)
+                }
+                Err(r) => return Ok(r),
+            }
+        }
+        (_, w) => (w, via, None),
     };
     if doctor {
         let Some(who) = who else {
@@ -4033,6 +4084,15 @@ async fn handle(
                 Some(r) if r.0.starts_with("a run is a person's:") => {
                     reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
                 }
+                // A recorder key rewards only what the member it acts for recorded: whether the run is
+                // someone else's or isn't there, it may not.
+                Some(r)
+                    if acting.is_some()
+                        && r.reason().starts_with("no run or session")
+                        && path == "/runs/reward" =>
+                {
+                    reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
+                }
                 Some(r)
                     if r.reason().starts_with("no run")
                         || r.reason().starts_with("not facts you can read") =>
@@ -4202,11 +4262,29 @@ async fn handle(
                 json!({"error": "procedures is true or false"}),
             ));
         };
+        // `notes: false` serves the compiled procedures only, as if no note had been learned: an ablation, or a
+        // holdout a caller keeps itself. Outside a session only: a session's arm decides what it is served.
+        let notes = match &args["notes"] {
+            Value::Null => true,
+            Value::Bool(b) => *b,
+            _ => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "notes is true or false"}),
+                ));
+            }
+        };
         if let Some(id) = args["session_id"]
             .as_str()
             .map(str::trim)
             .filter(|i| !i.is_empty())
         {
+            if !notes {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "notes: false is for advice outside a session: a session's arm decides what it is served"}),
+                ));
+            }
             let writes = writes_for(
                 &state,
                 &via,
@@ -4250,6 +4328,7 @@ async fn handle(
                 &question,
                 (format, max_chars, procedures),
                 None,
+                notes,
             )
             .await
             {
@@ -4766,6 +4845,215 @@ async fn select_scope(
         state.served.lock().unwrap().insert(scope.clone());
     }
     Ok(scope)
+}
+
+/// The header a recorder key names the member it acts for with (README, "Recorder keys").
+const AS_HEADER: &str = "x-memstore-as";
+
+/// An answer of [`handle`]'s.
+type Reply = Response<Full<Bytes>>;
+
+/// A future of a request's, boxed where it is made: [`handle`] holds a pointer to it, never the future itself.
+/// A debug build polls `handle` in a frame of over 4 MB on worker stacks of 8 (`src/main.rs`), so what only some
+/// requests do is kept out of it, its future and its temporaries both.
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+fn json_reply(code: StatusCode, body: Value) -> Reply {
+    Response::builder()
+        .status(code)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap()
+}
+
+/// A 403 to the audit log, as [`handle`] keeps every refusal: of `org` only when the caller belongs to it.
+fn audit_refusal(
+    state: &State,
+    route: &'static str,
+    org: Option<(String, i64)>,
+    actor: &str,
+    why: audit::Reason,
+) {
+    state
+        .metrics
+        .refusals
+        .with_label_values(&[why.code()])
+        .inc();
+    let org = org.as_ref().map(|(o, i)| (o.as_str(), *i));
+    state.audit.refusal(org, actor, route, 403, why)
+}
+
+/// The 403 for a request on `path` whose caller `who` (`via`) may not do what `x-memstore-as` (`acting_as`)
+/// asks, if it may not: the header from anyone but a recorder key (on a server that identifies no one, its one
+/// caller), the operator's admin key included, or a recorder key without it anywhere but `/me` (`me`), since it
+/// does nothing as itself. Never ignored.
+fn recorder_refusal<'a>(
+    state: &'a State,
+    route: &'static str,
+    (who, via): (Option<&'a Principal>, &'a SignIn),
+    acting_as: Option<&'a str>,
+    (superuser, me): (bool, bool),
+    sel_org: Option<&'a str>,
+    path: &'a str,
+) -> Boxed<'a, Option<Reply>> {
+    Box::pin(async move {
+        if acting_as.is_some() && !state.fixed() && (superuser || via.recorder_key().is_none()) {
+            let w = who.map_or("-", |w| w.user());
+            let why = format!(
+                "{w} may not act for anyone: x-memstore-as is a recorder key's (memstore apikey create --role recorder)"
+            );
+            eprintln!("refused {path} for {w}: {why}");
+            let mine = member_org(state, who, via, sel_org).await;
+            audit_refusal(state, route, mine, w, audit::Reason::AsDenied);
+            return Some(json_reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if let (Some(w), Some(k), None) = (who, via.recorder_key(), acting_as)
+            && !me
+        {
+            let why = format!(
+                "{} is a recorder key: it records runs, rewards them and asks advice for a member of {} it names in x-memstore-as, and does nothing as itself",
+                k.user(),
+                k.team
+                    .as_ref()
+                    .map_or(k.org.clone(), |t| format!("{}/{t}", k.org))
+            );
+            eprintln!("refused {path} for {}: {why}", w.user());
+            let mine = member_org(state, Some(w), via, None).await;
+            audit_refusal(state, route, mine, w.user(), audit::Reason::RecorderAlone);
+            return Some(json_reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        None
+    })
+}
+
+/// The member a request names in `x-memstore-as` ([`act_as`]), and how they count as signed in, with the
+/// recorder key's use audited for them (`route`, a `write` or a read); or the answer refusing it (403, a 400 for
+/// a name that is no email, 500 with the directory unavailable), the refusal audited.
+fn acting_for<'a>(
+    state: &'a State,
+    (route, path, write): (&'static str, &'a str, bool),
+    (w, via): (&'a Principal, &'a SignIn),
+    scope: &'a Scope,
+    named_scope: bool,
+    named: &'a str,
+) -> Boxed<'a, std::result::Result<(Principal, SignIn), Reply>> {
+    Box::pin(async move {
+        match act_as(state, w, via, scope, named_scope, named).await {
+            Ok((person, as_via)) => {
+                if let Some(k) = via.recorder_key()
+                    && let Some((org, i)) = member_org(state, None, via, None).await
+                {
+                    state.audit.key_use_as(
+                        (&org, i),
+                        &k.user(),
+                        &scope.to_string(),
+                        route,
+                        write,
+                        person.user(),
+                    );
+                    count_key_use(state, via, &org).await;
+                }
+                Ok((person, as_via))
+            }
+            Err(e) => {
+                let (status, why) = match (
+                    e.downcast_ref::<BadRequest>(),
+                    e.downcast_ref::<Forbidden>(),
+                ) {
+                    (Some(b), _) => (StatusCode::BAD_REQUEST, b.0.clone()),
+                    (_, Some(f)) => (StatusCode::FORBIDDEN, f.0.clone()),
+                    (None, None) => {
+                        eprintln!("x-memstore-as for {} failed: {e:#}", w.user());
+                        crate::report::failure("x-memstore-as", &e);
+                        return Err(json_reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "the directory is unavailable"}),
+                        ));
+                    }
+                };
+                eprintln!("refused {path} for {}: {why}", w.user());
+                if status == StatusCode::FORBIDDEN {
+                    let mine = member_org(state, Some(w), via, None).await;
+                    audit_refusal(state, route, mine, w.user(), audit::Reason::AsNotMember);
+                }
+                Err(json_reply(status, json!({"error": why})))
+            }
+        }
+    })
+}
+
+/// The member a request acts for (`x-memstore-as`, which named `named`), and how they count as signed in, in place
+/// of the caller `who` (`via`) the request authenticated as, in `scope` (`named_scope`: a request's `?scope=`
+/// chose it):
+/// - on a server that identifies no one, the name as given (operator trust: that server identifies nobody
+///   else either), reading as its one caller reads: its runs' traces and sessions are kept to that name, and
+///   their rewards, its day's caps, the judge and the evidence gate are that name's;
+/// - else a recorder key's member: one the directory holds in the key's own org, and in its team for a team's
+///   key (never one only an email domain or a provider group admits: the key proves nothing about anyone), not
+///   disabled, in the key's own memory, never a scope a request names. They read as they would signed in: their
+///   own id, the closure pushed for them, and what is shared with the whole org.
+///
+/// A name that is no email that ACLs can name is a [`BadRequest`]; anyone else refused is [`Forbidden`].
+async fn act_as(
+    state: &State,
+    who: &Principal,
+    via: &SignIn,
+    scope: &Scope,
+    named_scope: bool,
+    named: &str,
+) -> Result<(Principal, SignIn)> {
+    let person = auth::norm_id(named.trim());
+    if !person.contains('@') || !auth::is_acl_id(&person) {
+        return Err(BadRequest(format!(
+            "x-memstore-as names a member by their email (letters, digits and . _ - @ $ only), not {named:?}"
+        ))
+        .into());
+    }
+    if state.fixed() {
+        return Ok((
+            Principal::from_parts(person, who.groups().to_vec()),
+            via.clone(),
+        ));
+    }
+    let forbidden = |m: String| -> anyhow::Error { Forbidden(m).into() };
+    let Some(k) = via.recorder_key() else {
+        return Err(forbidden(format!(
+            "{} may not act for anyone: x-memstore-as is a recorder key's",
+            who.user()
+        )));
+    };
+    let own = match &k.team {
+        Some(t) => Scope::team(&k.org, t)?,
+        None => Scope::org(&k.org)?,
+    };
+    if named_scope || *scope != own {
+        return Err(forbidden(format!(
+            "{} acts for {own}'s members in {own} only",
+            k.user()
+        )));
+    }
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store).await?;
+    if !dir.holds_member(&person, &k.org, k.team.as_deref()) {
+        return Err(forbidden(format!(
+            "{person} is not a member of {own} the directory holds (invited, synced or added), so {} may not act for them",
+            k.user()
+        )));
+    }
+    if state.closures.any_disabled(std::slice::from_ref(&person)) {
+        return Err(forbidden(format!("{person} is disabled")));
+    }
+    let mut groups = state.closures.apply(&person, vec![]);
+    let all = auth::acl::org_wide(&k.org);
+    if !groups.contains(&all) {
+        groups.push(all);
+    }
+    let as_via = SignIn {
+        person: true,
+        orgs: Some(std::collections::BTreeSet::from([k.org.clone()])),
+        ..Default::default()
+    };
+    Ok((Principal::from_parts(person, groups), as_via))
 }
 
 /// The workspace a request to a server that identifies no one selects (`--workspaces`): its own scope, or one
@@ -7016,8 +7304,10 @@ fn advice_procedures(args: &Value) -> Result<Option<bool>, ()> {
 }
 
 /// The advice for `question` (`crate::advice::get`), routed by the extraction model, for a session in `arm` (none:
-/// a caller outside sessions), with the notes it may be served (`crate::sessions::notes_for`). A note comes alone
-/// unless the call or the scope's admins (`set_settings {advice_procedures: true}`) ask for its procedures too.
+/// a caller outside sessions), with the notes it may be served (`crate::sessions::notes_for`), or none at all
+/// when `notes` is false (`POST /advice {notes: false}`): the compiled procedures alone, as if no note had been
+/// learned. A note comes alone unless the call or the scope's admins (`set_settings {advice_procedures: true}`)
+/// ask for its procedures too.
 async fn advice(
     session: &Session,
     store: &Store,
@@ -7025,11 +7315,16 @@ async fn advice(
     question: &str,
     (format, max_chars, procedures): Asked,
     arm: Option<&str>,
+    notes: bool,
 ) -> Result<Option<crate::advice::Advised>> {
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
     };
-    let notes = crate::sessions::notes_for(store, session.scope(), arm).await?;
+    let notes = if notes {
+        crate::sessions::notes_for(store, session.scope(), arm).await?
+    } else {
+        Some(Default::default())
+    };
     let procedures = match procedures {
         Some(p) => p,
         None => crate::people::directory::Directory::load(store)
@@ -7189,6 +7484,7 @@ async fn start_session(
             context,
             (crate::advice::Format::from_env(), max_chars, procedures),
             arm,
+            true,
         )
         .await
         {
@@ -7220,7 +7516,7 @@ async fn session_advice(
     }
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
     let arm = l.session.as_ref().map(|s| s.arm.as_str());
-    let found = advice(session, store, who, question, asked, arm).await?;
+    let found = advice(session, store, who, question, asked, arm, true).await?;
     let signed = provenance(who, "");
     crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
 }
@@ -7313,7 +7609,7 @@ async fn get_advice_tool(
             None,
             procedures.unwrap_or_default(),
         );
-        advice(session, store, who, question, asked, None)
+        advice(session, store, who, question, asked, None, true)
             .await
             .map(|found| match found {
                 Some(a) => format!(
