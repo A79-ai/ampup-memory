@@ -2020,16 +2020,23 @@ impl Store {
                 Err(e) => return Err(e).with_context(|| format!("create table {ns}.{name}")),
             }
         }
-        // Additive evolution: add any optional column the engine knows and the table lacks.
-        let table = self.catalog().load_table(&ident).await?;
-        let current = table.metadata().current_schema().clone();
-        let missing: Vec<_> = schema
-            .as_struct()
-            .fields()
-            .iter()
-            .filter(|f| current.field_by_name(&f.name).is_none())
-            .collect();
-        if !missing.is_empty() {
+        // Additive evolution: add any optional column the engine knows and the table lacks. Two
+        // processes on a newer engine both see the column missing and both add it: the loser's commit
+        // fails, and it reads the table again, where the column now is.
+        let mut evolved = false;
+        for attempt in 0.. {
+            let table = self.catalog().load_table(&ident).await?;
+            let current = table.metadata().current_schema().clone();
+            let missing: Vec<_> = schema
+                .as_struct()
+                .fields()
+                .iter()
+                .filter(|f| current.field_by_name(&f.name).is_none())
+                .collect();
+            if missing.is_empty() {
+                break;
+            }
+            evolved = true;
             let tx = Transaction::new(&table);
             let mut action = tx.update_schema();
             for f in missing {
@@ -2040,11 +2047,15 @@ impl Store {
                 );
                 action = action.add_column(AddColumn::optional(&f.name, (*f.field_type).clone()));
             }
-            action
-                .apply(tx)?
-                .commit(&*self.catalog())
-                .await
-                .with_context(|| format!("evolve schema of {ns}.{name}"))?;
+            match action.apply(tx)?.commit(&*self.catalog()).await {
+                Ok(_) => break,
+                Err(_) if attempt < 3 => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("evolve schema of {ns}.{name}"));
+                }
+            }
+        }
+        if evolved {
             self.invalidate(ns, name);
         }
         Ok(())
