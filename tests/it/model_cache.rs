@@ -1,6 +1,7 @@
 //! The model-call cache (`MEMSTORE_MODEL_CACHE`) against real `--local` stores and a fake model: a memory built a
-//! second time, in a fresh store from the same inputs (a corpus, a goal, scored runs loaded in a batch), asks the
-//! model nothing. `goal compile` and `advice` say every call came from the cache, and the runs get the same ids.
+//! second time, in a fresh store from the same inputs (a corpus, its compile sources, scored runs loaded in a
+//! batch), asks the model nothing. `compile` and `advice` say every call came from the cache, and the runs get the
+//! same ids.
 //! With the cache off, the same build asks again. A request made differently each time (a random fence, a random
 //! run id, episodes read in whatever order their bodies arrive) would be a miss here, and paid for on every build.
 
@@ -21,7 +22,7 @@ fn model() -> Arc<Mutex<Model>> {
         finished: true,
         replies: vec![
             (
-                "You maintain a skill library",
+                "You maintain the skill library",
                 json!({"skills": [{"slug": "replace-lost-card", "title": "Replace a lost card",
                     "when": "A customer reports a lost card", "steps": ["Verify the customer",
                     "Freeze the card with freeze_card", "Order a replacement with order_card"],
@@ -43,7 +44,7 @@ fn model() -> Arc<Mutex<Model>> {
             ),
             (
                 "An organization's agents work in the situations below",
-                json!({"links": {"cards/lost-card": ["banking/replace-lost-card"]}}),
+                json!({"links": {"cards/lost-card": ["replace-lost-card"]}}),
             ),
         ],
         raw: vec![("You write advice for an organization's agents", NOTE.into())],
@@ -84,28 +85,21 @@ pub(crate) async fn memstore(
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// What building one store printed: `goal compile`'s line, `runs load`'s ids and `advice`'s JSON.
+/// What building one store printed: `compile`'s line, `runs load`'s ids and `advice`'s JSON.
 struct Built {
     compiled: String,
     runs: String,
     advice: Value,
 }
 
-/// A store built as a benchmark's fold is: the corpus loaded, the goal set and compiled, the scored runs loaded in
-/// one batch, advice learned.
+/// A store built as a benchmark's fold is: the corpus loaded and compiled, the scored runs loaded in one batch,
+/// advice learned.
 async fn build(store: &Path, inputs: &Path, home: &Path, port: u16, env: &[(&str, &str)]) -> Built {
     let s = store.to_str().unwrap();
     let file = |f: &str| inputs.join(f).display().to_string();
     memstore(&["load", &file("corpus"), "--local", s], home, port, env).await;
-    memstore(
-        &["goal", "set", "org", &file("goal.json"), "--local", s],
-        home,
-        port,
-        env,
-    )
-    .await;
     let compiled = memstore(
-        &["goal", "compile", "org", "banking", "--local", s],
+        &["compile", "org", "--sources", "*", "--local", s],
         home,
         port,
         env,
@@ -153,13 +147,6 @@ async fn a_memory_built_again_from_the_same_inputs_pays_for_no_model_call() {
     })
     .collect();
     std::fs::write(inputs.join("corpus/episodes.jsonl"), docs.join("\n") + "\n").unwrap();
-    std::fs::write(
-        inputs.join("goal.json"),
-        json!({"id": "banking", "statement": "Serve a bank's customers by its written policy.",
-               "status": "active"})
-        .to_string(),
-    )
-    .unwrap();
     let runs: Vec<String> = [
         ("I lost my card", "ordered a replacement", -1.0),
         ("My card is gone", "ordered a replacement", -1.0),

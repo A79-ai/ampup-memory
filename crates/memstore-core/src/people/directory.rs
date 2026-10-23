@@ -626,11 +626,17 @@ fn domain_of(user: &str) -> Option<&str> {
 /// its org's; one set by neither takes its default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
-    /// Whether the engine compiles active goals' skills and AIP graphs as their sources come in
-    /// (`crate::compile`): a model call per batch of sources, and documents written back into the scope. On
-    /// unless set false: AIP procedures are what a goal gets by default.
+    /// Whether the engine compiles the scope's skill library and AIP graphs from its `compile_sources` as they
+    /// come in (`crate::compile`): a model call per batch of sources, and documents written back into the
+    /// scope. On unless set false, so it turns compiling off where sources are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile: Option<bool>,
+    /// The sources the scope's skill library is compiled from: source prefixes (`kb:`, `github:`), or `*` for
+    /// every source. Unset, nothing is compiled (or what the server's `MEMSTORE_COMPILE_SOURCES` names): a
+    /// compile is the learning model reading every source, so it is chosen, never on by default. An empty
+    /// list unsets it, back to the org's (or the server's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_sources: Option<Vec<String>>,
     /// Whether the engine learns advice from the scope's rewarded runs on its own, and judges runs nobody
     /// rewarded (`crate::advice_loop`): model calls over every recorder's traces, so an admin opts in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -662,6 +668,7 @@ pub struct Settings {
 impl Settings {
     pub fn is_empty(&self) -> bool {
         self.compile.is_none()
+            && self.compile_sources.is_none()
             && self.advice.is_none()
             && self.advice_procedures.is_none()
             && self.extract.is_none()
@@ -675,6 +682,9 @@ impl Settings {
     fn merge(&mut self, other: Settings) {
         if other.compile.is_some() {
             self.compile = other.compile;
+        }
+        if other.compile_sources.is_some() {
+            self.compile_sources = other.compile_sources;
         }
         if other.advice.is_some() {
             self.advice = other.advice;
@@ -1421,11 +1431,26 @@ impl Directory {
         }
     }
 
-    /// Whether the engine compiles goals' skills in `scope` (`crate::compile`): its team's `compile` setting,
+    /// Whether the engine may compile `scope`'s skill library (`crate::compile`): its team's `compile` setting,
     /// else its org's; on where neither sets it. A scope the directory doesn't hold (a `serve --local` server's
-    /// own, a user's) has no admin to set it, so it compiles too.
+    /// own, a user's) has no admin to set it, so it may too. What it compiles is [`Self::compile_sources`].
     pub fn compiles(&self, scope: &crate::Scope) -> bool {
         self.setting(scope, |s| s.compile, true)
+    }
+
+    /// The sources `scope`'s skill library is compiled from (source prefixes, or `*`): its team's
+    /// `compile_sources`, else its org's; none where neither sets a list, or in a scope the directory doesn't
+    /// hold.
+    pub fn compile_sources(&self, scope: &crate::Scope) -> Option<Vec<String>> {
+        let org = scope.org_name().and_then(|o| self.orgs.get(o))?;
+        let set = |s: &Settings| s.compile_sources.clone().filter(|v| !v.is_empty());
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(set)
+            .or_else(|| set(&org.settings))
     }
 
     /// Whether the engine extracts `scope`'s episodes no goal reads, goal-blind (`crate::extract`): its team's
@@ -2290,8 +2315,20 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"advice\": true|false, \"advice_procedures\": true|false, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
+            }
+            if let Some(sources) = &settings.compile_sources {
+                if sources.len() > 50 {
+                    refuse!("compile_sources names at most 50 source prefixes");
+                }
+                for p in sources {
+                    if p.trim().is_empty() || p.trim() != p || p.len() > 200 {
+                        refuse!(
+                            "invalid compile source {p:?}: a source prefix (kb:, github:A79-ai/) or * for every source"
+                        );
+                    }
+                }
             }
             // A model spends the platform's model budget: the operator's to choose, never an org admin's.
             if settings.sets_models() && !superuser {

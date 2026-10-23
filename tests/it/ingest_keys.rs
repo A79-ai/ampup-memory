@@ -333,8 +333,8 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
     }
     // What the server writes and reads back as its own, an org's key may not write: its source families
     // (agents' notes and closures, goals, compiled skills; with the same body the key's episode would be the
-    // server's, under the key's ACL), its document keys (a goal, a goal's skills: agents are served the newest
-    // version), or a record dated far ahead (it would outrank every later version of its document).
+    // server's, under the key's ACL), its document keys (a goal, a compiled skill or its index: agents are served
+    // the newest version), or a record dated far ahead (it would outrank every later version of its document).
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -355,18 +355,30 @@ async fn an_orgs_ingest_key_writes_into_its_own_org_and_nowhere_else() {
         ),
         ("a goal", one("goal:win-rate", None, now)),
         ("a goal, upper case", one("GOAL:win-rate", None, now)),
-        ("a compiled skill", one("compile:win-rate", None, now)),
+        ("a compiled skill", one("compile:skills", None, now)),
+        (
+            "an old goal's compiled skill",
+            one("compile:win-rate", None, now),
+        ),
         (
             "a goal's document",
             one("note:crm:1", Some("goals/win-rate"), now),
         ),
         (
             "a skill's document",
-            one("note:crm:1", Some("goals/win-rate/skills/triage"), now),
+            one("note:crm:1", Some("skills/triage"), now),
+        ),
+        (
+            "the skills' index",
+            one("note:crm:1", Some("skills/index"), now),
         ),
         (
             "an AIP's document",
-            one("note:crm:1", Some("goals/win-rate/aip/triage"), now),
+            one("note:crm:1", Some("aip/triage"), now),
+        ),
+        (
+            "an old goal's skill",
+            one("note:crm:1", Some("goals/win-rate/skills/triage"), now),
         ),
         ("the goals root", one("note:crm:1", Some("goals"), now)),
         ("learned advice", one("advice:learn", None, now)),

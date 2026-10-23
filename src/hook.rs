@@ -714,8 +714,25 @@ async fn report(client: &Client) -> Result<()> {
             println!("tools: {}", tools.join(", "));
             return Ok(());
         }
+        let sources: Vec<&str> = d["compile_sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str())
+            .collect();
+        let compiling = if d.get("compile_sources").is_none() {
+            // A server from before compile sources says only on or off.
+            on(&d["compile"]).to_string()
+        } else if sources.is_empty() {
+            "off (no compile sources: an admin's set_settings {compile_sources: [\"<source prefix>\"]})"
+                .to_string()
+        } else if d["compile"] == true {
+            format!("on, from {}", sources.join(", "))
+        } else {
+            "off (an admin's set_settings {compile: false})".to_string()
+        };
         println!(
-            "extraction {}; goals compile: {}",
+            "extraction {}; skills compile: {}",
             match (d["extraction"] == true, d["extract_unclaimed"] == true) {
                 (false, _) => "off (no model: episodes are kept, no facts taken)",
                 (true, true) => "on, for everything remembered",
@@ -723,7 +740,7 @@ async fn report(client: &Client) -> Result<()> {
                     "on for goals that extract only: sessions and notes no goal reads aren't (an admin's \
                      set_settings {extract: true} turns it on)",
             },
-            on(&d["compile"])
+            compiling
         );
         // A server older than these fields says nothing of them.
         for g in d["goals"].as_array().into_iter().flatten() {

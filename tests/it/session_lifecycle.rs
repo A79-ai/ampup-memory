@@ -968,7 +968,7 @@ async fn the_tool_hooks_fire_the_served_notes_triggers_mid_run() {
 }
 
 /// Routing models often shorten a key to its last part (a situation's without its category, a skill's slug without
-/// `skill:<goal>/`), or write the key after a line of prose. `POST /advice` serves the one line such a name means;
+/// `skill:`), or write the key after a line of prose. `POST /advice` serves the one line such a name means;
 /// a name that is no line's last part is still served nothing.
 #[tokio::test]
 async fn a_key_the_router_shortens_is_still_served() {

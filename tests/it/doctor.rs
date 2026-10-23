@@ -119,7 +119,7 @@ async fn doctor_says_who_where_what_runs_and_how_the_last_hook_went() {
         "org acme".into(),
         "the server sees you as alice@acme.com in org:acme: reads and writes".into(),
         "extraction on for goals that extract only: sessions and notes no goal reads aren't".into(),
-        "; goals compile: on".into(),
+        "; skills compile: off (no compile sources: an admin's set_settings {compile_sources: [\"<source prefix>\"]})".into(),
         "advice: 0 notes, 0 past the evidence bar (helped 3 people); learning off, routing on; sessions: 20% trial, 15% holdout".into(),
         "last hook: none has run here yet".into(),
     ] {

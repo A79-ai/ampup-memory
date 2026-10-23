@@ -1,21 +1,30 @@
-//! Corpus-to-skill and AIP, per goal, inside the engine.
+//! Corpus-to-skill and AIP, per scope, inside the engine.
 //!
-//! For each active goal, the episodes its sources select are compiled into the goal's **skill library**
-//! (corpus-to-skill): skills a future agent follows in a situation the goal meets. Each one has the
-//! situation (*When*), numbered steps with the exact tools, values and checks the sources give, an *If*
-//! line per edge case, and the sources it rests on. Each skill the library gains or changes is then
-//! compiled into an **AIP step graph**: purpose, triggers, exclusions, and ordered steps with named inputs
-//! and outputs, the portable prose subset of AIP v0.3. Both are documents kept in versions in the scope:
-//! - `goals/<goal>/skills/<slug>`: the skill, markdown, with its sources;
-//! - `goals/<goal>/aip/<slug>`: its AIP graph, JSON;
-//! - `goals/<goal>/skills/index`: the routing index, one line per skill (when to use it, where its graph is).
+//! The episodes a scope's compile sources select are compiled into the scope's **skill library**
+//! (corpus-to-skill): skills a future agent follows in a situation the organization's documents describe.
+//! Each one has the situation (*When*), numbered steps with the exact tools, values and checks the sources
+//! give, an *If* line per edge case, and the sources it rests on. Each skill the library gains or changes is
+//! then compiled into an **AIP step graph**: purpose, triggers, exclusions, and ordered steps with named
+//! inputs and outputs, the portable prose subset of AIP v0.3. Both are documents kept in versions in the
+//! scope:
+//! - `skills/<slug>`: the skill, markdown, with its sources;
+//! - `aip/<slug>`: its AIP graph, JSON;
+//! - `skills/index`: the routing index, one line per skill (when to use it, where its graph is).
+//!
+//! **What compiles.** The sources are source prefixes (`kb:`, `github:`), or `*` for every source: the org's
+//! (or team's) `compile_sources` setting, else the server's `MEMSTORE_COMPILE_SOURCES` ([`sources_for`]).
+//! Unset, nothing compiles: a compile is the learning model reading every source, so a scope's admins choose
+//! it. No goal is read. The library used to be compiled per goal, from the goal's statement and guidance;
+//! on ORCA-bench, SWE-ContextBench and τ²-bench banking a neutral goal's library served advice as well as the
+//! task's own goal's (benchmarks `evals/advice/GOAL-EXPERIMENTS.md`), so the prompt is the
+//! neutral one.
 //!
 //! **As episodes come in.** `memstore serve` runs this after extraction, on its own timer
-//! (`MEMSTORE_COMPILE_SECS`, default 60), for every active goal whose `compile` isn't false. Like an
-//! extraction, what it read is recorded in `extractions`, here under the compiler's id
-//! (`compile:<goal>@<goal hash>:<model>@<prompt hash>`). So each episode is compiled once per goal content,
-//! prompt and model: a new episode updates the library, and a changed goal or prompt compiles the history
-//! again. `memstore goal compile` runs the same thing on any branch, as a memory build does.
+//! (`MEMSTORE_COMPILE_SECS`, default 60), in every scope that has compile sources and doesn't turn
+//! compiling off (`compile: false`). Like an extraction, what it read is recorded in `extractions`, here
+//! under the compiler's id (`compile:<sources hash>:<model>@<prompt hash>`). So each episode is compiled once
+//! per sources, prompt and model: a new episode updates the library, and changed sources or a changed prompt
+//! compile the history again. `memstore compile` runs the same thing on any branch, as a memory build does.
 //!
 //! **Audiences.** Sources whose ACLs differ never share a batch. A skill, its graph and its index are
 //! readable by exactly the ACL of the sources they were compiled from, so a skill never shows a reader what
@@ -35,15 +44,51 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::extract::{Extractor, Refused};
-use crate::goal::{self, Stored};
 use crate::{Episode, Extraction, FAILED_TRY, Principal, Scope, Store};
+
+/// Where the skills and the routing indexes are kept: `skills/<slug>`, `skills/index` (one per audience).
+pub const SKILLS: &str = "skills/";
+/// Where the skills' AIP graphs are kept: `aip/<slug>`.
+pub const AIP: &str = "aip/";
+/// The source of every document a compile writes, one of the server's own families: nothing extracts it.
+const SOURCE: &str = "compile:skills";
+
+/// The compile sources `scope` has: its org's (or team's) `compile_sources`, else the server's
+/// `MEMSTORE_COMPILE_SOURCES` (comma-separated). None, nothing compiles.
+pub fn sources_for(
+    dir: Option<&crate::people::directory::Directory>,
+    scope: &Scope,
+) -> Vec<String> {
+    dir.and_then(|d| d.compile_sources(scope))
+        .unwrap_or_else(|| {
+            parse_sources(&std::env::var("MEMSTORE_COMPILE_SOURCES").unwrap_or_default())
+        })
+}
+
+/// Compile sources from a comma-separated list: `kb:,file:`, or `*`.
+pub fn parse_sources(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Whether an episode is one of the compile sources: its source has one of the prefixes (any, with `*`).
+/// Documents (skills, notes, other kept-in-versions writes) are never sources.
+fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
+    document.is_none()
+        && sources
+            .iter()
+            .any(|p| p == "*" || source.starts_with(p.as_str()))
+}
 
 /// Sources per model call, and their text in all: `MEMSTORE_COMPILE_BATCH` (default 12) and
 /// `MEMSTORE_COMPILE_BATCH_CHARS` (default 60,000). Rounds run one after another, since each sees the library
@@ -88,12 +133,9 @@ fn parallel() -> usize {
     env_count("MEMSTORE_COMPILE_PARALLEL", 4)
 }
 
-const C2S_PROMPT: &str = "You maintain a skill library for one goal of an organization's memory. A skill is \
-what a future agent should do in one situation the goal meets.
-
-GOAL: {statement}
-WHAT TO KEEP (the goal's guidance):
-{guidance}
+const C2S_PROMPT: &str = "You maintain the skill library of an organization's memory: what its documents say \
+and how to do what they describe. A skill is what a future agent should do in one situation the documents \
+describe.
 
 The library's skills so far (slug: title):
 {index}
@@ -152,7 +194,6 @@ struct Skill {
 /// What a skill document's first line records, so an update keeps its sources and audience.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Meta {
-    goal: String,
     slug: String,
     acl: Vec<String>,
     sources: Vec<String>,
@@ -181,10 +222,10 @@ struct Aip {
     steps: Vec<AipStep>,
 }
 
-/// What one run did for one goal.
+/// What one run did in one scope.
 #[derive(Debug, Default, PartialEq)]
 pub struct Compiled {
-    /// The goal's sources read and recorded as compiled.
+    /// The compile sources read and recorded as compiled.
     pub episodes: usize,
     /// Episodes its sources don't select, recorded so they aren't looked at again.
     pub skipped: usize,
@@ -205,18 +246,19 @@ fn short_hash(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The compiler's id for `goal`: its content, the prompts and the model. A change to any compiles again.
-pub fn compiler_id(goal: &Stored, cx: &Extractor) -> String {
-    let g = serde_json::to_vec(&goal.goal).unwrap_or_default();
+/// The compiler's id for `sources`: them, the prompts and the model. A change to any compiles again.
+pub fn compiler_id(sources: &[String], cx: &Extractor) -> String {
+    let mut s = sources.to_vec();
+    s.sort();
+    s.dedup();
     let prompts = format!("{C2S_PROMPT}{AIP_PROMPT}");
     let model = match aip_model(cx) {
         Some(m) => format!("{}+aip={m}", cx.model()),
         None => cx.model().to_string(),
     };
     format!(
-        "compile:{}@{}:{model}@{}",
-        goal.goal.id,
-        short_hash(&g),
+        "compile:{}:{model}@{}",
+        short_hash(s.join("\n").as_bytes()),
         short_hash(prompts.as_bytes())
     )
 }
@@ -354,7 +396,7 @@ fn words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn markdown(goal: &str, meta: &Meta, s: &Skill) -> String {
+fn markdown(meta: &Meta, s: &Skill) -> String {
     let mut out = format!(
         "<!-- memstore skill {} -->\n# {}\n\n**When:** {}\n\n**Steps:**\n",
         serde_json::to_string(meta).unwrap_or_default(),
@@ -371,29 +413,31 @@ fn markdown(goal: &str, meta: &Meta, s: &Skill) -> String {
         }
     }
     out += &format!(
-        "\n**Sources:** {}\n\n(goal `{goal}`; AIP graph: `{}`)\n",
+        "\n**Sources:** {}\n\n(AIP graph: `{}`)\n",
         meta.names.join(", "),
-        aip_key(goal, &meta.slug)
+        aip_key(&meta.slug)
     );
     out
 }
 
 /// A skill's document key.
-pub(crate) fn skill_key(goal: &str, slug: &str) -> String {
-    format!("{}{goal}/skills/{slug}", goal::PREFIX)
+pub(crate) fn skill_key(slug: &str) -> String {
+    format!("{SKILLS}{slug}")
 }
 
 /// A skill's AIP graph's document key.
-pub(crate) fn aip_key(goal: &str, slug: &str) -> String {
-    format!("{}{goal}/aip/{slug}", goal::PREFIX)
+pub(crate) fn aip_key(slug: &str) -> String {
+    format!("{AIP}{slug}")
 }
 
-fn index_key(goal: &str, acl: &[String]) -> String {
-    format!(
-        "{}{goal}/skills/index{}",
-        goal::PREFIX,
-        audience_suffix(acl)
-    )
+/// Whether a key under [`SKILLS`] is a routing index (`skills/index`, `skills/index~<hash>`), not a skill.
+pub(crate) fn is_index(key: &str) -> bool {
+    key.strip_prefix(SKILLS)
+        .is_some_and(|k| k == "index" || k.starts_with("index~"))
+}
+
+fn index_key(acl: &[String]) -> String {
+    format!("{SKILLS}index{}", audience_suffix(acl))
 }
 
 /// A skill document's meta line and text.
@@ -409,7 +453,6 @@ fn parse_skill(body: &[u8]) -> Option<(Meta, String)> {
 impl Extractor {
     async fn c2s(
         &self,
-        goal: &goal::Goal,
         index: &str,
         context: &str,
         sources: &[(String, String)],
@@ -417,20 +460,6 @@ impl Extractor {
         let texts: Vec<&str> = sources.iter().map(|(_, t)| t.as_str()).collect();
         let f = fence(&texts);
         let mut prompt = C2S_PROMPT
-            .replace("{statement}", &goal.statement)
-            .replace(
-                "{guidance}",
-                &if goal.schema.guidance.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    goal.schema
-                        .guidance
-                        .iter()
-                        .map(|g| format!("- {g}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                },
-            )
             .replace(
                 "{index}",
                 if index.is_empty() {
@@ -499,9 +528,9 @@ impl Extractor {
     }
 }
 
-fn aip_json(goal: &str, slug: &str, a: &Aip, sources: &[String]) -> Value {
+fn aip_json(slug: &str, a: &Aip, sources: &[String]) -> Value {
     json!({
-        "aip": "0.3", "name": slug, "goal": goal, "skill": skill_key(goal, slug),
+        "aip": "0.3", "name": slug, "skill": skill_key(slug),
         "purpose": a.purpose, "trigger_when": a.trigger_when, "do_not_use_when": a.do_not_use_when,
         "steps": a.steps.iter().map(|s| json!({"name": s.name, "description": s.description,
             "inputs": s.inputs.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
@@ -510,20 +539,18 @@ fn aip_json(goal: &str, slug: &str, a: &Aip, sources: &[String]) -> Value {
     })
 }
 
-/// The skills a goal has for one audience: slug -> (meta, text).
+/// The skills the scope has for one audience: slug -> (meta, text).
 async fn library(
     store: &Store,
     scope: &Scope,
     branch: &str,
-    goal: &str,
     acl: &[String],
 ) -> Result<BTreeMap<String, (Meta, String)>> {
     let session = store.pin(scope, branch).await?;
     let who = reader(acl);
     let mut out = BTreeMap::new();
-    let prefix = format!("{}{goal}/skills/", goal::PREFIX);
-    for key in session.documents(&who, &prefix, None) {
-        if key.contains("/skills/index") {
+    for key in session.documents(&who, SKILLS, None) {
+        if is_index(&key) {
             continue;
         }
         if let Some((_, _, body)) = session.document(store, &who, &key, None).await?
@@ -536,20 +563,22 @@ async fn library(
     Ok(out)
 }
 
-/// Compile up to `limit` new sources of `goal` on `branch`: update its skills and their AIP graphs, a batch
-/// at a time, each batch one commit.
+/// Compile up to `limit` new episodes of `scope` that `sources` select, on `branch`: update the scope's skills
+/// and their AIP graphs, a batch at a time, each batch one commit. No sources, nothing is compiled.
 pub async fn run(
     store: &Store,
     scope: &Scope,
     branch: &str,
-    goal: &Stored,
+    sources: &[String],
     cx: &Extractor,
     limit: usize,
 ) -> Result<Compiled> {
-    let id = compiler_id(goal, cx);
-    let gid = goal.goal.id.clone();
-    let actor = format!("compile:{gid}");
     let mut done = Compiled::default();
+    if sources.is_empty() {
+        return Ok(done);
+    }
+    let id = compiler_id(sources, cx);
+    let actor = SOURCE;
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
         let want = (limit - done.episodes - done.failed).min(4 * batch());
@@ -573,13 +602,12 @@ pub async fn run(
             facts: n,
             tokens: None,
         };
-        // Not this goal's sources (or documents): recorded, so later runs don't look at them again.
-        let (mine, other): (Vec<Episode>, Vec<Episode>) = todo.into_iter().partition(|e| {
-            goal.goal
-                .selects(&e.source, e.occurred_at, e.document.as_deref())
-        });
-        // This round compiles `want` of the goal's sources; the rest wait for the next round, so only what this
-        // round handles counts as tried.
+        // Not compile sources (or documents): recorded, so later runs don't look at them again.
+        let (mine, other): (Vec<Episode>, Vec<Episode>) = todo
+            .into_iter()
+            .partition(|e| selects(sources, &e.source, e.document.as_deref()));
+        // This round compiles `want` of the sources; the rest wait for the next round, so only what this round
+        // handles counts as tried.
         let mine: Vec<Episode> = mine.into_iter().take(want).collect();
         tried.extend(mine.iter().chain(&other).map(|e| e.episode_id.clone()));
         tried.extend(unreadable.iter().cloned());
@@ -611,7 +639,7 @@ pub async fn run(
                 batches.last_mut().unwrap().push(e);
             }
             for batch in batches {
-                match compile_batch(store, scope, branch, &gid, &acl, &batch, cx, &id).await {
+                match compile_batch(store, scope, branch, &acl, &batch, cx, &id).await {
                     Ok((docs, skills, aip, dropped)) => {
                         let mut read = std::mem::take(&mut pending);
                         read.extend(
@@ -620,7 +648,7 @@ pub async fn run(
                                 .map(|e| row(e.episode_id.clone(), skills as i64)),
                         );
                         store
-                            .commit_compiled(scope, branch, &actor, &docs, &read)
+                            .commit_compiled(scope, branch, actor, &docs, &read)
                             .await?;
                         done.episodes += batch.len();
                         done.skills += skills;
@@ -628,13 +656,13 @@ pub async fn run(
                         done.dropped += dropped;
                     }
                     Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                        eprintln!("compile {gid}: {e:#}");
+                        eprintln!("compile {scope}: {e:#}");
                         pending.extend(batch.iter().map(|e| row(e.episode_id.clone(), FAILED_TRY)));
                         done.failed += batch.len();
                     }
                     Err(e) => {
                         // The API is down: nothing is recorded, so these come back next run.
-                        eprintln!("compile {gid}: {e:#}");
+                        eprintln!("compile {scope}: {e:#}");
                         done.failed += batch.len();
                         done.unavailable += batch.len();
                         stop = true;
@@ -648,7 +676,7 @@ pub async fn run(
         }
         if !pending.is_empty() {
             store
-                .commit_compiled(scope, branch, &actor, &[], &pending)
+                .commit_compiled(scope, branch, actor, &[], &pending)
                 .await?;
         }
         if stop {
@@ -659,22 +687,16 @@ pub async fn run(
 }
 
 /// One batch: the skills it creates or changes, their AIP graphs and the audience's index, as documents.
-#[allow(clippy::too_many_arguments)]
 async fn compile_batch(
     store: &Store,
     scope: &Scope,
     branch: &str,
-    gid: &str,
     acl: &[String],
     batch: &[Episode],
     cx: &Extractor,
     compiler: &str,
 ) -> Result<(Vec<Episode>, usize, usize, usize)> {
-    let goal = goal::get(&store.pin(scope, branch).await?, store, &reader(acl), gid)
-        .await?
-        .context("the goal went away")?
-        .goal;
-    let lib = library(store, scope, branch, gid, acl).await?;
+    let lib = library(store, scope, branch, acl).await?;
     let handles: Vec<(String, &Episode)> = batch
         .iter()
         .enumerate()
@@ -716,7 +738,7 @@ async fn compile_batch(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let skills = cx.c2s(&goal, &index, &context, &sources).await?;
+    let skills = cx.c2s(&index, &context, &sources).await?;
     let by_handle: HashMap<&str, &Episode> =
         handles.iter().map(|(h, e)| (h.as_str(), *e)).collect();
     let names: HashMap<String, String> = batch
@@ -746,7 +768,11 @@ async fn compile_batch(
             .iter()
             .filter_map(|h| by_handle.get(h.as_str()).map(|e| e.episode_id.clone()))
             .collect();
-        let base = s.slug.split('~').next().unwrap_or("").to_string();
+        let base = match s.slug.split('~').next().unwrap_or("") {
+            // `skills/index` is the routing index's key.
+            "index" => "index-skill".to_string(),
+            b => b.to_string(),
+        };
         if cited.is_empty() || !kebab(&base) || s.steps.is_empty() || s.when.trim().is_empty() {
             dropped += 1;
             continue;
@@ -766,17 +792,15 @@ async fn compile_batch(
             }
         }
         let meta = Meta {
-            goal: gid.into(),
             slug: slug.clone(),
             acl: acl.to_vec(),
             sources: all,
             names: all_names,
             compiler: compiler.into(),
         };
-        let text = markdown(gid, &meta, &s);
+        let text = markdown(&meta, &s);
         docs.push(
-            Episode::sourced(&format!("compile:{gid}"), text.as_bytes(), &entries)
-                .version_of(&skill_key(gid, &slug)),
+            Episode::sourced(SOURCE, text.as_bytes(), &entries).version_of(&skill_key(&slug)),
         );
         written.push((slug, text, meta.sources));
     }
@@ -793,17 +817,14 @@ async fn compile_batch(
     for (slug, g, srcs) in graphs {
         match g {
             Ok(Some(a)) => {
-                let body = serde_json::to_vec_pretty(&aip_json(gid, &slug, &a, &srcs))?;
-                docs.push(
-                    Episode::sourced(&format!("compile:{gid}"), &body, &entries)
-                        .version_of(&aip_key(gid, &slug)),
-                );
+                let body = serde_json::to_vec_pretty(&aip_json(&slug, &a, &srcs))?;
+                docs.push(Episode::sourced(SOURCE, &body, &entries).version_of(&aip_key(&slug)));
                 aip_n += 1;
             }
             // A graph that didn't validate, or that the model refused: the skill stays without one.
             Ok(None) => dropped += 1,
             Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                eprintln!("compile {gid}: AIP for {slug}: {e:#}");
+                eprintln!("compile {scope}: AIP for {slug}: {e:#}");
                 dropped += 1;
             }
             Err(e) => return Err(e),
@@ -818,38 +839,18 @@ async fn compile_batch(
         for (slug, text, _) in &written {
             lines.insert(slug.clone(), text.clone());
         }
-        let mut index = format!(
-            "# Skills for goal `{gid}`\n\nOne line per skill: when to use it, then its AIP graph.\n\n"
-        );
+        let mut index =
+            "# Skills compiled from documents\n\nOne line per skill: when to use it, then its \
+                         AIP graph.\n\n"
+                .to_string();
         for (slug, text) in lines {
             let when = text
                 .lines()
                 .find_map(|l| l.strip_prefix("**When:** "))
                 .unwrap_or("");
-            index += &format!("- `{slug}`: {when} (`{}`)\n", aip_key(gid, &slug));
+            index += &format!("- `{slug}`: {when} (`{}`)\n", aip_key(&slug));
         }
-        docs.push(
-            Episode::sourced(&format!("compile:{gid}"), index.as_bytes(), &entries)
-                .version_of(&index_key(gid, acl)),
-        );
+        docs.push(Episode::sourced(SOURCE, index.as_bytes(), &entries).version_of(&index_key(acl)));
     }
     Ok((docs, written.len(), aip_n, dropped))
-}
-
-/// Every active goal of `scope` on `branch` that compiles, and what compiling each did.
-pub async fn run_goals(
-    store: &Store,
-    scope: &Scope,
-    branch: &str,
-    cx: &Extractor,
-    limit: usize,
-) -> Result<Vec<(String, Compiled)>> {
-    let session = store.pin(scope, branch).await?;
-    let goals = goal::list(&session, store, &Principal::new("compile", &[]), false).await?;
-    let mut out = vec![];
-    for g in goals.into_iter().filter(|g| g.goal.compile != Some(false)) {
-        let r = run(store, scope, branch, &g, cx, limit).await?;
-        out.push((g.goal.id.clone(), r));
-    }
-    Ok(out)
 }

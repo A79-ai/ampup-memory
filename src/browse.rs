@@ -2,9 +2,9 @@
 //!
 //! - `sources/…`: episodes by their source split at `:` (`slack:C09:1712.3` is `sources/slack/C09/1712.3`).
 //! - `entities/<type>/<key>`: facts by the entity they are about (`deal:42` is `entities/deal/42`).
-//! - `skills/<goal>/<slug>`: the skills compiled for a goal (`crate::compile`), there only when the caller may
-//!   read one on the branch read. A goal's folder lists its routing index and each skill with when it applies;
-//!   a skill reads as its markdown with its AIP step graph.
+//! - `skills/<slug>`: the skills compiled from the scope's documents (`crate::compile`), there only when the
+//!   caller may read one on the branch read. The folder lists the routing index and each skill with when it
+//!   applies; a skill reads as its markdown with its AIP step graph.
 //!
 //! A path is a JSON array of segments, so a segment may hold `/`. Every listing is built from what the
 //! caller may read and nothing else: an episode they can't see is in no count and names no folder, and a
@@ -101,8 +101,8 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
     }
 }
 
-/// The scope's branches, main first, each with the compiled skills the caller may read on it: skills usually
-/// live on a goal's branch, so a reader on main learns where to look.
+/// The scope's branches, main first, each with the compiled skills the caller may read on it: a memory build
+/// often compiles on a branch of its own, so a reader on main learns where to look.
 async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value> {
     let mut names: Vec<String> = store.branch_heads(scope).await?.into_keys().collect();
     names.sort_by_key(|b| (b.as_str() != crate::MAIN, b.clone()));
@@ -112,10 +112,7 @@ async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value
     let mut out = vec![];
     for b in names {
         let session = store.pin(scope, &b).await?;
-        let skills = skill_keys(&session, who)
-            .values()
-            .map(Vec::len)
-            .sum::<usize>();
+        let skills = skill_keys(&session, who).len();
         out.push(json!({"name": b, "skills": skills}));
     }
     Ok(json!({"branches": out}))
@@ -141,10 +138,7 @@ async fn ls(
             let (eps, facts) =
                 tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
             let entities = by_entity(&facts).len();
-            let skills = skill_keys(session, who)
-                .values()
-                .map(Vec::len)
-                .sum::<usize>();
+            let skills = skill_keys(session, who).len();
             let mut children = vec![
                 json!({"name": "entities", "kind": "folder", "path": ["entities"], "count": entities}),
                 json!({"name": "skills", "kind": "folder", "path": ["skills"], "count": skills}),
@@ -290,41 +284,31 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
     )
 }
 
-/// Each goal's compiled skills the caller may read, by goal: (slug, document key). The routing indexes (one per
-/// audience, `skills/index` or `skills/index~<hash>`) are not skills.
-fn skill_keys(session: &Session, who: &Principal) -> BTreeMap<String, Vec<(String, String)>> {
-    let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for key in session.documents(who, crate::goal::PREFIX, None) {
-        let Some((goal, slug)) = key
-            .strip_prefix(crate::goal::PREFIX)
-            .and_then(|r| r.split_once("/skills/"))
-        else {
-            continue;
-        };
-        if slug.is_empty() || slug.contains('/') || slug.starts_with("index") {
-            continue;
-        }
-        out.entry(goal.to_string())
-            .or_default()
-            .push((slug.to_string(), key.clone()));
-    }
-    out
-}
-
-/// A goal's routing indexes the caller may read, by name (`index`, `index~<hash>`), as document keys.
-fn index_keys(session: &Session, who: &Principal, goal: &str) -> Vec<(String, String)> {
-    let prefix = format!("{}{goal}/skills/index", crate::goal::PREFIX);
+/// The compiled skills the caller may read: (slug, document key). The routing indexes (one per audience,
+/// `skills/index` or `skills/index~<hash>`) are not skills.
+fn skill_keys(session: &Session, who: &Principal) -> Vec<(String, String)> {
     session
-        .documents(who, &prefix, None)
+        .documents(who, crate::compile::SKILLS, None)
         .into_iter()
+        .filter(|k| !crate::compile::is_index(k))
         .filter_map(|k| {
-            let name = k.rsplit_once("/skills/")?.1.to_string();
-            (name == "index" || name.starts_with("index~")).then_some((name, k))
+            let slug = k.strip_prefix(crate::compile::SKILLS)?.to_string();
+            (!slug.is_empty() && !slug.contains('/')).then_some((slug, k))
         })
         .collect()
 }
 
-/// `skills/…`: the goals with compiled skills, a goal's index and skills, or one of them read in full.
+/// The routing indexes the caller may read, by name (`index`, `index~<hash>`), as document keys.
+fn index_keys(session: &Session, who: &Principal) -> Vec<(String, String)> {
+    session
+        .documents(who, crate::compile::SKILLS, None)
+        .into_iter()
+        .filter(|k| crate::compile::is_index(k))
+        .filter_map(|k| Some((k.strip_prefix(crate::compile::SKILLS)?.to_string(), k)))
+        .collect()
+}
+
+/// `skills/…`: the routing indexes and the compiled skills, or one of them read in full.
 async fn skills(
     store: &Store,
     session: &Session,
@@ -332,25 +316,14 @@ async fn skills(
     path: &[String],
     page: impl Fn(Vec<Value>) -> Value,
 ) -> Result<Value> {
-    let by_goal = skill_keys(session, who);
     match &path[1..] {
-        [] => Ok(page(
-            by_goal
-                .iter()
-                .map(|(g, s)| {
-                    json!({"name": g, "kind": "folder", "path": ["skills", g], "count": s.len()})
-                })
-                .collect(),
-        )),
-        [g] => {
-            let Some(skills) = by_goal.get(g) else {
-                return Err(NotFound.into());
-            };
+        [] => {
+            let skills = skill_keys(session, who);
             // When each skill applies, from the index lines (`- `slug`: when (`aip key`)`) of every index
             // the caller may read.
             let mut when: BTreeMap<String, String> = BTreeMap::new();
             let mut children = vec![];
-            for (name, key) in index_keys(session, who, g) {
+            for (name, key) in index_keys(session, who) {
                 let Some((_, at, body)) = session.document(store, who, &key, None).await? else {
                     continue;
                 };
@@ -363,21 +336,24 @@ async fn skills(
                     };
                     lines += 1;
                     let w = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
-                    when.entry(slug.to_string()).or_insert_with(|| w.to_string());
+                    when.entry(slug.to_string())
+                        .or_insert_with(|| w.to_string());
                 }
-                children.push(json!({"name": name, "kind": "skill_index", "path": ["skills", g, name],
-                                     "count": lines, "occurred_at": at}));
+                children.push(
+                    json!({"name": name, "kind": "skill_index", "path": ["skills", name],
+                                     "count": lines, "occurred_at": at}),
+                );
             }
             children.extend(skills.iter().map(|(slug, _)| {
-                json!({"name": slug, "kind": "skill", "path": ["skills", g, slug],
+                json!({"name": slug, "kind": "skill", "path": ["skills", slug],
                        "when": when.get(slug)})
             }));
             children.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             Ok(page(children))
         }
-        [g, name] => {
-            let index = name == "index" || name.starts_with("index~");
-            let key = format!("{}{g}/skills/{name}", crate::goal::PREFIX);
+        [name] => {
+            let key = crate::compile::skill_key(name);
+            let index = crate::compile::is_index(&key);
             let Some((id, at, body)) = session.document(store, who, &key, None).await? else {
                 return Err(NotFound.into());
             };
@@ -387,12 +363,12 @@ async fn skills(
                 Some((first, rest)) if first.starts_with("<!-- memstore skill ") => rest,
                 _ => text.as_ref(),
             };
-            let mut v = json!({"path": path, "goal": g, "name": name,
+            let mut v = json!({"path": path, "name": name,
                                "kind": if index { "skill_index" } else { "skill" },
                                "markdown": markdown, "episode_id": id, "occurred_at": at});
             if !index {
                 let graph = session
-                    .document(store, who, &format!("{}{g}/aip/{name}", crate::goal::PREFIX), None)
+                    .document(store, who, &crate::compile::aip_key(name), None)
                     .await?;
                 v["aip"] = graph.map_or(Value::Null, |(_, _, b)| {
                     serde_json::from_slice(&b)

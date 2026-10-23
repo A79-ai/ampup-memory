@@ -11,7 +11,7 @@ import type { Branch, Focus, Me, Namespace, Selection } from "./types";
 // The focus lives in the address bar's hash, so a view can be linked to and survives a reload:
 //   #/f/sources/slack/C09   a folder      #/e/entities/deal/42   an entity
 //   #/x/<episode id>        an episode    #/q/<text>             a search
-//   #/s/skills/<goal>/<slug> a compiled skill (or its goal's index)
+//   #/s/skills/<slug>       a compiled skill (or the index)
 //   #/t/<tool>              the Tools tab, a tool picked
 // Each segment is URI-encoded, so one may hold `/`. `?ns=` picks the memstore (a `memstore-*` namespace on
 // GKE), `?org=&team=` (or `?scope=`) the memory within it and `?branch=` the branch read (main by default).
@@ -173,7 +173,7 @@ export function Browser() {
     focus && (focus.kind === "folder" || focus.kind === "entity" || focus.kind === "skill") ? focus.path : null;
   const branchList = branches?.key === memoryKey ? branches.list : undefined;
   const branch = sel.branch ?? "main";
-  // Skills usually live on a goal's branch: say where, when there are none on the one read.
+  // A build often compiles skills on a branch of its own: say where, when there are none on the one read.
   const elsewhere =
     branchList && !branchList.some((b) => b.name === branch && b.skills > 0)
       ? branchList.filter((b) => b.name !== branch && b.skills > 0)
@@ -265,7 +265,7 @@ export function Browser() {
           <select
             className="picker mono"
             aria-label="Branch"
-            title="The branch you are reading: compiled skills usually live on their goal's branch"
+            title="The branch you are reading: a build may compile skills on a branch of its own"
             value={branch}
             onChange={(e) => pickBranch(e.target.value)}
           >
@@ -391,7 +391,7 @@ function BranchInput({ branch, onPick }: { branch: string; onPick: (b: string) =
       <input
         className="picker mono"
         aria-label="Branch"
-        title="The branch you are reading (this memstore can't list them): compiled skills usually live on their goal's branch"
+        title="The branch you are reading (this memstore can't list them): a build may compile skills on a branch of its own"
         placeholder="branch: main"
         value={v}
         onChange={(e) => setV(e.target.value)}

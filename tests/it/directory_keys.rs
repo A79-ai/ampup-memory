@@ -443,7 +443,8 @@ async fn a_directory_key_manages_its_orgs_members_and_nothing_else() {
         json!({"op": "create_key", "org": "initech", "name": "feed", "team": "keyed", "role": "ingest",
                "key": new_key("feed")}),
         json!({"op": "create_team", "org": "initech", "team": "tuned"}),
-        json!({"op": "set_settings", "org": "initech", "team": "tuned", "settings": {"compile": false}}),
+        json!({"op": "set_settings", "org": "initech", "team": "tuned",
+               "settings": {"compile": false, "compile_sources": ["kb:", "github:A79-ai/"]}}),
         json!({"op": "create_team", "org": "initech", "team": "mapped"}),
         json!({"op": "map_group", "org": "initech", "group": "okta-eng", "team": "mapped"}),
         json!({"op": "create_team", "org": "initech", "team": "joined"}),
@@ -454,6 +455,22 @@ async fn a_directory_key_manages_its_orgs_members_and_nothing_else() {
         let (status, body) = post(&admin, ADMIN_KEY, &[], &change).await;
         assert_eq!(status, 200, "{change}: {body}");
     }
+    // A compile source is a source prefix or *, nothing blank or padded.
+    let (status, body) = post(
+        &admin,
+        ADMIN_KEY,
+        &[],
+        &json!({"op": "set_settings", "org": "initech", "settings": {"compile_sources": [" kb:"]}}),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid compile source"),
+        "{body}"
+    );
     for (team, says) in [
         ("keyed", "service keys (feed)"),
         ("tuned", "team settings"),
@@ -492,6 +509,11 @@ async fn a_directory_key_manages_its_orgs_members_and_nothing_else() {
     assert!(v["teams"].get("plain").is_none(), "{v}");
     assert_eq!(v["keys"]["feed"]["team"], "keyed", "{v}");
     assert_eq!(v["team_settings"]["tuned"]["compile"], false, "{v}");
+    assert_eq!(
+        v["team_settings"]["tuned"]["compile_sources"],
+        json!(["kb:", "github:A79-ai/"]),
+        "{v}"
+    );
     assert_eq!(v["groups"]["okta-eng"], json!(["mapped"]), "{v}");
     assert_eq!(v["domains"]["initech.com"], "joined", "{v}");
     // The admin still can.

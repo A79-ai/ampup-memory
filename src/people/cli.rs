@@ -203,17 +203,21 @@ pub enum OrgCmd {
         #[arg(long, conflicts_with = "rules")]
         clear: bool,
     },
-    /// Show the org's settings, or set them (the org's, or with --team one team's): whether it compiles goals,
-    /// learns advice, serves a note with its procedures and extracts goal-blind (org admins), and the models it
-    /// runs on, on the server's backends
+    /// Show the org's settings, or set them (the org's, or with --team one team's): what it compiles skills
+    /// from, whether it learns advice, serves a note with its procedures and extracts goal-blind (org admins),
+    /// and the models it runs on, on the server's backends
     /// (the operator only, as a model spends the platform's budget; "" puts one back to the server's)
     Settings {
         org: String,
         #[arg(long)]
         team: Option<String>,
-        /// Compile active goals' skills and AIP graphs (default true)
+        /// Compile the skill library where compile sources are set (default true; false turns it off)
         #[arg(long)]
         compile: Option<bool>,
+        /// The sources the skill library is compiled from: source prefixes (kb:,github:) or * for every
+        /// source ("" unsets them)
+        #[arg(long)]
+        compile_sources: Option<String>,
         /// Learn advice from rewarded runs on its own (default false)
         #[arg(long)]
         advice: Option<bool>,
@@ -226,7 +230,7 @@ pub enum OrgCmd {
         /// The model facts are extracted with (e.g. anthropic/claude-haiku-5.5)
         #[arg(long)]
         extract_model: Option<String>,
-        /// The model goals' skill libraries are compiled with (e.g. qwen/qwen3.7-plus)
+        /// The model skill libraries are compiled with (e.g. qwen/qwen3.7-plus)
         #[arg(long)]
         compile_model: Option<String>,
         /// The model each skill's AIP graph is compiled with (e.g. anthropic/claude-haiku-5.5)
@@ -951,6 +955,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             org,
             team,
             compile,
+            compile_sources,
             advice,
             advice_procedures,
             extract,
@@ -960,6 +965,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         }) => {
             let settings = directory::Settings {
                 compile: *compile,
+                compile_sources: compile_sources
+                    .as_deref()
+                    .map(crate::compile::parse_sources),
                 advice: *advice,
                 advice_procedures: *advice_procedures,
                 extract: *extract,

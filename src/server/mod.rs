@@ -723,9 +723,10 @@ pub async fn serve_with(
             }
         });
     }
-    // AIP (`crate::compile`), which subsumes corpus-to-skill: each active goal's skills and their AIP graphs
-    // follow its sources as they come in, compiled once per episode. On by default, as a goal's procedures are
-    // what it gets by default; `MEMSTORE_COMPILE=off` turns it off for the server.
+    // AIP (`crate::compile`), which subsumes corpus-to-skill: a scope's skills and their AIP graphs follow its
+    // compile sources as they come in, compiled once per episode. Only where a scope has compile sources (its
+    // org's or team's `compile_sources`, else `MEMSTORE_COMPILE_SOURCES`); `MEMSTORE_COMPILE=off` turns it off
+    // for the server.
     if let Some(cx) = crate::extract::Extractor::compile_from_env()? {
         let st = state.clone();
         let every = std::env::var("MEMSTORE_COMPILE_SECS")
@@ -733,7 +734,7 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(60), Duration::from_secs);
         eprintln!(
-            "compiling goals' skills and AIP graphs with {}{}{}",
+            "compiling skill libraries and AIP graphs with {}{}{}, where a scope has compile sources",
             cx.model(),
             std::env::var("MEMSTORE_AIP_MODEL")
                 .ok()
@@ -755,33 +756,34 @@ pub async fn serve_with(
                 tokio::time::sleep(wait).await;
                 let store = st.store.read().unwrap().clone();
                 let scopes = walk.next(&st, &store).await;
-                // Everywhere but where an org's or a team's admins turned it off (`set_settings`). A scope the
-                // directory doesn't hold (a `serve --local` server's own) compiles.
+                // Where a scope has compile sources, but where an org's or a team's admins turned compiling off
+                // (`set_settings`). A scope the directory doesn't hold (a `serve --local` server's own) takes
+                // the server's `MEMSTORE_COMPILE_SOURCES`.
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
-                let scopes = scopes
+                let scopes: Vec<(Scope, Vec<String>)> = scopes
                     .into_iter()
-                    .filter(|s| dir.as_ref().is_some_and(|d| d.compiles(s)));
+                    .filter(|s| dir.as_ref().is_some_and(|d| d.compiles(s)))
+                    .map(|s| {
+                        let sources = crate::compile::sources_for(dir.as_ref(), &s);
+                        (s, sources)
+                    })
+                    .filter(|(_, sources)| !sources.is_empty())
+                    .collect();
                 let (mut read, mut down) = (0, 0);
-                for scope in scopes {
+                for (scope, sources) in scopes {
                     // The org's (or team's) models, where the operator chose them (`set_settings`).
                     let cx = scoped_models(&cx, dir.as_ref(), &scope);
-                    match crate::compile::run_goals(&store, &scope, crate::MAIN, &cx, 100).await {
-                        Ok(runs) => {
-                            for (goal, r) in runs {
-                                if r.episodes + r.failed > 0 {
-                                    eprintln!(
-                                        "compiled {scope} goal {goal}: {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
-                                        r.episodes,
-                                        r.skills,
-                                        r.aip,
-                                        r.dropped,
-                                        r.failed,
-                                        r.unavailable
-                                    );
-                                }
-                                read += r.episodes;
-                                down += r.unavailable;
+                    match crate::compile::run(&store, &scope, crate::MAIN, &sources, &cx, 100).await
+                    {
+                        Ok(r) => {
+                            if r.episodes + r.failed > 0 {
+                                eprintln!(
+                                    "compiled {scope}: {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
+                                    r.episodes, r.skills, r.aip, r.dropped, r.failed, r.unavailable
+                                );
                             }
+                            read += r.episodes;
+                            down += r.unavailable;
                         }
                         Err(e) => eprintln!("compiling {scope} failed: {e:#}"),
                     }
@@ -2497,16 +2499,22 @@ async fn ingest_episodes(
 const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
 
 /// Source families the server writes itself and reads back as its own: agents' notes and closures
-/// (`mcp:remember_memory:<author>:...`), goals (`goal:<id>`), compiled skills (`compile:<goal>`) and learned
+/// (`mcp:remember_memory:<author>:...`), goals (`goal:<id>`), compiled skills (`compile:skills`) and learned
 /// advice (`advice:learn`). An org's
 /// key may not ingest under them: with the same body its episode would be the server's (ids hash source and
 /// body, and the newest ACL row wins), and the server would take it for its own. Any `mcp:` source is
 /// refused, not just the tool it names today.
 const RESERVED_SOURCES: [&str; 4] = ["mcp:", "goal:", "compile:", "advice:"];
 
-/// Document keys the server writes itself: goals and their compiled skills and AIPs ([`crate::goal::PREFIX`]),
-/// and learned advice ([`crate::advice::PREFIX`]), which `get_advice` serves as the scope's own.
-const RESERVED_DOCUMENTS: [&str; 2] = [crate::goal::PREFIX, crate::advice::PREFIX];
+/// Document keys the server writes itself: goals ([`crate::goal::PREFIX`]), compiled skills and their AIP graphs
+/// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]), and learned advice ([`crate::advice::PREFIX`]), which
+/// `get_advice` serves as the scope's own.
+const RESERVED_DOCUMENTS: [&str; 4] = [
+    crate::goal::PREFIX,
+    crate::compile::SKILLS,
+    crate::compile::AIP,
+    crate::advice::PREFIX,
+];
 
 /// The largest version of a starter document a note may write (the hooks send files of up to this).
 const STARTER_MAX_BYTES: usize = 64 * 1024;
@@ -6524,14 +6532,13 @@ async fn mcp(
                     .unwrap()
                     .push(remember_tool(writes, scope));
             }
-            // Skills compiled for a goal (`crate::compile`), and their AIP graphs, and those learned from runs
-            // (`crate::advice`: a note is `advice/<category>/<situation>`).
+            // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, and those learned
+            // from runs (`crate::advice`: a note is `advice/<category>/<situation>`).
             if may_read
                 && listed.offers("skills")
-                && (session
-                    .documents(who, crate::goal::PREFIX, None)
-                    .iter()
-                    .any(|k| k.contains("/skills/"))
+                && (!session
+                    .documents(who, crate::compile::SKILLS, None)
+                    .is_empty()
                     || session
                         .documents(who, crate::advice::PREFIX, None)
                         .iter()
@@ -7144,98 +7151,85 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     json!(tools)
 }
 
-/// The `skills` tool, offered when a goal has compiled skills or a note was learned from runs.
+/// The `skills` tool, offered when the scope has compiled skills or a note was learned from runs.
 fn skills_tool() -> Value {
     json!({
         "name": "skills",
         "description": "Skills this memory has: those learned from this organization's past runs (what got the \
-            right outcome in a kind of task, and the pitfalls of the runs that didn't), and those compiled for its \
-            goals from its sources (numbered steps with the exact tools, values and checks, and an AIP step graph \
-            for each). With no arguments: the learned skills, each with when it applies, then each goal's routing \
-            index. With skill alone: that learned skill in full. With goal and skill: that compiled skill in full, \
-            with its AIP graph.",
+            right outcome in a kind of task, and the pitfalls of the runs that didn't), and those compiled from its \
+            documents (numbered steps with the exact tools, values and checks, and an AIP step graph for each). \
+            With no arguments: the learned skills, each with when it applies, then the compiled skills' routing \
+            index. With skill: that skill in full, a learned one (`<category>/<situation>`) with where it came \
+            from, a compiled one (its slug) with its AIP graph.",
         "inputSchema": {"type": "object", "properties": {
-            "goal": {"type": "string", "description": "A goal id, for a compiled skill"},
-            "skill": {"type": "string", "description": "A learned skill's key, or with goal a compiled skill's slug, from the list"},
+            "skill": {"type": "string", "description": "A skill's key, from the list"},
         }},
     })
 }
 
 /// The `skills` tool: the learned skills and the routing indexes the caller may read, or one skill (a learned one
-/// with where it came from, or a compiled one with its AIP graph).
+/// with where it came from, or a compiled one with its AIP graph). A `goal`, from before skills were compiled per
+/// scope, is ignored.
 async fn skills_text(
     session: &Session,
     store: &Store,
     who: &Principal,
     args: &Value,
 ) -> Result<String> {
-    let goal = args["goal"].as_str().filter(|g| !g.is_empty());
     let skill = args["skill"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let (None, Some(k)) = (goal, skill) {
+    // A learned skill's key is `<category>/<situation>`; a compiled one's is its slug (`skill:<slug>` as an answer
+    // names it).
+    if let Some(k) = skill.filter(|k| k.contains('/')) {
         let Some((s, note)) = crate::advice::learned_one(session, store, who, k).await? else {
-            return Err(ToolError(format!(
-                "no skill {k} learned from runs that you may read (a compiled skill is named with its goal)"
-            ))
-            .into());
+            return Err(
+                ToolError(format!("no skill {k} learned from runs that you may read")).into(),
+            );
         };
         return Ok(format!("{}\n\n{}", s.line(), note.trim()));
     }
-    if let (Some(g), Some(slug)) = (goal, skill) {
-        let skill = session
-            .document(
-                store,
-                who,
-                &format!("{}{g}/skills/{slug}", crate::goal::PREFIX),
-                None,
-            )
-            .await?;
-        let Some((_, _, body)) = skill else {
-            return Err(ToolError(format!("goal {g} has no skill {slug} you may read")).into());
+    if let Some(k) = skill {
+        let slug = k.strip_prefix("skill:").unwrap_or(k);
+        let body = session
+            .document(store, who, &crate::compile::skill_key(slug), None)
+            .await?
+            .filter(|_| !crate::compile::is_index(&crate::compile::skill_key(slug)));
+        let Some((_, _, body)) = body else {
+            return Err(ToolError(format!("no skill {k} that you may read")).into());
         };
         let text = String::from_utf8_lossy(&body);
         let text = text.split_once("-->\n").map_or(text.as_ref(), |(_, t)| t);
         let graph = session
-            .document(
-                store,
-                who,
-                &format!("{}{g}/aip/{slug}", crate::goal::PREFIX),
-                None,
-            )
+            .document(store, who, &crate::compile::aip_key(slug), None)
             .await?
             .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_else(|| "(no AIP graph yet)".into());
         return Ok(format!("{text}\n## AIP step graph\n\n{graph}"));
     }
     let mut out = vec![];
-    // The skills learned from runs, unless the caller asked for one goal's.
-    if goal.is_none() {
-        let learned = crate::advice::learned(session, store, who).await?;
-        if !learned.is_empty() {
-            let lines: Vec<String> = learned
-                .iter()
-                .map(|(s, when)| {
-                    format!(
-                        "- `{}`: {when} (version {}, {})",
-                        s.key,
-                        s.version,
-                        s.provenance()
-                    )
-                })
-                .collect();
-            out.push(format!(
-                "# Skills learned from runs\n\nOne line per kind of task this memory learned from past runs, by its \
-                 key (pass it as skill to read it), with when it applies.\n\n{}\n",
-                lines.join("\n")
-            ));
-        }
+    let learned = crate::advice::learned(session, store, who).await?;
+    if !learned.is_empty() {
+        let lines: Vec<String> = learned
+            .iter()
+            .map(|(s, when)| {
+                format!(
+                    "- `{}`: {when} (version {}, {})",
+                    s.key,
+                    s.version,
+                    s.provenance()
+                )
+            })
+            .collect();
+        out.push(format!(
+            "# Skills learned from runs\n\nOne line per kind of task this memory learned from past runs, by its \
+             key (pass it as skill to read it), with when it applies.\n\n{}\n",
+            lines.join("\n")
+        ));
     }
-    for key in session.documents(who, crate::goal::PREFIX, None) {
-        let in_goal = goal.is_none_or(|g| key.starts_with(&format!("{}{g}/", crate::goal::PREFIX)));
-        if in_goal
-            && key.contains("/skills/index")
+    for key in session.documents(who, crate::compile::SKILLS, None) {
+        if crate::compile::is_index(&key)
             && let Some((_, _, body)) = session.document(store, who, &key, None).await?
         {
             out.push(String::from_utf8_lossy(&body).into_owned());
@@ -7249,7 +7243,7 @@ async fn skills_text(
 }
 
 /// `GET /doctor`: how the caller's memory in `scope` runs, for `memstore doctor` and `/memstore:status`: what
-/// they may do there, whether a model extracts, routes advice and learns it, whether goals compile and advice is
+/// they may do there, whether a model extracts, routes advice and learns it, whether skills compile and advice is
 /// learned on its own there, and the notes the caller may read (how many passed the evidence bar), with the bar
 /// and the session arms.
 async fn doctor_report(
@@ -7306,7 +7300,10 @@ async fn doctor_report(
         // What extraction here refused since the server started: facts dropped, and the last episode whose
         // every fact was refused.
         "extraction_refusals": refusals,
-        "compile": dir.as_ref().is_none_or(|d| d.compiles(scope)),
+        // Whether the scope's skill library compiles, and from which sources (`crate::compile`).
+        "compile": dir.as_ref().is_none_or(|d| d.compiles(scope))
+            && !crate::compile::sources_for(dir.as_ref(), scope).is_empty(),
+        "compile_sources": crate::compile::sources_for(dir.as_ref(), scope),
         "advice": {
             "routing": set(Extractor::route_from_env()),
             "learning": learning,

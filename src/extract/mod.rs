@@ -455,7 +455,7 @@ impl Extractor {
         )
     }
 
-    /// The model that compiles goals' AIP procedures, skills and their step graphs (`crate::compile`):
+    /// The model that compiles a scope's skill library and its AIP step graphs (`crate::compile`):
     /// `MEMSTORE_COMPILE` and its `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the
     /// extractor's (`MEMSTORE_EXTRACT…`), then to the same default. `MEMSTORE_COMPILE=off` turns compiling off.
     pub fn compile_from_env() -> Result<Option<Self>> {
@@ -472,7 +472,8 @@ impl Extractor {
     /// (`MEMSTORE_COMPILE…`), then to the extractor's, so learning stays on the backend and credentials a
     /// deployment chose. Its model is `MEMSTORE_ADVICE_MODEL` alone, else the backend's strong default (Claude
     /// Opus 5.5 on OpenRouter and Anthropic): learning is a few long calls that need the strongest model, and
-    /// never the small one extraction runs on. `MEMSTORE_ADVICE=off` turns learning off.
+    /// never the small one extraction runs on. `MEMSTORE_ADVICE=off` turns learning off; `MEMSTORE_COMPILE=off`
+    /// turns compiling off alone, so learning skips it for the extractor's backend.
     pub fn advice_from_env() -> Result<Option<Self>> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         Self::from_vars(
@@ -481,9 +482,13 @@ impl Extractor {
                 var(k).or_else(|| {
                     (k != "MEMSTORE_ADVICE_MODEL")
                         .then(|| {
-                            var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_COMPILE", 1)).or_else(
-                                || var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_EXTRACT", 1)),
-                            )
+                            var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_COMPILE", 1))
+                                .filter(|v| {
+                                    k != "MEMSTORE_ADVICE" || !v.eq_ignore_ascii_case("off")
+                                })
+                                .or_else(|| {
+                                    var(&k.replacen("MEMSTORE_ADVICE", "MEMSTORE_EXTRACT", 1))
+                                })
                         })
                         .flatten()
                 })
@@ -496,7 +501,8 @@ impl Extractor {
     /// `MEMSTORE_JUDGE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to advice's, then
     /// compile's, then extraction's. Its model is `MEMSTORE_JUDGE_MODEL` alone, else the backend's small default
     /// (Claude Haiku 5.5 on OpenRouter and Anthropic): it reads one session at a time, as many times as there are
-    /// sessions, and says whether advice was applied; it writes no lessons. `MEMSTORE_JUDGE=off` judges nothing.
+    /// sessions, and says whether advice was applied; it writes no lessons. `MEMSTORE_JUDGE=off` judges nothing;
+    /// `MEMSTORE_COMPILE=off` turns compiling off alone, so the judge skips it.
     pub fn judge_from_env() -> Result<Option<Self>> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         Self::from_vars(
@@ -507,7 +513,13 @@ impl Extractor {
                         .then(|| {
                             ["MEMSTORE_ADVICE", "MEMSTORE_COMPILE", "MEMSTORE_EXTRACT"]
                                 .iter()
-                                .find_map(|p| var(&k.replacen("MEMSTORE_JUDGE", p, 1)))
+                                .find_map(|p| {
+                                    var(&k.replacen("MEMSTORE_JUDGE", p, 1)).filter(|v| {
+                                        !(k == "MEMSTORE_JUDGE"
+                                            && *p == "MEMSTORE_COMPILE"
+                                            && v.eq_ignore_ascii_case("off"))
+                                    })
+                                })
                         })
                         .flatten()
                 })
@@ -1617,11 +1629,18 @@ async fn run_with(
         }
         tried.extend(todo.iter().map(|e| e.episode_id.clone()));
         tried.extend(unreadable.iter().cloned());
-        // Goals and what's compiled for them (`goals/…`) are about the memory, not sources: read, no facts.
+        // Goals and the compiled skills (`goals/…`, `skills/…`, `aip/…`) are about the memory, not sources: read,
+        // no facts.
         let (todo, own): (Vec<Episode>, Vec<Episode>) = todo.into_iter().partition(|e| {
-            !e.document
-                .as_deref()
-                .is_some_and(|d| d.starts_with(crate::goal::PREFIX))
+            !e.document.as_deref().is_some_and(|d| {
+                [
+                    crate::goal::PREFIX,
+                    crate::compile::SKILLS,
+                    crate::compile::AIP,
+                ]
+                .iter()
+                .any(|p| d.starts_with(p))
+            })
         });
         let schema = schema.as_deref();
         // In a strictly typed scope, one offer per episode type, and what they add to the schema (their

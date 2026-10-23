@@ -236,6 +236,24 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Compile the scope's skill library and their AIP step graphs (which subsumes corpus-to-skill) from the
+    /// compile sources it hasn't yet, on a branch; `memstore serve` does this on its own as sources come in.
+    /// Uses MEMSTORE_COMPILE (or MEMSTORE_EXTRACT; default OpenRouter, Claude Opus 5.5)
+    Compile {
+        scope: String,
+        /// Source prefixes to compile (`kb:,file:`), or `*` for every source; else the scope's
+        /// `compile_sources` setting, else MEMSTORE_COMPILE_SOURCES
+        #[arg(long)]
+        sources: Option<String>,
+        #[arg(long, default_value = memstore::MAIN)]
+        branch: String,
+        /// At most this many sources this time
+        #[arg(long, default_value_t = 100_000)]
+        limit: usize,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Learn advice from the scope's rewarded runs (`record_run`, `reward_run`): sort them into situations,
     /// then write a note per situation with enough runs that went wrong, served by `get_advice`
     Advice {
@@ -615,21 +633,6 @@ enum GoalCmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
-    /// Compile a goal's AIP procedures, skills and their step graphs (which subsumes corpus-to-skill), from the
-    /// sources it hasn't yet, on a branch; `memstore serve` does this on its own as sources come in. Uses
-    /// MEMSTORE_COMPILE (or MEMSTORE_EXTRACT; default OpenRouter, Claude Opus 5.5)
-    Compile {
-        scope: String,
-        id: String,
-        #[arg(long, default_value = memstore::MAIN)]
-        branch: String,
-        /// At most this many sources this time
-        #[arg(long, default_value_t = 100_000)]
-        limit: usize,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
     /// Read the history a goal's sources name with what its current version offers: episodes no version read
     /// are read whole, those an earlier version read are asked only what was added since. Newest first,
     /// resumable; a second run reads nothing. Only a goal that extracts ("extract": true). Uses MEMSTORE_EXTRACT;
@@ -850,6 +853,61 @@ MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-b
 
 /// `memstore qa-log`: the answer log, as JSON lines.
 /// `memstore advice`.
+/// `memstore compile`: the scope's skill library from `sources` (else the scope's own compile sources) on `branch`.
+async fn compile(
+    store: &Store,
+    scope: &str,
+    sources: Option<&str>,
+    branch: &str,
+    limit: usize,
+) -> Result<()> {
+    let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "no compile model: {}",
+            NO_MODEL.replacen(
+                "set MEMSTORE_EXTRACT (",
+                "set MEMSTORE_COMPILE or MEMSTORE_EXTRACT (",
+                1
+            )
+        )
+    })?;
+    let scope_ = Scope::parse(scope)?;
+    let sources = match sources {
+        Some(s) => memstore::compile::parse_sources(s),
+        None => {
+            let dir = memstore::people::directory::Directory::load(store)
+                .await
+                .ok();
+            memstore::compile::sources_for(dir.as_ref(), &scope_)
+        }
+    };
+    anyhow::ensure!(
+        !sources.is_empty(),
+        "{scope} has no compile sources: pass --sources kb:,file: (or * for every source), or set the org's \
+         compile_sources"
+    );
+    let r = memstore::compile::run(store, &scope_, branch, &sources, &cx, limit).await?;
+    println!(
+        "{scope} on {branch}: {} with {}: {} sources compiled ({} not compile sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
+        sources.join(","),
+        cx.model(),
+        r.episodes,
+        r.skipped,
+        r.skills,
+        r.aip,
+        r.dropped,
+        r.failed,
+        r.unavailable,
+        cx.calls()
+    );
+    anyhow::ensure!(
+        r.unavailable == 0,
+        "the compile API was down for {} sources; run again",
+        r.unavailable
+    );
+    Ok(())
+}
+
 async fn advice(store: &Store, scope: &str, acl: &[String], min_wrong: usize) -> Result<()> {
     let cx = memstore::extract::Extractor::advice_from_env()?.ok_or_else(|| {
         anyhow::anyhow!(
@@ -1111,7 +1169,8 @@ fn principal(user: &str) -> Principal {
 fn builds(cmd: &Cmd) -> bool {
     matches!(
         cmd,
-        Cmd::Goal(GoalCmd::Compile { .. } | GoalCmd::Backfill { .. })
+        Cmd::Goal(GoalCmd::Backfill { .. })
+            | Cmd::Compile { .. }
             | Cmd::Extract { .. }
             | Cmd::Advice { .. }
             | Cmd::Aggregate { .. }
@@ -1189,9 +1248,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             g @ (GoalCmd::Set {
                 local: Some(dir), ..
             }
-            | GoalCmd::Compile {
-                local: Some(dir), ..
-            }
             | GoalCmd::List {
                 local: Some(dir), ..
             }
@@ -1201,6 +1257,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         ) => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return goal(&store, g.clone()).await;
+        }
+        Cmd::Compile {
+            scope,
+            sources,
+            branch,
+            limit,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return compile(&store, scope, sources.as_deref(), branch, *limit).await;
         }
         Cmd::Advice {
             scope,
@@ -1664,6 +1730,13 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::QaLog { scope, goal, .. } => qa_log(&store, &scope, goal.as_deref()).await?,
         Cmd::Runs(r) => runs(&store, r).await?,
+        Cmd::Compile {
+            scope,
+            sources,
+            branch,
+            limit,
+            ..
+        } => compile(&store, &scope, sources.as_deref(), &branch, limit).await?,
         Cmd::Advice {
             scope,
             acl,
@@ -2088,51 +2161,6 @@ async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
             }
         }
         GoalCmd::Check { .. } => unreachable!("handled before the catalog"),
-        GoalCmd::Compile {
-            scope,
-            id,
-            branch,
-            limit,
-            local: _,
-        } => {
-            let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no compile model: {}",
-                    NO_MODEL.replacen(
-                        "set MEMSTORE_EXTRACT (",
-                        "set MEMSTORE_COMPILE or MEMSTORE_EXTRACT (",
-                        1
-                    )
-                )
-            })?;
-            let scope_ = Scope::parse(&scope)?;
-            let session = store.pin(&scope_, &branch).await?;
-            let Some(g) = goal::get(&session, store, &who, &id).await? else {
-                anyhow::bail!("{scope} has no goal {id} on {branch}");
-            };
-            anyhow::ensure!(
-                g.goal.status != goal::Status::Closed,
-                "goal {id} is closed: nothing compiles for it"
-            );
-            let r = memstore::compile::run(store, &scope_, &branch, &g, &cx, limit).await?;
-            println!(
-                "{scope} on {branch}: goal {id} with {}: {} sources compiled ({} not its sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
-                cx.model(),
-                r.episodes,
-                r.skipped,
-                r.skills,
-                r.aip,
-                r.dropped,
-                r.failed,
-                r.unavailable,
-                cx.calls()
-            );
-            anyhow::ensure!(
-                r.unavailable == 0,
-                "the compile API was down for {} sources; run again",
-                r.unavailable
-            );
-        }
         GoalCmd::Backfill {
             scope,
             id,

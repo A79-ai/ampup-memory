@@ -1,10 +1,10 @@
-//! Browsing a goal's compiled skills (`/browse` at `skills/…`), as the memory UI does it. A real `memstore
-//! serve` over HTTP on a local catalog; goal `deals` compiled on its own branch `deals`, as `goal compile` leaves
-//! it: a skill everyone may read with its AIP graph and the index naming it, and one compiled from a source only
-//! bob may read, with its own index (`index~<hash>`) and no graph yet.
+//! Browsing a scope's compiled skills (`/browse` at `skills/…`), as the memory UI does it. A real `memstore
+//! serve` over HTTP on a local catalog; skills compiled on a build branch `deals`, as `memstore compile --branch`
+//! leaves them: a skill everyone may read with its AIP graph and the index naming it, and one compiled from a
+//! source only bob may read, with its own index (`index~<hash>`) and no graph yet.
 //!
 //! On main there are no skills, so alice's root has no `skills/`, and `branches` tells her where they are. On
-//! the branch she walks `skills/deals`: the index and the skill with when it applies, then the skill's markdown
+//! the branch she walks `skills/`: the index and the skill with when it applies, then the skill's markdown
 //! (the compiler's own first line dropped) with its AIP graph. Bob's skill and index are nowhere in what she
 //! gets, and reading them by path is 404; bob finds both, and his skill shows it has no graph.
 
@@ -34,7 +34,7 @@ fn key_row(id: &str, key: &str, user: &str) -> Value {
 
 /// One version of a compiled document, as `crate::compile` writes it.
 fn doc(key: &str, body: &str, acl: &[&str]) -> Episode {
-    Episode::sourced("compile:deals", body.as_bytes(), acl).version_of(key)
+    Episode::sourced("compile:skills", body.as_bytes(), acl).version_of(key)
 }
 
 /// A `/browse` request on `branch` as `bearer`: the HTTP status and the answer.
@@ -75,7 +75,7 @@ fn child<'a>(v: &'a Value, name: &str) -> &'a Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_what_they_may_read() {
+async fn a_reader_browses_compiled_skills_on_their_branch_and_sees_only_what_they_may_read() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
         .await
@@ -94,24 +94,20 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         # Finalize meeting time\n\n**When:** a prospect pushes back on a proposed time\n\n**Steps:**\n\
         1. Offer two new times.\n\n**Sources:** email:hubspot:m1\n";
     let graph = json!({"aip": "0.3", "name": "finalize-meeting-time", "steps": [{"description": "Offer two new times."}]});
-    let index = "# Skills for goal `deals`\n\nOne line per skill: when to use it, then its AIP graph.\n\n\
-        - `finalize-meeting-time`: a prospect pushes back on a proposed time (`goals/deals/aip/finalize-meeting-time`)\n";
+    let index = "# Skills compiled from documents\n\nOne line per skill: when to use it, then its AIP graph.\n\n\
+        - `finalize-meeting-time`: a prospect pushes back on a proposed time (`aip/finalize-meeting-time`)\n";
     let bobs = "<!-- memstore skill {\"slug\":\"xsecret-escalation~ab12\"} -->\n# Escalate\n\n**When:** xsecretwhen\n";
-    let bobs_index = "# Skills for goal `deals`\n\n- `xsecret-escalation~ab12`: xsecretwhen (`goals/deals/aip/xsecret-escalation~ab12`)\n";
+    let bobs_index = "# Skills compiled from documents\n\n- `xsecret-escalation~ab12`: xsecretwhen (`aip/xsecret-escalation~ab12`)\n";
     let bob = ["user:bob@acme.com"];
     let docs = vec![
-        doc("goals/deals/skills/finalize-meeting-time", skill, &["*"]),
-        doc(
-            "goals/deals/aip/finalize-meeting-time",
-            &graph.to_string(),
-            &["*"],
-        ),
-        doc("goals/deals/skills/index", index, &["*"]),
-        doc("goals/deals/skills/xsecret-escalation~ab12", bobs, &bob),
-        doc("goals/deals/skills/index~ab12", bobs_index, &bob),
+        doc("skills/finalize-meeting-time", skill, &["*"]),
+        doc("aip/finalize-meeting-time", &graph.to_string(), &["*"]),
+        doc("skills/index", index, &["*"]),
+        doc("skills/xsecret-escalation~ab12", bobs, &bob),
+        doc("skills/index~ab12", bobs_index, &bob),
     ];
     store
-        .commit_on(&scope, "deals", "compile:deals", &docs, &[])
+        .commit_on(&scope, "deals", "compile:skills", &docs, &[])
         .await
         .unwrap();
 
@@ -167,15 +163,10 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         json!([{"name": "main", "skills": 0}, {"name": "deals", "skills": 1}])
     );
 
-    // On the branch: skills/, counted from what alice may read, one folder per goal.
+    // On the branch: skills/, counted from what alice may read: its index and each skill with when it applies.
     assert_eq!(names(&root), ["entities", "skills", "sources"]);
     assert_eq!(child(&root, "skills")["count"], 1, "{root}");
-    let goals = ls(s, ALICE_KEY, "deals", &["skills"]).await;
-    assert_eq!(names(&goals), ["deals"]);
-    assert_eq!(child(&goals, "deals")["path"], json!(["skills", "deals"]));
-
-    // The goal: its index and each skill with when it applies.
-    let deals = ls(s, ALICE_KEY, "deals", &["skills", "deals"]).await;
+    let deals = ls(s, ALICE_KEY, "deals", &["skills"]).await;
     assert_eq!(names(&deals), ["finalize-meeting-time", "index"]);
     let idx = child(&deals, "index");
     assert_eq!(idx["kind"], "skill_index");
@@ -183,22 +174,13 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
     let sk = child(&deals, "finalize-meeting-time");
     assert_eq!(sk["kind"], "skill");
     assert_eq!(sk["when"], "a prospect pushes back on a proposed time");
-    assert_eq!(
-        sk["path"],
-        json!(["skills", "deals", "finalize-meeting-time"])
-    );
-    seen_by_alice.extend([goals.to_string(), deals.to_string()]);
+    assert_eq!(sk["path"], json!(["skills", "finalize-meeting-time"]));
+    seen_by_alice.push(deals.to_string());
 
     // A skill: its markdown, without the compiler's first line, and its AIP graph.
-    let one = ls(
-        s,
-        ALICE_KEY,
-        "deals",
-        &["skills", "deals", "finalize-meeting-time"],
-    )
-    .await;
+    let one = ls(s, ALICE_KEY, "deals", &["skills", "finalize-meeting-time"]).await;
     assert_eq!(one["kind"], "skill");
-    assert_eq!(one["goal"], "deals");
+    assert!(one.get("goal").is_none(), "{one}");
     assert!(
         one["markdown"]
             .as_str()
@@ -207,7 +189,7 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         "{one}"
     );
     assert_eq!(one["aip"], graph);
-    let read = ls(s, ALICE_KEY, "deals", &["skills", "deals", "index"]).await;
+    let read = ls(s, ALICE_KEY, "deals", &["skills", "index"]).await;
     assert_eq!(read["kind"], "skill_index");
     assert_eq!(read["markdown"], index);
     assert!(read.get("aip").is_none(), "{read}");
@@ -222,7 +204,7 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
             s,
             ALICE_KEY,
             "deals",
-            json!({"op": "ls", "path": ["skills", "deals", name]}),
+            json!({"op": "ls", "path": ["skills", name]}),
         )
         .await;
         assert_eq!(status, 404, "{name}: {v}");
@@ -232,7 +214,7 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         s,
         ALICE_KEY,
         MAIN,
-        json!({"op": "ls", "path": ["skills", "deals"]}),
+        json!({"op": "ls", "path": ["skills", "finalize-meeting-time"]}),
     )
     .await;
     assert_eq!(status, 404);
@@ -243,7 +225,7 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         branches["branches"][1],
         json!({"name": "deals", "skills": 2})
     );
-    let deals = ls(s, BOB_KEY, "deals", &["skills", "deals"]).await;
+    let deals = ls(s, BOB_KEY, "deals", &["skills"]).await;
     assert_eq!(
         names(&deals),
         [
@@ -257,13 +239,7 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         child(&deals, "xsecret-escalation~ab12")["when"],
         "xsecretwhen"
     );
-    let his = ls(
-        s,
-        BOB_KEY,
-        "deals",
-        &["skills", "deals", "xsecret-escalation~ab12"],
-    )
-    .await;
+    let his = ls(s, BOB_KEY, "deals", &["skills", "xsecret-escalation~ab12"]).await;
     assert_eq!(his["markdown"], "# Escalate\n\n**When:** xsecretwhen\n");
     assert_eq!(his["aip"], Value::Null);
 
@@ -272,7 +248,7 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         s,
         BOB_KEY,
         "deals",
-        json!({"op": "ls", "path": ["skills", "deals"], "limit": 2}),
+        json!({"op": "ls", "path": ["skills"], "limit": 2}),
     )
     .await;
     assert_eq!(names(&first), ["finalize-meeting-time", "index"]);
@@ -281,7 +257,7 @@ async fn a_reader_browses_a_goals_compiled_skills_on_its_branch_and_sees_only_wh
         s,
         BOB_KEY,
         "deals",
-        json!({"op": "ls", "path": ["skills", "deals"], "after": "index"}),
+        json!({"op": "ls", "path": ["skills"], "after": "index"}),
     )
     .await;
     assert_eq!(names(&rest), ["index~ab12", "xsecret-escalation~ab12"]);

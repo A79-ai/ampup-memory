@@ -45,8 +45,8 @@ export function Inspector({
         <p>Pick something in the tree.</p>
         <p className="muted">
           <b>sources/</b> holds episodes by where they came from; <b>entities/</b> holds facts by what they
-          are about; <b>skills/</b> holds the skills compiled for each goal (pick the goal&apos;s branch to see
-          them).
+          are about; <b>skills/</b> holds the skills compiled from the scope&apos;s documents (a build may
+          compile them on a branch of its own: pick it to see them).
         </p>
       </div>
     );
@@ -222,7 +222,7 @@ function EpisodePane({ id, sel, onFocus }: { id: string; sel: Selection; onFocus
   );
 }
 
-/** A compiled skill, its markdown then its AIP step graph; or a goal's routing index. */
+/** A compiled skill, its markdown then its AIP step graph; or a routing index. */
 function SkillPane({ path, sel, onFocus }: { path: string[]; sel: Selection; onFocus: (f: Focus) => void }) {
   const s = useLoad(() => browse<SkillView>({ op: "ls", path }, sel), [path, sel]);
   return (
@@ -233,12 +233,16 @@ function SkillPane({ path, sel, onFocus }: { path: string[]; sel: Selection; onF
             <Icon kind={k.kind} /> <span className="mono">{k.name}</span>
           </h2>
           <dl className="meta">
-            <dt>Goal</dt>
-            <dd>
-              <button className="link mono" onClick={() => onFocus({ kind: "folder", path: ["skills", k.goal] })}>
-                {k.goal}
-              </button>
-            </dd>
+            {k.goal && (
+              <>
+                <dt>Goal</dt>
+                <dd>
+                  <button className="link mono" onClick={() => onFocus({ kind: "folder", path: ["skills", k.goal!] })}>
+                    {k.goal}
+                  </button>
+                </dd>
+              </>
+            )}
             {k.occurred_at != null && (
               <>
                 <dt>Compiled</dt>
@@ -323,7 +327,9 @@ function AipGraph({ aip }: { aip: Aip }) {
 
 /** The markdown the compiler writes (headings, **bold**, `code`, numbered and bulleted lists), as elements; a
  * skill named in `code` in an index links to it. */
-function Markdown({ text, goal, onFocus }: { text: string; goal: string; onFocus: (f: Focus) => void }) {
+function Markdown({ text, goal, onFocus }: { text: string; goal?: string; onFocus: (f: Focus) => void }) {
+  // Where the skills an index names are: `skills/`, or, from a memstore before skills were per scope, the goal's.
+  const base = goal ? ["skills", goal] : ["skills"];
   const inline = (s: string, at: number): React.ReactNode[] =>
     s.split(/(\*\*[^*]+\*\*|`[^`]+`)/).map((part, i) => {
       const k = `${at}-${i}`;
@@ -332,7 +338,7 @@ function Markdown({ text, goal, onFocus }: { text: string; goal: string; onFocus
         const code = part.slice(1, -1);
         const skill = /^[a-z0-9][a-z0-9~-]*$/.test(code) && code !== goal;
         return skill ? (
-          <button key={k} className="link mono" onClick={() => onFocus({ kind: "skill", path: ["skills", goal, code] })}>
+          <button key={k} className="link mono" onClick={() => onFocus({ kind: "skill", path: [...base, code] })}>
             {code}
           </button>
         ) : (

@@ -75,14 +75,13 @@ pub struct Goal {
     /// nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cadence: Option<String>,
-    /// Whether the engine compiles this goal's skills and AIP graphs as episodes come in (`crate::compile`).
-    /// Unset: as the scope's org or team settings say (`set_settings`; on unless an admin turned it off).
-    /// False turns it off for this goal even where the scope compiles.
+    /// Read by nothing: skills compile per scope, from its compile sources (`crate::compile`), not per goal. Kept
+    /// so a goal that names it still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile: Option<bool>,
     /// Whether the engine extracts this goal's typed facts from its sources (goal-oriented fact extraction,
-    /// `crate::extract::goals`). Unset or false: it doesn't; the goal's sources feed its AIP procedures and
-    /// advice. True: extracted as its sources come in, and `goal backfill` reads its history.
+    /// `crate::extract::goals`). Unset or false: it doesn't. True: extracted as its sources come in, and `goal
+    /// backfill` reads its history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<bool>,
 }
@@ -138,9 +137,12 @@ impl Sources {
                 .and_then(parse_time)
                 .map(|t| t.timestamp_micros())
         };
-        !ep.source.starts_with("goal:")
-            // What's compiled for a goal (`goals/<goal>/…`, from `compile:<goal>`) is about the memory, not a source.
-            && !ep.document.as_deref().is_some_and(|d| d.starts_with(PREFIX))
+        // The engine's own documents (goals, compiled skills, learned advice) are about the memory, not sources.
+        !crate::episode_types::engine_source(&ep.source)
+            && !ep
+                .document
+                .as_deref()
+                .is_some_and(|d| d.starts_with(PREFIX))
             && (self.prefixes.is_empty()
                 || self
                     .prefixes

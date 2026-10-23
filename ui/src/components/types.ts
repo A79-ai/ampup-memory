@@ -44,10 +44,11 @@ export type Aip = {
   source_ids?: string[];
 };
 
-/** `skills/<goal>/<name>`: a compiled skill (with its AIP graph, null before it has one) or a routing index. */
+/** `skills/<name>`: a compiled skill (with its AIP graph, null before it has one) or a routing index. A memstore from
+ * before skills were compiled per scope keeps them per goal, `skills/<goal>/<name>`, and names the goal. */
 export type SkillView = {
   path: string[];
-  goal: string;
+  goal?: string;
   name: string;
   kind: "skill" | "skill_index";
   markdown: string;

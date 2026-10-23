@@ -304,7 +304,7 @@ fn memstore(dir: &std::path::Path, model_port: u16) -> Command {
         .env("MEMSTORE_EXTRACT_MODEL", "fake-model")
         .env("MEMSTORE_EXTRACT_SECS", "1")
         .env("MEMSTORE_EXTRACT_PRICE", "3,15")
-        // Extraction is under test: the server's own scope would compile the goal's skills by default.
+        // Extraction is under test, not compiling.
         .env("MEMSTORE_COMPILE", "off")
         .env_remove("MEMSTORE_AGGREGATE_MODEL")
         .env_remove("MEMSTORE_EXTRACT_KEY")

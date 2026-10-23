@@ -8,7 +8,7 @@
 //!   it was learned from, right and wrong, and its version. Its linked procedures come with it only when the call
 //!   asks (`procedures: true`) or the org's admins set `advice_procedures`, which a call can still turn down. A
 //!   situation with no note is served its procedures, and a skill no situation links its own (a cold start), each
-//!   named as compiled from its goal's documents. The MCP tool `skills` lists the learned skills by their notes'
+//!   named as compiled from the organization's documents. The MCP tool `skills` lists the learned skills by their notes'
 //!   *When*, and reads one by its key.
 
 use std::path::Path;
@@ -273,7 +273,7 @@ fn serving_model() -> Arc<Mutex<Model>> {
     Arc::new(Mutex::new(Model {
         replies: vec![
             (
-                "You maintain a skill library",
+                "You maintain the skill library",
                 json!({"skills": [
                     {"slug": "refund-one-charge", "title": "Refund one charge",
                      "when": "a customer wants a charge refunded",
@@ -294,8 +294,8 @@ fn serving_model() -> Arc<Mutex<Model>> {
             ),
             (
                 "An organization's agents work in the situations below",
-                json!({"links": {"refunds/refund-a-charge": ["support/refund-one-charge"],
-                                 "refunds/refund-an-order": ["support/refund-one-charge"]}}),
+                json!({"links": {"refunds/refund-a-charge": ["refund-one-charge"],
+                                 "refunds/refund-an-order": ["refund-one-charge"]}}),
             ),
         ],
         raw: vec![
@@ -311,7 +311,7 @@ fn serving_model() -> Arc<Mutex<Model>> {
             ),
             ("ZNOTE", "`refunds/refund-a-charge`".into()),
             ("ZORDER", "`refunds/refund-an-order`".into()),
-            ("ZCLOSE", "`skill:support/close-account`".into()),
+            ("ZCLOSE", "`skill:close-account`".into()),
         ],
         ..Default::default()
     }))
@@ -395,21 +395,10 @@ async fn a_learned_note_is_served_alone_and_named_with_the_runs_it_was_learned_f
     let home = tmp.path().join("home");
     let scope = Scope::org("acme").unwrap();
 
-    // The org's documents and its goal, compiled into two skills; then its scored runs, learned from.
+    // The org's documents, compiled into two skills; then its scored runs, learned from.
     {
         let store = crate::local_store(&dir).await;
         store.ensure_scope(&scope).await.unwrap();
-        let goal = json!({"id": "support", "statement": "Serve a bank's customers by its written policy.",
-                          "status": "active", "sources": {"prefixes": ["kb:"]}});
-        memstore::goal::set(
-            &store,
-            &scope,
-            MAIN,
-            "admin",
-            memstore::goal::Goal::parse(&goal.to_string()).unwrap(),
-        )
-        .await
-        .unwrap();
         let docs = [
             Episode::sourced(
                 "kb:refunds",
@@ -425,7 +414,7 @@ async fn a_learned_note_is_served_alone_and_named_with_the_runs_it_was_learned_f
         store.commit(&scope, "connector", &docs, &[]).await.unwrap();
     }
     memstore(
-        &["goal", "compile", "org:acme", "support", "--local", s],
+        &["compile", "org:acme", "--sources", "kb:", "--local", s],
         &home,
         model_port,
         &[],
@@ -460,10 +449,8 @@ async fn a_learned_note_is_served_alone_and_named_with_the_runs_it_was_learned_f
     let server = serve(&dir, "org:acme", port, model_port).await;
     let learned_skill = json!({"key": "refunds/refund-a-charge", "from": "runs", "runs": 2, "right": 1,
                                "wrong": 1, "version": 1});
-    let compiled = |slug: &str| {
-        json!({"key": format!("skill:support/{slug}"), "from": "documents", "goal": "support",
-               "goal_version": 1, "version": 1})
-    };
+    let compiled =
+        |slug: &str| json!({"key": format!("skill:{slug}"), "from": "documents", "version": 1});
 
     // The note, alone, naming the skill it is.
     let (status, v) = advise(
@@ -478,7 +465,7 @@ async fn a_learned_note_is_served_alone_and_named_with_the_runs_it_was_learned_f
     assert!(!text.contains("## Procedure:"), "the note alone: {text}");
     assert_eq!(skills(&v), json!([learned_skill]), "{v:#}");
 
-    // Asked for, the linked procedure comes with it, named as compiled from the goal's documents.
+    // Asked for, the linked procedure comes with it, named as compiled from the organization's documents.
     let (_, v) = advise(
         port,
         json!({"question": "ZNOTE: refund charge ch_4 for Di", "procedures": true}),
@@ -510,7 +497,7 @@ async fn a_learned_note_is_served_alone_and_named_with_the_runs_it_was_learned_f
     );
     assert_eq!(skills(&v), json!([compiled("refund-one-charge")]), "{v:#}");
     let (_, v) = advise(port, json!({"question": "ZCLOSE: close my account"})).await;
-    assert_eq!(v["situation"], "skill:support/close-account", "{v:#}");
+    assert_eq!(v["situation"], "skill:close-account", "{v:#}");
     assert!(
         v["advice"].as_str().unwrap().contains("close_account"),
         "{v:#}"
@@ -543,14 +530,13 @@ async fn a_learned_note_is_served_alone_and_named_with_the_runs_it_was_learned_f
     assert!(
         text.contains(named)
             && text.contains(
-                "Skill: `skill:support/refund-one-charge` (version 1), compiled from the documents of goal \
-                 `support` (version 1)."
+                "Skill: `skill:refund-one-charge` (version 1), compiled from the organization's documents."
             )
             && text.contains("## Procedure: Refund one charge"),
         "{text}"
     );
 
-    // `skills` lists the learned skill by its note's When, beside the goal's compiled ones, and reads it.
+    // `skills` lists the learned skill by its note's When, beside the compiled ones, and reads them.
     let (text, err) = call(port, "skills", json!({})).await;
     assert!(!err, "{text}");
     assert!(
@@ -570,6 +556,15 @@ async fn a_learned_note_is_served_alone_and_named_with_the_runs_it_was_learned_f
         text.starts_with(named) && text.contains("# Advice: refund a charge"),
         "{text}"
     );
+    // A compiled skill by its slug, as an answer names it or bare.
+    for k in ["skill:refund-one-charge", "refund-one-charge"] {
+        let (text, err) = call(port, "skills", json!({"skill": k})).await;
+        assert!(!err, "{text}");
+        assert!(
+            text.starts_with("# Refund one charge") && text.contains("## AIP step graph"),
+            "{text}"
+        );
+    }
     drop(server);
 
     // The org's admins bring back the note with its procedures for everyone; a call can still ask for the note

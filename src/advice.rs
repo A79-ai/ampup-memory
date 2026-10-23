@@ -1,6 +1,7 @@
 //! Advice: what a scope's agents should do for a kind of task, served before the next run. It joins the two
 //! things the memory learns about the work:
-//! - **procedures from the organization's documents**: each active goal's AIP skills (`crate::compile`), none of a goal set to `"compile": false`;
+//! - **procedures from the organization's documents**: the scope's compiled skills and their AIP graphs
+//!   (`crate::compile`);
 //! - **lessons from the agents' own runs**: what separated the runs that got the rewarded outcome from those that
 //!   didn't (this module's notes).
 //!
@@ -13,7 +14,7 @@
 //!    the scope's own, never a label set given to it. A batch's tasks the model put under a name the map
 //!    doesn't hold are sorted once more.
 //! 2. **Procedures linked.** Each situation is linked to the AIP skills that serve it (usually one or two), by
-//!    the advice model reading the situations and the goals' skill indexes. Links are made again only when the
+//!    the advice model reading the situations and the scope's skill index. Links are made again only when the
 //!    situations or the skills change.
 //! 3. **A note per situation.** For each situation with enough runs that went wrong, the advisor model reads
 //!    its runs, right and wrong (the right ones are never all crowded out), with their traces and reward reasons,
@@ -57,9 +58,9 @@
 //! score about the same as the whole answer (`2026-10-21-swe-split`).
 //!
 //! **Skills.** A note is a skill learned from runs, as a compiled procedure is one compiled from documents: the
-//! answer names each skill it serves ([`Skill`]: its key, where it came from, with how many runs right and wrong
-//! or the goal, and its version), and the MCP tool `skills` lists the learned ones beside the goals' (by the
-//! note's *When*, [`learned`]).
+//! answer names each skill it serves ([`Skill`]: its key, where it came from, with how many runs right and wrong,
+//! and its version), and the MCP tool `skills` lists the learned ones beside the compiled ones (by the note's
+//! *When*, [`learned`]).
 //!
 //! **Audience.** A run's trace is its recorder's alone, but advice is for many: [`learn`] reads every rewarded
 //! run in the scope and writes the advice for the audience it is given (the whole scope, `*`, by default), and
@@ -264,7 +265,7 @@ struct Category {
 struct Situation {
     #[serde(default)]
     when: String,
-    /// The AIP skills that serve it, as `<goal>/<slug>`.
+    /// The AIP skills that serve it, by slug.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skills: Vec<String>,
 }
@@ -282,20 +283,17 @@ struct Run {
     advice: Option<String>,
 }
 
-/// One AIP skill of an active goal, as its goal's routing index lists it.
+/// One compiled AIP skill, as the scope's routing index lists it.
 #[derive(Clone)]
 struct SkillRef {
-    goal: String,
-    /// The active version of its goal.
-    goal_version: u32,
     slug: String,
     when: String,
 }
 
 impl SkillRef {
-    /// How links and routing name it.
+    /// How links and routing name it: its slug.
     fn key(&self) -> String {
-        format!("{}/{}", self.goal, self.slug)
+        self.slug.clone()
     }
 }
 
@@ -350,12 +348,12 @@ pub struct Tokens {
     pub output: u64,
 }
 
-/// A skill an answer serves ([`get`]): a situation's note, learned from the scope's runs, or a goal's procedure,
-/// compiled from the documents its sources select.
+/// A skill an answer serves ([`get`]): a situation's note, learned from the scope's runs, or a procedure compiled
+/// from the documents its compile sources select.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Skill {
     /// A situation's key (`<category>/<situation>`), as the answer's `situation` names it, or a compiled skill's
-    /// (`skill:<goal>/<slug>`).
+    /// (`skill:<slug>`).
     pub key: String,
     #[serde(flatten)]
     pub origin: Origin,
@@ -379,8 +377,8 @@ pub enum Origin {
         #[serde(skip_serializing_if = "Option::is_none")]
         wrong: Option<usize>,
     },
-    /// Compiled from documents, for a goal: its id, and its active version.
-    Documents { goal: String, goal_version: u32 },
+    /// Compiled from the scope's documents.
+    Documents,
 }
 
 impl Skill {
@@ -406,9 +404,7 @@ impl Skill {
                 if *n == 1 { "" } else { "s" }
             ),
             Origin::Runs { .. } => "learned from runs of this kind of task".to_string(),
-            Origin::Documents { goal, goal_version } => {
-                format!("compiled from the documents of goal `{goal}` (version {goal_version})")
-            }
+            Origin::Documents => "compiled from the organization's documents".to_string(),
         }
     }
 }
@@ -613,29 +609,13 @@ fn reader(acl: &[String]) -> Principal {
     Principal::from_parts(user, groups)
 }
 
-/// Every AIP skill of an active goal that compiles that `who` may read, from the goals' routing indexes
-/// (`- `slug`: when (`aip key`)`, as `crate::compile` writes them). A goal set to `"compile": false` has its
-/// skills kept but neither served nor linked, until it compiles again.
+/// Every compiled AIP skill `who` may read, from the scope's routing indexes, one per audience (`- `slug`: when
+/// (`aip key`)`, as `crate::compile` writes them).
 async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec<SkillRef>> {
-    let active: BTreeMap<String, u32> = crate::goal::list(session, store, who, false)
-        .await?
-        .into_iter()
-        .filter(|g| g.goal.compile != Some(false))
-        .map(|g| (g.goal.id, g.version))
-        .collect();
     let mut out = vec![];
     let mut seen = BTreeSet::new();
-    for k in session.documents(who, crate::goal::PREFIX, None) {
-        let Some((goal, rest)) = k
-            .strip_prefix(crate::goal::PREFIX)
-            .and_then(|r| r.split_once('/'))
-        else {
-            continue;
-        };
-        let Some(&goal_version) = active.get(goal) else {
-            continue;
-        };
-        if !rest.starts_with("skills/index") {
+    for k in session.documents(who, crate::compile::SKILLS, None) {
+        if !crate::compile::is_index(&k) {
             continue;
         }
         let Some((_, _, body)) = session.document(store, who, &k, None).await? else {
@@ -647,10 +627,8 @@ async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec
                 continue;
             };
             let when = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
-            if seen.insert((goal.to_string(), slug.to_string())) {
+            if seen.insert(slug.to_string()) {
                 out.push(SkillRef {
-                    goal: goal.into(),
-                    goal_version,
                     slug: slug.into(),
                     when: when.into(),
                 });
@@ -1054,9 +1032,7 @@ pub async fn learn(
             .iter()
             .filter(|k| catalog.iter().any(|c| c.key() == **k))
         {
-            if let Some((goal, slug)) = sk.split_once('/')
-                && let Some(p) = procedure(&session, store, &who, goal, slug, Format::Notes).await?
-            {
+            if let Some(p) = procedure(&session, store, &who, sk, Format::Notes).await? {
                 procedures.push(cut(&p, NOTE_PROCEDURE).to_string());
             }
         }
@@ -1168,7 +1144,7 @@ enum Candidate {
 /// The advice [`get`] serves for a question.
 #[derive(Clone, Debug)]
 pub struct Advised {
-    /// A situation's (`<category>/<situation>`) or an unlinked skill's (`skill:<goal>/<slug>`).
+    /// A situation's (`<category>/<situation>`) or an unlinked skill's (`skill:<slug>`).
     pub key: String,
     pub text: String,
     /// Whether the text holds the situation's note (else only its procedures).
@@ -1198,10 +1174,6 @@ pub async fn get(
     let map = read_map(session, store, who).await?;
     let catalog = skills(session, store, who).await?;
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();
-    let goal_versions: HashMap<String, u32> = catalog
-        .iter()
-        .map(|s| (s.goal.clone(), s.goal_version))
-        .collect();
     let mut candidates = vec![];
     let mut linked = BTreeSet::new();
     if let Some(map) = &map {
@@ -1314,25 +1286,19 @@ pub async fn get(
     };
     let mut procedures = vec![];
     let mut more = vec![];
-    for sk in &skills {
-        let Some((goal, slug)) = sk.split_once('/') else {
-            continue;
-        };
+    for slug in &skills {
         if procedures.len() >= SERVED_PROCEDURES {
-            more.push(format!("`{}`", crate::compile::skill_key(goal, slug)));
+            more.push(format!("`{}`", crate::compile::skill_key(slug)));
             continue;
         }
-        if let Some(p) = procedure(session, store, who, goal, slug, format).await? {
+        if let Some(p) = procedure(session, store, who, slug, format).await? {
             procedures.push(p);
             if let Some((version, at)) =
-                session.version_number(who, &crate::compile::skill_key(goal, slug), None)
+                session.version_number(who, &crate::compile::skill_key(slug), None)
             {
                 served.push(Skill {
-                    key: format!("{SKILL}{sk}"),
-                    origin: Origin::Documents {
-                        goal: goal.to_string(),
-                        goal_version: goal_versions.get(goal).copied().unwrap_or_default(),
-                    },
+                    key: format!("{SKILL}{slug}"),
+                    origin: Origin::Documents,
                     version,
                     written_at: crate::audit::rfc3339(at),
                 });
@@ -1371,7 +1337,7 @@ fn learned_skill(session: &Session, who: &Principal, map: &Map, key: &str) -> Op
 }
 
 /// The skills learned from runs that `who` may read: each situation's note, as a skill, with its *When* (the
-/// note's own, else its situation's line). The MCP tool `skills` lists them beside the goals' compiled skills.
+/// note's own, else its situation's line). The MCP tool `skills` lists them beside the compiled skills.
 pub async fn learned(
     session: &Session,
     store: &Store,
@@ -1445,7 +1411,7 @@ fn section(md: &str, heading: &str) -> String {
 
 /// The line the router named: its key as written; else, when the reply ends with a key after a line of prose, that
 /// key; else the one key whose last part the name is, or the line's words for it. Routing models often shorten a key
-/// to its last part (a situation's without its category, a skill's slug without `skill:<goal>/`), and the task got no
+/// to its last part (a situation's without its category, a skill's slug without `skill:`), and the task got no
 /// advice. A name that more than one key ends in names none of them, as does `none`.
 fn named_line(lines: &[(String, String)], said: &str) -> Option<usize> {
     let at = |k: &str| lines.iter().position(|(key, _)| key == k);
@@ -1463,12 +1429,17 @@ fn named_line(lines: &[(String, String)], said: &str) -> Option<usize> {
     if let Some(i) = at(last) {
         return Some(i);
     }
-    let tail = last.rsplit('/').next().unwrap_or(last);
-    for t in [tail.to_string(), slug(tail)] {
+    // A key's last part: a situation's without its category, a compiled skill's slug without `skill:`.
+    let part = |k: &str| -> String {
+        let k = k.strip_prefix(SKILL).unwrap_or(k);
+        k.rsplit('/').next().unwrap_or(k).to_string()
+    };
+    let tail = part(last);
+    for t in [tail.clone(), slug(&tail)] {
         let mut ends = lines
             .iter()
             .enumerate()
-            .filter(|(_, (k, _))| !t.is_empty() && k.rsplit('/').next() == Some(t.as_str()));
+            .filter(|(_, (k, _))| !t.is_empty() && part(k) == t);
         if let (Some((i, _)), None) = (ends.next(), ends.next()) {
             return Some(i);
         }
@@ -1711,11 +1682,10 @@ async fn procedure(
     session: &Session,
     store: &Store,
     who: &Principal,
-    goal: &str,
     slug: &str,
     format: Format,
 ) -> Result<Option<String>> {
-    let skill_key = crate::compile::skill_key(goal, slug);
+    let skill_key = crate::compile::skill_key(slug);
     let Some((_, _, body)) = session.document(store, who, &skill_key, None).await? else {
         return Ok(None);
     };
@@ -1731,7 +1701,7 @@ async fn procedure(
         .find_map(|l| l.strip_prefix("**Sources:** "))
         .map(str::trim);
     let graph: Option<Value> = session
-        .document(store, who, &crate::compile::aip_key(goal, slug), None)
+        .document(store, who, &crate::compile::aip_key(slug), None)
         .await?
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok());
     let box_ = if format == Format::Checklist {
