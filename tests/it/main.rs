@@ -47,6 +47,7 @@ mod org_wide_reads;
 mod passages;
 mod rest_catalog;
 mod retention;
+mod schema_extraction;
 mod security_review;
 mod session_facts;
 mod session_lifecycle;

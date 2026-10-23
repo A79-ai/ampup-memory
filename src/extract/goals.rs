@@ -1,7 +1,10 @@
 //! Extraction per goal (GM2): an episode an active goal reads is extracted with what its episode type can say
 //! (the type's catalog) plus what the goal adds (its schema slice), and each fact is one simple, typed
-//! statement that cites the moment it comes from. Only a goal that asks for it (`extract: true`) is extracted:
-//! by default a goal's sources feed its AIP procedures and advice, and no facts are extracted for it.
+//! statement that cites the moment it comes from. Only a goal that asks for it (`extract: true`) is extracted.
+//!
+//! The scope's schema makes the same reads with no goal: its `extract` section is a contract ([`SCHEMA`]) read
+//! as a goal is, with its sources and facts per episode, the schema itself offered ([`Offer::of_schema`]), and
+//! its versions the schemas set on the branch. That is where a goal's slice and sources go as goals are retired.
 //!
 //! For each episode, the episode type ([`crate::episode_types`]) gives its units (a call's turns, a thread's
 //! messages), how a citation points into them, the item types it opens and the facts the engine knows without
@@ -53,25 +56,120 @@ const MAX_WORDS: usize = 20;
 /// The model's reply may run long: a long call states many facts.
 const MAX_REPLY_TOKENS: u32 = 16_000;
 
-/// What `extractions` records an episode as read under, for a goal: once per goal, whatever its version.
+/// The contract a scope's schema makes with its `extract` section, read as a goal is (its sources, its facts per
+/// episode) but with the schema itself offered ([`Offer::of_schema`]). No goal can have this id (a goal's starts
+/// with a letter). Its versions are the schema's: version n is the n-th schema set on the branch.
+pub const SCHEMA: &str = "(schema)";
+
+/// What `extractions` records an episode as read under, for a goal: once per goal, whatever its version; for the
+/// schema's contract, `schema`.
 pub fn key(goal_id: &str) -> String {
-    format!("goal:{goal_id}")
+    if goal_id == SCHEMA {
+        "schema".into()
+    } else {
+        format!("goal:{goal_id}")
+    }
 }
 
-/// What `extractions` also records an episode under: the version of the goal that read it, so a backfill
-/// knows what each episode was already asked.
+/// What `extractions` also records an episode under: the version of the goal (or of the schema) that read it, so
+/// a backfill knows what each episode was already asked.
 pub fn version_key(goal_id: &str, version: u32) -> String {
-    format!("goal:{goal_id}@v{version}")
+    format!("{}@v{version}", key(goal_id))
+}
+
+/// How a contract is named in ledger actors: `goal:<id>`, or `schema:<name>` for the schema's.
+fn named(g: &Stored, schema: Option<&Schema>) -> String {
+    match (g.goal.id == SCHEMA, schema) {
+        (true, Some(s)) => format!("schema:{}", s.name),
+        (true, None) => "schema".into(),
+        (false, _) => format!("goal:{}", g.goal.id),
+    }
+}
+
+/// How a contract is named in logs: `goal <id>`, or `schema <name>` for the schema's.
+fn said(g: &Stored, schema: Option<&Schema>) -> String {
+    named(g, schema).replacen(':', " ", 1)
+}
+
+/// Version `version` of the schema's contract, if `schema` has an `extract` section: what it reads, how many
+/// facts each episode may write, and what it is for (the schema's description), as a goal would say them.
+pub fn schema_contract(schema: &Schema, version: u32) -> Option<Stored> {
+    let x = schema.extract.as_ref()?;
+    let statement = if schema.description.trim().is_empty() {
+        format!("What schema {} records.", schema.name)
+    } else {
+        schema.description.trim().trim_end_matches('.').to_string()
+    };
+    Some(Stored {
+        goal: goal::Goal {
+            id: SCHEMA.into(),
+            statement,
+            owner: String::new(),
+            status: goal::Status::Active,
+            schema: Default::default(),
+            sources: x.sources.clone(),
+            budget: goal::Budget {
+                write: x.facts_per_episode,
+                ..Default::default()
+            },
+            aggregates: None,
+            serve: Default::default(),
+            refs: Default::default(),
+            cadence: None,
+            compile: None,
+            extract: Some(true),
+        },
+        version,
+        set_by: "schema".into(),
+        set_at: String::new(),
+    })
+}
+
+/// Every version of the schema's contract on `branch`, newest first, each with the schema it was made with: the
+/// schemas set there that have an `extract` section. The first is the current one only if the schema now
+/// extracts (else the list's versions are all past ones).
+pub async fn schema_contracts(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+) -> Result<Vec<(Stored, Arc<Schema>)>> {
+    let history = store.schema_history(scope, branch).await?;
+    Ok(history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, s)| schema_contract(s, i as u32 + 1).map(|c| (c, s.clone())))
+        .collect())
+}
+
+/// The schema's contract on `branch` as it stands now, if the schema there extracts.
+async fn current_schema_contract(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+) -> Result<Option<Stored>> {
+    let history = store.schema_history(scope, branch).await?;
+    Ok(history
+        .last()
+        .and_then(|s| schema_contract(s, history.len() as u32)))
 }
 
 /// The active goals of a scope on main whose facts the engine extracts (`extract: true`), as the engine reads
-/// them (goals are readable by everyone who reads the scope).
+/// them (goals are readable by everyone who reads the scope), and the schema's contract if it extracts.
 pub async fn extracting(store: &Store, scope: &Scope) -> Result<Vec<Stored>> {
     extracting_on(store, scope, MAIN).await
 }
 
-/// The active goals of a scope on `branch` (a workspace branch an arm's goal is set on) that extract.
+/// The active goals of a scope on `branch` (a workspace branch an arm's goal is set on) that extract, and the
+/// schema's contract there (its `extract` section) if it has one.
 pub async fn extracting_on(store: &Store, scope: &Scope, branch: &str) -> Result<Vec<Stored>> {
+    let mut out = goals_extracting_on(store, scope, branch).await?;
+    out.extend(current_schema_contract(store, scope, branch).await?);
+    Ok(out)
+}
+
+/// The active goals of a scope on `branch` that extract.
+async fn goals_extracting_on(store: &Store, scope: &Scope, branch: &str) -> Result<Vec<Stored>> {
     let session = store.pin(scope, branch).await?;
     let all = goal::list(&session, store, &Principal::new("extract", &[]), false).await?;
     // An active goal that doesn't extract is said once per version (the server's first round, or when it's
@@ -152,6 +250,11 @@ impl Offer {
         goal: &Stored,
         kind: &'static dyn EpisodeType,
     ) -> Result<Self> {
+        // The schema's contract offers the schema itself: what a goal's slice added lives in it.
+        if goal.goal.id == SCHEMA {
+            let base = base.context("the schema's contract needs the schema it was made with")?;
+            return Self::of_contract(ex, base, kind, goal);
+        }
         let catalog = episode_types::catalog(kind)?;
         let slice = Schema {
             name: format!("goal:{}", goal.goal.id),
@@ -214,16 +317,6 @@ impl Offer {
         base: &Schema,
         kind: &'static dyn EpisodeType,
     ) -> Result<Self> {
-        let catalog = episode_types::catalog(kind)?;
-        let offered = overlay(Some(base), &catalog)
-            .with_context(|| format!("episode type {} on schema {}", kind.name(), base.name))?;
-        let items: HashSet<&str> = kind.items().iter().copied().collect();
-        let discover = offered
-            .types
-            .keys()
-            .filter(|t| !items.contains(t.as_str()))
-            .cloned()
-            .collect();
         let goal = goal::Goal {
             id: "schema".into(),
             statement: format!("What schema {} records.", base.name),
@@ -239,23 +332,73 @@ impl Offer {
             compile: None,
             extract: Some(true),
         };
+        let goal = Stored {
+            goal,
+            version: 0,
+            set_by: "engine".into(),
+            set_at: String::new(),
+        };
+        let actor = format!(
+            "extract:{}@{PROMPT_VERSION}/schema:{}/{}",
+            ex.model,
+            base.name,
+            kind.name()
+        );
+        Self::schema_offer(base, kind, goal, actor)
+    }
+
+    /// What the schema's contract offers at one of its versions (`base`, the schema it was made with): the schema
+    /// with the episode type's catalog added, as goal-blind extraction offers a strictly typed scope, read under
+    /// the contract's sources and facts per episode. Its actor names the schema's version and a hash of what was
+    /// offered, as a goal's names the goal's.
+    fn of_contract(
+        ex: &Extractor,
+        base: &Schema,
+        kind: &'static dyn EpisodeType,
+        contract: &Stored,
+    ) -> Result<Self> {
+        let mut o = Self::schema_offer(base, kind, contract.clone(), String::new())?;
+        let h: String = Sha256::digest(serde_json::to_vec(&o.offered)?)
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        o.actor = format!(
+            "extract:{}@{PROMPT_VERSION}/schema:{}@v{}/{}@{h}",
+            ex.model,
+            base.name,
+            contract.version,
+            kind.name()
+        );
+        Ok(o)
+    }
+
+    /// The schema with `kind`'s catalog added, the schema's own types first (where both declare a predicate, the
+    /// schema's stands, as the commit will check it). An episode about nothing (a note) may name subjects of any
+    /// of its types that aren't items, by what they are ([`discovered`]): the schema is what says what to find.
+    fn schema_offer(
+        base: &Schema,
+        kind: &'static dyn EpisodeType,
+        goal: Stored,
+        actor: String,
+    ) -> Result<Self> {
+        let catalog = episode_types::catalog(kind)?;
+        let offered = overlay(Some(base), &catalog)
+            .with_context(|| format!("episode type {} on schema {}", kind.name(), base.name))?;
+        let items: HashSet<&str> = kind.items().iter().copied().collect();
+        let discover = offered
+            .types
+            .keys()
+            .filter(|t| !items.contains(t.as_str()))
+            .cloned()
+            .collect();
         Ok(Offer {
-            goal: Stored {
-                goal,
-                version: 0,
-                set_by: "engine".into(),
-                set_at: String::new(),
-            },
+            goal,
             kind,
             checked: offered.clone(),
             offered,
             adds: catalog,
-            actor: format!(
-                "extract:{}@{PROMPT_VERSION}/schema:{}/{}",
-                ex.model,
-                base.name,
-                kind.name()
-            ),
+            actor,
             delta_from: None,
             discover,
         })
@@ -1079,6 +1222,8 @@ pub(super) async fn run(
                 break;
             }
             let k = key(&g.goal.id);
+            let who = named(g, base.as_deref());
+            let as_said = said(g, base.as_deref());
             let sources = &g.goal.sources;
             let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
                 &|e| sources.matches(e) && super::typed(scope, e);
@@ -1121,7 +1266,7 @@ pub(super) async fn run(
                     |ep| match episode_types::of(&ep).and_then(|t| offers.get(t.name())) {
                         Some(Ok(o)) => Some((ep, o.clone())),
                         Some(Err(e)) => {
-                            eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                            eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
                             None
                         }
                         None => None,
@@ -1145,8 +1290,7 @@ pub(super) async fn run(
                 && let Err(e) = merge_repeats(store, scope, branch, &mut results).await
             {
                 eprintln!(
-                    "ERROR extract {scope} with goal {}: repeated items were not merged: {e:#}",
-                    g.goal.id
+                    "ERROR extract {scope} with {as_said}: repeated items were not merged: {e:#}"
                 );
             }
             // One commit per episode type: its facts and the episodes they were read from, under its actor.
@@ -1162,9 +1306,8 @@ pub(super) async fn run(
                         done.refused += found.dropped.len();
                         for d in &found.dropped {
                             eprintln!(
-                                "extract {} with goal {}: dropped a fact: {}",
+                                "extract {} with {as_said}: dropped a fact: {}",
                                 ep.episode_id,
-                                g.goal.id,
                                 drop_note(d)
                             );
                         }
@@ -1190,11 +1333,11 @@ pub(super) async fn run(
                         e.0.extend(found.facts);
                     }
                     Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                        eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                        eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
                         failed.push(try_failed(ep.episode_id));
                     }
                     Err(e) => {
-                        eprintln!("extract {} with goal {}: {e:#}", ep.episode_id, g.goal.id);
+                        eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
                         done.failed += 1;
                         done.unavailable += 1;
                     }
@@ -1203,10 +1346,7 @@ pub(super) async fn run(
             done.failed += failed.len();
             if !failed.is_empty() {
                 by_actor
-                    .entry(format!(
-                        "extract:{}@{PROMPT_VERSION}/goal:{}",
-                        ex.model, g.goal.id
-                    ))
+                    .entry(format!("extract:{}@{PROMPT_VERSION}/{who}", ex.model))
                     .or_default()
                     .1
                     .append(&mut failed);
@@ -1226,8 +1366,7 @@ pub(super) async fn run(
                         .await
                     {
                         eprintln!(
-                            "ERROR extract {scope} with goal {}: a commit of {n} episodes failed: {e:#}",
-                            g.goal.id
+                            "ERROR extract {scope} with {as_said}: a commit of {n} episodes failed: {e:#}"
                         );
                         done.failed += n;
                         continue;
@@ -1534,7 +1673,26 @@ pub async fn backfill(
 ) -> Result<BackfillRun> {
     let session = store.pin(scope, MAIN).await?;
     let who = Principal::new("extract", &[]);
-    let versions = goal::history(&session, store, &who, goal_id).await?;
+    // The schema's contract: its versions are the schemas set with an `extract` section, each offered with the
+    // schema it was made with; the newest must be the schema as it stands.
+    let mut schemas: HashMap<u32, Arc<Schema>> = HashMap::new();
+    let versions = if goal_id == SCHEMA {
+        let contracts = schema_contracts(store, scope, MAIN).await?;
+        let now = current_schema_contract(store, scope, MAIN).await?;
+        anyhow::ensure!(
+            now.is_some(),
+            "{scope}'s schema extracts nothing: give it an `extract` section (memstore schema set) to backfill"
+        );
+        contracts
+            .into_iter()
+            .map(|(c, s)| {
+                schemas.insert(c.version, s);
+                c
+            })
+            .collect()
+    } else {
+        goal::history(&session, store, &who, goal_id).await?
+    };
     let Some(g) = versions.first().cloned() else {
         bail!("no goal {goal_id} in {scope}");
     };
@@ -1553,6 +1711,8 @@ pub async fn backfill(
     }
     let base = store.schema(scope, MAIN).await?;
     let vk = version_key(goal_id, g.version);
+    let whom = named(&g, base.as_deref());
+    let as_said = said(&g, base.as_deref());
     // The newest earlier version that read each episode. Episodes read before reads were recorded by
     // version count as read by the first version: asking what was added since then may ask again what a
     // later version already did, never less.
@@ -1570,7 +1730,11 @@ pub async fn backfill(
         read_by.entry(ep).or_insert(first);
     }
     let mut out = BackfillRun {
-        goal: goal_id.to_string(),
+        goal: if goal_id == SCHEMA {
+            "schema".into()
+        } else {
+            goal_id.to_string()
+        },
         version: g.version,
         estimated: opts.dry_run,
         ..Default::default()
@@ -1621,14 +1785,15 @@ pub async fn backfill(
                 if let Some(o) = offers.get(&(v.version, kind.name())) {
                     return Ok(o.clone());
                 }
-                let o = Arc::new(Offer::new(ex, base.as_deref(), v, kind)?);
+                let base = schemas.get(&v.version).map(|s| &**s).or(base.as_deref());
+                let o = Arc::new(Offer::new(ex, base, v, kind)?);
                 offers.insert((v.version, kind.name()), o.clone());
                 Ok(o)
             };
             let full = match offer_for(&g) {
                 Ok(o) => o,
                 Err(e) => {
-                    eprintln!("backfill {} with goal {goal_id}: {e:#}", ep.episode_id);
+                    eprintln!("backfill {} with {as_said}: {e:#}", ep.episode_id);
                     continue;
                 }
             };
@@ -1705,7 +1870,7 @@ pub async fn backfill(
                     e.0.extend(found.facts);
                 }
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                    eprintln!("backfill {} with goal {goal_id}: {e:#}", ep.episode_id);
+                    eprintln!("backfill {} with {as_said}: {e:#}", ep.episode_id);
                     out.failed += 1;
                     reads.push(Extraction {
                         episode_id: ep.episode_id,
@@ -1715,7 +1880,7 @@ pub async fn backfill(
                     });
                 }
                 Err(e) => {
-                    eprintln!("backfill {} with goal {goal_id}: {e:#}", ep.episode_id);
+                    eprintln!("backfill {} with {as_said}: {e:#}", ep.episode_id);
                     down = Some(format!("the model's API is unavailable: {e:#}"));
                 }
             }
@@ -1723,7 +1888,7 @@ pub async fn backfill(
         if !reads.is_empty() {
             by_actor
                 .entry(format!(
-                    "backfill:{}@{PROMPT_VERSION}/goal:{goal_id}@v{}",
+                    "backfill:{}@{PROMPT_VERSION}/{whom}@v{}",
                     ex.model, g.version
                 ))
                 .or_default()

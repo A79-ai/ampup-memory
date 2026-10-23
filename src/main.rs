@@ -254,6 +254,25 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Read the history the scope schema's `extract` section names with what the schema offers now: episodes
+    /// no version of it read are read whole, those an earlier version read are asked only what was added since.
+    /// Newest first, resumable; a second run reads nothing. Uses MEMSTORE_EXTRACT;
+    /// MEMSTORE_EXTRACT_PRICE=<$/M in>,<$/M out> turns tokens into dollars
+    Backfill {
+        scope: String,
+        /// Count the episodes and estimate tokens and dollars; read nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// At most this many episodes this run
+        #[arg(long, default_value_t = 1000)]
+        max_episodes: usize,
+        /// Stop once this many dollars are spent (needs MEMSTORE_EXTRACT_PRICE)
+        #[arg(long)]
+        max_usd: Option<f64>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Learn advice from the scope's rewarded runs (`record_run`, `reward_run`): sort them into situations,
     /// then write a note per situation with enough runs that went wrong, served by `get_advice`
     Advice {
@@ -373,8 +392,11 @@ enum SchemaCmd {
         scope: String,
         #[arg(long, default_value = memstore::MAIN)]
         branch: String,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
-    /// Commit a scope's schema (a built-in name or a JSON file)
+    /// Commit a scope's schema (a built-in name or a JSON file), its `extract` section included
     Set {
         scope: String,
         schema: String,
@@ -383,6 +405,9 @@ enum SchemaCmd {
         /// Allow a breaking change on main (the version must also be higher)
         #[arg(long)]
         breaking: bool,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// Check a schema (a built-in name or a JSON file) without a catalog; prints its summary
     Check { schema: String },
@@ -853,6 +878,34 @@ MEMSTORE_EXTRACT_MODEL names), or set MEMSTORE_EXTRACT (openrouter, openrouter-b
 
 /// `memstore qa-log`: the answer log, as JSON lines.
 /// `memstore advice`.
+/// `memstore schema get`: the scope's schema on `branch`.
+async fn schema_get(store: &Store, scope: &str, branch: &str) -> Result<()> {
+    match store.schema(&Scope::parse(scope)?, branch).await? {
+        Some(s) => println!("{}", serde_json::to_string_pretty(&*s)?),
+        None => println!("{scope} has no schema (untyped)"),
+    }
+    Ok(())
+}
+
+/// `memstore schema set`: commit `schema` (a built-in name or a file) as the scope's on `branch`.
+async fn schema_set(
+    store: &Store,
+    scope: &str,
+    schema: &str,
+    branch: &str,
+    breaking: bool,
+) -> Result<()> {
+    let s = memstore::query::schema::Schema::load(schema)?;
+    let id = store
+        .set_schema(&Scope::parse(scope)?, branch, "cli", &s, breaking)
+        .await?;
+    println!(
+        "{scope} on {branch} now uses schema {} v{} (commit {id})",
+        s.name, s.version
+    );
+    Ok(())
+}
+
 /// `memstore compile`: the scope's skill library from `sources` (else the scope's own compile sources) on `branch`.
 async fn compile(
     store: &Store,
@@ -1120,7 +1173,7 @@ async fn extract(
             .is_empty()
     {
         eprintln!(
-            "{scope} has no active goal on {branch} that extracts (\"extract\": true), so nothing but its starter documents is extracted{}",
+            "{scope} has no active goal on {branch} that extracts (\"extract\": true) and its schema has no `extract` section, so nothing but its starter documents is extracted{}",
             if on_main {
                 " (an org's admins' set_settings {extract: true}, or MEMSTORE_EXTRACT_GOAL_BLIND=1, extracts without one)"
             } else {
@@ -1170,6 +1223,7 @@ fn builds(cmd: &Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Goal(GoalCmd::Backfill { .. })
+            | Cmd::Backfill { .. }
             | Cmd::Compile { .. }
             | Cmd::Extract { .. }
             | Cmd::Advice { .. }
@@ -1257,6 +1311,42 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         ) => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return goal(&store, g.clone()).await;
+        }
+        Cmd::Schema(SchemaCmd::Get {
+            scope,
+            branch,
+            local: Some(dir),
+        }) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return schema_get(&store, scope, branch).await;
+        }
+        Cmd::Schema(SchemaCmd::Set {
+            scope,
+            schema,
+            branch,
+            breaking,
+            local: Some(dir),
+        }) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return schema_set(&store, scope, schema, branch, *breaking).await;
+        }
+        Cmd::Backfill {
+            scope,
+            dry_run,
+            max_episodes,
+            max_usd,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return goal_backfill(
+                &store,
+                scope,
+                memstore::extract::goals::SCHEMA,
+                *dry_run,
+                *max_episodes,
+                *max_usd,
+            )
+            .await;
         }
         Cmd::Compile {
             scope,
@@ -1697,27 +1787,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 println!("{table}: {before} -> {after} snapshots");
             }
         }
-        Cmd::Schema(SchemaCmd::Get { scope, branch }) => {
-            match store.schema(&Scope::parse(&scope)?, &branch).await? {
-                Some(s) => println!("{}", serde_json::to_string_pretty(&*s)?),
-                None => println!("{scope} has no schema (untyped)"),
-            }
+        Cmd::Schema(SchemaCmd::Get { scope, branch, .. }) => {
+            schema_get(&store, &scope, &branch).await?
         }
         Cmd::Schema(SchemaCmd::Set {
             scope,
             schema,
             branch,
             breaking,
-        }) => {
-            let s = memstore::query::schema::Schema::load(&schema)?;
-            let id = store
-                .set_schema(&Scope::parse(&scope)?, &branch, "cli", &s, breaking)
-                .await?;
-            println!(
-                "{scope} on {branch} now uses schema {} v{} (commit {id})",
-                s.name, s.version
-            );
-        }
+            ..
+        }) => schema_set(&store, &scope, &schema, &branch, breaking).await?,
         Cmd::Brief {
             scope,
             user,
@@ -1737,6 +1816,23 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             limit,
             ..
         } => compile(&store, &scope, sources.as_deref(), &branch, limit).await?,
+        Cmd::Backfill {
+            scope,
+            dry_run,
+            max_episodes,
+            max_usd,
+            ..
+        } => {
+            goal_backfill(
+                &store,
+                &scope,
+                memstore::extract::goals::SCHEMA,
+                dry_run,
+                max_episodes,
+                max_usd,
+            )
+            .await?
+        }
         Cmd::Advice {
             scope,
             acl,

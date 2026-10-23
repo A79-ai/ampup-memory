@@ -17,11 +17,12 @@ use hyper_util::rt::TokioIo;
 use memstore::{Episode, MAIN, Scope};
 use serde_json::{Value, json};
 
-const CALL_A: &str = "Dana: our pain is that call scoring is manual and nobody trusts it.";
-const CALL_B: &str = "Mark: we also looked at Gong, and the budget is 50k for the year.";
-const REP: &str = "rep@acme.com";
+pub(crate) const CALL_A: &str =
+    "Dana: our pain is that call scoring is manual and nobody trusts it.";
+pub(crate) const CALL_B: &str = "Mark: we also looked at Gong, and the budget is 50k for the year.";
+pub(crate) const REP: &str = "rep@acme.com";
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -31,8 +32,8 @@ fn free_port() -> u16 {
 
 /// Every prompt the fake model was sent.
 #[derive(Default)]
-struct Model {
-    prompts: Vec<String>,
+pub(crate) struct Model {
+    pub(crate) prompts: Vec<String>,
 }
 
 /// The fake model's answer to one prompt: facts for an extraction (only the predicates it was offered), a
@@ -199,7 +200,7 @@ fn answer(prompt: &str) -> Value {
 }
 
 /// An OpenAI-compatible `/v1/chat/completions` on a free port; every reply costs 1000 tokens in and 50 out.
-async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
+pub(crate) async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -279,7 +280,7 @@ async fn fill(dir: &std::path::Path) {
         .unwrap();
 }
 
-struct Server(Child);
+pub(crate) struct Server(Child);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -288,7 +289,7 @@ impl Drop for Server {
     }
 }
 
-fn memstore(dir: &std::path::Path, model_port: u16) -> Command {
+pub(crate) fn memstore(dir: &std::path::Path, model_port: u16) -> Command {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     let mut c = Command::new(env!("CARGO_BIN_EXE_memstore"));
     c.env("HOME", dir.with_extension("home"))
@@ -314,7 +315,7 @@ fn memstore(dir: &std::path::Path, model_port: u16) -> Command {
     c
 }
 
-async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
+pub(crate) async fn serve(dir: &std::path::Path, port: u16, model_port: u16) -> Server {
     serve_logging(dir, port, model_port, Stdio::inherit()).await
 }
 
@@ -345,7 +346,7 @@ async fn serve_logging(dir: &std::path::Path, port: u16, model_port: u16, log: S
 }
 
 /// A `memstore` command on the stopped server's directory, its stdout as JSON (or text).
-fn cli(dir: &std::path::Path, model_port: u16, args: &[&str]) -> (bool, String) {
+pub(crate) fn cli(dir: &std::path::Path, model_port: u16, args: &[&str]) -> (bool, String) {
     let out = memstore(dir, model_port)
         .args(args)
         .arg("--local")
@@ -357,7 +358,7 @@ fn cli(dir: &std::path::Path, model_port: u16, args: &[&str]) -> (bool, String) 
     (out.status.success(), text)
 }
 
-fn json_of(text: &str) -> Value {
+pub(crate) fn json_of(text: &str) -> Value {
     let start = text
         .find('{')
         .unwrap_or_else(|| panic!("no JSON in {text}"));
@@ -939,7 +940,7 @@ async fn a_goal_is_tried_on_episodes_the_caller_reads_and_nothing_is_kept() {
 }
 
 /// The values of `entity`'s `predicate` the local caller reads, on main.
-async fn values(dir: &std::path::Path, entity: &str, predicate: &str) -> Vec<String> {
+pub(crate) async fn values(dir: &std::path::Path, entity: &str, predicate: &str) -> Vec<String> {
     let store = crate::local_store(dir).await;
     let session = store.pin(&Scope::Org, MAIN).await.unwrap();
     let who = memstore::Principal::new("amy@acme.com", &["local"]);

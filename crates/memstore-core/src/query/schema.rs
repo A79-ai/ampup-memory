@@ -45,6 +45,25 @@ pub struct Schema {
     /// domain's questions map onto its types (the engine itself knows no domain).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guidance: Vec<String>,
+    /// What the engine extracts from the scope's episodes with this schema (goal-oriented extraction): which
+    /// episodes, and at most how many facts each. Each is read with the schema and its episode type's catalog
+    /// offered. None: nothing is extracted with the schema (episodes are read goal-blind where that is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract: Option<Extract>,
+}
+
+/// A schema's `extract` section: which of the scope's episodes are read with the schema, and how much each may
+/// write. Changing it is never a breaking change: it says what is read, not how facts are stored.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Extract {
+    /// Source prefixes, entity types the episodes are about, and when they occurred; each check passes when
+    /// unset, so `{}` is every episode.
+    #[serde(default)]
+    pub sources: crate::goal::Sources,
+    /// Facts each episode may write at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts_per_episode: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -207,6 +226,20 @@ impl Schema {
     /// Names are identifiers, references name declared types, prefixes are unambiguous.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.name.trim().is_empty(), "schema needs a name");
+        if let Some(x) = &self.extract {
+            for t in [&x.sources.from, &x.sources.to].into_iter().flatten() {
+                ensure!(
+                    crate::goal::parse_time(t).is_some(),
+                    "schema {}: extract.sources time {t:?} is not RFC 3339 or YYYY-MM-DD",
+                    self.name
+                );
+            }
+            ensure!(
+                x.facts_per_episode != Some(0),
+                "schema {}: extract.facts_per_episode must be at least 1",
+                self.name
+            );
+        }
         ensure!(
             !self.types.is_empty(),
             "schema {} declares no types",

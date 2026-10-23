@@ -353,6 +353,7 @@ impl Goal {
                 types: s.types.clone(),
                 metrics: s.metrics.clone(),
                 guidance: s.guidance.clone(),
+                extract: None,
             };
             own.check()
                 .with_context(|| format!("goal {}'s schema slice", self.id))?;
@@ -401,7 +402,7 @@ impl Goal {
 }
 
 /// An RFC 3339 time, or a date (its start, UTC).
-fn parse_time(t: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn parse_time(t: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(t)
         .map(|d| d.with_timezone(&chrono::Utc))
         .ok()

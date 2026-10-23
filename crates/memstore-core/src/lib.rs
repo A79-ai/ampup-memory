@@ -646,6 +646,9 @@ pub struct Vis {
     quotes: HashMap<String, String>,
     /// The branch's schema: the latest committed one, if any.
     pub schema: Option<Arc<schema::Schema>>,
+    /// Every schema committed on the branch, oldest first (the last is [`Vis::schema`]): what extraction from
+    /// the schema (its `extract` section) offered at each version.
+    pub schemas: Vec<Arc<schema::Schema>>,
     /// Committed closures by fact id, newest recorded first: (when it ended, the episode that
     /// shows it).
     closures: HashMap<String, Vec<(i64, String)>>,
@@ -1901,6 +1904,15 @@ impl Store {
     /// The scope's schema on `branch`, if it has one.
     pub async fn schema(&self, scope: &Scope, branch: &str) -> Result<Option<Arc<schema::Schema>>> {
         Ok(self.visibility(scope, branch).await?.schema.clone())
+    }
+
+    /// Every schema committed on `branch`, oldest first: the last is [`Store::schema`].
+    pub async fn schema_history(
+        &self,
+        scope: &Scope,
+        branch: &str,
+    ) -> Result<Vec<Arc<schema::Schema>>> {
+        Ok(self.visibility(scope, branch).await?.schemas.clone())
     }
 
     /// The schema to check a write against: the cached visibility's when there is one (schemas
@@ -4151,24 +4163,27 @@ impl Store {
                 }
             }
             let quote_of = latest.into_iter().map(|(f, (_, q))| (f, q)).collect();
-            // The branch's schema: its latest committed row.
-            let mut newest: Option<(i64, String)> = None;
+            // The branch's schemas, oldest first: its latest committed row is its schema.
+            let mut rows: Vec<(i64, String, String)> = vec![];
             for b in schemas.iter() {
                 let (commit, body) = (strings(b, "commit_id"), strings(b, "body"));
                 let at = timestamps(b, "recorded_at");
                 for i in 0..b.num_rows() {
-                    let t = at[i].unwrap_or_default();
-                    if committed.contains(&commit[i])
-                        && newest.as_ref().is_none_or(|(s, _)| t >= *s)
-                    {
-                        newest = Some((t, body[i].clone()));
+                    if committed.contains(&commit[i]) {
+                        rows.push((
+                            at[i].unwrap_or_default(),
+                            commit[i].clone(),
+                            body[i].clone(),
+                        ));
                     }
                 }
             }
-            let schema = match newest {
-                None => None,
-                Some((_, body)) => Some(Arc::new(schema::Schema::parse(&body)?)),
-            };
+            rows.sort();
+            let schemas = rows
+                .into_iter()
+                .map(|(_, _, body)| schema::Schema::parse(&body).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            let schema = schemas.last().cloned();
             // Closures: every committed row per fact, newest recorded first. Which one applies
             // depends on the reader (see `Vis::valid_to`).
             let mut ends: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
@@ -4204,6 +4219,7 @@ impl Store {
                 acls,
                 quotes: quote_of,
                 schema,
+                schemas,
                 closures,
                 documents,
                 retracted,
