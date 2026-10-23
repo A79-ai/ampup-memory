@@ -593,21 +593,18 @@ fn prepare(offer: &Offer, ep: &Episode) -> Result<Prepared> {
             z => format!("it is read in {}", z.name()),
         },
         preds = offer.describe(),
-        ids = if !known.is_empty() && ours_only(ep) {
+        ids = if !known.is_empty() {
             let named = nameable(offer, ep);
             if named.is_empty() {
                 known.join(", ")
             } else {
                 format!(
-                    "{}; and a customer's or prospect's {} the text talks about, named `<type>:<name>` with the \
-                     company's name as it is usually written (`deal:globex_capital`), never our own company and \
-                     never an id",
+                    "{}; and a {} the text talks about, named `<type>:<name>` by its name as it is usually \
+                     written (`deal:globex_capital`, `topic:q4_pricing`), never our own company and never an id",
                     known.join(", "),
                     named.join(" or ")
                 )
             }
-        } else if !known.is_empty() {
-            known.join(", ")
         } else if ep.about.is_empty() && !offer.discover.is_empty() {
             format!(
                 "(none given: write facts about items you open, or about a {} the text describes, named \
@@ -702,37 +699,24 @@ fn discovered(offer: &Offer, types: &[String], subject: &str, predicate: &str) -
 /// People an episode may be about: its connector names them, but they say nothing about what else it is about.
 const PERSON_TYPES: [&str; 3] = ["rep", "contact", "user"];
 
-/// An episode about our own reps and nothing else (a Slack thread, a note between reps): its connector knows who
-/// wrote it, and no CRM record. Someone outside (a `contact:`) can't steer facts onto a named deal.
-fn ours_only(ep: &Episode) -> bool {
-    !ep.about.is_empty()
-        && ep
-            .about
-            .iter()
-            .all(|a| a.split_once(':').is_some_and(|(t, _)| t == "rep"))
-}
-
-/// The types an episode's facts may name by what they are: an episode about nothing, those its schema discovers;
-/// one about our own people only ([`ours_only`]), also the offered types that aren't items or people, such as
-/// the deal or account the text talks about. An episode its connector tied to a record or a contact keeps to it.
-fn nameable(offer: &Offer, ep: &Episode) -> Vec<String> {
-    if !ep.about.is_empty() && !ours_only(ep) {
-        return vec![];
-    }
+/// The types an episode's facts may name by what they are: those its schema discovers, and the offered types
+/// that aren't items or people, such as the deal, account or topic the text talks about, whatever the episode is
+/// about. The content discovers the subjects, as memory providers generally let it; a discovered subject is
+/// stored by its name (`deal:globex_capital`), never as a record's id ([`discovered`]), and its facts are readable
+/// only by those who may read the episode, so text from outside steers nothing onto a CRM record.
+fn nameable(offer: &Offer, _ep: &Episode) -> Vec<String> {
+    let items = offer.kind.items();
     let mut types = offer.discover.clone();
-    if ours_only(ep) {
-        let items = offer.kind.items();
-        types.extend(
-            offer
-                .offered
-                .types
-                .keys()
-                .filter(|t| !items.contains(&t.as_str()) && !PERSON_TYPES.contains(&t.as_str()))
-                .filter(|t| !types.contains(t))
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-    }
+    types.extend(
+        offer
+            .offered
+            .types
+            .keys()
+            .filter(|t| !items.contains(&t.as_str()) && !PERSON_TYPES.contains(&t.as_str()))
+            .filter(|t| !types.contains(t))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
     types
 }
 
