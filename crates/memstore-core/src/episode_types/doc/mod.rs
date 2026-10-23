@@ -64,4 +64,13 @@ impl EpisodeType for Doc {
         }
         Ok(out)
     }
+    /// The offset of the date a note opens with, in brackets (`[2023-07-05T09:30:00-04:00] …`), as a log line,
+    /// a chat export or a dated note corpus writes it: the writer's clock. One in UTC says nothing about the
+    /// writer (a machine stamps in UTC), as in an email's `Date:`.
+    fn time_zone(&self, ep: &Episode) -> Option<String> {
+        let head = String::from_utf8_lossy(&ep.body[..64.min(ep.body.len())]);
+        let (stamp, _) = head.trim_start().strip_prefix('[')?.split_once(']')?;
+        let t = chrono::DateTime::parse_from_rfc3339(stamp.trim()).ok()?;
+        (t.offset().local_minus_utc() != 0).then(|| t.offset().to_string())
+    }
 }

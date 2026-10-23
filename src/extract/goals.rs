@@ -12,7 +12,7 @@
 //! - keeps subjects to the ids the episode is about (its `about`, set by the connector, and the people on it)
 //!   and the items it opens; an episode about nothing can only open items, and its body can't add subjects;
 //! - type-checks each fact against the scope's schema with the catalog and the slice added (`normalize`:
-//!   the value parses, a number takes its unit from the predicate); strings are at most 20 words. The model is
+//!   the value parses, a number takes its unit from the predicate); a longer string keeps its first 20 words. The model is
 //!   shown each predicate as it is checked: where the schema types one the catalog offers differently (a ref
 //!   where the catalog says string), the schema's type. A bare address where a rep or contact is expected is
 //!   that person's id;
@@ -48,7 +48,7 @@ use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store
 pub(super) const PROMPT_VERSION: &str = "g1";
 /// Longest rendering of an episode's units sent in one request.
 const MAX_RENDER: usize = 180_000;
-/// A string value longer than this many words is prose, not a statement.
+/// A string value longer than this many words is prose, not a statement: it keeps this many, marked as cut.
 const MAX_WORDS: usize = 20;
 /// The model's reply may run long: a long call states many facts.
 const MAX_REPLY_TOKENS: u32 = 16_000;
@@ -365,33 +365,89 @@ impl Extractor {
         // What this read costs, counted apart from the reads running beside it.
         let (reply, (i, o)) = super::CALL_TOKENS
             .scope(std::cell::Cell::new((0, 0)), async {
-                // A reply with no JSON costs the episode a try, and a later run asks again: the cache keeps
-                // only one that parses.
+                // A reply with no facts to read costs the episode a try, and a later run asks again: the cache
+                // keeps only one [`read_reply`] reads.
                 let r = self
-                    .complete_if(&prompt, MAX_REPLY_TOKENS, json_parses)
+                    .complete_if(&prompt, MAX_REPLY_TOKENS, |r| read_reply(r).is_some())
                     .await;
                 (r, super::CALL_TOKENS.with(|t| t.get()))
             })
             .await;
         let reply = reply?;
-        let v: Value = match (reply.find('{'), reply.rfind('}')) {
-            (Some(a), Some(b)) => serde_json::from_str(&reply[a..=b])
-                .map_err(|_| Refused("the reply's JSON doesn't parse".into()))?,
-            _ => return Err(Refused("no JSON in the reply".into()).into()),
+        let Some((v, unparsed)) = read_reply(&reply) else {
+            return Err(Refused(if reply.contains('{') {
+                "the reply's JSON doesn't parse".into()
+            } else {
+                "no JSON in the reply".into()
+            })
+            .into());
         };
+        let mut found = settle(offer, ep, &p.units, &p.known, engine, &v);
+        found.dropped.extend(unparsed.into_iter().map(|row| {
+            json!({"row": {}, "code": "row_unparsed", "why": format!("the row isn't JSON: {row}")})
+        }));
         Ok(Found {
             tokens: Some((i as i64, o as i64)),
-            ..settle(offer, ep, &p.units, &p.known, engine, &v)
+            ..found
         })
     }
 }
 
-/// Whether a reply holds a JSON object that parses, as [`Extractor::extract_offer`] reads it.
-fn json_parses(reply: &str) -> bool {
-    match (reply.find('{'), reply.rfind('}')) {
-        (Some(a), Some(b)) if a <= b => serde_json::from_str::<Value>(&reply[a..=b]).is_ok(),
-        _ => false,
+/// The JSON object a reply holds, and the rows of its `facts` that aren't JSON. A reply that doesn't parse whole
+/// is most often one malformed row in a sound list (`{"subject": "rule:x", "predicate", "value": …}`), or a list
+/// cut off at the reply's length: its facts are read row by row, and each row that is a JSON object is kept.
+/// None when no row is.
+fn read_reply(reply: &str) -> Option<(Value, Vec<String>)> {
+    if let (Some(a), Some(b)) = (reply.find('{'), reply.rfind('}'))
+        && a <= b
+        && let Ok(v) = serde_json::from_str::<Value>(&reply[a..=b])
+    {
+        return Some((v, vec![]));
     }
+    let after = reply.find("\"facts\"")?;
+    let open = after + reply[after..].find('[')?;
+    let (mut rows, mut unparsed) = (vec![], vec![]);
+    // Each row is what lies between a `{` in the list and the bracket that closes it, outside strings.
+    let (mut depth, mut in_string, mut escaped, mut start) = (0usize, false, false, None);
+    for (i, c) in reply.char_indices().skip_while(|(i, _)| *i <= open) {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' | '[' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' | ']' if depth == 0 => break,
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(s) = start.take()
+                {
+                    let row = &reply[s..=i];
+                    match serde_json::from_str::<Value>(row) {
+                        Ok(v) if v.is_object() => rows.push(v),
+                        _ => unparsed.push(row.to_string()),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // A row the reply ends inside (cut off at its length).
+    if let Some(s) = start {
+        unparsed.push(reply[s..].trim_end().to_string());
+    }
+    (!rows.is_empty()).then(|| (json!({"facts": rows}), unparsed))
 }
 
 /// The zone an episode's clock times are in when the text names none ([`EpisodeType::time_zone`]): an IANA
@@ -660,10 +716,20 @@ fn discovered(offer: &Offer, types: &[String], subject: &str, predicate: &str) -
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    // A name is what the text calls it, never an id: `9876543210` or `hs-1` would pass for a CRM record.
-    let id_shaped = words.first().is_some_and(|w| w == "hs")
-        || words.iter().any(|w| w.chars().all(|c| c.is_ascii_digit()));
+    // A name is what the text calls it, never an id: `9876543210` or `hs-1` would pass for a CRM record. A
+    // number beside words is part of a name (`pr_431`, `light_july_4_week`, `q2_2027_review`); a name of numbers
+    // only, or one holding a run of 9 or more digits, is a record's id or a timestamp (CRM record ids run 9 to 12
+    // digits, a Unix time 10 to 13), while a year, a day, a PR or ticket number or a compact date
+    // (`20270115`) is at most 8.
     let name = words.join("_");
+    let longest_run = name
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let id_shaped = words.first().is_some_and(|w| w == "hs")
+        || words.iter().all(|w| w.chars().all(|c| c.is_ascii_digit()))
+        || longest_run >= 9;
     (!name.is_empty() && name.len() <= 80 && !id_shaped).then(|| format!("{ty}:{name}"))
 }
 
@@ -899,6 +965,8 @@ fn settle(
             dropped.push(drop("schema", format!("{e:#}")));
             continue;
         }
+        // A longer string (a message or a line to use word for word) keeps its first words, marked as cut: the
+        // quote carries the whole text.
         let pd = offer
             .checked
             .predicate(f.entity_type.as_deref().unwrap_or(""), &f.predicate);
@@ -907,11 +975,8 @@ fn settle(
             .is_some_and(|d| matches!(d.value, ValueType::String | ValueType::Text))
             && f.value.split_whitespace().count() > MAX_WORDS
         {
-            dropped.push(drop(
-                "too_long",
-                format!("a string of more than {MAX_WORDS} words"),
-            ));
-            continue;
+            let words: Vec<&str> = f.value.split_whitespace().take(MAX_WORDS).collect();
+            f.value = format!("{}…", words.join(" "));
         }
         let at = r["at"].as_u64().map(|n| n as usize);
         let Some(unit) = episode_types::locate(units, &quote, at) else {
