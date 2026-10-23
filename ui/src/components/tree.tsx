@@ -72,7 +72,8 @@ export function Tree({
   const selected = (c: Child) =>
     focus != null &&
     ((focus.kind === "episode" && c.kind === "episode" && focus.id === c.episode_id) ||
-      ((focus.kind === "folder" || focus.kind === "entity") && key(focus.path) === key(c.path)));
+      ((focus.kind === "folder" || focus.kind === "entity" || focus.kind === "skill") &&
+        key(focus.path) === key(c.path)));
 
   const render = (path: string[], depth: number): React.ReactNode => {
     const l = loaded[key(path)];
@@ -94,9 +95,10 @@ export function Tree({
                     toggle(c.path);
                     onFocus({ kind: "folder", path: c.path });
                   } else if (c.kind === "entity") onFocus({ kind: "entity", path: c.path });
+                  else if (c.kind === "skill" || c.kind === "skill_index") onFocus({ kind: "skill", path: c.path });
                   else onFocus({ kind: "episode", id: c.episode_id! });
                 }}
-                title={c.name}
+                title={c.when ? `${c.name}: ${c.when}` : c.name}
               >
                 <span className="tree-caret">{c.kind === "folder" ? (opened ? "▾" : "▸") : ""}</span>
                 <Icon kind={c.kind} />
@@ -142,7 +144,11 @@ export function Icon({ kind }: { kind: string }) {
       ? "M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"
       : kind === "entity"
         ? "M8 2.5 13.5 5.5v5L8 13.5 2.5 10.5v-5z M2.5 5.5 8 8.5l5.5-3 M8 8.5v5"
-        : "M4 2h5l3 3v9H4z M9 2v3h3 M6 8.5h4 M6 11h4";
+        : kind === "skill"
+          ? "M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z"
+          : kind === "skill_index"
+            ? "M3 3.5h10 M3 6.5h10 M3 9.5h10 M3 12.5h6"
+            : "M4 2h5l3 3v9H4z M9 2v3h3 M6 8.5h4 M6 11h4";
   return (
     <svg className={`icon icon-${kind}`} viewBox="0 0 16 16" width="14" height="14" aria-hidden>
       <path d={d} fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
