@@ -6,6 +6,12 @@
     "UserPromptSubmit": [
       { "hooks": [ { "type": "command", "command": "memstore hook prompt", "timeout": 15 } ] }
     ],
+    "PreToolUse": [
+      { "hooks": [ { "type": "command", "command": "memstore hook pre-tool", "timeout": 8 } ] }
+    ],
+    "PostToolUse": [
+      { "hooks": [ { "type": "command", "command": "memstore hook post-tool", "timeout": 8 } ] }
+    ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "memstore hook stop", "timeout": 15 } ] }
     ],

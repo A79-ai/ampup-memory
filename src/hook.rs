@@ -9,6 +9,10 @@
 //!   memstore session is opened for it (`start_session`, [`crate::sessions`]).
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it are added, and
 //!   the advice for it (`get_advice` in the session).
+//! - `pre-tool` (PreToolUse) and `post-tool` (PostToolUse, only when the result reads as an error): the event
+//!   goes to `get_advice` in the session, which answers from the note the session was served: an `inform` is
+//!   added to Claude's context, a `block` refuses the call with its reason (served only where the server has
+//!   `MEMSTORE_ADVICE_BLOCK=on`). No note served, or none of its triggers matching: nothing, and no model call.
 //! - `end` (SessionEnd) also ends the memstore session (`end_session`) with its trace: each prompt, each answer
 //!   (short) and each tool call with the start of its result, secrets redacted, and its last answer as the
 //!   outcome, so the advice served in it can be judged and learned from. Claude Code gives SessionEnd hooks
@@ -303,6 +307,36 @@ impl Client {
 /// How recalled context begins.
 const RECALL_LEAD: &str = "From the team memory (memstore)";
 
+/// Whether a tool's response (Claude Code's `tool_response`) reads as a failure: an error flag, or an error
+/// word at its start.
+fn looks_failed(response: &Value) -> bool {
+    if response["is_error"].as_bool() == Some(true) || response["isError"].as_bool() == Some(true) {
+        return true;
+    }
+    let text = head_of(response, 300).to_ascii_lowercase();
+    [
+        "error",
+        "failed",
+        "exception",
+        "traceback",
+        "not found",
+        "invalid",
+        "denied",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
+}
+
+/// The first `n` characters of a tool response, whatever its shape.
+fn head_of(response: &Value, n: usize) -> String {
+    let s = match response {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    s.chars().take(n).collect()
+}
+
 /// The coding agent a hook runs in: each names its hook input's fields and takes added context its own way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Harness {
@@ -522,8 +556,61 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             });
             say(harness, false, &[advised, recalled_or_none(recalled)])
         }
+        "pre-tool" | "post-tool" => {
+            // Only a session served a note has anything to fire: no call to the memory otherwise.
+            if !was_advised(&input) {
+                return Ok(());
+            }
+            let Some(id) = session_id(&input) else {
+                return Ok(());
+            };
+            let Some(tool) = field(&input, &["tool_name", "toolName"]) else {
+                return Ok(());
+            };
+            let pre = event == "pre-tool";
+            let response = &input["tool_response"];
+            // A healthy result is nothing to advise on: only a result that reads as an error goes to the memory.
+            if !pre && !looks_failed(response) {
+                return Ok(());
+            }
+            // Cut and redacted here, before they leave the machine (the server redacts again), as the
+            // end hook's trace is.
+            let mut ev = json!({"kind": if pre { "pre_tool" } else { "post_tool" }, "tool": tool,
+                                "args": redact(&head_of(&input["tool_input"], 2_000))});
+            if !pre {
+                ev["result"] = json!(redact(&head_of(response, 2_000)));
+            }
+            let client = Client::from_env(Duration::from_secs(5));
+            let text = client
+                .tool(
+                    "get_advice",
+                    json!({"session_id": id, "question": "-", "event": ev}),
+                )
+                .await?;
+            let fired: Value =
+                serde_json::from_str(&text).context("get_advice's answer isn't JSON")?;
+            let said = fired["text"].as_str().unwrap_or_default().trim();
+            if said.is_empty() {
+                return Ok(());
+            }
+            let hook_event = if pre { "PreToolUse" } else { "PostToolUse" };
+            let said = format!("{ADVICE_LEAD}: {said}");
+            match (fired["op"].as_str(), pre, harness) {
+                (Some("block"), true, Harness::ClaudeCode) => {
+                    println!(
+                        "{}",
+                        json!({"hookSpecificOutput": {"hookEventName": hook_event,
+                               "permissionDecision": "deny", "permissionDecisionReason": said}})
+                    );
+                }
+                _ => println!("{}", harness.context(hook_event, &said)),
+            }
+            Ok(())
+        }
         other => {
-            bail!("no hook {other:?}: session-start, prompt, stop, session-end, end or status")
+            bail!(
+                "no hook {other:?}: session-start, prompt, pre-tool, post-tool, stop, session-end, end or status"
+            )
         }
     }
 }
@@ -1018,8 +1105,21 @@ async fn open_session(
             "\n{ADVICE_LEAD} (situation `{situation}`):\n{}",
             capped(a)
         ));
+        mark_advised(input);
     }
     Ok(Some(context))
+}
+
+/// Notes that this harness session was served advice: from here the tool hooks send their events (a session
+/// served no note has nothing to fire, and costs the memory nothing per tool call).
+fn mark_advised(input: &Value) {
+    if let Some(m) = marker("advised", session_of(input)) {
+        let _ = std::fs::write(m, "");
+    }
+}
+
+fn was_advised(input: &Value) -> bool {
+    marker("advised", session_of(input)).is_some_and(|m| m.exists())
 }
 
 /// The advice for `prompt` in this session's memstore session (opening it now if the start hook didn't), as
@@ -1042,6 +1142,7 @@ async fn advise(
     if !text.starts_with("Situation: ") {
         return Ok(None);
     }
+    mark_advised(input);
     Ok(Some(format!("{ADVICE_LEAD}:\n{}", capped(&text))))
 }
 
@@ -1078,8 +1179,10 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
         }
     }
     client.tool("end_session", args).await?;
-    if let Some(m) = marker("session", session_of(input)) {
-        let _ = std::fs::remove_file(m);
+    for kind in ["session", "advised"] {
+        if let Some(m) = marker(kind, session_of(input)) {
+            let _ = std::fs::remove_file(m);
+        }
     }
     Ok(())
 }

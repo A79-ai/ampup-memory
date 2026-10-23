@@ -5581,6 +5581,9 @@ fn qa_log_schema() -> Result<Schema> {
         ("acl", false, PrimitiveType::String),
         // How it ended: `agent` (end_session) or `idle` (the server, once it went idle).
         ("ended_by", false, PrimitiveType::String),
+        // The advice ops fired in it mid-run (`get_advice` with an event), as a JSON array of
+        // `<kind>:<tool>:<situation>:<op>` strings.
+        ("fires", false, PrimitiveType::String),
     ])
 }
 

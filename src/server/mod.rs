@@ -6783,76 +6783,7 @@ async fn mcp(
                     .map(|v| v.to_string())
                     .map_err(runs_error),
                 "get_advice" => {
-                    let question = args["question"].as_str().unwrap_or_default().trim();
-                    let id = args["session_id"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|i| !i.is_empty());
-                    let conversation = args["conversation_so_far"].as_str();
-                    // A harness may ask for a note's procedures too, or not (not offered to agents).
-                    let procedures = advice_procedures(args);
-                    if question.is_empty() {
-                        Err(ToolError("question is required".into()).into())
-                    } else if procedures.is_err() {
-                        Err(ToolError("procedures is true or false".into()).into())
-                    } else if let Some(id) = id {
-                        if writes == Writes::Scope {
-                            session_advice(
-                                session,
-                                &store,
-                                (who, via),
-                                id,
-                                question,
-                                conversation,
-                                // A hook fits the advice to its context's cap (not offered to agents).
-                                (
-                                    crate::advice::Format::from_env(),
-                                    args["max_chars"].as_u64().map(|n| n.max(500) as usize),
-                                    procedures.unwrap_or_default(),
-                                ),
-                            )
-                            .await
-                                .map(|served| served_text(&served))
-                                .map_err(runs_error)
-                        } else {
-                            Err(ToolError(format!("sessions on {scope} aren't kept here")).into())
-                        }
-                    } else if writes == Writes::Scope && (via.person || state.fixed()) {
-                        // No session yet: this call opens one, so an agent that skipped start_session is
-                        // still followed to its end.
-                        let mut opening = json!({"harness": "mcp", "context": question});
-                        if let Ok(Some(p)) = procedures {
-                            opening["procedures"] = json!(p);
-                        }
-                        start_session(state, session, &store, who, via, &opening)
-                            .await
-                            .map(|(l, served)| {
-                                format!(
-                                    "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
-                                     and end_session from now on)",
-                                    served_text(&served),
-                                    l.answer_id
-                                )
-                            })
-                            .map_err(runs_error)
-                    } else {
-                        let asked = (
-                            crate::advice::Format::from_env(),
-                            None,
-                            procedures.unwrap_or_default(),
-                        );
-                        advice(session, &store, who, question, asked, None)
-                            .await
-                            .map(|found| match found {
-                                Some(a) => format!(
-                                    "Situation: `{}`\n{}\n\n{}",
-                                    a.key,
-                                    crate::advice::named(&a.skills),
-                                    a.text
-                                ),
-                                None => "No advice for this kind of question.".into(),
-                            })
-                    }
+                    Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)).await
                 }
                 "get_brief" => {
                     let subject = args["subject"].as_str().unwrap_or_default();
@@ -7443,6 +7374,13 @@ fn advice_tool() -> Value {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
             "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
             "conversation_so_far": {"type": "string", "description": "A condensed account of the conversation so far"},
+            "event": {"type": "object", "description": "Mid-task, with session_id: a tool about to be called \
+                (kind pre_tool, with tool and args), a tool's result or error (post_tool, with tool and result \
+                or error), or a stop. Answers {op: inform|block|none, text} from the advice already served in \
+                the session; the harness's hooks send these, an agent needn't.",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["pre_tool", "post_tool", "stop"]},
+                    "tool": {"type": "string"}, "args": {}, "result": {}, "error": {}}},
         }},
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
     })
@@ -7592,6 +7530,129 @@ async fn session_advice(
     let found = advice(session, store, who, question, asked, arm).await?;
     let signed = provenance(who, "");
     crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
+}
+
+/// The `get_advice` tool: an event's op in a session, a session's advice step, a session opened for an
+/// agent that skipped start_session, or advice outside sessions. Its own function, boxed by its caller: the
+/// handler's future would otherwise carry every one of these for every request.
+#[allow(clippy::too_many_arguments)]
+async fn get_advice_tool(
+    state: &State,
+    session: &Session,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    writes: Writes,
+    args: &Value,
+) -> Result<String> {
+    let question = args["question"].as_str().unwrap_or_default().trim();
+    let id = args["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|i| !i.is_empty());
+    let conversation = args["conversation_so_far"].as_str();
+    // A harness may ask for a note's procedures too, or not (not offered to agents).
+    let procedures = advice_procedures(args);
+    let event = crate::sessions::Event::parse(&args["event"]).map_err(runs_error);
+    if let Err(e) = event {
+        Err(e)
+    } else if let (Ok(Some(event)), Some(id)) = (&event, id) {
+        // An event in a session's run: an op from the note it was served, never a new one.
+        // Boxed, as browse's is: inline, its future would grow the handler's for every request.
+        if writes == Writes::Scope {
+            Box::pin(session_fire(session, store, (who, via), id, event))
+                .await
+                .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
+                .map_err(runs_error)
+        } else {
+            Err(ToolError(format!("sessions on {scope} aren't kept here")).into())
+        }
+    } else if event.as_ref().is_ok_and(Option::is_some) {
+        Err(ToolError("event needs session_id: the session it happened in".into()).into())
+    } else if question.is_empty() {
+        Err(ToolError("question is required".into()).into())
+    } else if procedures.is_err() {
+        Err(ToolError("procedures is true or false".into()).into())
+    } else if let Some(id) = id {
+        if writes == Writes::Scope {
+            session_advice(
+                session,
+                store,
+                (who, via),
+                id,
+                question,
+                conversation,
+                // A hook fits the advice to its context's cap (not offered to agents).
+                (
+                    crate::advice::Format::from_env(),
+                    args["max_chars"].as_u64().map(|n| n.max(500) as usize),
+                    procedures.unwrap_or_default(),
+                ),
+            )
+            .await
+            .map(|served| served_text(&served))
+            .map_err(runs_error)
+        } else {
+            Err(ToolError(format!("sessions on {scope} aren't kept here")).into())
+        }
+    } else if writes == Writes::Scope && (via.person || state.fixed()) {
+        // No session yet: this call opens one, so an agent that skipped start_session is
+        // still followed to its end.
+        let mut opening = json!({"harness": "mcp", "context": question});
+        if let Ok(Some(p)) = procedures {
+            opening["procedures"] = json!(p);
+        }
+        start_session(state, session, store, who, via, &opening)
+            .await
+            .map(|(l, served)| {
+                format!(
+                    "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
+                     and end_session from now on)",
+                    served_text(&served),
+                    l.answer_id
+                )
+            })
+            .map_err(runs_error)
+    } else {
+        let asked = (
+            crate::advice::Format::from_env(),
+            None,
+            procedures.unwrap_or_default(),
+        );
+        advice(session, store, who, question, asked, None)
+            .await
+            .map(|found| match found {
+                Some(a) => format!(
+                    "Situation: `{}`\n{}\n\n{}",
+                    a.key,
+                    crate::advice::named(&a.skills),
+                    a.text
+                ),
+                None => "No advice for this kind of question.".into(),
+            })
+    }
+}
+
+/// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any.
+async fn session_fire(
+    session: &Session,
+    store: &Store,
+    (who, via): (&Principal, &SignIn),
+    id: &str,
+    event: &crate::sessions::Event,
+) -> Result<crate::sessions::Fired> {
+    if !via.may_write() {
+        return Err(
+            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
+        );
+    }
+    // The session first: a stranger to it is told no more than that, whatever the server runs.
+    let l = crate::sessions::find(store, session.scope(), who, id).await?;
+    let Some(router) = crate::extract::Extractor::route_from_env()? else {
+        return Err(ToolError("advice is routed by a model: this server has none".into()).into());
+    };
+    crate::sessions::fire(store, session.scope(), who, &router, l, event).await
 }
 
 /// Ends session `args.session_id` of the caller (`crate::sessions::end`).

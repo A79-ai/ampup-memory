@@ -25,7 +25,14 @@ pub(crate) const SITUATION: &str = "refunds/refund-a-charge";
 pub(crate) const ROUTED: &str = "ZREFUND";
 const NOTE: &str = "# Advice: refund a charge\n\n## When\nA customer wants one charge refunded.\n\n## Steps\n\
 1. Find the charge with get_charge.\n2. Refund it with refund_charge(charge_id, amount).\n\n## Pitfalls\n\
-Refunding the whole order instead of the one charge.\n\n## Evidence\nThe wrong run refunded the order.";
+Refunding the whole order instead of the one charge.\n\n## Triggers\n\
+- tool: refund_charge — check amount is the one charge's, not the order's total\n\
+- error: no such charge — look the charge up again by its order before retrying\n\n## Withhold when\n\
+- The customer wants a whole order cancelled.\n\n## Freshness\n- refund_charge still takes an amount.\n\n\
+## Verification\n- The refund's amount equals the one charge's.\n\n## Evidence\nThe wrong run refunded the order.";
+
+/// What the op router says at a `refund_charge` call.
+const OP_TEXT: &str = "Check the amount is the one charge's, not the order's total.";
 
 /// The fake model as the advice writer (sorting runs, writing the note), the router and the judge.
 pub(crate) fn model(judge: Value) -> Arc<Mutex<Model>> {
@@ -38,6 +45,10 @@ pub(crate) fn model(judge: Value) -> Arc<Mutex<Model>> {
                        "assign": {"T1": ["refunds", "refund-a-charge"], "T2": ["refunds", "refund-a-charge"]}}),
             ),
             ("You judge how advice", judge),
+            (
+                "An AI agent is working through a task",
+                json!({"op": "inform", "text": OP_TEXT}),
+            ),
         ],
         raw: vec![
             ("You write advice for an organization's agents", NOTE.into()),
@@ -634,9 +645,14 @@ async fn only_its_starter_advises_or_ends_a_session_and_a_reader_key_ends_none()
     .await;
     assert_eq!(status, 200, "{body}");
 
-    // Bob can't advise in it or end it, and isn't told whether it exists.
+    // Bob can't advise in it, send it an event or end it, and isn't told whether it exists.
     for (tool, args) in [
         ("get_advice", json!({"session_id": id, "question": "q"})),
+        (
+            "get_advice",
+            json!({"session_id": id, "question": "-",
+                   "event": {"kind": "pre_tool", "tool": "refund_charge", "args": {"amount": 5}}}),
+        ),
         (
             "end_session",
             json!({"session_id": id, "transcript": "bob's"}),
@@ -661,6 +677,11 @@ async fn only_its_starter_advises_or_ends_a_session_and_a_reader_key_ends_none()
     assert!(err && text.contains("reader key"), "{raw}");
     let (status, body) = post(&format!("{s}/advice{sel}"), &reader, &step).await;
     assert!(status == 403 || status == 400, "{status} {body}");
+    let event = json!({"session_id": id, "question": "-",
+                       "event": {"kind": "post_tool", "tool": "refund_charge", "error": "refund failed"}});
+    let (_, raw) = mcp_call(s, sel, &reader, "get_advice", event).await;
+    let (text, err) = tool_text(&raw);
+    assert!(err && text.contains("reader key"), "{raw}");
     let (_, raw) = mcp_call(s, sel, &reader, "end_session", json!({"session_id": id})).await;
     let (text, err) = tool_text(&raw);
     assert!(err, "{raw}");
@@ -791,6 +812,159 @@ async fn the_claude_code_hooks_open_a_session_put_its_advice_in_context_and_end_
     assert_eq!(hook("prompt", &next, &url, tmp.path()).await, "");
     assert_eq!(hook("end", &end, &url, tmp.path()).await, "");
     assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+}
+
+/// Mid-run, the Claude Code tool hooks send each event to `get_advice` in the session, which answers from the
+/// note the session was served: a tool call one of its Triggers names gets an inform in context (a block is
+/// served as an inform, as `MEMSTORE_ADVICE_BLOCK` is off), a tool no trigger names gets nothing and costs no
+/// model call, a healthy result is never sent, a failed result matching an `error:` trigger gets an inform, and
+/// every fire is on the session. A session served no note gets nothing.
+#[tokio::test]
+async fn the_tool_hooks_fire_the_served_notes_triggers_mid_run() {
+    use crate::claude_code_plugin::context;
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let model = model(helped());
+    let model_port = fake_model(model.clone()).await;
+    advised(dir.path(), model_port).await;
+    let port = free_port();
+    let _server = serve(dir.path(), port, model_port, &[]).await;
+    let url = format!("http://127.0.0.1:{port}");
+    let cwd = tmp.path().to_str().unwrap();
+    let op_key = "An AI agent is working through a task";
+
+    // A session served no note yet: a tool call fires nothing.
+    let start = json!({"hook_event_name": "SessionStart", "session_id": "s1", "cwd": cwd, "source": "startup"});
+    hook("session-start", &start, &url, tmp.path()).await;
+    let pre = |tool: &str, args: Value| {
+        json!({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": cwd, "tool_name": tool,
+               "tool_input": args})
+    };
+    assert_eq!(
+        hook(
+            "pre-tool",
+            &pre("refund_charge", json!({"amount": 5})),
+            &url,
+            tmp.path()
+        )
+        .await,
+        ""
+    );
+    assert_eq!(Model::asked(&model, op_key), 0);
+
+    // The note is served at the first prompt.
+    let ask = format!("{ROUTED}: refund charge ch_7 for Di");
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": cwd, "prompt": ask});
+    let ctx = context(&hook("prompt", &prompt, &url, tmp.path()).await);
+    assert!(ctx.contains("refund_charge(charge_id, amount)"), "{ctx}");
+
+    // A tool no trigger names: nothing, and the router isn't asked.
+    assert_eq!(
+        hook(
+            "pre-tool",
+            &pre("get_charge", json!({"id": "ch_7"})),
+            &url,
+            tmp.path()
+        )
+        .await,
+        ""
+    );
+    assert_eq!(Model::asked(&model, op_key), 0);
+
+    // The tool the trigger names: the router's inform is in context, led as advice.
+    let out = hook(
+        "pre-tool",
+        &pre(
+            "mcp__shop__refund_charge",
+            json!({"charge_id": "ch_7", "amount": 90}),
+        ),
+        &url,
+        tmp.path(),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("not JSON: {out:?}"));
+    assert_eq!(
+        v["hookSpecificOutput"]["hookEventName"], "PreToolUse",
+        "{out}"
+    );
+    let said = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        said.contains("Advice from the team memory") && said.contains(OP_TEXT),
+        "{said}"
+    );
+    assert_eq!(Model::asked(&model, op_key), 1);
+    let asked = model.lock().unwrap().prompts.clone();
+    assert!(
+        asked.iter().any(|p| p.contains(op_key)
+            && p.contains("\"amount\":90")
+            && p.contains("refund_charge")),
+        "{asked:#?}"
+    );
+
+    // A healthy result is never sent; a failed one matching an `error:` trigger is, and gets an inform.
+    let post = |tool: &str, response: Value| {
+        json!({"hook_event_name": "PostToolUse", "session_id": "s1", "cwd": cwd, "tool_name": tool,
+               "tool_input": {"charge_id": "ch_7"}, "tool_response": response})
+    };
+    assert_eq!(
+        hook(
+            "post-tool",
+            &post("refund_charge", json!({"refunded": true})),
+            &url,
+            tmp.path()
+        )
+        .await,
+        ""
+    );
+    assert_eq!(Model::asked(&model, op_key), 1);
+    let out = hook(
+        "post-tool",
+        &post("refund_charge", json!("Error: no such charge ch_7")),
+        &url,
+        tmp.path(),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("not JSON: {out:?}"));
+    assert_eq!(
+        v["hookSpecificOutput"]["hookEventName"], "PostToolUse",
+        "{out}"
+    );
+    assert_eq!(Model::asked(&model, op_key), 2);
+
+    // Every fire is on the session, matching or not.
+    let l = sessions(dir.path())
+        .await
+        .into_iter()
+        .find(|l| !l.session.as_ref().unwrap().served.is_empty())
+        .unwrap();
+    let fires = &l.session.as_ref().unwrap().fires;
+    assert_eq!(
+        fires,
+        &[
+            format!("pre_tool:mcp__shop__refund_charge:{SITUATION}:inform"),
+            format!("post_tool:refund_charge:{SITUATION}:inform"),
+        ],
+        "{l:#?}"
+    );
+
+    // Over MCP, a bad event kind is refused, and an event needs its session.
+    let (text, err) = call(
+        port,
+        "get_advice",
+        json!({"session_id": l.answer_id, "question": "-",
+                                                      "event": {"kind": "mid_tool"}}),
+    )
+    .await;
+    assert!(err && text.contains("event.kind"), "{text}");
+    let (text, err) = call(
+        port,
+        "get_advice",
+        json!({"question": "q", "event": {"kind": "stop"}}),
+    )
+    .await;
+    assert!(err && text.contains("session_id"), "{text}");
 }
 
 /// Routing models often shorten a key to its last part (a situation's without its category, a skill's slug without

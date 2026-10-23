@@ -98,6 +98,9 @@ pub struct SessionPart {
     pub acl: Vec<String>,
     /// `agent` (end_session) or `idle` (ended by the server).
     pub ended_by: Option<String>,
+    /// The advice ops fired mid-run (`crate::sessions::fire`), each `<kind>:<tool>:<situation>:<op>`.
+    #[serde(default)]
+    pub fires: Vec<String>,
 }
 
 /// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
@@ -591,7 +594,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
         let (harness, arm, served, withheld) =
             (oo("harness"), oo("arm"), oo("served"), oo("withheld"));
         let (conversation, verdicts, acl) = (oo("conversation"), oo("verdicts"), oo("acl"));
-        let ended_by = oo("ended_by");
+        let (ended_by, fires) = (oo("ended_by"), oo("fires"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -641,6 +644,10 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                             verdicts: verdicts[i].clone(),
                             acl: acl[i].as_deref().map(split_list).unwrap_or_default(),
                             ended_by: ended_by[i].clone(),
+                            fires: fires[i]
+                                .as_deref()
+                                .and_then(|f| serde_json::from_str(f).ok())
+                                .unwrap_or_default(),
                         }),
                     },
                 ),
@@ -743,6 +750,15 @@ impl StoreQaLog for Store {
                 ("verdicts", opt(&|l| sp(l, &|s| s.verdicts.clone()))),
                 ("acl", opt(&|l| sp(l, &|s| Some(s.acl.join(","))))),
                 ("ended_by", opt(&|l| sp(l, &|s| s.ended_by.clone()))),
+                (
+                    "fires",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            (!s.fires.is_empty())
+                                .then(|| serde_json::to_string(&s.fires).unwrap_or_default())
+                        })
+                    }),
+                ),
             ],
             OnConflict::Recommit,
         )
