@@ -1,7 +1,10 @@
-//! `/browse`: a scope's memory as a file tree, for a UI to walk. Two trees hang off the root:
+//! `/browse`: a scope's memory as a file tree, for a UI to walk. Up to three trees hang off the root:
 //!
 //! - `sources/…`: episodes by their source split at `:` (`slack:C09:1712.3` is `sources/slack/C09/1712.3`).
 //! - `entities/<type>/<key>`: facts by the entity they are about (`deal:42` is `entities/deal/42`).
+//! - `skills/<goal>/<slug>`: the skills compiled for a goal (`crate::compile`), there only when the caller may
+//!   read one on the branch read. A goal's folder lists its routing index and each skill with when it applies;
+//!   a skill reads as its markdown with its AIP step graph.
 //!
 //! A path is a JSON array of segments, so a segment may hold `/`. Every listing is built from what the
 //! caller may read and nothing else: an episode they can't see is in no count and names no folder, and a
@@ -9,7 +12,8 @@
 //!
 //! Requests: `{"op": "ls", "path": [...], "limit"?, "after"?}` lists a folder (children sorted by name,
 //! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts;
-//! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it.
+//! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
+//! the scope's branches, each with how many compiled skills the caller may read there.
 
 use std::collections::BTreeMap;
 
@@ -92,8 +96,29 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
                 .ok_or_else(|| bad("episode needs an id"))?;
             episode(store, session, who, id).await
         }
-        op => Err(bad(format!("unknown op {op:?}: ls or episode"))),
+        "branches" => branches(store, session.scope(), who).await,
+        op => Err(bad(format!("unknown op {op:?}: ls, episode or branches"))),
     }
+}
+
+/// The scope's branches, main first, each with the compiled skills the caller may read on it: skills usually
+/// live on a goal's branch, so a reader on main learns where to look.
+async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value> {
+    let mut names: Vec<String> = store.branch_heads(scope).await?.into_keys().collect();
+    names.sort_by_key(|b| (b.as_str() != crate::MAIN, b.clone()));
+    if names.is_empty() {
+        names.push(crate::MAIN.to_string());
+    }
+    let mut out = vec![];
+    for b in names {
+        let session = store.pin(scope, &b).await?;
+        let skills = skill_keys(&session, who)
+            .values()
+            .map(Vec::len)
+            .sum::<usize>();
+        out.push(json!({"name": b, "skills": skills}));
+    }
+    Ok(json!({"branches": out}))
 }
 
 async fn ls(
@@ -116,11 +141,19 @@ async fn ls(
             let (eps, facts) =
                 tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
             let entities = by_entity(&facts).len();
-            Ok(page(vec![
+            let skills = skill_keys(session, who)
+                .values()
+                .map(Vec::len)
+                .sum::<usize>();
+            let mut children = vec![
                 json!({"name": "entities", "kind": "folder", "path": ["entities"], "count": entities}),
+                json!({"name": "skills", "kind": "folder", "path": ["skills"], "count": skills}),
                 json!({"name": "sources", "kind": "folder", "path": ["sources"], "count": eps.len()}),
-            ]))
+            ];
+            children.retain(|c| c["name"] != "skills" || skills > 0);
+            Ok(page(children))
         }
+        Some("skills") => skills(store, session, who, path, page).await,
         Some("sources") => {
             let at: Vec<&str> = path[1..].iter().map(String::as_str).collect();
             let eps = episodes(store, session, who).await?;
@@ -255,6 +288,121 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
         json!({"episode_id": e.id, "source": e.source, "path": path, "occurred_at": e.occurred_at,
               "about": e.about, "body": text, "truncated": truncated, "facts": cites}),
     )
+}
+
+/// Each goal's compiled skills the caller may read, by goal: (slug, document key). The routing indexes (one per
+/// audience, `skills/index` or `skills/index~<hash>`) are not skills.
+fn skill_keys(session: &Session, who: &Principal) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for key in session.documents(who, crate::goal::PREFIX, None) {
+        let Some((goal, slug)) = key
+            .strip_prefix(crate::goal::PREFIX)
+            .and_then(|r| r.split_once("/skills/"))
+        else {
+            continue;
+        };
+        if slug.is_empty() || slug.contains('/') || slug.starts_with("index") {
+            continue;
+        }
+        out.entry(goal.to_string())
+            .or_default()
+            .push((slug.to_string(), key.clone()));
+    }
+    out
+}
+
+/// A goal's routing indexes the caller may read, by name (`index`, `index~<hash>`), as document keys.
+fn index_keys(session: &Session, who: &Principal, goal: &str) -> Vec<(String, String)> {
+    let prefix = format!("{}{goal}/skills/index", crate::goal::PREFIX);
+    session
+        .documents(who, &prefix, None)
+        .into_iter()
+        .filter_map(|k| {
+            let name = k.rsplit_once("/skills/")?.1.to_string();
+            (name == "index" || name.starts_with("index~")).then_some((name, k))
+        })
+        .collect()
+}
+
+/// `skills/…`: the goals with compiled skills, a goal's index and skills, or one of them read in full.
+async fn skills(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    path: &[String],
+    page: impl Fn(Vec<Value>) -> Value,
+) -> Result<Value> {
+    let by_goal = skill_keys(session, who);
+    match &path[1..] {
+        [] => Ok(page(
+            by_goal
+                .iter()
+                .map(|(g, s)| {
+                    json!({"name": g, "kind": "folder", "path": ["skills", g], "count": s.len()})
+                })
+                .collect(),
+        )),
+        [g] => {
+            let Some(skills) = by_goal.get(g) else {
+                return Err(NotFound.into());
+            };
+            // When each skill applies, from the index lines (`- `slug`: when (`aip key`)`) of every index
+            // the caller may read.
+            let mut when: BTreeMap<String, String> = BTreeMap::new();
+            let mut children = vec![];
+            for (name, key) in index_keys(session, who, g) {
+                let Some((_, at, body)) = session.document(store, who, &key, None).await? else {
+                    continue;
+                };
+                let mut lines = 0;
+                for line in String::from_utf8_lossy(&body).lines() {
+                    let Some((slug, rest)) =
+                        line.strip_prefix("- `").and_then(|l| l.split_once("`: "))
+                    else {
+                        continue;
+                    };
+                    lines += 1;
+                    let w = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
+                    when.entry(slug.to_string()).or_insert_with(|| w.to_string());
+                }
+                children.push(json!({"name": name, "kind": "skill_index", "path": ["skills", g, name],
+                                     "count": lines, "occurred_at": at}));
+            }
+            children.extend(skills.iter().map(|(slug, _)| {
+                json!({"name": slug, "kind": "skill", "path": ["skills", g, slug],
+                       "when": when.get(slug)})
+            }));
+            children.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            Ok(page(children))
+        }
+        [g, name] => {
+            let index = name == "index" || name.starts_with("index~");
+            let key = format!("{}{g}/skills/{name}", crate::goal::PREFIX);
+            let Some((id, at, body)) = session.document(store, who, &key, None).await? else {
+                return Err(NotFound.into());
+            };
+            // A skill's first line is the compiler's own record of it (`<!-- memstore skill {...} -->`).
+            let text = String::from_utf8_lossy(&body);
+            let markdown = match text.split_once('\n') {
+                Some((first, rest)) if first.starts_with("<!-- memstore skill ") => rest,
+                _ => text.as_ref(),
+            };
+            let mut v = json!({"path": path, "goal": g, "name": name,
+                               "kind": if index { "skill_index" } else { "skill" },
+                               "markdown": markdown, "episode_id": id, "occurred_at": at});
+            if !index {
+                let graph = session
+                    .document(store, who, &format!("{}{g}/aip/{name}", crate::goal::PREFIX), None)
+                    .await?;
+                v["aip"] = graph.map_or(Value::Null, |(_, _, b)| {
+                    serde_json::from_slice(&b)
+                        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&b).into_owned()))
+                });
+            }
+            Ok(v)
+        }
+        _ => Err(NotFound.into()),
+    }
 }
 
 fn fact_json(f: &Fact) -> Value {

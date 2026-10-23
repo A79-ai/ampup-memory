@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, browse, search, when } from "./api";
 import { Icon, label } from "./tree";
-import type { EntityView, EpisodeView, Fact, Focus, Listing, Selection } from "./types";
+import type { Aip, EntityView, EpisodeView, Fact, Focus, Listing, Selection, SkillView } from "./types";
 
 type State<T> = { status: "loading" } | { status: "error"; message: string } | { status: "ok"; data: T };
 
@@ -45,7 +45,8 @@ export function Inspector({
         <p>Pick something in the tree.</p>
         <p className="muted">
           <b>sources/</b> holds episodes by where they came from; <b>entities/</b> holds facts by what they
-          are about.
+          are about; <b>skills/</b> holds the skills compiled for each goal (pick the goal&apos;s branch to see
+          them).
         </p>
       </div>
     );
@@ -54,6 +55,8 @@ export function Inspector({
       return <FolderView key={JSON.stringify(focus.path)} path={focus.path} sel={sel} onFocus={onFocus} />;
     case "entity":
       return <EntityPane key={JSON.stringify(focus.path)} path={focus.path} sel={sel} onFocus={onFocus} />;
+    case "skill":
+      return <SkillPane key={JSON.stringify(focus.path)} path={focus.path} sel={sel} onFocus={onFocus} />;
     case "episode":
       return <EpisodePane key={focus.id} id={focus.id} sel={sel} onFocus={onFocus} />;
     case "search":
@@ -71,6 +74,12 @@ function Loading<T>({ s, children }: { s: State<T>; children: (d: T) => React.Re
 
 function FolderView({ path, sel, onFocus }: { path: string[]; sel: Selection; onFocus: (f: Focus) => void }) {
   const s = useLoad(() => browse<Listing>({ op: "ls", path, limit: 500 }, sel), [path, sel]);
+  const open = (c: Listing["children"][number]): Focus =>
+    c.kind === "episode"
+      ? { kind: "episode", id: c.episode_id! }
+      : c.kind === "skill" || c.kind === "skill_index"
+        ? { kind: "skill", path: c.path }
+        : { kind: c.kind, path: c.path };
   return (
     <Loading s={s}>
       {(l) => (
@@ -82,6 +91,34 @@ function FolderView({ path, sel, onFocus }: { path: string[]; sel: Selection; on
             {l.children.length}
             {l.next ? "+" : ""} {l.children.length === 1 ? "item" : "items"}
           </p>
+          {path[0] === "skills" && path.length === 2 && (
+            <p>
+              <button className="link" onClick={() => onFocus({ kind: "skill", path: [...path, "index"] })}>
+                <Icon kind="skill_index" /> The routing index
+              </button>{" "}
+              <span className="muted">(one line per skill: when to use it)</span>
+            </p>
+          )}
+          {l.children.some((c) => c.kind === "skill") ? (
+            <table className="tbl skills">
+              <thead>
+                <tr>
+                  <th>Skill</th>
+                  <th>When</th>
+                </tr>
+              </thead>
+              <tbody>
+                {l.children.map((c) => (
+                  <tr key={JSON.stringify(c.path)} className="clickable" onClick={() => onFocus(open(c))}>
+                    <td className="skill-name">
+                      <Icon kind={c.kind} /> <span className="mono">{c.name}</span>
+                    </td>
+                    <td>{c.kind === "skill_index" ? <span className="muted">the routing index: {c.count} skills</span> : c.when}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
           <table className="tbl">
             <thead>
               <tr>
@@ -96,13 +133,7 @@ function FolderView({ path, sel, onFocus }: { path: string[]; sel: Selection; on
                 <tr
                   key={JSON.stringify(c.path) + (c.episode_id ?? "")}
                   className="clickable"
-                  onClick={() =>
-                    onFocus(
-                      c.kind === "episode"
-                        ? { kind: "episode", id: c.episode_id! }
-                        : { kind: c.kind, path: c.path },
-                    )
-                  }
+                  onClick={() => onFocus(open(c))}
                 >
                   <td>
                     <Icon kind={c.kind} /> <span className="mono">{c.name === c.episode_id ? `${c.name.slice(0, 16)}…` : label(c)}</span>
@@ -114,6 +145,7 @@ function FolderView({ path, sel, onFocus }: { path: string[]; sel: Selection; on
               ))}
             </tbody>
           </table>
+          )}
           {l.next && <p className="muted">More in the tree (showing the first {l.children.length}).</p>}
         </section>
       )}
@@ -188,6 +220,155 @@ function EpisodePane({ id, sel, onFocus }: { id: string; sel: Selection; onFocus
       )}
     </Loading>
   );
+}
+
+/** A compiled skill, its markdown then its AIP step graph; or a goal's routing index. */
+function SkillPane({ path, sel, onFocus }: { path: string[]; sel: Selection; onFocus: (f: Focus) => void }) {
+  const s = useLoad(() => browse<SkillView>({ op: "ls", path }, sel), [path, sel]);
+  return (
+    <Loading s={s}>
+      {(k) => (
+        <section>
+          <h2 className="title">
+            <Icon kind={k.kind} /> <span className="mono">{k.name}</span>
+          </h2>
+          <dl className="meta">
+            <dt>Goal</dt>
+            <dd>
+              <button className="link mono" onClick={() => onFocus({ kind: "folder", path: ["skills", k.goal] })}>
+                {k.goal}
+              </button>
+            </dd>
+            {k.occurred_at != null && (
+              <>
+                <dt>Compiled</dt>
+                <dd>{when(k.occurred_at)}</dd>
+              </>
+            )}
+            {k.episode_id && (
+              <>
+                <dt>Version</dt>
+                <dd>
+                  <button className="chip mono" title={k.episode_id} onClick={() => onFocus({ kind: "episode", id: k.episode_id! })}>
+                    {k.episode_id.slice(0, 10)}
+                  </button>
+                </dd>
+              </>
+            )}
+          </dl>
+          <Markdown text={k.markdown} goal={k.goal} onFocus={onFocus} />
+          {k.kind === "skill" && (
+            <>
+              <h3>AIP step graph</h3>
+              {k.aip == null ? (
+                <p className="muted">No AIP graph yet.</p>
+              ) : typeof k.aip === "string" ? (
+                <pre className="body">{k.aip}</pre>
+              ) : (
+                <AipGraph aip={k.aip} />
+              )}
+            </>
+          )}
+        </section>
+      )}
+    </Loading>
+  );
+}
+
+/** An AIP graph's purpose, triggers and steps with what each takes and gives, then the JSON itself. */
+function AipGraph({ aip }: { aip: Aip }) {
+  const names = (xs?: { name: string }[]) => (xs ?? []).map((x) => x.name);
+  return (
+    <div className="aip">
+      {aip.purpose && <p>{aip.purpose}</p>}
+      {(aip.trigger_when?.length ?? 0) > 0 && (
+        <>
+          <h4>Use when</h4>
+          <ul>{aip.trigger_when!.map((t, i) => <li key={i}>{t}</li>)}</ul>
+        </>
+      )}
+      {(aip.do_not_use_when?.length ?? 0) > 0 && (
+        <>
+          <h4>Don&apos;t use when</h4>
+          <ul>{aip.do_not_use_when!.map((t, i) => <li key={i}>{t}</li>)}</ul>
+        </>
+      )}
+      <ol className="aip-steps">
+        {(aip.steps ?? []).map((st, i) => (
+          <li key={i}>
+            <div className="mono aip-step">{st.name}</div>
+            {st.description && <div>{st.description}</div>}
+            <div className="aip-io">
+              {names(st.inputs).map((n) => (
+                <span key={`in-${n}`} className="chip mono" title="input">
+                  ← {n}
+                </span>
+              ))}
+              {names(st.outputs).map((n) => (
+                <span key={`out-${n}`} className="chip mono chip-out" title="output">
+                  → {n}
+                </span>
+              ))}
+            </div>
+          </li>
+        ))}
+      </ol>
+      <details>
+        <summary className="muted">JSON (AIP {aip.aip ?? ""})</summary>
+        <pre className="body">{JSON.stringify(aip, null, 2)}</pre>
+      </details>
+    </div>
+  );
+}
+
+/** The markdown the compiler writes (headings, **bold**, `code`, numbered and bulleted lists), as elements; a
+ * skill named in `code` in an index links to it. */
+function Markdown({ text, goal, onFocus }: { text: string; goal: string; onFocus: (f: Focus) => void }) {
+  const inline = (s: string, at: number): React.ReactNode[] =>
+    s.split(/(\*\*[^*]+\*\*|`[^`]+`)/).map((part, i) => {
+      const k = `${at}-${i}`;
+      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) return <b key={k}>{part.slice(2, -2)}</b>;
+      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+        const code = part.slice(1, -1);
+        const skill = /^[a-z0-9][a-z0-9~-]*$/.test(code) && code !== goal;
+        return skill ? (
+          <button key={k} className="link mono" onClick={() => onFocus({ kind: "skill", path: ["skills", goal, code] })}>
+            {code}
+          </button>
+        ) : (
+          <code key={k}>{code}</code>
+        );
+      }
+      return part;
+    });
+  const out: React.ReactNode[] = [];
+  let list: { ordered: boolean; items: React.ReactNode[] } | null = null;
+  const flush = () => {
+    if (!list) return;
+    const items = list.items.map((it, i) => <li key={i}>{it}</li>);
+    out.push(list.ordered ? <ol key={out.length}>{items}</ol> : <ul key={out.length}>{items}</ul>);
+    list = null;
+  };
+  text.split("\n").forEach((line, n) => {
+    const h = /^(#{1,4}) (.*)$/.exec(line);
+    const li = /^(\d+\.|[-*]) (.*)$/.exec(line);
+    if (li) {
+      const ordered = /\d/.test(li[1]);
+      if (list && list.ordered !== ordered) flush();
+      list ??= { ordered, items: [] };
+      list.items.push(inline(li[2], n));
+      return;
+    }
+    flush();
+    if (h) {
+      const Tag = (["h3", "h3", "h4", "h4"] as const)[h[1].length - 1];
+      out.push(<Tag key={out.length}>{inline(h[2], n)}</Tag>);
+    } else if (line.trim()) {
+      out.push(<p key={out.length}>{inline(line, n)}</p>);
+    }
+  });
+  flush();
+  return <div className="md">{out}</div>;
 }
 
 function SearchPane({ query, sel, onFocus }: { query: string; sel: Selection; onFocus: (f: Focus) => void }) {

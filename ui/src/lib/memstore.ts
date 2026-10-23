@@ -25,15 +25,16 @@ export const hostedLabel = (): string | null => (HOSTED ? mode().label : null);
 /** The paths a hosted UI may send through the gateway, and the gateway may forward. */
 export const PATHS = ["/browse", "/me", "/search", "/mcp"];
 
-export type Selection = { scope?: string; org?: string; team?: string };
+export type Selection = { scope?: string; org?: string; team?: string; branch?: string };
 
 /** Which memory to read: a scope by name (the dev loop's servers read any in their catalog), or memstore's
- * `?org=&team=` selection. */
+ * `?org=&team=` selection, and on which branch (main unless named). */
 function query(sel: Selection | undefined): string {
   const q = new URLSearchParams();
   if (sel?.scope) q.set("scope", sel.scope);
   if (sel?.org) q.set("org", sel.org);
   if (sel?.team) q.set("team", sel.team);
+  if (sel?.branch) q.set("branch", sel.branch);
   const s = q.toString();
   return s ? `?${s}` : "";
 }
@@ -111,9 +112,10 @@ async function call(
 /** A selection from a request body, keeping only names memstore would accept. */
 export function selection(v: unknown): Selection | undefined {
   if (!v || typeof v !== "object") return undefined;
-  const { scope, org, team } = v as Record<string, unknown>;
+  const { scope, org, team, branch } = v as Record<string, unknown>;
   const ok = (s: unknown) => (typeof s === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(s) ? s : undefined);
   const okScope = (s: unknown) =>
     typeof s === "string" && /^(org|org:[a-z0-9_]+|team:[a-z0-9_/]+|user:[^\s&#]{1,128})$/.test(s) ? s : undefined;
-  return { scope: okScope(scope), org: ok(org), team: ok(team) };
+  const okBranch = (s: unknown) => (typeof s === "string" && /^[A-Za-z0-9_.\/-]{1,128}$/.test(s) ? s : undefined);
+  return { scope: okScope(scope), org: ok(org), team: ok(team), branch: okBranch(branch) };
 }

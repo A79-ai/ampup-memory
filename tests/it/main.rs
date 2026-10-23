@@ -15,6 +15,7 @@ mod auth0_cli_login;
 mod auth0_orgs;
 mod backends;
 mod browse_flow;
+mod browse_skills;
 mod claude_code_plugin;
 mod clean_indexes;
 mod deployment_agent;

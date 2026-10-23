@@ -6,14 +6,15 @@ import { browse, me as loadMe, namespaces as loadNamespaces } from "./api";
 import { Inspector } from "./inspector";
 import { Tools } from "./tools";
 import { Tree } from "./tree";
-import type { Focus, Me, Namespace, Selection } from "./types";
+import type { Branch, Focus, Me, Namespace, Selection } from "./types";
 
 // The focus lives in the address bar's hash, so a view can be linked to and survives a reload:
 //   #/f/sources/slack/C09   a folder      #/e/entities/deal/42   an entity
 //   #/x/<episode id>        an episode    #/q/<text>             a search
+//   #/s/skills/<goal>/<slug> a compiled skill (or its goal's index)
 //   #/t/<tool>              the Tools tab, a tool picked
 // Each segment is URI-encoded, so one may hold `/`. `?ns=` picks the memstore (a `memstore-*` namespace on
-// GKE) and `?org=&team=` the memory within it.
+// GKE), `?org=&team=` (or `?scope=`) the memory within it and `?branch=` the branch read (main by default).
 function toHash(f: Focus | null): string {
   if (!f) return "";
   const enc = (p: string[]) => p.map(encodeURIComponent).join("/");
@@ -22,6 +23,8 @@ function toHash(f: Focus | null): string {
       return `#/f/${enc(f.path)}`;
     case "entity":
       return `#/e/${enc(f.path)}`;
+    case "skill":
+      return `#/s/${enc(f.path)}`;
     case "episode":
       return `#/x/${encodeURIComponent(f.id)}`;
     case "search":
@@ -32,7 +35,7 @@ function toHash(f: Focus | null): string {
 }
 
 function fromHash(h: string): Focus | null {
-  const m = /^#\/([fexqt])\/(.*)$/.exec(h);
+  const m = /^#\/([fesxqt])\/(.*)$/.exec(h);
   if (!m) return null;
   const segs = m[2] ? m[2].split("/").map(decodeURIComponent) : [];
   switch (m[1]) {
@@ -40,6 +43,8 @@ function fromHash(h: string): Focus | null {
       return { kind: "folder", path: segs };
     case "e":
       return { kind: "entity", path: segs };
+    case "s":
+      return { kind: "skill", path: segs };
     case "x":
       return { kind: "episode", id: decodeURIComponent(m[2]) };
     case "t":
@@ -77,6 +82,7 @@ export function Browser() {
       scope: q.get("scope") ?? undefined,
       org: q.get("org") ?? undefined,
       team: q.get("team") ?? undefined,
+      branch: q.get("branch") ?? undefined,
     };
   }, [search]);
   const [scopes, setScopes] = useState<{ ns: string; list: string[] } | null>(null);
@@ -86,6 +92,9 @@ export function Browser() {
   // Hosted, nothing is read until someone signs in.
   const waiting = !!nss?.hosted && signedIn !== "authenticated";
   const [query, setQuery] = useState("");
+  // The scope's branches with their skills (null: a memstore that can't name them), for the memory selected.
+  const [branches, setBranches] = useState<{ key: string; list: Branch[] | null } | null>(null);
+  const memoryKey = JSON.stringify([sel.ns, sel.scope, sel.org, sel.team]);
 
   // The memstore- namespaces on GKE; with none picked, the first one serving.
   useEffect(() => {
@@ -114,6 +123,20 @@ export function Browser() {
   useEffect(() => {
     if (!sel.ns || waiting) return;
     let live = true;
+    const { ns, scope, org, team } = sel;
+    browse<{ branches: Branch[] | null }>({ op: "branches" }, { ns, scope, org, team }).then(
+      (r) => live && setBranches({ key: memoryKey, list: r.branches }),
+      () => live && setBranches({ key: memoryKey, list: null }),
+    );
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [memoryKey, waiting]);
+
+  useEffect(() => {
+    if (!sel.ns || waiting) return;
+    let live = true;
     loadMe<Me>(sel).then(
       (me) => live && setWho({ sel: search, me }),
       (e) => live && setWho({ sel: search, error: e.message }),
@@ -134,6 +157,7 @@ export function Browser() {
     if (s.scope) q.set("scope", s.scope);
     if (s.org) q.set("org", s.org);
     if (s.team) q.set("team", s.team);
+    if (s.branch && s.branch !== "main") q.set("branch", s.branch);
     navigate(`${window.location.pathname}${q.size ? `?${q}` : ""}`);
   };
 
@@ -145,7 +169,17 @@ export function Browser() {
     return Object.entries(m).map(([org, a]) => ({ org, teams: a?.teams ?? [] }));
   }, [me]);
   const scope = me?.scope ?? null;
-  const reveal = focus && (focus.kind === "folder" || focus.kind === "entity") ? focus.path : null;
+  const reveal =
+    focus && (focus.kind === "folder" || focus.kind === "entity" || focus.kind === "skill") ? focus.path : null;
+  const branchList = branches?.key === memoryKey ? branches.list : undefined;
+  const branch = sel.branch ?? "main";
+  // Skills usually live on a goal's branch: say where, when there are none on the one read.
+  const elsewhere =
+    branchList && !branchList.some((b) => b.name === branch && b.skills > 0)
+      ? branchList.filter((b) => b.name !== branch && b.skills > 0)
+      : [];
+  const pickBranch = (b: string) =>
+    choose({ ns: sel.ns, scope: sel.scope, org: sel.org, team: sel.team, branch: b || undefined });
 
   return (
     <div className="app">
@@ -184,7 +218,7 @@ export function Browser() {
             aria-label="Scope"
             title="The memory you are reading: each scope is its own episodes and facts"
             value={scope ?? ""}
-            onChange={(e) => choose({ ns: sel.ns, scope: e.target.value })}
+            onChange={(e) => choose({ ns: sel.ns, scope: e.target.value, branch: sel.branch })}
           >
             {scope && !scopes.list.includes(scope) && <option value={scope}>{scope}</option>}
             {scopes.list.map((s) => (
@@ -205,7 +239,13 @@ export function Browser() {
             value={JSON.stringify({ org: sel.org ?? "", team: sel.team ?? "" })}
             onChange={(e) => {
               const v = JSON.parse(e.target.value);
-              choose({ ns: sel.ns, scope: sel.scope, org: v.org || undefined, team: v.team || undefined });
+              choose({
+                ns: sel.ns,
+                scope: sel.scope,
+                org: v.org || undefined,
+                team: v.team || undefined,
+                branch: sel.branch,
+              });
             }}
           >
             <option value={JSON.stringify({ org: "", team: "" })}>default selection</option>
@@ -220,6 +260,25 @@ export function Browser() {
               )),
             ])}
           </select>
+        )}
+        {branchList === undefined ? null : branchList ? (
+          <select
+            className="picker mono"
+            aria-label="Branch"
+            title="The branch you are reading: compiled skills usually live on their goal's branch"
+            value={branch}
+            onChange={(e) => pickBranch(e.target.value)}
+          >
+            {!branchList.some((b) => b.name === branch) && <option value={branch}>{branch}</option>}
+            {branchList.map((b) => (
+              <option key={b.name} value={b.name}>
+                {b.name}
+                {b.skills ? ` (${b.skills} skills)` : ""}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <BranchInput key={branch} branch={branch} onPick={pickBranch} />
         )}
         <nav className="tabs" aria-label="View">
           <button
@@ -259,6 +318,21 @@ export function Browser() {
       {(nss?.error || whoError || me?.refused) && (
         <div className="banner error">{nss?.error ?? whoError ?? me?.refused}</div>
       )}
+      {!waiting && sel.ns && elsewhere.length > 0 && (
+        <div className="banner banner-note">
+          No compiled skills on <span className="mono">{branch}</span>; they are on{" "}
+          {elsewhere.map((b, i) => (
+            <span key={b.name}>
+              {i > 0 && ", "}
+              <button className="link mono" onClick={() => pickBranch(b.name)}>
+                {b.name}
+              </button>{" "}
+              ({b.skills})
+            </span>
+          ))}
+          .
+        </div>
+      )}
       {waiting ? (
         <SignIn loading={signedIn === "loading"} />
       ) : !sel.ns ? (
@@ -284,7 +358,7 @@ export function Browser() {
                   className="link"
                   onClick={() =>
                     go(
-                      focus?.kind === "entity" && i === reveal.length - 1
+                      (focus?.kind === "entity" || focus?.kind === "skill") && i === reveal.length - 1
                         ? focus
                         : { kind: "folder", path: reveal.slice(0, i + 1) },
                     )
@@ -300,6 +374,30 @@ export function Browser() {
       </main>
       )}
     </div>
+  );
+}
+
+/** The branch to read, by name, for a memstore that can't list its branches. */
+function BranchInput({ branch, onPick }: { branch: string; onPick: (b: string) => void }) {
+  const [v, setV] = useState(branch);
+  return (
+    <form
+      className="branch"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onPick(v.trim());
+      }}
+    >
+      <input
+        className="picker mono"
+        aria-label="Branch"
+        title="The branch you are reading (this memstore can't list them): compiled skills usually live on their goal's branch"
+        placeholder="branch: main"
+        value={v}
+        onChange={(e) => setV(e.target.value)}
+        onBlur={() => v.trim() !== branch && onPick(v.trim())}
+      />
+    </form>
   );
 }
 
