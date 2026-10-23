@@ -4022,7 +4022,16 @@ async fn handle(
             count_key_use(&state, &via, &org).await;
         }
         return Ok(
-            match mcp(&state, &session, &who, (writes, &via), &body).await {
+            match mcp(
+                &state,
+                &session,
+                &who,
+                (writes, &via),
+                view.as_of.as_deref(),
+                &body,
+            )
+            .await
+            {
                 Some(v) => reply(StatusCode::OK, v),
                 None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
             },
@@ -4579,12 +4588,14 @@ async fn any_scope(state: &State, named: &str) -> Result<Scope> {
     Ok(scope)
 }
 
-/// What a request reads within its scope: a branch (`x-memstore-branch` or `?branch=`; main otherwise) and a
-/// workspace snapshot to pin it to (`x-memstore-at` or `?at=`).
+/// What a request reads within its scope: a branch (`x-memstore-branch` or `?branch=`; main otherwise), a
+/// workspace snapshot to pin it to (`x-memstore-at` or `?at=`), and the date its searches are asked from
+/// (`x-memstore-as-of` or `?as_of=`; `search_memory`'s own `as_of` wins over it).
 #[derive(Default)]
 struct View {
     branch: Option<String>,
     at: Option<String>,
+    as_of: Option<String>,
 }
 
 impl View {
@@ -4607,6 +4618,7 @@ impl View {
         View {
             branch: pick("x-memstore-branch", "branch"),
             at: pick("x-memstore-at", "at"),
+            as_of: pick("x-memstore-as-of", "as_of"),
         }
     }
 
@@ -6130,6 +6142,7 @@ async fn search_rows(
                 query,
                 k,
                 valid_at,
+                None,
                 snippet_chars,
                 page,
                 false,
@@ -6242,6 +6255,63 @@ async fn unmentioned(
     Ok(missing)
 }
 
+/// `search_memory`'s dates, as (valid_at, rank_at, filters): `as_of` (the call's, else the connection's
+/// `default_as_of`) reads the memory as it stood then and ranks recency against it; `start_date` and
+/// `end_date` keep facts first stated in that window. A plain date as `as_of` or `end_date` covers that
+/// whole day. With a window and no `as_of`, superseded facts stated in it count too (what was said then),
+/// ranked as of the window's end.
+fn search_dates(
+    args: &Value,
+    default_as_of: Option<&str>,
+) -> Result<(Option<i64>, Option<i64>, Vec<search::Filter>)> {
+    let date = |k: &str| args[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let day_end = |s: &str, k: &str| -> Result<i64> {
+        let bad = |_| {
+            ToolError(format!(
+                "{k}: {s:?} is not a date (YYYY-MM-DD) or an RFC 3339 time"
+            ))
+        };
+        match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            Ok(d) => Ok(query::schema::day_micros(d + chrono::Days::new(1)) - 1),
+            Err(_) => Ok(query::schema::parse_instant(s).map_err(bad)?),
+        }
+    };
+    let as_of = match date("as_of").or(default_as_of) {
+        Some(s) => Some(day_end(s, "as_of")?),
+        None => None,
+    };
+    let start = match date("start_date") {
+        Some(s) => Some(query::schema::parse_instant(s).map_err(|_| {
+            ToolError(format!(
+                "start_date: {s:?} is not a date (YYYY-MM-DD) or an RFC 3339 time"
+            ))
+        })?),
+        None => None,
+    };
+    let end = match date("end_date") {
+        Some(s) => Some(day_end(s, "end_date")?),
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (start, end)
+        && a > b
+    {
+        return Err(ToolError("start_date is after end_date".into()).into());
+    }
+    let window = start.is_some() || end.is_some();
+    let filters = [(start, search::Op::Ge), (end, search::Op::Le)]
+        .into_iter()
+        .filter_map(|(t, op)| {
+            t.map(|t| search::Filter::Cmp(search::Col::ValidFrom, op, search::Lit::Int(t)))
+        })
+        .collect();
+    let valid_at = match (as_of, window) {
+        (Some(t), _) => Some(t),
+        (None, true) => None,
+        (None, false) => Some(i64::MAX),
+    };
+    Ok((valid_at, as_of.or(end), filters))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn facts(
     session: &Session,
@@ -6250,6 +6320,7 @@ async fn facts(
     query: &str,
     k: usize,
     valid_at: Option<i64>,
+    rank_at: Option<i64>,
     snippet_chars: usize,
     page: &Value,
     explain: bool,
@@ -6260,9 +6331,15 @@ async fn facts(
     let fingerprint = {
         use sha2::Digest;
         let h = sha2::Sha256::digest(
-            json!([query, valid_at, tags, filter.map(|f| format!("{f:?}"))])
-                .to_string()
-                .as_bytes(),
+            json!([
+                query,
+                valid_at,
+                rank_at,
+                tags,
+                filter.map(|f| format!("{f:?}"))
+            ])
+            .to_string()
+            .as_bytes(),
         );
         crate::auth::hex(&h)[..16].to_string()
     };
@@ -6309,9 +6386,14 @@ async fn facts(
         None => session.clone(),
     };
     let now = session.now();
-    // Newer facts rank a little higher, as of `valid_at` when it is a time, else as of the session's time.
+    // Newer facts rank a little higher, as of `rank_at`, else `valid_at` when it is a time, else as of the
+    // session's time.
     let rank = search::Rank {
-        as_of: Some(valid_at.filter(|&t| t < i64::MAX).unwrap_or(now)),
+        as_of: Some(
+            rank_at
+                .or(valid_at.filter(|&t| t < i64::MAX))
+                .unwrap_or(now),
+        ),
         diverse: false,
     };
     // Only facts carrying every tag asked for, and matching `filter`, before ranking.
@@ -6446,6 +6528,7 @@ async fn mcp(
     session: &Session,
     who: &Principal,
     (writes, via): (Writes, &SignIn),
+    as_of: Option<&str>,
     body: &[u8],
 ) -> Option<Value> {
     let scope = session.scope();
@@ -6648,6 +6731,11 @@ async fn mcp(
                             search::Lit::Str(t.into()),
                         ));
                     }
+                    let (valid_at, rank_at, window) = match search_dates(args, as_of) {
+                        Ok(d) => d,
+                        Err(e) => return ok(text(format!("{e:#}"), true)),
+                    };
+                    only.extend(window);
                     let only = (!only.is_empty()).then(|| search::Filter::and(only));
                     match facts(
                         session,
@@ -6655,7 +6743,8 @@ async fn mcp(
                         who,
                         query,
                         k,
-                        Some(i64::MAX),
+                        valid_at,
+                        rank_at,
                         0,
                         &page,
                         explain,
@@ -7068,7 +7157,9 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         json!({
                 "name": "search_memory",
                 "description": "Full-text search over the team memory's facts, newer facts ranking \
-                    a little higher. Returns the best matches with entity, predicate, value, \
+                    a little higher as of the search's date (as_of; else now). Asking about an earlier time? \
+                    Pass as_of: the memory as it stood on that date, with the values that held then. For what \
+                    was said or happened in a period, pass start_date and end_date. Returns the best matches with entity, predicate, value, \
                     valid_from (microseconds since epoch), the ids of the episodes each fact cites, \
                     and written_by: extract:<model> for a fact the engine extracted, else posted \
                     (an agent, a script or an import wrote it). When the query names something (a product, a code \
@@ -7083,6 +7174,9 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
                     "explain": {"type": "boolean", "description": "Also say why each fact ranked where it did (keyword score, words matched, distance in meaning, recency)"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Only facts carrying every one of these tags"},
+                    "as_of": {"type": "string", "description": "A date (YYYY-MM-DD, the whole day) or RFC 3339 time: search the memory as it stood then (the values that held then, newer facts ranking higher as of then). Default: now, or the connection's as_of"},
+                    "start_date": {"type": "string", "description": "A date or time: only facts first stated on or after it"},
+                    "end_date": {"type": "string", "description": "A date (the whole day) or time: only facts first stated on or before it"},
                 }, "required": ["query"]},
         }),
         json!({
@@ -8429,6 +8523,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         q,
         15,
         Some(i64::MAX),
+        None,
         0,
         &Value::Null,
         false,
@@ -8498,4 +8593,86 @@ fn excerpt(body: &str, around: Option<&str>, max: usize) -> String {
         if end < body.len() { "…" } else { "" },
     );
     format!("{pre}{}{post}", &body[start..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn micros(s: &str) -> i64 {
+        query::schema::parse_instant(s).unwrap()
+    }
+
+    #[test]
+    fn search_dates_read_as_of_a_whole_day_and_rank_against_it() {
+        // No dates: the current memory, ranked as of the session's time.
+        assert_eq!(
+            search_dates(&json!({}), None).unwrap(),
+            (Some(i64::MAX), None, vec![])
+        );
+        // A date as_of covers that whole day, for what holds and for ranking.
+        let end_of_day = micros("2025-06-02") - 1;
+        let (valid, rank, f) = search_dates(&json!({"as_of": "2025-06-01"}), None).unwrap();
+        assert_eq!(
+            (valid, rank, f.len()),
+            (Some(end_of_day), Some(end_of_day), 0)
+        );
+        // The connection's as_of applies when the call names none; the call's own wins.
+        let conn = search_dates(&json!({}), Some("2028-01-01")).unwrap();
+        assert_eq!(conn.0, Some(micros("2028-01-02") - 1));
+        let own = search_dates(&json!({"as_of": "2025-06-01"}), Some("2028-01-01")).unwrap();
+        assert_eq!(own.0, Some(end_of_day));
+        // An RFC 3339 time is that instant.
+        let t = search_dates(&json!({"as_of": "2025-06-01T12:00:00Z"}), None).unwrap();
+        assert_eq!(t.0, Some(micros("2025-06-01T12:00:00Z")));
+    }
+
+    #[test]
+    fn search_dates_window_keeps_what_was_first_stated_in_it() {
+        let (valid, rank, f) = search_dates(
+            &json!({"start_date": "2023-02-01", "end_date": "2023-02-28"}),
+            None,
+        )
+        .unwrap();
+        // What was said then, superseded or not, ranked as of the window's end.
+        assert_eq!(valid, None);
+        assert_eq!(rank, Some(micros("2023-03-01") - 1));
+        let (from, to) = (micros("2023-02-01"), micros("2023-03-01") - 1);
+        assert_eq!(
+            f,
+            vec![
+                search::Filter::Cmp(
+                    search::Col::ValidFrom,
+                    search::Op::Ge,
+                    search::Lit::Int(from)
+                ),
+                search::Filter::Cmp(search::Col::ValidFrom, search::Op::Le, search::Lit::Int(to)),
+            ]
+        );
+        // With as_of too: what held at as_of, of what was stated in the window.
+        let (valid, rank, _) = search_dates(
+            &json!({"start_date": "2023-02-01", "end_date": "2023-02-28", "as_of": "2024-01-01"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (valid, rank),
+            (
+                Some(micros("2024-01-02") - 1),
+                Some(micros("2024-01-02") - 1)
+            )
+        );
+    }
+
+    #[test]
+    fn search_dates_refuse_what_is_not_a_date_or_a_reversed_window() {
+        for args in [
+            json!({"as_of": "last tuesday"}),
+            json!({"start_date": "2023-13-01"}),
+            json!({"start_date": "2023-03-01", "end_date": "2023-02-01"}),
+        ] {
+            let e = search_dates(&args, None).unwrap_err();
+            assert!(e.downcast_ref::<ToolError>().is_some(), "{args}: {e:#}");
+        }
+    }
 }
