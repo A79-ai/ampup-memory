@@ -203,9 +203,9 @@ enum Cmd {
     /// org, what the memory runs there (extraction, compiling, advice and its evidence bar), and how the last hook
     /// went. Exits non-zero when the server can't be used
     Doctor,
-    /// Read the episodes an active goal that extracts ("extract": true) reads that it hasn't read yet, and
-    /// commit the facts found; with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the
-    /// backend (default OpenRouter, Claude Haiku 5.5)
+    /// Read the episodes the scope schema's `extract` section names that it hasn't read yet, and commit the
+    /// facts found; with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend
+    /// (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -215,8 +215,8 @@ enum Cmd {
         /// Print what the run would add and end, one JSON line per episode, and commit nothing
         #[arg(long)]
         dry_run: bool,
-        /// Extract the goals active on this branch that extract (a workspace branch an arm's goal is set on),
-        /// committing their facts there; goal-blind extraction runs on main only
+        /// Extract with this branch's schema (a workspace branch an arm's schema is set on), committing the
+        /// facts there; goal-blind extraction runs on main only
         #[arg(long, default_value = memstore::MAIN)]
         branch: String,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
@@ -312,8 +312,8 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
-    /// Summarise what active goals' facts add up to, per subject (item statuses, element scores, flags), for
-    /// the goals that extract
+    /// Summarise what the schema's extracted facts add up to, per subject (item statuses, element scores,
+    /// flags), as its `extract.aggregates` says
     Aggregate {
         #[arg(default_value = "org")]
         scope: String,
@@ -589,9 +589,10 @@ enum IndexCmd {
 
 #[derive(Clone, Subcommand)]
 enum RunsCmd {
-    /// Record runs from a JSON-lines file, one `{task, trace, used?, goal?, outcome?, advice?, reward?, reason?}` a
-    /// line (the items `POST /runs {runs: [...]}` takes), as one batch: every line is checked before any is
-    /// written, then the traces go in one commit and the answer-log entries, with their rewards, in another.
+    /// Record runs from a JSON-lines file, one `{task, trace, used?, outcome?, advice?, reward?, reason?}` a line
+    /// (the items `POST /runs {runs: [...]}` takes; a `goal` is accepted and ignored), as one batch: every line
+    /// is checked before any is written, then the traces go in one commit and the answer-log entries, with their
+    /// rewards, in another.
     /// Prints the run ids in the file's order. The way to load historical runs whose outcomes are known
     Load {
         scope: String,
