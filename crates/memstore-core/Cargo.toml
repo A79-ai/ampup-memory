@@ -54,8 +54,3 @@ prometheus.workspace = true
 schemars.workspace = true
 ed25519-dalek.workspace = true
 p256.workspace = true
-
-[dev-dependencies]
-rand.workspace = true
-rsa.workspace = true
-tempfile.workspace = true

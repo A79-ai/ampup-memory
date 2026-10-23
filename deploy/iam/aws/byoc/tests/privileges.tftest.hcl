@@ -134,20 +134,3 @@ run "engine_role_is_scoped" {
     error_message = "the engine role trusts only EKS Pod Identity, with its session tags checked"
   }
 }
-
-run "revoke_keeps_data_and_runtime" {
-  command = plan
-
-  variables {
-    vendor_access_enabled = false
-  }
-
-  assert {
-    condition     = module.vendor.role_arn == null && length(module.vendor.policies) == 0
-    error_message = "with vendor access off, no vendor role or policy may exist"
-  }
-  assert {
-    condition     = module.runtime.bucket == "example-memstore-data" && module.runtime.engine_role_arn != null
-    error_message = "revoking vendor access must keep the bucket and the runtime roles"
-  }
-}

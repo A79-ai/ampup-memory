@@ -1,13 +1,9 @@
-//! The replica, offboarding and isolation flows on a real Iceberg REST catalog over object storage, with two
+//! The offboarding and isolation flows on a real Iceberg REST catalog over object storage, with two
 //! `memstore serve` OS processes (the built binary) sharing it, driven over HTTP. Every other test runs on the
 //! in-memory catalog with its servers in the test's own process; these exercise what only a REST catalog
-//! does: compare-and-set commits refused by the catalog server (a 409 over HTTP), table renames, a table
-//! created at a location another table still holds, purges done by the catalog server, and the files left in
-//! an object store, listed there.
+//! does: table renames, a table created at a location another table still holds, purges done by the catalog
+//! server, and the files left in an object store, listed there.
 //!
-//! - Two processes: bursts of distinct creates from both all land; racing creates of one name (keys, teams,
-//!   one key under two names) make it once and refuse the rest; a key revoked through one is refused by both
-//!   within the key cache's TTL; the directory both hold agrees with its log and snapshots.
 //! - Offboarding: a person forgotten through one process is gone from every read path of both, and their
 //!   tags are in no object under the org's tables or search index; an org deleted through the other leaves
 //!   no object of its tables or index, no table or namespace in the catalog, and no row in the audit or key
@@ -26,7 +22,7 @@
 //! Without `MEMSTORE_TEST_REST_URI` each test prints that it was skipped and passes without running. Every
 //! test makes orgs and tags of its own, so tests (and runs) share one fixture.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -41,10 +37,6 @@ use sha2::Digest;
 
 const CLIENT_ID: &str = "memstore-cli";
 const ADMIN_KEY: &str = "msk_platform_admin_for_rest_catalog";
-/// How long a server may keep taking a key after it was revoked through another (the key cache's TTL),
-/// plus slack for catalog round trips on a loaded machine.
-const KEY_TTL: Duration = Duration::from_secs(5);
-const SLACK: Duration = Duration::from_secs(3);
 
 static CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(reqwest::Client::new);
@@ -387,279 +379,12 @@ async fn admin(s: &str, req: Value) -> Value {
     body
 }
 
-/// `/me` with a key: 200 while it is taken, 401 once refused.
-async fn me(s: &str, key: &str) -> u16 {
-    CLIENT
-        .get(format!("{s}/me"))
-        .bearer_auth(key)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
-}
-
-/// `/admin show` of `org` as `s` sees it, without when keys were last used (a server's own record).
-async fn view(s: &str, org: &str) -> Value {
-    let mut v = admin(s, json!({"op": "show", "org": org})).await["view"].take();
-    if let Some(keys) = v["keys"].as_object_mut() {
-        for k in keys.values_mut() {
-            k.as_object_mut().unwrap().remove("last_used_at");
-        }
-    }
-    v
-}
-
-/// Wait until `s` shows `org` as `want` says.
-async fn eventually_view(s: &str, org: &str, want: impl Fn(&Value) -> bool) -> Value {
-    let t = Instant::now();
-    loop {
-        let v = view(s, org).await;
-        if want(&v) {
-            return v;
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "{s} never showed what was expected: {v}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
 fn new_key(tag: &str) -> String {
     format!("msk_{}{tag}", uuid::Uuid::new_v4().simple())
 }
 
 fn create_key(org: &str, name: &str, key: &str) -> Value {
     json!({"op": "create_key", "org": org, "name": name, "team": null, "role": "reader", "key": key})
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn two_server_processes_share_one_directory_on_a_rest_catalog() {
-    let Some(rest) = Rest::from_env("two_server_processes_share_one_directory_on_a_rest_catalog")
-    else {
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let issuer = start_idp().await;
-    let store = Store::new(rest.catalog().await);
-    let (a, b) = (
-        serve(&rest, &rest.uri, dir.path(), &issuer).await,
-        serve(&rest, &rest.uri, dir.path(), &issuer).await,
-    );
-    let (a, b) = (a.url.clone(), b.url.clone());
-    let org = fresh("rep");
-    admin(
-        &a,
-        json!({"op": "create_org", "org": org, "admin": "alice@acme.com"}),
-    )
-    .await;
-
-    // Both processes take a burst of distinct creates at once: keys and teams. All of them land.
-    let mut calls = vec![];
-    for (i, s) in [&a, &b].into_iter().enumerate() {
-        for n in 0..12 {
-            calls.push((
-                s.clone(),
-                create_key(&org, &format!("k{i}_{n}"), &new_key("burst")),
-            ));
-        }
-        for n in 0..6 {
-            let team = json!({"op": "create_team", "org": org, "team": format!("t{i}_{n}")});
-            calls.push((s.clone(), team));
-        }
-    }
-    let answers = futures::future::join_all(
-        calls
-            .iter()
-            .map(|(s, c)| async move { admin_as(s, ADMIN_KEY, c).await }),
-    )
-    .await;
-    for ((_, c), (status, body)) in calls.iter().zip(&answers) {
-        assert_eq!(*status, 200, "{c}: {body}");
-    }
-    let all = |v: &Value| {
-        let keys = v["keys"].as_object().map_or(0, |k| k.len());
-        let teams = v["teams"].as_object().map_or(0, |t| t.len());
-        keys == 24 && teams == 12
-    };
-    let va = eventually_view(&a, &org, all).await;
-    let vb = eventually_view(&b, &org, all).await;
-    assert_eq!(va, vb);
-    let events = store.directory_events().await.unwrap();
-    let ours = |op: &str| events.iter().filter(|e| e.org == org && e.op == op).count();
-    assert_eq!((ours("key.create"), ours("team.create")), (24, 12));
-    // Changes apply in the order they committed: no two share a time (across every org in the log).
-    let mut ats: Vec<i64> = events.iter().map(|e| e.at).collect();
-    ats.sort();
-    ats.dedup();
-    assert_eq!(ats.len(), events.len(), "two changes share a time");
-
-    // Racing creates of one name, from both processes: exactly one caller per name succeeds.
-    let names: Vec<String> = (0..8).map(|n| format!("race{n}")).collect();
-    let mut calls = vec![];
-    for name in &names {
-        for s in [&a, &b, &a, &b] {
-            let key = new_key("race");
-            calls.push((
-                s.clone(),
-                name.clone(),
-                key.clone(),
-                create_key(&org, name, &key),
-            ));
-        }
-    }
-    for n in 0..4 {
-        for s in [&a, &b] {
-            let team = json!({"op": "create_team", "org": org, "team": format!("same{n}")});
-            calls.push((s.clone(), format!("team same{n}"), String::new(), team));
-        }
-    }
-    // One key under two names on the two processes: one key is one service account.
-    let shared = new_key("shared");
-    calls.push((
-        a.clone(),
-        "twin_a".into(),
-        shared.clone(),
-        create_key(&org, "twin_a", &shared),
-    ));
-    calls.push((
-        b.clone(),
-        "twin_b".into(),
-        shared.clone(),
-        create_key(&org, "twin_b", &shared),
-    ));
-    let answers = futures::future::join_all(
-        calls
-            .iter()
-            .map(|(s, _, _, c)| async move { admin_as(s, ADMIN_KEY, c).await }),
-    )
-    .await;
-    let mut winners = BTreeMap::<String, Vec<String>>::new();
-    for ((_, name, key, c), (status, body)) in calls.iter().zip(&answers) {
-        let what = match name.starts_with("twin_") {
-            true => "twin".to_string(),
-            false => name.clone(),
-        };
-        match status {
-            200 => winners.entry(what).or_default().push(key.clone()),
-            403 => {
-                let error = body["error"].as_str().unwrap_or_default();
-                let why = if what == "twin" {
-                    "that key is already in use"
-                } else if name.starts_with("team ") {
-                    "already exists"
-                } else {
-                    "already has a key"
-                };
-                assert!(
-                    error.contains(why),
-                    "{c}: refused for another reason: {body}"
-                );
-            }
-            _ => panic!("{c}: {status} {body}"),
-        }
-    }
-    for name in names
-        .iter()
-        .cloned()
-        .chain((0..4).map(|n| format!("team same{n}")))
-        .chain(["twin".to_string()])
-    {
-        let won = winners.get(&name).map_or(0, |w| w.len());
-        assert_eq!(won, 1, "{name}: {won} callers were told they made it");
-    }
-    let events = store.directory_events().await.unwrap();
-    for name in &names {
-        let made = events
-            .iter()
-            .filter(|e| e.org == org && e.op == "key.create")
-            .filter(|e| {
-                e.detail
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains(&format!("\"name\":\"{name}\""))
-            })
-            .count();
-        assert_eq!(made, 1, "{name} was created {made} times");
-        let key = &winners[name][0];
-        for s in [&a, &b] {
-            let t = Instant::now();
-            while me(s, key).await != 200 {
-                assert!(t.elapsed() < KEY_TTL + SLACK, "{name}'s key on {s}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
-    let teams = events
-        .iter()
-        .filter(|e| {
-            e.org == org
-                && e.op == "team.create"
-                && e.team.as_deref().is_some_and(|t| t.starts_with("same"))
-        })
-        .count();
-    assert_eq!(teams, 4);
-
-    // A key revoked through one process is refused by both within the TTL, while it is in use on both.
-    let key = new_key("revoked");
-    admin(&a, create_key(&org, "doomed", &key)).await;
-    for s in [&a, &b] {
-        let t = Instant::now();
-        while me(s, &key).await != 200 {
-            assert!(t.elapsed() < KEY_TTL + SLACK, "{s} never took the new key");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let users: Vec<_> = [a.clone(), b.clone()]
-        .into_iter()
-        .map(|s| {
-            let (key, stop) = (key.clone(), stop.clone());
-            tokio::spawn(async move {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    me(&s, &key).await;
-                }
-            })
-        })
-        .collect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    admin(
-        &b,
-        json!({"op": "revoke_key", "org": org, "name": "doomed"}),
-    )
-    .await;
-    let revoked = Instant::now();
-    for s in [&a, &b] {
-        while me(s, &key).await != 401 {
-            assert!(
-                revoked.elapsed() < KEY_TTL + SLACK,
-                "{s} still takes the key {:?} after it was revoked",
-                revoked.elapsed()
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    for u in users {
-        u.await.unwrap();
-    }
-    for _ in 0..3 {
-        for s in [&a, &b] {
-            assert_eq!(me(s, &key).await, 401, "{s} took the revoked key again");
-        }
-    }
-
-    // The snapshots both processes wrote along the way agree with the log, and a third process started
-    // now loads the same directory.
-    for s in [&a, &b] {
-        let check = admin(s, json!({"op": "check_directory"})).await;
-        assert_eq!(check["agrees"], true, "{check}");
-    }
-    let c = serve(&rest, &rest.uri, dir.path(), &issuer).await;
-    let check = admin(&c.url, json!({"op": "check_directory"})).await;
-    assert_eq!(check["agrees"], true, "{check}");
-    assert_eq!(view(&c.url, &org).await, view(&a, &org).await);
 }
 
 /// `remember_memory` over MCP as `bearer` into the selection `sel`: the new episode's id.

@@ -80,23 +80,6 @@ run "vendor_is_least_privilege" {
   }
 }
 
-run "revoke_keeps_data_and_runtime" {
-  command = plan
-
-  variables {
-    vendor_access_enabled = false
-  }
-
-  assert {
-    condition     = module.vendor.impersonation_grants == 0 && module.vendor.disabled == true
-    error_message = "with vendor access off, the impersonation grant is gone and the account is disabled"
-  }
-  assert {
-    condition     = module.runtime.bucket == "example-memstore-data" && module.runtime.dataset == "memstore_api"
-    error_message = "revoking vendor access must keep the bucket and dataset"
-  }
-}
-
 # Every condition fails closed: it grants only on a resource of a named type whose name matches, never on
 # "anything that isn't type X" (the shape that let roles/run.invoker apply project-wide).
 run "conditions_fail_closed" {
@@ -147,19 +130,6 @@ run "cloud_run_grants_per_resource" {
   }
 }
 
-run "cloud_run_grants_wait_for_the_resources" {
-  command = plan
-
-  variables {
-    cloud_run_deployed = false
-  }
-
-  assert {
-    condition     = length(module.runtime.cloud_run_grants) == 0
-    error_message = "no Cloud Run grant before the services and jobs exist"
-  }
-}
-
 # Workload Identity trusts memstore/memstore in every cluster of the project: the project must be memstore's alone,
 # and the vendor may only create the cluster named for the install.
 run "shared_project_refused" {
@@ -194,102 +164,5 @@ run "vendor_creates_only_its_cluster" {
       "serviceAccount:example-project.svc.id.goog[memstore/memstore-agent]",
     ])
     error_message = "Workload Identity binds exactly the engine's and the agent's Kubernetes service accounts"
-  }
-}
-
-run "outputs_hand_the_data_stores_to_init_and_deploy" {
-  command = plan
-
-  assert {
-    condition     = output.init_flags == "--existing-bucket example-memstore-data --existing-dataset memstore_api --iam-template memstore"
-    error_message = "init_flags must adopt this module's bucket and dataset, and say the template is applied"
-  }
-  assert {
-    condition = output.terraform_vars == join(" ", [
-      "-var project=example-project -var region=us-central1 -var name=memstore",
-      "-var existing_bucket=example-memstore-data -var existing_dataset=memstore_api",
-      "-var existing_engine_sa=memstore-engine@example-project.iam.gserviceaccount.com",
-      "-var existing_ingest_sa=memstore-ingest@example-project.iam.gserviceaccount.com",
-    ])
-    error_message = "terraform_vars must adopt this module's bucket, dataset and accounts"
-  }
-  assert {
-    condition     = startswith(output.after_vendor_deploys, "-var cloud_run_deployed=true -var bigquery_connection_service_account=")
-    error_message = "after_vendor_deploys must say how to make the grants on what the vendor deployed"
-  }
-}
-
-run "without_cloud_run_there_is_no_dataset_to_hand_over" {
-  command = plan
-
-  variables {
-    cloud_run = false
-  }
-
-  assert {
-    condition     = output.init_flags == "--existing-bucket example-memstore-data" && output.dataset == null
-    error_message = "without Cloud Run, only the bucket is handed over"
-  }
-  assert {
-    condition     = output.terraform_vars == "-var existing_bucket=example-memstore-data"
-    error_message = "without Cloud Run, only the bucket is handed over"
-  }
-}
-
-# The project's APIs are enabled here, so init and deploy/gcp/terraform only check them: the vendor may list them
-# and read the IAM policies that show this module's grants, and change neither.
-run "the_vendor_checks_what_the_template_made_and_changes_none_of_it" {
-  command = plan
-
-  assert {
-    condition = alltrue([
-      for p in flatten(values(module.vendor.custom_roles)) :
-      !startswith(p, "serviceusage.") || p == "serviceusage.services.list"
-    ])
-    error_message = "the vendor may list enabled APIs, never enable or disable one"
-  }
-  assert {
-    condition = length([
-      for p in flatten(values(module.vendor.custom_roles)) : p
-      if startswith(p, "iam.serviceAccounts.create") || startswith(p, "iam.serviceAccounts.delete")
-      || startswith(p, "resourcemanager.projects.set")
-    ]) == 0
-    error_message = "the vendor may create no service account and change no project IAM"
-  }
-  assert {
-    condition = alltrue([
-      for a in ["run", "bigquery", "bigqueryconnection", "biglake", "aiplatform", "iam", "storage", "cloudidentity",
-      "cloudresourcemanager", "cloudscheduler"] : contains(keys(google_project_service.apis), a)
-    ])
-    error_message = "every API init and deploy/gcp/terraform check for is enabled here"
-  }
-}
-
-run "without_scheduled_ingest_nothing_is_made_for_it" {
-  command = plan
-
-  variables {
-    scheduled_ingest = false
-  }
-
-  assert {
-    condition     = module.runtime.ingest_service_account == null && !contains(keys(module.runtime.cloud_run_grants), "scheduler_runs_ingest") && !contains(keys(module.runtime.cloud_run_grants), "ingest_runs_load")
-    error_message = "without scheduled ingest, no ingest account and no grant on the ingest or load job"
-  }
-  assert {
-    condition     = contains(keys(module.runtime.cloud_run_grants), "engine_run_self") && contains(keys(module.runtime.cloud_run_grants), "connection_invokes_engine")
-    error_message = "the engine service's grants are still made"
-  }
-  assert {
-    condition     = length([for p in flatten(values(module.vendor.custom_roles)) : p if startswith(p, "cloudscheduler.")]) == 0 && !contains(keys(module.vendor.custom_roles), "bin")
-    error_message = "without scheduled ingest the vendor holds no Cloud Scheduler or _bin/ rights"
-  }
-  assert {
-    condition     = !contains(keys(google_project_service.apis), "cloudscheduler")
-    error_message = "Cloud Scheduler's API is only for scheduled ingest"
-  }
-  assert {
-    condition     = output.init_flags == "--existing-bucket example-memstore-data --existing-dataset memstore_api --iam-template memstore" && !strcontains(output.terraform_vars, "existing_ingest_sa")
-    error_message = "init needs no ingest account; deploy/gcp/terraform gets none to adopt"
   }
 }

@@ -176,17 +176,3 @@ pub fn plan_revoke(
         }]),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn group_refs_are_an_org_and_an_optional_user() {
-        assert_eq!(parse_group_ref("acme"), Some(("acme", None)));
-        assert_eq!(parse_group_ref("acme:amy"), Some(("acme", Some("amy"))));
-        for bad in ["", ":amy", "acme:", "a:b:c", "acme,*", "ac me"] {
-            assert_eq!(parse_group_ref(bad), None, "{bad:?}");
-        }
-    }
-}

@@ -134,7 +134,6 @@ p256.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
-sentry = { workspace = true, features = ["test"] }
 rsa.workspace = true
 tempfile.workspace = true
 

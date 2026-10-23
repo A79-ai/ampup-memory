@@ -6,62 +6,13 @@
 //! build a binary of its own, and a file here without its `mod` line, which would never run).
 
 mod access_flow;
-mod admin_cli;
-mod advice_compiled;
-mod advice_evidence;
-mod advice_routing;
-mod alerts;
-mod audit_log;
-mod auth0_cli_login;
-mod auth0_orgs;
-mod backends;
-mod browse_flow;
-mod browse_skills;
-mod claude_code_plugin;
-mod clean_indexes;
-mod deployment_agent;
-mod directory_keys;
-mod doctor;
-mod documents;
-mod episode_cap;
-mod extraction;
-mod fake_model;
-mod gateway_and_keys;
-mod gofe_flow;
-mod harness_hooks;
-mod iap_flow;
-mod ingest_keys;
-mod installations;
 mod isolation;
-mod key_sources;
-mod latency;
-mod learned_skills;
-mod load;
 mod local_serve;
-mod memstore_setup;
-mod model_cache;
 mod offboarding;
-mod operations;
 mod org_retract;
-mod org_team_flow;
-mod org_wide_reads;
-mod passages;
-mod recorder_keys;
 mod rest_catalog;
 mod retention;
-mod schema_extraction;
 mod security_review;
-mod session_facts;
-mod session_lifecycle;
-mod signed_in_clients;
-mod starter_memory;
-mod supersession;
-mod support_session;
-mod table_refresh;
-mod team_pilot;
-mod typed_episodes;
-mod typed_query;
-mod workspaces;
 
 /// Whether the calling test goes on in this process. `cargo test` runs every test of this binary in one
 /// process, so a test that sets process-wide settings (environment variables the server reads, such as

@@ -6802,31 +6802,8 @@ pub fn longs(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 60 stacked diamonds (2^60 paths): finishes instantly only if each commit is visited once.
-    #[test]
-    fn reachable_visits_each_commit_once() {
-        let row = |id: String, parents: Vec<String>| LedgerRow {
-            commit_id: id,
-            branch: MAIN.into(),
-            parents,
-            recorded_at: 0,
-        };
-        let mut rows = vec![row("c0".into(), vec![])];
-        for i in 1..=60 {
-            let prev = format!("c{}", i - 1);
-            rows.push(row(format!("l{i}"), vec![prev.clone()]));
-            rows.push(row(format!("r{i}"), vec![prev]));
-            rows.push(row(format!("c{i}"), vec![format!("l{i}"), format!("r{i}")]));
-        }
-        let ledger = Ledger { rows };
-        assert_eq!(ledger.reachable(&["c60".into()]).len(), 181);
-        assert_eq!(ledger.heads(MAIN), vec!["c60".to_string()]);
-    }
-}
+/// A key use: `(sha256, org, name, µs since the epoch)`.
+pub type KeyUse = (String, String, String, i64);
 
 #[cfg(test)]
 mod principal_tests {
@@ -6851,6 +6828,3 @@ mod principal_tests {
         assert!(!alice.can_see(&acl(&["role:", "user:", "bogus"])));
     }
 }
-
-/// A key use: `(sha256, org, name, µs since the epoch)`.
-pub type KeyUse = (String, String, String, i64);

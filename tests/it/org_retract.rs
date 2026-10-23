@@ -11,15 +11,98 @@
 
 use std::time::{Duration, Instant};
 
+use http_body_util::Full;
+use hyper::body::Bytes;
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::server::{Options, serve_with};
 use memstore::{Episode, Fact, Principal, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
-use crate::ingest_keys::{CLIENT_ID, batch, id_token, post, start_idp};
-
 const ADMIN_KEY: &str = "msk_platform_admin_for_org_retract";
+
+const CLIENT_ID: &str = "memstore-cli";
+
+/// A person's ID token from the stand-in identity provider.
+fn id_token(issuer: &str, user: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    jsonwebtoken::encode(
+        &header,
+        &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
+                "email_verified": true, "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// The identity provider's public side: OpenID discovery and its signing key.
+async fn start_idp() -> String {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let iss = issuer.clone();
+    tokio::spawn(async move {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let iss = iss.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let iss = iss.clone();
+                        async move {
+                            let body = match req.uri().path() {
+                                "/.well-known/openid-configuration" => json!({
+                                    "issuer": iss, "authorization_endpoint": format!("{iss}/authorize"),
+                                    "token_endpoint": format!("{iss}/token"), "jwks_uri": format!("{iss}/jwks"),
+                                }),
+                                "/jwks" => {
+                                    json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+                                    "n": include_str!("../fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                }
+                                _ => json!({"error": "unsupported"}),
+                            };
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
+                    .await;
+            });
+        }
+    });
+    issuer
+}
+
+static CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(reqwest::Client::new);
+
+/// A POST to `url` with `bearer` and these headers: the status and the answer.
+async fn post(url: &str, bearer: &str, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
+    let mut r = CLIENT.post(url).bearer_auth(bearer).body(body.to_string());
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let r = r.send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+/// One episode as a connector sends it.
+fn batch(source: &str, body: &str, acl: &[&str]) -> Value {
+    json!({"episodes": [{"source": source, "occurred_at": 1_760_000_000_000_000i64, "acl": acl, "body": body}]})
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
