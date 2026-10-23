@@ -419,6 +419,9 @@ fn says_verified(claims: &serde_json::Value) -> bool {
 pub struct Auth0 {
     /// Its keys and issuer; `audiences` are the memstore Auth0 application's client ids.
     oidc: OidcConfig,
+    /// This deployment as a resource (`<public url>/mcp`): an access token the tenant issued for it, to
+    /// any client registered there (an MCP client's, through dynamic registration), also signs in.
+    resources: Vec<String>,
     /// The Auth0 Organization whose members are operators (`MEMSTORE_AUTH0_OPERATORS_ORG`).
     operators: Option<String>,
 }
@@ -429,6 +432,7 @@ impl Auth0 {
     pub async fn discover(
         issuer: &str,
         client_ids: Vec<String>,
+        resources: Vec<String>,
         operators: Option<String>,
         local: bool,
     ) -> Result<Self> {
@@ -451,7 +455,35 @@ impl Auth0 {
         oidc.fetch_keys()
             .await
             .context("MEMSTORE_AUTH0_ISSUER's keys")?;
-        Ok(Auth0 { oidc, operators })
+        Ok(Auth0 {
+            oidc,
+            resources,
+            operators,
+        })
+    }
+
+    /// Its client ids and this deployment's resources: what a token of the tenant's may be issued to.
+    fn audiences(&self) -> Vec<String> {
+        let mut a = self.oidc.audiences.clone();
+        a.extend(self.resources.iter().cloned());
+        a
+    }
+
+    /// Who an access token for this deployment is: the tenant's userinfo endpoint says, as the token
+    /// itself carries no email.
+    async fn userinfo(&self, token: &str) -> Result<serde_json::Value> {
+        reqwest::Client::new()
+            .get(format!("{}/userinfo", self.oidc.issuer))
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .context("the tenant's userinfo endpoint")?
+            .error_for_status()
+            .context("the tenant's userinfo endpoint")?
+            .json()
+            .await
+            .context("the tenant's userinfo answer")
     }
 
     pub fn issuer(&self) -> &str {
@@ -471,15 +503,8 @@ impl Auth0 {
         let Ok(t) = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token) else {
             return false;
         };
-        let ids = &self.oidc.audiences;
-        match &t.claims["aud"] {
-            serde_json::Value::String(a) => ids.contains(a),
-            serde_json::Value::Array(a) => a
-                .iter()
-                .filter_map(|v| v.as_str())
-                .any(|a| ids.iter().any(|c| c == a)),
-            _ => false,
-        }
+        let ids = self.audiences();
+        audiences_of(&t.claims).iter().any(|a| ids.contains(a))
     }
 
     /// The person a token proves: RS256 only, issued by the tenant to one of the client ids, unexpired,
@@ -487,14 +512,23 @@ impl Auth0 {
     /// `org_id` is, if exactly one; a token naming no Organization, or one no org is bound to, is a person
     /// bound to no org: they sign in, and reach nothing.
     async fn caller(&self, token: &str, bound: &[(String, String)]) -> Result<Caller> {
-        let (user, claims) = self
+        let mut claims = self
             .oidc
-            .verify_with(
-                token,
-                &self.oidc.audiences,
-                &[jsonwebtoken::Algorithm::RS256],
-            )
+            .verify_claims(token, &self.audiences(), &[jsonwebtoken::Algorithm::RS256])
             .await?;
+        // An ID token names its person; an access token for this deployment (an MCP client's) doesn't,
+        // and the tenant says who holds it. Only the token's signature, issuer, audience and expiry
+        // vouch for that answer, so it is asked of the tenant, never read off the token's own claims.
+        let for_resource = audiences_of(&claims)
+            .iter()
+            .any(|a| self.resources.contains(a));
+        if claims["email"].as_str().is_none_or(str::is_empty) && for_resource {
+            let info = self.userinfo(token).await?;
+            for k in ["email", "email_verified"] {
+                claims[k] = info[k].clone();
+            }
+        }
+        let user = super::oidc::email_of(&claims)?;
         // The provider check lets an absent claim pass; here only an email said to be verified signs in.
         anyhow::ensure!(says_verified(&claims), "the token's email is not verified");
         let org_id = claims["org_id"]
@@ -523,17 +557,34 @@ impl Auth0 {
                 .iter()
                 .any(|c| s.split_once('|').is_some_and(|(k, _)| k == *c))
         });
+        // An MCP client's access token names no Organization (the client asks the tenant for none). When
+        // the tenant itself vouches for the email, its holder is the directory's member wherever it lists
+        // them, as one signed in through the server's own provider is. An enterprise connection's holder
+        // stays bound to the Organization the token names, like any other Auth0 sign-in.
+        let by_directory = for_resource && org_id.is_none() && platform;
         Ok(Caller {
             aliases: vec![user.clone()],
             user,
             person: true,
             email_verified: platform,
-            orgs: Some(orgs),
-            auth0: true,
+            orgs: if by_directory { None } else { Some(orgs) },
+            auth0: !by_directory,
             auth0_org: org_id,
             operator,
             ..Default::default()
         })
+    }
+}
+
+/// A token's audiences, one or many.
+fn audiences_of(claims: &serde_json::Value) -> Vec<String> {
+    match &claims["aud"] {
+        serde_json::Value::String(a) => vec![a.clone()],
+        serde_json::Value::Array(a) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        _ => vec![],
     }
 }
 

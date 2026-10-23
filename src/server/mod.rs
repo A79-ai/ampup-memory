@@ -1469,7 +1469,15 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
     match var("MEMSTORE_AUTH0_ISSUER") {
         Some(issuer) => {
             let local = var("MEMSTORE_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1");
-            let auth0 = auth::Auth0::discover(&issuer, client_ids, operators, local).await?;
+            // This deployment as the resource MCP clients ask the tenant for (what the protected-resource
+            // metadata names): an access token for it signs in like an ID token for the CLI's client.
+            // TODO: confirm with the tenant's owner that resource-audience tokens from dynamically
+            // registered clients are wanted on every deployment, not just staging.
+            let resources = var("MEMSTORE_PUBLIC_URL")
+                .map(|u| vec![format!("{}/mcp", u.trim_end_matches('/'))])
+                .unwrap_or_default();
+            let auth0 =
+                auth::Auth0::discover(&issuer, client_ids, resources, operators, local).await?;
             auth = auth.with_auth0(auth0)?;
         }
         None => anyhow::ensure!(

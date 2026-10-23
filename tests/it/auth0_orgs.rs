@@ -76,6 +76,13 @@ async fn start_idp() -> String {
                     move |req: hyper::Request<hyper::body::Incoming>| {
                         let iss = iss.clone();
                         async move {
+                            let bearer = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|h| h.to_str().ok())
+                                .and_then(|h| h.strip_prefix("Bearer "))
+                                .unwrap_or_default()
+                                .to_string();
                             let body = match req.uri().path() {
                                 "/.well-known/openid-configuration" => json!({
                                     "issuer": format!("{iss}/"), "authorization_endpoint": format!("{iss}/authorize"),
@@ -84,6 +91,23 @@ async fn start_idp() -> String {
                                 "/.well-known/jwks.json" => {
                                     json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
                                     "n": include_str!("../fixtures/idp_key.n").trim(), "e": "AQAB"}]})
+                                }
+                                // Who holds an access token: the stand-in reads it off the token's
+                                // subject (`auth0|<email>`); one for `unverified…` isn't vouched for.
+                                "/userinfo" => {
+                                    let sub =
+                                        jsonwebtoken::dangerous::insecure_decode::<Value>(&bearer)
+                                            .map(|t| {
+                                                t.claims["sub"]
+                                                    .as_str()
+                                                    .unwrap_or_default()
+                                                    .to_string()
+                                            })
+                                            .unwrap_or_default();
+                                    let email =
+                                        sub.split_once('|').map_or("", |(_, e)| e).to_string();
+                                    json!({"sub": sub, "email": email,
+                                           "email_verified": !email.starts_with("unverified")})
                                 }
                                 _ => json!({"error": "unsupported"}),
                             };
@@ -231,6 +255,82 @@ async fn me(s: &Serve, bearer: &str, org: &str) -> (u16, Value) {
 async fn reads(s: &Serve, bearer: &str, org: &str) -> u16 {
     let q = json!({"data": [[0, {"find": "facts", "time": "all", "limit": 5}]]});
     post(s, &format!("/query?org={org}"), bearer, &q).await.0
+}
+
+/// An MCP client (Claude's connector) registers its own client with the tenant and asks for an access token
+/// for this deployment (`<public url>/mcp`, what the protected-resource metadata names). Such a token
+/// carries no email, so the server asks the tenant's userinfo endpoint who holds it; the person then counts
+/// as the directory's member, like the CLI's ID token would. Another resource's token, and one whose
+/// holder the tenant doesn't vouch for, are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_clients_access_token_for_this_deployment_signs_in_through_the_tenants_userinfo() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth0 = start_idp().await;
+    let auth0_iss = format!("{auth0}/");
+    let env = [
+        ("MEMSTORE_AUTH0_ISSUER", auth0_iss.as_str()),
+        ("MEMSTORE_AUTH0_CLIENT_IDS", AUTH0_CLIENT),
+        ("MEMSTORE_PUBLIC_URL", "https://memstore.test"),
+    ];
+    let s = &serve(dir.path(), &env).await;
+    // acme is bound to Auth0 Organization org_A, as a customer org is; alice and bob are its members.
+    admin(
+        s,
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com", "auth0_org": "org_A"}),
+    )
+    .await;
+    admin(
+        s,
+        json!({"op": "add_member", "org": "acme", "user": "bob@acme.com", "role": "member"}),
+    )
+    .await;
+    // An access token: issued to a client the server never heard of, for this deployment, naming no
+    // Organization and no email; its holder signed in through `connection`.
+    let access = |connection: &str, email: &str, resource: &str| {
+        token(
+            &auth0_iss,
+            email,
+            json!({"aud": [resource, format!("{auth0_iss}userinfo")], "azp": "dcr-client-7",
+                   "sub": format!("{connection}|{email}"), "scope": "openid email offline_access",
+                   "email": null, "email_verified": null}),
+        )
+    };
+    let alice = access("auth0", "alice@acme.com", "https://memstore.test/mcp");
+    let (status, m) = me(s, &alice, "acme").await;
+    assert_eq!(status, 200);
+    assert_eq!(reads(s, &alice, "acme").await, 200, "{m}");
+    assert_eq!(m["user"], "alice@acme.com", "{m}");
+    assert_eq!(m["scope"], "org:acme", "{m}");
+    // Refused outright: a token for another deployment, a holder the tenant doesn't vouch for.
+    for (what, t) in [
+        (
+            "other resource",
+            access("auth0", "alice@acme.com", "https://other.test/mcp"),
+        ),
+        (
+            "unverified holder",
+            access("auth0", "unverified@acme.com", "https://memstore.test/mcp"),
+        ),
+    ] {
+        assert_eq!(reads(s, &t, "acme").await, 401, "{what}");
+    }
+    // Signed in, reaching nothing: a non-member, and a member who came through an enterprise connection
+    // (the customer's, which asserts any email it likes) with no Organization named.
+    for (what, t) in [
+        (
+            "non-member",
+            access("auth0", "mallory@evil.com", "https://memstore.test/mcp"),
+        ),
+        (
+            "enterprise connection",
+            access("samlp", "bob@acme.com", "https://memstore.test/mcp"),
+        ),
+    ] {
+        assert_eq!(reads(s, &t, "acme").await, 403, "{what}");
+    }
+    // The CLI's ID token, naming the Organization, signs in as before.
+    let id = token(&auth0_iss, "alice@acme.com", json!({"org_id": "org_A"}));
+    assert_eq!(reads(s, &id, "acme").await, 200);
 }
 
 // Multi-threaded: `serve_refuses` waits on its process, and the stand-in providers answer it meanwhile.

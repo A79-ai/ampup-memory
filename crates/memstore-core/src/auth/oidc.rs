@@ -174,6 +174,18 @@ impl OidcConfig {
         audiences: &[String],
         algs: &[jsonwebtoken::Algorithm],
     ) -> Result<(String, serde_json::Value)> {
+        let c = self.verify_claims(token, audiences, algs).await?;
+        Ok((email_of(&c)?, c))
+    }
+
+    /// The claims of a token this issuer signed for one of `audiences` with one of `algs`, unexpired. Who
+    /// it names is the caller's to read ([`email_of`]): an access token for a resource carries no email.
+    pub async fn verify_claims(
+        &self,
+        token: &str,
+        audiences: &[String],
+        algs: &[jsonwebtoken::Algorithm],
+    ) -> Result<serde_json::Value> {
         let header = jsonwebtoken::decode_header(token).context("invalid token")?;
         anyhow::ensure!(
             algs.contains(&header.alg),
@@ -185,22 +197,28 @@ impl OidcConfig {
         v.set_issuer(&[&self.issuer, &format!("{}/", self.issuer)]);
         v.set_audience(audiences);
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        let c = jsonwebtoken::decode::<serde_json::Value>(token, &key, &v)
+        Ok(jsonwebtoken::decode::<serde_json::Value>(token, &key, &v)
             .context("invalid token")?
-            .claims;
-        // People are known by their verified email, which is what the directory names. A subject id is
-        // never used instead: some providers let it look like an email, which would let it pose as one.
-        let email = c["email"]
-            .as_str()
-            .filter(|e| !e.is_empty())
-            .context("the token carries no email (ask the provider for the email scope)")?;
-        anyhow::ensure!(
-            c["email_verified"] != false && c["email_verified"] != "false",
-            "the token's email is not verified"
-        );
-        Ok((email.to_lowercase(), c))
+            .claims)
     }
 }
+
+/// The verified email a token's (or a userinfo answer's) claims name, lower-cased. People are known by
+/// their verified email, which is what the directory names. A subject id is never used instead: some
+/// providers let it look like an email, which would let it pose as one.
+pub fn email_of(c: &serde_json::Value) -> Result<String> {
+    let email = c["email"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .context("the token carries no email (ask the provider for the email scope)")?;
+    anyhow::ensure!(
+        c["email_verified"] != false && c["email_verified"] != "false",
+        "the token's email is not verified"
+    );
+    Ok(email.to_lowercase())
+}
+
+impl OidcConfig {}
 
 /// The issuer a JWT names, unverified (only to pick who checks it).
 pub fn token_issuer(token: &str) -> Option<String> {
