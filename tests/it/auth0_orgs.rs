@@ -331,6 +331,25 @@ async fn an_mcp_clients_access_token_for_this_deployment_signs_in_through_the_te
     // The CLI's ID token, naming the Organization, signs in as before.
     let id = token(&auth0_iss, "alice@acme.com", json!({"org_id": "org_A"}));
     assert_eq!(reads(s, &id, "acme").await, 200);
+    // A third-party client's token gets no OIDC scopes from Auth0 (userinfo refuses it); the tenant's
+    // post-login Action stamps the holder's email on it instead, and that signs in the same way.
+    let stamped = |email: &str, verified: bool| {
+        token(
+            &auth0_iss,
+            email,
+            json!({"aud": "https://memstore.test/mcp", "azp": "tpc_claude", "scope": "offline_access",
+                   "sub": format!("google-oauth2|{email}"), "email": null, "email_verified": null,
+                   "https://memstore/email": email, "https://memstore/email_verified": verified}),
+        )
+    };
+    let (status, m) = me(s, &stamped("bob@acme.com", true), "acme").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(m["user"], "bob@acme.com", "{m}");
+    assert_eq!(reads(s, &stamped("bob@acme.com", false), "acme").await, 401);
+    assert_eq!(
+        reads(s, &stamped("mallory@evil.com", true), "acme").await,
+        403
+    );
 }
 
 // Multi-threaded: `serve_refuses` waits on its process, and the stand-in providers answer it meanwhile.

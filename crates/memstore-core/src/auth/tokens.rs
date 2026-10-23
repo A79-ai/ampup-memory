@@ -470,7 +470,7 @@ impl Auth0 {
     }
 
     /// Who an access token for this deployment is: the tenant's userinfo endpoint says, as the token
-    /// itself carries no email.
+    /// itself carries no email (unless the tenant's Action stamped one, [`STAMPED_EMAIL`]).
     async fn userinfo(&self, token: &str) -> Result<serde_json::Value> {
         reqwest::Client::new()
             .get(format!("{}/userinfo", self.oidc.issuer))
@@ -523,9 +523,20 @@ impl Auth0 {
             .iter()
             .any(|a| self.resources.contains(a));
         if claims["email"].as_str().is_none_or(str::is_empty) && for_resource {
-            let info = self.userinfo(token).await?;
-            for k in ["email", "email_verified"] {
-                claims[k] = info[k].clone();
+            // Auth0 issues third-party (dynamically registered) clients no OIDC scopes, so their tokens
+            // can't call userinfo: the tenant's post-login Action stamps the email on them instead, under
+            // the tenant's own signature. Tokens without the stamp ask the tenant.
+            if claims[STAMPED_EMAIL]
+                .as_str()
+                .is_some_and(|e| !e.is_empty())
+            {
+                claims["email"] = claims[STAMPED_EMAIL].clone();
+                claims["email_verified"] = claims[STAMPED_EMAIL_VERIFIED].clone();
+            } else {
+                let info = self.userinfo(token).await?;
+                for k in ["email", "email_verified"] {
+                    claims[k] = info[k].clone();
+                }
             }
         }
         let user = super::oidc::email_of(&claims)?;
@@ -590,6 +601,11 @@ fn audiences_of(claims: &serde_json::Value) -> Vec<String> {
 
 /// The Auth0 connections whose emails the platform's tenant vouches for, by the strategy a user id (`sub`)
 /// begins with: its database (`auth0|`), passwordless email, and social providers that verify the address.
+/// The claims the tenant's post-login Action stamps on an access token for this deployment: the
+/// holder's email and whether the tenant verified it (third-party clients get no OIDC scopes).
+const STAMPED_EMAIL: &str = "https://memstore/email";
+const STAMPED_EMAIL_VERIFIED: &str = "https://memstore/email_verified";
+
 const PLATFORM_CONNECTIONS: [&str; 6] = [
     "auth0",
     "email",
