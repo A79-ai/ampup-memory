@@ -1552,34 +1552,24 @@ fn clip(text: &str, n: usize) -> String {
 
 /// The results best matching `query`, as context.
 async fn recall(client: &Client, query: &str, what: &str) -> Result<Option<String>> {
+    // Facts as JSON, never the compact text: that quotes what others wrote, and a hook's context goes into
+    // every prompt unasked. The facts alone, or {hits, passages, note}; a server that answers something else
+    // (an error) adds nothing.
     let text = client
         .tool(
             "search_memory",
-            json!({"query": query, "k": RECALL, "max_chars": RECALL_CHARS}),
+            json!({"query": query, "k": RECALL, "max_chars": RECALL_CHARS, "format": "json"}),
         )
         .await?;
-    // A server from before search answered in text gives its facts as JSON.
-    let facts: Vec<Value> = match serde_json::from_str(&text) {
-        Ok(facts) => facts,
-        // Nothing found, or only what is near in meaning (the answer's head says so): no context is better.
-        Err(_)
-            if text.trim().is_empty()
-                || text.starts_with("No fact you can see")
-                || text
-                    .lines()
-                    .take(4)
-                    .any(|l| l.starts_with("No fact has the words")) =>
-        {
-            return Ok(None);
-        }
-        Err(_) => {
-            return Ok(Some(format!(
-                "{RECALL_LEAD}, {what}. Read a source with the memstore get_episode tool, search more with \
-                 search_memory.\n{text}"
-            )));
-        }
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return Ok(None);
     };
-    if facts.is_empty() {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let (facts, passages): (Vec<Value>, Vec<Value>) = match v.is_array() {
+        true => (list(&v), vec![]),
+        false => (list(&v["hits"]), list(&v["passages"])),
+    };
+    if facts.is_empty() && passages.is_empty() {
         return Ok(None);
     }
     let mut context = format!(
@@ -1593,6 +1583,21 @@ async fn recall(client: &Client, query: &str, what: &str) -> Result<Option<Strin
             s("entity"),
             s("predicate"),
             s("value")
+        ));
+    }
+    // Raw text someone wrote (a Slack message, a call) never goes into every prompt unasked: only where it
+    // is, for the agent to read with get_episode when it wants it.
+    if !passages.is_empty() {
+        context.push_str(
+            "Episodes whose text matches though no fact above cites them (get_episode reads one):\n",
+        );
+    }
+    for p in passages {
+        let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+        context.push_str(&format!(
+            "- {} {}\n",
+            s("episode_id"),
+            json!(one_line(&s("source"), 80))
         ));
     }
     Ok(Some(context))

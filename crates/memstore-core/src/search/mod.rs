@@ -1119,6 +1119,24 @@ pub enum Filter {
     And(Vec<Filter>),
     Or(Vec<Filter>),
     Not(Box<Filter>),
+    /// The fact cites one of these episodes (an episode type's, say). Checked in memory only: its SQL
+    /// is `true`, so the index prefilters nothing for it and the fetch loop grows until enough match.
+    Cites(Cited),
+}
+
+/// The episodes a [`Filter::Cites`] names, under a label for what they are (`slack_thread`). The label is the
+/// filter's identity: it prints as the label alone, so a search's cursor still names the same search after
+/// an episode of the type arrives, and printing it doesn't spell out every id.
+#[derive(Clone, PartialEq)]
+pub struct Cited {
+    pub label: String,
+    pub ids: std::sync::Arc<std::collections::BTreeSet<String>>,
+}
+
+impl std::fmt::Debug for Cited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cited({:?})", self.label)
+    }
 }
 
 impl Filter {
@@ -1172,7 +1190,21 @@ impl Filter {
                 .map(|f| format!("({})", f.to_sql()))
                 .collect::<Vec<_>>()
                 .join(" OR "),
+            // NOT of a check SQL can't make would be stricter than the in-memory one: prefilter nothing.
+            Filter::Not(f) if !f.sql_exact() => "true".into(),
             Filter::Not(f) => format!("NOT ({})", f.to_sql()),
+            Filter::Cites(_) => "true".into(),
+        }
+    }
+
+    /// Whether [`Filter::to_sql`] says exactly what the in-memory check does (not only something looser).
+    fn sql_exact(&self) -> bool {
+        match self {
+            // LIKE treats `_` and `%` as wildcards, and SQL's lower() needn't agree with Rust's past ASCII.
+            Filter::Cites(_) | Filter::Contains(..) => false,
+            Filter::And(fs) | Filter::Or(fs) => fs.iter().all(Filter::sql_exact),
+            Filter::Not(f) => f.sql_exact(),
+            _ => true,
         }
     }
 
@@ -1234,6 +1266,10 @@ impl Filter {
                 (!unknown).then_some(false)
             }
             Filter::Not(x) => x.eval(col).map(|b| !b),
+            Filter::Cites(c) => match col(Col::Sources)? {
+                Lit::Str(v) => Some(v.split(',').any(|e| c.ids.contains(e))),
+                _ => None,
+            },
         }
     }
 }

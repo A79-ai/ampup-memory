@@ -4,7 +4,7 @@
 //! HTTP clients can use too.
 
 use crate::browse::StoreBrowse as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -6180,10 +6180,112 @@ async fn search_rows(
 /// Top-`k` facts for `query` valid at `valid_at` (None = any time), each with its source
 /// episode's best-matching `snippet_chars` passage for up to SNIPPET_EPISODES distinct episodes.
 /// The names `query` asks about (`AI-VeriSim`, `AutoDrive`, `IDPS`, `5G`: a word with a capital past its first
-/// letter, a digit, or a hyphen between letters) that no fact or source text the reader may see mentions, as
+/// letter, a digit, or a hyphen or underscore between letters) that no fact or source text the reader may see mentions, as
 /// `hits` and a search for each name alone find. Plain words never count: a search for them always finds
 /// something near. At most four names, of a query of at most 300 characters: each name
 /// costs two searches.
+/// Passages `search_memory` adds to its facts: at most this many, each this many characters around the match.
+const PASSAGES: usize = 5;
+const PASSAGE_CHARS: usize = 600;
+
+/// `search_memory`'s `episode_type`: a type's name or a list of them, each one that exists.
+fn episode_kinds(v: &Value) -> std::result::Result<Vec<&'static str>, String> {
+    let names: Vec<&str> = match v {
+        Value::Null => vec![],
+        Value::String(s) if s.is_empty() => vec![],
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => return Err("episode_type is a type's name or a list of them".into()),
+    };
+    names
+        .into_iter()
+        .map(|n| {
+            crate::episode_types::by_name(n)
+                .map(|t| t.name())
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+/// The best passages for `query` from episodes none of `hits` cites (of `kinds`, when given), one per
+/// episode, each cut to the window that matches best. Only episodes that occurred in `when` (from, to), as the
+/// search's dates keep its facts ([`occurred_window`]), ranked as of its end.
+async fn uncited_passages(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+    hits: &[Value],
+    kinds: &[&str],
+    when: (Option<i64>, Option<i64>),
+) -> Result<Vec<Value>> {
+    if query.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let cited: HashSet<&str> = hits
+        .iter()
+        .flat_map(|h| h["source_episodes"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    let rank = search::Rank {
+        as_of: Some(when.1.unwrap_or_else(|| session.now())),
+        diverse: true,
+    };
+    let filter = search::passages::PassageFilter {
+        occurred_from: when.0,
+        occurred_to: when.1,
+        ..Default::default()
+    };
+    let found = search::passages::search(
+        store,
+        session.scope(),
+        session.vis(),
+        session.index_pin(),
+        who,
+        Some(query),
+        &[],
+        &filter,
+        PASSAGES * 4,
+        rank,
+    )
+    .await?;
+    // A passage near in meaning alone isn't an answer (a search always finds something near): it must say
+    // one of the query's words.
+    let words = search::stems(query);
+    let mut seen = HashSet::new();
+    let mut out = vec![];
+    for p in found {
+        let e = &p.passage.episode_id;
+        let kind = session.vis().episode_type(e);
+        if cited.contains(e.as_str())
+            || (!kinds.is_empty() && !kind.is_some_and(|k| kinds.contains(&k)))
+            || search::stems(&p.passage.text).is_disjoint(&words)
+            || !seen.insert(e.clone())
+        {
+            continue;
+        }
+        // A whole thread or call kept as JSON reads as its lines (`[0] Jordan Hale: …`).
+        let text = kind
+            .and_then(|k| crate::episode_types::by_name(k).ok())
+            .filter(|_| p.passage.text.trim_start().starts_with('{'))
+            .and_then(|t| {
+                let ep = crate::Episode::new(&p.passage.source, p.passage.text.as_bytes(), &[]);
+                t.units(&ep).ok()
+            })
+            .map(|u| crate::episode_types::render(&u))
+            .unwrap_or_else(|| p.passage.text.clone());
+        out.push(json!({
+            "episode_id": e, "episode_type": kind, "source": p.passage.source,
+            "occurred_at": p.passage.occurred_at, "score": p.score,
+            "text": best_window(&text, query, PASSAGE_CHARS),
+        }));
+        if out.len() == PASSAGES {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 async fn unmentioned(
     session: &Session,
     store: &Store,
@@ -6198,13 +6300,13 @@ async fn unmentioned(
     }
     let names: Vec<String> = query
         .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
-        .map(|w| w.strip_suffix("'s").unwrap_or(w).trim_matches('-'))
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_'))
+        .map(|w| w.strip_suffix("'s").unwrap_or(w).trim_matches(['-', '_']))
         .filter(|w| {
             let tail_cap = w.chars().skip(1).any(char::is_uppercase);
             let digit = w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic);
-            let hyphen = w.split('-').filter(|p| !p.is_empty()).count() > 1;
-            w.chars().count() >= 3 && (tail_cap || digit || hyphen)
+            let joined = w.split(['-', '_']).filter(|p| !p.is_empty()).count() > 1;
+            w.chars().count() >= 3 && (tail_cap || digit || joined)
         })
         .map(String::from)
         .collect::<std::collections::BTreeSet<_>>()
@@ -6254,6 +6356,23 @@ async fn unmentioned(
         missing.push(name);
     }
     Ok(missing)
+}
+
+/// The episodes a search's dates keep (from, to), from what [`search_dates`] returns: occurred on or after
+/// `start_date`, and by `as_of` or `end_date`, whichever is earlier. The source text a search adds keeps to
+/// them, as its facts do.
+fn occurred_window(window: &[search::Filter], rank_at: Option<i64>) -> (Option<i64>, Option<i64>) {
+    let mut when = (None, rank_at);
+    for f in window {
+        if let search::Filter::Cmp(search::Col::ValidFrom, op, search::Lit::Int(t)) = f {
+            match op {
+                search::Op::Ge => when.0 = Some(*t),
+                search::Op::Le => when.1 = Some(when.1.map_or(*t, |u| u.min(*t))),
+                _ => {}
+            }
+        }
+    }
+    when
 }
 
 /// `search_memory`'s dates, as (valid_at, rank_at, filters): `as_of` (the call's, else the connection's
@@ -6448,6 +6567,14 @@ async fn facts(
         }
         if let Some(c) = crate::cite_json(&h.fact) {
             v["cite"] = c;
+        }
+        if let Some(t) = h
+            .fact
+            .source_episodes
+            .first()
+            .and_then(|e| session.vis().episode_type(e))
+        {
+            v["episode_type"] = json!(t);
         }
         if explain {
             // Why it ranked here: the keyword score and how many of the query's words it shares, its distance in
@@ -6745,13 +6872,24 @@ async fn mcp(
                         Ok(d) => d,
                         Err(e) => return ok(text(format!("{e:#}"), true)),
                     };
-                    let since = window.iter().find_map(|f| match f {
-                        search::Filter::Cmp(search::Col::ValidFrom, search::Op::Ge, search::Lit::Int(t)) => {
-                            Some(*t)
-                        }
-                        _ => None,
-                    });
+                    let when = occurred_window(&window, rank_at);
+                    let since = when.0;
                     only.extend(window);
+                    // Only facts citing an episode of these types (`slack_thread`, `sales_call`, …).
+                    let kinds = match episode_kinds(&args["episode_type"]) {
+                        Ok(k) => k,
+                        Err(e) => return ok(text(e, true)),
+                    };
+                    if !kinds.is_empty() {
+                        let ids = kinds
+                            .iter()
+                            .flat_map(|t| session.vis().episodes_of_type(t, who))
+                            .collect();
+                        only.push(search::Filter::Cites(search::Cited {
+                            label: kinds.join(","),
+                            ids: std::sync::Arc::new(ids),
+                        }));
+                    }
                     let only = (!only.is_empty()).then(|| search::Filter::and(only));
                     let order = match args["order"].as_str() {
                         None | Some("relevance") => cards::Order::Relevance,
@@ -6800,17 +6938,35 @@ async fn mcp(
                         Ok((hits, next)) => {
                             // A name the search asks about that nothing in memory mentions: say so, so the
                             // reader stops looking rather than reading the nearest matches as an answer.
-                            let missing = match page {
-                                Value::Null => unmentioned(session, &store, who, query, &hits).await,
-                                _ => Ok(vec![]),
+                            // And the source text that matches from episodes no hit cites: what was said that
+                            // no fact was extracted from (a Slack thread off the goal, a remembered note).
+                            let first = matches!(page, Value::Null);
+                            let found = match first {
+                                true => match (
+                                    unmentioned(session, &store, who, query, &hits).await,
+                                    uncited_passages(session, &store, who, query, &hits, &kinds, when).await,
+                                ) {
+                                    (Ok(m), Ok(p)) => Ok((m, p)),
+                                    (Err(e), _) | (_, Err(e)) => Err(e),
+                                },
+                                false => Ok((vec![], vec![])),
                             };
-                            missing.map(|missing| {
-                            let v = match (&page, missing.is_empty()) {
-                                (Value::Null, true) => json!(hits),
-                                (Value::Null, false) => json!({"hits": hits, "note": format!(
-                                    "Nothing in memory mentions {} (no fact, no source text you may read): the hits share \
-                                     other words only, so memory likely holds no answer about it.",
-                                    missing.join(", "))}),
+                            found.map(|(missing, passages)| {
+                            let v = match (first, missing.is_empty() && passages.is_empty()) {
+                                (true, true) => json!(hits),
+                                (true, false) => {
+                                    let mut v = json!({"hits": hits});
+                                    if !passages.is_empty() {
+                                        v["passages"] = json!(passages);
+                                    }
+                                    if !missing.is_empty() {
+                                        v["note"] = json!(format!(
+                                            "Nothing in memory mentions {} (no fact, no source text you may read): the hits share \
+                                             other words only, so memory likely holds no answer about it.",
+                                            missing.join(", ")));
+                                    }
+                                    v
+                                }
                                 _ => json!({"hits": hits, "cursor": next}),
                             };
                             serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -6901,7 +7057,9 @@ async fn mcp(
                 "start_session" if writes == Writes::Scope => {
                     start_session(state, session, &store, who, via, args)
                         .await
-                        .map(|(l, served)| session_started(&l, &served))
+                        .map(|(l, served)| {
+                            session_started(&l, &served, session.vis().episode_type_counts(who))
+                        })
                         .map_err(runs_error)
                 }
                 "end_session" if !may_write => Err(ToolError(format!(
@@ -7218,7 +7376,11 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     there are more results. When the query names something (a product, a code like AI-VeriSim \
                     or 5G) that nothing in memory mentions, the answer says so: memory holds no answer about \
                     it. format \"json\" returns the matching facts one by one instead, with fact ids, scores and \
-                    full citations (and {hits, note} when the query names something nothing mentions).",
+                    full citations (and {hits, note} when the query names something nothing mentions; each fact names its \
+                    episode_type, and the first page adds `passages`: matching source text from episodes no hit cites). \
+                    Every fact comes from an episode of a type (sales_call, slack_thread, email, crm_update, doc): \
+                    episode_type narrows the search to one or more, and start_session says how many of each this \
+                    memory holds (memory_holds).",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "predicates": {"type": "array", "items": {"type": "string"}, "description": "Only facts with these predicates (the schema in query_memory lists them)"},
@@ -7234,6 +7396,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     "as_of": {"type": "string", "description": "A date (YYYY-MM-DD, the whole day) or RFC 3339 time: search the memory as it stood then (the values that held then, newer facts ranking higher as of then). Default: now, or the connection's as_of"},
                     "start_date": {"type": "string", "description": "A date or time: only facts first stated on or after it"},
                     "end_date": {"type": "string", "description": "A date (the whole day) or time: only facts first stated on or before it"},
+                    "episode_type": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Only facts (and passages) from episodes of this type or these types (sales_call, email, slack_thread, crm_update, doc); start_session says how many of each this memory holds"},
                 }, "required": ["query"]},
         }),
         json!({
@@ -7815,9 +7978,16 @@ async fn end_session(store: &Store, scope: &Scope, who: &Principal, args: &Value
 }
 
 /// `start_session`'s answer: the session id, and the advice for the opening context.
-fn session_started(l: &crate::qa_log::Logged, served: &crate::sessions::Served) -> String {
+/// `start_session`'s answer, with what the memory holds: how many episodes of each type the reader may see, the
+/// types `search_memory`'s `episode_type` narrows to.
+fn session_started(
+    l: &crate::qa_log::Logged,
+    served: &crate::sessions::Served,
+    holds: BTreeMap<&str, usize>,
+) -> String {
     let mut v = served_json(served);
     v["session_id"] = json!(l.answer_id);
+    v["memory_holds"] = json!(holds);
     v["next"] = json!(
         "Pass session_id to get_advice when a new task starts, and to end_session when the \
         conversation is over."

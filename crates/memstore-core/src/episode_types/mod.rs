@@ -236,6 +236,16 @@ pub fn of(ep: &Episode) -> Option<&'static dyn EpisodeType> {
     claimed(ep).or_else(|| (!engine_source(&ep.source)).then_some(&doc::Doc as &dyn EpisodeType))
 }
 
+/// The name of the type an episode from `source` is, as [`of`] decides it: the type claiming its prefix, else
+/// `doc`; None for the engine's own documents.
+pub fn name_of_source(source: &str) -> Option<&'static str> {
+    all()
+        .iter()
+        .find(|t| t.source_prefixes().iter().any(|p| source.starts_with(p)))
+        .map(|t| t.name())
+        .or_else(|| (!engine_source(source)).then_some("doc"))
+}
+
 /// Sources the engine writes itself, never a caller: goals from before they were retired (`goal:`), compiled
 /// skills (`compile:`) and advice learned from runs (`advice:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
 /// facts from them.

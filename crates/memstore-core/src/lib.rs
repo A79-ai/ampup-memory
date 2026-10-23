@@ -653,6 +653,8 @@ pub struct Vis {
     closures: HashMap<String, Vec<(i64, String)>>,
     /// Which committed episodes are versions of a document.
     documents: Documents,
+    /// Each committed episode's type (`sales_call`, `slack_thread`, …), as its source names it.
+    kinds: HashMap<String, &'static str>,
     /// Committed retracted episodes. They are left out of `acls` and `index`, so no reader sees them.
     retracted: HashSet<String>,
     /// Facts retracted by id: no reader sees them. (A withdrawn extractor's commits are left out of
@@ -797,6 +799,31 @@ impl Vis {
     }
 
     /// Whether the reader may see a committed episode.
+    /// An episode's type (`sales_call`, `slack_thread`, …), if this state holds it.
+    pub fn episode_type(&self, episode: &str) -> Option<&'static str> {
+        self.kinds.get(episode).copied()
+    }
+
+    /// The episodes of type `kind` that `who` may read.
+    pub fn episodes_of_type(&self, kind: &str, who: &Principal) -> BTreeSet<String> {
+        self.kinds
+            .iter()
+            .filter(|(e, t)| **t == kind && self.can_see_episode(e, who))
+            .map(|(e, _)| e.clone())
+            .collect()
+    }
+
+    /// How many episodes of each type `who` may read.
+    pub fn episode_type_counts(&self, who: &Principal) -> BTreeMap<&'static str, usize> {
+        let mut n = BTreeMap::new();
+        for (e, t) in &self.kinds {
+            if self.can_see_episode(e, who) {
+                *n.entry(*t).or_default() += 1;
+            }
+        }
+        n
+    }
+
     pub fn can_see_episode(&self, episode: &str, who: &Principal) -> bool {
         self.index
             .ordinal(episode)
@@ -4204,6 +4231,22 @@ impl Store {
             };
             acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
+            let mut kinds = HashMap::new();
+            for b in episodes.rows.iter() {
+                let (commit, id, source) = (
+                    strings(b, "commit_id"),
+                    strings(b, "episode_id"),
+                    strings(b, "source"),
+                );
+                for i in 0..b.num_rows() {
+                    if acls.contains_key(&id[i])
+                        && committed.contains(&commit[i])
+                        && let Some(t) = episode_types::name_of_source(&source[i])
+                    {
+                        kinds.insert(id[i].clone(), t);
+                    }
+                }
+            }
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
                 let (commit, fid, q) = (
@@ -4281,6 +4324,7 @@ impl Store {
                 schemas,
                 closures,
                 documents,
+                kinds,
                 retracted,
                 retracted_facts,
                 retraction_targets,
