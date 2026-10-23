@@ -24,6 +24,7 @@ use crate::people::team;
 use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, search};
 use crate::{audit, auth, metrics};
 
+mod episode_page;
 pub mod ratelimit;
 
 /// Rebuild the catalog this often (`MEMSTORE_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
@@ -6689,13 +6690,7 @@ async fn mcp(
                     Some(key) => {
                         document_text(session, &store, who, key, args["as_of"].as_str()).await
                     }
-                    None => {
-                        let eid = args["episode_id"].as_str().unwrap_or_default();
-                        session.episode_body(&store, who, eid).await.map(|b| match b {
-                            Some(b) => String::from_utf8_lossy(&b).into_owned(),
-                            None => "no such episode (or not visible)".into(),
-                        })
-                    }
+                    None => episode_page::get(session, &store, who, args).await,
                 },
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
                 "get_entity" => {
@@ -7093,11 +7088,21 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         json!({
                 "name": "get_episode",
                 "description": "The source text of an episode (a Slack thread, PR, call, doc) by \
-                    the id a fact cites in source_episodes. Or, with `document`, a document kept in \
-                    versions, by its key: the newest version, or the one current on `as_of`. A key \
-                    ending in \"/\" lists the documents under it.",
+                    the id a fact cites in source_episodes. A short one comes back whole. A long one \
+                    (over 12 KB, such as a long call) comes back in pages of its numbered units (a \
+                    call's turns, a thread's messages, an email's or doc's paragraphs): the first page \
+                    and a next_offset to read on from. Read a part with offset/limit, or the units \
+                    around the one a fact cites (cite.turn, cite.paragraph, a message's ts) with \
+                    around/window; whole: true returns all of it. Or, with `document`, a document kept in versions, by its key: the \
+                    newest version, or the one current on `as_of`. A key ending in \"/\" lists the \
+                    documents under it.",
                 "inputSchema": {"type": "object", "properties": {
                     "episode_id": {"type": "string"},
+                    "offset": {"type": "integer", "description": "With episode_id: the first unit to return (units are numbered from 0; a page's next_offset)"},
+                    "limit": {"type": "integer", "description": "With episode_id: how many units (at most 200; default as many as fit in about 12 KB)"},
+                    "around": {"type": "string", "description": "With episode_id: the unit to centre on: its number (a fact's cite.turn or cite.paragraph, such as \"42\"; a JSON number works too) or a Slack message's ts"},
+                    "window": {"type": "integer", "description": "With around: units on each side (default 5)"},
+                    "whole": {"type": "boolean", "description": "With episode_id: the whole body, however long"},
                     "document": {"type": "string", "description": "A document's key, instead of an episode id"},
                     "as_of": {"type": "string", "description": "With document: a date or time; the version current then"},
                 }},
