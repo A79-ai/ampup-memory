@@ -166,7 +166,7 @@ resource "google_cloud_run_v2_service" "engine" {
           MEMSTORE_EXTRACT            = "anthropic"
           MEMSTORE_EXTRACT_MODEL      = var.extract_model
           MEMSTORE_EXTRACT_THINKING   = var.extract_thinking
-          MEMSTORE_EXTRACT_GOAL_BLIND = "1" # a trial has no goal: every episode is extracted
+          MEMSTORE_EXTRACT_GOAL_BLIND = "1" # a trial's schema extracts nothing of its own: every episode is extracted
           MEMSTORE_MAX_EPISODES       = tostring(var.max_episodes)
         }
         content {

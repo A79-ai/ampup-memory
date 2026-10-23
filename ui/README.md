@@ -5,12 +5,12 @@ A browser for the GKE dev loop's memstores (`deploy/gke`): one per `memstore-*` 
 
 - **Browse** what is remembered as file trees: `sources/` (episodes by where they came from, a source
   `slack:C09:1712.3` at `sources/slack/C09/1712.3`), `entities/` (facts by what they are about, `deal:42`
-  at `entities/deal/42`) and, where a goal has compiled any, `skills/` (a folder per goal with its routing
-  index and each skill and when it applies). Open an episode to read its text and the facts drawn from it, an
+  at `entities/deal/42`) and, where the scope has compiled any, `skills/` (its routing index and each skill and
+  when it applies; from a memstore that compiled per goal, a folder per goal). Open an episode to read its text and the facts drawn from it, an
   entity to see its facts over time and the episodes behind each, or a skill to read it with its AIP step
   graph. It reads memstore's `/browse` (see the repo README, "Browsing memory as a tree").
-- **Branch**: what is read is a branch of the scope, main unless picked. Compiled skills usually live on their
-  goal's branch (`memstore goal compile --branch`), so the picker counts each branch's skills, and on a branch
+- **Branch**: what is read is a branch of the scope, main unless picked. A build may compile skills on a
+  branch of its own (`memstore compile --branch`), so the picker counts each branch's skills, and on a branch
   with none the page says which have them. A memstore whose `/browse` predates `skills/` (an experiment's
   namespace pinned to an older build) shows them from its MCP `skills` tool instead; it can't list its
   branches, so the branch is typed.
@@ -41,7 +41,7 @@ A namespace shows something only while its `memstore-serve` runs a memstore with
 scope in its catalog (`MEMSTORE_SERVE_ANY_SCOPE`), which the scope picker lists.
 
 Links: `?ns=<namespace>&scope=<scope>&branch=<branch>`, then `#/f/<path>` a folder, `#/e/entities/<type>/<key>`
-an entity, `#/s/skills/<goal>/<slug>` a compiled skill (`…/index` its goal's routing index), `#/x/<episode id>`
+an entity, `#/s/skills/<slug>` a compiled skill (`…/index` the routing index), `#/x/<episode id>`
 an episode, `#/q/<text>` a search, `#/t/<tool>` the Tools tab.
 
 ## Vercel
