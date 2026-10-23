@@ -34,6 +34,7 @@ pub mod hook_install;
 pub mod people;
 pub mod provision;
 pub mod qa_log;
+pub mod report;
 pub mod runs;
 pub mod server;
 pub mod sessions;

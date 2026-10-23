@@ -2698,6 +2698,7 @@ fn retract_reply(done: Result<Value>) -> (StatusCode, Value) {
             }
             // Details stay in the log; the connector retries a 5xx.
             eprintln!("retract failed: {e:#}");
+            crate::report::failure("retract", &e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": "retract failed"}),
@@ -2723,6 +2724,7 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
             None => {
                 // Details stay in the log; the connector retries a 5xx.
                 eprintln!("ingest failed: {e:#}");
+                crate::report::failure("ingest", &e);
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "ingest failed"}),
@@ -3352,6 +3354,7 @@ async fn handle(
                         (Some(Refused::NotFound(m)), _) => (StatusCode::NOT_FOUND, m.clone()),
                         (None, None) => {
                             eprintln!("installation change by {actor} failed: {e:#}");
+                            crate::report::failure("installation change", &e);
                             (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "installation change failed".to_string(),
@@ -3622,6 +3625,7 @@ async fn handle(
             Ok(v) => reply(StatusCode::OK, v),
             Err(e) => {
                 eprintln!("doctor failed: {e:#}");
+                crate::report::failure("doctor", &e);
                 reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "doctor failed"}),
@@ -3673,6 +3677,7 @@ async fn handle(
             Ok(s) => s.schema(),
             Err(e) => {
                 eprintln!("goal set failed: {e:#}");
+                crate::report::failure("goal set", &e);
                 return Ok(reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "goal set failed"}),
@@ -3693,6 +3698,7 @@ async fn handle(
                 ),
                 Err(e) => {
                     eprintln!("goal set failed: {e:#}");
+                    crate::report::failure("goal set", &e);
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "goal set failed"}),
@@ -3773,6 +3779,7 @@ async fn handle(
             Ok(s) => s,
             Err(e) => {
                 eprintln!("goal try failed: {e:#}");
+                crate::report::failure("goal try", &e);
                 return Ok(reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "goal try failed"}),
@@ -3799,6 +3806,7 @@ async fn handle(
             Ok(e) => e,
             Err(e) => {
                 eprintln!("goal try failed: {e:#}");
+                crate::report::failure("goal try", &e);
                 return Ok(reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "goal try failed"}),
@@ -4009,6 +4017,7 @@ async fn handle(
                         Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
                         None => {
                             eprintln!("facts failed: {e:#}");
+                            crate::report::failure("facts", &e);
                             reply(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 json!({"error": "facts failed"}),
@@ -4037,6 +4046,7 @@ async fn handle(
                         Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
                         None => {
                             eprintln!("close failed: {e:#}");
+                            crate::report::failure("close", &e);
                             reply(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 json!({"error": "close failed"}),
@@ -4064,6 +4074,7 @@ async fn handle(
                         Some(m) => reply(StatusCode::NOT_FOUND, json!({"error": m.0})),
                         None => {
                             eprintln!("forget failed: {e:#}");
+                            crate::report::failure("forget", &e);
                             reply(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 json!({"error": "forget failed"}),
@@ -4114,6 +4125,7 @@ async fn handle(
                 Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
                 None => {
                     eprintln!("remember failed: {e:#}");
+                    crate::report::failure("remember", &e);
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "remember failed"}),
@@ -4243,6 +4255,7 @@ async fn handle(
                 Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                 None => {
                     eprintln!("runs failed: {e:#}");
+                    crate::report::failure("runs", &e);
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "runs failed"}),
@@ -4321,6 +4334,7 @@ async fn handle(
                     Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                     None => {
                         eprintln!("feedback failed: {e:#}");
+                        crate::report::failure("feedback", &e);
                         reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             json!({"error": "feedback failed"}),
@@ -4354,6 +4368,7 @@ async fn handle(
                     Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                     None => {
                         eprintln!("log_answer failed: {e:#}");
+                        crate::report::failure("log_answer", &e);
                         reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             json!({"error": "log_answer failed"}),
@@ -4456,6 +4471,7 @@ async fn handle(
                     Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
                     None => {
                         eprintln!("advice failed: {e:#}");
+                        crate::report::failure("advice", &e);
                         reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             json!({"error": "advice failed"}),
@@ -4483,6 +4499,7 @@ async fn handle(
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => {
                     eprintln!("brief failed: {e:#}");
+                    crate::report::failure("brief", &e);
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "brief failed"}),
@@ -4526,6 +4543,7 @@ async fn handle(
                     Ok(s) => s.iter().map(|s| s.to_string()).collect(),
                     Err(e) => {
                         eprintln!("listing scopes failed: {e:#}");
+                        crate::report::failure("listing scopes", &e);
                         return Ok(reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             json!({"error": "browse failed"}),
@@ -4554,6 +4572,7 @@ async fn handle(
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
                     None => {
                         eprintln!("browse failed for {user}: {e:#}");
+                        crate::report::failure("browse", &e);
                         reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             json!({"error": "browse failed"}),
@@ -5818,6 +5837,7 @@ async fn goals_reply(
         Ok(g) => g,
         Err(e) => {
             eprintln!("goals failed: {e:#}");
+            crate::report::failure("goals", &e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": "goals failed"}),
@@ -5841,6 +5861,7 @@ async fn goals_reply(
             Ok(s) => s.map_or(Value::Null, |s| json!(&*s)),
             Err(e) => {
                 eprintln!("goals: {scope}'s schema failed: {e:#}");
+                crate::report::failure("goal schema", &e);
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "goals failed"}),
@@ -7758,6 +7779,7 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
         Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
         None => {
             eprintln!("sessions failed: {e:#}");
+            crate::report::failure("sessions", &e);
             reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": "sessions failed"}),

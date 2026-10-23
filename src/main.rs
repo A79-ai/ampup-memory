@@ -806,6 +806,12 @@ fn main() -> Result<()> {
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);
     }
+    // Errors to Sentry from the long-running processes, when the environment says so (src/report.rs); kept for the
+    // process's life, flushing on the way out.
+    let _sentry = match cli.command {
+        Cmd::Serve { .. } | Cmd::Agent(_) => memstore::report::init(),
+        _ => None,
+    };
     // Debug builds poll deep futures (nested query sub-queries over Lance scans) with large
     // frames; tokio's default 2 MiB worker stacks are too small for them.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -831,6 +837,10 @@ fn main() -> Result<()> {
     // done (a server told to stop) must not be kept alive by work no one waits for. Ten seconds lets a short
     // one (a file write) finish.
     rt.shutdown_timeout(std::time::Duration::from_secs(10));
+    // A server or agent that stops on an error (a bad setting at start, say) is a failure too.
+    if let Err(e) = &done {
+        memstore::report::failure("exit", e);
+    }
     done
 }
 
