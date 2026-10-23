@@ -22,7 +22,7 @@
 //!
 //! The location is a directory or an object-store URI (`gs://`, `s3://`, `file://`), reached as the embedding cache
 //! reaches its own ([`crate::search::embed_cache::operator`]). `off` turns it off. Unset, the commands that build a
-//! memory (`goal compile`, `goal backfill`, `extract`, `advice`, `aggregate`, `load`) and `serve --local` keep it in
+//! memory (`compile`, `backfill`, `extract`, `advice`, `aggregate`, `load`) and `serve --local` keep it in
 //! `~/.cache/memstore/model-calls` ([`default_to`]), and any other process (a server serving people) keeps none:
 //! an answer to a live question isn't replayed unless its operator names a location.
 

@@ -26,7 +26,7 @@ mod episode_cap;
 mod extraction;
 mod fake_model;
 mod gateway_and_keys;
-mod goal_flow;
+mod gofe_flow;
 mod harness_hooks;
 mod iap_flow;
 mod ingest_keys;

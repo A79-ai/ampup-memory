@@ -204,10 +204,8 @@ fn fields(args: &Value) -> Result<Fields<'_>> {
     if cited.len() > MAX_CITED {
         return Err(refuse(format!("at most {MAX_CITED} cited facts")));
     }
-    let goal = args["goal"]
-        .as_str()
-        .map(str::trim)
-        .filter(|g| !g.is_empty());
+    // A `goal`, from before goals were retired, is accepted and no longer kept.
+    let goal = None;
     Ok(Fields {
         question,
         answer,
@@ -267,18 +265,6 @@ async fn checked_all(
                     not_yours.join(", ")
                 )),
             ));
-        }
-    }
-    let mut goals: BTreeMap<&str, bool> = BTreeMap::new();
-    for (i, f) in fields.iter().enumerate() {
-        let Some(g) = f.goal else { continue };
-        if !goals.contains_key(g) {
-            let session = store.pin(scope, MAIN).await?;
-            let known = crate::goal::get(&session, store, who, g).await?.is_some();
-            goals.insert(g, known);
-        }
-        if goals.get(g) == Some(&false) {
-            return Err(of_item(label, i, refuse(format!("no goal {g} in {scope}"))));
         }
     }
     Ok(fields

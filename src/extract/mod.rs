@@ -1,12 +1,12 @@
 //! Fact extraction inside the engine: an LLM reads committed episodes and the facts it finds are committed
 //! with a record of what it read ([`crate::Extraction`]), so every episode is read once per extractor.
 //!
-//! Memory is built for goals. By default only the episodes an active goal reads are extracted, each with what
-//! the goal asks for ([`goals`]). The goal-blind prompt below reads the episodes no active goal reads only with
-//! `MEMSTORE_EXTRACT_GOAL_BLIND=1` ([`goal_blind`]). No episode is read by both. Starter documents (a repo's
-//! CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind everywhere: they
-//! are few and small, and a new team's first sessions recall them. The engine's own documents
-//! (goals, what is compiled for them) are never read ([`typed`]).
+//! By default only the episodes the scope schema's `extract` section names are extracted, each with what the
+//! schema declares ([`goals`], goal-oriented extraction). The goal-blind prompt below reads the episodes it doesn't
+//! name only where that is turned on (`set_settings {extract: true}`, or `MEMSTORE_EXTRACT_GOAL_BLIND=1` everywhere,
+//! [`goal_blind`]). No episode is read by both. Starter documents (a repo's CLAUDE.md and rules, a person's agent
+//! memory files, under [`STARTER`]) are read goal-blind everywhere: they are few and small, and a new team's first
+//! sessions recall them. The engine's own documents (compiled skills, learned advice) are never read ([`typed`]).
 //!
 //! The prompt and the grounding rule are the GCP ingest's (`deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
@@ -46,8 +46,8 @@
 //!   output: on 50 trial notes, Haiku 5.5 wrote 1.7k tokens a note with it and 0.7k without, and found 12%
 //!   fewer facts without.
 //! - `MEMSTORE_EXTRACT_PARALLEL`: requests in flight at once (default 8).
-//! - `MEMSTORE_EXTRACT_GOAL_BLIND=1` (or `on`, `true`): also extract the episodes no active goal reads, with the
-//!   prompt below. Unset, only what active goals read is extracted.
+//! - `MEMSTORE_EXTRACT_GOAL_BLIND=1` (or `on`, `true`): also extract the episodes the schema's `extract` section
+//!   doesn't name, with the prompt below. Unset, only what it names (and starter documents) is extracted.
 //! - `MEMSTORE_MODEL_CACHE`: where replies are kept by the request that asked for them, so a request asked again
 //!   (a store rebuilt from the same inputs) costs nothing ([`cache`]).
 
@@ -1491,14 +1491,14 @@ pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
 }
 
 /// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
-/// those an active goal that extracts (`extract: true`) reads, with the goal ([`goals`]), then, where
-/// [`goal_blind_in`], the rest, and elsewhere the starter documents ([`STARTER`]).
+/// those the schema's `extract` section names, with the schema ([`goals`]), then, where [`goal_blind_in`], the
+/// rest, and elsewhere the starter documents ([`STARTER`]).
 pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
     run_on(store, scope, MAIN, ex, limit).await
 }
 
-/// [`run`] on `branch`: the goals active there that extract, their facts committed there. Goal-blind extraction
-/// reads main only (it reconciles with main's facts), so on another branch only goals are extracted.
+/// [`run`] on `branch`: what the schema set there names, its facts committed there. Goal-blind extraction reads
+/// main only (it reconciles with main's facts), so on another branch only the schema's contract is extracted.
 pub async fn run_on(
     store: &Store,
     scope: &Scope,
@@ -1506,7 +1506,10 @@ pub async fn run_on(
     ex: &Extractor,
     limit: usize,
 ) -> Result<Run> {
-    let active = goals::extracting_on(store, scope, branch).await?;
+    let active: Vec<goals::Contract> = goals::contract_on(store, scope, branch)
+        .await?
+        .into_iter()
+        .collect();
     let mut done = goals::run(store, scope, branch, ex, &active, limit, None).await?;
     let rest = limit.saturating_sub(done.episodes + done.failed);
     if rest > 0
@@ -1547,7 +1550,10 @@ pub async fn dry_run_on(
     limit: usize,
 ) -> Result<(Run, Vec<Value>)> {
     let mut report = vec![];
-    let active = goals::extracting_on(store, scope, branch).await?;
+    let active: Vec<goals::Contract> = goals::contract_on(store, scope, branch)
+        .await?
+        .into_iter()
+        .collect();
     let mut r = goals::run(store, scope, branch, ex, &active, limit, Some(&mut report)).await?;
     let rest = limit.saturating_sub(r.episodes + r.failed);
     if rest > 0
@@ -1575,13 +1581,13 @@ async fn run_with(
     scope: &Scope,
     ex: &Extractor,
     limit: usize,
-    active: &[crate::goal::Stored],
+    active: &[goals::Contract],
     only: Option<&HashSet<String>>,
     mut dry: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
     let schema = store.schema(scope, MAIN).await?;
-    // A scope a strict schema types is read with the schema offered, as a goal reads (an open schema, or none,
-    // with the generic prompt): every generic fact would be refused there. It is another prompt, so another
+    // A scope a strict schema types is read with the schema offered, as its contract reads (an open schema, or
+    // none, with the generic prompt): every generic fact would be refused there. It is another prompt, so another
     // extractor: what the generic one read there, refused, is read again.
     let strict = schema
         .as_deref()
@@ -1590,11 +1596,11 @@ async fn run_with(
         Some(s) => format!("{}+schema:{}@{}", ex.id(), s.name, goals::PROMPT_VERSION),
         None => ex.id(),
     };
-    // Episodes a goal that extracts reads are the goal's to extract; a goal that doesn't claims none.
-    // A goal's own document is a goal, not memory: nothing reads it for facts. `only` narrows it further
-    // (to the starter documents, where nothing else no goal reads is extracted).
+    // Episodes the schema's `extract` section names are its to extract. A goal's old document is about the
+    // memory, not memory: nothing reads it for facts. `only` narrows it further (to the starter documents, where
+    // nothing else is extracted).
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
-        !goals::claimed(active, e)
+        !goals::claimed(active.first(), e)
             && !e.source.starts_with("goal:")
             && only.is_none_or(|ids| starter(e, ids))
             && typed(scope, e)
@@ -1633,13 +1639,9 @@ async fn run_with(
         // no facts.
         let (todo, own): (Vec<Episode>, Vec<Episode>) = todo.into_iter().partition(|e| {
             !e.document.as_deref().is_some_and(|d| {
-                [
-                    crate::goal::PREFIX,
-                    crate::compile::SKILLS,
-                    crate::compile::AIP,
-                ]
-                .iter()
-                .any(|p| d.starts_with(p))
+                ["goals/", crate::compile::SKILLS, crate::compile::AIP]
+                    .iter()
+                    .any(|p| d.starts_with(p))
             })
         });
         let schema = schema.as_deref();

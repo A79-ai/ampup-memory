@@ -200,7 +200,7 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 21] = [
+const ROUTES: [&str; 19] = [
     "/search",
     "/query",
     "/episode",
@@ -215,8 +215,6 @@ const ROUTES: [&str; 21] = [
     "/whoami",
     "/metrics",
     "/browse",
-    "/goals",
-    "/goals/try",
     "/telemetry",
     "/brief",
     "/ingest",
@@ -230,7 +228,7 @@ pub fn route(path: &str) -> &'static str {
 }
 
 /// The server's MCP tools, and the path a call of each is recorded under.
-const MCP_TOOLS: [(&str, &str); 13] = [
+const MCP_TOOLS: [(&str, &str); 12] = [
     ("query_memory", "/mcp query_memory"),
     ("get_entity", "/mcp get_entity"),
     ("search_memory", "/mcp search_memory"),
@@ -239,7 +237,6 @@ const MCP_TOOLS: [(&str, &str); 13] = [
     ("remember_memory", "/mcp remember_memory"),
     ("forget_memory", "/mcp forget_memory"),
     ("close_memory", "/mcp close_memory"),
-    ("goals", "/mcp goals"),
     ("skills", "/mcp skills"),
     ("get_brief", "/mcp get_brief"),
     ("log_answer", "/mcp log_answer"),

@@ -118,7 +118,7 @@ async fn doctor_says_who_where_what_runs_and_how_the_last_hook_went() {
         "m left on this one)".into(),
         "org acme".into(),
         "the server sees you as alice@acme.com in org:acme: reads and writes".into(),
-        "extraction on for goals that extract only: sessions and notes no goal reads aren't".into(),
+        "extraction on for what the schema reads only: sessions and notes its `extract` section doesn't name aren't".into(),
         "; skills compile: off (no compile sources: an admin's set_settings {compile_sources: [\"<source prefix>\"]})".into(),
         "advice: 0 notes, 0 past the evidence bar (helped 3 people); learning off, routing on; sessions: 20% trial, 15% holdout".into(),
         "last hook: none has run here yet".into(),

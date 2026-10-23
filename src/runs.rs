@@ -1,5 +1,5 @@
 //! Runs (G11, GM11): an agent's task run kept so its outcome can teach the memory later. `record_run` (MCP)
-//! and `POST /runs {task, trace, used, goal?, outcome?, advice?}` keep:
+//! and `POST /runs {task, trace, used, outcome?, advice?}` keep:
 //!
 //! - what the run used: an entry in the answer log ([`crate::qa_log`]) naming the facts it read, checked
 //!   against what the caller may read; its id is the run's id;
@@ -13,7 +13,7 @@
 //! its trace couldn't be kept to itself.
 //!
 //! **Many at once.** Loading runs whose outcomes are already known (historical or practice runs, for advice to
-//! learn from) is a batch: `POST /runs {runs: [{task, trace, used?, goal?, outcome?, advice?, reward?, reason?},
+//! learn from) is a batch: `POST /runs {runs: [{task, trace, used?, outcome?, advice?, reward?, reason?},
 //! ...]}` ([`record_many`]), or `memstore runs load` from a JSON-lines file of the same items. Every run is checked
 //! as one alone would be, all before anything is written, and one refused refuses the batch, named by its index
 //! (`runs[3]: ...`). Then all the traces go in one commit, and all the log entries, with the rewards given
@@ -351,7 +351,8 @@ impl Recorder<'_> {
         } else {
             None
         };
-        let entry = json!({"question": task, "cited": args["used"], "goal": args["goal"], "answer": outcome});
+        // A `goal`, from before goals were retired, is accepted and no longer kept.
+        let entry = json!({"question": task, "cited": args["used"], "answer": outcome});
         let used: Vec<&str> = args["used"]
             .as_array()
             .into_iter()

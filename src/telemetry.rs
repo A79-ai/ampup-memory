@@ -292,7 +292,7 @@ impl BuiltinSchema {
     }
 }
 
-/// An episode's type (`episode_types`); `engine` for goals and what is compiled for them
+/// An episode's type (`episode_types`); `engine` for the engine's own documents (compiled skills, learned advice, old goals)
 /// (`episode_types::ENGINE_SOURCES`); `untyped` when no type claims the source (written before types,
 /// or into the catalog by hand). Variants carry no doc comment: with one, the schema can't close the
 /// map keys to this set.
@@ -326,7 +326,7 @@ impl EpisodeKind {
 
 /// Where an episode came from, by the longest known prefix of its source ([`Connector::PREFIXES`]);
 /// anything else is `other`. `agent_memory` is an agent's note (`/remember`, MCP `remember_memory`),
-/// `engine` a goal or what is compiled for it. No doc comments on variants, as for [`EpisodeKind`].
+/// `engine` one of the engine's own documents. No doc comments on variants, as for [`EpisodeKind`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]

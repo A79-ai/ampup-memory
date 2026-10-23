@@ -238,7 +238,7 @@ async fn a_repos_instructions_and_a_persons_own_memory_are_recalled_from_the_fir
     // Acme is goal-only: what it remembers otherwise isn't extracted. Its starter memory is.
     let out = run(&alice, &["doctor"], String::new()).await;
     assert!(
-        out.contains("extraction on for goals that extract only"),
+        out.contains("extraction on for what the schema reads only"),
         "{out}"
     );
     let out = start(&alice, &alices).await;

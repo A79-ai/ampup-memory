@@ -273,7 +273,7 @@ pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn 
 /// Object-store requests in flight at once in this process, every catalog and table together:
 /// `MEMSTORE_STORAGE_REQUESTS` (default 64). opendal sends every request through one HTTP client whose pool
 /// keeps every connection it opens for 90 s, and opens a new one whenever a request finds none idle, so
-/// uncapped the connections grow with the most requests ever in flight. A goal build scanning many tables and
+/// uncapped the connections grow with the most requests ever in flight. A memory build scanning many tables and
 /// reading episode bodies held about 1,900 per process, and took down the port forwarder in front of its object
 /// store (Docker Desktop's). The cap bounds them only roughly: a request that finds its connection still on its
 /// way back to the pool opens another. On a 2,000-episode load and a full scan of it, 64 held 65–80

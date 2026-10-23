@@ -129,9 +129,6 @@ enum Cmd {
     /// The deployment agent: a process apart from the engine that applies the control plane's signed
     /// desired state (image, flags) to the engine's workload and runs its allowlisted actions
     Agent(Box<AgentArgs>),
-    /// Goals: what a scope's memory is for (a schema slice, sources, budget, lookups), kept in versions
-    #[command(subcommand)]
-    Goal(GoalCmd),
     /// Run a typed query (JSON, or @file)
     Query {
         scope: String,
@@ -294,15 +291,12 @@ enum Cmd {
     /// first, as JSON lines
     QaLog {
         scope: String,
-        /// Only answers logged for this goal
-        #[arg(long)]
-        goal: Option<String>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
     },
     /// Take back facts, for every reader: one by id, or every commit an extractor made so far (an actor prefix
-    /// from the ledger, such as extract:<model>@g1/goal:<id>@v2). A withdrawn extractor's episodes are read
+    /// from the ledger, such as extract:<model>@g1/schema:<name>@v2). A withdrawn extractor's episodes are read
     /// again by the next extraction, and summaries citing its facts are redone by the next aggregation
     RetractFacts {
         scope: String,
@@ -613,86 +607,6 @@ enum RunsCmd {
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
-    },
-}
-
-#[derive(Clone, Subcommand)]
-enum GoalCmd {
-    /// Check a goal file without a catalog: against a schema (a built-in name or a JSON file), or an
-    /// untyped scope; prints what its slice adds and the schema its writer would extract with
-    Check {
-        file: String,
-        #[arg(long)]
-        schema: Option<String>,
-    },
-    /// Write a goal (a JSON file) as the next version of goals/<id>: new, changed, or approved
-    Set {
-        scope: String,
-        file: String,
-        #[arg(long, default_value = memstore::MAIN)]
-        branch: String,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// The active goals (with --all, every goal), newest version of each
-    List {
-        scope: String,
-        #[arg(long, default_value = memstore::MAIN)]
-        branch: String,
-        #[arg(long)]
-        all: bool,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// One goal's newest version (with --history, every version, newest first)
-    Get {
-        scope: String,
-        id: String,
-        #[arg(long, default_value = memstore::MAIN)]
-        branch: String,
-        #[arg(long)]
-        history: bool,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// Read the history a goal's sources name with what its current version offers: episodes no version read
-    /// are read whole, those an earlier version read are asked only what was added since. Newest first,
-    /// resumable; a second run reads nothing. Only a goal that extracts ("extract": true). Uses MEMSTORE_EXTRACT;
-    /// MEMSTORE_EXTRACT_PRICE=<$/M in>,<$/M out> turns tokens into dollars
-    Backfill {
-        scope: String,
-        id: String,
-        /// Count the episodes and estimate tokens and dollars; read nothing
-        #[arg(long)]
-        dry_run: bool,
-        /// At most this many episodes this run
-        #[arg(long, default_value_t = 1000)]
-        max_episodes: usize,
-        /// Stop once this many dollars are spent (needs MEMSTORE_EXTRACT_PRICE)
-        #[arg(long)]
-        max_usd: Option<f64>,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// How a goal is doing: episodes its sources hold and how many it has read, failures, facts by version,
-    /// summaries and their lag, and answers logged for it (JSON)
-    Stats {
-        scope: String,
-        id: String,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// Close a goal: a new version with status closed, which nothing serves
-    Close {
-        scope: String,
-        id: String,
-        #[arg(long, default_value = memstore::MAIN)]
-        branch: String,
     },
 }
 
@@ -1055,8 +969,8 @@ async fn runs(store: &Store, cmd: RunsCmd) -> Result<()> {
     Ok(())
 }
 
-async fn qa_log(store: &Store, scope: &str, goal: Option<&str>) -> Result<()> {
-    for l in memstore::qa_log::list(store, &Scope::parse(scope)?, goal).await? {
+async fn qa_log(store: &Store, scope: &str) -> Result<()> {
+    for l in memstore::qa_log::list(store, &Scope::parse(scope)?, None).await? {
         println!("{}", serde_json::to_string(&l)?);
     }
     Ok(())
@@ -1073,13 +987,6 @@ fn extract_price() -> Result<Option<(f64, f64)>> {
         }
         _ => Ok(None),
     }
-}
-
-/// `memstore goal stats`.
-async fn goal_stats(store: &Store, scope: &str, id: &str) -> Result<()> {
-    let s = memstore::goal_stats::stats(store, &Scope::parse(scope)?, id, extract_price()?).await?;
-    println!("{}", serde_json::to_string_pretty(&s)?);
-    Ok(())
 }
 
 /// `memstore retract-facts`: as the catalog's owner.
@@ -1168,12 +1075,12 @@ async fn extract(
     let on_main = branch == memstore::MAIN;
     // Goal-blind extraction reads main only (it reconciles with main's facts): on a branch, goals alone.
     if !(on_main && memstore::extract::goal_blind_in(store, &scope).await)
-        && memstore::extract::goals::extracting_on(store, &scope, branch)
+        && memstore::extract::goals::contract_on(store, &scope, branch)
             .await?
-            .is_empty()
+            .is_none()
     {
         eprintln!(
-            "{scope} has no active goal on {branch} that extracts (\"extract\": true) and its schema has no `extract` section, so nothing but its starter documents is extracted{}",
+            "{scope}'s schema on {branch} has no `extract` section, so nothing but its starter documents is extracted{}",
             if on_main {
                 " (an org's admins' set_settings {extract: true}, or MEMSTORE_EXTRACT_GOAL_BLIND=1, extracts without one)"
             } else {
@@ -1222,8 +1129,7 @@ fn principal(user: &str) -> Principal {
 fn builds(cmd: &Cmd) -> bool {
     matches!(
         cmd,
-        Cmd::Goal(GoalCmd::Backfill { .. })
-            | Cmd::Backfill { .. }
+        Cmd::Backfill { .. }
             | Cmd::Compile { .. }
             | Cmd::Extract { .. }
             | Cmd::Advice { .. }
@@ -1298,20 +1204,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             );
             return Ok(());
         }
-        Cmd::Goal(
-            g @ (GoalCmd::Set {
-                local: Some(dir), ..
-            }
-            | GoalCmd::List {
-                local: Some(dir), ..
-            }
-            | GoalCmd::Get {
-                local: Some(dir), ..
-            }),
-        ) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return goal(&store, g.clone()).await;
-        }
         Cmd::Schema(SchemaCmd::Get {
             scope,
             branch,
@@ -1338,15 +1230,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             local: Some(dir),
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return goal_backfill(
-                &store,
-                scope,
-                memstore::extract::goals::SCHEMA,
-                *dry_run,
-                *max_episodes,
-                *max_usd,
-            )
-            .await;
+            return backfill(&store, scope, *dry_run, *max_episodes, *max_usd).await;
         }
         Cmd::Compile {
             scope,
@@ -1377,11 +1261,10 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::QaLog {
             scope,
-            goal,
             local: Some(dir),
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return qa_log(&store, scope, goal.as_deref()).await;
+            return qa_log(&store, scope).await;
         }
         Cmd::Brief {
             scope,
@@ -1670,17 +1553,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             );
             return Ok(());
         }
-        Cmd::Goal(GoalCmd::Check { file, schema }) => {
-            return goal_check(file, schema.as_deref());
-        }
-        Cmd::Goal(GoalCmd::Stats {
-            scope,
-            id,
-            local: Some(dir),
-        }) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return goal_stats(&store, scope, id).await;
-        }
         Cmd::RetractFacts {
             scope,
             fact,
@@ -1689,17 +1561,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return retract_facts(&store, scope, fact.as_deref(), extractor.as_deref()).await;
-        }
-        Cmd::Goal(GoalCmd::Backfill {
-            scope,
-            id,
-            dry_run,
-            max_episodes,
-            max_usd,
-            local: Some(dir),
-        }) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return goal_backfill(&store, scope, id, *dry_run, *max_episodes, *max_usd).await;
         }
         Cmd::EpisodeType(e) => return episode_type(e),
         Cmd::Dataset(d) => return dataset(d).await,
@@ -1807,7 +1668,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let v = memstore::brief::brief(&session, &store, &principal(&user), &subject).await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::QaLog { scope, goal, .. } => qa_log(&store, &scope, goal.as_deref()).await?,
+        Cmd::QaLog { scope, .. } => qa_log(&store, &scope).await?,
         Cmd::Runs(r) => runs(&store, r).await?,
         Cmd::Compile {
             scope,
@@ -1822,17 +1683,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             max_episodes,
             max_usd,
             ..
-        } => {
-            goal_backfill(
-                &store,
-                &scope,
-                memstore::extract::goals::SCHEMA,
-                dry_run,
-                max_episodes,
-                max_usd,
-            )
-            .await?
-        }
+        } => backfill(&store, &scope, dry_run, max_episodes, max_usd).await?,
         Cmd::Advice {
             scope,
             acl,
@@ -2012,7 +1863,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             );
         }
         Cmd::Workspace(w) => workspace(&store, w).await?,
-        Cmd::Goal(g) => goal(&store, g).await?,
         Cmd::Eval { dir, scope, warm } => {
             let scope = scope.as_deref().filter(|s| *s != "all");
             if warm {
@@ -2129,58 +1979,11 @@ fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
     Ok(())
 }
 
-/// `goal check`: what a goal's slice adds to `schema`, and the schema its writer would extract with.
-fn goal_check(file: &str, schema: Option<&str>) -> Result<()> {
-    use memstore::query::schema::Schema;
-    let g = memstore::goal::Goal::load(file)?;
-    let base = schema.map(Schema::load).transpose()?;
-    let Some(merged) = g.effective_schema(base.as_ref())? else {
-        println!(
-            "goal {} ({:?}) fits an untyped scope: its slice adds no types",
-            g.id, g.status
-        );
-        return Ok(());
-    };
-    let (types, preds) = match &base {
-        Some(b) => {
-            merged
-                .types
-                .iter()
-                .fold((0, 0), |(t, p), (name, def)| match b.types.get(name) {
-                    None => (t + 1, p),
-                    Some(old) => (
-                        t,
-                        p + def
-                            .predicates
-                            .keys()
-                            .filter(|k| !old.predicates.contains_key(*k))
-                            .count(),
-                    ),
-                })
-        }
-        None => (merged.types.len(), 0),
-    };
-    let metrics = merged.metrics.len() - base.as_ref().map_or(0, |b| b.metrics.len());
-    println!(
-        "goal {} ({:?}) fits {}: adds {types} types, {preds} predicates to existing types, {metrics} metrics, {} guidance lines\n\n{}",
-        g.id,
-        g.status,
-        base.as_ref()
-            .map_or("an untyped scope".to_string(), |b| format!(
-                "schema {} v{}",
-                b.name, b.version
-            )),
-        g.schema.guidance.len(),
-        merged.summary()
-    );
-    Ok(())
-}
-
-/// `memstore goal backfill`: read a goal's history with its current version, within the limits given.
-async fn goal_backfill(
+/// `memstore backfill`: read the history the schema's `extract` section names with the schema as it stands, within
+/// the limits given.
+async fn backfill(
     store: &Store,
     scope: &str,
-    id: &str,
     dry_run: bool,
     max_episodes: usize,
     max_usd: Option<f64>,
@@ -2193,87 +1996,8 @@ async fn goal_backfill(
         max_usd,
         price,
     };
-    let r =
-        memstore::extract::goals::backfill(store, &Scope::parse(scope)?, &ex, id, &opts).await?;
+    let r = memstore::extract::goals::backfill(store, &Scope::parse(scope)?, &ex, &opts).await?;
     println!("{}", serde_json::to_string_pretty(&r)?);
-    Ok(())
-}
-
-async fn goal(store: &Store, g: GoalCmd) -> Result<()> {
-    use memstore::goal;
-    // Reaching the catalog directly is owning it; goals are readable by everyone who reads the scope.
-    let actor = memstore::people::cli::owner().user;
-    let who = Principal::new(&actor, &[]);
-    match g {
-        GoalCmd::Set {
-            scope,
-            file,
-            branch,
-            local: _,
-        } => {
-            let s = goal::set(
-                store,
-                &Scope::parse(&scope)?,
-                &branch,
-                &actor,
-                goal::Goal::load(&file)?,
-            )
-            .await?;
-            println!(
-                "{scope} on {branch}: goal {} v{} ({:?})",
-                s.goal.id, s.version, s.goal.status
-            );
-        }
-        // Each with whether it extracts facts (`extracting`) and, when it doesn't, why.
-        GoalCmd::List {
-            scope, branch, all, ..
-        } => {
-            let session = store.pin(&Scope::parse(&scope)?, &branch).await?;
-            let goals = goal::list(&session, store, &who, all).await?;
-            println!(
-                "{}",
-                pretty(&goals.iter().map(goal::shown).collect::<Vec<_>>())
-            );
-        }
-        GoalCmd::Get {
-            scope,
-            id,
-            branch,
-            history,
-            ..
-        } => {
-            let session = store.pin(&Scope::parse(&scope)?, &branch).await?;
-            if history {
-                let versions = goal::history(&session, store, &who, &id).await?;
-                println!(
-                    "{}",
-                    pretty(&versions.iter().map(goal::shown).collect::<Vec<_>>())
-                );
-            } else {
-                match goal::get(&session, store, &who, &id).await? {
-                    Some(g) => println!("{}", pretty(&goal::shown(&g))),
-                    None => anyhow::bail!("{scope} has no goal {id} on {branch}"),
-                }
-            }
-        }
-        GoalCmd::Check { .. } => unreachable!("handled before the catalog"),
-        GoalCmd::Backfill {
-            scope,
-            id,
-            dry_run,
-            max_episodes,
-            max_usd,
-            ..
-        } => goal_backfill(store, &scope, &id, dry_run, max_episodes, max_usd).await?,
-        GoalCmd::Stats { scope, id, .. } => goal_stats(store, &scope, &id).await?,
-        GoalCmd::Close { scope, id, branch } => {
-            let s = goal::close(store, &Scope::parse(&scope)?, &branch, &actor, &id).await?;
-            println!(
-                "{scope} on {branch}: goal {} closed (v{})",
-                s.goal.id, s.version
-            );
-        }
-    }
     Ok(())
 }
 
@@ -2319,10 +2043,6 @@ async fn index_cmd(
         }
     }
     Ok(())
-}
-
-fn pretty<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
 async fn workspace(store: &Store, w: WorkspaceCmd) -> Result<()> {

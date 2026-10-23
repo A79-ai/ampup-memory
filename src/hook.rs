@@ -737,20 +737,30 @@ async fn report(client: &Client) -> Result<()> {
                 (false, _) => "off (no model: episodes are kept, no facts taken)",
                 (true, true) => "on, for everything remembered",
                 (true, false) =>
-                    "on for goals that extract only: sessions and notes no goal reads aren't (an admin's \
-                     set_settings {extract: true} turns it on)",
+                    "on for what the schema reads only: sessions and notes its `extract` section doesn't name \
+                     aren't (an admin's set_settings {extract: true} turns it on)",
             },
             compiling
         );
-        // A server older than these fields says nothing of them.
-        for g in d["goals"].as_array().into_iter().flatten() {
+        // What the schema's `extract` section reads; a server older than it says nothing of it.
+        if let Some(x) = d.get("schema_extract").filter(|x| x.is_object()) {
+            let prefixes: Vec<&str> = x["sources"]["prefixes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str())
+                .collect();
             println!(
-                "goal {}: {}",
-                g["id"].as_str().unwrap_or("?"),
-                match g["extracting_reason"].as_str() {
-                    None => "extracts facts".to_string(),
-                    Some(why) => format!("extracts no facts ({why})"),
-                }
+                "the schema extracts (version {}): {}{}",
+                x["version"],
+                if prefixes.is_empty() {
+                    "every episode".to_string()
+                } else {
+                    format!("sources {}", prefixes.join(", "))
+                },
+                x["summarises"]
+                    .as_str()
+                    .map_or(String::new(), |t| format!(", summarised per {t}"))
             );
         }
         let r = &d["extraction_refusals"];
@@ -955,7 +965,7 @@ fn starter_files(input: &Value) -> Vec<(bool, String, std::path::PathBuf)> {
 /// Import the session's starter memory ([`starter_files`]), each file that changed since this machine last
 /// imported it, as a new version of its document: the repo's files into the team's memory, the person's memory
 /// files into their own (`?scope=mine`), which only they read. Redacted as everything the hooks send is. The
-/// server extracts these even where nothing else no goal reads is, so the next session recalls them.
+/// server extracts these even where nothing else the schema doesn't read is, so the next session recalls them.
 /// `MEMSTORE_STARTER=off` (or `MEMSTORE_CAPTURE=off`) imports nothing: for a checkout whose instructions
 /// shouldn't reach the team, such as a stranger's repo.
 async fn import_starter(client: &Client, input: &Value) -> Result<()> {

@@ -2,8 +2,7 @@
 //! read into cited facts, summarised per audience (a rep on both calls, a teammate on one, an outsider on none),
 //! read back in a brief, backfilled when the schema's next version adds a predicate (asking only that), rolled back
 //! by withdrawing the extractor, and cited by logged answers only where the caller may read the facts. Emails and
-//! Slack threads in a scope the sales schema types strictly are read the same way. The goal-only surfaces (trying,
-//! listing and progress) still set goals of their own.
+//! Slack threads in a scope the sales schema types strictly are read the same way.
 //!
 //! A real `memstore serve --local` reads and summarises; the model is a fake OpenAI-compatible server that
 //! answers extraction and summary prompts from what they contain, and reports what each reply cost.
@@ -84,7 +83,7 @@ fn answer(prompt: &str) -> Value {
                               "quote": "the budget is 50k for the year", "at": 0}));
         }
     }
-    // An email: a predicate only the email catalog declares, one the goal's slice adds, and one nothing
+    // An email: a predicate only the email catalog declares, one the schema adds, and one nothing
     // declares.
     if prompt.contains("attached the pricing deck") && offered("attachment_sent") {
         let quote = "I attached the pricing deck for review";
@@ -238,21 +237,6 @@ pub(crate) async fn fake_model(model: Arc<Mutex<Model>>) -> u16 {
     port
 }
 
-/// The goal: deals, its facts extracted, scored on pain and competition, summarised as soon as a call comes in.
-fn goal(version_adds_budget: bool) -> memstore::goal::Goal {
-    let mut g = json!({
-        "id": "deals", "statement": "Know where every deal stands.", "status": "active", "extract": true,
-        "sources": {"prefixes": ["ampup:meeting:"]},
-        "aggregates": {"subject": "deal", "every": 1,
-                       "elements": {"pain": ["pain"], "competition": ["competitor"]}},
-    });
-    if version_adds_budget {
-        g["schema"] = json!({"types": {"deal": {"predicates": {
-            "budget_note": {"type": "string", "description": "the budget as stated"}}}}});
-    }
-    memstore::goal::Goal::parse(&g.to_string()).unwrap()
-}
-
 /// The scope's schema for the calls: deals and the calls about them, read from recorded AmpUp meetings, scored on
 /// pain and competition, summarised as soon as a call comes in; `budget` adds `deal.budget_note`.
 fn deals_schema(budget: bool) -> memstore::query::schema::Schema {
@@ -285,28 +269,13 @@ fn sales_extracting(prefix: &str) -> memstore::query::schema::Schema {
 /// Two calls about deal D1, under [`deals_schema`]: A is the team's (the local caller's group) and the rep's; B is
 /// the rep's alone.
 async fn fill(dir: &std::path::Path) {
-    fill_calls(dir, false).await
-}
-
-/// The same two calls under the `deals` goal instead, for the goal-only tests.
-async fn fill_goal(dir: &std::path::Path) {
-    fill_calls(dir, true).await
-}
-
-async fn fill_calls(dir: &std::path::Path, with_goal: bool) {
     let store = crate::local_store(dir).await;
     let scope = Scope::Org;
     store.ensure_scope(&scope).await.unwrap();
-    if with_goal {
-        memstore::goal::set(&store, &scope, MAIN, "admin", goal(false))
-            .await
-            .unwrap();
-    } else {
-        store
-            .set_schema(&scope, MAIN, "admin", &deals_schema(false), false)
-            .await
-            .unwrap();
-    }
+    store
+        .set_schema(&scope, MAIN, "admin", &deals_schema(false), false)
+        .await
+        .unwrap();
     let call = |id: &str, said: &str, acl: &[&str]| {
         let body = json!({"meeting": format!("meeting:{id}"),
                           "participants": [{"id": format!("rep:{REP}"), "name": "Rep"}],
@@ -870,93 +839,6 @@ async fn a_reader_on_calls_reached_two_ways_gets_a_summary_over_both_after_askin
     }
     let forgotten = brief(dir.path(), model_port, amy);
     assert_eq!(note_of(&forgotten, "pain"), "call A only", "{forgotten}");
-}
-
-/// A goal tried on episodes before it is set: read with what it would offer, nothing committed, and only
-/// episodes the caller may read.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_goal_is_tried_on_episodes_the_caller_reads_and_nothing_is_kept() {
-    let model = Arc::new(Mutex::new(Model::default()));
-    let model_port = fake_model(model.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
-    fill(dir.path()).await;
-    let b_id = {
-        let store = crate::local_store(dir.path()).await;
-        let eps = store
-            .newest_where(&Scope::Org, 10, &|e| e.source == "ampup:meeting:B")
-            .await
-            .unwrap();
-        eps[0].episode_id.clone()
-    };
-    let port = free_port();
-    let server = serve(dir.path(), port, model_port).await;
-    let tried = json!({
-        "id": "tried", "statement": "Know what each deal's calls say about budget.", "status": "proposed",
-        "extract": true, "sources": {"prefixes": ["ampup:meeting:"]},
-        "schema": {"types": {"deal": {"predicates": {
-            "budget_note": {"type": "string", "description": "the budget as stated"}}}}},
-    });
-    let post = |body: Value| {
-        let url = format!("http://127.0.0.1:{port}/goals/try");
-        async move {
-            let r = reqwest::Client::new()
-                .post(url)
-                .body(body.to_string())
-                .send()
-                .await
-                .unwrap();
-            (r.status().as_u16(), r.json::<Value>().await.unwrap())
-        }
-    };
-
-    // The newest the goal reads that the local caller may: call A (B is the rep's alone).
-    let (status, v) = post(json!({"goal": tried, "sample": 5})).await;
-    assert_eq!(status, 200, "{v}");
-    let eps = v["episodes"].as_array().unwrap();
-    assert_eq!(eps.len(), 1, "{v}");
-    assert_eq!(eps[0]["source"], "ampup:meeting:A", "{v}");
-    assert!(
-        eps[0]["facts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["predicate"] == "pain"),
-        "{v}"
-    );
-    assert_eq!(eps[0]["tokens"]["in"], 1000, "{v}");
-    assert!(
-        eps[0]["text"].as_str().unwrap().contains("call scoring"),
-        "{v}"
-    );
-
-    // An episode the caller may not read is not one it can try a goal on; nor are six at once.
-    let (status, v) = post(json!({"goal": tried, "episode_ids": [b_id]})).await;
-    assert_eq!(status, 404, "{v}");
-    let six: Vec<String> = (0..6).map(|i| i.to_string()).collect();
-    let (status, _) = post(json!({"goal": tried, "episode_ids": six})).await;
-    assert_eq!(status, 400);
-    // A goal memstore wouldn't set is refused before any model call.
-    let (status, v) = post(json!({"goal": {"id": "9bad", "statement": "x"}})).await;
-    assert_eq!(status, 400, "{v}");
-
-    // Nothing was kept: no read of the goal recorded, and the goal itself is not set.
-    drop(server);
-    let store = crate::local_store(dir.path()).await;
-    let read = store
-        .extracted_on(&Scope::Org, MAIN, &memstore::extract::goals::key("tried"))
-        .await
-        .unwrap();
-    assert!(read.is_empty(), "{read:?}");
-    let session = store.pin(&Scope::Org, MAIN).await.unwrap();
-    let goals = memstore::goal::list(
-        &session,
-        &store,
-        &memstore::Principal::new("admin", &[]),
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(goals.iter().all(|g| g.goal.id != "tried"));
 }
 
 /// The values of `entity`'s `predicate` the local caller reads, on main.
@@ -1577,159 +1459,4 @@ async fn a_forward_adds_its_evidence_to_the_commitment_it_repeats() {
     );
     assert!(refusals["last_refused"].is_null(), "{doctor}");
     drop(server);
-}
-
-/// A goal set active without `"extract": true` extracts nothing (extraction is opt-in per goal): `GET /goals`,
-/// `memstore goal list` and `get`, and `/doctor` say so, with why, rather than leaving it to be noticed.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_active_goal_that_doesnt_extract_says_so_where_goals_are_listed() {
-    let model = Arc::new(Mutex::new(Model::default()));
-    let model_port = fake_model(model.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let store = crate::local_store(dir.path()).await;
-        store.ensure_scope(&Scope::Org).await.unwrap();
-        let mut quiet = goal(false);
-        quiet.extract = None;
-        let mut loud = goal(false);
-        loud.id = "loud".into();
-        for g in [quiet, loud] {
-            memstore::goal::set(&store, &Scope::Org, MAIN, "admin", g)
-                .await
-                .unwrap();
-        }
-    }
-    let says = |v: &Value, id: &str| -> Value {
-        v.as_array()
-            .unwrap_or_else(|| panic!("no list: {v}"))
-            .iter()
-            .find(|g| g["id"] == id)
-            .unwrap_or_else(|| panic!("no goal {id}: {v}"))
-            .clone()
-    };
-    let check = |v: &Value| {
-        let deals = says(v, "deals");
-        assert_eq!(deals["extracting"], false, "{deals}");
-        assert!(
-            deals["extracting_reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("extract not set")),
-            "{deals}"
-        );
-        assert_eq!(says(v, "loud")["extracting"], true, "{v}");
-    };
-    let port = free_port();
-    let server = serve(dir.path(), port, model_port).await;
-    check(&get(port, "/goals").await["goals"]);
-    check(&get(port, "/doctor").await["goals"]);
-    drop(server);
-
-    let (ok, text) = cli(dir.path(), model_port, &["goal", "list", "org"]);
-    assert!(ok, "{text}");
-    let start = text.find('[').unwrap_or_else(|| panic!("{text}"));
-    check(&serde_json::from_str(&text[start..=text.rfind(']').unwrap()]).unwrap());
-    let (ok, text) = cli(dir.path(), model_port, &["goal", "get", "org", "deals"]);
-    assert!(ok, "{text}");
-    assert_eq!(json_of(&text)["extracting"], false, "{text}");
-}
-
-/// How far a goal's extraction has got: of the episodes it reads, how many it has read and how many wait.
-/// `GET /goals?progress=1` says so for each goal that extracts, and for no other.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_goal_says_how_far_its_extraction_has_got() {
-    let model = Arc::new(Mutex::new(Model::default()));
-    let model_port = fake_model(model.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
-    fill_goal(dir.path()).await;
-    let progress = |dir: std::path::PathBuf| async move {
-        let store = crate::local_store(&dir).await;
-        let g = memstore::extract::goals::extracting(&store, &Scope::Org)
-            .await
-            .unwrap()
-            .remove(0);
-        memstore::extract::goals::progress(&store, &Scope::Org, &g)
-            .await
-            .unwrap()
-    };
-    // Both calls are the goal's sources, and nothing has read them yet.
-    assert_eq!(progress(dir.path().to_path_buf()).await, (0, 2));
-    {
-        let store = crate::local_store(dir.path()).await;
-        let mut quiet = goal(false);
-        quiet.id = "quiet".into();
-        quiet.extract = None;
-        memstore::goal::set(&store, &Scope::Org, MAIN, "admin", quiet)
-            .await
-            .unwrap();
-    }
-
-    read_and_summarise(dir.path(), model_port).await;
-    assert_eq!(progress(dir.path().to_path_buf()).await, (2, 0));
-
-    let port = free_port();
-    let _server = serve(dir.path(), port, model_port).await;
-    let goals = get(port, "/goals?status=all&progress=1").await["goals"].clone();
-    let of = |id: &str| {
-        goals
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|g| g["id"] == id)
-            .unwrap_or_else(|| panic!("no goal {id}: {goals}"))
-            .clone()
-    };
-    assert_eq!(
-        of("deals")["progress"],
-        json!({"read": 2, "pending": 0}),
-        "{goals}"
-    );
-    assert!(of("quiet").get("progress").is_none(), "{goals}");
-    // Without asking, no goal says it: the list stays as cheap as it was.
-    let plain = get(port, "/goals").await;
-    assert!(plain["goals"][0].get("progress").is_none(), "{plain}");
-    assert!(
-        plain.get("base_schema").is_none() && plain.get("episode_types").is_none(),
-        "{plain}"
-    );
-
-    // `schema=1`: what the slices are laid over. No schema is stored, so each episode type's catalog is
-    // what a goal adds to; a meeting's (what `deals` reads) offers its own types.
-    let with = get(port, "/goals?schema=1").await;
-    assert_eq!(with["base_schema"], Value::Null, "{with}");
-    let types = with["episode_types"].as_array().unwrap();
-    let meeting = types
-        .iter()
-        .find(|t| {
-            t["source_prefixes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| "ampup:meeting:x".starts_with(p.as_str().unwrap()))
-        })
-        .unwrap_or_else(|| panic!("no type reads ampup:meeting: {with}"));
-    assert!(
-        meeting["catalog"]["types"]
-            .as_object()
-            .is_some_and(|t| !t.is_empty()),
-        "{meeting}"
-    );
-    drop(_server);
-
-    // With a schema stored, it is the base.
-    {
-        let store = crate::local_store(dir.path()).await;
-        let sales = memstore::query::schema::Schema::parse(
-            memstore::query::schema::builtin("sales").unwrap(),
-        )
-        .unwrap();
-        store
-            .set_schema(&Scope::Org, MAIN, "admin", &sales, false)
-            .await
-            .unwrap();
-    }
-    let port = free_port();
-    let _server = serve(dir.path(), port, model_port).await;
-    let with = get(port, "/goals?schema=1").await;
-    assert_eq!(with["base_schema"]["name"], "sales", "{with}");
-    assert!(with["base_schema"]["types"]["deal"].is_object(), "{with}");
 }

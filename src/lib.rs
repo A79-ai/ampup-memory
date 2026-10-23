@@ -27,7 +27,6 @@ pub mod cosign;
 pub mod deployment;
 pub mod extract;
 pub mod feedback;
-pub mod goal_stats;
 pub mod harness;
 pub mod hook;
 pub mod hook_install;

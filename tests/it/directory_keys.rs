@@ -376,7 +376,6 @@ async fn a_directory_key_manages_its_orgs_members_and_nothing_else() {
         ("/mcp", vec![], &mcp_search),
         ("/me", vec![], &json!({})),
         ("/browse", vec![], &json!({})),
-        ("/goals", vec![], &json!({})),
     ] {
         let (status, v) = post(&format!("{s}{route}"), &scim, &sel, body).await;
         assert_eq!(status, 403, "{route} {sel:?}: {v}");

@@ -39,7 +39,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::extract::Extractor;
-use crate::goal::{Aggregates, Stored};
+use crate::extract::goals::{Contract, SCHEMA};
+use crate::query::schema::Aggregates;
 use crate::query::schema::Card;
 use crate::{
     AGG_REQUESTS, AGGREGATES, EPISODES, FACTS, Fact, Ledger, MAIN, OnConflict, Principal, Scope,
@@ -636,7 +637,7 @@ fn fact_line(f: &Fact, eps: &HashMap<&str, &Ep>, flag: Option<&String>) -> Strin
 #[allow(clippy::too_many_arguments)]
 async fn summarise(
     ex: &Extractor,
-    g: &Stored,
+    g: &Contract,
     a: &Aggregates,
     subject: &str,
     audience: &str,
@@ -645,21 +646,16 @@ async fn summarise(
     flagged: &BTreeMap<String, String>,
     now: i64,
 ) -> Result<Vec<Row>> {
-    // The schema's contract (its `extract` section) is named by its version, as a goal is by its own.
-    let by = if g.goal.id == crate::extract::goals::SCHEMA {
-        "schema".to_string()
-    } else {
-        format!("goal:{}", g.goal.id)
-    };
+    // Named by the version of the schema whose `extract` section it summarises.
     let aggregator = format!(
-        "aggregate:{}@{PROMPT_VERSION}/{by}@v{}",
+        "aggregate:{}@{PROMPT_VERSION}/schema@v{}",
         ex.model(),
         g.version
     );
     let episodes: Vec<String> = eps.iter().map(|e| e.id.clone()).collect();
     let row =
         |kind: &str, key: String, value: String, note: Option<String>, cites: Vec<String>| Row {
-            goal: g.goal.id.clone(),
+            goal: SCHEMA.to_string(),
             subject: subject.to_string(),
             kind: kind.into(),
             key,
@@ -714,7 +710,7 @@ async fn summarise(
          Cite only fact ids from the list. Reply with JSON only: {{\"items\": [{{\"items\": [\"<item id>\"], \
          \"status\": \"...\", \"note\": \"...\", \"cites\": []}}], \"elements\": [{{\"element\": \"...\", \"status\": \
          \"...\", \"note\": \"...\", \"cites\": []}}]}}",
-        statement = g.goal.statement,
+        statement = g.statement,
         today = day(now),
         facts = lines.join("\n"),
         items = serde_json::to_string(&a.items)?,
@@ -839,10 +835,10 @@ pub async fn run(
     only: Option<&str>,
     mut report: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
-    let goals: Vec<Stored> = crate::extract::goals::extracting(store, scope)
+    let goals: Vec<Contract> = crate::extract::goals::contract(store, scope)
         .await?
         .into_iter()
-        .filter(|g| g.goal.aggregates.is_some())
+        .filter(|g| g.aggregates.is_some())
         .collect();
     let mut done = Run::default();
     if goals.is_empty() {
@@ -861,8 +857,8 @@ pub async fn run(
     let now = now_micros();
     let fact_ids: HashSet<&str> = view.facts.iter().map(|f| f.fact_id.as_str()).collect();
     for g in &goals {
-        let a = g.goal.aggregates.as_ref().expect("filtered");
-        // The goal's episodes, by the subjects they are about.
+        let a = g.aggregates.as_ref().expect("filtered");
+        // The episodes it reads, by the subjects they are about.
         let mut about: BTreeMap<String, Vec<&Ep>> = BTreeMap::new();
         for e in &view.episodes {
             let as_episode = crate::Episode {
@@ -871,7 +867,7 @@ pub async fn run(
                 about: e.about.clone(),
                 ..crate::Episode::new(&e.source, b"", &[])
             };
-            if !g.goal.sources.matches(&as_episode) {
+            if !g.sources.matches(&as_episode) {
                 continue;
             }
             for s in &e.about {
@@ -885,7 +881,7 @@ pub async fn run(
         for (subject, eps) in about {
             // Each ACL entry's audience, and each audience a reader asked for (over all it may read).
             let mut auds = audiences(&eps);
-            if let Some(asked) = requests.get(&(g.goal.id.clone(), subject.clone())) {
+            if let Some(asked) = requests.get(&(SCHEMA.to_string(), subject.clone())) {
                 let mut seen: HashSet<Vec<String>> = auds
                     .iter()
                     .map(|(_, e)| e.iter().map(|x| x.id.clone()).collect())
@@ -903,7 +899,7 @@ pub async fn run(
                 }
             }
             for (audience, eps) in auds {
-                let prev = runs.get(&(g.goal.id.clone(), subject.clone(), audience.clone()));
+                let prev = runs.get(&(SCHEMA.to_string(), subject.clone(), audience.clone()));
                 let had: HashSet<&str> = prev
                     .map(|(_, r)| {
                         r.first()
@@ -952,7 +948,7 @@ pub async fn run(
                 match summarise(ex, g, a, &subject, &audience, &eps, &facts, &flagged, now).await {
                     Ok(rows) => {
                         if let Some(rep) = report.as_deref_mut() {
-                            rep.push(json!({"goal": g.goal.id, "subject": subject,
+                            rep.push(json!({"schema": g.version, "subject": subject,
                                             "audience": audience, "episodes": eps.len(),
                                             "facts": facts.len(), "rows": rows}));
                         } else if !rows.is_empty() {
@@ -964,8 +960,8 @@ pub async fn run(
                     }
                     Err(e) => {
                         eprintln!(
-                            "aggregate {subject} for {audience}, goal {}: {e:#}",
-                            g.goal.id
+                            "aggregate {subject} for {audience}, schema v{}: {e:#}",
+                            g.version
                         );
                         done.failed += 1;
                     }

@@ -647,7 +647,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_procedures: Option<bool>,
     /// Whether the engine reads every episode of the scope no goal extracts for facts, goal-blind
-    /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no goal
+    /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no schema naming it
     /// set up. A model call per episode, so an admin opts in; `MEMSTORE_EXTRACT_GOAL_BLIND=1` turns it on
     /// everywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,7 +657,7 @@ pub struct Settings {
     /// Empty: back to the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract_model: Option<String>,
-    /// The model goals' skill libraries are compiled with, on the compile backend (`MEMSTORE_COMPILE_MODEL`).
+    /// The model skill libraries are compiled with, on the compile backend (`MEMSTORE_COMPILE_MODEL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_model: Option<String>,
     /// The model each skill's AIP graph is compiled with, on the compile backend (`MEMSTORE_AIP_MODEL`).
@@ -1460,7 +1460,7 @@ impl Directory {
     }
 
     /// Whether the engine extracts `scope`'s starter documents (`crate::extract::STARTER`) where it extracts
-    /// nothing else no goal reads: unless its admins turned extraction off in so many words
+    /// nothing else the schema doesn't read: unless its admins turned extraction off in so many words
     /// (`set_settings {extract: false}`).
     pub fn extracts_starter(&self, scope: &crate::Scope) -> bool {
         self.setting(scope, |s| s.extract, true)

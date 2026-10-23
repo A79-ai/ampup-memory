@@ -181,7 +181,7 @@ async fn a_teams_sessions_become_facts_where_its_admin_turned_extraction_on() {
     // Off by default: alice's and bob's sessions are remembered, and nothing reads them for facts.
     let out = run(&alice, &["doctor"], String::new()).await;
     assert!(
-        out.contains("extraction on for goals that extract only"),
+        out.contains("extraction on for what the schema reads only"),
         "{out}"
     );
     end_session(&alice, dir.path(), ACME_SAYS).await;
@@ -223,7 +223,7 @@ async fn a_teams_sessions_become_facts_where_its_admin_turned_extraction_on() {
     assert!(!beta.to_string().contains("Omar"), "{beta}");
     let out = run(&bob, &["doctor"], String::new()).await;
     assert!(
-        out.contains("extraction on for goals that extract only"),
+        out.contains("extraction on for what the schema reads only"),
         "{out}"
     );
     // Until beta's admin turns it on too: the session was kept all along.

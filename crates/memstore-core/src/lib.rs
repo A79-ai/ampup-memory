@@ -6,7 +6,6 @@
 pub mod audit;
 pub mod auth;
 pub mod episode_types;
-pub mod goal;
 pub mod metrics;
 pub mod offboard;
 pub mod people;
@@ -74,7 +73,7 @@ pub const EXTRACTIONS: &str = "extractions";
 /// its delete. A retracted episode is gone for every reader, on every branch and at every time, with the
 /// facts that cite it. The rows stay until a purge rewrites the tables.
 const RETRACTIONS: &str = "episode_retractions";
-/// What a goal's summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
+/// What the summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 pub const AGGREGATES: &str = "aggregates";
 pub const AGG_REQUESTS: &str = "aggregate_requests";
@@ -1956,7 +1955,7 @@ impl Store {
 
     /// Check facts against the branch's schema and fill their typed columns; unchanged when the
     /// scope has no schema. `adds`, when given, is what an extraction offered beyond the scope's schema (an
-    /// episode type's catalog, a goal's slice): laid over the branch's schema as it is now, additively, so the
+    /// episode type's catalog): laid over the branch's schema as it is now, additively, so the
     /// stored schema keeps the last word: an addition can't change or retype what it declares.
     async fn typed(
         &self,
@@ -2116,8 +2115,8 @@ impl Store {
             .await
     }
 
-    /// `adds`: what the extraction offered beyond the scope's schema (an episode type's catalog, a goal's
-    /// slice). The commit checks the facts against the scope's schema as it is now with that laid over it
+    /// `adds`: what the extraction offered beyond the scope's schema (an episode type's catalog).
+    /// The commit checks the facts against the scope's schema as it is now with that laid over it
     /// additively, as the read checked them, so a fact the read kept on a catalog predicate isn't refused here;
     /// the scope's schema still has the last word. None: the scope's schema alone.
     pub async fn commit_extracted(
@@ -2133,7 +2132,7 @@ impl Store {
             .await
     }
 
-    /// [`Store::commit_extracted`] on `branch`: a goal set on a workspace branch has its facts there.
+    /// [`Store::commit_extracted`] on `branch`: a schema set on a workspace branch has its facts there.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_extracted_on(
         &self,
@@ -2258,7 +2257,7 @@ impl Store {
     }
 
     /// The newest `limit` episodes on main that `keep` takes, with their bodies, whether or not anything has
-    /// read them: what a goal is tried on.
+    /// read them.
     pub async fn newest_where(
         &self,
         scope: &Scope,
@@ -4864,7 +4863,7 @@ impl Store {
     }
 
     /// Retract one fact by id, or withdraw every commit an extractor (an actor prefix such as
-    /// `extract:anthropic/claude-sonnet-5.5@g1/goal:deal_qualification@v2`) has made so far, on main and so
+    /// `extract:anthropic/claude-sonnet-5.5@g1/schema:sales@v2`) has made so far, on main and so
     /// for every reader. A withdrawn extractor's facts and its records of what it read go with its commits, so
     /// the episodes are read again by the next extraction; its summaries go too. Returns how many facts no
     /// reader sees any more.
@@ -5632,7 +5631,7 @@ fn retractions_schema() -> Result<Schema> {
     schema(&[
         ("commit_id", true, PrimitiveType::String),
         // Exactly one of these per row: an episode (by id or source), a fact, or every commit an extractor
-        // (an actor prefix: `extract:<model>@g1/goal:<id>@v2`) made before the row was recorded.
+        // (an actor prefix: `extract:<model>@g1/schema:<name>@v2`) made before the row was recorded.
         ("episode_id", false, PrimitiveType::String),
         ("source", false, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
@@ -5714,7 +5713,7 @@ fn extractions_schema() -> Result<Schema> {
         ("extractor", true, PrimitiveType::String),
         ("facts", true, PrimitiveType::Long),
         ("recorded_at", true, PrimitiveType::Timestamptz),
-        // What the read cost, as the model's API counted it (goal reads since costs were kept).
+        // What the read cost, as the model's API counted it (reads since costs were kept).
         ("input_tokens", false, PrimitiveType::Long),
         ("output_tokens", false, PrimitiveType::Long),
     ])

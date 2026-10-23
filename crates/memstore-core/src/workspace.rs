@@ -200,7 +200,7 @@ pub async fn gc(store: &Store, actor: &Actor) -> Result<Vec<String>> {
 pub async fn branch(store: &Store, actor: &str, ws: &str, name: &str) -> Result<()> {
     get(store, ws).await?;
     // Every scope of the workspace, not only its org scope: a corpus loaded into a team scope
-    // (`team:<ws>/<team>`) takes an arm's goal and writes on the same branch, and a snapshot of the
+    // (`team:<ws>/<team>`) takes an arm's schema and writes on the same branch, and a snapshot of the
     // branch covers them all.
     for scope in scopes(store, ws).await? {
         store.create_branch(&scope, name, actor).await?;

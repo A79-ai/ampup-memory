@@ -576,14 +576,14 @@ pub async fn serve_with(
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
     // the facts table directly, keyword only, rather than the port staying closed.
-    // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what an active goal that
-    // extracts (`extract: true`) reads turns into the goal's facts within a few seconds, read by the model once per
-    // episode; the rest too, goal-blind, with `MEMSTORE_EXTRACT_GOAL_BLIND=1`.
+    // Engine extraction (`MEMSTORE_EXTRACT`, by default Claude Haiku 5.5 on OpenRouter): what a scope schema's
+    // `extract` section names turns into facts within a few seconds, read by the model once per episode; the rest
+    // too, goal-blind, where that is on.
     let extractor = crate::extract::Extractor::from_env()?;
     if extractor.is_none() {
         let off = std::env::var("MEMSTORE_EXTRACT").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
         eprintln!(
-            "{}: goals' facts aren't extracted",
+            "{}: nothing is extracted",
             if off {
                 "extraction is off (MEMSTORE_EXTRACT=off)"
             } else {
@@ -598,7 +598,7 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!(
-            "extracting facts with {}{} for active goals that extract{}",
+            "extracting facts with {}{} where a scope's schema extracts{}",
             ex.id(),
             if ex.batched() {
                 " through OpenRouter's Batch API"
@@ -2506,11 +2506,11 @@ const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
 /// refused, not just the tool it names today.
 const RESERVED_SOURCES: [&str; 4] = ["mcp:", "goal:", "compile:", "advice:"];
 
-/// Document keys the server writes itself: goals ([`crate::goal::PREFIX`]), compiled skills and their AIP graphs
+/// Document keys the server writes itself: goals (`goals/`, from before they were retired), compiled skills and their AIP graphs
 /// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]), and learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own.
 const RESERVED_DOCUMENTS: [&str; 4] = [
-    crate::goal::PREFIX,
+    "goals/",
     crate::compile::SKILLS,
     crate::compile::AIP,
     crate::advice::PREFIX,
@@ -3120,21 +3120,6 @@ async fn handle(
             json!({"error": "POST {source_prefix | source | episode_id} to /retract"}),
         ));
     }
-    let goals_try = !internal && path == "/goals/try";
-    if goals_try && req.method() != hyper::Method::POST {
-        return Ok(reply(
-            StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {goal, episode_ids?, sample?} to /goals/try"}),
-        ));
-    }
-    let goals_route = !internal && path == "/goals";
-    if goals_route && req.method() != hyper::Method::GET && req.method() != hyper::Method::POST {
-        return Ok(reply(
-            StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "GET /goals lists the active goals; POST a goal to /goals sets it"}),
-        ));
-    }
-    let goals_write = goals_route && req.method() == hyper::Method::POST;
     let brief_route = !internal && path == "/brief";
     if brief_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -3153,7 +3138,7 @@ async fn handle(
     if runs_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {task, trace, used, goal?, outcome?} (or {runs: [...]}) to /runs, {run_id, reward, reason?} (or {rewards: [...]}) to /runs/reward"}),
+            json!({"error": "POST {task, trace, used, outcome?} (or {runs: [...]}) to /runs, {run_id, reward, reason?} (or {rewards: [...]}) to /runs/reward"}),
         ));
     }
     let sessions_route = !internal && (path == "/sessions" || path == "/sessions/end");
@@ -3174,7 +3159,7 @@ async fn handle(
     if log_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {question, cited: [fact ids], goal?, answer?, rating?} to /log_answer"}),
+            json!({"error": "POST {question, cited: [fact ids], answer?, rating?} to /log_answer"}),
         ));
     }
     let facts_route = !internal && path == "/facts";
@@ -3224,8 +3209,6 @@ async fn handle(
         && !forget_route
         && !close_route
         && !facts_route
-        && !goals_route
-        && !goals_try
         && !brief_route
         && !advice_route
         && !log_route
@@ -3640,210 +3623,6 @@ async fn handle(
                 )
             }
         });
-    }
-    if goals_write {
-        let Some(who) = who else {
-            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
-        };
-        if !view.is_main() {
-            return Ok(reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": "a goal is set on main as it is now (memstore goal set --branch for a branch)"}),
-            ));
-        }
-        let writes = writes_for(
-            &state,
-            &via,
-            &scope,
-            sel_org.as_deref(),
-            sel_team.as_deref(),
-        );
-        if !via.may_write() || writes != Writes::Scope {
-            let why = if !via.may_write() {
-                format!("{} only reads: it is a reader key", who.user())
-            } else {
-                format!("{scope}'s goals aren't set here: they are set where its memory is written")
-            };
-            eprintln!("refused {path} for {}: {why}", who.user());
-            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
-        }
-        let goal = match std::str::from_utf8(&body)
-            .map_err(anyhow::Error::from)
-            .and_then(crate::goal::Goal::parse)
-        {
-            Ok(g) => g,
-            Err(e) => {
-                return Ok(reply(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": format!("{e:#}")}),
-                ));
-            }
-        };
-        let store = state.store.read().unwrap().clone();
-        // A slice that doesn't fit the schema is the caller's to fix: a 400, not a failed write.
-        let schema = match store.pin(&scope, crate::MAIN).await {
-            Ok(s) => s.schema(),
-            Err(e) => {
-                eprintln!("goal set failed: {e:#}");
-                crate::report::failure("goal set", &e);
-                return Ok(reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "goal set failed"}),
-                ));
-            }
-        };
-        if let Err(e) = goal.effective_schema(schema.as_deref()) {
-            return Ok(reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": format!("{e:#}")}),
-            ));
-        }
-        return Ok(
-            match crate::goal::set(&store, &scope, crate::MAIN, who.user(), goal).await {
-                Ok(g) => reply(
-                    StatusCode::OK,
-                    json!({"scope": scope.to_string(), "goal": g}),
-                ),
-                Err(e) => {
-                    eprintln!("goal set failed: {e:#}");
-                    crate::report::failure("goal set", &e);
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "goal set failed"}),
-                    )
-                }
-            },
-        );
-    }
-    // `/goals/try`: a goal as written, set or not, read on a few episodes its writer may read, committing
-    // nothing. Who may set the scope's goals may try one; each episode is a model call.
-    if goals_try {
-        let Some(who) = who else {
-            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
-        };
-        let writes = writes_for(
-            &state,
-            &via,
-            &scope,
-            sel_org.as_deref(),
-            sel_team.as_deref(),
-        );
-        if !via.may_write() || writes != Writes::Scope {
-            let why = format!(
-                "{} may not set {scope}'s goals, so may not try one",
-                who.user()
-            );
-            eprintln!("refused {path} for {}: {why}", who.user());
-            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
-        }
-        let Some(ex) = (match crate::extract::Extractor::from_env() {
-            Ok(ex) => ex,
-            Err(e) => {
-                eprintln!("goal try: {e:#}");
-                None
-            }
-        }) else {
-            return Ok(reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "this memstore has no extraction model (MEMSTORE_EXTRACT), so a goal can't be tried here"}),
-            ));
-        };
-        let req = match serde_json::from_slice::<Value>(&body) {
-            Ok(v @ Value::Object(_)) => v,
-            _ => {
-                return Ok(reply(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": "body is a JSON object: {goal, episode_ids?, sample?}"}),
-                ));
-            }
-        };
-        let goal = match crate::goal::Goal::parse(&req["goal"].to_string()) {
-            Ok(g) => g,
-            Err(e) => {
-                return Ok(reply(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": format!("{e:#}")}),
-                ));
-            }
-        };
-        let ids: Vec<String> = req["episode_ids"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let max = crate::extract::goals::TRY_MAX;
-        if ids.len() > max {
-            return Ok(reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": format!("try a goal on at most {max} episodes at a time")}),
-            ));
-        }
-        let sample = req["sample"].as_u64().unwrap_or(3).clamp(1, max as u64) as usize;
-        let store = state.store.read().unwrap().clone();
-        let main = match store.pin(&scope, crate::MAIN).await {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("goal try failed: {e:#}");
-                crate::report::failure("goal try", &e);
-                return Ok(reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "goal try failed"}),
-                ));
-            }
-        };
-        if let Err(e) = goal.effective_schema(main.schema().as_deref()) {
-            return Ok(reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": format!("{e:#}")}),
-            ));
-        }
-        // The episodes named, or the newest the goal reads; either way only ones its writer may read.
-        let keep = |e: &crate::Episode| {
-            main.can_read_episode(&e.episode_id, &who)
-                && if ids.is_empty() {
-                    goal.sources.matches(e) && crate::extract::typed(&scope, e)
-                } else {
-                    ids.contains(&e.episode_id)
-                }
-        };
-        let limit = if ids.is_empty() { sample } else { ids.len() };
-        let episodes = match store.newest_where(&scope, limit, &keep).await {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("goal try failed: {e:#}");
-                crate::report::failure("goal try", &e);
-                return Ok(reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "goal try failed"}),
-                ));
-            }
-        };
-        let missing: Vec<&String> = ids
-            .iter()
-            .filter(|i| !episodes.iter().any(|e| &e.episode_id == *i))
-            .collect();
-        if !missing.is_empty() {
-            return Ok(reply(
-                StatusCode::NOT_FOUND,
-                json!({"error": format!("no episode {} that you may read", missing[0])}),
-            ));
-        }
-        let id = goal.id.clone();
-        return Ok(
-            match crate::extract::goals::try_goal(&store, &scope, &ex, goal, episodes).await {
-                Ok(rows) => reply(
-                    StatusCode::OK,
-                    json!({"scope": scope.to_string(), "goal": id, "model": ex.model(), "episodes": rows}),
-                ),
-                Err(e) => {
-                    eprintln!("goal try failed: {e:#}");
-                    reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")}))
-                }
-            },
-        );
     }
     // `/retract` by anyone but the operator (answered above): an admin of the org whose memory the request
     // selected, or that org's (or team's) ingest key in its own memory, which may retract only what it could
@@ -4515,22 +4294,6 @@ async fn handle(
                 }
             },
         );
-    }
-    if goals_route {
-        let who = who.expect("public port");
-        let store = state.store.read().unwrap().clone();
-        let all = req_query.split('&').any(|p| p == "status=all");
-        // `progress=1`: each goal that extracts also says how far it has read its sources on main.
-        let progress = req_query.split('&').any(|p| p == "progress=1");
-        // `schema=1`: what a goal's slice is laid over, too: the scope's stored schema and each episode type's
-        // catalog.
-        let schema = req_query.split('&').any(|p| p == "schema=1");
-        // Boxed: the handler's own future is large, and this one loops over the goals.
-        let (code, body) = Box::pin(goals_reply(
-            &session, &store, &who, &scope, all, progress, schema,
-        ))
-        .await;
-        return Ok(reply(code, body));
     }
     if browse {
         let who = who.expect("public port");
@@ -5828,69 +5591,6 @@ fn stopped_why(state: &State, what: &str) -> Option<String> {
     })
 }
 
-/// `GET /goals`: the scope's goals as `crate::goal::shown` shows them; with `progress`, each goal that extracts
-/// also says how far it has read its sources on main. With `schema`, what each goal's slice is laid over when it
-/// reads an episode: the scope's stored schema on main (`base_schema`, null when none is set), and each episode
-/// type with its catalog (`episode_types`), which is the same for every scope.
-async fn goals_reply(
-    session: &Session,
-    store: &Store,
-    who: &Principal,
-    scope: &Scope,
-    all: bool,
-    progress: bool,
-    schema: bool,
-) -> (StatusCode, Value) {
-    let goals = match crate::goal::list(session, store, who, all).await {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("goals failed: {e:#}");
-            crate::report::failure("goals", &e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": "goals failed"}),
-            );
-        }
-    };
-    let mut shown = Vec::with_capacity(goals.len());
-    for g in &goals {
-        let mut v = crate::goal::shown(g);
-        if progress && v["extracting"] == true {
-            match crate::extract::goals::progress(store, scope, g).await {
-                Ok((read, pending)) => v["progress"] = json!({"read": read, "pending": pending}),
-                Err(e) => eprintln!("goal {} progress failed: {e:#}", g.goal.id),
-            }
-        }
-        shown.push(v);
-    }
-    let mut out = json!({"scope": scope.to_string(), "goals": shown});
-    if schema {
-        out["base_schema"] = match store.schema(scope, MAIN).await {
-            Ok(s) => s.map_or(Value::Null, |s| json!(&*s)),
-            Err(e) => {
-                eprintln!("goals: {scope}'s schema failed: {e:#}");
-                crate::report::failure("goal schema", &e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "goals failed"}),
-                );
-            }
-        };
-        out["episode_types"] = crate::episode_types::all()
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t.name(),
-                    "source_prefixes": t.source_prefixes(),
-                    "uses_model": t.uses_model(),
-                    "catalog": crate::episode_types::catalog(*t).ok(),
-                })
-            })
-            .collect();
-    }
-    (StatusCode::OK, out)
-}
-
 /// What the alert rules read (`crate::alerts`): this server's request metrics, the disks under `dirs`,
 /// the directory, the extraction round and store commits.
 fn alert_readings(state: &State, dirs: &[std::path::PathBuf]) -> crate::alerts::Readings {
@@ -6512,13 +6212,10 @@ async fn mcp(
         "tools/list" => {
             let listed = Listed::from_env();
             let mut tools = if may_read {
-                // The schema with every active goal's predicates, so an agent can ask for them by name. Only
-                // query_memory's description shows it: unlisted, it isn't worked out.
+                // The schema, so an agent can ask for its predicates by name. Only query_memory's description
+                // shows it: unlisted, it isn't read.
                 let served = if listed.offers("query_memory") {
-                    let store = state.store.read().unwrap().clone();
-                    crate::goal::served_schema(session, &store, who)
-                        .await
-                        .unwrap_or_else(|_| session.schema())
+                    session.schema()
                 } else {
                     None
                 };
@@ -6550,24 +6247,11 @@ async fn mcp(
             if may_read && offers_advice(&listed) {
                 tools.as_array_mut().unwrap().push(advice_tool());
             }
-            // A scope with no active goal lists the tools it always has (the goals are read only when a tool
-            // they decide on is listed).
             if may_read {
-                let goals = if listed.offers("goals") || listed.offers("get_brief") {
-                    let store = state.store.read().unwrap().clone();
-                    crate::goal::list(session, &store, who, false)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    vec![]
-                };
-                if !goals.is_empty() {
-                    tools.as_array_mut().unwrap().push(goals_tool());
-                }
-                // The brief, once a goal (or the schema's `extract` section) summarises its subjects.
-                let schema_summarises = crate::extract::goals::session_schema_contract(session)
-                    .is_some_and(|c| c.goal.aggregates.is_some());
-                if schema_summarises || goals.iter().any(|g| g.goal.aggregates.is_some()) {
+                // The brief, once the schema's `extract` section summarises its subjects.
+                if crate::extract::goals::session_schema_contract(session)
+                    .is_some_and(|c| c.aggregates.is_some())
+                {
                     tools.as_array_mut().unwrap().push(brief_tool());
                 }
                 // Logging answers, where this memory is written (any reader may log).
@@ -6824,13 +6508,6 @@ async fn mcp(
                             .await
                             .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
                     }
-                }
-                "goals" => {
-                    let all = args["all"].as_bool().unwrap_or(false);
-                    crate::goal::list(session, &store, who, all).await.map(|goals| {
-                        let v: Vec<Value> = goals.iter().map(crate::goal::served).collect();
-                        serde_json::to_string_pretty(&v).unwrap_or_default()
-                    })
                 }
                 _ => return err(-32602, "unknown tool"),
             };
@@ -7315,16 +6992,12 @@ async fn doctor_report(
             "trial": crate::sessions::trial_share(),
             "holdout": crate::sessions::holdout_share(),
         },
-        // The active goals, and whether each extracts facts (opt-in per goal) or why not.
-        "goals": crate::goal::list(&session, &store, who, false)
-            .await?
-            .iter()
-            .map(|g| {
-                let v = crate::goal::shown(g);
-                json!({"id": v["id"], "version": v["version"], "extracting": v["extracting"],
-                       "extracting_reason": v["extracting_reason"]})
-            })
-            .collect::<Vec<_>>(),
+        // What the schema's `extract` section reads (goal-oriented extraction), if it has one, and whether it
+        // summarises: its version (the n-th schema set), its sources.
+        "schema_extract": crate::extract::goals::session_schema_contract(&session).map(|c| json!({
+            "version": c.version, "sources": c.sources, "facts_per_episode": c.facts_per_episode,
+            "summarises": c.aggregates.as_ref().map(|a| a.subject.clone()),
+        })),
     }))
 }
 
@@ -7791,7 +7464,7 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
 fn brief_tool() -> Value {
     json!({
         "name": "get_brief",
-        "description": "Where a subject (a deal) stands, in one read: each element of the goal's methodology with             its score and the facts behind it, the gaps, the open and closed items (commitments, objections) with             what was said about them, and the subject's current facts, each citing the moment it comes from. Use             it first to prep a call or answer how a deal is going; search or query for anything it leaves out.",
+        "description": "Where a subject (a deal) stands, in one read: each element of the schema's methodology with             its score and the facts behind it, the gaps, the open and closed items (commitments, objections) with             what was said about them, and the subject's current facts, each citing the moment it comes from. Use             it first to prep a call or answer how a deal is going; search or query for anything it leaves out.",
         "inputSchema": {"type": "object", "required": ["subject"], "properties": {
             "subject": {"type": "string", "description": "The subject's id, such as deal:hs-1234567890"},
         }},
@@ -7877,7 +7550,6 @@ fn runs_tools() -> Vec<Value> {
                 "outcome": {"type": "string", "description": "How it ended: the answer or result"},
                 "advice": {"type": "string", "description": "The situation key get_advice named (its reply starts with `Situation: <key>`)"},
                 "used": {"type": "array", "items": {"type": "string"}, "description": "Fact ids the run relied on"},
-                "goal": {"type": "string", "description": "The goal id it served, if any"},
             }, "required": ["task", "trace"]},
         }),
         json!({
@@ -7913,29 +7585,15 @@ fn log_answer_tool() -> Value {
     json!({
         "name": "log_answer",
         "description": "After answering from this memory, record the question and the fact ids the final answer \
-            cited (only facts you read here), and optionally the goal it was for, the answer and a rating. This is \
+            cited (only facts you read here), and optionally the answer and a rating. This is \
             how the memory learns which questions it serves. Answers with the answer_id; to rate it later, call \
             again with answer_id and rating.",
         "inputSchema": {"type": "object", "properties": {
             "question": {"type": "string"},
             "cited": {"type": "array", "items": {"type": "string"}, "description": "Fact ids the answer cited"},
-            "goal": {"type": "string", "description": "The goal id the question was for, if any"},
             "answer": {"type": "string"},
             "rating": {"type": "string", "enum": ["helpful", "not_helpful"]},
             "answer_id": {"type": "string", "description": "Rate an answer you logged before"},
-        }},
-    })
-}
-
-/// The `goals` tool, offered when the scope has an active goal.
-fn goals_tool() -> Value {
-    json!({
-        "name": "goals",
-        "description": "What this memory is for: its active goals, each with its statement, the schema slice it \
-            adds (types, predicates and metrics written for it), its named lookups and its budget. Use the slice's \
-            types and metrics in query_memory.",
-        "inputSchema": {"type": "object", "properties": {
-            "all": {"type": "boolean", "description": "Also proposed and closed goals"},
         }},
     })
 }

@@ -5,8 +5,7 @@
 //!
 //! Everything in it is what the caller may read: aggregate rows whose every episode they may read, and facts
 //! whose every episode they may read. Facts aggregation marked superseded are left out; stale facts and passed
-//! plans keep their flag. A goal's `budget.read` (tokens, about four characters each; 4000 when no goal sets
-//! one) caps the brief. The subject's own facts always get a quarter of it (newest first); the summary fits in
+//! plans keep their flag. 4000 tokens (about four characters each) cap the brief. The subject's own facts always get a quarter of it (newest first); the summary fits in
 //! the rest, losing closed items first, then evidence beyond the first behind each row. The brief says how
 //! much was left out. Each fact is one compact line (its statement, where it was said, a short quote); its id
 //! leads back to the rest.
@@ -20,7 +19,7 @@ use serde_json::{Value, json};
 use crate::aggregate::Row;
 use crate::{Fact, Principal, Session, Store, search};
 
-/// The brief's size when no goal sets `budget.read`, in tokens.
+/// The brief's size, in tokens.
 const DEFAULT_BUDGET: usize = 4000;
 /// Facts shown behind each score or item; the rest are counted.
 const EVIDENCE: usize = 3;
@@ -122,13 +121,11 @@ pub async fn brief(
             .collect();
         (shown, all.len().saturating_sub(EVIDENCE))
     };
-    // The goals behind the rows, for their scales and budgets, and the schema's contract (its `extract` section).
-    let goals: BTreeMap<String, crate::goal::Stored> =
-        crate::goal::list(session, store, who, false)
-            .await?
+    // The schema's contract (its `extract` section) behind the rows, for its scale.
+    let goals: BTreeMap<String, crate::extract::goals::Contract> =
+        crate::extract::goals::session_schema_contract(session)
             .into_iter()
-            .chain(crate::extract::goals::session_schema_contract(session))
-            .map(|g| (g.goal.id.clone(), g))
+            .map(|c| (crate::extract::goals::SCHEMA.to_string(), c))
             .collect();
     let mut scorecard = vec![];
     let mut gaps = vec![];
@@ -138,7 +135,7 @@ pub async fn brief(
             "element" => {
                 let lowest = goals
                     .get(&r.goal)
-                    .and_then(|g| g.goal.aggregates.as_ref())
+                    .and_then(|g| g.aggregates.as_ref())
                     .map(|a| a.scale()[0].clone())
                     .unwrap_or_else(|| "none".into());
                 if r.value == lowest {
@@ -166,7 +163,7 @@ pub async fn brief(
                 }
                 let first = goals
                     .get(&r.goal)
-                    .and_then(|g| g.goal.aggregates.as_ref())
+                    .and_then(|g| g.aggregates.as_ref())
                     .and_then(|a| {
                         ids.first()
                             .and_then(|i| i.split_once(':'))
@@ -229,14 +226,8 @@ pub async fn brief(
             "No summary you may read: the subject isn't aggregated yet, or its summary draws on an episode you can't read."
         );
     }
-    // Within the tightest read budget of the goals behind it.
-    let budget = Some(
-        rows.iter()
-            .filter_map(|r| goals.get(&r.goal)?.goal.budget.read)
-            .min()
-            .map_or(DEFAULT_BUDGET, |t| t as usize)
-            * 4,
-    );
+    // Within the brief's read budget.
+    let budget = Some(DEFAULT_BUDGET * 4);
     let size = |v: &Value| v.to_string().len();
     let mut omitted = 0;
     if let Some(cap) = budget {

@@ -130,7 +130,7 @@ pub struct EngineFact {
 
 /// One kind of episode. Implemented once per folder under `src/episode_types/`.
 pub trait EpisodeType: Send + Sync {
-    /// `sales_call`, `slack_thread`: the name goals, catalogs and facts use.
+    /// `sales_call`, `slack_thread`: the name catalogs and facts use.
     fn name(&self) -> &'static str;
     fn format(&self) -> Format;
     /// Sources of this type start with one of these.
@@ -214,8 +214,8 @@ pub fn of(ep: &Episode) -> Option<&'static dyn EpisodeType> {
     claimed(ep).or_else(|| (!engine_source(&ep.source)).then_some(&doc::Doc as &dyn EpisodeType))
 }
 
-/// Sources the engine writes itself, never a caller: goals (`goal:`), what is compiled for them
-/// (`compile:`) and advice learned from runs (`advice:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
+/// Sources the engine writes itself, never a caller: goals from before they were retired (`goal:`), compiled
+/// skills (`compile:`) and advice learned from runs (`advice:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
 /// facts from them.
 pub const ENGINE_SOURCES: [&str; 3] = ["goal:", "compile:", "advice:"];
 

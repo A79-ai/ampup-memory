@@ -6,7 +6,7 @@
 //!
 //! The paths are every MCP tool that reads (`search_memory` is what the prompt hook calls on every prompt,
 //! `src/hook.rs`) and every HTTP read: `/search`, each kind of `/query`, `/episode`, `/document`, `/browse`,
-//! `/brief`, `/goals`, `/me` and `/doctor`. An MCP tool the server lists that is neither timed here nor a write fails the
+//! `/brief`, `/me` and `/doctor`. An MCP tool the server lists that is neither timed here nor a write fails the
 //! test: a new read tool comes with a budget.
 //!
 //! Each path is timed for two readers: a wide one, who sees every document, and a narrow one, whose groups
@@ -264,16 +264,6 @@ const PATHS: &[Path] = &[
         call: |_, j| tool(j, "get_brief", json!({"subject": entity(j)})),
     },
     Path {
-        name: "mcp goals",
-        // Under 1 ms on the CI runner too. Locally: p50 0.2 ms, p95 0.3 ms.
-        p50: ms(10),
-        p95: ms(20),
-        tool: Some("goals"),
-        finds: None,
-        after_write: false,
-        call: |_, j| tool(j, "goals", json!({})),
-    },
-    Path {
         name: "mcp skills",
         // Under 1 ms on the CI runner too. Locally: p50 0.2 ms, p95 0.2 ms.
         p50: ms(10),
@@ -465,16 +455,6 @@ const PATHS: &[Path] = &[
         finds: None,
         after_write: false,
         call: |_, j| Call::Post("/brief", json!({"subject": entity(j)})),
-    },
-    Path {
-        name: "/goals",
-        // Under 1 ms on the CI runner too. Locally: p50 0.2 ms, p95 0.2 ms.
-        p50: ms(10),
-        p95: ms(20),
-        tool: None,
-        finds: None,
-        after_write: false,
-        call: |_, _| Call::Get("/goals"),
     },
     Path {
         name: "/me",

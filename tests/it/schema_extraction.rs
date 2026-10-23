@@ -17,7 +17,7 @@ use memstore::query::schema::Schema;
 use memstore::{Episode, MAIN, Scope};
 use serde_json::json;
 
-use crate::goal_flow::{
+use crate::gofe_flow::{
     CALL_A, CALL_B, Model, REP, brief, cli, fake_model, free_port, json_of, note_of,
     read_and_summarise, serve, values,
 };
@@ -157,11 +157,7 @@ async fn a_schemas_extract_section_reads_its_sources_and_its_next_version_backfi
         json_of(&text)
     };
     let dry = backfill(&["--dry-run"]);
-    assert_eq!(
-        (dry["goal"].clone(), dry["version"].clone()),
-        (json!("schema"), json!(2)),
-        "{dry}"
-    );
+    assert_eq!(dry["version"], 2, "{dry}");
     assert_eq!(
         (dry["read_whole"].clone(), dry["read_since"].clone()),
         (json!(0), json!(2)),

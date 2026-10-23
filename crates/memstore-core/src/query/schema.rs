@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::Fact;
+use crate::{Episode, Fact};
 
 /// Every type has these: a display name and other names it goes by (`match` searches both).
 pub const NAME: &str = "_name";
@@ -60,7 +60,7 @@ pub struct Extract {
     /// Source prefixes, entity types the episodes are about, and when they occurred; each check passes when
     /// unset, so `{}` is every episode.
     #[serde(default)]
-    pub sources: crate::goal::Sources,
+    pub sources: Sources,
     /// Facts each episode may write at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts_per_episode: Option<u32>,
@@ -68,7 +68,7 @@ pub struct Extract {
     /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
     /// extracted; the brief (`get_brief`) reads the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aggregates: Option<crate::goal::Aggregates>,
+    pub aggregates: Option<Aggregates>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -234,7 +234,7 @@ impl Schema {
         if let Some(x) = &self.extract {
             for t in [&x.sources.from, &x.sources.to].into_iter().flatten() {
                 ensure!(
-                    crate::goal::parse_time(t).is_some(),
+                    parse_time(t).is_some(),
                     "schema {}: extract.sources time {t:?} is not RFC 3339 or YYYY-MM-DD",
                     self.name
                 );
@@ -851,4 +851,141 @@ pub fn format_instant(us: i64) -> String {
     chrono::DateTime::from_timestamp_micros(us)
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
         .unwrap_or_else(|| us.to_string())
+}
+
+/// Which episodes a schema's `extract` section reads (a backfill reads them again).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    /// Source prefixes (`github:`, `slack:`, `meeting:`); none is every source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
+    /// Entity types an episode must be about; none is any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub about: Vec<String>,
+    /// When the episodes occurred: RFC 3339 times or dates, either end open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+impl Sources {
+    pub fn is_empty(&self) -> bool {
+        self == &Sources::default()
+    }
+
+    /// Whether this episode is one of the sources: its source starts with one of the prefixes, it is about an
+    /// entity of one of the types, and it occurred in the window (each check passes when unset). The engine's
+    /// own documents never are.
+    pub fn matches(&self, ep: &Episode) -> bool {
+        let micros = |t: &Option<String>| {
+            t.as_deref()
+                .and_then(parse_time)
+                .map(|t| t.timestamp_micros())
+        };
+        // The engine's own documents (goals once, compiled skills, learned advice) are about the memory, not sources.
+        !crate::episode_types::engine_source(&ep.source)
+            && !ep
+                .document
+                .as_deref()
+                .is_some_and(|d| d.starts_with("goals/"))
+            && (self.prefixes.is_empty()
+                || self
+                    .prefixes
+                    .iter()
+                    .any(|p| ep.source.starts_with(p.as_str())))
+            && (self.about.is_empty()
+                || ep.about.iter().any(|a| {
+                    a.split_once(':')
+                        .is_some_and(|(t, _)| self.about.iter().any(|x| x == t))
+                }))
+            && micros(&self.from).is_none_or(|t| ep.occurred_at >= t)
+            && micros(&self.to).is_none_or(|t| ep.occurred_at <= t)
+    }
+}
+
+/// How what a schema's `extract` section extracts is summarised, per subject, in batches (GM4, `crate::aggregate`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Aggregates {
+    /// The entity type summarised per subject (`deal`): a batch is every fact of every episode about one.
+    pub subject: String,
+    /// Scored elements (`meddpicc.metrics`) and the predicates that feed each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub elements: BTreeMap<String, Vec<String>>,
+    /// Scale an element is scored on; default `none | identified | partial | confirmed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scale: Vec<String>,
+    /// Item types and the statuses each takes (`commitment`: `open`, `done`, `dropped`); the first is where
+    /// an item stays while nothing shows otherwise.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items: BTreeMap<String, Vec<String>>,
+    /// Days after which a fact of a predicate is stale (shown, flagged, never presented as current).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub freshness_days: BTreeMap<String, u32>,
+    /// Date predicates that are plans (`next_meeting`, `due`): flagged once their date has passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<String>,
+    /// Rules the summariser follows, in plain words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// New episodes about a subject before it is summarised again (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<u32>,
+    /// Longest a subject's new episodes wait for a batch, in minutes (default 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_minutes: Option<u32>,
+}
+
+impl Aggregates {
+    /// A subject type, statuses for every item type, predicates for every element, `every` at least 1. `owner`
+    /// names what holds it in an error (`schema deals extract`).
+    pub fn check(&self, owner: &str) -> Result<()> {
+        ensure!(
+            !self.subject.trim().is_empty() && !self.subject.contains(':'),
+            "{owner}: aggregates.subject names an entity type, such as deal"
+        );
+        for (item, statuses) in &self.items {
+            ensure!(
+                !statuses.is_empty(),
+                "{owner}: aggregates.items.{item} lists no statuses"
+            );
+        }
+        for (el, preds) in &self.elements {
+            ensure!(
+                !el.trim().is_empty() && !preds.is_empty(),
+                "{owner}: aggregates.elements.{el:?} needs predicates"
+            );
+        }
+        ensure!(
+            self.every.is_none_or(|n| n > 0),
+            "{owner}: aggregates.every must be at least 1"
+        );
+        Ok(())
+    }
+
+    /// The element scale, or the default one.
+    pub fn scale(&self) -> Vec<String> {
+        if self.scale.is_empty() {
+            ["none", "identified", "partial", "confirmed"]
+                .map(String::from)
+                .to_vec()
+        } else {
+            self.scale.clone()
+        }
+    }
+}
+
+/// An RFC 3339 time, or a date (its start, UTC).
+pub fn parse_time(t: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(t)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|d| d.and_utc())
+        })
 }
