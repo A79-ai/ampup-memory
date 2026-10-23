@@ -1202,6 +1202,66 @@ impl Session {
         }
     }
 
+    /// These episodes as the principal may read them: their source, when they happened and their bodies, read
+    /// concurrently. What search shows a result's source as. One this session doesn't see committed, that the
+    /// principal may not read, or whose body is gone is left out. The rest of each row (ACL, `about`) is empty.
+    pub async fn episodes(
+        &self,
+        store: &Store,
+        who: &Principal,
+        ids: &[String],
+    ) -> Result<HashMap<String, Episode>> {
+        let wanted: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.vis.can_see_episode(id, who))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut found: HashMap<String, (String, i64)> = HashMap::new();
+        for b in store
+            .rows(&self.scope.namespace(), EPISODES)
+            .await?
+            .rows
+            .iter()
+        {
+            let id = b
+                .column_by_name("episode_id")
+                .expect("episode_id")
+                .as_string::<i32>();
+            let rows: Vec<usize> = (0..id.len())
+                .filter(|&i| wanted.contains(id.value(i)))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let (commit, source) = (strings(b, "commit_id"), strings(b, "source"));
+            let at = timestamps(b, "occurred_at");
+            for i in rows {
+                if self.vis.committed.contains(&commit[i]) {
+                    found.insert(
+                        id.value(i).to_string(),
+                        (source[i].clone(), at[i].unwrap_or_default()),
+                    );
+                }
+            }
+        }
+        let bodies = store
+            .episode_bodies(&self.scope, found.keys().cloned().collect())
+            .await?;
+        Ok(bodies
+            .into_iter()
+            .filter_map(|(id, body)| {
+                let (source, occurred_at) = found.remove(&id)?;
+                let mut ep = Episode::new(&source, &body, &[]);
+                ep.episode_id = id.clone();
+                ep.occurred_at = occurred_at;
+                Some((id, ep))
+            })
+            .collect())
+    }
+
     /// The version of document `key` that `who` sees in this session at `at` (microseconds since the
     /// epoch; `None` is now), as (episode id, occurred_at, body); see [`Store::document`].
     pub async fn document(

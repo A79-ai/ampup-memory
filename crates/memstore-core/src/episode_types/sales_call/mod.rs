@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{Cite, EngineFact, EpisodeType, Format, Unit, speaker_lines};
+use super::{Cite, EngineFact, EpisodeType, Format, Header, Unit, speaker_lines};
 use crate::Episode;
 
 pub struct SalesCall;
@@ -17,6 +17,8 @@ pub struct SalesCall;
 struct Body {
     #[serde(default)]
     meeting: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     participants: Vec<Participant>,
     turns: Vec<Turn>,
@@ -104,6 +106,23 @@ impl EpisodeType for SalesCall {
                 }
             })
             .collect())
+    }
+    /// The recorder's title, the meeting the call is the record of, and its participants.
+    fn header(&self, ep: &Episode) -> Header {
+        let text = String::from_utf8_lossy(&ep.body);
+        let Some(b) = text
+            .trim_start()
+            .starts_with('{')
+            .then(|| serde_json::from_str::<Body>(&text).ok())
+            .flatten()
+        else {
+            return Header::default();
+        };
+        Header {
+            title: b.title.filter(|t| !t.trim().is_empty()),
+            subject: b.meeting,
+            people: b.participants.into_iter().map(|p| (p.id, p.name)).collect(),
+        }
     }
     /// Invited: every participant. Attended: a participant who speaks, cited at their first turn. Calendar
     /// participants are only invitees: a no-show is invited and never attends.

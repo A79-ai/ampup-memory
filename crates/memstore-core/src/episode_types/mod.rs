@@ -118,6 +118,15 @@ pub struct Unit {
     pub cite: Cite,
 }
 
+/// What an episode is, as a reader would name it: its title, the entity it is the record of (a call's
+/// meeting, a CRM change's record), and the people in it by id and name. What search shows an episode as.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Header {
+    pub title: Option<String>,
+    pub subject: Option<String>,
+    pub people: Vec<(String, String)>,
+}
+
 /// A fact the engine knows from an episode's own structure, with no model: who was invited, who spoke, the new
 /// value of a CRM field. It carries its citation like any fact.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,6 +179,19 @@ pub trait EpisodeType: Send + Sync {
     fn time_zone(&self, _ep: &Episode) -> Option<String> {
         None
     }
+    /// The episode's title, subject and people, as far as its body says them. By default, none of them.
+    fn header(&self, _ep: &Episode) -> Header {
+        Header::default()
+    }
+}
+
+/// `text`'s first line, at most `n` characters: a title for a body that has no other.
+fn first_line(text: &str, n: usize) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(match line.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_string(),
+    })
 }
 
 static ALL: LazyLock<Vec<&'static dyn EpisodeType>> = LazyLock::new(|| {

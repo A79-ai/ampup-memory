@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{Cite, EpisodeType, Format, Unit};
+use super::{Cite, EpisodeType, Format, Header, Unit, first_line};
 use crate::Episode;
 
 pub struct Email;
@@ -110,5 +110,19 @@ impl EpisodeType for Email {
             .or_else(|_| chrono::DateTime::parse_from_rfc2822(date.trim()))
             .ok()?;
         (t.offset().local_minus_utc() != 0).then(|| t.offset().to_string())
+    }
+    /// The subject, else the message's first line.
+    fn header(&self, ep: &Episode) -> Header {
+        let Ok(b) = parse(ep) else {
+            return Header::default();
+        };
+        let subject = b.subject.trim();
+        Header {
+            title: match subject.is_empty() {
+                true => first_line(&b.body, 80),
+                false => Some(subject.to_string()),
+            },
+            ..Header::default()
+        }
     }
 }

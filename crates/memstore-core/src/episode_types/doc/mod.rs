@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use super::{Cite, EpisodeType, Format, Unit};
+use super::{Cite, EpisodeType, Format, Header, Unit, first_line};
 use crate::Episode;
 
 pub struct Doc;
@@ -72,5 +72,13 @@ impl EpisodeType for Doc {
         let (stamp, _) = head.trim_start().strip_prefix('[')?.split_once(']')?;
         let t = chrono::DateTime::parse_from_rfc3339(stamp.trim()).ok()?;
         (t.offset().local_minus_utc() != 0).then(|| t.offset().to_string())
+    }
+    /// Its first line, a heading's `#`s dropped.
+    fn header(&self, ep: &Episode) -> Header {
+        let text = String::from_utf8_lossy(&ep.body);
+        Header {
+            title: first_line(&text, 80).map(|l| l.trim_start_matches('#').trim().to_string()),
+            ..Header::default()
+        }
     }
 }

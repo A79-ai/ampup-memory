@@ -24,6 +24,7 @@ use crate::people::team;
 use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, search};
 use crate::{audit, auth, metrics};
 
+mod cards;
 mod episode_page;
 pub mod ratelimit;
 
@@ -6312,6 +6313,27 @@ fn search_dates(
     Ok((valid_at, as_of.or(end), filters))
 }
 
+/// Where a page starts: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) a previous page of the search
+/// with this `fingerprint` returned, with the pin it reads as of.
+fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<crate::PagePin>)> {
+    let again = || -> anyhow::Error {
+        ToolError("cursor is the value a previous page returned".into()).into()
+    };
+    match page {
+        Value::Null => Ok((0, None)),
+        Value::Number(n) => Ok((n.as_u64().unwrap_or(0) as usize, None)),
+        Value::String(c) => match c.splitn(3, '.').collect::<Vec<_>>().as_slice() {
+            [n, fp, pin] if *fp == fingerprint => match (n.parse(), crate::PagePin::decode(pin)) {
+                (Ok(n), Some(p)) => Ok((n, Some(p))),
+                _ => Err(again()),
+            },
+            [_, _, _] => Err(ToolError("cursor belongs to a different search".into()).into()),
+            _ => Err(again()),
+        },
+        _ => Err(ToolError("page is an offset or a cursor".into()).into()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn facts(
     session: &Session,
@@ -6343,35 +6365,7 @@ async fn facts(
         );
         crate::auth::hex(&h)[..16].to_string()
     };
-    let (offset, pin) = match page {
-        Value::Null => (0, None),
-        Value::Number(n) => (n.as_u64().unwrap_or(0) as usize, None),
-        Value::String(c) => {
-            let parts: Vec<&str> = c.splitn(3, '.').collect();
-            match parts.as_slice() {
-                [n, fp, pin] if *fp == fingerprint => {
-                    match (n.parse(), crate::PagePin::decode(pin)) {
-                        (Ok(n), Some(p)) => (n, Some(p)),
-                        _ => {
-                            return Err(ToolError(
-                                "cursor is the value a previous page returned".into(),
-                            )
-                            .into());
-                        }
-                    }
-                }
-                [_, _, _] => {
-                    return Err(ToolError("cursor belongs to a different search".into()).into());
-                }
-                _ => {
-                    return Err(
-                        ToolError("cursor is the value a previous page returned".into()).into(),
-                    );
-                }
-            }
-        }
-        _ => return Err(ToolError("page is an offset or a cursor".into()).into()),
-    };
+    let (offset, pin) = page_start(page, &fingerprint)?;
     if offset + k > MAX_DEPTH {
         return Err(ToolError(format!("a search pages to {MAX_DEPTH} facts at most")).into());
     }
@@ -6693,7 +6687,23 @@ async fn mcp(
             }
             let result = match name {
                 "search_memory" => {
-                    let k = args["k"].as_u64().unwrap_or(10).min(MAX_K as u64) as usize;
+                    let json_format = match args["format"].as_str() {
+                        None | Some("text") => false,
+                        Some("json") => true,
+                        Some(f) => {
+                            return ok(text(
+                                format!("format is \"text\" (the default) or \"json\", not \"{f}\""),
+                                true,
+                            ));
+                        }
+                    };
+                    let k = match json_format {
+                        true => args["k"].as_u64().unwrap_or(10).min(MAX_K as u64) as usize,
+                        false => args["k"]
+                            .as_u64()
+                            .unwrap_or(cards::DEFAULT_K as u64)
+                            .clamp(1, cards::MAX_RESULTS as u64) as usize,
+                    };
                     let query = args["query"].as_str().unwrap_or_default();
                     let page = match (&args["cursor"], &args["offset"]) {
                         (Value::String(_), _) => args["cursor"].clone(),
@@ -6735,8 +6745,42 @@ async fn mcp(
                         Ok(d) => d,
                         Err(e) => return ok(text(format!("{e:#}"), true)),
                     };
+                    let since = window.iter().find_map(|f| match f {
+                        search::Filter::Cmp(search::Col::ValidFrom, search::Op::Ge, search::Lit::Int(t)) => {
+                            Some(*t)
+                        }
+                        _ => None,
+                    });
                     only.extend(window);
                     let only = (!only.is_empty()).then(|| search::Filter::and(only));
+                    let order = match args["order"].as_str() {
+                        None | Some("relevance") => cards::Order::Relevance,
+                        Some("newest") => cards::Order::Newest,
+                        Some(o) => {
+                            return ok(text(
+                                format!("order is \"relevance\" (the default) or \"newest\", not \"{o}\""),
+                                true,
+                            ));
+                        }
+                    };
+                    if !json_format {
+                        let ask = cards::Ask {
+                            query,
+                            k,
+                            page: &page,
+                            tags: &tags,
+                            only: only.as_ref(),
+                            valid_at,
+                            rank_at,
+                            since,
+                            order,
+                            max_chars: args["max_chars"]
+                                .as_u64()
+                                .map_or(cards::DEFAULT_CHARS, |n| n as usize)
+                                .clamp(cards::MIN_CHARS, cards::MAX_CHARS),
+                        };
+                        cards::search(session, &store, who, &ask).await
+                    } else {
                     match facts(
                         session,
                         &store,
@@ -6773,6 +6817,7 @@ async fn mcp(
                             })
                         }
                         Err(e) => Err(e),
+                    }
                     }
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
@@ -7156,23 +7201,35 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }),
         json!({
                 "name": "search_memory",
-                "description": "Full-text search over the team memory's facts, newer facts ranking \
-                    a little higher as of the search's date (as_of; else now). Asking about an earlier time? \
-                    Pass as_of: the memory as it stood on that date, with the values that held then. For what \
-                    was said or happened in a period, pass start_date and end_date. Returns the best matches with entity, predicate, value, \
-                    valid_from (microseconds since epoch), the ids of the episodes each fact cites, \
-                    and written_by: extract:<model> for a fact the engine extracted, else posted \
-                    (an agent, a script or an import wrote it). When the query names something (a product, a code \
-                    like AI-VeriSim or 5G) that nothing in memory mentions, the answer is {hits, note} and the note \
-                    says so: memory holds no answer about it.",
+                "description": "Search the team memory: facts extracted from the organization's conversations, \
+                    documents and systems, and their source text. The answer is compact text with one numbered \
+                    result per entity (an item a conversation opens, such as a commitment, shows on one line \
+                    under the entity its conversation is the record of): its id and name, when, the title of the \
+                    episode it comes from, the facts found about it and then its other current facts (people \
+                    and ids named, quotes, and a pointer such as [e1 t192]: episode e1, its turn 192), and the \
+                    line of its source that best matches the query. Entity types the query names (\"meetings \
+                    with Acme\") come first; then the best matches, newer facts ranking a little higher as of \
+                    the search's date (as_of; else now). Asking about an earlier time? Pass as_of: the memory as \
+                    it stood on that date, with the values that held then. For what was said or happened in a \
+                    period, pass start_date and end_date. Facts that share no word with the query are left out \
+                    when others do, and the answer says how many; when none does, it says the results are only \
+                    nearest in meaning. Source text that matches in episodes no result cites follows the \
+                    results; then the full ids of the episodes cited (get_episode reads one), and a cursor when \
+                    there are more results. When the query names something (a product, a code like AI-VeriSim \
+                    or 5G) that nothing in memory mentions, the answer says so: memory holds no answer about \
+                    it. format \"json\" returns the matching facts one by one instead, with fact ids, scores and \
+                    full citations (and {hits, note} when the query names something nothing mentions).",
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "predicates": {"type": "array", "items": {"type": "string"}, "description": "Only facts with these predicates (the schema in query_memory lists them)"},
                     "type": {"type": "string", "description": "Only facts about entities of this type"},
-                    "k": {"type": "integer", "description": "How many facts (default 10, at most 500)"},
-                    "offset": {"type": "integer", "description": "Skip this many of the best matches (a later page); the answer is then {hits, cursor}"},
+                    "k": {"type": "integer", "description": "How many results (default 10, at most 50); with format \"json\", how many facts (default 10, at most 500)"},
+                    "order": {"type": "string", "enum": ["relevance", "newest"], "description": "Results best match first (default), or newest first"},
+                    "max_chars": {"type": "integer", "description": "How long the answer may be, in characters (default 8000, 1000 to 60000): results past it come on the next page"},
+                    "format": {"type": "string", "enum": ["text", "json"], "description": "text (default): results as described above. json: the matching facts one by one, with entity, predicate, value, valid_from (microseconds since epoch), fact_id, the ids of the episodes each cites, score and written_by (extract:<model>, or posted by an agent, a script or an import)"},
+                    "offset": {"type": "integer", "description": "Skip this many of the best results (a later page)"},
                     "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
-                    "explain": {"type": "boolean", "description": "Also say why each fact ranked where it did (keyword score, words matched, distance in meaning, recency)"},
+                    "explain": {"type": "boolean", "description": "With format \"json\": also say why each fact ranked where it did (keyword score, words matched, distance in meaning, recency)"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Only facts carrying every one of these tags"},
                     "as_of": {"type": "string", "description": "A date (YYYY-MM-DD, the whole day) or RFC 3339 time: search the memory as it stood then (the values that held then, newer facts ranking higher as of then). Default: now, or the connection's as_of"},
                     "start_date": {"type": "string", "description": "A date or time: only facts first stated on or after it"},
@@ -7182,11 +7239,13 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         json!({
                 "name": "get_episode",
                 "description": "The source text of an episode (a Slack thread, PR, call, doc) by \
-                    the id a fact cites in source_episodes. A short one comes back whole. A long one \
+                    its id (search_memory's Sources list, or a fact's source_episodes). A short one comes \
+                    back whole. A long one \
                     (over 12 KB, such as a long call) comes back in pages of its numbered units (a \
                     call's turns, a thread's messages, an email's or doc's paragraphs): the first page \
                     and a next_offset to read on from. Read a part with offset/limit, or the units \
-                    around the one a fact cites (cite.turn, cite.paragraph, a message's ts) with \
+                    around the one a fact cites (cite.turn, cite.paragraph, a message's ts; the 3 of \
+                    a search result's [e1 t3], p3 or m<ts>) with \
                     around/window; whole: true returns all of it. Or, with `document`, a document kept in versions, by its key: the \
                     newest version, or the one current on `as_of`. A key ending in \"/\" lists the \
                     documents under it.",

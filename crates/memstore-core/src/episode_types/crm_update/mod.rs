@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{Cite, EngineFact, EpisodeType, Format, Unit};
+use super::{Cite, EngineFact, EpisodeType, Format, Header, Unit};
 use crate::Episode;
 
 pub struct CrmUpdate;
@@ -114,6 +114,15 @@ impl EpisodeType for CrmUpdate {
                 },
             })
             .collect())
+    }
+    /// The record it changes, as its subject.
+    fn header(&self, ep: &Episode) -> Header {
+        Header {
+            subject: Self::body(ep)
+                .ok()
+                .map(|b| format!("{}:hs-{}", b.object, b.id)),
+            ..Header::default()
+        }
     }
     fn engine_facts(&self, ep: &Episode, _units: &[Unit]) -> Result<Vec<EngineFact>> {
         let b = Self::body(ep)?;

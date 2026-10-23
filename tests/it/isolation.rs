@@ -720,9 +720,15 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 checked += 1;
             }
             let mut tools = vec![
+                // The text answer reads the episodes its results cite (titles, lines, passages); JSON the facts.
                 (
                     "search_memory",
                     json!({"query": "owner", "k": 50}),
+                    mine_facts.clone(),
+                ),
+                (
+                    "search_memory",
+                    json!({"query": "owner", "k": 50, "format": "json"}),
                     mine_facts.clone(),
                 ),
                 (

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{Cite, EpisodeType, Format, Unit, speaker_lines};
+use super::{Cite, EpisodeType, Format, Header, Unit, first_line, speaker_lines};
 use crate::Episode;
 
 pub struct SlackThread;
@@ -85,5 +85,16 @@ impl EpisodeType for SlackThread {
                 }
             })
             .collect())
+    }
+    /// The thread's first message, as its title.
+    fn header(&self, ep: &Episode) -> Header {
+        Header {
+            title: self
+                .units(ep)
+                .ok()
+                .and_then(|u| u.into_iter().next())
+                .and_then(|u| first_line(&u.text, 80)),
+            ..Header::default()
+        }
     }
 }

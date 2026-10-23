@@ -36,8 +36,9 @@ use serde_json::{Value, json};
 /// Longest session body sent: its start (the ask) and its end (where it got to).
 const MAX_BODY: usize = 60_000;
 const HEAD: usize = 10_000;
-/// Facts added to a session's context.
+/// Results added to a session's context, and the most characters they take.
 const RECALL: usize = 8;
+const RECALL_CHARS: usize = 4000;
 /// The Stop hook remembers the session again once it has this many new prompts.
 const EVERY: usize = 5;
 /// Longest run trace sent, under the server's 20,000 characters: its start and (most of all) its end, which is
@@ -1549,12 +1550,35 @@ fn clip(text: &str, n: usize) -> String {
     }
 }
 
-/// The facts best matching `query`, as context.
+/// The results best matching `query`, as context.
 async fn recall(client: &Client, query: &str, what: &str) -> Result<Option<String>> {
     let text = client
-        .tool("search_memory", json!({"query": query, "k": RECALL}))
+        .tool(
+            "search_memory",
+            json!({"query": query, "k": RECALL, "max_chars": RECALL_CHARS}),
+        )
         .await?;
-    let facts: Vec<Value> = serde_json::from_str(&text).unwrap_or_default();
+    // A server from before search answered in text gives its facts as JSON.
+    let facts: Vec<Value> = match serde_json::from_str(&text) {
+        Ok(facts) => facts,
+        // Nothing found, or only what is near in meaning (the answer's head says so): no context is better.
+        Err(_)
+            if text.trim().is_empty()
+                || text.starts_with("No fact you can see")
+                || text
+                    .lines()
+                    .take(4)
+                    .any(|l| l.starts_with("No fact has the words")) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => {
+            return Ok(Some(format!(
+                "{RECALL_LEAD}, {what}. Read a source with the memstore get_episode tool, search more with \
+                 search_memory.\n{text}"
+            )));
+        }
+    };
     if facts.is_empty() {
         return Ok(None);
     }
