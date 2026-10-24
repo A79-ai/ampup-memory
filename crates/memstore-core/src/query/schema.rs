@@ -72,9 +72,59 @@ pub struct Extract {
     /// Whether the prompt asks for what the text reports happened: dated results, decisions and changes (a
     /// personal assistant's memory needs the record), never the status or progress of what is still pending.
     /// Off, the prompt asks for no outcomes, as a deal's memory wants, whose status `aggregates` derives; a model
-    /// may still write some where the schema's own predicates ask for them.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub outcomes: bool,
+    /// may still write some where the schema's own predicates ask for them. `true` asks for every episode, source
+    /// prefixes (`["slack:"]`) for those episodes alone: a scope that holds calls about deals and threads about
+    /// its own work records what the threads say happened, and leaves the deals to the aggregation.
+    #[serde(default, skip_serializing_if = "Outcomes::is_off")]
+    pub outcomes: Outcomes,
+}
+
+/// `extract.outcomes`: every episode (`true`), none (`false`, the default), or the episodes whose source starts
+/// with one of the prefixes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Outcomes {
+    All(bool),
+    Sources(Vec<String>),
+}
+
+impl Default for Outcomes {
+    fn default() -> Self {
+        Outcomes::All(false)
+    }
+}
+
+impl Outcomes {
+    pub fn is_off(&self) -> bool {
+        match self {
+            Outcomes::All(on) => !on,
+            Outcomes::Sources(prefixes) => prefixes.is_empty(),
+        }
+    }
+
+    /// Whether an episode from `source` is asked for outcomes.
+    pub fn asked_for(&self, source: &str) -> bool {
+        match self {
+            Outcomes::All(on) => *on,
+            Outcomes::Sources(prefixes) => prefixes.iter().any(|p| source.starts_with(p.as_str())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod outcomes_tests {
+    use super::Outcomes;
+
+    #[test]
+    fn a_flag_or_source_prefixes() {
+        let parse = |j: &str| serde_json::from_str::<Outcomes>(j).unwrap();
+        assert!(parse("true").asked_for("ampup:meeting:1"));
+        assert!(!parse("false").asked_for("slack:ampup:thread:C1:2"));
+        let threads = parse(r#"["slack:"]"#);
+        assert!(threads.asked_for("slack:ampup:thread:C1:2"));
+        assert!(!threads.asked_for("ampup:meeting:1"));
+        assert!(!threads.is_off() && parse("[]").is_off() && Outcomes::default().is_off());
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
