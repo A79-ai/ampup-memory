@@ -2450,14 +2450,17 @@ async fn ingest_episodes(
             .get_or_try_init(|| store.ensure_scope(&state.scope))
             .await?;
     }
-    // An entry the engine doesn't accept is the caller's mistake; anything else is ours. The episode cap
-    // (`workspace::check_write`) is the commit's, on this scope.
+    // An entry the engine doesn't accept (an ACL entry, an episode's type, an `about` id the scope's schema has
+    // no type for) is the caller's mistake; anything else is ours. The episode cap (`workspace::check_write`) is
+    // the commit's, on this scope.
     store
         .commit(scope, actor, &episodes, &[])
         .await
         .map_err(|e| {
             let m = e.to_string();
-            match m.starts_with("invalid ACL entry") || m.starts_with(crate::episode_types::REFUSED)
+            match m.starts_with("invalid ACL entry")
+                || m.starts_with(crate::episode_types::REFUSED)
+                || e.is::<crate::AboutRefused>()
             {
                 true => bad(m),
                 false => e,
@@ -7597,7 +7600,7 @@ async fn doctor_report(
             "learning": learning,
             "notes": notes.len(),
             "ratified": ratified,
-            "evidence_bar": crate::sessions::min_evidence(),
+            "evidence_bar": crate::sessions::min_evidence(dir.as_ref(), scope),
             "trial": crate::sessions::trial_share(),
             "holdout": crate::sessions::holdout_share(),
         },
@@ -8004,11 +8007,12 @@ fn served_text(served: &crate::sessions::Served) -> String {
             situation,
             note,
             evidence,
+            bar,
             skills,
         } => format!(
             "Situation: `{situation}`\n{}\n\n{note}\n\n{}",
             crate::advice::named(skills),
-            evidence.line()
+            evidence.line(*bar)
         ),
         Served::Procedures {
             situation,
@@ -8034,6 +8038,7 @@ fn served_json(served: &crate::sessions::Served) -> Value {
             note,
             evidence,
             skills,
+            ..
         } => {
             json!({"situation": situation, "advice": note, "evidence": evidence, "skills": skills})
         }

@@ -2020,20 +2020,22 @@ impl Store {
         }
     }
 
-    /// In a typed scope, every id an episode is about must name one of the schema's types.
+    /// In a typed scope, every id an episode is about must name one of the schema's types. One that doesn't
+    /// refuses the write as [`AboutRefused`], naming the episode by its place in `episodes`.
     async fn check_about(&self, scope: &Scope, branch: &str, episodes: &[Episode]) -> Result<()> {
         if episodes.iter().all(|e| e.about.is_empty()) {
             return Ok(());
         }
         if let Some(schema) = self.write_schema(scope, branch).await? {
-            for e in episodes {
+            for (i, e) in episodes.iter().enumerate() {
                 for id in &e.about {
-                    anyhow::ensure!(
-                        schema.entity_type(id).is_some(),
-                        "episode {} is about {id:?}, which names no type of schema {}",
-                        e.episode_id,
-                        schema.name
-                    );
+                    if schema.entity_type(id).is_none() {
+                        return Err(AboutRefused(format!(
+                            "episodes[{i}]: episode {} is about {id:?}, which names no type of schema {}",
+                            e.episode_id, schema.name
+                        ))
+                        .into());
+                    }
                 }
             }
         }
@@ -6255,6 +6257,20 @@ impl std::fmt::Display for HeadsMoved {
 }
 
 impl std::error::Error for HeadsMoved {}
+
+/// A write refused because an episode is about an id that names no type of the scope's schema
+/// ([`Store::check_about`]): the caller's mistake, so a server answers it as one (400). Its message names the
+/// episode as `episodes[i]`.
+#[derive(Debug)]
+pub struct AboutRefused(pub String);
+
+impl std::fmt::Display for AboutRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AboutRefused {}
 
 /// Cache key of a data file: its path plus its delete files, so new row deletes force a re-read.
 fn file_key(task: &FileScanTask) -> String {

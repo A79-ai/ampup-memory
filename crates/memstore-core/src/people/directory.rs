@@ -667,6 +667,11 @@ pub struct Settings {
     /// note with its procedures scored 42%.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_procedures: Option<bool>,
+    /// The people a note learned from runs must have helped (each by their latest judged session) before it is
+    /// served outside the trial arm (`crate::sessions`), over the server's `MEMSTORE_ADVICE_EVIDENCE`. 0 serves
+    /// every note: where agents ask outside sessions (a review bot's `POST /advice`), no session ever judges one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_evidence: Option<usize>,
     /// Whether the engine reads every episode of the scope no goal extracts for facts, goal-blind
     /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no schema naming it
     /// set up. A model call per episode, so an admin opts in; `MEMSTORE_EXTRACT_GOAL_BLIND=1` turns it on
@@ -692,6 +697,7 @@ impl Settings {
             && self.compile_sources.is_none()
             && self.advice.is_none()
             && self.advice_procedures.is_none()
+            && self.advice_evidence.is_none()
             && self.extract.is_none()
             && !self.sets_models()
     }
@@ -712,6 +718,9 @@ impl Settings {
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
+        }
+        if other.advice_evidence.is_some() {
+            self.advice_evidence = other.advice_evidence;
         }
         if other.extract.is_some() {
             self.extract = other.extract;
@@ -1501,6 +1510,20 @@ impl Directory {
         self.setting(scope, |s| s.advice_procedures, false)
     }
 
+    /// The people a learned note must have helped before `scope` serves it outside the trial arm
+    /// (`crate::sessions::min_evidence`): its team's `advice_evidence` setting, else its org's; none (the server's
+    /// `MEMSTORE_ADVICE_EVIDENCE`) where neither sets it, or in a scope the directory doesn't hold.
+    pub fn advice_evidence(&self, scope: &crate::Scope) -> Option<usize> {
+        let org = scope.org_name().and_then(|o| self.orgs.get(o))?;
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(|s| s.advice_evidence)
+            .or(org.settings.advice_evidence)
+    }
+
     /// The model `scope` runs a job on (`pick`: [`Settings::extract_model`], `compile_model` or `aip_model`):
     /// its team's, else its org's; none (the server's own) where neither names one, or in a scope the
     /// directory doesn't hold.
@@ -1911,6 +1934,7 @@ impl Change {
                     && settings.compile.is_none()
                     && settings.advice.is_none()
                     && settings.advice_procedures.is_none()
+                    && settings.advice_evidence.is_none()
                     && settings.extract.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
@@ -2350,7 +2374,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

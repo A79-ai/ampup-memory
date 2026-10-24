@@ -14,7 +14,8 @@
 //! Once ended, the judge (the advice model) reads the transcript and the notes served and says, for each,
 //! whether the agent applied it and whether it helped, and how the session turned out. Its verdicts are kept
 //! on the entry, as candidate evidence: [`evidence`] tallies them per situation, with the outcomes of the
-//! sessions in each arm. A note is served only once its tally ratifies it ([`Tally::ratified`]), except in the
+//! sessions in each arm. A note is served only once its tally ratifies it ([`Tally::ratified`]) against the
+//! scope's evidence bar ([`min_evidence`]: its org's or team's `advice_evidence`, else the server's), except in the
 //! trial arm (`MEMSTORE_ADVICE_TRIAL`, default 0.2 of sessions), whose sessions are where a candidate is tried.
 
 use crate::qa_log::StoreQaLog as _;
@@ -26,6 +27,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::extract::Extractor;
+use crate::people::directory::Directory;
 use crate::qa_log::{Logged, SessionPart};
 use crate::runs::Refused;
 use crate::{Episode, MAIN, Principal, Scope, Store, now_micros};
@@ -80,13 +82,22 @@ fn share(var: &str, default: f64) -> f64 {
         .map_or(default, |s| s.clamp(0.0, 1.0))
 }
 
-/// The people a note must have helped before it is served outside the trial arm: `MEMSTORE_ADVICE_EVIDENCE`,
+/// The people a note must have helped before `scope` serves it outside the trial arm: its team's or org's
+/// `advice_evidence` setting (`Directory::advice_evidence`), else the server's `MEMSTORE_ADVICE_EVIDENCE`,
 /// default 3 (0 serves every note).
-pub fn min_evidence() -> usize {
-    std::env::var("MEMSTORE_ADVICE_EVIDENCE")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(3)
+pub fn min_evidence(dir: Option<&Directory>, scope: &Scope) -> usize {
+    dir.and_then(|d| d.advice_evidence(scope))
+        .unwrap_or_else(|| {
+            std::env::var("MEMSTORE_ADVICE_EVIDENCE")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(3)
+        })
+}
+
+/// [`min_evidence`] in `scope`, as the directory has it now.
+pub async fn evidence_bar(store: &Store, scope: &Scope) -> Result<usize> {
+    Ok(min_evidence(Some(&Directory::load(store).await?), scope))
 }
 
 /// How long a session may go without a step before the server ends it: `MEMSTORE_SESSION_IDLE_SECS`, default
@@ -181,12 +192,13 @@ pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Re
 
 /// What a session's advice step shows the agent.
 pub enum Served {
-    /// A note, served for the first time in the session, with its evidence so far, and the skills it serves
-    /// (`crate::advice::Skill`).
+    /// A note, served for the first time in the session, with its evidence so far and the bar it is judged by
+    /// ([`min_evidence`]), and the skills it serves (`crate::advice::Skill`).
     Note {
         situation: String,
         note: String,
         evidence: Tally,
+        bar: usize,
         skills: Vec<crate::advice::Skill>,
     },
     /// Procedures without a note: a situation's that has none (or none ratified yet), or a skill's no situation
@@ -268,6 +280,7 @@ pub async fn advise(
                 situation: k,
                 note,
                 evidence,
+                bar: evidence_bar(store, scope).await?,
                 skills,
             }
         }
@@ -777,10 +790,10 @@ pub struct Tally {
 
 impl Tally {
     /// The note's value: the success rate of the sessions it was served in less that of the sessions it was
-    /// withheld from (the holdout arm), once each side has [`min_evidence`] decided sessions. None until then,
-    /// or with no holdout arm.
-    pub fn value(&self) -> Option<f64> {
-        let n = min_evidence().max(1);
+    /// withheld from (the holdout arm), once each side has `bar` ([`min_evidence`]) decided sessions. None until
+    /// then, or with no holdout arm.
+    pub fn value(&self, bar: usize) -> Option<f64> {
+        let n = bar.max(1);
         let (served, withheld) = (
             self.served_succeeded + self.served_failed,
             self.withheld_succeeded + self.withheld_failed,
@@ -797,24 +810,23 @@ impl Tally {
     /// Whether the note has the evidence to be served outside the trial arm. With a holdout comparison
     /// ([`value`](Self::value)): the sessions it was served in succeeded more often than those it was withheld
     /// from, and the judge didn't find it unhelpful more often than helpful. Without one: it helped at least
-    /// [`min_evidence`] people (each by their latest judged session), more than it didn't help.
-    pub fn ratified(&self) -> bool {
-        let n = min_evidence();
-        if n == 0 {
+    /// `bar` ([`min_evidence`]) people (each by their latest judged session), more than it didn't help.
+    pub fn ratified(&self, bar: usize) -> bool {
+        if bar == 0 {
             return true;
         }
-        match self.value() {
+        match self.value(bar) {
             Some(v) => v > 0.0 && self.helped >= self.not_helped,
-            None => self.helped >= n && self.helped > self.not_helped,
+            None => self.helped >= bar && self.helped > self.not_helped,
         }
     }
 
-    /// The tally in a line, as an agent is shown it with the note.
-    pub fn line(&self) -> String {
+    /// The tally in a line, as an agent is shown it with the note, judged by `bar` ([`min_evidence`]).
+    pub fn line(&self, bar: usize) -> String {
         if self.served + self.withheld == 0 {
             return "Evidence: none yet (a candidate: no judged session has used it).".into();
         }
-        let value = match self.value() {
+        let value = match self.value(bar) {
             Some(v) => format!(
                 ", value {:+.0} points of success rate over the holdout",
                 v * 100.0
@@ -825,7 +837,7 @@ impl Tally {
             "{}{value} so far (each person's latest judged session): served to {}, applied by {}, helped {}, \
              didn't help {}; sessions it was served in: {} succeeded, {} failed; withheld (holdout): {} sessions, \
              {} succeeded, {} failed.",
-            if self.ratified() {
+            if self.ratified(bar) {
                 "Evidence (ratified)"
             } else {
                 "Evidence (a candidate, still being tried)"
@@ -926,20 +938,24 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
 }
 
 /// The notes a session in `arm` (none: a caller outside sessions) may be served: in the trial arm, or with no
-/// bar, every one (`None`); else those [`Tally::ratified`].
+/// bar in `scope` ([`min_evidence`]), every one (`None`); else those [`Tally::ratified`].
 pub async fn notes_for(
     store: &Store,
     scope: &Scope,
     arm: Option<&str>,
 ) -> Result<Option<std::collections::BTreeSet<String>>> {
-    if arm == Some("trial") || min_evidence() == 0 {
+    if arm == Some("trial") {
+        return Ok(None);
+    }
+    let bar = evidence_bar(store, scope).await?;
+    if bar == 0 {
         return Ok(None);
     }
     Ok(Some(
         evidence(store, scope)
             .await?
             .into_iter()
-            .filter(|(_, t)| t.ratified())
+            .filter(|(_, t)| t.ratified(bar))
             .map(|(k, _)| k)
             .collect(),
     ))

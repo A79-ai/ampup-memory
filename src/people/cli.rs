@@ -204,8 +204,8 @@ pub enum OrgCmd {
         clear: bool,
     },
     /// Show the org's settings, or set them (the org's, or with --team one team's): what it compiles skills
-    /// from, whether it learns advice, serves a note with its procedures and extracts goal-blind (org admins),
-    /// and the models it runs on, on the server's backends
+    /// from, whether it learns advice, serves a note with its procedures, the evidence a note needs before it is
+    /// served and whether it extracts goal-blind (org admins), and the models it runs on, on the server's backends
     /// (the operator only, as a model spends the platform's budget; "" puts one back to the server's)
     Settings {
         org: String,
@@ -224,6 +224,10 @@ pub enum OrgCmd {
         /// Serve a situation's learned note with its linked procedures (default false: the note alone)
         #[arg(long)]
         advice_procedures: Option<bool>,
+        /// The people a learned note must have helped before it is served outside the trial arm (default: the
+        /// server's MEMSTORE_ADVICE_EVIDENCE, else 3; 0 serves every note)
+        #[arg(long)]
+        advice_evidence: Option<usize>,
         /// Extract episodes no goal reads, goal-blind (default false)
         #[arg(long)]
         extract: Option<bool>,
@@ -959,6 +963,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             compile_sources,
             advice,
             advice_procedures,
+            advice_evidence,
             extract,
             extract_model,
             compile_model,
@@ -971,6 +976,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                     .map(crate::compile::parse_sources),
                 advice: *advice,
                 advice_procedures: *advice_procedures,
+                advice_evidence: *advice_evidence,
                 extract: *extract,
                 extract_model: extract_model.clone(),
                 compile_model: compile_model.clone(),
