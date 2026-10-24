@@ -741,8 +741,9 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             String::new()
         } else {
             format!(
-                "Already in memory, and named in this text: {}. When the text is about one of these, use its id \
-                 exactly as written here; make up a new `<type>:<name>` only for something not listed.\n",
+                "Already in memory, and this text may be about: {}. When the text is about one of these, even \
+                 under another name or a narrower one, use its id exactly as written here; make up a new \
+                 `<type>:<name>` only for something none of these is.\n",
                 listed.join(", ")
             )
         },
@@ -969,7 +970,8 @@ impl Listing {
     /// reader of `ep` may read: a subject only some of them may see is never shown, so the model can't carry its
     /// name into a fact the others read. An episode with no ACL lists nothing. People of ours and theirs (a rep, a
     /// contact) are not listed: the connector names them by address, and a bare name must not stand in for it. A
-    /// subject is named when every word of its name is in the text; those with more words, then more facts, first.
+    /// subject is named when the text holds at least half of its name's words, as the index stems them
+    /// ([`name_said_by`]); those the text says more of, then with more facts, first.
     fn named_in(&self, offer: &Offer, ep: &Episode, text: &str) -> Vec<String> {
         // A forgotten episode lists nothing: its stand-in reader may read every other forgotten episode, and a
         // restore would widen what its facts show.
@@ -978,8 +980,8 @@ impl Listing {
             return vec![];
         }
         let named = nameable(offer);
-        let words = crate::search::terms(text);
-        let mut hits: Vec<(usize, usize, &String)> = self
+        let stems = crate::search::stems(text);
+        let mut hits: Vec<(usize, usize, usize, &String)> = self
             .subjects
             .iter()
             .filter(|(id, _)| {
@@ -988,20 +990,61 @@ impl Listing {
                     && discovered(offer, &named, id, "").as_ref() == Some(*id)
             })
             .filter_map(|(id, facts)| {
-                let name: Vec<&str> = id.split_once(':')?.1.split('_').collect();
-                let says = name.iter().all(|w| words.contains(*w))
-                    && name.iter().any(|w| crate::search::informative(w));
+                let (share, said) = name_said_by(id.split_once(':')?.1, &stems)?;
                 let readable = facts
                     .iter()
                     .any(|(c, f)| readers.iter().all(|who| self.vis.allows(c, f, who, None)));
-                (says && readable).then_some((name.len(), facts.len(), id))
+                readable.then_some((share, said, facts.len(), id))
             })
             .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.cmp(&a.1))
+                .then(b.2.cmp(&a.2))
+                .then(a.3.cmp(b.3))
+        });
         hits.into_iter()
             .take(MAX_LISTED)
-            .map(|(_, _, id)| id.clone())
+            .map(|(_, _, _, id)| id.clone())
             .collect()
+    }
+}
+
+/// How far a subject's name (`claude_usage_limits`, `lee_whitman_hart`) is said by a text, given the
+/// text's words as the index stems them: the share (percent) and count of the name's informative words the text
+/// holds, when it holds at least half of them. Stemming makes `limit` say `limits`; half the words makes "Sam
+/// Lee" say `lee_whitman_hart` and a thread about the Claude usage limit say `claude_usage_limits`, so
+/// the model is shown the id to reuse instead of coining `claude_session_limit` beside it. A name with no
+/// informative word, or one the text says less than half of, is not said.
+pub(super) fn name_said_by(name: &str, stems: &HashSet<String>) -> Option<(usize, usize)> {
+    let words: Vec<String> = name
+        .split('_')
+        .filter(|w| crate::search::informative(w))
+        .flat_map(crate::search::stems)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let said = words.iter().filter(|w| stems.contains(*w)).count();
+    (said * 2 >= words.len()).then_some((said * 100 / words.len(), said))
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::name_said_by;
+    use crate::search::stems;
+
+    #[test]
+    fn a_name_is_said_by_half_its_words_stemmed() {
+        let text =
+            stems("Sanjay hit the Claude Code session limit again; Victor made a new account");
+        assert_eq!(name_said_by("claude_usage_limits", &text), Some((66, 2)));
+        assert_eq!(name_said_by("claude_session_limit", &text), Some((100, 3)));
+        assert_eq!(name_said_by("daytona_runtime", &text), None);
+        let email = stems("Robin, I reviewed the pilot proposal. Best regards, Sam Lee");
+        assert_eq!(name_said_by("lee_whitman_hart", &email), None);
+        assert_eq!(name_said_by("dana_lee", &email), Some((50, 1)));
+        assert_eq!(name_said_by("the_and_of", &email), None);
     }
 }
 

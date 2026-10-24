@@ -285,8 +285,9 @@ pub(super) fn prompts(f: &Frame, units: &[Unit]) -> Vec<String> {
         String::new()
     } else {
         format!(
-            "Already in memory, and named in this text: {}. When a fact is about one of these, use its id exactly as \
-             written here; make up a new `<type>:<name>` only for something not listed.\n",
+            "Already in memory, and this text may be about: {}. When a fact is about one of these, even under \
+             another name or a narrower one, use its id exactly as written here; make up a new `<type>:<name>` \
+             only for something none of these is.\n",
             f.listed.join(", ")
         )
     };
