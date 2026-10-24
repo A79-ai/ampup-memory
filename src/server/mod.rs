@@ -6991,6 +6991,8 @@ async fn mcp(
                             valid_at,
                             rank_at,
                             since,
+                            until: when.1,
+                            kinds: &kinds,
                             order,
                             max_chars: args["max_chars"]
                                 .as_u64()

@@ -55,6 +55,12 @@ pub(super) struct Ask<'a> {
     pub valid_at: Option<i64>,
     pub rank_at: Option<i64>,
     pub since: Option<i64>,
+    /// The source text shown keeps to the same dates: from episodes that occurred from `since` to `until`
+    /// (`as_of` or `end_date`, whichever is earlier).
+    pub until: Option<i64>,
+    /// `search_memory`'s `episode_type`: the facts come only from episodes of these types (`only` says so),
+    /// and the source text too. Empty: any type.
+    pub kinds: &'a [&'a str],
     pub order: Order,
     pub max_chars: usize,
 }
@@ -423,7 +429,7 @@ pub(super) async fn search(
             &[],
             &search::passages::PassageFilter {
                 occurred_from: ask.since,
-                occurred_to: ask.valid_at.filter(|&t| t < i64::MAX).or(ask.rank_at),
+                occurred_to: ask.until,
                 ..Default::default()
             },
             PASSAGE_POOL,
@@ -439,6 +445,13 @@ pub(super) async fn search(
             })
             .into_iter()
             .filter(|p| !cited.contains(p.passage.episode_id.as_str()))
+            .filter(|p| {
+                ask.kinds.is_empty()
+                    || session
+                        .vis()
+                        .episode_type(&p.passage.episode_id)
+                        .is_some_and(|k| ask.kinds.contains(&k))
+            })
             .filter(|p| words.content.is_empty() || words.in_text(&p.passage.text))
             .filter(|p| seen.insert(p.passage.episode_id.clone()))
             .take(PASSAGES)
