@@ -87,6 +87,46 @@ pub struct Extract {
     /// its own work records what the threads say happened, and leaves the deals to the aggregation.
     #[serde(default, skip_serializing_if = "Outcomes::is_off")]
     pub outcomes: Outcomes,
+    /// Who writes the episodes, when one person writes them all (a personal memory's notes): the id their facts
+    /// are about, and the names the text may call them by. Facts the model files under an id made from one of those
+    /// names (`person:alex` for `"names": ["Alex Valdez"]`) are filed under `id`, so the writer is one subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<Writer>,
+}
+
+/// `extract.writer`: the id the episodes' writer is known by (`person:me`), and the names they go by.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Writer {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+impl Writer {
+    /// `id` when `other` is an id of the writer's type made from one of their names: a name's words joined with
+    /// `_`, or its first word (`person:alex`, `person:alex_vance`), in any case. None for any other id, and for
+    /// the writer's own.
+    pub fn of(&self, other: &str) -> Option<&str> {
+        let (ty, _) = self.id.split_once(':')?;
+        let (t, name) = other.trim().split_once(':')?;
+        if t != ty || other.trim() == self.id {
+            return None;
+        }
+        let slug = |s: &str| -> Vec<String> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let name = slug(name).join("_");
+        self.names
+            .iter()
+            .map(|n| slug(n))
+            .filter(|w| !w.is_empty())
+            .any(|w| name == w.join("_") || name == w[0])
+            .then_some(self.id.as_str())
+    }
 }
 
 /// `extract.outcomes`: every episode (`true`), none (`false`, the default), or the episodes whose source starts
@@ -317,6 +357,15 @@ impl Schema {
             );
             if let Some(a) = &x.aggregates {
                 a.check(&format!("schema {} extract", self.name))?;
+            }
+            if let Some(w) = &x.writer {
+                ensure!(
+                    w.id.split_once(':')
+                        .is_some_and(|(t, n)| self.types.contains_key(t) && !n.trim().is_empty()),
+                    "schema {}: extract.writer.id {:?} must be <type>:<name> of a declared type",
+                    self.name,
+                    w.id
+                );
             }
         }
         ensure!(

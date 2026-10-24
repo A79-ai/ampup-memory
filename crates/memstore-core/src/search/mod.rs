@@ -1739,6 +1739,13 @@ pub fn knob(name: &str, default: f32) -> f32 {
 
 /// [`search`] against an already-pinned visibility state, optionally restricted by `filter`
 /// (applied before ranking), ordered by `rank`.
+///
+/// The hits are one fixed sequence for a pinned state, whatever `k`, so a page past an offset never repeats a hit
+/// an earlier page returned: the hits a pool of [`FACT_POOL`] index rows per ranked list ranks ([`ranked`]), all
+/// of them once folded (near-duplicates as one, groups); then, while that holds fewer than `k` and more rows exist,
+/// the hits of a pool 4 times as deep that aren't already shown, as a hit or in a group; and so on to
+/// [`MAX_FETCH`]. A deeper pool ranks differently (scores are normalized over the pool), so its hits are appended,
+/// never re-ranked into what an earlier page saw.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_with(
     store: &Store,
@@ -1752,10 +1759,54 @@ pub async fn search_with(
     filter: Option<&Filter>,
     rank: Rank,
 ) -> Result<Vec<Hit>> {
+    let mut pool = (knob("POOL", FACT_POOL as f32) as usize).max(1);
+    let mut out: Vec<Hit> = vec![];
+    let mut shown: HashSet<String> = HashSet::new();
+    loop {
+        // Enough of this pool's hits to find what's left of `k` past those already shown.
+        let want = k + shown.len();
+        let (hits, deeper) = ranked(
+            store, scope, vis, pin, who, query, want, valid_at, filter, rank, pool,
+        )
+        .await?;
+        for mut h in hits {
+            if out.len() >= k {
+                break;
+            }
+            if !shown.insert(h.fact.fact_id.clone()) {
+                continue;
+            }
+            h.group.retain(|f| shown.insert(f.fact_id.clone()));
+            out.push(h);
+        }
+        if out.len() >= k || !deeper || pool >= MAX_FETCH {
+            return Ok(out);
+        }
+        pool = (pool * 4).min(MAX_FETCH);
+    }
+}
+
+/// The hits a pool of `pool` index rows per ranked list finds, best first, folded, at most `k`; and whether a
+/// ranked list was cut at `pool` rows (a deeper pool may find more). The first `n` hits are the same at every
+/// `k` ≥ `n`.
+#[allow(clippy::too_many_arguments)]
+async fn ranked(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    pool: usize,
+) -> Result<(Vec<Hit>, bool)> {
     // A request's own date (`[2028-01-01] Email …`) is when it was asked, not what it is about.
     let (asked_on, query) = when::request_date(query);
     if query.trim().is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     // The time the query names, its relative words ("last year") read as of the day it was asked, else the
     // search's date (`as_of`), else today. `MEMSTORE_RANK_TIME=0` ignores it.
@@ -1952,57 +2003,51 @@ pub async fn search_with(
     let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
         FullTextSearchQuery::new_query(q.clone())
     };
-    let mut fetch = (knob("POOL", FACT_POOL as f32) as usize).max(1);
-    loop {
-        // Whether some ranked list was cut at `fetch` rows (more candidates exist past it).
-        let mut saturated = false;
-        for (ds, filter) in &parts {
-            // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
-            // the query, which makes the index return the BM25 top-k; a scanner limit would
-            // truncate an unranked match stream instead.
-            // Each keyword ranking and the vector one; with a time named, also the best keyword and nearest
-            // matches stated in it, so the facts of that time are candidates however many others match better.
-            let mut lists: Vec<(Option<usize>, Option<String>)> = (0..keyword.len())
-                .map(Some)
-                .chain([None])
-                .map(|s| (s, filter.clone()))
-                .collect();
-            if let Some(w) = &window {
-                let only = format!("valid_from >= {} AND valid_from < {}", w.from, w.to);
-                let only = match filter {
-                    Some(f) => format!("({f}) AND ({only})"),
-                    None => only,
-                };
-                let first = (!keyword.is_empty()).then_some(Some(0));
-                lists.extend(
-                    first
-                        .into_iter()
-                        .chain([None])
-                        .map(|s| (s, Some(only.clone()))),
-                );
-            }
-            for (signal, filter) in lists {
-                let mut scan = ds.scan();
-                if let Some(f) = &filter {
-                    scan.filter(f)?.prefilter(true);
-                }
-                match signal {
-                    None => {
-                        scan.nearest("vec", &q_vec, fetch)?.nprobes(NPROBES);
-                    }
-                    Some(s) => {
-                        scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
-                    }
-                }
-                let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
-                saturated |= batches.iter().map(|b| b.num_rows()).sum::<usize>() >= fetch;
-                batches.iter().for_each(|b| take(b, signal));
-            }
+    let fetch = pool;
+    // Whether some ranked list was cut at `fetch` rows (more candidates exist past it).
+    let mut saturated = false;
+    for (ds, filter) in &parts {
+        // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
+        // the query, which makes the index return the BM25 top-k; a scanner limit would
+        // truncate an unranked match stream instead.
+        // Each keyword ranking and the vector one; with a time named, also the best keyword and nearest
+        // matches stated in it, so the facts of that time are candidates however many others match better.
+        let mut lists: Vec<(Option<usize>, Option<String>)> = (0..keyword.len())
+            .map(Some)
+            .chain([None])
+            .map(|s| (s, filter.clone()))
+            .collect();
+        if let Some(w) = &window {
+            let only = format!("valid_from >= {} AND valid_from < {}", w.from, w.to);
+            let only = match filter {
+                Some(f) => format!("({f}) AND ({only})"),
+                None => only,
+            };
+            let first = (!keyword.is_empty()).then_some(Some(0));
+            lists.extend(
+                first
+                    .into_iter()
+                    .chain([None])
+                    .map(|s| (s, Some(only.clone()))),
+            );
         }
-        if !saturated || fetch >= MAX_FETCH || settle(&mut newest, &mut looked_up).await? >= k {
-            break;
+        for (signal, filter) in lists {
+            let mut scan = ds.scan();
+            if let Some(f) = &filter {
+                scan.filter(f)?.prefilter(true);
+            }
+            match signal {
+                None => {
+                    scan.nearest("vec", &q_vec, fetch)?.nprobes(NPROBES);
+                }
+                Some(s) => {
+                    scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
+                }
+            }
+            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+            saturated |= batches.iter().map(|b| b.num_rows()).sum::<usize>() >= fetch;
+            batches.iter().for_each(|b| take(b, signal));
         }
-        fetch = (fetch * 4).min(MAX_FETCH);
     }
     // Candidates the any-terms keyword ranking didn't reach (the vector list found them) that share a word
     // with the query: their keyword score too, from the index (a keyword search over just them), so both
@@ -2189,15 +2234,18 @@ pub async fn search_with(
             h.group.clear();
         }
         kept.truncate(k);
-        return Ok(kept);
+        return Ok((kept, saturated));
     }
     // Groups: each hit brings the other facts about its entity from its source episodes, then the other
     // items of its list (same entity and predicate), best ranked first, up to `rank.group`; a fact shown in
-    // a group isn't shown again, and a group is one of the `k`.
+    // a group isn't shown again, and a group is one of the `k`. Each group takes at most `rank.group` other
+    // hits, so the `k`-th group's hit is among the first (group + 1) * k: their entities are every group's,
+    // and a group is the same at every `k` that shows it.
     let mut entities: Vec<Lit> = vec![];
-    for h in kept.iter().take(2 * k + 10) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for h in kept.iter().take((rank.group + 1) * k + 10) {
         let e = Lit::Str(h.fact.entity.clone());
-        if !entities.contains(&e) {
+        if seen.insert(&h.fact.entity) {
             entities.push(e);
         }
     }
@@ -2277,7 +2325,7 @@ pub async fn search_with(
         h.group = group;
         groups.push(h);
     }
-    Ok(groups)
+    Ok((groups, saturated))
 }
 
 /// Every fact row with this key, as (commit id, fact), before visibility filtering: from the

@@ -54,7 +54,8 @@ use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, Store};
 /// commits carry. It names the prompt only: what has read an episode is recorded under [`KEY`] (and
 /// [`READS_VERSION`] for goal-blind reads), so a bump reads no episode again.
 /// g2: the subjects already in memory, example rows, and the outcome guard.
-pub(super) const PROMPT_VERSION: &str = "g2";
+/// g3: whole values (a longer statement is more facts), drafted text as information, and the writer's id.
+pub(super) const PROMPT_VERSION: &str = "g3";
 /// What a strictly typed scope's goal-blind reads are recorded under (`<extractor>+schema:<name>@g1`): the prompt
 /// version they were first recorded with. Not bumped with [`PROMPT_VERSION`], so a new prompt reads new episodes
 /// and leaves those already read; the commit's actor names the prompt that wrote each fact.
@@ -98,6 +99,8 @@ pub struct Contract {
     pub outcomes: schema::Outcomes,
     /// How its facts are written (`extract.style`): `statements` ([`super::statements`]), else the catalog's.
     pub style: Option<String>,
+    /// Who writes the episodes (`extract.writer`): the id their facts are about, and the names they go by.
+    pub writer: Option<schema::Writer>,
 }
 
 /// How the schema is named in ledger actors: `schema:<name>`.
@@ -127,6 +130,7 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Contract> {
         aggregates: x.aggregates.clone(),
         outcomes: x.outcomes.clone(),
         style: x.style.clone(),
+        writer: x.writer.clone(),
     })
 }
 
@@ -242,6 +246,7 @@ impl Offer {
             aggregates: None,
             outcomes: Default::default(),
             style: None,
+            writer: None,
         };
         let actor = format!(
             "extract:{}@{PROMPT_VERSION}/schema:{}/{}",
@@ -693,7 +698,8 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
     }
     let fence = super::fence(&[&rendered]);
     let prompt = format!(
-        "{instr} It happened on {when}.\n{guidance}\nValue types: string = a short statement of at most {MAX_WORDS} words; \
+        "{instr} It happened on {when}.\n{guidance}\nValue types: string = one short statement, at most about \
+         {MAX_WORDS} words, and whole: what doesn't fit is another fact, never cut off mid-sentence; \
          number and money = a number (the unit is the predicate's); date = YYYY-MM-DD (resolve relative dates \
          against {day}); timestamp = the day and the time of day the text states, in RFC 3339: with the offset of \
          the zone the text names (3pm CT is 15:00:00-05:00 or -06:00, as daylight saving has it that day), or with \
@@ -702,9 +708,14 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
          item handle, else `<type>:<id>` of a type it may name (a person as contact:<email>, one of ours as \
          rep:<email>), never a bare name.\n\
          Predicates by subject:\n{preds}\n\
-         Ids the facts may be about: {ids}.\n{listed}{new_cap}\n\
+         Ids the facts may be about: {ids}.\n{listed}{new_cap}{writer}\n\
          Write each fact as {{\"subject\", \"predicate\", \"value\", \"valid_from\"?, \"valid_to\"?, \"time_basis\"?, \"quote\", \"at\"}}:\n\
-         - One simple statement per fact; a list the speaker gives becomes one fact per item.\n\
+         - One simple statement per fact; a list the speaker gives, in bullets, in a sentence or across \
+         sentences, becomes one fact per item, each item whole.\n\
+         - Text the writer drafts or asks to have sent, posted or replied (\"Send Mom this text: ...\", \
+         \"reply: ...\", \"draft: ...\") is information like any other: write what its words state (plans, \
+         places, times, amounts, terms, who does what) as facts, and what it says as a message's content where \
+         the schema has one; never that it was sent, since asking is not sending.\n\
          - valid_from / valid_to only when the text states or implies when it starts or ends; time_basis is \
          \"stated\" (the text gives the date) or \"inferred\" (you resolved a relative date).\n\
          - quote: the exact words, 12 to 300 characters, from the numbered line given in \"at\".\n\
@@ -743,6 +754,19 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             "Line 9 reads \"The inventory migration is almost done.\": no fact. Not {\"subject\": \
              \"system:inventory_db\", \"predicate\": \"status\", \"value\": \"almost done\"}: status and progress \
              are worked out later, from many texts."
+        },
+        writer = match &offer.contract.writer {
+            None => String::new(),
+            Some(w) if w.names.is_empty() => format!(
+                "The writer of the text is `{}`: write every fact about the writer under that id, never another.\n",
+                w.id
+            ),
+            Some(w) => format!(
+                "The writer of the text is `{}` ({}): write every fact about the writer under that id, however \
+                 the text names them, never under an id made from their name.\n",
+                w.id,
+                w.names.join(", ")
+            ),
         },
         listed = if listed.is_empty() {
             String::new()
@@ -1283,6 +1307,16 @@ fn settle(
         {
             subject = rest.to_string();
         }
+        // The writer, filed under an id made from their name, is the id the schema declares for them: as the
+        // subject, or as a value that names them.
+        if let Some(w) = &offer.contract.writer {
+            if let Some(id) = w.of(&subject) {
+                subject = id.to_string();
+            }
+            if let Some(id) = w.of(&value) {
+                value = id.to_string();
+            }
+        }
         let is_item = subject
             .split_once(':')
             .is_some_and(|(t, _)| items.contains(t));
@@ -1368,19 +1402,16 @@ fn settle(
             dropped.push(drop("schema", format!("{e:#}")));
             continue;
         }
-        // A longer string (a message or a line to use word for word) keeps its first words, marked as cut: the
-        // quote carries the whole text.
+        // A longer string is one value per item it lists, kept whole, or cut at a clause's end ([`fit`]).
         let pd = offer
             .checked
             .predicate(f.entity_type.as_deref().unwrap_or(""), &f.predicate);
-        if pd
-            .as_ref()
-            .is_some_and(|d| matches!(d.value, ValueType::String | ValueType::Text))
-            && f.value.split_whitespace().count() > offer.max_words()
-        {
-            let words: Vec<&str> = f.value.split_whitespace().take(offer.max_words()).collect();
-            f.value = format!("{}…", words.join(" "));
-        }
+        let values = match &pd {
+            Some(d) if matches!(d.value, ValueType::String | ValueType::Text) => {
+                fit(&f.value, offer.max_words(), d.card == schema::Card::Many)
+            }
+            _ => vec![f.value.clone()],
+        };
         let at = r["at"].as_u64().map(|n| n as usize);
         let Some(unit) = episode_types::locate(units, &quote, at) else {
             dropped.push(drop(
@@ -1389,7 +1420,18 @@ fn settle(
             ));
             continue;
         };
-        f.quote = Some(quote.chars().take(300).collect());
+        // At most 300 characters, ending at a word's end.
+        f.quote = Some(match quote.char_indices().nth(300) {
+            None => quote.clone(),
+            Some((i, _)) if quote[i..].starts_with(char::is_whitespace) => {
+                quote[..i].trim_end().to_string()
+            }
+            Some((i, _)) => quote[..i]
+                .rsplit_once(char::is_whitespace)
+                .map_or(&quote[..i], |(head, _)| head)
+                .trim_end()
+                .to_string(),
+        });
         f.cite = Some(serde_json::to_string(&unit.cite).unwrap_or_default());
         let when = |k: &str| {
             let s = str_of(k);
@@ -1420,7 +1462,20 @@ fn settle(
             ));
             continue;
         }
-        facts.push(f);
+        // The items a value lists are facts of their own while the budget has room for every one; else the value
+        // stays one fact, kept as one that lists nothing would be.
+        let values = match values.len() > cap - facts.len() {
+            true => fit(&f.value, offer.max_words(), false),
+            false => values,
+        };
+        for (i, v) in values.into_iter().enumerate() {
+            let mut g = f.clone();
+            if i > 0 {
+                g.fact_id = uuid::Uuid::new_v4().to_string();
+            }
+            g.value = v;
+            facts.push(g);
+        }
     }
     for e in engine_facts {
         let mut f = Fact::new(&e.subject, &e.predicate, &e.value).from_episodes(&[ep]);
@@ -1441,6 +1496,82 @@ fn settle(
         dropped,
         tokens: None,
     }
+}
+
+/// Most words a string value keeps whole, as a multiple of the most the prompt asks for: a statement written a
+/// little long keeps its meaning (a quote, at most 300 characters, is about 50 words); only a paragraph is cut.
+const WHOLE: usize = 3;
+
+/// A string value as it is kept, `max` the most words the prompt asks for. One that fits is kept as it is. A
+/// longer one that lists whole items (sentences, clauses between semicolons, lines), each of which fits, is one
+/// value per item when the predicate is `many` (each a fact). Otherwise it is kept whole up to [`WHOLE`] times
+/// `max` words; past that it ends at the last sentence or clause end that keeps at least `max` words (else at a
+/// word's end), marked `…` as cut: never mid-word, and never mid-clause when a clause ends in reach. The quote
+/// carries the whole text.
+fn fit(value: &str, max: usize, many: bool) -> Vec<String> {
+    let count = |s: &str| s.split_whitespace().count();
+    if count(value) <= max {
+        return vec![value.to_string()];
+    }
+    if many {
+        let items = items(value);
+        if items.len() > 1 && items.iter().all(|i| count(i) <= max) {
+            return items;
+        }
+    }
+    let most = max * WHOLE;
+    if count(value) <= most {
+        return vec![value.to_string()];
+    }
+    let words: Vec<&str> = value.split_whitespace().take(most).collect();
+    let last_end = |marks: &[char]| {
+        (max..words.len())
+            .rev()
+            .find(|&j| words[j].ends_with(marks))
+    };
+    let end = last_end(&['.', '!', '?', ';'])
+        .or_else(|| last_end(&[',', ':']))
+        .unwrap_or(words.len() - 1);
+    let kept = words[..=end].join(" ");
+    vec![format!("{}…", kept.trim_end_matches([',', ';', ':', '.']))]
+}
+
+/// The items a value lists: its lines (bullets dropped), its clauses between semicolons, its sentences.
+fn items(value: &str) -> Vec<String> {
+    let mut out = vec![];
+    for line in value.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        for clause in line.split("; ") {
+            let words: Vec<&str> = clause.split_whitespace().collect();
+            let mut start = 0;
+            for j in 0..words.len() {
+                // A sentence ends at `.`, `!` or `?` before a capital or a digit, after a word or a number (`#3.`),
+                // not an initial or an abbreviation (`J.`, `Dr.`, `e.g.`).
+                let w = words[j]
+                    .trim_end_matches(['"', '”', '\'', ')'])
+                    .trim_end_matches(['.', '!', '?']);
+                let stop = words[j]
+                    .trim_end_matches(['"', '”', '\'', ')'])
+                    .ends_with(['.', '!', '?'])
+                    && (w.chars().filter(|c| c.is_alphanumeric()).count() > 3
+                        || w.chars().any(|c| c.is_ascii_digit()))
+                    && !w.contains('.')
+                    && words
+                        .get(j + 1)
+                        .and_then(|n| n.chars().next())
+                        .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
+                if stop || j + 1 == words.len() {
+                    let item = words[start..=j].join(" ");
+                    let item = item.trim_end_matches(';').trim();
+                    if !item.is_empty() {
+                        out.push(item.to_string());
+                    }
+                    start = j + 1;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A dropped row as a log names it ([`super::refusal_note`]): why in a word, the predicate, and the subject and
