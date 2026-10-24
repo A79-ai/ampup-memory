@@ -7,7 +7,8 @@
 //! it could write: one exact source (or its other versions, `except` the current one), or one episode that is
 //! there, never under a source the server owns, never by prefix, and it is told only how many. A member, a writer
 //! or reader key and another org's key are refused, and change nothing. Facts an episode alone supports go with
-//! it; facts another episode wrote stay.
+//! it; facts another episode wrote stay. A delete is for good: a deleted version sent again never comes back,
+//! also one a newer version had only retired (`replaces_source`), which sent again alone would.
 
 use std::time::{Duration, Instant};
 
@@ -385,4 +386,56 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     left.sort();
     assert_eq!(live().await, left);
     assert!(!live().await.contains(old));
+
+    // A version a newer one replaced (`replaces_source`) is only retired: sent again, it would be current again.
+    // A delete holds over that for good, whichever way it names the version.
+    let replace = async |bearer: &str, sel: &[(&str, &str)], source: &str, text: &str| -> String {
+        let body = json!({"episodes": [{"source": source, "occurred_at": 1_760_000_000_000_000i64,
+                          "acl": ["group:sales"], "body": text, "replaces_source": true}]});
+        let (status, v) = post(&format!("{s}/ingest"), bearer, sel, &body).await;
+        assert_eq!(status, 200, "{v}");
+        v["episode_ids"][0].as_str().unwrap().to_string()
+    };
+    // By its own id: the connector may name a retired version it wrote, though no reader sees it.
+    let v1 = replace(&a_ingest, &[], "email:hubspot:3", "Lunch Friday?").await;
+    replace(&a_ingest, &[], "email:hubspot:3", "Lunch Friday at noon?").await;
+    let (status, v) = retract(&a_ingest, &[], json!({"episode_id": v1})).await;
+    assert_eq!((status, v), (200, json!({"retracted": 0})));
+    // By its source, with no version current: the retired one is there, so the delete is written.
+    let w1 = replace(&a_ingest, &[], "email:hubspot:4", "Invoice 7 due.").await;
+    let w2 = replace(&a_ingest, &[], "email:hubspot:4", "Invoice 7 paid.").await;
+    let (status, _) = retract(&a_ingest, &[], json!({"episode_id": w2})).await;
+    assert_eq!(status, 200);
+    let (status, v) = retract(&a_ingest, &[], json!({"source": "email:hubspot:4"})).await;
+    assert_eq!((status, v), (200, json!({"retracted": 0})));
+    // As one of the source's other versions.
+    let u1 = replace(&a_ingest, &[], "email:hubspot:5", "Demo at 2?").await;
+    let u2 = replace(&a_ingest, &[], "email:hubspot:5", "Demo at 3?").await;
+    let (status, _) = retract(
+        &a_ingest,
+        &[],
+        json!({"source": "email:hubspot:5", "except": [u2]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // A retired version of a source the server owns is still not the connector's to delete.
+    let m1 = replace(ADMIN_KEY, &in_acme, "mcp:remember_memory:svc:probe", "v1").await;
+    replace(ADMIN_KEY, &in_acme, "mcp:remember_memory:svc:probe", "v2").await;
+    let (status, v) = retract(&a_ingest, &[], json!({"episode_id": m1})).await;
+    assert_eq!((status, &v["error"]), (403, &json!(not_here(&m1))), "{v}");
+    // Every deleted version sent again as its record's current one: none is back.
+    for (source, text, gone) in [
+        ("email:hubspot:1", "Meet Tuesday?", old),
+        ("email:hubspot:2", "Pricing attached.", other),
+        ("note:test:1", "a test record", note1),
+        ("note:test:2", "another test record", note2),
+        ("email:hubspot:3", "Lunch Friday?", &v1),
+        ("email:hubspot:4", "Invoice 7 due.", &w1),
+        ("email:hubspot:4", "Invoice 7 paid.", &w2),
+        ("email:hubspot:5", "Demo at 2?", &u1),
+    ] {
+        replace(&a_ingest, &[], source, text).await;
+        let now = live().await;
+        assert!(!now.contains(gone), "{source} {gone} is back: {now:?}");
+    }
 }

@@ -2211,8 +2211,9 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
 /// for every reader and at every time, from their next read, with every fact citing it; facts other episodes
 /// wrote stay. A plain `source` or `episode_id` also holds for that record arriving again later (a late
 /// retry stays retracted); `except` retracts the source's other versions as they are now and keeps the ones
-/// named, so a record re-sent with a new body keeps its new version and every later one. Replaying a delete
-/// retracts nothing.
+/// named, so a record re-sent with a new body keeps its new version and every later one. A retraction is a
+/// delete, for good: what it names never comes back, also the versions a newer one had superseded (which
+/// `/ingest` would otherwise bring back when written again). Replaying a delete retracts nothing.
 ///
 /// The operator's admin key and an org's admins may retract anything in the scope. An org's `ingest` key may
 /// retract in its own scope only what it could write: one exact source, or one episode that exists, never
@@ -2278,13 +2279,19 @@ async fn retract(
                 )));
             }
             // No standing delete from an ingest key: a source with no episode here yet retracts nothing,
-            // and stays writable.
+            // and stays writable. A version a newer one superseded is here: written again it would be current.
             crate::AclTarget::Source(s) => {
                 if !store
                     .current_episodes(scope)
                     .await?
                     .values()
                     .any(|e| &e.source == s)
+                    && !store
+                        .visibility(scope, crate::MAIN)
+                        .await?
+                        .superseded()
+                        .values()
+                        .any(|source| source == s)
                 {
                     eprintln!(
                         "retract by {actor} in {scope}: source {s:?}: no episodes, nothing held back"
@@ -2292,16 +2299,19 @@ async fn retract(
                     return Ok(json!({"retracted": 0}));
                 }
             }
-            // An id it may write: one that is here now, under a source it could have written. One that
-            // isn't gets the same answer whether it exists or not.
+            // An id it may write: one that is here now (current, or a version a newer one superseded), under
+            // a source it could have written. One that isn't gets the same answer whether it exists or not.
             crate::AclTarget::Episode(id) => {
-                let ok = store
-                    .current_episodes(scope)
-                    .await?
-                    .get(id)
-                    .is_some_and(|e| {
-                        !reserved_source(&e.source) && key.may_write_source(&e.source)
-                    });
+                let source = match store.current_episodes(scope).await?.remove(id) {
+                    Some(e) => Some(e.source),
+                    None => store
+                        .visibility(scope, crate::MAIN)
+                        .await?
+                        .superseded()
+                        .get(id)
+                        .cloned(),
+                };
+                let ok = source.is_some_and(|s| !reserved_source(&s) && key.may_write_source(&s));
                 if !ok {
                     return Err(refuse(format!("no episode {id} this key may retract here")));
                 }
@@ -2363,9 +2373,10 @@ async fn change_acl(state: &State, scope: &Scope, body: &[u8]) -> Result<Value> 
 /// replace the server's own episode, or a goal's document. The operator's key may. A key held to source
 /// prefixes (`memstore apikey sources`) writes only sources under them: one outside refuses the whole batch
 /// (403). An episode sent with `"replaces_source": true` retires its source's other versions once the batch
-/// commits, as `/retract {"source", "except": [the batch's ids of that source]}` does (no standing delete),
-/// every such source in one more commit. Answers `{"committed": n, "episode_ids": [...]}` in request order,
-/// and `"retired": n` when an episode replaced its source.
+/// commits ([`Store::supersede`]), every such source in one more commit. Retired isn't deleted: a version
+/// written again later (a record back to an earlier text) is current again, and retires what was current. A
+/// version a delete names (`/retract`) stays gone. Answers `{"committed": n, "episode_ids": [...]}` in request
+/// order, and `"retired": n` when an episode replaced its source.
 async fn ingest_episodes(
     state: &State,
     scope: &Scope,
@@ -2513,8 +2524,9 @@ async fn ingest_episodes(
     });
     if !replaces.is_empty() {
         // Each source was checked above (the key's prefixes, the server's own families), and the scope is
-        // the batch's: retiring its older versions retracts nothing the batch couldn't have written. Every
-        // version in the batch stays, so two sent together don't retire each other.
+        // the batch's: retiring its older versions retires nothing the batch couldn't have written. Every
+        // version in the batch stays, so two sent together don't retire each other; one retired before is
+        // current again from the batch's commit.
         let targets: Vec<crate::AclTarget> = replaces
             .into_iter()
             .map(|source| crate::AclTarget::SourceExcept {
@@ -2526,7 +2538,7 @@ async fn ingest_episodes(
                 source,
             })
             .collect();
-        let retired = store.retract_all(scope, actor, &targets).await?;
+        let retired = store.supersede(scope, actor, &targets).await?;
         eprintln!(
             "ingest by {actor} into {scope}: retired {} older versions of {} sources",
             retired.len(),

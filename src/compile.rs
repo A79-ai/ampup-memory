@@ -24,7 +24,10 @@
 //! compiling off (`compile: false`). Like an extraction, what it read is recorded in `extractions`, here
 //! under the compiler's id (`compile:<sources hash>:<model>@<prompt hash>`). So each episode is compiled once
 //! per sources, prompt and model: a new episode updates the library, and changed sources or a changed prompt
-//! compile the history again. `memstore compile` runs the same thing on any branch, as a memory build does.
+//! compile the history again. A version a newer one superseded that is written again (current again, see
+//! `Store::supersede`) is compiled again too, as a new episode is: the newer version's compile is what the
+//! library last read of that record. `memstore compile` runs the same thing on any branch, as a memory build
+//! does.
 //!
 //! **Audiences.** Sources whose ACLs differ never share a batch. A skill, its graph and its index are
 //! readable by exactly the ACL of the sources they were compiled from, so a skill never shows a reader what
@@ -583,7 +586,7 @@ pub async fn run(
     while done.episodes + done.failed < limit {
         let want = (limit - done.episodes - done.failed).min(4 * batch());
         let (todo, unreadable) = store
-            .to_extract_on(scope, branch, &id, want + tried.len())
+            .to_reread_on(scope, branch, &id, want + tried.len())
             .await?;
         let todo: Vec<Episode> = todo
             .into_iter()

@@ -490,8 +490,9 @@ impl Store {
     /// Delete for good the episodes retracted in one namespace (deleted at their source, `POST /retract`)
     /// or past its retention policy: their rows and bodies, the facts citing them, those facts' backfilled
     /// quotes, the closures they are evidence for, and the namespace's search indexes. The retraction rows
-    /// stay (they hold only ids), so a late retry of a purged episode is still retracted. Nothing to purge,
-    /// nothing rewritten.
+    /// stay (they hold only ids), so a late retry of a purged episode is still retracted. A version a newer one
+    /// only superseded (`replaces_source`) isn't deleted and stays, with its facts, to come back if written
+    /// again. Nothing to purge, nothing rewritten.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
         let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&episodes_ident).await? {
@@ -500,7 +501,9 @@ impl Store {
         // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
         let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
         let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
-        let committed = Ledger::from_batches(&ledger, ns).visible(MAIN);
+        let ledger = Ledger::from_batches(&ledger, ns);
+        let committed = ledger.visible(MAIN);
+        let times = ledger.times();
         // A side table a scope predates holds nothing.
         let read = async |name: &str| -> Result<Vec<RecordBatch>> {
             let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
@@ -512,7 +515,15 @@ impl Store {
         };
         let (retractions, episodes) = (read(RETRACTIONS).await?, read(EPISODES).await?);
         let on_main = |c: &str| committed.contains(c);
-        let (mut retracted, _) = crate::retracted(&retractions, &episodes, &on_main);
+        // A version only a newer one superseded isn't deleted: it stays, to come back if written again.
+        let crate::Retracted {
+            hidden: mut retracted,
+            superseded,
+            ..
+        } = crate::retracted(&retractions, &episodes, &on_main, &|c| {
+            times.get(c).copied()
+        });
+        retracted.retain(|id| !superseded.contains_key(id));
         let policy = crate::newest_retention(&read(RETENTION).await?, &on_main)?;
         let now = chrono::Utc::now().timestamp_micros();
         retracted.extend(crate::expired(&episodes, &policy, now).0);

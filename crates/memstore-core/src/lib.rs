@@ -71,7 +71,9 @@ pub const EXTRACTIONS: &str = "extractions";
 /// ledger. Each row names an episode id or one exact source; a delete writes one row per episode it
 /// matched, and one for the exact id or source it named, which also covers that record arriving after
 /// its delete. A retracted episode is gone for every reader, on every branch and at every time, with the
-/// facts that cite it. The rows stay until a purge rewrites the tables.
+/// facts that cite it. The rows stay until a purge rewrites the tables. A row marked `superseded` is not a
+/// delete: `/ingest`'s `replaces_source` retired that version because a newer one replaced it, so it is hidden
+/// only until it is written again (see [`retracted`]).
 const RETRACTIONS: &str = "episode_retractions";
 /// What the summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
@@ -550,6 +552,14 @@ impl Ledger {
         self.reachable(&self.heads(branch))
     }
 
+    /// Each commit's ledger time: past its parents', so a commit is always later than what it was made on.
+    fn times(&self) -> HashMap<&str, i64> {
+        self.rows
+            .iter()
+            .map(|r| (r.commit_id.as_str(), r.recorded_at))
+            .collect()
+    }
+
     /// The parents of a branch's creation row: main's heads when it was created.
     fn base(&self, branch: &str) -> Option<Vec<String>> {
         let ids: HashSet<&str> = self
@@ -655,12 +665,18 @@ pub struct Vis {
     documents: Documents,
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), as its source names it.
     kinds: HashMap<String, &'static str>,
-    /// Committed retracted episodes. They are left out of `acls` and `index`, so no reader sees them.
+    /// Committed retracted episodes: deleted, superseded and not written since, or aged out. They are left out
+    /// of `acls` and `index`, so no reader sees them.
     retracted: HashSet<String>,
+    /// The retracted episodes only a newer version superseded, each with its source: written again, each is
+    /// current again ([`retracted`]).
+    superseded: HashMap<String, String>,
+    /// Superseded episodes written again since, current again, each with the ledger time it came back.
+    revived: HashMap<String, i64>,
     /// Facts retracted by id: no reader sees them. (A withdrawn extractor's commits are left out of
     /// `committed` instead, with everything they wrote.)
     pub retracted_facts: HashSet<String>,
-    /// What committed retractions name (`id:` or `source:` and the name).
+    /// What committed deletes name (`id:` or `source:` and the name).
     retraction_targets: HashSet<String>,
     /// The scope's retention policy. Episodes past it are in `retracted`.
     pub retention: retention::Retention,
@@ -732,9 +748,16 @@ impl Vis {
         self.actors.get(commit).map(String::as_str)
     }
 
-    /// Whether a committed retraction removed this episode.
+    /// Whether a committed retraction removed this episode: a delete, or a newer version that superseded it
+    /// (until it is written again).
     pub fn is_retracted(&self, episode: &str) -> bool {
         self.retracted.contains(episode)
+    }
+
+    /// The episodes only a newer version superseded, each with its source: hidden, and current again once
+    /// written again.
+    pub fn superseded(&self) -> &HashMap<String, String> {
+        &self.superseded
     }
 
     /// The version of `document` this reader sees at `at` (microseconds since the epoch; `None` is
@@ -2281,11 +2304,32 @@ impl Store {
         branch: &str,
         extractor: &str,
     ) -> Result<HashSet<String>> {
+        self.reads(scope, branch, extractor, false).await
+    }
+
+    /// The episodes `extractor` has read on `branch`, or given up on. With `since_revival`, an episode a newer
+    /// version superseded and that was written again since counts only by what was read of it after it came
+    /// back: a reader whose output the newer version overwrote (the compiler's library) reads it again.
+    async fn reads(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        since_revival: bool,
+    ) -> Result<HashSet<String>> {
         let ns = scope.namespace();
         let (vis, rows) = tokio::try_join!(
             self.visibility(scope, branch),
             self.side_rows(&ns, EXTRACTIONS)
         )?;
+        let ledger = match since_revival && !vis.revived.is_empty() {
+            true => Some(Ledger::from_batches(
+                &self.rows(SYSTEM_NS, LEDGER).await?.rows,
+                &ns,
+            )),
+            false => None,
+        };
+        let times = ledger.as_ref().map(Ledger::times);
         let mut done = HashSet::new();
         let mut failed: HashMap<String, usize> = HashMap::new();
         for b in rows.iter() {
@@ -2297,6 +2341,12 @@ impl Store {
             );
             for i in 0..b.num_rows() {
                 if by[i] != extractor || !vis.committed.contains(&commit[i]) {
+                    continue;
+                }
+                if let Some(times) = &times
+                    && let Some(back) = vis.revived.get(&ep[i])
+                    && times.get(commit[i].as_str()).is_none_or(|t| t < back)
+                {
                     continue;
                 }
                 if facts[i] == Some(FAILED_TRY) {
@@ -2340,6 +2390,22 @@ impl Store {
             .await
     }
 
+    /// [`Store::to_extract_on`] for a reader whose output a record's newer version overwrites (the compiler's
+    /// library, which the newest version it read updated): a version a newer one superseded and that was written
+    /// again since reads as unread, as a new episode does, so what it says is read back in. Facts need no such
+    /// read: the ones an episode supports come back with it.
+    pub async fn to_reread_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        limit: usize,
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
+        let done = self.reads(scope, branch, extractor, true).await?;
+        self.unread(scope, branch, &done, limit, &|_| true, false)
+            .await
+    }
+
     /// [`Store::to_extract`], of the episodes `keep` takes (judged on their source, time and subjects,
     /// before any body is read): each extraction path picks its own episodes before the limit applies, so
     /// one path never starves on episodes another owns.
@@ -2363,8 +2429,8 @@ impl Store {
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<(Vec<Episode>, Vec<String>)> {
-        self.unread(scope, branch, extractor, limit, keep, false)
-            .await
+        let done = self.extracted_on(scope, branch, extractor).await?;
+        self.unread(scope, branch, &done, limit, keep, false).await
     }
 
     /// The newest `limit` episodes on main that `keep` takes, with their bodies, whether or not anything has
@@ -2375,8 +2441,11 @@ impl Store {
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<Vec<Episode>> {
-        // No extractor is named "": nothing counts as read.
-        Ok(self.unread(scope, MAIN, "", limit, keep, true).await?.0)
+        // Nothing counts as read.
+        Ok(self
+            .unread(scope, MAIN, &HashSet::new(), limit, keep, true)
+            .await?
+            .0)
     }
 
     /// [`Store::to_extract_where`], newest first: a backfill reads recent history before old.
@@ -2387,19 +2456,19 @@ impl Store {
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<(Vec<Episode>, Vec<String>)> {
-        self.unread(scope, MAIN, extractor, limit, keep, true).await
+        let done = self.extracted_on(scope, MAIN, extractor).await?;
+        self.unread(scope, MAIN, &done, limit, keep, true).await
     }
 
     async fn unread(
         &self,
         scope: &Scope,
         branch: &str,
-        extractor: &str,
+        done: &HashSet<String>,
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
         newest_first: bool,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
-        let done = self.extracted_on(scope, branch, extractor).await?;
         let (heads, snap) = self.episode_heads(scope, branch).await?;
         let mut todo: Vec<Episode> = heads
             .into_iter()
@@ -4219,8 +4288,17 @@ impl Store {
             };
             let deleted =
                 |c: &str| committed.contains(c) || on_main.as_ref().is_some_and(|m| m.contains(c));
-            let (mut retracted, retraction_targets) =
-                retracted(&retractions, &episodes.rows, &deleted);
+            // A version superseded on main and written again since is current again here too, as a delete
+            // on main holds here.
+            let times = ledger.times();
+            let Retracted {
+                hidden: mut retracted,
+                targets: retraction_targets,
+                superseded,
+                revived,
+            } = retracted(&retractions, &episodes.rows, &deleted, &|c| {
+                times.get(c).copied()
+            });
             // Facts retracted by id, and extractors withdrawn: like a delete, main's word holds everywhere. A
             // withdrawal takes back every commit the extractor made before it, so a re-run after it stands.
             let (retracted_facts, withdrawals) = retracted_writes(&retractions, &deleted);
@@ -4350,6 +4428,8 @@ impl Store {
                 documents,
                 kinds,
                 retracted,
+                superseded,
+                revived,
                 retracted_facts,
                 retraction_targets,
                 retention,
@@ -4897,9 +4977,10 @@ impl Store {
     /// id or one exact source also holds for that record arriving later: a delete can overtake its record,
     /// and the same id or source arriving again is a late retry of what was deleted. A prefix holds only for
     /// what exists now: a standing delete of a whole family of sources would quietly drop every record
-    /// written under it from then on, with no way back. Returns the ids of the committed episodes it
-    /// retracted, sorted; replaying a delete retracts nothing and writes nothing. The rows stay in the
-    /// tables until a purge rewrites them.
+    /// written under it from then on, with no way back. What exists includes the versions a newer one
+    /// superseded ([`Store::supersede`]): a delete holds for them for good too, as it did when superseding was
+    /// for good. Returns the ids of the committed episodes it retracted (those readers saw), sorted; replaying
+    /// a delete retracts nothing and writes nothing. The rows stay in the tables until a purge rewrites them.
     pub async fn retract_episodes(
         &self,
         scope: &Scope,
@@ -4917,6 +4998,30 @@ impl Store {
         actor: &str,
         targets: &[AclTarget],
     ) -> Result<Vec<String>> {
+        self.retract_rows(scope, actor, targets, false).await
+    }
+
+    /// A record's newer version replaced its other versions (`/ingest`'s `replaces_source`): retire the
+    /// committed episodes `targets` name, on main, for every branch, as a delete would, with the facts only they
+    /// support. Unlike a delete it isn't for good: a version retired here and written again later is current
+    /// again, as a new episode is (and what it supports with it), and the next version replaces it as this one
+    /// did. A delete that names it, before or after, holds for good. Returns the ids retired, sorted.
+    pub async fn supersede(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+    ) -> Result<Vec<String>> {
+        self.retract_rows(scope, actor, targets, true).await
+    }
+
+    async fn retract_rows(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+        superseded: bool,
+    ) -> Result<Vec<String>> {
         let mut ids: Vec<String> = self
             .current_episodes(scope)
             .await?
@@ -4925,11 +5030,17 @@ impl Store {
             .map(|e| e.episode_id)
             .collect();
         ids.sort();
-        // The exact id or source named, unless already committed, then each episode matched by id: what a
-        // purge removes, and what stays retracted if it is written again under another source.
+        let named = |id: &str| {
+            targets
+                .iter()
+                .any(|t| matches!(t, AclTarget::Episode(e) if e == id))
+        };
+        // A delete writes the exact id or source named, unless already committed, then each episode matched by
+        // id: what a purge removes, and what stays retracted if it is written again under another source. A
+        // supersession names only the episodes it retires.
         let vis = self.visibility(scope, MAIN).await?;
         let mut rows: Vec<(Option<&str>, Option<&str>)> = vec![];
-        for target in targets {
+        for target in targets.iter().filter(|_| !superseded) {
             match target {
                 AclTarget::Episode(id) if !vis.retraction_targets.contains(&format!("id:{id}")) => {
                     rows.push((Some(id.as_str()), None))
@@ -4943,13 +5054,28 @@ impl Store {
             }
         }
         for id in &ids {
-            if !targets
-                .iter()
-                .any(|t| matches!(t, AclTarget::Episode(e) if e == id))
-            {
+            if superseded || !named(id) {
                 rows.push((Some(id.as_str()), None));
             }
         }
+        // A delete by prefix, or of a source's other versions, also takes the versions a newer one superseded
+        // (a source's row or an id's already does): readers don't see them now, but written again they would be.
+        let mut dormant: Vec<&str> = vis
+            .superseded
+            .iter()
+            .filter(|(id, source)| {
+                !superseded
+                    && targets.iter().any(|t| {
+                        matches!(
+                            t,
+                            AclTarget::SourcePrefix(_) | AclTarget::SourceExcept { .. }
+                        ) && t.matches(id, source)
+                    })
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        dormant.sort();
+        rows.extend(dormant.into_iter().map(|id| (Some(id), None)));
         if rows.is_empty() {
             return Ok(ids);
         }
@@ -4963,6 +5089,7 @@ impl Store {
                 rows.iter().map(|r| [r.0, r.1][i]).collect::<Vec<_>>(),
             ))
         };
+        let mark = superseded.then_some(true);
         append(
             &*self.catalog(),
             &table,
@@ -4976,6 +5103,10 @@ impl Store {
                 (
                     "recorded_at",
                     ts(std::iter::repeat_n(Some(now_micros()), n)),
+                ),
+                (
+                    "superseded",
+                    Arc::new(arrow_array::BooleanArray::from(vec![mark; n])),
                 ),
             ],
             OnConflict::Recommit,
@@ -5515,10 +5646,6 @@ fn closures_schema() -> Result<Schema> {
     ])
 }
 
-/// The episodes committed retractions remove, and what those retractions name (`id:` or `source:` and the
-/// name). An episode is removed when a retraction names its id or the exact source of any of its rows,
-/// whenever it was written: a delete that overtook its record still removes the record. `committed` says
-/// which retraction commits count.
 /// Whether withdrawing `prefix` takes a commit by `actor`: the whole actor, or the actor up to a `/` (so
 /// `…@v2` takes `…@v2/sales_call@ab12` and never `…@v20`).
 fn withdraws(prefix: &str, actor: &str) -> bool {
@@ -5559,25 +5686,61 @@ fn retracted_writes(
 /// never a commit that holds episodes.
 pub const WITHDRAWABLE: [&str; 3] = ["extract:", "backfill:", "aggregate:"];
 
+/// What committed retractions hide ([`retracted`]).
+pub struct Retracted {
+    /// Every episode no reader sees: one a delete names (its id, or the exact source of any of its rows), and one
+    /// a newer version superseded and nothing wrote since.
+    pub hidden: HashSet<String>,
+    /// What the deletes name (`id:` or `source:` and the name), so a delete isn't written twice.
+    pub targets: HashSet<String>,
+    /// The hidden episodes only a newer version superseded (no delete names them), each with its source: one
+    /// written again is current again, and a delete that names it later holds for good.
+    pub superseded: HashMap<String, String>,
+    /// Superseded episodes written again since, current again: each with when it came back (the ledger time of
+    /// the first commit that wrote it after it was last superseded).
+    pub revived: HashMap<String, i64>,
+}
+
+/// What committed retractions hide. A delete (any row not marked `superseded`) holds for good: an episode is
+/// gone when a delete names its id or the exact source of any of its rows, whenever it was written, so a delete
+/// that overtook its record still removes the record and the same record written again stays gone. A row
+/// marked `superseded` (a newer version of the source replaced this one) hides the episode only until a commit
+/// after it writes the episode again: then it is current again, as a new episode is. Order is the ledger's:
+/// `time` gives a commit's ledger time (each commit's is past its parents'), `committed` which commits count.
+/// Rows written before the mark existed are all deletes, whatever wrote them.
 pub fn retracted(
     retractions: &[RecordBatch],
     episodes: &[RecordBatch],
     committed: &dyn Fn(&str) -> bool,
-) -> (HashSet<String>, HashSet<String>) {
+    time: &dyn Fn(&str) -> Option<i64>,
+) -> Retracted {
     let (mut ids, mut sources, mut targets) = (HashSet::new(), HashSet::new(), HashSet::new());
+    // Each superseded episode, with when it was last superseded.
+    let mut replaced: HashMap<String, i64> = HashMap::new();
     for b in retractions {
         let commit = strings(b, "commit_id");
-        let (id, source) = (
+        let (id, source, superseded) = (
             optional_strings(b, "episode_id"),
             optional_strings(b, "source"),
+            optional_bools(b, "superseded"),
         );
         for i in 0..b.num_rows() {
             if !committed(&commit[i]) {
                 continue;
             }
-            if let Some(id) = &id[i] {
-                ids.insert(id.clone());
-                targets.insert(format!("id:{id}"));
+            match &id[i] {
+                // Only a row naming one episode and nothing else is a supersession; a time the ledger
+                // doesn't give keeps it hidden.
+                Some(id) if superseded[i] == Some(true) && source[i].is_none() => {
+                    let at = time(&commit[i]).unwrap_or(i64::MAX);
+                    let t = replaced.entry(id.clone()).or_insert(at);
+                    *t = (*t).max(at);
+                }
+                Some(id) => {
+                    ids.insert(id.clone());
+                    targets.insert(format!("id:{id}"));
+                }
+                None => {}
             }
             if let Some(s) = &source[i] {
                 sources.insert(s.clone());
@@ -5585,21 +5748,50 @@ pub fn retracted(
             }
         }
     }
-    if !sources.is_empty() {
-        // Any row of the episode, whatever its commit: a source that ever carried it deleted it, and a
-        // newer row (committed or not) naming another source must not bring it back.
+    let (mut revived, mut source_of) = (HashMap::new(), HashMap::new());
+    if !sources.is_empty() || !replaced.is_empty() {
         for b in episodes {
-            for (id, source) in strings(b, "episode_id")
-                .into_iter()
-                .zip(strings(b, "source"))
-            {
-                if sources.contains(&source) {
-                    ids.insert(id);
+            let (commit, id, source) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            for i in 0..b.num_rows() {
+                // Any row of the episode, whatever its commit: a source that ever carried it deleted it, and a
+                // newer row (committed or not) naming another source must not bring it back.
+                if sources.contains(&source[i]) {
+                    ids.insert(id[i].clone());
+                }
+                if let Some(at) = replaced.get(&id[i])
+                    && committed(&commit[i])
+                {
+                    source_of.insert(id[i].clone(), source[i].clone());
+                    let t = time(&commit[i]).unwrap_or(i64::MIN);
+                    if t > *at {
+                        let first: &mut i64 = revived.entry(id[i].clone()).or_insert(t);
+                        *first = (*first).min(t);
+                    }
                 }
             }
         }
     }
-    (ids, targets)
+    // A delete holds whatever else happened to the episode.
+    revived.retain(|id, _| !ids.contains(id));
+    let superseded: HashMap<String, String> = replaced
+        .into_keys()
+        .filter(|id| !ids.contains(id) && !revived.contains_key(id))
+        .map(|id| {
+            let source = source_of.remove(&id).unwrap_or_default();
+            (id, source)
+        })
+        .collect();
+    ids.extend(superseded.keys().cloned());
+    Retracted {
+        hidden: ids,
+        targets,
+        superseded,
+        revived,
+    }
 }
 
 /// The newest committed retention policy (none: keep everything).
@@ -5765,6 +5957,9 @@ fn retractions_schema() -> Result<Schema> {
         ("recorded_at", true, PrimitiveType::Timestamptz),
         ("fact_id", false, PrimitiveType::String),
         ("actor_prefix", false, PrimitiveType::String),
+        // True on an episode id a newer version of its source replaced (`replaces_source`): written again
+        // later, it is current again. Null on every delete, and on every row written before it existed.
+        ("superseded", false, PrimitiveType::Boolean),
     ])
 }
 
