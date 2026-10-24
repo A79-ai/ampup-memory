@@ -5256,13 +5256,27 @@ async fn directory_change(
             _ => return Err(Refused("schema is a built-in name or a schema object".into()).into()),
         };
         let scope = Scope::org(org).map_err(|e| Refused(e.to_string()))?;
-        store
-            .set_schema(&scope, MAIN, who.user(), &schema, false)
+        // A dry run makes every check the set would (the schema, its version, a breaking change against
+        // the org's schema now) and commits nothing.
+        let dry_run = req["dry_run"] == true;
+        let was = store
+            .check_schema(&scope, MAIN, &schema, false)
             .await
             .map_err(|e| Refused(format!("{e:#}")))?;
-        return Ok(
-            json!({"changes": [format!("{org} memory uses schema {} v{}", schema.name, schema.version)]}),
+        if !dry_run {
+            store
+                .set_schema(&scope, MAIN, who.user(), &schema, false)
+                .await
+                .map_err(|e| Refused(format!("{e:#}")))?;
+        }
+        let mut change = format!(
+            "{org} memory uses schema {} v{}",
+            schema.name, schema.version
         );
+        if let Some(w) = was {
+            change += &format!(" (was {} v{})", w.name, w.version);
+        }
+        return Ok(json!({"changes": [change], "dry_run": dry_run}));
     }
     if req["op"] == "snapshot" || req["op"] == "check_directory" {
         // The whole directory: the operator's alone.

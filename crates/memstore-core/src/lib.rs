@@ -1783,36 +1783,9 @@ impl Store {
     ) -> Result<String> {
         schema.check()?;
         self.ensure_scope(scope).await?;
+        self.check_schema(scope, branch, schema, allow_breaking)
+            .await?;
         let ns = scope.namespace();
-        if branch != MAIN {
-            let ledger = self.ledger(scope).await?;
-            anyhow::ensure!(
-                ledger.base(branch).is_some(),
-                "no branch {branch:?} in {ns}"
-            );
-        }
-        if let Some(old) = self.schema(scope, branch).await? {
-            anyhow::ensure!(
-                schema.version >= old.version,
-                "{ns} on {branch} is at schema {} v{}; v{} would go backwards",
-                old.name,
-                old.version,
-                schema.version
-            );
-            // Branches are where breaking changes are tried (and backfilled); main takes one only
-            // with a higher version and an explicit go-ahead.
-            let breaks = schema.breaking_changes(&old);
-            if branch == MAIN && !breaks.is_empty() {
-                anyhow::ensure!(
-                    allow_breaking && schema.version > old.version,
-                    "breaking change to {ns} schema {} v{}: {}. Try it on a branch, or raise \
-                     the version and allow breaking changes",
-                    old.name,
-                    old.version,
-                    breaks.join("; ")
-                );
-            }
-        }
         let id = uuid::Uuid::new_v4().to_string();
         let table = self.write_target(&ns, SCHEMAS).await?;
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
@@ -1838,6 +1811,55 @@ impl Store {
         // Rebuild the cached visibility now, so this store's next write is checked against it.
         self.visibility(scope, branch).await?;
         Ok(id)
+    }
+
+    /// Every check [`Store::set_schema`] makes before it commits, committing nothing (a dry run): the
+    /// schema is valid, the branch exists, the version doesn't go backwards, and on main a breaking change
+    /// has a higher version and `allow_breaking`. Returns the scope's schema on `branch` now, if it has one.
+    pub async fn check_schema(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        schema: &schema::Schema,
+        allow_breaking: bool,
+    ) -> Result<Option<Arc<schema::Schema>>> {
+        schema.check()?;
+        let ns = scope.namespace();
+        // A scope nobody has written to has no tables yet: no schema, no branch. Nothing is created here.
+        let exists = self.has_episodes(scope).await?;
+        if branch != MAIN {
+            anyhow::ensure!(
+                exists && self.ledger(scope).await?.base(branch).is_some(),
+                "no branch {branch:?} in {ns}"
+            );
+        }
+        let old = match exists {
+            true => self.schema(scope, branch).await?,
+            false => None,
+        };
+        if let Some(old) = &old {
+            anyhow::ensure!(
+                schema.version >= old.version,
+                "{ns} on {branch} is at schema {} v{}; v{} would go backwards",
+                old.name,
+                old.version,
+                schema.version
+            );
+            // Branches are where breaking changes are tried (and backfilled); main takes one only
+            // with a higher version and an explicit go-ahead.
+            let breaks = schema.breaking_changes(old);
+            if branch == MAIN && !breaks.is_empty() {
+                anyhow::ensure!(
+                    allow_breaking && schema.version > old.version,
+                    "breaking change to {ns} schema {} v{}: {}. Try it on a branch, or raise \
+                     the version and allow breaking changes",
+                    old.name,
+                    old.version,
+                    breaks.join("; ")
+                );
+            }
+        }
+        Ok(old)
     }
 
     /// End facts that stopped being true with no successor to supersede them (a champion left, a

@@ -399,6 +399,9 @@ enum SchemaCmd {
         /// Allow a breaking change on main (the version must also be higher)
         #[arg(long)]
         breaking: bool,
+        /// Make every check the set would (the breaking-change check too) and commit nothing
+        #[arg(long)]
+        dry_run: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -802,15 +805,30 @@ async fn schema_get(store: &Store, scope: &str, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// `memstore schema set`: commit `schema` (a built-in name or a file) as the scope's on `branch`.
+/// `memstore schema set`: commit `schema` (a built-in name or a file) as the scope's on `branch`; with
+/// `dry_run`, make the same checks and commit nothing.
 async fn schema_set(
     store: &Store,
     scope: &str,
     schema: &str,
     branch: &str,
     breaking: bool,
+    dry_run: bool,
 ) -> Result<()> {
     let s = memstore::query::schema::Schema::load(schema)?;
+    if dry_run {
+        let was = store
+            .check_schema(&Scope::parse(scope)?, branch, &s, breaking)
+            .await?;
+        let was = was.map_or(String::new(), |w| {
+            format!(" (was {} v{})", w.name, w.version)
+        });
+        println!(
+            "would: {scope} on {branch} uses schema {} v{}{was}",
+            s.name, s.version
+        );
+        return Ok(());
+    }
     let id = store
         .set_schema(&Scope::parse(scope)?, branch, "cli", &s, breaking)
         .await?;
@@ -1218,10 +1236,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             schema,
             branch,
             breaking,
+            dry_run,
             local: Some(dir),
         }) => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return schema_set(&store, scope, schema, branch, *breaking).await;
+            return schema_set(&store, scope, schema, branch, *breaking, *dry_run).await;
         }
         Cmd::Backfill {
             scope,
@@ -1657,8 +1676,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             schema,
             branch,
             breaking,
+            dry_run,
             ..
-        }) => schema_set(&store, &scope, &schema, &branch, breaking).await?,
+        }) => schema_set(&store, &scope, &schema, &branch, breaking, dry_run).await?,
         Cmd::Brief {
             scope,
             user,
