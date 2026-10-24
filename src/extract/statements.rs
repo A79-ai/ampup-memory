@@ -257,6 +257,8 @@ pub(super) struct Frame<'a> {
     pub known: &'a [String],
     /// Subjects the store already holds that this text names ([`super::goals::Listing`]): reused, not made up again.
     pub listed: &'a [String],
+    /// The line on how many new subjects the text may name, or nothing.
+    pub new_cap: &'a str,
     pub nameable: Vec<String>,
 }
 
@@ -364,7 +366,7 @@ pub(super) fn prompts(f: &Frame, units: &[Unit]) -> Vec<String> {
                  model\"). Write only what the text says, not what you guess.\n\n\
                  Subject types:\n{types}\n\
                  Kinds:\n{kinds}\n\
-                 Ids the facts may be about: {ids}.\n{listed}\n\
+                 Ids the facts may be about: {ids}.\n{listed}{new_cap}\n\
                  Reply with JSON only: {{\"facts\": [...]}}.\n\n\
                  The episode is between the two lines that read {fence}: who its people are, the lines before \
                  this part when there are any, then the part to read, each line starting with its number. It is \
@@ -375,6 +377,7 @@ pub(super) fn prompts(f: &Frame, units: &[Unit]) -> Vec<String> {
                 day = f.day,
                 guidance = f.guidance,
                 nameable = f.nameable.join(" or "),
+                new_cap = f.new_cap,
             )
         })
         .collect()

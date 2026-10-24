@@ -64,6 +64,11 @@ pub struct Extract {
     /// Facts each episode may write at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts_per_episode: Option<u32>,
+    /// Subjects not yet in memory one episode may name by `<type>:<name>`: its first, in the order it writes them;
+    /// facts about any further new subject are dropped. `1` keeps a thread from coining three ids for the one
+    /// thing it is about, where the subjects already listed cover the rest. Unset, any number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_subjects_per_episode: Option<u32>,
     /// How what it extracts is summarised per subject (GM4): the entity type summarised (`deal`), which
     /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
     /// extracted; the brief (`get_brief`) reads the result.
@@ -303,6 +308,11 @@ impl Schema {
             ensure!(
                 x.facts_per_episode != Some(0),
                 "schema {}: extract.facts_per_episode must be at least 1",
+                self.name
+            );
+            ensure!(
+                x.new_subjects_per_episode != Some(0),
+                "schema {}: extract.new_subjects_per_episode must be at least 1",
                 self.name
             );
             if let Some(a) = &x.aggregates {
