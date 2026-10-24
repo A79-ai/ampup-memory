@@ -25,6 +25,7 @@ use crate::query::schema::Schema;
 pub mod crm_update;
 pub mod doc;
 pub mod email;
+pub mod participants;
 pub mod sales_call;
 pub mod slack_thread;
 
