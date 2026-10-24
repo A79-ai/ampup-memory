@@ -620,7 +620,13 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
         .collect();
     let mut known: Vec<String> = ep.about.clone();
     for f in &engine_facts {
-        if f.value.contains(':') && !known.contains(&f.value) {
+        // Only an id the engine's facts name (a participant), never a value such as a title or a time.
+        let names_id = offer
+            .checked
+            .entity_type(&f.subject)
+            .and_then(|ty| offer.checked.predicate(ty, &f.predicate))
+            .is_some_and(|pd| pd.value == ValueType::Ref);
+        if names_id && !known.contains(&f.value) {
             known.push(f.value.clone());
         }
     }

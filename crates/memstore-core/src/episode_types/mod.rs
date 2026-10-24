@@ -324,7 +324,8 @@ fn check_where(episodes: &[Episode], checked: impl Fn(&Episode) -> bool) -> Resu
 /// What a refusal by [`check_all`] starts with, so a server can answer it as the caller's mistake (400).
 pub const REFUSED: &str = "untyped episode: ";
 
-/// A type's catalog, parsed and checked like any schema; its item and engine predicates must be in it.
+/// A type's catalog, parsed and checked like any schema; its item and engine predicates must be in it (or be a
+/// name, which every type has).
 pub fn catalog(t: &dyn EpisodeType) -> Result<Schema> {
     let s = Schema::parse(t.catalog_json())
         .map_err(|e| anyhow::anyhow!("catalog of episode type {}: {e:#}", t.name()))?;
@@ -337,7 +338,8 @@ pub fn catalog(t: &dyn EpisodeType) -> Result<Schema> {
     }
     for p in t.engine_predicates() {
         anyhow::ensure!(
-            s.types.values().any(|d| d.predicates.contains_key(*p)),
+            [crate::query::schema::NAME, crate::query::schema::ALIAS].contains(p)
+                || s.types.values().any(|d| d.predicates.contains_key(*p)),
             "catalog of {}: engine predicate {p} is not declared",
             t.name()
         );
