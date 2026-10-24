@@ -249,7 +249,7 @@ async fn page(
 
 /// A non-negative integer argument, if given: a JSON number, or a number as text (a client holding the tool's
 /// schema from before it declared the argument sends `"70"`).
-fn index_arg(args: &Value, key: &str) -> Result<Option<usize>> {
+pub(super) fn index_arg(args: &Value, key: &str) -> Result<Option<usize>> {
     match &args[key] {
         Value::Null => Ok(None),
         v => v

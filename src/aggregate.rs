@@ -459,6 +459,57 @@ pub async fn current_covering(
     Ok((out, coverage))
 }
 
+/// A subject with a summary its reader may read, for a listing: when it was summarised, over how many episodes,
+/// and how many methodology elements and items it scores.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Listed {
+    pub subject: String,
+    pub as_of: i64,
+    pub episodes: usize,
+    pub elements: usize,
+    pub items: usize,
+}
+
+/// Every subject with a summary `who` may read as `session` sees it, newest summary first: per goal the run
+/// [`current_covering`] would serve them (the widest one all of whose episodes they may read).
+pub async fn readable(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Listed>> {
+    let vis = session.vis();
+    let runs = store.aggregate_runs(session.scope(), vis).await?;
+    let mut best: BTreeMap<(String, String), (usize, i64, Vec<Row>)> = BTreeMap::new();
+    for ((goal, subject, _), (at, rows)) in runs {
+        let Some(first) = rows.first() else { continue };
+        if !first.episodes.iter().all(|e| vis.can_see_episode(e, who)) {
+            continue;
+        }
+        let n = first.episodes.len();
+        let key = (subject, goal);
+        if best.get(&key).is_none_or(|(m, t, _)| (n, at) > (*m, *t)) {
+            best.insert(key, (n, at, rows));
+        }
+    }
+    let mut out: BTreeMap<String, Listed> = BTreeMap::new();
+    for ((subject, _), (n, _, rows)) in best {
+        let l = out.entry(subject.clone()).or_insert(Listed {
+            subject,
+            as_of: 0,
+            episodes: 0,
+            elements: 0,
+            items: 0,
+        });
+        l.as_of = l.as_of.max(rows.iter().map(|r| r.as_of).max().unwrap_or(0));
+        l.episodes = l.episodes.max(n);
+        l.elements += rows.iter().filter(|r| r.kind == "element").count();
+        l.items += rows.iter().filter(|r| r.kind == "item_status").count();
+    }
+    let mut out: Vec<Listed> = out.into_values().collect();
+    out.sort_by(|a, b| {
+        b.as_of
+            .cmp(&a.as_of)
+            .then_with(|| a.subject.cmp(&b.subject))
+    });
+    Ok(out)
+}
+
 /// A reader's audience, as a request names it: `for:` and their ACL tokens but `*`, as a JSON array (an id may
 /// hold any character, so no separator would do).
 pub fn audience_of(who: &Principal) -> String {
@@ -874,17 +925,19 @@ fn attempted(scope: &Scope, subject: &str, audience: &str, at: i64) {
     attempts().lock().unwrap().insert(key, at);
 }
 
-/// [`run`], unless one is running for `scope` now: then none.
+/// [`run`], unless one is running for `scope` now: then none. With `reader`, only the audiences whose every
+/// episode the reader may read: a reader's refresh spends nothing, and tells nothing, about the others.
 pub async fn run_unless_running(
     store: &Store,
     scope: &Scope,
     ex: &Extractor,
     when: When,
     only: Option<&str>,
+    reader: Option<&Principal>,
 ) -> Option<Result<Run>> {
     let lock = scope_lock(scope);
     let _held = lock.try_lock().ok()?;
-    Some(summarise_scope(store, scope, ex, when, only, None).await)
+    Some(summarise_scope(store, scope, ex, when, only, reader, None).await)
 }
 
 /// Summarise the subjects of every active goal with `aggregates` that `when` picks (or only `only`). Only goals
@@ -900,7 +953,7 @@ pub async fn run(
 ) -> Result<Run> {
     let lock = scope_lock(scope);
     let _held = lock.lock().await;
-    summarise_scope(store, scope, ex, when, only, report).await
+    summarise_scope(store, scope, ex, when, only, None, report).await
 }
 
 async fn summarise_scope(
@@ -909,6 +962,7 @@ async fn summarise_scope(
     ex: &Extractor,
     when: When,
     only: Option<&str>,
+    reader: Option<&Principal>,
     mut report: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
     let goals: Vec<Contract> = crate::extract::goals::contract(store, scope)
@@ -922,9 +976,8 @@ async fn summarise_scope(
     }
     let view = store.aggregation_view(scope).await?;
     let requests = store.aggregate_requests(scope).await?;
-    let runs = store
-        .aggregate_runs(scope, &*store.visibility(scope, MAIN).await?)
-        .await?;
+    let vis = store.visibility(scope, MAIN).await?;
+    let runs = store.aggregate_runs(scope, &vis).await?;
     let schema = store.schema(scope, MAIN).await?;
     let catalogs: Vec<_> = crate::episode_types::all()
         .iter()
@@ -975,6 +1028,9 @@ async fn summarise_scope(
                 }
             }
             for (audience, eps) in auds {
+                if reader.is_some_and(|r| !eps.iter().all(|e| vis.can_see_episode(&e.id, r))) {
+                    continue;
+                }
                 let prev = runs.get(&(SCHEMA.to_string(), subject.clone(), audience.clone()));
                 let had: HashSet<&str> = prev
                     .map(|(_, r)| {

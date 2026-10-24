@@ -647,27 +647,33 @@ pub async fn serve_with(
                 }
                 let (agg, store) = (&agg, &store);
                 use futures::StreamExt;
-                futures::stream::iter(scopes)
-                    .for_each_concurrent(parallel, |scope| async move {
-                        match crate::aggregate::run(
-                            store,
-                            &scope,
-                            agg,
-                            crate::aggregate::When::Due,
-                            None,
-                            None,
+                // A scope a reader's refresh is summarising is skipped, not waited on (a refresh can be
+                // several model calls long, holding a slot the other scopes need), and tried at the next tick.
+                let busy: Vec<Scope> = futures::stream::iter(scopes)
+                    .map(|scope| async move {
+                        let due = crate::aggregate::When::Due;
+                        match crate::aggregate::run_unless_running(
+                            store, &scope, agg, due, None, None,
                         )
                         .await
                         {
-                            Ok(r) if r.subjects + r.failed > 0 => eprintln!(
+                            None => return Some(scope),
+                            Some(Ok(r)) if r.subjects + r.failed > 0 => eprintln!(
                                 "aggregated {scope}: {} subjects, {} rows, {} failed",
                                 r.subjects, r.rows, r.failed
                             ),
-                            Ok(_) => {}
-                            Err(e) => eprintln!("aggregation of {scope} failed: {e:#}"),
+                            Some(Ok(_)) => {}
+                            Some(Err(e)) => eprintln!("aggregation of {scope} failed: {e:#}"),
                         }
+                        None
                     })
+                    .buffer_unordered(parallel)
+                    .filter_map(|s| async move { s })
+                    .collect()
                     .await;
+                for s in busy {
+                    last.remove(&s);
+                }
             }
         });
         tokio::spawn(async move {
@@ -6888,6 +6894,7 @@ async fn mcp(
                     .is_some_and(|c| c.aggregates.is_some())
                 {
                     tools.as_array_mut().unwrap().push(brief_tool());
+                    tools.as_array_mut().unwrap().push(list_briefs_tool());
                 }
                 // Logging answers, where this memory is written (any reader may log).
                 if writes == Writes::Scope {
@@ -7219,6 +7226,9 @@ async fn mcp(
                 "get_advice" => {
                     Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)).await
                 }
+                "list_briefs" => list_briefs(session, &store, who, args)
+                    .await
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
                 "get_brief" => {
                     let subject = args["subject"].as_str().unwrap_or_default();
                     if !subject.contains(':') {
@@ -8277,8 +8287,15 @@ async fn refresh_brief(session: &Session, store: &Store, who: &Principal, subjec
         Err(e) => return format!("not refreshed: {e:#}"),
     };
     let when = crate::aggregate::When::Changed;
-    match crate::aggregate::run_unless_running(store, session.scope(), &ex, when, Some(subject))
-        .await
+    match crate::aggregate::run_unless_running(
+        store,
+        session.scope(),
+        &ex,
+        when,
+        Some(subject),
+        Some(who),
+    )
+    .await
     {
         None => {
             "not refreshed: the hourly pass is summarising now; read again in a few minutes".into()
@@ -8345,6 +8362,75 @@ fn brief_tool() -> Value {
             "refresh": {"type": "boolean", "description": "Summarise the subject again first, from what came in since its summary (summarised_at). Summaries are refreshed every hour on their own; this costs a model call, does nothing when nothing is new, and at most once every 5 minutes"},
         }},
     })
+}
+
+fn list_briefs_tool() -> Value {
+    json!({
+        "name": "list_briefs",
+        "description": "The subjects (deals) with a summary you may read, newest summary first: each one's id (for get_brief), when it was summarised, over how many episodes, and how many methodology elements and items it scores. Browse with prefix or query, page with offset.",
+        "inputSchema": {"type": "object", "properties": {
+            "prefix": {"type": "string", "description": "Only subjects whose id starts with this, such as deal:"},
+            "query": {"type": "string", "description": "Only subjects whose id holds these words, such as initech"},
+            "limit": {"type": "integer", "description": "How many (default 100, at most 500)"},
+            "offset": {"type": "integer", "description": "Skip this many (a later page: the last page's next_offset)"},
+        }},
+    })
+}
+
+/// `list_briefs`: [`crate::aggregate::readable`], filtered and paged. An id's words are matched on its letters and
+/// digits alone, so "acme corp" finds deal:acme_corp.
+async fn list_briefs(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    args: &Value,
+) -> Result<Value> {
+    let limit = episode_page::index_arg(args, "limit")?
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let offset = episode_page::index_arg(args, "offset")?.unwrap_or(0);
+    let prefix = args["prefix"].as_str().unwrap_or_default();
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let words: Vec<String> = args["query"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(squash)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let all: Vec<crate::aggregate::Listed> = crate::aggregate::readable(session, store, who)
+        .await?
+        .into_iter()
+        .filter(|l| l.subject.starts_with(prefix))
+        .filter(|l| {
+            let id = squash(&l.subject);
+            words.iter().all(|w| id.contains(w.as_str()))
+        })
+        .collect();
+    let briefs: Vec<Value> = all
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|l| {
+            json!({
+                "subject": l.subject,
+                "summarised_at": chrono::DateTime::from_timestamp_micros(l.as_of)
+                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                "episodes": l.episodes,
+                "elements": l.elements,
+                "items": l.items,
+            })
+        })
+        .collect();
+    let next = offset + briefs.len();
+    Ok(
+        json!({"briefs": briefs, "total": all.len(), "next_offset": (next < all.len()).then_some(next)}),
+    )
 }
 
 /// `record_run`: the run's trace is the caller's own episode, readable by them alone (a server that identifies no
