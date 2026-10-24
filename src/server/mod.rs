@@ -7612,10 +7612,10 @@ async fn doctor_report(
             "holdout": crate::sessions::holdout_share(),
         },
         // What the schema's `extract` section reads (goal-oriented extraction), if it has one, and whether it
-        // summarises: its version (the n-th schema set), its sources.
+        // summarises: its version (the n-th schema set), its sources, whether it writes outcomes.
         "schema_extract": crate::extract::goals::session_schema_contract(&session).map(|c| json!({
             "version": c.version, "sources": c.sources, "facts_per_episode": c.facts_per_episode,
-            "summarises": c.aggregates.as_ref().map(|a| a.subject.clone()),
+            "outcomes": c.outcomes, "summarises": c.aggregates.as_ref().map(|a| a.subject.clone()),
         })),
     }))
 }

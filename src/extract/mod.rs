@@ -1056,10 +1056,11 @@ impl Extractor {
         &self,
         schema: Option<&crate::query::schema::Schema>,
         offer: Option<&goals::Offer>,
+        listing: Option<&goals::Listing>,
         ep: &Episode,
     ) -> Result<Found> {
         if let Some(o) = offer {
-            let found = self.extract_offer(o, ep).await?;
+            let found = self.extract_offer(o, ep, listing).await?;
             for d in &found.dropped {
                 eprintln!(
                     "extract {}: dropped a fact: {}",
@@ -1076,7 +1077,9 @@ impl Extractor {
             .await?
             .into_iter()
             .filter(|f| {
+                let empty = goals::says_nothing(&f.predicate, &f.value);
                 let code = match schema {
+                    _ if empty.is_some() => empty,
                     None => None,
                     Some(s) if drops_time(s, f) => Some("time_dropped"),
                     Some(s) => s.normalize(&mut f.clone()).err().map(|_| "schema"),
@@ -1592,9 +1595,19 @@ async fn run_with(
     let strict = schema
         .as_deref()
         .filter(|s| s.mode == crate::query::schema::Mode::Strict);
-    let id = match strict {
-        Some(s) => format!("{}+schema:{}@{}", ex.id(), s.name, goals::PROMPT_VERSION),
-        None => ex.id(),
+    // Its reads are recorded under the prompt version they were first recorded with, so a new prompt reads only
+    // new episodes; the actor names the prompt that wrote each fact.
+    let (id, actor) = match strict {
+        Some(s) => (
+            format!("{}+schema:{}@{}", ex.id(), s.name, goals::READS_VERSION),
+            format!(
+                "extract:{}+schema:{}@{}",
+                ex.id(),
+                s.name,
+                goals::PROMPT_VERSION
+            ),
+        ),
+        None => (ex.id(), format!("extract:{}", ex.id())),
     };
     // Episodes the schema's `extract` section names are its to extract. A goal's old document is about the
     // memory, not memory: nothing reads it for facts. `only` narrows it further (to the starter documents, where
@@ -1605,7 +1618,6 @@ async fn run_with(
             && only.is_none_or(|ids| starter(e, ids))
             && typed(scope, e)
     };
-    let actor = format!("extract:{id}");
     // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.
     let mut engine: std::collections::HashSet<String> = store
         .fact_authors(scope)
@@ -1673,14 +1685,16 @@ async fn run_with(
                     || crate::episode_types::of(e).is_some_and(|k| offers.contains_key(k.name()))
             })
             .collect();
-        let offers = &offers;
+        let listing =
+            goals::Listing::for_offers(store, scope, MAIN, offers.values().map(|o| &**o)).await;
+        let (offers, listing) = (&offers, listing.as_ref());
         // First every episode's facts, in parallel: the model calls are the slow part.
         let found: Vec<(Episode, Result<Found>)> = futures::stream::iter(todo)
             .map(|ep| async move {
                 let offer = crate::episode_types::of(&ep)
                     .and_then(|k| offers.get(k.name()))
                     .map(|o| &**o);
-                let r = ex.found(schema, offer, &ep).await;
+                let r = ex.found(schema, offer, listing, &ep).await;
                 (ep, r)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))

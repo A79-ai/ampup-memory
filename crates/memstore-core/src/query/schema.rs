@@ -69,6 +69,12 @@ pub struct Extract {
     /// extracted; the brief (`get_brief`) reads the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregates: Option<Aggregates>,
+    /// Whether the prompt asks for what the text reports happened: dated results, decisions and changes (a
+    /// personal assistant's memory needs the record), never the status or progress of what is still pending.
+    /// Off, the prompt asks for no outcomes, as a deal's memory wants, whose status `aggregates` derives; a model
+    /// may still write some where the schema's own predicates ask for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outcomes: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
