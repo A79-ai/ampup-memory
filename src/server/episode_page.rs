@@ -27,17 +27,143 @@ pub async fn get(
 ) -> Result<String> {
     let eid = args["episode_id"].as_str().unwrap_or_default();
     let Some(body) = session.episode_body(store, who, eid).await? else {
-        return Ok("no such episode (or not visible)".into());
+        return Ok(match of_facts(session, store, who, args, eid).await? {
+            Some(text) => text,
+            None => NO_EPISODE.into(),
+        });
     };
+    page(session, store, args, eid, &body).await
+}
+
+/// What `get_episode` answers for an id it can't read: none such, or one the caller may not read, alike.
+const NO_EPISODE: &str = "no such episode (or not visible)";
+/// Episodes a subject's answer reads out at most (as many as fit in a page together, at least one); the rest
+/// it names, up to `NAMED`.
+const SUBJECT_EPISODES: usize = 3;
+const NAMED: usize = 20;
+
+/// `get_episode` for a fact's subject (`rule:offer_revival`) or a fact's id instead of an episode: the episodes
+/// its facts cite, newest first, read as an episode id reads them. Only facts the caller may read lead anywhere
+/// (each cites only episodes they may read), so a subject whose facts are all hidden is None, as an unknown one
+/// is. With a part asked for (offset, limit, around, window, whole), only the newest episode, in that part;
+/// else the newest few that fit in a page together, and the others' ids.
+pub async fn of_facts(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    args: &Value,
+    id: &str,
+) -> Result<Option<String>> {
+    use crate::search::Col;
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let one = [id.to_string()];
+    let (mut facts, head, is_fact) =
+        match session.read_in(store, who, Col::FactId, &one, None).await? {
+            f if !f.is_empty() => {
+                let head = format!("Fact {id} ({} · {})", f[0].entity, f[0].predicate);
+                (f, head, true)
+            }
+            _ if id.contains(':') => (
+                session.read_in(store, who, Col::Entity, &one, None).await?,
+                id.to_string(),
+                false,
+            ),
+            _ => return Ok(None),
+        };
+    // Newest fact first (the current version before what it replaced), so its episodes come first.
+    facts.sort_by_key(|f| std::cmp::Reverse((f.valid_to.is_none(), f.valid_from)));
+    let mut seen = std::collections::HashSet::new();
+    let cited: Vec<String> = facts
+        .iter()
+        .flat_map(|f| f.source_episodes.iter())
+        .filter(|e| seen.insert(e.as_str()))
+        .cloned()
+        .collect();
+    let paged = ["offset", "limit", "around", "window", "whole"]
+        .iter()
+        .any(|k| !args[*k].is_null());
+    let want = if paged { 1 } else { SUBJECT_EPISODES };
+    let mut read: Vec<(String, Episode)> = {
+        let first: Vec<String> = cited.iter().take(want).cloned().collect();
+        let mut got = session.episodes(store, who, &first).await?;
+        first
+            .into_iter()
+            .filter_map(|e| got.remove(&e).map(|ep| (e, ep)))
+            .collect()
+    };
+    if read.is_empty() {
+        return Ok(None);
+    }
+    read.sort_by_key(|(_, ep)| std::cmp::Reverse(ep.occurred_at));
+    let mut parts = vec![];
+    let mut size = 0;
+    let mut shown = vec![];
+    for (e, ep) in &read {
+        let text = page(session, store, args, e, &ep.body).await?;
+        if !shown.is_empty() && size + text.len() > PAGE_BYTES {
+            break;
+        }
+        size += text.len();
+        let day = chrono::DateTime::from_timestamp_micros(ep.occurred_at)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        parts.push(format!("--- episode {e} ({day})\n{text}"));
+        shown.push(e.as_str());
+    }
+    let others: Vec<&str> = cited
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !shown.contains(e))
+        .collect();
+    let mut top = format!(
+        "{head} {} {} episode{}; {}.",
+        if is_fact { "cites" } else { "has facts citing" },
+        cited.len(),
+        if cited.len() == 1 { "" } else { "s" },
+        match shown.len() {
+            1 if cited.len() == 1 => "it follows".to_string(),
+            1 => "the newest follows".to_string(),
+            n => format!("the newest {n} follow, newest first"),
+        }
+    );
+    if !others.is_empty() {
+        top.push_str(&format!(
+            "\nThe others (get_episode reads one by its id): {}{}",
+            others
+                .iter()
+                .take(NAMED)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", "),
+            match others.len().saturating_sub(NAMED) {
+                0 => String::new(),
+                n => format!(", and {n} more"),
+            }
+        ));
+    }
+    Ok(Some(format!("{top}\n\n{}", parts.join("\n\n"))))
+}
+
+/// Episode `eid`'s `body` as `get_episode` returns it: whole when short and no part is asked for, else the part.
+async fn page(
+    session: &Session,
+    store: &Store,
+    args: &Value,
+    eid: &str,
+    body: &[u8],
+) -> Result<String> {
     let paged = ["offset", "limit", "around", "window"]
         .iter()
         .any(|k| !args[*k].is_null());
     if flag_arg(args, "whole") || (!paged && body.len() <= PAGE_BYTES) {
-        return Ok(String::from_utf8_lossy(&body).into_owned());
+        return Ok(String::from_utf8_lossy(body).into_owned());
     }
     // The type comes from the source, which only the episode's row holds: read it only when paging.
     let source = source_of(session, store, eid).await?;
-    let ep = Episode::new(source.as_deref().unwrap_or_default(), &body, &[]);
+    let ep = Episode::new(source.as_deref().unwrap_or_default(), body, &[]);
     let Some((kind, units)) = source.as_ref().and_then(|_| {
         let t = episode_types::of(&ep)?;
         t.units(&ep)
@@ -46,7 +172,7 @@ pub async fn get(
             .map(|u| (t.name(), u))
     }) else {
         // Nothing splits it (the engine's own documents): whole, as before.
-        return Ok(String::from_utf8_lossy(&body).into_owned());
+        return Ok(String::from_utf8_lossy(body).into_owned());
     };
     let n = units.len();
     let (from, limit) = match &args["around"] {

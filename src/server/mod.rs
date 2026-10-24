@@ -6714,6 +6714,12 @@ pub fn best_window(body: &str, query: &str, n: usize) -> String {
     if chars.len() <= n {
         return body.to_string();
     }
+    let at = best_window_at(&chars, query, n);
+    chars[at..at + n].iter().collect()
+}
+
+/// Where [`best_window`]'s `n` characters of `chars` (longer than `n`) start.
+pub(crate) fn best_window_at(chars: &[char], query: &str, n: usize) -> usize {
     let terms: Vec<String> = search::terms(query)
         .into_iter()
         .filter(|t| search::informative(t))
@@ -6732,7 +6738,7 @@ pub fn best_window(body: &str, query: &str, n: usize) -> String {
             (best, at) = (h, start);
         }
     }
-    chars[at..at + n].iter().collect()
+    at
 }
 
 /// Where `remember_memory` puts what it is given.
@@ -7086,7 +7092,7 @@ async fn mcp(
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
                     Some(key) => {
-                        document_text(session, &store, who, key, args["as_of"].as_str()).await
+                        document_text(session, &store, who, key, args).await
                     }
                     None => episode_page::get(session, &store, who, args).await,
                 },
@@ -7522,17 +7528,20 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     and a next_offset to read on from. Read a part with offset/limit, or the units \
                     around the one a fact cites (cite.turn, cite.paragraph, a message's ts; the 3 of \
                     a search result's [e1 t3], p3 or m<ts>) with \
-                    around/window; whole: true returns all of it. Or, with `document`, a document kept in versions, by its key: the \
+                    around/window; whole: true returns all of it. episode_id may also be a fact's \
+                    subject (a result's `rule:offer_revival`) or a fact's id: the episodes its facts \
+                    cite, newest first (the newest few, then the others' ids; with a part asked for, \
+                    the newest one, in that part). Or, with `document`, a document kept in versions, by its key: the \
                     newest version, or the one current on `as_of`. A key ending in \"/\" lists the \
                     documents under it.",
                 "inputSchema": {"type": "object", "properties": {
-                    "episode_id": {"type": "string"},
+                    "episode_id": {"type": "string", "description": "An episode's id, or a fact's subject (type:name) or id"},
                     "offset": {"type": "integer", "description": "With episode_id: the first unit to return (units are numbered from 0; a page's next_offset)"},
                     "limit": {"type": "integer", "description": "With episode_id: how many units (at most 200; default as many as fit in about 12 KB)"},
                     "around": {"type": "string", "description": "With episode_id: the unit to centre on: its number (a fact's cite.turn or cite.paragraph, such as \"42\"; a JSON number works too) or a Slack message's ts"},
                     "window": {"type": "integer", "description": "With around: units on each side (default 5)"},
                     "whole": {"type": "boolean", "description": "With episode_id: the whole body, however long"},
-                    "document": {"type": "string", "description": "A document's key, instead of an episode id"},
+                    "document": {"type": "string", "description": "A document's key, instead of an episode id (a fact's subject or id works here too)"},
                     "as_of": {"type": "string", "description": "With document: a date or time; the version current then"},
                 }},
         }),
@@ -8338,16 +8347,17 @@ fn log_answer_tool() -> Value {
 }
 
 /// `get_episode` with a document key: its version as of `as_of` (a date is the end of that day), or
-/// the keys under it when it ends in "/"; a key with no version visible then names its neighbours.
+/// the keys under it when it ends in "/"; a key with no version visible then reads as a fact's subject or id
+/// ([`episode_page::of_facts`]), else names its neighbours.
 async fn document_text(
     session: &Session,
     store: &Store,
     who: &Principal,
     key: &str,
-    as_of: Option<&str>,
+    args: &Value,
 ) -> Result<String> {
     use crate::query::schema::{day_micros, parse_day, parse_instant};
-    let at = match as_of.map(str::trim) {
+    let at = match args["as_of"].as_str().map(str::trim) {
         None => None,
         Some(t) => Some(
             if chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").is_ok() {
@@ -8374,6 +8384,9 @@ async fn document_text(
             "{key} (version of {day})\n\n{}",
             String::from_utf8_lossy(&body)
         ));
+    }
+    if let Some(text) = episode_page::of_facts(session, store, who, args, key).await? {
+        return Ok(text);
     }
     let dir = key.rsplit_once('/').map_or("", |(d, _)| d);
     let near = session.documents(

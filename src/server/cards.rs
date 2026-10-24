@@ -1,6 +1,7 @@
 //! `search_memory`'s answer as an agent reads it. The facts a search finds are grouped into one result per entity
 //! (an item an episode opens, such as `objection:<episode>#3`, joins the entity its episode is the record of, on one
-//! line). Each result shows the entity whole (its other current facts after the ones found), is named by its
+//! line). Each result shows the entity (its other current facts after the ones found, a few lines within an
+//! equal share of the budget, the rest counted), is named by its
 //! display name and its episode's title and time, names people and ids by name, and shows the episode's line that
 //! best matches the query; the whole answer is compact text within a character budget. Facts that share no word
 //! with the query are left out when others do, and source text that matches where no fact does follows the results.
@@ -10,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::{ToolError, best_window, page_start, unmentioned};
+use super::{ToolError, page_start, unmentioned};
 use crate::episode_types::{self, Header, Unit};
 use crate::{Episode, Principal, Session, Store, search};
 
@@ -23,8 +24,12 @@ pub(super) const MAX_RESULTS: usize = 50;
 pub(super) const DEFAULT_CHARS: usize = 8000;
 pub(super) const MIN_CHARS: usize = 1000;
 pub(super) const MAX_CHARS: usize = 60000;
-/// Fact lines one result shows; the rest are counted.
-const LINES: usize = 8;
+/// Fact lines one result shows at most, so each of the `k` results has room; the rest are counted.
+const LINES: usize = 4;
+/// A line that facts with no quote share takes no more values once this long.
+const MERGED_CHARS: usize = 300;
+/// A `said:` line's characters beyond its excerpt (the speaker and where it is).
+const SAID_EXTRA: usize = 40;
 /// A value or quote is cut to this many characters, a line of source text to this.
 const QUOTE_CHARS: usize = 200;
 const SNIPPET_CHARS: usize = 240;
@@ -552,8 +557,13 @@ pub(super) async fn search(
     // Room kept for the lines around the results: the head, the sources, the cursor.
     let reserve = 400;
     for (i, c) in window.iter().enumerate() {
+        // Each result an equal share of what is left, less the sources it names, so one can't fill the answer.
+        let left = ask
+            .max_chars
+            .saturating_sub(body.len() + 80 * out.refs.len() + reserve);
+        let room = (left / (window.len() - i)).saturating_sub(160);
         let (refs, named) = (out.refs.clone(), out.named.clone());
-        let text = out.card(offset + i + 1, c, &rest[c.entity.as_str()]);
+        let text = out.card(offset + i + 1, c, &rest[c.entity.as_str()], room);
         let sources_len = 80 * out.refs.len();
         if shown > 0 && body.len() + text.len() + sources_len + reserve > ask.max_chars {
             (out.refs, out.named) = (refs, named);
@@ -686,7 +696,8 @@ impl<'a> Text<'a> {
         }
     }
 
-    fn card(&mut self, n: usize, c: &Card, rest: &[crate::Fact]) -> String {
+    /// Result `n`, in about `room` characters.
+    fn card(&mut self, n: usize, c: &Card, rest: &[crate::Fact], room: usize) -> String {
         let facts: Vec<&crate::Fact> = c.hits.iter().map(|h| &h.fact).chain(rest).collect();
         // Its episode: the one it is the record of, else the one most of its unquoted facts cite (their lines
         // leave it out).
@@ -740,10 +751,29 @@ impl<'a> Text<'a> {
             first.push_str(&format!(" [{r}]"));
         }
         let mut out = vec![first];
+        // What was said: the line of its episode that best matches the query, unless a fact shown cites it. Its
+        // room is kept before the facts take theirs.
+        let said = main
+            .clone()
+            .or_else(|| {
+                c.episodes()
+                    .into_iter()
+                    .find(|e| self.sources.contains_key(e))
+            })
+            .and_then(|e| self.best_unit(&e).map(|u| (e, u)));
+        let mut used = out[0].len()
+            + said
+                .as_ref()
+                .map_or(0, |_| SNIPPET_CHARS * 3 / 2 + SAID_EXTRA);
 
-        // The entity's facts: those with no quote from one episode share a line, one per predicate. Each item
-        // is one line, where its first fact ranks.
+        // The entity's facts, those the search found first, on as many lines as `room` holds (at most LINES, and
+        // always one): those with no quote from one episode share a line, one per predicate. Each item is one
+        // line, where its first fact ranks. The rest are only counted, so they name no source.
+        let full = |lines: &[String], used: usize| {
+            !lines.is_empty() && (lines.len() >= LINES || used >= room)
+        };
         let mut lines: Vec<String> = vec![];
+        let mut hidden = 0;
         let mut merged: BTreeMap<(String, String), usize> = BTreeMap::new();
         let mut cited_units: HashSet<String> = HashSet::new();
         let mut items_shown: HashSet<&str> = HashSet::new();
@@ -755,7 +785,12 @@ impl<'a> Text<'a> {
                         .filter(|g| g.entity == f.entity)
                         .copied()
                         .collect();
+                    if full(&lines, used) {
+                        hidden += of.len();
+                        continue;
+                    }
                     let line = self.item(&of, when, &mut cited_units);
+                    used += line.len();
                     lines.push(line);
                 }
                 continue;
@@ -767,29 +802,40 @@ impl<'a> Text<'a> {
             let tail = self.tail(&[f], when);
             let quote = quote_of(f);
             let cite = crate::cite_json(f);
+            let key = (f.predicate.clone(), episode.clone());
+            let merge = match quote {
+                None if tail.is_empty() => merged.get(&key).copied(),
+                _ => None,
+            };
+            if let Some(i) = merge {
+                let value = self.value(&f.value);
+                if lines[i].contains(&value) {
+                    continue;
+                }
+                if lines[i].chars().count() >= MERGED_CHARS {
+                    hidden += 1;
+                    continue;
+                }
+                used += value.len() + 2;
+                lines[i].push_str(&format!(", {value}"));
+                continue;
+            }
+            if full(&lines, used) {
+                hidden += 1;
+                continue;
+            }
             if let Some(p) = cite.as_ref().and_then(place) {
                 cited_units.insert(format!("{episode} {p}"));
             }
-            match quote {
+            let line = match quote {
                 None if tail.is_empty() => {
-                    let key = (f.predicate.clone(), episode.clone());
                     let value = self.value(&f.value);
-                    match merged.get(&key) {
-                        Some(&i) => {
-                            if !lines[i].contains(&value) {
-                                lines[i].push_str(&format!(", {value}"));
-                            }
-                        }
-                        None => {
-                            merged.insert(key, lines.len());
-                            let ptr = match episode.is_empty() || main.as_deref() == Some(&episode)
-                            {
-                                true => String::new(),
-                                false => format!("{} ", self.pointer(&episode, None)),
-                            };
-                            lines.push(format!("{ptr}{}: {value}", f.predicate));
-                        }
-                    }
+                    merged.insert(key, lines.len());
+                    let ptr = match episode.is_empty() || main.as_deref() == Some(&episode) {
+                        true => String::new(),
+                        false => format!("{} ", self.pointer(&episode, None)),
+                    };
+                    format!("{ptr}{}: {value}", f.predicate)
                 }
                 _ => {
                     let value = self.value(&f.value);
@@ -801,22 +847,17 @@ impl<'a> Text<'a> {
                             true => String::new(),
                             false => format!(" {}", self.pointer(&episode, cite.as_ref())),
                         };
-                    lines.push(format!("{}: {value}{q}{ptr}{tail}", f.predicate));
+                    format!("{}: {value}{q}{ptr}{tail}", f.predicate)
                 }
-            }
+            };
+            used += line.len();
+            lines.push(line);
         }
-        let more = lines.len().saturating_sub(LINES);
-        out.extend(lines.into_iter().take(LINES));
-        if more > 0 {
-            out.push(format!("+{more} more facts"));
+        out.extend(lines);
+        if hidden > 0 {
+            out.push(format!("+{hidden} more facts"));
         }
-        // What was said: the line of its episode that best matches the query, unless a fact above cites it.
-        if let Some(e) = main.or_else(|| {
-            c.episodes()
-                .into_iter()
-                .find(|e| self.sources.contains_key(e))
-        }) && let Some(u) = self.best_unit(&e)
-        {
+        if let Some((e, u)) = said {
             let cite = serde_json::to_value(&u.cite).ok();
             let at = cite.as_ref().and_then(place).unwrap_or_default();
             let text = u.text.to_lowercase();
@@ -920,7 +961,7 @@ impl<'a> Text<'a> {
                     .and_then(|t| text.strip_prefix(t.as_str()).map(str::trim_start))
                     .filter(|rest| !rest.is_empty())
                     .unwrap_or(&text);
-                format!("said: \"{}\"", best_window(text, self.query, SNIPPET_CHARS))
+                format!("said: \"{}\"", excerpt(text, self.query, SNIPPET_CHARS))
             }
         };
         format!("{first}   {line}\n")
@@ -955,7 +996,7 @@ impl<'a> Text<'a> {
             .map_or(String::new(), |s| format!("{s}: "));
         format!(
             "said: {who}\"{}\" {ptr}",
-            best_window(&one_line(&u.text), self.query, SNIPPET_CHARS)
+            excerpt(&u.text, self.query, SNIPPET_CHARS)
         )
     }
 }
@@ -1015,11 +1056,60 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// At most `n` characters of `text` on one line, marked when cut.
+/// About `n` characters of `text` on one line, marked when cut: the sentence (or else the clause) under way at
+/// `n` is finished when it ends soon after; else it ends at the last sentence or clause before `n`, else at a
+/// word. Never mid-word.
 fn clip(text: &str, n: usize) -> String {
-    let text = one_line(text);
-    match text.char_indices().nth(n) {
-        Some((i, _)) => format!("{}…", &text[..i]),
-        None => text,
+    let chars: Vec<char> = one_line(text).chars().collect();
+    cut(&chars, n)
+}
+
+fn cut(chars: &[char], n: usize) -> String {
+    let len = chars.len();
+    if len <= n {
+        return chars.iter().collect();
+    }
+    let ends = |i: usize| i + 1 == len || chars[i + 1].is_whitespace();
+    let sentence = |i: usize| matches!(chars[i], '.' | '!' | '?') && ends(i);
+    let clause = |i: usize| matches!(chars[i], ',' | ';' | ':' | '—' | '–') && ends(i);
+    let end = (n..len.min(n + n / 2))
+        .find(|&i| sentence(i))
+        .map(|i| i + 1)
+        .or_else(|| (n..len.min(n + n / 4)).find(|&i| clause(i)))
+        .or_else(|| (n / 2..n).rev().find(|&i| sentence(i)).map(|i| i + 1))
+        .or_else(|| (n / 2..n).rev().find(|&i| clause(i)))
+        .or_else(|| (1..=n).rev().find(|&i| chars[i].is_whitespace()))
+        .unwrap_or(n);
+    let kept: String = chars[..end].iter().collect();
+    let kept = kept.trim_end();
+    match end >= len {
+        true => kept.to_string(),
+        false => format!("{}…", kept.trim_end_matches([',', ';', ':', '—', '–'])),
+    }
+}
+
+/// About `n` characters of `text` around where it best matches `query` ([`best_window`]), on one line, from the
+/// start of a sentence or word and ending as [`clip`] ends one.
+fn excerpt(text: &str, query: &str, n: usize) -> String {
+    let chars: Vec<char> = one_line(text).chars().collect();
+    if chars.len() <= n {
+        return chars.iter().collect();
+    }
+    let at = super::best_window_at(&chars, query, n);
+    let start = match at {
+        0 => 0,
+        _ => {
+            let soon = (at.saturating_sub(1)..(at + n / 3).min(chars.len() - 1))
+                .find(|&i| matches!(chars[i], '.' | '!' | '?') && chars[i + 1].is_whitespace());
+            let word = (at - 1..chars.len()).find(|&i| chars[i].is_whitespace());
+            soon.or(word).map_or(at, |i| i + 1)
+        }
+    };
+    let rest = &chars[start..];
+    let skip = rest.iter().take_while(|c| c.is_whitespace()).count();
+    let body = cut(&rest[skip..], n);
+    match start {
+        0 => body,
+        _ => format!("…{body}"),
     }
 }

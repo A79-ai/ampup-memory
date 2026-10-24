@@ -746,6 +746,11 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 let own = mine_facts.iter().any(|t| e == &format!("deal:{t}"));
                 let want = if own { vec![e.clone()] } else { vec![] };
                 tools.push(("get_entity", json!({"id": e}), want));
+                // get_episode by a fact's subject reads the episodes its facts cite: only its own scope's.
+                let tag = e.trim_start_matches("deal:").to_string();
+                let want = if own { vec![tag] } else { vec![] };
+                tools.push(("get_episode", json!({"episode_id": e}), want.clone()));
+                tools.push(("get_episode", json!({"document": e}), want));
             }
             for (id, home, tag) in &tags.episodes {
                 let own = reads.is_some_and(|s| &s.to_string() == home);
@@ -755,8 +760,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             for (tool, args, want) in tools {
                 let (status, raw) = mcp_call(s, &sel, &c.bearer, tool, args.clone()).await;
                 let w = what(&format!("/mcp {tool}"));
-                let asked: Vec<String> =
-                    args["id"].as_str().map(String::from).into_iter().collect();
+                let asked: Vec<String> = ["id", "document"]
+                    .iter()
+                    .filter_map(|k| args[*k].as_str().map(String::from))
+                    .collect();
                 assert_clean(&w, &raw, &foreign, &asked);
                 match (&scope, ingest) {
                     (None, _) => assert_eq!(status, 403, "{w}: {raw}"),
@@ -768,6 +775,14 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                         assert_eq!(status, 200, "{w}: {raw}");
                         let (text, _) = tool_text(&raw);
                         assert_sees(&w, &text, &want);
+                        // What it may not read answers as what doesn't exist.
+                        if tool == "get_episode" && want.is_empty() {
+                            assert!(
+                                text == "no such episode (or not visible)"
+                                    || text.starts_with("no document "),
+                                "{w} {args}: {text}"
+                            );
+                        }
                     }
                 }
                 checked += 1;
