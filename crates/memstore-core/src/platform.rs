@@ -492,13 +492,15 @@ pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
 /// `<dir>/warehouse` as for [`local`]; which tables exist and where each one's current metadata file is
 /// are kept in `<dir>/catalog.json`, rewritten after every change and read back on open. The in-memory
 /// catalog underneath still does the work, including the compare-and-set on commit, so one process
-/// owns a directory at a time.
+/// owns a directory at a time: it holds a lock on `<dir>/.lock` while it runs, and a second process
+/// is refused (each would rewrite catalog.json from its own view and undo the other's commits).
 pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
     std::fs::create_dir_all(dir.join("warehouse"))
         .with_context(|| format!("create {}", dir.display()))?;
     let dir = dir
         .canonicalize()
         .with_context(|| format!("resolve {}", dir.display()))?;
+    let lock = own(&dir)?;
     let inner = local(&format!("file://{}", dir.join("warehouse").display())).await?;
     let file = dir.join("catalog.json");
     let saved: SavedCatalog = match std::fs::read(&file) {
@@ -525,7 +527,47 @@ pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
         inner,
         file,
         saved: std::sync::Mutex::new(saved),
+        _lock: lock,
     }))
+}
+
+/// Lock `<dir>/.lock` for this process (released when it exits, however it exits), or say which process
+/// has it.
+fn own(dir: &std::path::Path) -> Result<std::fs::File> {
+    use std::io::{Read, Seek, Write};
+    let path = dir.join(".lock");
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut pid = String::new();
+            let _ = f.read_to_string(&mut pid);
+            let pid = pid.trim();
+            anyhow::bail!(
+                "{} is in use by another memstore process{}: stop it first, or run this through it \
+                 (one process owns a local store at a time)",
+                dir.display(),
+                if pid.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (pid {pid})")
+                }
+            );
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("lock {}", path.display()));
+        }
+    }
+    f.set_len(0)?;
+    f.rewind()?;
+    write!(f, "{}", std::process::id())?;
+    Ok(f)
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -546,6 +588,8 @@ struct LocalDirCatalog {
     inner: Arc<dyn Catalog>,
     file: std::path::PathBuf,
     saved: std::sync::Mutex<SavedCatalog>,
+    /// Held for the process's life: see [`own`].
+    _lock: std::fs::File,
 }
 
 impl std::fmt::Debug for SavedCatalog {
