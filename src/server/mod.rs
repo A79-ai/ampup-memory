@@ -1011,6 +1011,19 @@ async fn ctrl_c() {
     }
 }
 
+/// How long a request (or an MCP tool call) takes before it is logged as slow: `MEMSTORE_SLOW_REQUEST_MS`.
+fn slow_after() -> Duration {
+    static SLOW: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+        Duration::from_millis(
+            std::env::var("MEMSTORE_SLOW_REQUEST_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000),
+        )
+    });
+    *SLOW
+}
+
 async fn listen(
     state: Arc<State>,
     bind: &str,
@@ -1034,12 +1047,7 @@ async fn listen(
             ""
         }
     );
-    let slow = Duration::from_millis(
-        std::env::var("MEMSTORE_SLOW_REQUEST_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1000),
-    );
+    let slow = slow_after();
     loop {
         // A client that gave up before we accepted, or no file descriptors left for a moment: keep
         // serving everyone else.
@@ -1100,6 +1108,34 @@ struct Authed {
 }
 
 /// The principal for a request on the public port.
+/// Whether a sign-in failed on an upstream rather than on the credential: a timeout or a refused
+/// connection, or a 429 or 5xx from the tenant (userinfo, its keys), the object store or the catalog
+/// (the directory). A 4xx about the token itself (userinfo's 401) is the credential's.
+fn upstream_failure(e: &anyhow::Error) -> bool {
+    let transient = |s: u16| s == 429 || (500..600).contains(&s);
+    e.chain().any(|c| {
+        if let Some(r) = c.downcast_ref::<reqwest::Error>() {
+            return r.is_timeout()
+                || r.is_connect()
+                || r.status().is_some_and(|s| transient(s.as_u16()));
+        }
+        if let Some(o) = c.downcast_ref::<opendal::Error>() {
+            return o.is_temporary();
+        }
+        // The REST catalog keeps the status only as text: `status: 429 Too Many Requests`.
+        if let Some(i) = c.downcast_ref::<iceberg::Error>() {
+            let text = i.to_string();
+            return i.retryable()
+                || text.split("status: ").skip(1).any(|t| {
+                    t.get(..3)
+                        .and_then(|s| s.parse().ok())
+                        .is_some_and(transient)
+                });
+        }
+        false
+    })
+}
+
 async fn request_principal(
     state: &State,
     source: &Identity,
@@ -3440,6 +3476,18 @@ async fn handle(
         .await
         {
             Ok(a) => Some(a),
+            // A 401 tells a client its credential is bad, and an MCP client then drops it and signs in again:
+            // when what failed was ours or an upstream's, the credential stands and the client retries.
+            Err(e) if upstream_failure(&e) => {
+                eprintln!("sign-in unavailable for {path} (header user {user}): {e:#}");
+                let mut r = reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "sign-in is unavailable for a moment, try again"}),
+                );
+                r.headers_mut()
+                    .insert(hyper::header::RETRY_AFTER, "5".parse().unwrap());
+                return Ok(r);
+            }
             Err(e) => {
                 eprintln!("refused {path} (header user {user}): {e:#}");
                 refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
@@ -6843,6 +6891,7 @@ async fn mcp(
                 eprintln!("mcp {name} refused for {}: {why}", who.user());
                 return ok(text(why, true));
             }
+            let started = Instant::now();
             let result = match name {
                 "search_memory" => {
                     let json_format = match args["format"].as_str() {
@@ -7117,6 +7166,11 @@ async fn mcp(
                 }
                 _ => return err(-32602, "unknown tool"),
             };
+            // Every tool is one route (`/mcp`): which one was slow is only here.
+            let took = started.elapsed();
+            if took >= slow_after() {
+                eprintln!("slow mcp tool: {name} in {} ms", took.as_millis());
+            }
             if result.is_ok() {
                 use crate::usage::Op;
                 let op = match name {
@@ -8961,5 +9015,45 @@ mod tests {
             let e = search_dates(&args, None).unwrap_err();
             assert!(e.downcast_ref::<ToolError>().is_some(), "{args}: {e:#}");
         }
+    }
+
+    #[test]
+    fn a_throttled_or_failing_catalog_is_upstream() {
+        // As the REST catalog reports Google's 429 while the directory loads.
+        let throttled = iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "Received response with unexpected status code",
+        )
+        .with_context("status", "429 Too Many Requests");
+        assert!(upstream_failure(
+            &anyhow::Error::new(throttled).context("directory")
+        ));
+        let down = iceberg::Error::new(iceberg::ErrorKind::Unexpected, "x")
+            .with_context("status", "503 Service Unavailable");
+        assert!(upstream_failure(&down.into()));
+        let denied = iceberg::Error::new(iceberg::ErrorKind::Unexpected, "x")
+            .with_context("status", "403 Forbidden");
+        assert!(!upstream_failure(&denied.into()));
+    }
+
+    #[test]
+    fn a_bad_credential_is_not_upstream() {
+        assert!(!upstream_failure(&anyhow::anyhow!(
+            "the token's email is not verified"
+        )));
+        assert!(!upstream_failure(&anyhow::anyhow!(
+            "api key k1 was revoked from the directory"
+        )));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_tenant_is_upstream() {
+        let e = reqwest::Client::new()
+            .get("http://127.0.0.1:9/userinfo")
+            .send()
+            .await
+            .context("the tenant's userinfo endpoint")
+            .unwrap_err();
+        assert!(upstream_failure(&e));
     }
 }
