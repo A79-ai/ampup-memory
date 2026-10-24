@@ -497,6 +497,7 @@ impl Query {
         crate::search::Rank {
             as_of: self.recency.then_some(self.reference_time()),
             diverse: self.diverse,
+            group: 0,
         }
     }
 

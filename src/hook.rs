@@ -1584,6 +1584,11 @@ async fn recall(client: &Client, query: &str, what: &str) -> Result<Option<Strin
             s("predicate"),
             s("value")
         ));
+        // The facts a hit brings with it (its entity's others from the same source), under it.
+        for m in f["facts"].as_array().into_iter().flatten() {
+            let s = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+            context.push_str(&format!("  - {}: {}\n", s("predicate"), s("value")));
+        }
     }
     // Raw text someone wrote (a Slack message, a call) never goes into every prompt unasked: only where it
     // is, for the agent to read with get_episode when it wants it.

@@ -6233,6 +6233,7 @@ async fn uncited_passages(
     let rank = search::Rank {
         as_of: Some(when.1.unwrap_or_else(|| session.now())),
         diverse: true,
+        group: 0,
     };
     let filter = search::passages::PassageFilter {
         occurred_from: when.0,
@@ -6337,6 +6338,7 @@ async fn unmentioned(
         let rank = search::Rank {
             as_of: None,
             diverse: false,
+            group: 0,
         };
         let facts = session.search(store, who, &name, 5, None, rank).await?;
         if facts.iter().any(|h| {
@@ -6402,7 +6404,11 @@ fn search_dates(
             ))
         };
         match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            Ok(d) => Ok(query::schema::day_micros(d + chrono::Days::new(1)) - 1),
+            // The day after the last chrono can name has no start: not a date anyone means.
+            Ok(d) => match d.checked_add_days(chrono::Days::new(1)) {
+                Some(next) => Ok(query::schema::day_micros(next) - 1),
+                None => Err(ToolError(format!("{k}: {s:?} is out of range")).into()),
+            },
             Err(_) => Ok(query::schema::parse_instant(s).map_err(bad)?),
         }
     };
@@ -6518,6 +6524,8 @@ async fn facts(
                 .unwrap_or(now),
         ),
         diverse: false,
+        // Each hit brings its entity's other facts from its source episodes, as `facts` (one slot of `k`).
+        group: search::knob("GROUP", search::GROUP as f32) as usize,
     };
     // Only facts carrying every tag asked for, and matching `filter`, before ranking.
     let mut only: Vec<search::Filter> = tags
@@ -6592,7 +6600,20 @@ async fn facts(
             v["explain"] = json!({
                 "bm25": h.bm25, "terms_matched": h.terms_matched, "distance": h.distance,
                 "recency": h.recency, "from_tail": h.from_tail, "score": h.score,
+                "in_window": h.in_window,
             });
+        }
+        if !h.group.is_empty() {
+            v["facts"] =
+                json!(h
+                .group
+                .iter()
+                .map(|f| json!({
+                    "entity": f.entity, "predicate": f.predicate, "value": f.value,
+                    "valid_from": f.valid_from, "valid_to": f.valid_to, "fact_id": f.fact_id,
+                    "source_episodes": f.source_episodes, "quote": f.quote,
+                }))
+                .collect::<Vec<_>>());
         }
         if snippet_chars > 0
             && let Some(src) = h.fact.source_episodes.first()

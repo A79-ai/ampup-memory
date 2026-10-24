@@ -14,6 +14,7 @@ pub mod embed;
 pub mod embed_cache;
 pub mod manage;
 pub mod passages;
+pub mod when;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,7 +38,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Fact, Principal, Scope, Store};
 
-const FTS_INDEX: &str = "facts_text";
+/// The keyword-searched fields of a fact, each with its own inverted index, and the BM25F weight it has in a
+/// search (`MEMSTORE_RANK_W_<FIELD>`): what a fact says counts most, then whom it is about, its quote, and the
+/// predicate least. Lance needs every weight at least 1, so the weights are these ratios scaled up.
+pub const FTS_FIELDS: [(&str, &str, f32); 5] = [
+    ("t_value", "VALUE", 1.0),
+    ("t_subject", "SUBJECT", 0.6),
+    ("t_quote", "QUOTE", 0.5),
+    ("t_pred", "PRED", 0.2),
+    ("t_date", "DATE", 0.2),
+];
 /// Embedding width of the process's provider (see `crate::search::embed`).
 pub fn dims() -> i32 {
     crate::search::embed::dims()
@@ -63,6 +73,10 @@ pub struct Rank {
     /// is on the page, its next hit counts [`DIVERSITY_DECAY`] times as much, and so on. Facts
     /// ignore it.
     pub diverse: bool,
+    /// Group fact hits: each hit carries up to this many facts about the same entity from its source
+    /// episodes (and the other items of its list, the same entity and predicate) as [`Hit::group`], and a
+    /// group is one of the `k` hits. 0 doesn't group. Passages ignore it.
+    pub group: usize,
 }
 
 impl Rank {
@@ -71,6 +85,7 @@ impl Rank {
         Rank {
             as_of: Some(crate::now_micros()),
             diverse: false,
+            group: 0,
         }
     }
     /// Match alone.
@@ -78,6 +93,7 @@ impl Rank {
         Rank {
             as_of: None,
             diverse: false,
+            group: 0,
         }
     }
 }
@@ -231,14 +247,16 @@ pub fn default_index_base() -> String {
 /// The facts index's directory name under the scope's index location.
 pub fn dir_name() -> String {
     // v8: open/closed parts with the fact's quote, embedding, typed columns (filterable), unit,
-    // citation, time basis and tags, plus a files marker; older layouts are ignored (the next `update`
-    // rebuilds the index from the facts table).
+    // citation, time basis and tags, plus a files marker. v9: a keyword index per field (value, subject,
+    // quote, predicate; see FTS_FIELDS) instead of one over the joined text. v10: the fact's date as a
+    // keyword field too (`2023-03-21 march 2023`). Older layouts are ignored (the
+    // next `update` rebuilds the index from the facts table).
     // The default local model keeps the original path, so existing indexes stay valid; any other
     // embedding provider or model gets its own (see `crate::search::embed`).
     format!("{LAYOUT}{}", crate::search::embed::provider().layout_tag())
 }
 
-const LAYOUT: &str = "v8";
+const LAYOUT: &str = "v10";
 
 fn base_uri(base: &str, scope: &Scope) -> String {
     format!(
@@ -278,7 +296,51 @@ pub struct IndexConfig {
 
 /// The keyword index's settings, as JSON.
 pub fn bm25_settings() -> String {
-    serde_json::to_string(&InvertedIndexParams::default()).unwrap_or_default()
+    serde_json::to_string(&fts_params(true)).unwrap_or_default()
+}
+
+/// How a fact field's keyword index tokenizes: lower case, stemmed, ASCII-folded, and stop words kept, so a
+/// phrase matches across them; positions for the fields phrases are matched in (value and quote). Every field
+/// tokenizes alike, as a combined-fields (BM25F) query needs.
+fn fts_params(positions: bool) -> InvertedIndexParams {
+    InvertedIndexParams::default()
+        .remove_stop_words(false)
+        .with_position(positions)
+}
+
+/// Text as the keyword index reads it: a number's thousands separators dropped (`2,106` is `2106`), so the
+/// query and the fact spell it alike.
+pub fn normalize_text(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let digit = |i: usize| c.get(i).is_some_and(char::is_ascii_digit);
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in c.iter().enumerate() {
+        // `1,234` and `12,345,678`: a comma after a digit with exactly three digits after it.
+        if *ch == ',' && i > 0 && digit(i - 1) && (1..=3).all(|j| digit(i + j)) && !digit(i + 4) {
+            continue;
+        }
+        out.push(*ch);
+    }
+    out
+}
+
+/// A fact's date as words, for keyword search: `2023-03-21 march 2023`. Empty when it has none.
+fn date_text(valid_from: i64) -> String {
+    match chrono::DateTime::from_timestamp_micros(valid_from).filter(|_| valid_from > 0) {
+        Some(d) => format!(
+            "{} {} {}",
+            d.format("%Y-%m-%d"),
+            d.format("%B").to_string().to_lowercase(),
+            d.format("%Y")
+        ),
+        None => String::new(),
+    }
+}
+
+/// A fact's subject as words: its entity id with the type prefix and `_` read as spaces
+/// (`project:helio_start` is `project helio start`).
+fn subject_text(entity: &str) -> String {
+    normalize_text(&entity.replace([':', '_'], " "))
 }
 
 /// What the facts index is built with.
@@ -495,6 +557,12 @@ fn lance_schema() -> Arc<Schema> {
         Field::new("cite", DataType::Utf8, true),
         Field::new("time_basis", DataType::Utf8, true),
         Field::new("tags", DataType::Utf8, true),
+        // The keyword-searched fields (FTS_FIELDS).
+        s("t_value"),
+        s("t_subject"),
+        s("t_quote"),
+        s("t_pred"),
+        s("t_date"),
     ]))
 }
 
@@ -525,6 +593,9 @@ async fn to_lance(
     let text: Vec<String> = (0..n)
         .map(|i| fact_text(&ent[i], &pred[i], &val[i]))
         .collect();
+    let t_value: Vec<String> = val.iter().map(|v| normalize_text(v)).collect();
+    let t_subject: Vec<String> = ent.iter().map(|e| subject_text(e)).collect();
+    let t_pred: Vec<String> = pred.iter().map(|p| p.replace('_', " ")).collect();
     let ekey: Vec<String> = (0..n)
         .map(|i| Key::Entity(&ent[i], &pred[i]).text())
         .collect();
@@ -584,6 +655,17 @@ async fn to_lance(
             Arc::new(StringArray::from(crate::optional_strings(b, "cite"))),
             Arc::new(StringArray::from(crate::optional_strings(b, "time_basis"))),
             Arc::new(StringArray::from(crate::optional_strings(b, "tags"))),
+            st(t_value),
+            st(t_subject),
+            st(crate::optional_strings(b, "quote")
+                .into_iter()
+                .map(|q| normalize_text(&q.unwrap_or_default()))
+                .collect()),
+            st(t_pred),
+            st(crate::timestamps(b, "valid_from")
+                .into_iter()
+                .map(|t| date_text(t.unwrap_or(0)))
+                .collect()),
         ],
     )?)
 }
@@ -914,14 +996,16 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         let Some(mut ds) = ds else { continue };
         // ponytail: full index rebuild per update; switch to optimize_indices (merge new
         // fragments into the existing indexes) when rebuild time at 10M facts matters.
-        ds.create_index(
-            &["text"],
-            IndexType::Inverted,
-            Some(FTS_INDEX.into()),
-            &InvertedIndexParams::default(),
-            true,
-        )
-        .await?;
+        for (col, _, _) in FTS_FIELDS {
+            ds.create_index(
+                &[col],
+                IndexType::Inverted,
+                Some(col.into()),
+                &fts_params(matches!(col, "t_value" | "t_quote")),
+                true,
+            )
+            .await?;
+        }
         // Small parts are searched by a flat scan of their embeddings; past VEC_INDEX_ROWS that
         // scan dominates search time, so the part gets an IVF index (exact distances within the
         // probed partitions; about sqrt(rows) partitions, all probed: see NPROBES).
@@ -1463,7 +1547,18 @@ pub struct Hit {
     /// The scale recency gave the fact's scores before ranking (see [`recency_bias`]).
     pub recency: f32,
     pub from_tail: bool,
+    /// The fact's score in each keyword ranking (see `keyword_queries`): any terms, all terms, phrases.
+    /// `bm25` is their weighted sum.
+    pub signals: [f32; 3],
+    /// Whether the fact is in the time the query names (see [`when::window`]): stated in it, or naming one of
+    /// its years. False when the query names no time.
+    pub in_window: bool,
+    /// With [`Rank::group`], the facts that came with this one (see `group_hits`), best first.
+    pub group: Vec<Fact>,
 }
+
+/// Facts a grouped hit brings at most (see [`Rank::group`]); `MEMSTORE_RANK_GROUP` overrides.
+pub const GROUP: usize = 4;
 
 pub fn terms(s: &str) -> HashSet<String> {
     s.split(|c: char| !c.is_alphanumeric())
@@ -1502,13 +1597,102 @@ pub fn stems(s: &str) -> HashSet<String> {
 /// Words that carry no topic: question words, articles, auxiliaries, and pure digits (date parts
 /// like 2026 / 04 / 02 match half the corpus; time is answered by valid-time, not by text).
 pub fn informative(t: &str) -> bool {
-    const STOP: &[&str] = &[
-        "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do", "does", "for", "from",
-        "has", "have", "how", "i", "in", "is", "it", "its", "of", "on", "or", "our", "that", "the",
-        "this", "to", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why",
-        "will", "with", "you",
-    ];
     !STOP.contains(&t) && !t.bytes().all(|b| b.is_ascii_digit())
+}
+
+const STOP: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do", "does", "for", "from",
+    "has", "have", "how", "i", "in", "is", "it", "its", "of", "on", "or", "our", "that", "the",
+    "this", "to", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why",
+    "will", "with", "you",
+];
+
+/// A fact search's keyword terms, in the query's order and repeats kept (phrases are read off neighbours):
+/// its words as the index reads them ([`normalize_text`], lower case), less stop words and stray letters.
+/// Numbers stay: a year, a version or an amount is often the most specific word asked.
+pub fn fact_terms(query: &str) -> Vec<String> {
+    let digits = knob("DIGITS", 1.0) > 0.0;
+    normalize_text(query)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .filter(|t| {
+            let number = t.bytes().all(|b| b.is_ascii_digit());
+            !STOP.contains(&t.as_str()) && (t.chars().count() > 1 || number) && (digits || !number)
+        })
+        .collect()
+}
+
+/// Distinct terms a keyword query keeps at most.
+const MAX_TERMS: usize = 256;
+
+/// The keyword queries a fact search runs, each its own ranked list, and how much it weighs in a fact's
+/// keyword score: BM25F over the fields ([`FTS_FIELDS`]) with any of the terms, the same with all of them
+/// (`MEMSTORE_RANK_AND`), and neighbouring terms as phrases (one word between allowed) in the value or quote
+/// (`MEMSTORE_RANK_PHRASE`).
+fn keyword_queries(
+    terms: &[String],
+) -> Result<Vec<(lance_index::scalar::inverted::query::FtsQuery, f32)>> {
+    use lance_index::scalar::inverted::query::{
+        BooleanQuery, CombinedFieldsQuery, FtsQuery, Occur, Operator, PhraseQuery,
+    };
+    // The first MAX_TERMS distinct terms, in order: a query is any caller's text, up to a whole request body.
+    let mut seen = HashSet::new();
+    let distinct: Vec<&str> = terms
+        .iter()
+        .map(String::as_str)
+        .filter(|t| seen.insert(*t))
+        .take(MAX_TERMS)
+        .collect();
+    if distinct.is_empty() {
+        return Ok(vec![]);
+    }
+    let fields: Vec<(&str, f32)> = FTS_FIELDS
+        .iter()
+        .map(|(col, name, w)| (*col, knob(&format!("W_{name}"), *w)))
+        .filter(|(_, w)| *w > 0.0)
+        .collect();
+    let least = fields.iter().map(|f| f.1).fold(f32::INFINITY, f32::min);
+    let combined = |op: Operator| -> Result<FtsQuery> {
+        let q = CombinedFieldsQuery::try_new(
+            distinct.join(" "),
+            fields.iter().map(|f| f.0.to_string()).collect(),
+        )?
+        .try_with_boosts(fields.iter().map(|f| f.1 / least).collect())?
+        .with_operator(op);
+        Ok(FtsQuery::CombinedFields(q))
+    };
+    let mut out = vec![(combined(Operator::Or)?, 1.0)];
+    let and = knob("AND", 2.0);
+    if distinct.len() > 1 && and > 0.0 {
+        out.push((combined(Operator::And)?, and));
+    }
+    // Off by default: on the relevance set, phrase matches (at 5x, and even 1x) pushed facts that repeat the
+    // query's words ahead of the ones that answer it.
+    let phrase = knob("PHRASE", 0.0);
+    let mut pairs: Vec<String> = terms[..terms.len().min(MAX_TERMS)]
+        .windows(2)
+        .filter(|w| w[0] != w[1])
+        .map(|w| format!("{} {}", w[0], w[1]))
+        .collect();
+    pairs.dedup();
+    pairs.truncate(8);
+    if !pairs.is_empty() && phrase > 0.0 {
+        let clauses = pairs.iter().flat_map(|p| {
+            ["t_value", "t_quote"].map(|col| {
+                (
+                    Occur::Should,
+                    FtsQuery::Phrase(
+                        PhraseQuery::new(p.clone())
+                            .with_column(Some(col.to_string()))
+                            .with_slop(1),
+                    ),
+                )
+            })
+        });
+        out.push((FtsQuery::Boolean(BooleanQuery::new(clauses)), phrase));
+    }
+    Ok(out)
 }
 
 /// Top-`k` facts matching `query` that the principal may see on `branch`, valid at `valid_at`
@@ -1530,6 +1714,7 @@ pub async fn search(
                 .unwrap_or_else(crate::now_micros),
         ),
         diverse: false,
+        group: 0,
     };
     session.search(store, who, query, k, valid_at, rank).await
 }
@@ -1539,6 +1724,18 @@ pub async fn search(
 /// MAX_FETCH, so a principal who may see few facts still gets their top `k`.
 pub const FETCH_MULTIPLE: usize = 20;
 pub const MAX_FETCH: usize = 20_000;
+/// Fact search ranks a pool of this many index rows per ranked list, however many hits are asked for, so
+/// a search's first hits are the same at every `k` (growing only while too few are visible). Set by
+/// `MEMSTORE_RANK_POOL`.
+pub const FACT_POOL: usize = 300;
+
+/// A ranking knob from `MEMSTORE_RANK_<name>`, else `default` (for experiments; the defaults are measured).
+pub fn knob(name: &str, default: f32) -> f32 {
+    std::env::var(format!("MEMSTORE_RANK_{name}"))
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 /// [`search`] against an already-pinned visibility state, optionally restricted by `filter`
 /// (applied before ranking), ordered by `rank`.
@@ -1555,62 +1752,97 @@ pub async fn search_with(
     filter: Option<&Filter>,
     rank: Rank,
 ) -> Result<Vec<Hit>> {
-    let q_terms: HashSet<String> = terms(query)
-        .into_iter()
-        .filter(|t| informative(t))
-        .collect();
+    // A request's own date (`[2028-01-01] Email …`) is when it was asked, not what it is about.
+    let (asked_on, query) = when::request_date(query);
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
+    // The time the query names, its relative words ("last year") read as of the day it was asked, else the
+    // search's date (`as_of`), else today. `MEMSTORE_RANK_TIME=0` ignores it.
+    let today = asked_on
+        .or_else(|| {
+            rank.as_of
+                .filter(|&t| t > 0 && t < i64::MAX)
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .map(|d| d.date_naive())
+        })
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let window = when::window(query, today).filter(|_| knob("TIME", 1.0) > 0.0);
+    let mut ordered = fact_terms(query);
+    // The years of the time the query names are the time term's to rank by: as words they match every fact of
+    // any date that writes the same digits. (`TIME_WORDS=2` drops a month's day numbers too; no better.)
+    let time_words = knob("TIME_WORDS", 1.0) as i32;
+    if window.is_some() && time_words > 0 {
+        ordered.retain(|t| {
+            let n: Option<u32> = t
+                .parse()
+                .ok()
+                .filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
+            match n {
+                Some(y) if t.len() == 4 && (1990..=2100).contains(&y) => false,
+                Some(d) if time_words == 2 && t.len() <= 2 && (1..=31).contains(&d) => false,
+                _ => true,
+            }
+        });
+    }
+    let q_terms: HashSet<String> = ordered.iter().cloned().collect();
     // The query's words as the full-text index holds them (stemmed, stop words out), to tell which facts the
     // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
-    let q_stems: HashSet<String> = stems(&q_terms.iter().cloned().collect::<Vec<_>>().join(" "));
-    let mut fts_query: Vec<&str> = q_terms.iter().map(String::as_str).collect();
-    fts_query.sort_unstable();
-    let fts_query = fts_query.join(" ");
+    let q_stems: HashSet<String> = stems(&ordered.join(" "));
+    let keyword = keyword_queries(&ordered)?;
     let q_vec = Float32Array::from(embed_text(query).await?);
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
     let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
-    // A fact the principal may see, found by keyword (with its BM25) or by vector (with its
-    // distance), or both.
-    let consider =
-        |fact: Fact, commit: &str, bm25: Option<f32>, distance: Option<f32>, from_tail: bool| {
-            if !vis.allows(commit, &fact, who, valid_at)
-                || filter.is_some_and(|flt| !flt.matches(&fact))
-            {
-                return;
-            }
-            let matched = stems(&fact_text(&fact.entity, &fact.predicate, &fact.value))
-                .intersection(&q_stems)
-                .count();
-            let bm25 = bm25.filter(|_| matched > 0);
-            if bm25.is_none() && distance.is_none() {
-                return;
-            }
-            let mut hits = hits.lock().unwrap();
-            // The engine's extraction by model; anyone else only as "posted": a reader learns where a fact
-            // came from, not who (an email, a service key's name) wrote it.
-            let written_by = vis.actor(commit).map(|a| match a.starts_with("extract:") {
-                true => a.to_string(),
-                false => "posted".to_string(),
-            });
-            let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
-                written_by,
-                fact: vis.annotate(fact, who),
-                terms_matched: matched,
-                bm25: 0.0,
-                distance: None,
-                score: 0.0,
-                recency: 1.0,
-                from_tail,
-            });
-            if let Some(b) = bm25 {
-                h.bm25 = h.bm25.max(b);
-            }
-            if let Some(d) = distance {
-                h.distance = Some(h.distance.map_or(d, |x| x.min(d)));
-            }
-        };
+    // A fact the principal may see, found by a keyword ranking (with its score there, and which one) or by
+    // vector (with its distance), or both.
+    let consider = |fact: Fact,
+                    commit: &str,
+                    kw: Option<(usize, f32)>,
+                    distance: Option<f32>,
+                    from_tail: bool| {
+        if !vis.allows(commit, &fact, who, valid_at)
+            || filter.is_some_and(|flt| !flt.matches(&fact))
+        {
+            return;
+        }
+        let matched = stems(&format!(
+            "{} {}",
+            fact_text(&fact.entity, &fact.predicate, &fact.value),
+            fact.quote.as_deref().unwrap_or_default()
+        ))
+        .intersection(&q_stems)
+        .count();
+        let kw = kw.filter(|_| matched > 0);
+        if kw.is_none() && distance.is_none() {
+            return;
+        }
+        let mut hits = hits.lock().unwrap();
+        // The engine's extraction by model; anyone else only as "posted": a reader learns where a fact
+        // came from, not who (an email, a service key's name) wrote it.
+        let written_by = vis.actor(commit).map(|a| match a.starts_with("extract:") {
+            true => a.to_string(),
+            false => "posted".to_string(),
+        });
+        let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
+            written_by,
+            fact: vis.annotate(fact, who),
+            terms_matched: matched,
+            bm25: 0.0,
+            distance: None,
+            score: 0.0,
+            recency: 1.0,
+            from_tail,
+            signals: [0.0; 3],
+            in_window: false,
+            group: vec![],
+        });
+        if let Some((i, b)) = kw {
+            h.signals[i] = h.signals[i].max(b);
+        }
+        if let Some(d) = distance {
+            h.distance = Some(h.distance.map_or(d, |x| x.min(d)));
+        }
+    };
 
     let index = index_for(store, scope, pin).await?;
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
@@ -1681,7 +1913,46 @@ pub async fn search_with(
             .filter(|h| !superseded(&h.fact, newest))
             .count())
     };
-    let mut fetch = k * FETCH_MULTIPLE;
+    // Index rows as candidates: each with its keyword score (`_score`, when the batch is a keyword ranking)
+    // or its distance (`_distance`). Keyword hits are scored by vector too, from their stored embedding, so
+    // every candidate has both signals: otherwise a fact that only keywords find (outside the nearest pool,
+    // say behind hundreds of near-duplicates of one entity) is outvoted by any fact both lists happen to hold.
+    let q = q_vec.values();
+    // `signal`: which keyword ranking the batch is (see `keyword_queries`), none for the vector one.
+    let take = |b: &RecordBatch, signal: Option<usize>| {
+        let file = crate::strings(b, "data_file");
+        let col = |n: &str| {
+            b.column_by_name(n)
+                .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned())
+        };
+        let (score, dist) = (col("_score"), col("_distance"));
+        let vecs = b
+            .column_by_name("vec")
+            .map(|c| c.as_fixed_size_list().clone());
+        for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate() {
+            if !current.contains(&file[i]) {
+                continue;
+            }
+            let d = match &dist {
+                Some(d) => Some(d.value(i)),
+                None => vecs.as_ref().map(|vs| {
+                    let row = vs.value(i);
+                    let e = row.as_primitive::<arrow_array::types::Float32Type>();
+                    e.values()
+                        .iter()
+                        .zip(q.iter())
+                        .map(|(a, b)| (a - b) * (a - b))
+                        .sum()
+                }),
+            };
+            let kw = signal.zip(score.as_ref().map(|s| s.value(i)));
+            consider(fact, &commit, kw, d, false);
+        }
+    };
+    let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
+        FullTextSearchQuery::new_query(q.clone())
+    };
+    let mut fetch = (knob("POOL", FACT_POOL as f32) as usize).max(1);
     loop {
         // Whether some ranked list was cut at `fetch` rows (more candidates exist past it).
         let mut saturated = false;
@@ -1689,65 +1960,69 @@ pub async fn search_with(
             // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
             // the query, which makes the index return the BM25 top-k; a scanner limit would
             // truncate an unranked match stream instead.
-            for by_vector in [false, true] {
-                if !by_vector && q_terms.is_empty() {
-                    continue;
-                }
+            // Each keyword ranking and the vector one; with a time named, also the best keyword and nearest
+            // matches stated in it, so the facts of that time are candidates however many others match better.
+            let mut lists: Vec<(Option<usize>, Option<String>)> = (0..keyword.len())
+                .map(Some)
+                .chain([None])
+                .map(|s| (s, filter.clone()))
+                .collect();
+            if let Some(w) = &window {
+                let only = format!("valid_from >= {} AND valid_from < {}", w.from, w.to);
+                let only = match filter {
+                    Some(f) => format!("({f}) AND ({only})"),
+                    None => only,
+                };
+                let first = (!keyword.is_empty()).then_some(Some(0));
+                lists.extend(
+                    first
+                        .into_iter()
+                        .chain([None])
+                        .map(|s| (s, Some(only.clone()))),
+                );
+            }
+            for (signal, filter) in lists {
                 let mut scan = ds.scan();
-                if let Some(f) = filter {
+                if let Some(f) = &filter {
                     scan.filter(f)?.prefilter(true);
                 }
-                if by_vector {
-                    scan.nearest("vec", &q_vec, fetch)?.nprobes(NPROBES);
-                } else {
-                    scan.full_text_search(
-                        FullTextSearchQuery::new(fts_query.clone()).limit(Some(fetch as i64)),
-                    )?;
+                match signal {
+                    None => {
+                        scan.nearest("vec", &q_vec, fetch)?.nprobes(NPROBES);
+                    }
+                    Some(s) => {
+                        scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
+                    }
                 }
                 let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
                 saturated |= batches.iter().map(|b| b.num_rows()).sum::<usize>() >= fetch;
-                for b in &batches {
-                    let file = crate::strings(b, "data_file");
-                    let col = if by_vector { "_distance" } else { "_score" };
-                    let v = b
-                        .column_by_name(col)
-                        .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
-                    // Keyword hits are scored by vector too, from their stored embedding: every
-                    // candidate gets both ranks. Otherwise a fact that only keywords find (outside
-                    // the nearest k*20, say behind hundreds of near-duplicates of one entity) is
-                    // outvoted by any fact both lists happen to hold.
-                    let vecs = b
-                        .column_by_name("vec")
-                        .map(|c| c.as_fixed_size_list().clone());
-                    let q = q_vec.values();
-                    for (i, (commit, fact)) in
-                        crate::decode_facts(b, "sources").into_iter().enumerate()
-                    {
-                        if current.contains(&file[i]) {
-                            let x = v.as_ref().map_or(0.0, |s| s.value(i));
-                            if by_vector {
-                                consider(fact, &commit, None, Some(x), false);
-                            } else {
-                                let d = vecs.as_ref().map(|vs| {
-                                    let row = vs.value(i);
-                                    let e = row.as_primitive::<arrow_array::types::Float32Type>();
-                                    e.values()
-                                        .iter()
-                                        .zip(q.iter())
-                                        .map(|(a, b)| (a - b) * (a - b))
-                                        .sum()
-                                });
-                                consider(fact, &commit, Some(x), d, false);
-                            }
-                        }
-                    }
-                }
+                batches.iter().for_each(|b| take(b, signal));
             }
         }
         if !saturated || fetch >= MAX_FETCH || settle(&mut newest, &mut looked_up).await? >= k {
             break;
         }
         fetch = (fetch * 4).min(MAX_FETCH);
+    }
+    // Candidates the any-terms keyword ranking didn't reach (the vector list found them) that share a word
+    // with the query: their keyword score too, from the index (a keyword search over just them), so both
+    // signals rank every candidate.
+    let unscored: Vec<Lit> = hits
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|h| h.signals[0] == 0.0 && h.terms_matched > 0 && !h.from_tail)
+        .map(|h| Lit::Str(h.fact.fact_id.clone()))
+        .collect();
+    if !unscored.is_empty() && !keyword.is_empty() {
+        let only = Filter::In(Col::FactId, unscored.clone()).to_sql();
+        for (ds, _) in &parts {
+            let mut scan = ds.scan();
+            scan.filter(&only)?.prefilter(true);
+            scan.full_text_search(fts(&keyword[0].0).limit(Some(unscored.len() as i64)))?;
+            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+            batches.iter().for_each(|b| take(b, Some(0)));
+        }
     }
 
     // The unindexed tail: newer, rewritten or newly-deleted-from data files, scanned directly.
@@ -1775,7 +2050,7 @@ pub async fn search_with(
                 .map(|(a, b)| (a - b) * (a - b))
                 .sum::<f32>()
         });
-        consider(fact, &commit, Some(0.0), d, true);
+        consider(fact, &commit, Some((0, 0.0)), d, true);
     }
     settle(&mut newest, &mut looked_up).await?;
 
@@ -1790,6 +2065,9 @@ pub async fn search_with(
         .into_values()
         .filter(|h| !superseded(&h.fact, &newest))
         .collect();
+    for h in out.iter_mut() {
+        h.bm25 = keyword.iter().zip(h.signals).map(|((_, w), s)| w * s).sum();
+    }
     let top = out
         .iter()
         .filter(|h| !h.from_tail)
@@ -1799,29 +2077,83 @@ pub async fn search_with(
     for h in out.iter_mut().filter(|h| h.from_tail) {
         h.bm25 = top * h.terms_matched as f32 / n_terms;
     }
-    // Fuse the keyword and vector rankings by reciprocal rank. Each ranking is of the scores
-    // scaled by recency: a fact's BM25, and its cosine similarity (1 - d/2 for unit vectors at
-    // squared L2 distance d).
+    // Fuse the keyword and vector signals. Each is a fact's keyword score (BM25F, see `keyword_queries`) and
+    // its cosine similarity (1 - d/2 for unit vectors at squared L2 distance d), optionally scaled by recency
+    // (`MEMSTORE_RANK_RECENCY`, off by default: the time a query names is the time term, below).
+    let recency = knob("RECENCY", 0.0) > 0.0;
     for h in out.iter_mut() {
-        h.recency = recency_bias(h.fact.valid_from, rank.as_of);
+        h.recency = match recency {
+            true => recency_bias(h.fact.valid_from, rank.as_of),
+            false => 1.0,
+        };
     }
     let kw = |h: &Hit| h.bm25 * h.recency;
-    let sem = |h: &Hit| {
-        h.distance
-            .map_or(f32::NEG_INFINITY, |d| (1.0 - d / 2.0).max(0.0) * h.recency)
-    };
+    let sim = |h: &Hit| h.distance.map(|d| (1.0 - d / 2.0).max(0.0) * h.recency);
     let tiebreak = |a: &Hit, b: &Hit| {
         b.terms_matched
             .cmp(&a.terms_matched)
             .then(a.fact.fact_id.cmp(&b.fact.fact_id))
     };
-    out.sort_by(|a, b| kw(b).total_cmp(&kw(a)).then(tiebreak(a, b)));
-    for (r, h) in out.iter_mut().filter(|h| h.bm25 > 0.0).enumerate() {
-        h.score += 1.0 / (RRF_K + r as f32);
+    let n_kw = out.iter().filter(|h| h.bm25 > 0.0).count();
+    let n_sem = out.iter().filter(|h| h.distance.is_some()).count();
+    // A convex combination of the min-max normalized scores, `ALPHA` of meaning and the rest keyword (a side
+    // a fact lacks counts 0); with fewer than 3 hits in a list its scores say little, and reciprocal-rank
+    // fusion (k = 60) ranks instead.
+    let alpha = knob("ALPHA", 0.4);
+    if n_kw >= 3 && n_sem >= 3 && knob("RRF", 0.0) == 0.0 {
+        let span = |v: &mut dyn Iterator<Item = f32>| {
+            v.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            })
+        };
+        let (klo, khi) = span(&mut out.iter().filter(|h| h.bm25 > 0.0).map(kw));
+        let (slo, shi) = span(&mut out.iter().filter_map(sim));
+        let norm = |x: f32, lo: f32, hi: f32| if hi > lo { (x - lo) / (hi - lo) } else { 1.0 };
+        for h in out.iter_mut() {
+            let k = if h.bm25 > 0.0 {
+                norm(kw(h), klo, khi)
+            } else {
+                0.0
+            };
+            let s = sim(h).map_or(0.0, |x| norm(x, slo, shi));
+            h.score = alpha * s + (1.0 - alpha) * k;
+        }
+    } else {
+        out.sort_by(|a, b| kw(b).total_cmp(&kw(a)).then(tiebreak(a, b)));
+        for (r, h) in out.iter_mut().filter(|h| h.bm25 > 0.0).enumerate() {
+            h.score += 1.0 / (RRF_K + r as f32);
+        }
+        let sem = |h: &Hit| sim(h).unwrap_or(f32::NEG_INFINITY);
+        out.sort_by(|a, b| sem(b).total_cmp(&sem(a)).then(tiebreak(a, b)));
+        for (r, h) in out.iter_mut().filter(|h| h.distance.is_some()).enumerate() {
+            h.score += 1.0 / (RRF_K + r as f32);
+        }
     }
-    out.sort_by(|a, b| sem(b).total_cmp(&sem(a)).then(tiebreak(a, b)));
-    for (r, h) in out.iter_mut().filter(|h| h.distance.is_some()).enumerate() {
-        h.score += 1.0 / (RRF_K + r as f32);
+    // The time the query names: a fact stated in it, or whose value names one of its years, is in time; one
+    // whose value names only other years counts `TIME_DAMP` as much. In-time facts then rank first
+    // (`TIME_MODE` 1, keeping their order) or have their score raised by `TIME_BOOST` (`TIME_MODE` 2).
+    if let Some(w) = &window {
+        let damp = knob("TIME_DAMP", 0.7);
+        let boost = knob("TIME_BOOST", 0.3);
+        let mode = knob("TIME_MODE", 1.0) as i32;
+        for h in out.iter_mut() {
+            // The time the value itself states (a date, a month, a year), if any.
+            let stated = when::stated(&h.fact.value);
+            let named = stated.as_ref().is_some_and(|s| s.overlaps(w));
+            h.in_window = w.contains(h.fact.valid_from) || named;
+            if stated.is_some() && !named {
+                h.score *= damp;
+            }
+            if mode == 2 && h.in_window {
+                h.score *= 1.0 + boost;
+            }
+        }
+        if mode == 1 {
+            // In time first, each side in score order.
+            for h in out.iter_mut().filter(|h| h.in_window) {
+                h.score += 1.0;
+            }
+        }
     }
     out.sort_by(|a, b| {
         b.score
@@ -1829,8 +2161,123 @@ pub async fn search_with(
             .then(kw(b).total_cmp(&kw(a)))
             .then(tiebreak(a, b))
     });
-    out.truncate(k);
-    Ok(out)
+    // Near-duplicates: facts about the same entity that say the same thing (the same value but for case,
+    // spacing and punctuation) show once, the best ranked; the others come with it in a group, or not at all.
+    let same = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let mut kept: Vec<Hit> = Vec::with_capacity(out.len());
+    if knob("DEDUP", 1.0) > 0.0 {
+        let mut seen: HashMap<(String, String), usize> = HashMap::new();
+        for h in out {
+            match seen.entry((h.fact.entity.clone(), same(&h.fact.value))) {
+                std::collections::hash_map::Entry::Occupied(e) => kept[*e.get()].group.push(h.fact),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(kept.len());
+                    kept.push(h);
+                }
+            }
+        }
+    } else {
+        kept = out;
+    }
+    if rank.group == 0 {
+        for h in kept.iter_mut() {
+            h.group.clear();
+        }
+        kept.truncate(k);
+        return Ok(kept);
+    }
+    // Groups: each hit brings the other facts about its entity from its source episodes, then the other
+    // items of its list (same entity and predicate), best ranked first, up to `rank.group`; a fact shown in
+    // a group isn't shown again, and a group is one of the `k`.
+    let mut entities: Vec<Lit> = vec![];
+    for h in kept.iter().take(2 * k + 10) {
+        let e = Lit::Str(h.fact.entity.clone());
+        if !entities.contains(&e) {
+            entities.push(e);
+        }
+    }
+    let mut about: HashMap<String, Vec<Fact>> = HashMap::new();
+    if !entities.is_empty() {
+        for (commit, f) in scan(store, scope, &Filter::In(Col::Entity, entities), false).await? {
+            let key = (f.entity.clone(), f.predicate.clone());
+            if !vis.allows(&commit, &f, who, valid_at)
+                || filter.is_some_and(|flt| !flt.matches(&f))
+                || (one(&f) && (!looked_up.contains(&key) || superseded(&f, &newest)))
+            {
+                continue;
+            }
+            about
+                .entry(f.entity.clone())
+                .or_default()
+                .push(vis.annotate(f, who));
+        }
+    }
+    let rank_of: HashMap<String, usize> = kept
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.fact.fact_id.clone(), i))
+        .collect();
+    let mut shown: HashSet<String> = HashSet::new();
+    let mut groups: Vec<Hit> = vec![];
+    // `GROUP_POOL`: only facts the search itself found (by keyword or meaning) join a group.
+    let pooled = knob("GROUP_POOL", 0.0) > 0.0;
+    for mut h in kept {
+        if groups.len() >= k {
+            break;
+        }
+        if !shown.insert(h.fact.fact_id.clone()) {
+            continue;
+        }
+        let dups = std::mem::take(&mut h.group);
+        let sources: HashSet<&String> = h.fact.source_episodes.iter().collect();
+        let mut more: Vec<(u8, usize, &Fact)> = about
+            .get(&h.fact.entity)
+            .into_iter()
+            .flatten()
+            .filter(|f| f.fact_id != h.fact.fact_id && !shown.contains(&f.fact_id))
+            .filter_map(|f| {
+                let cited = f.source_episodes.iter().any(|e| sources.contains(e));
+                let listed = f.predicate == h.fact.predicate;
+                let tier = match (cited, listed) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => return None,
+                };
+                let at = rank_of.get(&f.fact_id).copied();
+                if pooled && at.is_none() {
+                    return None;
+                }
+                Some((tier, at.unwrap_or(usize::MAX), f))
+            })
+            .collect();
+        more.sort_by(|a, b| {
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then(b.2.valid_from.cmp(&a.2.valid_from))
+                .then(a.2.fact_id.cmp(&b.2.fact_id))
+        });
+        let mut group: Vec<Fact> = vec![];
+        for f in dups
+            .into_iter()
+            .chain(more.into_iter().map(|(_, _, f)| f.clone()))
+        {
+            if group.len() >= rank.group {
+                break;
+            }
+            if shown.insert(f.fact_id.clone()) {
+                group.push(f);
+            }
+        }
+        h.group = group;
+        groups.push(h);
+    }
+    Ok(groups)
 }
 
 /// Every fact row with this key, as (commit id, fact), before visibility filtering: from the
