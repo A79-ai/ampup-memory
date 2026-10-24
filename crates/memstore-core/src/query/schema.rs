@@ -69,6 +69,11 @@ pub struct Extract {
     /// extracted; the brief (`get_brief`) reads the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregates: Option<Aggregates>,
+    /// How facts are written: absent, as the episode type's catalog's typed statements and items; `statements`,
+    /// as one self-contained sentence per fact under one subject, its kind as the predicate, the same subject
+    /// types for every source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     /// Whether the prompt asks for what the text reports happened: dated results, decisions and changes (a
     /// personal assistant's memory needs the record), never the status or progress of what is still pending.
     /// Off, the prompt asks for no outcomes, as a deal's memory wants, whose status `aggregates` derives; a model

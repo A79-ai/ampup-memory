@@ -64,6 +64,7 @@ use sha2::{Digest, Sha256};
 mod batch;
 pub mod cache;
 pub mod goals;
+mod statements;
 
 use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
 

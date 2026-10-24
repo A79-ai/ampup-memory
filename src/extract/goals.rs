@@ -94,6 +94,8 @@ pub struct Contract {
     pub aggregates: Option<Aggregates>,
     /// Which episodes it writes what the text reports happened for (`extract.outcomes`).
     pub outcomes: schema::Outcomes,
+    /// How its facts are written (`extract.style`): `statements` ([`super::statements`]), else the catalog's.
+    pub style: Option<String>,
 }
 
 /// How the schema is named in ledger actors: `schema:<name>`.
@@ -121,6 +123,7 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Contract> {
         facts_per_episode: x.facts_per_episode,
         aggregates: x.aggregates.clone(),
         outcomes: x.outcomes.clone(),
+        style: x.style.clone(),
     })
 }
 
@@ -186,6 +189,8 @@ pub(super) struct Offer {
     /// The types an episode about nothing (a document of a corpus) may name subjects of, by what they are
     /// ([`discovered`]): the schema's and the catalog's types that aren't items.
     discover: Vec<String>,
+    /// Facts are statements ([`super::statements`]): no items, a sentence per fact.
+    statements: bool,
 }
 
 impl Offer {
@@ -205,8 +210,9 @@ impl Offer {
             .map(|b| format!("{b:02x}"))
             .collect();
         o.actor = format!(
-            "extract:{}@{PROMPT_VERSION}/schema:{}@v{}/{}@{h}",
+            "extract:{}@{}/schema:{}@v{}/{}@{h}",
             ex.model,
+            o.prompt_version(),
             base.name,
             contract.version,
             kind.name()
@@ -231,6 +237,7 @@ impl Offer {
             facts_per_episode: None,
             aggregates: None,
             outcomes: Default::default(),
+            style: None,
         };
         let actor = format!(
             "extract:{}@{PROMPT_VERSION}/schema:{}/{}",
@@ -250,10 +257,16 @@ impl Offer {
         contract: Contract,
         actor: String,
     ) -> Result<Self> {
-        let catalog = episode_types::catalog(kind)?;
+        let statements = contract.style.as_deref() == Some(super::statements::STYLE);
+        let catalog = if statements {
+            super::statements::schema(base, kind)?
+        } else {
+            episode_types::catalog(kind)?
+        };
         let offered = overlay(Some(base), &catalog)
             .with_context(|| format!("episode type {} on schema {}", kind.name(), base.name))?;
-        let items: HashSet<&str> = kind.items().iter().copied().collect();
+        let item_types: &[&str] = if statements { &[] } else { kind.items() };
+        let items: HashSet<&str> = item_types.iter().copied().collect();
         let discover = offered
             .types
             .keys()
@@ -269,7 +282,35 @@ impl Offer {
             actor,
             delta_from: None,
             discover,
+            statements,
         })
+    }
+
+    /// The item types the model may open: the catalog's, none for statements.
+    fn items(&self) -> &'static [&'static str] {
+        if self.statements {
+            &[]
+        } else {
+            self.kind.items()
+        }
+    }
+
+    /// The prompt's version, as the actor names it.
+    fn prompt_version(&self) -> &'static str {
+        if self.statements {
+            super::statements::PROMPT_VERSION
+        } else {
+            PROMPT_VERSION
+        }
+    }
+
+    /// Most words a string value keeps.
+    fn max_words(&self) -> usize {
+        if self.statements {
+            super::statements::MAX_WORDS
+        } else {
+            MAX_WORDS
+        }
     }
 
     /// What this offer adds to `earlier`'s (another version of the schema, same episode type): only the
@@ -297,13 +338,14 @@ impl Offer {
             actor: format!("{}/since@v{}", self.actor, earlier.contract.version),
             delta_from: Some(earlier.contract.version),
             discover: self.discover.clone(),
+            statements: self.statements,
         })
     }
 
     /// The predicates as the model is told them, one type at a time, leaving out what the engine writes.
     fn describe(&self) -> String {
         let engine: HashSet<&str> = self.kind.engine_predicates().iter().copied().collect();
-        let items: HashSet<&str> = self.kind.items().iter().copied().collect();
+        let items: HashSet<&str> = self.items().iter().copied().collect();
         let mut out = String::new();
         for (ty, def) in &self.offered.types {
             let preds: Vec<String> = def
@@ -369,7 +411,7 @@ impl Extractor {
         } else {
             p.engine_facts
         };
-        let Some(prompt) = p.prompt else {
+        if p.prompts.is_empty() {
             return Ok(settle(
                 offer,
                 ep,
@@ -378,26 +420,45 @@ impl Extractor {
                 engine,
                 &json!({"facts": []}),
             ));
-        };
-        // What this read costs, counted apart from the reads running beside it.
-        let (reply, (i, o)) = super::CALL_TOKENS
+        }
+        // What this read costs, counted apart from the reads running beside it: every window's request.
+        let (replies, (i, o)) = super::CALL_TOKENS
             .scope(std::cell::Cell::new((0, 0)), async {
                 // A reply with no facts to read costs the episode a try, and a later run asks again: the cache
                 // keeps only one [`read_reply`] reads.
-                let r = self
-                    .complete_if(&prompt, MAX_REPLY_TOKENS, |r| read_reply(r).is_some())
+                // A few windows' requests at a time, in order: one episode's windows don't take every slot.
+                let asks: Vec<_> = p
+                    .prompts
+                    .iter()
+                    .map(|prompt| {
+                        self.complete_if(prompt, MAX_REPLY_TOKENS, |r| read_reply(r).is_some())
+                    })
+                    .collect();
+                let r: Vec<Result<String>> = futures::stream::iter(asks)
+                    .buffered(super::statements::WINDOWS_IN_FLIGHT)
+                    .collect()
                     .await;
                 (r, super::CALL_TOKENS.with(|t| t.get()))
             })
             .await;
-        let reply = reply?;
-        let Some((v, unparsed)) = read_reply(&reply) else {
-            return Err(Refused(if reply.contains('{') {
-                "the reply's JSON doesn't parse".into()
-            } else {
-                "no JSON in the reply".into()
-            })
-            .into());
+        let (mut read, mut unparsed) = (vec![], vec![]);
+        for reply in replies {
+            let reply = reply?;
+            let Some((v, bad)) = read_reply(&reply) else {
+                return Err(Refused(if reply.contains('{') {
+                    "the reply's JSON doesn't parse".into()
+                } else {
+                    "no JSON in the reply".into()
+                })
+                .into());
+            };
+            read.push(v);
+            unparsed.extend(bad);
+        }
+        let v = if offer.statements {
+            super::statements::as_rows(&read)
+        } else {
+            read.pop().unwrap_or_else(|| json!({"facts": []}))
         };
         let mut found = settle(offer, ep, &p.units, &p.known, engine, &v);
         found.dropped.extend(unparsed.into_iter().map(|row| {
@@ -532,7 +593,9 @@ struct Prepared {
     units: Vec<Unit>,
     known: Vec<String>,
     engine_facts: Vec<episode_types::EngineFact>,
-    prompt: Option<String>,
+    /// One per window the model reads (statements read a long episode in windows); none for a type no model
+    /// reads.
+    prompts: Vec<String>,
 }
 
 fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Prepared> {
@@ -567,7 +630,7 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             units,
             known,
             engine_facts,
-            prompt: None,
+            prompts: vec![],
         });
     }
     // Relative days and unzoned times are the writer's: in the zone the episode names.
@@ -580,7 +643,6 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
         zone.name(),
         local.offset()
     );
-    let fence = super::fence(&[&rendered]);
     // What the store already holds that the text names: reused, one entity keeps one id across episodes.
     let listed: Vec<String> = listing
         .map(|l| l.named_in(offer, ep, &rendered))
@@ -596,6 +658,27 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             g.join(" ")
         ),
     };
+    if offer.statements {
+        let frame = super::statements::Frame {
+            instructions: offer.kind.instructions(),
+            when,
+            day,
+            guidance,
+            offered: &offer.offered,
+            people: offer.kind.header(ep).people,
+            known: &known,
+            listed: &listed,
+            nameable: nameable(offer),
+        };
+        let prompts = super::statements::prompts(&frame, &units);
+        return Ok(Prepared {
+            units,
+            known,
+            engine_facts,
+            prompts,
+        });
+    }
+    let fence = super::fence(&[&rendered]);
     let prompt = format!(
         "{instr} It happened on {when}.\n{guidance}\nValue types: string = a short statement of at most {MAX_WORDS} words; \
          number and money = a number (the unit is the predicate's); date = YYYY-MM-DD (resolve relative dates \
@@ -691,7 +774,7 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
         units,
         known,
         engine_facts,
-        prompt: Some(prompt),
+        prompts: vec![prompt],
     })
 }
 
@@ -777,7 +860,7 @@ const PERSON_TYPES: [&str; 3] = ["rep", "contact", "user"];
 /// stored by its name (`deal:globex_capital`), never as a record's id ([`discovered`]), and its facts are readable
 /// only by those who may read the episode, so text from outside steers nothing onto a CRM record.
 fn nameable(offer: &Offer) -> Vec<String> {
-    let items = offer.kind.items();
+    let items = offer.items();
     let mut types = offer.discover.clone();
     types.extend(
         offer
@@ -942,7 +1025,7 @@ fn settle(
     let ep8 = &ep.episode_id[..8.min(ep.episode_id.len())];
     let zone = Zone::of(offer, ep);
     let named = nameable(offer);
-    let items: HashSet<&str> = offer.kind.items().iter().copied().collect();
+    let items: HashSet<&str> = offer.items().iter().copied().collect();
     let engine: HashSet<&str> = offer.kind.engine_predicates().iter().copied().collect();
     let mut handles: HashMap<String, String> = HashMap::new();
     let (mut facts, mut dropped) = (vec![], vec![]);
@@ -1001,7 +1084,7 @@ fn settle(
                         .filter(|x| x["subject"].as_str().and_then(label_of).as_ref() == Some(&h))
                         .filter_map(|x| x["predicate"].as_str())
                         .collect();
-                    let kinds = offer.kind.items().iter().copied();
+                    let kinds = offer.items().iter().copied();
                     kinds
                         .clone()
                         .find(|t| written.iter().all(|p| declares(t, p)))
@@ -1139,9 +1222,9 @@ fn settle(
         if pd
             .as_ref()
             .is_some_and(|d| matches!(d.value, ValueType::String | ValueType::Text))
-            && f.value.split_whitespace().count() > MAX_WORDS
+            && f.value.split_whitespace().count() > offer.max_words()
         {
-            let words: Vec<&str> = f.value.split_whitespace().take(MAX_WORDS).collect();
+            let words: Vec<&str> = f.value.split_whitespace().take(offer.max_words()).collect();
             f.value = format!("{}…", words.join(" "));
         }
         let at = r["at"].as_u64().map(|n| n as usize);
@@ -1764,12 +1847,11 @@ pub async fn backfill(
         let listing = listing.as_ref();
         if opts.dry_run {
             for (ep, o) in &jobs {
-                if let Ok(Prepared {
-                    prompt: Some(p), ..
-                }) = prepare(o, ep, listing)
-                {
-                    out.input_tokens += (p.len() / 4) as u64;
-                    out.output_tokens += REPLY_TOKENS_GUESS;
+                if let Ok(Prepared { prompts, .. }) = prepare(o, ep, listing) {
+                    for p in prompts {
+                        out.input_tokens += (p.len() / 4) as u64;
+                        out.output_tokens += REPLY_TOKENS_GUESS;
+                    }
                 }
             }
             break;
