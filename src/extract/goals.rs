@@ -92,8 +92,6 @@ pub struct Contract {
     pub statement: String,
     pub sources: Sources,
     pub facts_per_episode: Option<u32>,
-    /// Subjects not yet in memory one episode may name (`extract.new_subjects_per_episode`).
-    pub new_subjects_per_episode: Option<u32>,
     pub aggregates: Option<Aggregates>,
     /// Which episodes it writes what the text reports happened for (`extract.outcomes`).
     pub outcomes: schema::Outcomes,
@@ -126,7 +124,6 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Contract> {
         statement,
         sources: x.sources.clone(),
         facts_per_episode: x.facts_per_episode,
-        new_subjects_per_episode: x.new_subjects_per_episode,
         aggregates: x.aggregates.clone(),
         outcomes: x.outcomes.clone(),
         style: x.style.clone(),
@@ -242,7 +239,6 @@ impl Offer {
             statement: format!("What schema {} records.", base.name),
             sources: Default::default(),
             facts_per_episode: None,
-            new_subjects_per_episode: None,
             aggregates: None,
             outcomes: Default::default(),
             style: None,
@@ -428,7 +424,6 @@ impl Extractor {
                 &p.known,
                 engine,
                 &json!({"facts": []}),
-                listing,
             ));
         }
         // What this read costs, counted apart from the reads running beside it: every window's request.
@@ -470,7 +465,7 @@ impl Extractor {
         } else {
             read.pop().unwrap_or_else(|| json!({"facts": []}))
         };
-        let mut found = settle(offer, ep, &p.units, &p.known, engine, &v, listing);
+        let mut found = settle(offer, ep, &p.units, &p.known, engine, &v);
         found.dropped.extend(unparsed.into_iter().map(|row| {
             json!({"row": {}, "code": "row_unparsed", "why": format!("the row isn't JSON: {row}")})
         }));
@@ -666,7 +661,6 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
         .into_iter()
         .filter(|id| !known.contains(id))
         .collect();
-    let new_cap = new_subjects_note(offer);
     let guidance = match offer.offered.guidance.as_slice() {
         [] => String::new(),
         g => format!(
@@ -685,7 +679,6 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             people: offer.kind.header(ep).people,
             known: &known,
             listed: &listed,
-            new_cap: &new_cap,
             nameable: nameable(offer),
         };
         let prompts = super::statements::prompts(&frame, &units);
@@ -708,7 +701,7 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
          item handle, else `<type>:<id>` of a type it may name (a person as contact:<email>, one of ours as \
          rep:<email>), never a bare name.\n\
          Predicates by subject:\n{preds}\n\
-         Ids the facts may be about: {ids}.\n{listed}{new_cap}{writer}\n\
+         Ids the facts may be about: {ids}.\n{listed}{writer}\n\
          Write each fact as {{\"subject\", \"predicate\", \"value\", \"valid_from\"?, \"valid_to\"?, \"time_basis\"?, \"quote\", \"at\"}}:\n\
          - One simple statement per fact; a list the speaker gives, in bullets, in a sentence or across \
          sentences, becomes one fact per item, each item whole.\n\
@@ -814,22 +807,6 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
         engine_facts,
         prompts: vec![prompt],
     })
-}
-
-/// The prompt's line on `extract.new_subjects_per_episode`, when set: the model is told the cap [`settle`] holds
-/// it to, so it spends it on what the text is mostly about.
-fn new_subjects_note(offer: &Offer) -> String {
-    offer
-        .contract
-        .new_subjects_per_episode
-        .map(|n| {
-            format!(
-                "Make up at most {n} new `<type>:<name>` id{} for this text, for what it is mostly about; facts \
-                 about any other new one are dropped.\n",
-                if n == 1 { "" } else { "s" }
-            )
-        })
-        .unwrap_or_default()
 }
 
 /// A ref value written as a bare address (`dana@prospect.com`) where a person is expected, as the id the engine
@@ -1109,66 +1086,6 @@ pub(super) fn says_nothing(predicate: &str, value: &str) -> Option<&'static str>
     (v.is_empty() || PLACEHOLDERS.contains(&v.as_str())).then_some("placeholder")
 }
 
-/// Whether a fact may be about `id`, a subject the text names by what it is: yes when memory holds it, when this
-/// text already named it, or while the text has named fewer than `cap` new ones (then it is counted).
-fn new_subject_fits(id: &str, in_memory: bool, named: &mut Vec<String>, cap: usize) -> bool {
-    if in_memory || named.iter().any(|n| n == id) {
-        return true;
-    }
-    if named.len() >= cap {
-        return false;
-    }
-    named.push(id.to_string());
-    true
-}
-
-#[cfg(test)]
-mod new_subject_tests {
-    use super::new_subject_fits;
-
-    #[test]
-    fn one_new_subject_per_text_and_any_in_memory() {
-        let mut named = vec![];
-        assert!(new_subject_fits(
-            "topic:claude_usage_limits",
-            true,
-            &mut named,
-            1
-        ));
-        assert!(new_subject_fits(
-            "topic:daytona_runtime",
-            false,
-            &mut named,
-            1
-        ));
-        assert!(new_subject_fits(
-            "topic:daytona_runtime",
-            false,
-            &mut named,
-            1
-        ));
-        assert!(!new_subject_fits(
-            "topic:agno_runtime",
-            false,
-            &mut named,
-            1
-        ));
-        assert!(new_subject_fits(
-            "topic:claude_usage_limits",
-            true,
-            &mut named,
-            1
-        ));
-        assert_eq!(named, ["topic:daytona_runtime"]);
-        assert!(new_subject_fits(
-            "topic:agno_runtime",
-            false,
-            &mut named,
-            usize::MAX
-        ));
-    }
-}
-
 /// The engine's half: name items, keep subjects known, type-check, cite, date, cap.
 fn settle(
     offer: &Offer,
@@ -1177,7 +1094,6 @@ fn settle(
     known: &[String],
     engine_facts: Vec<episode_types::EngineFact>,
     v: &Value,
-    listing: Option<&Listing>,
 ) -> Found {
     let ep8 = &ep.episode_id[..8.min(ep.episode_id.len())];
     let zone = Zone::of(offer, ep);
@@ -1257,15 +1173,6 @@ fn settle(
         .facts_per_episode
         .map(|n| n as usize)
         .unwrap_or(usize::MAX);
-    // New subjects the episode names, in order; past the cap, a fact about another one is dropped. Without a
-    // listing nothing says which are new, so the cap waits.
-    let new_cap = offer
-        .contract
-        .new_subjects_per_episode
-        .filter(|_| listing.is_some())
-        .map(|n| n as usize)
-        .unwrap_or(usize::MAX);
-    let mut new_subjects: Vec<String> = vec![];
     for r in rows {
         // `code` says why in a word, for logs: `why` may quote the text, and stays in the report.
         let drop = |code: &str, why: String| json!({"row": r, "code": code, "why": why});
@@ -1335,18 +1242,6 @@ fn settle(
             .then(|| discovered(offer, &named, &subject, &predicate))
             .flatten();
         if let Some(id) = found {
-            let in_memory = listing.is_some_and(|l| l.subjects.contains_key(&id));
-            if !new_subject_fits(&id, in_memory, &mut new_subjects, new_cap) {
-                dropped.push(drop(
-                    "new_subject",
-                    format!(
-                        "{id} is not in memory, and this text already names {}: past the schema's \
-                         new_subjects_per_episode of {new_cap}",
-                        new_subjects.join(", ")
-                    ),
-                ));
-                continue;
-            }
             subject = id;
         } else if !is_item && !known.contains(&subject) {
             dropped.push(drop(
