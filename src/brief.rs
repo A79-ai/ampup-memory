@@ -209,6 +209,8 @@ pub async fn brief(
         "summarised": summarised,
         "aggregator": rows.first().map(|r| r.aggregator.clone()),
         "as_of": rows.first().map(|r| r.as_of),
+        // When the summary was made, as a time a reader reads; `get_brief` with `refresh` makes it again.
+        "summarised_at": rows.first().and_then(|r| chrono::DateTime::from_timestamp_micros(r.as_of)).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         "covers": coverage.iter().map(|c| json!({"goal": shown_goal(&c.goal), "episodes": c.covers, "of": c.of})).collect::<Vec<_>>(),
         "scorecard": scorecard,
         "gaps": gaps,
@@ -223,7 +225,7 @@ pub async fn brief(
     }
     if !summarised {
         out["note"] = json!(
-            "No summary you may read: the subject isn't aggregated yet, or its summary draws on an episode you can't read."
+            "No summary you may read: the subject isn't aggregated yet (subjects are summarised every hour; get_brief with refresh summarises it now), or its summary draws on an episode you can't read."
         );
     }
     // Within the brief's read budget.

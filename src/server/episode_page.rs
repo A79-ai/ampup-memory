@@ -261,7 +261,7 @@ fn index_arg(args: &Value, key: &str) -> Result<Option<usize>> {
 }
 
 /// A true/false argument: a JSON boolean, or `"true"` as text, as [`index_arg`] takes a number.
-fn flag_arg(args: &Value, key: &str) -> bool {
+pub(super) fn flag_arg(args: &Value, key: &str) -> bool {
     match &args[key] {
         Value::Bool(b) => *b,
         Value::String(s) => s.trim().eq_ignore_ascii_case("true"),

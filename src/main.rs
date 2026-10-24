@@ -1052,10 +1052,14 @@ async fn aggregate(
         None => ex,
     };
     store.ensure_scope(&scope).await?;
+    let when = match now {
+        true => memstore::aggregate::When::All,
+        false => memstore::aggregate::When::Due,
+    };
     if dry_run {
         let mut report = vec![];
         let r =
-            memstore::aggregate::run(store, &scope, &ex, now, subject, Some(&mut report)).await?;
+            memstore::aggregate::run(store, &scope, &ex, when, subject, Some(&mut report)).await?;
         for line in report {
             println!("{line}");
         }
@@ -1067,7 +1071,7 @@ async fn aggregate(
         );
         return Ok(());
     }
-    let r = memstore::aggregate::run(store, &scope, &ex, now, subject, None).await?;
+    let r = memstore::aggregate::run(store, &scope, &ex, when, subject, None).await?;
     println!(
         "{}: {} subjects summarised, {} rows, {} waiting for a fuller batch, {} failed; {}",
         ex.model(),

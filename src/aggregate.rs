@@ -93,7 +93,26 @@ pub struct Run {
     /// Subjects that waited for more episodes.
     pub waiting: usize,
     pub failed: usize,
+    /// Subjects with something new asked for again ([`When::Changed`]) within [`REFRESH_GAP`] of their last run or
+    /// attempt: left as they are.
+    pub recent: usize,
 }
+
+/// Which of a subject's audiences a run summarises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// Those with a full batch (`every` new episodes) or a long wait (`max_wait_minutes`): the hourly pass.
+    Due,
+    /// Those with anything new since their last run, unless that run or an attempt at one was within
+    /// [`REFRESH_GAP`]: a reader's refresh. Nothing new costs nothing.
+    Changed,
+    /// All of them, new or not (`memstore aggregate --now`).
+    All,
+}
+
+/// How soon after a subject's last run a refresh may summarise it again: a refresh is a paid model call per
+/// audience, and an agent may ask for one on every read.
+pub const REFRESH_GAP: i64 = 5 * 60_000_000;
 
 /// An episode, as aggregation reads it.
 #[derive(Clone)]
@@ -824,14 +843,71 @@ async fn summarise(
     Ok(rows)
 }
 
-/// Summarise the subjects of every active goal with `aggregates` that are due (or all of them, with `force`;
-/// or only `only`). Only goals that extract (`extract: true`): one that doesn't has no facts to summarise. With
-/// `report`, commit nothing and describe what would be written.
+/// One summarising run per scope at a time, in this process: a refresh and the hourly pass reading the same
+/// subjects at once would each pay for the same summary. The pass waits its turn; a refresh that finds one
+/// running says so rather than waiting for a whole pass ([`running`]).
+fn scope_lock(scope: &Scope) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    LOCKS
+        .lock()
+        .unwrap()
+        .entry(scope.clone())
+        .or_default()
+        .clone()
+}
+
+/// When each (scope, subject, audience) was last sent to the model, in this process, whatever came of it: a
+/// summary that failed or came back empty writes no run, and must hold off a refresh as one that was written does.
+type Attempts = std::sync::Mutex<HashMap<(Scope, String, String), i64>>;
+fn attempts() -> &'static Attempts {
+    static AT: std::sync::LazyLock<Attempts> = std::sync::LazyLock::new(Default::default);
+    &AT
+}
+fn tried(scope: &Scope, subject: &str, audience: &str) -> Option<i64> {
+    let key = (scope.clone(), subject.to_string(), audience.to_string());
+    attempts().lock().unwrap().get(&key).copied()
+}
+fn attempted(scope: &Scope, subject: &str, audience: &str, at: i64) {
+    let key = (scope.clone(), subject.to_string(), audience.to_string());
+    attempts().lock().unwrap().insert(key, at);
+}
+
+/// [`run`], unless one is running for `scope` now: then none.
+pub async fn run_unless_running(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    when: When,
+    only: Option<&str>,
+) -> Option<Result<Run>> {
+    let lock = scope_lock(scope);
+    let _held = lock.try_lock().ok()?;
+    Some(summarise_scope(store, scope, ex, when, only, None).await)
+}
+
+/// Summarise the subjects of every active goal with `aggregates` that `when` picks (or only `only`). Only goals
+/// that extract (`extract: true`): one that doesn't has no facts to summarise. With `report`, commit nothing and
+/// describe what would be written.
 pub async fn run(
     store: &Store,
     scope: &Scope,
     ex: &Extractor,
-    force: bool,
+    when: When,
+    only: Option<&str>,
+    report: Option<&mut Vec<Value>>,
+) -> Result<Run> {
+    let lock = scope_lock(scope);
+    let _held = lock.lock().await;
+    summarise_scope(store, scope, ex, when, only, report).await
+}
+
+async fn summarise_scope(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    when: When,
     only: Option<&str>,
     mut report: Option<&mut Vec<Value>>,
 ) -> Result<Run> {
@@ -921,7 +997,7 @@ pub async fn run(
                             .flat_map(|x| &x.cites)
                             .any(|c| !fact_ids.contains(c.as_str()))
                     });
-                if new.is_empty() && !lost && !force {
+                if new.is_empty() && !lost && when != When::All {
                     continue;
                 }
                 let every = a.every.unwrap_or(10) as usize;
@@ -930,7 +1006,21 @@ pub async fn run(
                 let since = prev
                     .map(|(at, _)| *at)
                     .unwrap_or_else(|| new.iter().map(|e| e.occurred_at).max().unwrap_or(now));
-                let due = force || lost || new.len() >= every || now - since >= wait_us;
+                let due = match when {
+                    When::All => true,
+                    When::Changed => {
+                        let last = prev
+                            .map(|(at, _)| *at)
+                            .into_iter()
+                            .chain(tried(scope, &subject, &audience));
+                        if last.max().is_some_and(|at| now - at < REFRESH_GAP) {
+                            done.recent += 1;
+                            continue;
+                        }
+                        true
+                    }
+                    When::Due => lost || new.len() >= every || now - since >= wait_us,
+                };
                 if !due {
                     done.waiting += 1;
                     continue;
@@ -945,6 +1035,7 @@ pub async fn run(
                     .cloned()
                     .collect();
                 let flagged = flags(a, &facts, schema.as_deref(), &catalogs, now);
+                attempted(scope, &subject, &audience, now);
                 match summarise(ex, g, a, &subject, &audience, &eps, &facts, &flagged, now).await {
                     Ok(rows) => {
                         if let Some(rep) = report.as_deref_mut() {
