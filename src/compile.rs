@@ -95,7 +95,8 @@ fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
 
 /// Sources per model call, and their text in all: `MEMSTORE_COMPILE_BATCH` (default 12) and
 /// `MEMSTORE_COMPILE_BATCH_CHARS` (default 60,000). Rounds run one after another, since each sees the library
-/// the last one left, so a memory build over a large corpus raises both to make fewer, longer rounds.
+/// the last one left (a round's AIP graphs are compiled while the next round's C2S runs), so a memory build over a
+/// large corpus raises both to make fewer, longer rounds.
 fn batch() -> usize {
     env_count("MEMSTORE_COMPILE_BATCH", 12)
 }
@@ -195,7 +196,7 @@ struct Skill {
 }
 
 /// What a skill document's first line records, so an update keeps its sources and audience.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct Meta {
     slug: String,
     acl: Vec<String>,
@@ -542,13 +543,12 @@ fn aip_json(slug: &str, a: &Aip, sources: &[String]) -> Value {
     })
 }
 
-/// The skills the scope has for one audience: slug -> (meta, text).
-async fn library(
-    store: &Store,
-    scope: &Scope,
-    branch: &str,
-    acl: &[String],
-) -> Result<BTreeMap<String, (Meta, String)>> {
+/// One audience's skills: slug -> (meta, text).
+type Library = BTreeMap<String, (Meta, String)>;
+
+/// The skills the scope has for one audience. Only the skills: a round's C2S reads neither the AIP graphs nor
+/// the index.
+async fn library(store: &Store, scope: &Scope, branch: &str, acl: &[String]) -> Result<Library> {
     let session = store.pin(scope, branch).await?;
     let who = reader(acl);
     let mut out = BTreeMap::new();
@@ -641,23 +641,50 @@ pub async fn run(
                 chars += n;
                 batches.last_mut().unwrap().push(e);
             }
-            for batch in batches {
-                match compile_batch(store, scope, branch, &acl, &batch, cx, &id).await {
-                    Ok((docs, skills, aip, dropped)) => {
-                        let mut read = std::mem::take(&mut pending);
-                        read.extend(
-                            batch
-                                .iter()
-                                .map(|e| row(e.episode_id.clone(), skills as i64)),
-                        );
-                        store
-                            .commit_compiled(scope, branch, actor, &docs, &read)
-                            .await?;
-                        done.episodes += batch.len();
-                        done.skills += skills;
-                        done.aip += aip;
-                        done.dropped += dropped;
+            // The next round's C2S, run while this round's graphs were compiled, on the library this round
+            // would leave: kept only if that is the library the next round reads once this one is committed.
+            let mut ahead: Option<(Library, Result<Round>)> = None;
+            for (k, batch) in batches.iter().enumerate() {
+                let round = match library(store, scope, branch, &acl).await {
+                    Ok(lib) => match ahead.take() {
+                        Some((guess, r)) if guess == lib => r,
+                        _ => c2s_round(&acl, batch, lib, cx, &id).await,
+                    },
+                    Err(e) => Err(e),
+                };
+                let next = batches
+                    .get(k + 1)
+                    .zip(round.as_ref().ok())
+                    .map(|(b, r)| (b, r.after(&acl)));
+                // This round's AIP graphs and index, and its commit, while the next round's C2S runs.
+                let (result, next) = futures::join!(
+                    async {
+                        let out = async { finish_round(scope, &acl, cx, round?).await }.await;
+                        if let Ok((docs, skills, aip, dropped)) = &out {
+                            let mut read = std::mem::take(&mut pending);
+                            read.extend(
+                                batch
+                                    .iter()
+                                    .map(|e| row(e.episode_id.clone(), *skills as i64)),
+                            );
+                            store
+                                .commit_compiled(scope, branch, actor, docs, &read)
+                                .await?;
+                            done.episodes += batch.len();
+                            done.skills += skills;
+                            done.aip += aip;
+                            done.dropped += dropped;
+                        }
+                        anyhow::Ok(out)
+                    },
+                    async {
+                        let (b, guess) = next?;
+                        Some((guess.clone(), c2s_round(&acl, b, guess, cx, &id).await))
                     }
+                );
+                ahead = next;
+                match result? {
+                    Ok(_) => {}
                     Err(e) if e.downcast_ref::<Refused>().is_some() => {
                         eprintln!("compile {scope}: {e:#}");
                         pending.extend(batch.iter().map(|e| row(e.episode_id.clone(), FAILED_TRY)));
@@ -689,17 +716,38 @@ pub async fn run(
     Ok(done)
 }
 
-/// One batch: the skills it creates or changes, their AIP graphs and the audience's index, as documents.
-async fn compile_batch(
-    store: &Store,
-    scope: &Scope,
-    branch: &str,
+/// A round once its C2S call is in: the library it read, the documents of the skills it creates or changes,
+/// those skills (slug, text, sources), and how many it dropped.
+struct Round {
+    lib: Library,
+    docs: Vec<Episode>,
+    written: Vec<(String, String, Vec<String>)>,
+    dropped: usize,
+}
+
+impl Round {
+    /// The library once this round is committed, as [`library`] reads it back from the skills' documents.
+    fn after(&self, acl: &[String]) -> Library {
+        let mut lib = self.lib.clone();
+        for (_, text, _) in &self.written {
+            if let Some((meta, text)) = parse_skill(text.as_bytes())
+                && meta.acl == acl
+            {
+                lib.insert(meta.slug.clone(), (meta, text));
+            }
+        }
+        lib
+    }
+}
+
+/// One batch's C2S round on the library `lib`: the skills it creates or changes, as documents.
+async fn c2s_round(
     acl: &[String],
     batch: &[Episode],
+    lib: Library,
     cx: &Extractor,
     compiler: &str,
-) -> Result<(Vec<Episode>, usize, usize, usize)> {
-    let lib = library(store, scope, branch, acl).await?;
+) -> Result<Round> {
     let handles: Vec<(String, &Episode)> = batch
         .iter()
         .enumerate()
@@ -807,6 +855,28 @@ async fn compile_batch(
         );
         written.push((slug, text, meta.sources));
     }
+    Ok(Round {
+        lib,
+        docs,
+        written,
+        dropped,
+    })
+}
+
+/// The rest of a round: each changed skill's AIP graph and the audience's index, added to its documents.
+async fn finish_round(
+    scope: &Scope,
+    acl: &[String],
+    cx: &Extractor,
+    round: Round,
+) -> Result<(Vec<Episode>, usize, usize, usize)> {
+    let Round {
+        lib,
+        mut docs,
+        written,
+        mut dropped,
+    } = round;
+    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     // Each changed skill's AIP graph.
     let ax = aip_model(cx).map(|m| cx.with_model(&m));
     let ax = ax.as_ref().unwrap_or(cx);
