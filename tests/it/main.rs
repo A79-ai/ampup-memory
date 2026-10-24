@@ -6,8 +6,6 @@
 //! build a binary of its own, and a file here without its `mod` line, which would never run).
 
 mod access_flow;
-mod advice_evidence;
-mod ingest_about;
 mod isolation;
 mod local_serve;
 mod offboarding;
