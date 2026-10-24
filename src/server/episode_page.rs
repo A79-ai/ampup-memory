@@ -32,7 +32,7 @@ pub async fn get(
     let paged = ["offset", "limit", "around", "window"]
         .iter()
         .any(|k| !args[*k].is_null());
-    if args["whole"].as_bool() == Some(true) || (!paged && body.len() <= PAGE_BYTES) {
+    if flag_arg(args, "whole") || (!paged && body.len() <= PAGE_BYTES) {
         return Ok(String::from_utf8_lossy(&body).into_owned());
     }
     // The type comes from the source, which only the episode's row holds: read it only when paging.
@@ -121,14 +121,25 @@ pub async fn get(
     Ok(serde_json::to_string_pretty(&v).unwrap_or_default())
 }
 
-/// A non-negative integer argument, if given.
+/// A non-negative integer argument, if given: a JSON number, or a number as text (a client holding the tool's
+/// schema from before it declared the argument sends `"70"`).
 fn index_arg(args: &Value, key: &str) -> Result<Option<usize>> {
     match &args[key] {
         Value::Null => Ok(None),
         v => v
             .as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
             .map(|i| Some(i as usize))
             .ok_or_else(|| ToolError(format!("{key} is a whole number, 0 or more")).into()),
+    }
+}
+
+/// A true/false argument: a JSON boolean, or `"true"` as text, as [`index_arg`] takes a number.
+fn flag_arg(args: &Value, key: &str) -> bool {
+    match &args[key] {
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
     }
 }
 
