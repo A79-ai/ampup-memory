@@ -6289,6 +6289,18 @@ async fn uncited_passages(
     Ok(out)
 }
 
+/// Whether a query word names something memory either mentions or doesn't (`AI-VeriSim`, `AutoDrive`, `IDPS`,
+/// `select_organization`): a capital past its first letter, letters and digits together, or a snake_case
+/// identifier. Not a date or a range of numbers (`2023-04-28`, `6-8`: a fact's date is its valid_from, never its
+/// text, so no text check finds one; dates go to as_of or start_date/end_date), and not a lowercase hyphenated
+/// word (`co-lead`, `post-meeting`), which source text spells many ways.
+fn names_a_thing(w: &str) -> bool {
+    let tail_cap = w.chars().skip(1).any(char::is_uppercase);
+    let digit = w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic);
+    let snake = w.split('_').filter(|p| !p.is_empty()).count() > 1;
+    w.chars().count() >= 3 && (tail_cap || digit || snake)
+}
+
 async fn unmentioned(
     session: &Session,
     store: &Store,
@@ -6305,12 +6317,7 @@ async fn unmentioned(
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_'))
         .map(|w| w.strip_suffix("'s").unwrap_or(w).trim_matches(['-', '_']))
-        .filter(|w| {
-            let tail_cap = w.chars().skip(1).any(char::is_uppercase);
-            let digit = w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic);
-            let joined = w.split(['-', '_']).filter(|p| !p.is_empty()).count() > 1;
-            w.chars().count() >= 3 && (tail_cap || digit || joined)
-        })
+        .filter(|w| names_a_thing(w))
         .map(String::from)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -8835,6 +8842,31 @@ mod tests {
 
     fn micros(s: &str) -> i64 {
         query::schema::parse_instant(s).unwrap()
+    }
+
+    #[test]
+    fn names_are_codes_and_identifiers_not_dates_or_hyphenated_words() {
+        for w in [
+            "AI-VeriSim",
+            "AutoDrive",
+            "lantern#48",
+            "select_organization",
+            "PR-2141",
+        ] {
+            assert!(names_a_thing(w), "{w} names a thing");
+        }
+        for w in [
+            "2023-04-28",
+            "2026-04",
+            "04/28/2023",
+            "6-8",
+            "co-lead",
+            "post-meeting",
+            "checkout-api",
+            "owner",
+        ] {
+            assert!(!names_a_thing(w), "{w} is not a name");
+        }
     }
 
     #[test]
