@@ -611,6 +611,9 @@ struct Planned {
 #[derive(Default)]
 struct Cache {
     entries: Mutex<HashMap<String, CacheEntry>>,
+    /// Per table (`<ns>.<name>`): bumped by each own-write invalidation, never removed, so a load that began
+    /// before a write can't be cached as fresh after it, even when the table's entry was dropped meanwhile.
+    generations: Mutex<HashMap<String, u64>>,
     /// Per namespace: when it was last read, on [`Cache::clock`] (the cache budget evicts the least recent).
     used: Mutex<HashMap<String, u64>>,
     clock: std::sync::atomic::AtomicU64,
@@ -1877,15 +1880,18 @@ impl Store {
                 .or_default() += 1;
             self.plans.lock().unwrap().remove(ns);
         }
-        if let Some(e) = self
-            .cache
-            .entries
-            .lock()
-            .unwrap()
-            .get_mut(&format!("{ns}.{name}"))
-        {
+        let key = format!("{ns}.{name}");
+        // Bumped whether or not the table is cached: a load under way (of a table not cached, or dropped by the
+        // budget since) compares against it.
+        let generation = {
+            let mut g = self.cache.generations.lock().unwrap();
+            let n = g.entry(key.clone()).or_default();
+            *n += 1;
+            *n
+        };
+        if let Some(e) = self.cache.entries.lock().unwrap().get_mut(&key) {
             e.fetched = None;
-            e.generation += 1;
+            e.generation = generation;
         }
     }
 
@@ -6639,7 +6645,16 @@ async fn refresh_once(
 ) -> Result<Snapshot> {
     let key = format!("{ns}.{name}");
     let prev = cache.entries.lock().unwrap().get(&key).cloned();
-    let started_generation = prev.as_ref().map_or(0, |p| p.generation);
+    let generation_now = || {
+        cache
+            .generations
+            .lock()
+            .unwrap()
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    };
+    let started_generation = generation_now();
     let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
     let table = catalog
         .load_table(&ident)
@@ -6677,7 +6692,7 @@ async fn refresh_once(
     };
     let snap = Snapshot { table, rows };
     let mut entries = cache.entries.lock().unwrap();
-    let generation = entries.get(&key).map_or(0, |e| e.generation);
+    let generation = generation_now();
     entries.insert(
         key,
         CacheEntry {
