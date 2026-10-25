@@ -625,26 +625,58 @@ async fn locate(store: &Store) -> Result<Located> {
 }
 
 /// The lease's store at `dir` reached with this server's own identity (application default credentials, the
-/// instance's or workload's), where the operator allows it: `MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET` names the
-/// bucket (or ADLS filesystem), and `dir` must be in it. None otherwise. Nothing comes from the catalog: no
+/// instance's or workload's), where the operator allows it: `MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET` names, exactly,
+/// `dir`'s whole authority: a valid gs/s3 bucket name, or `<filesystem>@<account>.dfs.core.windows.net` over
+/// `abfss` (never plain-http `abfs`). None otherwise. Nothing comes from the catalog: no
 /// endpoint, region or identity-provider setting, so the server's own tokens go only to the store's own
 /// endpoint for that bucket.
 fn identity_operator(dir: &str) -> Result<Option<opendal::Operator>> {
     let Ok(allowed) = std::env::var("MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET") else {
         return Ok(None);
     };
-    let bucket = dir
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
-        .map(|b| b.split('@').next().unwrap_or(b))
-        .unwrap_or_default();
-    if allowed.trim().is_empty() || bucket != allowed.trim() {
+    let allowed = allowed.trim();
+    let Some((scheme, rest)) = dir.split_once("://") else {
+        return Ok(None);
+    };
+    // The whole authority, exactly as `operator` takes it (everything before the first '/'): compared as is,
+    // never a part of it, so no spelling the operator reads one way and the store another gets through.
+    let authority = rest.split('/').next().unwrap_or_default();
+    let ok = match scheme.to_ascii_lowercase().as_str() {
+        "gs" | "gcs" | "s3" | "s3a" | "s3n" => bucket_name(authority),
+        // `<filesystem>@<account>.dfs.core.windows.net`, named whole; over https only (abfs is plain http).
+        "abfss" => authority.split_once('@').is_some_and(|(fs, host)| {
+            bucket_name(fs)
+                && host
+                    .strip_suffix(".dfs.core.windows.net")
+                    .is_some_and(|account| {
+                        (3..=24).contains(&account.len())
+                            && account
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    })
+        }),
+        _ => false,
+    };
+    if !ok || allowed.is_empty() || authority != allowed {
         eprintln!(
-            "writer lease: not trying this server's own identity at {dir}: MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET names another bucket"
+            "writer lease: not trying this server's own identity at {scheme}://{authority}: \
+             MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET doesn't name exactly that (a bucket, or <filesystem>@<account>.dfs.core.windows.net over abfss)"
         );
         return Ok(None);
     }
     operator(dir, &HashMap::new()).map(Some)
+}
+
+/// A bucket (or ADLS filesystem) name as the stores allow it: 3 to 63 lower-case letters, digits, '-', '_' and
+/// '.', starting and ending with a letter or digit. Nothing else ('@', ':', '%', upper case) passes.
+fn bucket_name(name: &str) -> bool {
+    let ends = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    (3..=63).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+        && ends(name.chars().next())
+        && ends(name.chars().last())
 }
 
 /// Whether the lease can be kept through `op`: an object written, listed and deleted.
