@@ -557,7 +557,9 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
     let vis = store.visibility(scope, MAIN).await?;
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
-    let mut newest: BTreeMap<String, (i64, Logged)> = BTreeMap::new();
+    // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
+    // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
+    let mut newest: BTreeMap<String, ((bool, i64), Logged)> = BTreeMap::new();
     for b in rows.iter() {
         let s = |c: &str| strings(b, c);
         let o = |c: &str| optional_strings(b, c);
@@ -599,13 +601,19 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                 continue;
             }
             let at = at[i].unwrap_or_default();
-            if newest.get(&id[i]).is_some_and(|(t, _)| *t >= at) {
+            let rank = (
+                kind[i].as_deref() == Some("session")
+                    && ended[i].is_some()
+                    && ended_by[i].as_deref() == Some("agent"),
+                at,
+            );
+            if newest.get(&id[i]).is_some_and(|(r, _)| *r >= rank) {
                 continue;
             }
             newest.insert(
                 id[i].clone(),
                 (
-                    at,
+                    rank,
                     Logged {
                         answer_id: id[i].clone(),
                         asker: asker[i].clone(),

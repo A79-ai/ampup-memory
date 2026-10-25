@@ -8226,8 +8226,9 @@ fn advice_tool() -> Value {
             "conversation_so_far": {"type": "string", "description": "A condensed account of the conversation so far"},
             "event": {"type": "object", "description": "Mid-task, with session_id: a tool about to be called \
                 (kind pre_tool, with tool and args), a tool's result or error (post_tool, with tool and result \
-                or error), or a stop. Answers {op: inform|block|none, text} from the advice already served in \
-                the session; the harness's hooks send these, an agent needn't.",
+                or error), or a stop (with conversation_so_far, kept with no model call). Answers {op: \
+                inform|block|none, text} from the advice already served in the session; the harness's hooks \
+                send these, an agent needn't.",
                 "properties": {
                     "kind": {"type": "string", "enum": ["pre_tool", "post_tool", "stop"]},
                     "tool": {"type": "string"}, "args": {}, "result": {}, "error": {}}},
@@ -8475,10 +8476,17 @@ async fn get_advice_tool(
         // An event in a session's run: an op from the note it was served, never a new one.
         // Boxed, as browse's is: inline, its future would grow the handler's for every request.
         if writes == Writes::Scope {
-            Box::pin(session_fire(session, store, (who, via), id, event))
-                .await
-                .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
-                .map_err(runs_error)
+            Box::pin(session_fire(
+                session,
+                store,
+                (who, via),
+                id,
+                event,
+                conversation,
+            ))
+            .await
+            .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
+            .map_err(runs_error)
         } else {
             Err(ToolError(format!("sessions on {scope} aren't kept here")).into())
         }
@@ -8565,6 +8573,7 @@ async fn session_fire(
     (who, via): (&Principal, &SignIn),
     id: &str,
     event: &crate::sessions::Event,
+    conversation: Option<&str>,
 ) -> Result<crate::sessions::Fired> {
     if !via.may_write() {
         return Err(
@@ -8572,7 +8581,22 @@ async fn session_fire(
         );
     }
     // The session first: a stranger to it is told no more than that, whatever the server runs.
-    let l = crate::sessions::find(store, session.scope(), who, id).await?;
+    let mut l = crate::sessions::find(store, session.scope(), who, id).await?;
+    // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
+    // call, and the row read again, as keeping it may have reopened a session the server ended idle.
+    if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
+        let signed = provenance(who, "");
+        Box::pin(crate::sessions::keep(
+            store,
+            session.scope(),
+            who,
+            &signed,
+            id,
+            c,
+        ))
+        .await?;
+        l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
+    }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
     };
