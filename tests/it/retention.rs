@@ -514,4 +514,32 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         assert!(body.contains(want), "{want} not in acme's audit: {body}");
     }
     assert!(!body.contains("xqoldslack"), "{body}");
+
+    // A purge stopped right after a table's rewrite committed, before the files it replaced were deleted (as if
+    // the process were killed there): the old note's facts are out of the table but still in its old data files.
+    // The next purge deletes them. Notes age out now too.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "retention", "org": "acme",
+            "rules": ["slack:=30d", "slack:C-legal:=forever", "note:=30d"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    unsafe { std::env::set_var("MEMSTORE_STOP_AFTER_REWRITE", "facts") };
+    let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
+    unsafe { std::env::remove_var("MEMSTORE_STOP_AFTER_REWRITE") };
+    assert!(!ok, "the purge should have stopped: {out}{err}");
+    let left = in_files("xqoldnote");
+    assert!(
+        left.iter()
+            .any(|f| f.to_string_lossy().contains("/facts/data/")),
+        "no replaced facts file left to recover: {left:?} {out}{err}"
+    );
+    let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
+    assert!(ok, "{out}{err}");
+    assert_eq!(in_files("xqoldnote"), Vec::<PathBuf>::new());
+    for t in ["xqyoungslack", "xqlegalslack", "xqteamslack"] {
+        assert!(!in_files(t).is_empty(), "{t} went with the purge");
+    }
 }

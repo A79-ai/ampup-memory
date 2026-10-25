@@ -605,7 +605,7 @@ struct CacheEntry {
 #[derive(Clone, Default)]
 struct Planned {
     manifests: Arc<HashSet<String>>,
-    template: Option<FileScanTask>,
+    pub(crate) template: Option<FileScanTask>,
 }
 
 #[derive(Default)]
@@ -6464,49 +6464,7 @@ pub async fn append(
         }
         false => table,
     };
-    let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
-    let rows = columns.first().map_or(0, |(_, c)| c.len());
-    let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();
-    let ordered = arrow_schema
-        .fields()
-        .iter()
-        .map(|field| match named.remove(field.name().as_str()) {
-            Some(c) => Ok(c),
-            None if field.is_nullable() => Ok(arrow_array::new_null_array(field.data_type(), rows)),
-            None => anyhow::bail!(
-                "no value for required column {} of {}",
-                field.name(),
-                table.identifier()
-            ),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if let Some((name, _)) = named.iter().find(|(_, c)| c.null_count() < c.len()) {
-        anyhow::bail!(
-            "{} has no column {name}; run ensure_scope to evolve it",
-            table.identifier()
-        );
-    }
-    let batch = RecordBatch::try_new(arrow_schema, ordered)?;
-    // A failed write leaves at most an unreferenced file; write a fresh one.
-    let files = with_retries(|| async {
-        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-            ParquetWriterBuilder::new(
-                Default::default(),
-                table.metadata().current_schema().clone(),
-            ),
-            table.file_io().clone(),
-            DefaultLocationGenerator::new(table.metadata())?,
-            DefaultFileNameGenerator::new(
-                uuid::Uuid::new_v4().to_string(),
-                None,
-                DataFileFormat::Parquet,
-            ),
-        );
-        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-        writer.write(batch.clone()).await?;
-        Ok(writer.close().await?)
-    })
-    .await?;
+    let files = write_data_files(table, columns).await?;
     let ours: HashSet<String> = files.iter().map(|f| f.file_path().to_string()).collect();
     let mut table = table.clone();
     for attempt in 0u32.. {
@@ -6549,8 +6507,21 @@ pub async fn append(
             return Ok(());
         }
         match (conflict, on_conflict) {
-            // The ledger's compare-and-set lost a race: the caller recomputes parents.
-            (true, OnConflict::Fail) => return Err(e),
+            // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files. These
+            // go unless an earlier try's answer was lost (it may still land): a forget or an org delete can't reach
+            // a file no snapshot references.
+            (true, OnConflict::Fail) => {
+                let refused = e.chain().any(|c| {
+                    c.downcast_ref::<iceberg::Error>()
+                        .is_some_and(|ie| ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts)
+                });
+                if attempt == 0 && refused {
+                    for f in &ours {
+                        let _ = table.file_io().delete(f).await;
+                    }
+                }
+                return Err(e);
+            }
             // Data appends commute: re-commit the same files onto the newer snapshot.
             (_, OnConflict::Recommit) => table = fresh,
             // Not committed, and no one else moved the ledger: retry against our snapshot.
@@ -6560,14 +6531,65 @@ pub async fn append(
     unreachable!()
 }
 
+/// Write `columns` as new data files of `table` (matched to its current schema by name, as [`append`]
+/// takes them), without committing them.
+pub(crate) async fn write_data_files(
+    table: &Table,
+    columns: Vec<(&str, ArrayRef)>,
+) -> Result<Vec<iceberg::spec::DataFile>> {
+    let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+    let rows = columns.first().map_or(0, |(_, c)| c.len());
+    let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();
+    let ordered = arrow_schema
+        .fields()
+        .iter()
+        .map(|field| match named.remove(field.name().as_str()) {
+            Some(c) => Ok(c),
+            None if field.is_nullable() => Ok(arrow_array::new_null_array(field.data_type(), rows)),
+            None => anyhow::bail!(
+                "no value for required column {} of {}",
+                field.name(),
+                table.identifier()
+            ),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some((name, _)) = named.iter().find(|(_, c)| c.null_count() < c.len()) {
+        anyhow::bail!(
+            "{} has no column {name}; run ensure_scope to evolve it",
+            table.identifier()
+        );
+    }
+    let batch = RecordBatch::try_new(arrow_schema, ordered)?;
+    // A failed write leaves at most an unreferenced file; write a fresh one.
+    with_retries(|| async {
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(
+                Default::default(),
+                table.metadata().current_schema().clone(),
+            ),
+            table.file_io().clone(),
+            DefaultLocationGenerator::new(table.metadata())?,
+            DefaultFileNameGenerator::new(
+                uuid::Uuid::new_v4().to_string(),
+                None,
+                DataFileFormat::Parquet,
+            ),
+        );
+        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
+        writer.write(batch.clone()).await?;
+        Ok(writer.close().await?)
+    })
+    .await
+}
+
 /// The catalog could not tell whether a commit was applied.
-fn commit_state_unknown(e: &anyhow::Error) -> bool {
+pub(crate) fn commit_state_unknown(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}");
     text.contains("commit state is unknown") || text.contains("CommitStateUnknown")
 }
 
 /// Whether the table's current snapshot already references any of these data files.
-async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> {
+pub(crate) async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> {
     if table.metadata().current_snapshot().is_none() {
         return Ok(false);
     }
@@ -7049,9 +7071,9 @@ async fn load_plan_once(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<F
 /// before committing; given this catalog, it commits against exactly the snapshot the caller
 /// read, so the catalog's own snapshot requirement turns the commit into a compare-and-set.
 #[derive(Debug)]
-struct PinnedCatalog<'a> {
-    inner: &'a dyn Catalog,
-    pinned: Table,
+pub(crate) struct PinnedCatalog<'a> {
+    pub(crate) inner: &'a dyn Catalog,
+    pub(crate) pinned: Table,
 }
 
 #[async_trait::async_trait]
@@ -7122,7 +7144,7 @@ impl Catalog for PinnedCatalog<'_> {
 }
 
 /// A commit lost a race on the table's snapshot (the catalog rejected its requirements).
-fn is_commit_conflict(e: &anyhow::Error) -> bool {
+pub(crate) fn is_commit_conflict(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<iceberg::Error>().is_some_and(|ie| {
             ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts || ie.retryable()
@@ -7157,7 +7179,7 @@ impl std::fmt::Display for AboutRefused {
 impl std::error::Error for AboutRefused {}
 
 /// Cache key of a data file: its path plus its delete files, so new row deletes force a re-read.
-fn file_key(task: &FileScanTask) -> String {
+pub(crate) fn file_key(task: &FileScanTask) -> String {
     let mut key = task.data_file_path.clone();
     for d in &task.deletes {
         key.push('|');
@@ -7181,7 +7203,7 @@ async fn read_task(table: &Table, task: FileScanTask) -> Result<Vec<RecordBatch>
 
 /// Object stores and catalogs answer some requests with transient 5xx / throttling errors and
 /// expect a retry. Anything else (not found, denied, a commit conflict) is returned at once.
-fn is_transient(e: &anyhow::Error) -> bool {
+pub(crate) fn is_transient(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}");
     [
         "status: 500",
@@ -7198,7 +7220,7 @@ fn is_transient(e: &anyhow::Error) -> bool {
     .any(|m| text.contains(m))
 }
 
-async fn with_retries<T, F, Fut>(op: F) -> Result<T>
+pub(crate) async fn with_retries<T, F, Fut>(op: F) -> Result<T>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -7393,22 +7415,8 @@ async fn read_appended(
     Ok(Some((files, planned)))
 }
 
-/// `table`'s files now, given a read of the same table at its snapshot `since` ([`read_planned`]'s answer): only
-/// the manifests appended after it are read when nothing but appends came after, else a full plan.
-async fn read_since(
-    table: &Table,
-    since: Option<i64>,
-    files: HashMap<String, Arc<Vec<RecordBatch>>>,
-    planned: Planned,
-) -> Result<(HashMap<String, Arc<Vec<RecordBatch>>>, Planned)> {
-    match read_appended(table, since, &files, &planned).await? {
-        Some(read) => Ok(read),
-        None => read_planned(table, files).await,
-    }
-}
-
 /// Decoded batches per task's file, reusing `cached` for files already read.
-async fn read_tasks(
+pub(crate) async fn read_tasks(
     table: &Table,
     tasks: Vec<FileScanTask>,
     mut cached: HashMap<String, Arc<Vec<RecordBatch>>>,

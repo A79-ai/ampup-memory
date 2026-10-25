@@ -9,12 +9,13 @@
 //!   lists and metadata), after its data and episode-body directories are deleted, and then everything
 //!   left under the table's location is deleted too (orphans of failed writes). Its search index goes
 //!   with it.
-//! - Forgetting a person rewrites each table that holds their rows ([`Store::rewrite_table`]): the
-//!   table is renamed aside, a new table with the same schema and location is created and given the
-//!   rows to keep, rows other writers committed to the old table meanwhile are carried over, and the old
-//!   table is purged. Purging drops every old snapshot and file, so nothing of the removed rows is left
-//!   in any snapshot ("expired" in the strongest sense). Their episodes' bodies are deleted, and the
-//!   scope's search indexes are deleted (they are rebuilt from the tables).
+//! - Forgetting a person rewrites each table that holds their rows ([`Store::rewrite_table`]) in place:
+//!   the rows to keep are written to new data files and one compare-and-set commit replaces every data
+//!   file of the table with them (rows other writers commit meanwhile are read and carried over before it
+//!   lands); then every older snapshot is expired and every file only those referenced is deleted, so
+//!   nothing of the removed rows is left in any snapshot or file. No catalog rename is needed (BigLake's
+//!   Iceberg REST catalog has none). Their episodes' bodies are deleted, and the scope's search indexes
+//!   are deleted (they are rebuilt from the tables).
 //!
 //! Every step can be run again: a delete or forget that stopped halfway is finished by running it again.
 
@@ -25,22 +26,29 @@ use anyhow::{Context, Result};
 use arrow_array::{BooleanArray, RecordBatch};
 use futures::TryStreamExt;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
-use iceberg::{NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{NamespaceIdent, TableIdent};
 use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
     AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, FEEDBACK, KEY_USAGE, LEDGER,
     Ledger, MAIN, QA_LOG, QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path,
-    optional_strings, read_files, read_planned, read_since, strings, timestamps,
+    optional_strings, read_files, read_planned, strings, timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
 pub(crate) const OLD_TAG: &str = "__old_";
-/// A rewritten table carries this property, naming the old table, until all its rows are in...
+/// A table rewritten by an older version's rename-based rewrite carries this property, naming the old table,
+/// until all its rows are in...
 pub(crate) const REWRITE_PROP: &str = "memstore.rewrite-of";
 /// ...and this one once they are, so a recovery tells a finished rewrite from a table made by something else.
 const REWRITTEN_PROP: &str = "memstore.rewritten-from";
+/// A table rewritten in place carries this property, naming the metadata file the rewrite's commit replaced,
+/// until every snapshot of that metadata is expired and every file only they referenced is deleted.
+const SWEEP_PROP: &str = "memstore.sweep-from";
+/// The snapshot a rewrite commits carries this summary property (an id of the run), so a commit whose answer was
+/// lost is recognised.
+const REWRITE_ID_PROP: &str = "memstore.rewrite-id";
 
 /// What a rewrite did.
 struct Rewritten {
@@ -51,6 +59,8 @@ struct Rewritten {
     kept: Digest,
     late: Digest,
     after: Digest,
+    /// Rows carried over as they were committed meanwhile that `keep` drops: another pass removes them.
+    late_dropped: usize,
 }
 
 /// What [`Store::compact_table`] did: the old table's data files and snapshots, the new table's data files,
@@ -267,28 +277,16 @@ impl Store {
                 .map(|s| Some(*s != own && !s.starts_with(&teams)))
                 .collect())
         };
-        let n = self
-            .rewrite_table(SYSTEM_NS, crate::LEDGER, &mut keep)
-            .await?;
-        // The rewritten ledger is a new table: its compare-and-set setting came with its properties, but
-        // make sure, as every writer does before its first commit.
-        if n > 0 {
-            self.ensure_ledger_cas().await?;
-        }
-        Ok(n)
+        self.rewrite_table(SYSTEM_NS, crate::LEDGER, &mut keep)
+            .await
     }
 
     /// Compact the system ledger ([`Store::compact_table`]): every ledger commit appends a data file and a
-    /// manifest, and a cold read (each server's first, at boot) reads them all. Writers' commits wait while
-    /// it swaps tables, and readers wait for the new table to hold every row. None if there is no ledger.
+    /// manifest, and a cold read (each server's first, at boot) reads them all. One commit swaps the files, so
+    /// writers and readers never wait: a ledger commit landing meanwhile is carried over (the compaction's
+    /// commit is the one retried). None if there is no ledger.
     pub async fn compact_ledger(&self) -> Result<Option<Compacted>> {
-        // Before anything changes: a catalog that can't rewrite a table would leave the ledger aside.
-        self.check_rewrites().await?;
-        let out = self.compact_table(SYSTEM_NS, LEDGER).await?;
-        if out.is_some() {
-            self.ensure_ledger_cas().await?;
-        }
-        Ok(out)
+        self.compact_table(SYSTEM_NS, LEDGER).await
     }
 
     /// Drop everything this store holds in memory about a table.
@@ -306,12 +304,13 @@ impl Store {
     /// Rewrite `ns.name` keeping only the rows `keep` marks: the rest are gone from every snapshot and
     /// file. Returns how many rows were removed (0: the table is left as it was).
     ///
-    /// The table is renamed aside, a table of the same name, schema and location is created with the
-    /// rows to keep, rows writers committed to the old table before the rename are carried over, and the
-    /// old table is purged. Between the rename and the create (milliseconds) the table doesn't exist:
-    /// reads and writes fail and their callers retry; a write that loses the race is re-applied onto the
-    /// new table by its own conflict retry. A rewrite that stopped halfway is undone or finished
-    /// ([`Store::recover_rewrite`]) the next time the table is rewritten.
+    /// In place, with no rename: the rows to keep are written to new data files, and one commit replaces every
+    /// data file of the table with them ([`Store::replace_files`]). The commit is a compare-and-set on the
+    /// table's snapshot: if a writer committed since the read, it fails, the rows appended meanwhile are read,
+    /// filtered and written too, and the commit is tried again, so nothing a writer committed is lost. Readers see
+    /// the old table or the new one, never part of either. Then every snapshot the commit replaced is expired and
+    /// every file only they referenced (data files, manifests, manifest lists) is deleted
+    /// ([`Store::sweep_rewrite`]): the removed rows are gone from storage, not just from the current snapshot.
     pub async fn rewrite_table(
         &self,
         ns: &str,
@@ -324,12 +323,10 @@ impl Store {
             .map_or(0, |r| r.removed))
     }
 
-    /// Compact `ns.name`: rewrite it ([`Store::rewrite_table`]) keeping every row, into as few data files as
-    /// the writer's target size allows (512 MB each), under a fresh table whose metadata holds none of the old
-    /// snapshots. The rows are counted and checksummed as read, as committed meanwhile and as in the new
-    /// table; if the new table doesn't hold exactly the first two, it is dropped, the old one is put back and
-    /// this fails. None if there is no such table. Only for the ledger: its writers wait while it is
-    /// rewritten, and another table's would land rows the sum doesn't count.
+    /// Compact `ns.name`: rewrite it ([`Store::rewrite_table`]) keeping every row, into as few data files as the
+    /// writer's target size allows (512 MB each), and expire every older snapshot. The rows are counted and
+    /// checksummed as read, as committed meanwhile and as written; nothing is committed unless the files written
+    /// hold exactly the first two. None if there is no such table.
     async fn compact_table(&self, ns: &str, name: &str) -> Result<Option<Compacted>> {
         let Some(r) = self.rewrite(ns, name, &mut keep_all, true).await? else {
             return Ok(None);
@@ -344,20 +341,10 @@ impl Store {
         }))
     }
 
-    /// `ns.name` as the catalog has it now, if it is still the rewrite of `old_name` this process is making:
-    /// another rewrite started meanwhile may have taken it for a stopped one and put the old table back, and
-    /// appending to that would add its rows twice.
-    async fn ours(&self, ident: &TableIdent, old_name: &str) -> Result<iceberg::table::Table> {
-        let t = self.catalog().load_table(ident).await?;
-        anyhow::ensure!(
-            t.metadata()
-                .properties()
-                .get(REWRITE_PROP)
-                .map(String::as_str)
-                == Some(old_name),
-            "another rewrite of {ident} took over from this one (run one at a time): stopped"
-        );
-        Ok(t)
+    async fn load_fresh(&self, ident: &TableIdent) -> Result<iceberg::table::Table> {
+        crate::with_retries(|| async { Ok(self.catalog().load_table(ident).await?) })
+            .await
+            .with_context(|| format!("load {ident}"))
     }
 
     /// [`Store::rewrite_table`] (`compact`: also when no row is removed). None when there was nothing to do.
@@ -373,6 +360,7 @@ impl Store {
         if !self.catalog().namespace_exists(&nsi).await? {
             return Ok(None);
         }
+        // A rename-based rewrite an older version stopped halfway.
         self.recover_rewrite(ns, name).await?;
         if !self.catalog().table_exists(&ident).await? {
             return Ok(None);
@@ -386,108 +374,453 @@ impl Store {
                 );
             }
         };
-        let old = self.table(ns, name).await?;
-        let (before, planned) = read_planned(&old, HashMap::new()).await?;
-        let since = old.metadata().current_snapshot_id();
-        step(&format!("read {} data files", before.len()));
-        // What writers appended during that read (a cold read of a big table takes minutes), read now, from the
-        // manifests appended since: so only what they commit in the next moment waits for the swap below.
-        let old = self.table(ns, name).await?;
-        let (before, planned) = read_since(&old, since, before, planned).await?;
-        let since = old.metadata().current_snapshot_id();
-        let (kept, mut removed) = filter_files(before.values(), keep)?;
+        let mut out: Option<Rewritten> = None;
+        // Rows committed while a pass ran are carried over as they are; if `keep` drops any of them, another pass.
+        for pass in 0u32.. {
+            // A rewrite stopped after its commit, before its old files were deleted.
+            self.sweep_rewrite(&ident).await?;
+            let Some(r) = self
+                .rewrite_pass(&ident, keep, compact && pass == 0, &step)
+                .await?
+            else {
+                break;
+            };
+            self.forget_cached(ns, name);
+            // Tests: a run killed right after the commit, before the replaced files are deleted.
+            if std::env::var("MEMSTORE_STOP_AFTER_REWRITE").is_ok_and(|t| t == name) {
+                anyhow::bail!(
+                    "stopped after committing the rewrite of {ns}.{name} (MEMSTORE_STOP_AFTER_REWRITE)"
+                );
+            }
+            step("committed; expiring the replaced snapshots and deleting their files");
+            let swept = self.sweep_rewrite(&ident).await?;
+            self.forget_cached(ns, name);
+            step(&format!("deleted {swept} files; done"));
+            let again = r.late_dropped > 0;
+            out = Some(match out {
+                None => r,
+                Some(o) => Rewritten {
+                    removed: o.removed + r.removed,
+                    ..o
+                },
+            });
+            if !again {
+                break;
+            }
+            anyhow::ensure!(
+                pass < 20,
+                "{ns}.{name}: rows to remove kept arriving while it was rewritten (after {pass} passes)"
+            );
+        }
+        Ok(out)
+    }
+
+    /// One pass of [`Store::rewrite`]: read every data file of the current snapshot, write the rows `keep` marks
+    /// to new data files, read them back, and commit one snapshot that holds them in place of the files read, plus
+    /// the manifests writers appended since the read, as they are ([`Store::replace_files`]). A lost race costs
+    /// only a reload and another commit, so a busy writer can't keep it from landing. None when nothing is to be
+    /// removed (and `compact` is off). The rows carried over are read after the commit: `late_dropped` counts those
+    /// `keep` would drop, for another pass.
+    async fn rewrite_pass(
+        &self,
+        ident: &TableIdent,
+        keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+        compact: bool,
+        step: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<Option<Rewritten>> {
+        use iceberg::spec::{ManifestContentType, ManifestStatus};
+        let table = self.load_fresh(ident).await?;
+        let Some(read_at) = table.metadata().current_snapshot().cloned() else {
+            return Ok(None);
+        };
+        let read: HashSet<String> = match crate::manifest_list(&table, &read_at).await? {
+            Some(list) => list
+                .entries()
+                .iter()
+                .map(|m| m.manifest_path.clone())
+                .collect(),
+            None => anyhow::bail!("{ident} is encrypted: it can't be rewritten"),
+        };
+        let (files, planned) = read_planned(&table, HashMap::new()).await?;
+        let files_before = files.len();
+        let snapshots_before = table.metadata().snapshots().count();
+        step(&format!(
+            "read {files_before} data files, {snapshots_before} snapshots"
+        ));
+        let (rows, removed) = filter_files(files.values(), keep)?;
+        drop(files);
         if removed == 0 && !compact {
             return Ok(None);
         }
-        let kept_digest = Digest::of(&kept)?;
+        let kept = Digest::of(&rows)?;
+        let written = write_batches(&table, &rows).await?;
+        drop(rows);
+        let io = table.file_io().clone();
+        let discard = async |why: anyhow::Error| -> anyhow::Error {
+            match delete_files(&io, written.iter().map(|f| f.file_path())).await {
+                Ok(()) => why,
+                Err(e) => why.context(format!("(and its new files weren't deleted: {e:#})")),
+            }
+        };
+        // Read back: nothing is committed unless the new files hold exactly the rows to keep.
+        let back =
+            Digest::of(&read_data_files(&table, planned.template.as_ref(), &written).await?)?;
+        if back != kept {
+            return Err(discard(anyhow::anyhow!(
+                "the files written for {ident} hold {back}, not the {kept} to keep: nothing was changed"
+            ))
+            .await);
+        }
         step(&format!(
-            "{kept_digest} to keep, in {} data files",
-            before.len()
+            "wrote {kept} in {} files; committing",
+            written.len()
         ));
-        let old_name = format!(
-            "{name}{OLD_TAG}{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        );
-        let old_ident = TableIdent::new(nsi.clone(), old_name.clone());
-        self.catalog()
-            .rename_table(&ident, &old_ident)
-            .await
-            .with_context(|| format!("rename {ns}.{name} aside"))?;
-        let mut props = old.metadata().properties().clone();
-        props.insert(REWRITE_PROP.into(), old_name.clone());
-        props.remove(REWRITTEN_PROP);
-        let creation = TableCreation::builder()
-            .name(name.into())
-            .schema(old.metadata().current_schema().as_ref().clone())
-            .location(old.metadata().location().to_string())
-            .properties(props)
-            .format_version(old.metadata().format_version())
-            .build();
-        let new = self
-            .catalog()
-            .create_table(&nsi, creation)
-            .await
-            .with_context(|| format!("create the rewritten {ns}.{name}"))?;
-        step(&format!(
-            "renamed aside to {old_name}; writing the new table"
-        ));
-        append_batches(self, &new, &kept).await?;
-        // Whatever writers committed to the old table between our read and the rename.
-        let old_now = self.catalog().load_table(&old_ident).await?;
-        let (now, _) = read_since(&old_now, since, before.clone(), planned).await?;
-        let late: Vec<&Arc<Vec<RecordBatch>>> = now
+        let rewrite_id = uuid::Uuid::new_v4().to_string();
+        let mut now = table;
+        // Manifests appended since the read, loaded once each (they never change).
+        let mut loaded: HashMap<String, iceberg::spec::Manifest> = HashMap::new();
+        let mut carried: Vec<iceberg::spec::ManifestFile> = vec![];
+        for attempt in 0u32.. {
+            let current = now
+                .metadata()
+                .current_snapshot()
+                .context("the table lost its snapshots")?;
+            let list = crate::manifest_list(&now, current)
+                .await?
+                .context("the table is encrypted")?;
+            let paths: HashSet<&String> = list.entries().iter().map(|m| &m.manifest_path).collect();
+            carried = list
+                .entries()
+                .iter()
+                .filter(|m| !read.contains(&m.manifest_path))
+                .cloned()
+                .collect();
+            // Only appends since the read: every manifest read is still there, and none since deletes a file.
+            if !read.iter().all(|m| paths.contains(m))
+                || carried
+                    .iter()
+                    .any(|m| m.content != ManifestContentType::Data || m.has_deleted_files())
+            {
+                return Err(discard(anyhow::anyhow!(
+                    "{ident} was rewritten by something else meanwhile (run one rewrite at a time): nothing was \
+                     changed"
+                ))
+                .await);
+            }
+            for m in &carried {
+                if !loaded.contains_key(&m.manifest_path) {
+                    let manifest = m
+                        .load_manifest(now.file_io())
+                        .await
+                        .with_context(|| format!("read {}", m.manifest_path))?;
+                    loaded.insert(m.manifest_path.clone(), manifest);
+                }
+            }
+            let late: Vec<&iceberg::spec::DataFile> = carried
+                .iter()
+                .flat_map(|m| loaded[&m.manifest_path].entries())
+                .filter(|e| e.status() != ManifestStatus::Deleted)
+                .map(|e| e.data_file())
+                .collect();
+            let totals = (
+                late.iter().map(|f| f.record_count()).sum::<u64>(),
+                late.len() as u64,
+                late.iter().map(|f| f.file_size_in_bytes()).sum::<u64>(),
+            );
+            match self
+                .replace_files(&now, &carried, totals, &written, removed, &rewrite_id)
+                .await
+            {
+                Ok(None) => break,
+                Ok(Some(fresh)) if attempt < 200 => {
+                    if attempt % 10 == 9 {
+                        step(&format!("committed to meanwhile: try {}", attempt + 2));
+                    }
+                    now = fresh;
+                }
+                Ok(Some(_)) => {
+                    return Err(discard(anyhow::anyhow!(
+                        "{ident} kept changing while it was rewritten: gave up after {attempt} tries, nothing \
+                         was changed"
+                    ))
+                    .await);
+                }
+                Err(e) => return Err(discard(e).await),
+            }
+        }
+        // The rows carried over, as they are: counted, and checked against `keep`.
+        let late: Vec<iceberg::spec::DataFile> = carried
             .iter()
-            .filter(|(k, _)| !before.contains_key(*k))
-            .map(|(_, v)| v)
+            .flat_map(|m| loaded[&m.manifest_path].entries())
+            .filter(|e| e.status() != ManifestStatus::Deleted)
+            .map(|e| e.data_file().clone())
             .collect();
-        let (late_kept, late_removed) = filter_files(late.into_iter(), keep)?;
-        removed += late_removed;
-        let new = self.ours(&ident, &old_name).await?;
-        append_batches(self, &new, &late_kept).await?;
-        let new = self.ours(&ident, &old_name).await?;
-        let late_digest = Digest::of(&late_kept)?;
-        step(&format!("carried over {late_digest} committed meanwhile"));
-        // A compaction (of the ledger, whose writers and readers wait while it is marked, so nothing else lands
-        // in it) checks that the new table holds exactly the rows kept and carried over, or puts the old one
-        // back. Other tables take writers' commits as soon as the new one exists, so no such sum holds there.
-        let (after, files_after) = if compact {
-            let written = read_files(&new, HashMap::new()).await?;
-            let after = Digest::of(written.values().flat_map(|v| v.iter()))?;
-            if after != kept_digest.plus(late_digest) {
-                self.recover_rewrite(ns, name).await?;
+        let committed = self.load_fresh(ident).await?;
+        let template = match planned.template {
+            Some(t) => Some(t),
+            None => read_planned(&committed, HashMap::new()).await?.1.template,
+        };
+        let late_rows = read_data_files(&committed, template.as_ref(), &late).await?;
+        let late_digest = Digest::of(&late_rows)?;
+        let late_dropped = filter_files(std::iter::once(&Arc::new(late_rows)), keep)?.1;
+        // A compaction reads the snapshot it committed back whole: exactly the rows read plus those carried over.
+        let after = kept.plus(late_digest);
+        if compact {
+            let ours = committed
+                .metadata()
+                .snapshots()
+                .find(|s| {
+                    s.summary().additional_properties.get(REWRITE_ID_PROP) == Some(&rewrite_id)
+                })
+                .context("the committed snapshot is gone")?;
+            let batches: Vec<RecordBatch> = committed
+                .scan()
+                .snapshot_id(ours.snapshot_id())
+                .select_all()
+                .build()?
+                .to_arrow()
+                .await?
+                .try_collect()
+                .await?;
+            let whole = Digest::of(&batches)?;
+            if whole != after {
+                // Its files stay: the replaced snapshots keep theirs until someone looks.
+                self.unmark(ident).await?;
                 anyhow::bail!(
-                    "the rewritten {ns}.{name} holds {after}, not the {kept_digest} read plus the {late_digest} \
-                     committed meanwhile: dropped it and put the old table back"
+                    "the rewritten {ident} holds {whole}, not the {kept} read plus the {late_digest} carried over: \
+                     its replaced snapshots and files were kept, so it can be rolled back to them"
                 );
             }
-            (after, written.len())
-        } else {
-            (kept_digest.plus(late_digest), 0)
-        };
-        let tx = Transaction::new(&new);
-        tx.update_table_properties()
-            .remove(REWRITE_PROP.into())
-            .set(REWRITTEN_PROP.into(), old_name.clone())
-            .apply(tx)?
-            .commit(&*self.catalog())
-            .await
-            .with_context(|| format!("finish the rewrite of {ns}.{name}"))?;
-        step(&format!("the new table holds {after}; purging {old_name}"));
-        self.purge_old(ns, &old_ident).await?;
-        self.forget_cached(ns, name);
-        step("done");
+        }
+        step(&format!(
+            "committed {kept} plus {late_digest} carried over in {} files",
+            late.len()
+        ));
         Ok(Some(Rewritten {
             removed,
-            files_before: before.len(),
-            snapshots_before: old_now.metadata().snapshots().count(),
-            files_after,
-            kept: kept_digest,
+            files_before,
+            snapshots_before,
+            files_after: written.len() + late.len(),
+            kept,
             late: late_digest,
             after,
+            late_dropped,
         }))
     }
 
-    /// Finish what a rewrite of `ns.name` that stopped halfway left: a complete new table (marked as the
+    /// Commit one snapshot of `table` that holds exactly `files` plus the manifests `carried` (whose data files add
+    /// up to `totals`: rows, files, bytes) in place of everything the current one holds, if the table's snapshot is
+    /// still `table`'s (a compare-and-set), and mark the table with the metadata it replaces ([`SWEEP_PROP`]) for
+    /// [`Store::sweep_rewrite`]. None once committed; else the table as the catalog has it now, to try again.
+    ///
+    /// iceberg-rust 0.10 has no overwrite action, and its commit types are private, so this is its fast append run
+    /// on a copy of `table` whose current snapshot lists only `carried` (a manifest list written for it): the
+    /// snapshot it makes lists `carried` and one new manifest of `files`. The commit's requirement is still the
+    /// real snapshot id, which is what makes it a compare-and-set, and its parent and sequence number are the
+    /// real ones.
+    async fn replace_files(
+        &self,
+        table: &iceberg::table::Table,
+        carried: &[iceberg::spec::ManifestFile],
+        totals: (u64, u64, u64),
+        files: &[iceberg::spec::DataFile],
+        removed: usize,
+        rewrite_id: &str,
+    ) -> Result<Option<iceberg::table::Table>> {
+        let base = table
+            .metadata_location()
+            .context("a table with no metadata location")?
+            .to_string();
+        let io = table.file_io();
+        let list = format!(
+            "{}/metadata/{}-replace.avro",
+            table.metadata().location().trim_end_matches('/'),
+            uuid::Uuid::new_v4()
+        );
+        let bare = with_manifests(table, &list, carried, totals).await?;
+        let tx = Transaction::new(&bare);
+        let tx = tx
+            .fast_append()
+            .with_check_duplicate(false)
+            .add_data_files(files.to_vec())
+            .set_snapshot_properties(HashMap::from([
+                (REWRITE_ID_PROP.to_string(), rewrite_id.to_string()),
+                ("memstore.rows-removed".to_string(), removed.to_string()),
+            ]))
+            .apply(tx)?;
+        let tx = tx
+            .update_table_properties()
+            .set(SWEEP_PROP.into(), base)
+            .apply(tx)?;
+        let catalog = self.catalog();
+        let pinned = crate::PinnedCatalog {
+            inner: &*catalog,
+            pinned: bare.clone(),
+        };
+        let result = tx.commit(&pinned).await;
+        let _ = io.delete(&list).await;
+        let e = match result {
+            Ok(_) => return Ok(None),
+            Err(e) => anyhow::Error::from(e),
+        };
+        let conflict = crate::is_commit_conflict(&e);
+        if !(conflict || crate::is_transient(&e) || crate::commit_state_unknown(&e)) {
+            return Err(e).context(format!("replace the files of {}", table.identifier()));
+        }
+        if !conflict {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                50 + (uuid::Uuid::new_v4().as_u128() % 100) as u64,
+            ))
+            .await;
+        }
+        let now = self.load_fresh(table.identifier()).await?;
+        // A commit whose answer was lost: the table has our snapshot.
+        let ours = now.metadata().snapshots().any(|s| {
+            s.summary().additional_properties.get(REWRITE_ID_PROP) == Some(&rewrite_id.to_string())
+        });
+        Ok((!ours).then_some(now))
+    }
+
+    /// Take the sweep mark off `ident` without deleting anything ([`SWEEP_PROP`]).
+    async fn unmark(&self, ident: &TableIdent) -> Result<()> {
+        for attempt in 0u32.. {
+            let table = self.load_fresh(ident).await?;
+            if !table.metadata().properties().contains_key(SWEEP_PROP) {
+                break;
+            }
+            let tx = Transaction::new(&table);
+            match tx
+                .update_table_properties()
+                .remove(SWEEP_PROP.into())
+                .apply(tx)?
+                .commit(&*self.catalog())
+                .await
+            {
+                Ok(_) => break,
+                Err(e)
+                    if attempt < 50
+                        && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                            || e.retryable()) => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("take the sweep mark off {ident}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish every rewrite of a table of `ns` that stopped after its commit ([`Store::sweep_rewrite`]): run before
+    /// anything else of a forget or a purge, which may find nothing left to remove in that table and so never
+    /// rewrite it again.
+    pub(crate) async fn sweep_rewrites(&self, ns: &str) -> Result<()> {
+        let nsi = NamespaceIdent::new(ns.into());
+        if !self.catalog().namespace_exists(&nsi).await? {
+            return Ok(());
+        }
+        for t in self.catalog().list_tables(&nsi).await? {
+            let marked = match self.catalog().load_table(&t).await {
+                Ok(table) => table.metadata().properties().contains_key(SWEEP_PROP),
+                Err(_) if !self.catalog().table_exists(&t).await? => false,
+                Err(e) => return Err(e).with_context(|| format!("load {t}")),
+            };
+            if marked {
+                self.sweep_rewrite(&t).await?;
+                self.forget_cached(ns, t.name());
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish a rewrite of `ident` that has committed ([`SWEEP_PROP`] names the metadata it replaced): expire every
+    /// snapshot of that metadata, delete every file they referenced that no snapshot left references (data files
+    /// first, then manifests, then manifest lists, so a run stopped halfway is finished by the next one), then
+    /// clear the mark. Returns how many files were deleted. Nothing to do without the mark.
+    pub(crate) async fn sweep_rewrite(&self, ident: &TableIdent) -> Result<usize> {
+        let table = self.load_fresh(ident).await?;
+        let Some(base) = table.metadata().properties().get(SWEEP_PROP).cloned() else {
+            return Ok(0);
+        };
+        let io = table.file_io().clone();
+        let old = iceberg::spec::TableMetadata::read_from(&io, &base)
+            .await
+            .with_context(|| format!("read {base}, the metadata a rewrite of {ident} replaced"))?;
+        let replaced: HashSet<i64> = old.snapshots().map(|s| s.snapshot_id()).collect();
+        for attempt in 0u32.. {
+            let table = self.load_fresh(ident).await?;
+            let ids: Vec<i64> = table
+                .metadata()
+                .snapshots()
+                .map(|s| s.snapshot_id())
+                .filter(|id| replaced.contains(id))
+                .collect();
+            if ids.is_empty() {
+                break;
+            }
+            let tx = Transaction::new(&table);
+            let result = tx
+                .expire_snapshots()
+                .expire_snapshot_ids(ids)
+                .expire_older_than_ms(0)
+                .apply(tx)?
+                .commit(&*self.catalog())
+                .await;
+            match result {
+                Ok(_) => break,
+                Err(e)
+                    if attempt < 50
+                        && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                            || e.retryable()) => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("expire the replaced snapshots of {ident}"));
+                }
+            }
+        }
+        let table = self.load_fresh(ident).await?;
+        let fv = table.metadata().format_version();
+        let lists = |m: &iceberg::spec::TableMetadata| -> Vec<String> {
+            m.snapshots()
+                .map(|s| s.manifest_list().to_string())
+                .collect()
+        };
+        let live = referenced(&io, lists(table.metadata()), fv, false).await?;
+        let gone = referenced(&io, lists(&old), fv, true).await?;
+        let mut n = 0;
+        for (was, is) in [
+            (&gone.data, &live.data),
+            (&gone.manifests, &live.manifests),
+            (&gone.lists, &live.lists),
+        ] {
+            let paths: Vec<String> = was.difference(is).cloned().collect();
+            n += paths.len();
+            delete_files(&io, paths.iter().map(String::as_str)).await?;
+        }
+        for attempt in 0u32.. {
+            let table = self.load_fresh(ident).await?;
+            if table.metadata().properties().get(SWEEP_PROP) != Some(&base) {
+                break;
+            }
+            let tx = Transaction::new(&table);
+            match tx
+                .update_table_properties()
+                .remove(SWEEP_PROP.into())
+                .apply(tx)?
+                .commit(&*self.catalog())
+                .await
+            {
+                Ok(_) => break,
+                Err(e)
+                    if attempt < 50
+                        && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                            || e.retryable()) => {}
+                Err(e) => return Err(e).with_context(|| format!("finish the rewrite of {ident}")),
+            }
+        }
+        Ok(n)
+    }
+
+    /// Finish what a rename-based rewrite of `ns.name` (made by an older version) that stopped halfway left: a
+    /// complete new table (marked as the
     /// rewrite of the old one) means the old one is only to be purged; an incomplete one (still marked as
     /// under way) is dropped and the old one put back, so the rewrite starts over from it; no table at all
     /// means the old one is put back. A table of that name that is neither (made by something else while the
@@ -529,37 +862,32 @@ impl Store {
         Ok(())
     }
 
-    /// Whether this catalog can rewrite a table ([`Store::rewrite_table`]), tried on a throwaway table in
-    /// `memory_system` before forgetting someone or deleting an org changes anything: rename a table, create
-    /// a table at the location the renamed one still holds, and drop the renamed one with purge so that its
-    /// files are deleted (within a few seconds). Refused, naming the step the catalog didn't take, if it
+    /// Whether this catalog can rewrite a table ([`Store::rewrite_table`]) and drop one with purge, tried on a
+    /// throwaway table in `memory_system` before forgetting someone or deleting an org changes anything: write two
+    /// rows, rewrite the table keeping one (one commit replacing its data file, the old snapshot expired, the old
+    /// file deleted), read it back, and drop it with purge. Refused, naming the step the catalog didn't take, if it
     /// can't: otherwise a forget or a delete would stop halfway, after the directory change.
     pub async fn check_rewrites(&self) -> Result<()> {
         let nsi = NamespaceIdent::new(SYSTEM_NS.into());
         let id = &uuid::Uuid::new_v4().simple().to_string()[..12];
-        let ident = TableIdent::new(nsi.clone(), format!("rewrite_probe_{id}"));
-        let aside = TableIdent::new(nsi, format!("rewrite_probe_{id}_aside"));
-        let result = self.probe_rewrite(&ident, &aside).await;
+        let ident = TableIdent::new(nsi, format!("rewrite_probe_{id}"));
+        let result = self.probe_rewrite(&ident).await;
         // Whatever the probe left goes (best effort: a catalog that can't purge gets a plain drop).
-        let mut left = None;
-        for t in [&ident, &aside] {
-            if let Ok(table) = self.catalog().load_table(t).await {
-                left.get_or_insert_with(|| {
-                    let loc = table.metadata().location().trim_end_matches('/');
-                    (table.file_io().clone(), loc.to_string())
-                });
-                if self.catalog().purge_table(t).await.is_err() {
-                    let _ = self.catalog().drop_table(t).await;
-                }
+        if let Ok(table) = self.catalog().load_table(&ident).await {
+            let loc = table
+                .metadata()
+                .location()
+                .trim_end_matches('/')
+                .to_string();
+            if self.catalog().purge_table(&ident).await.is_err() {
+                let _ = self.catalog().drop_table(&ident).await;
             }
-        }
-        if let Some((io, loc)) = left {
-            let _ = io.delete_prefix(&loc).await;
+            let _ = table.file_io().delete_prefix(&loc).await;
         }
         result.map_err(|(step, e)| {
             refused(format!(
-                "this catalog can't {step} ({e:#}): forgetting a person and deleting an org rewrite tables \
-                 that way, so nothing was changed"
+                "this catalog can't {step} ({e:#}): forgetting a person and deleting an org need it, so nothing \
+                 was changed"
             ))
         })
     }
@@ -567,7 +895,6 @@ impl Store {
     async fn probe_rewrite(
         &self,
         ident: &TableIdent,
-        aside: &TableIdent,
     ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
         fn at<E: Into<anyhow::Error>>(
             step: &'static str,
@@ -584,7 +911,8 @@ impl Store {
             .load_table(ident)
             .await
             .map_err(at("create a table"))?;
-        let column: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["probe"]));
+        let column: arrow_array::ArrayRef =
+            Arc::new(arrow_array::StringArray::from(vec!["gone", "kept"]));
         crate::append(
             &*self.catalog(),
             &table,
@@ -598,98 +926,56 @@ impl Store {
             .load_table(ident)
             .await
             .map_err(at("append to a table"))?;
-        let files: Vec<String> = table
-            .scan()
-            .select_all()
-            .build()
-            .map_err(at("read a table"))?
-            .plan_files()
+        let before: Vec<String> = read_files(&table, HashMap::new())
             .await
             .map_err(at("read a table"))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(at("read a table"))?
-            .into_iter()
-            .map(|t| t.data_file_path)
+            .into_keys()
             .collect();
-        self.catalog()
-            .rename_table(ident, aside)
+        let removed = self
+            .rewrite_table(SYSTEM_NS, ident.name(), &mut |b| {
+                Ok(strings(b, "x").iter().map(|x| Some(x != "gone")).collect())
+            })
             .await
-            .map_err(at("rename a table"))?;
-        let creation = TableCreation::builder()
-            .name(ident.name().into())
-            .schema(table.metadata().current_schema().as_ref().clone())
-            .location(table.metadata().location().to_string())
-            .format_version(table.metadata().format_version())
-            .build();
-        let new = self
-            .catalog()
-            .create_table(&ident.namespace, creation)
-            .await
-            .map_err(at("create a table at the location another table holds"))?;
-        // The new table's own files, which the purge of the old one must leave (it shares their location).
-        let column: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["kept"]));
-        crate::append(
-            &*self.catalog(),
-            &new,
-            vec![("x", column)],
-            crate::OnConflict::Recommit,
-        )
-        .await
-        .map_err(at("append to a table at the location another table holds"))?;
-        let new = self
+            .map_err(at("rewrite a table in place"))?;
+        let table = self
             .catalog()
             .load_table(ident)
             .await
-            .map_err(at("append to a table at the location another table holds"))?;
-        let mut kept: Vec<String> = new
-            .scan()
-            .select_all()
-            .build()
-            .map_err(at("read a table"))?
-            .plan_files()
+            .map_err(at("rewrite a table in place"))?;
+        let rows: Vec<String> = read_files(&table, HashMap::new())
             .await
-            .map_err(at("read a table"))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(at("read a table"))?
-            .into_iter()
-            .map(|t| t.data_file_path)
+            .map_err(at("read a rewritten table"))?
+            .values()
+            .flat_map(|v| v.iter())
+            .flat_map(|b| strings(b, "x"))
             .collect();
-        kept.extend(new.metadata_location().map(String::from));
-        self.catalog()
-            .purge_table(aside)
-            .await
-            .map_err(at("drop a table with purge"))?;
-        // A catalog may take the purge and delete the files later, or never (a soft delete).
-        let io = table.file_io();
-        let t = std::time::Instant::now();
-        loop {
-            let mut left = 0;
-            for f in &files {
-                if io.exists(f).await.map_err(at("drop a table with purge"))? {
-                    left += 1;
-                }
-            }
-            if left == 0 {
-                for f in &kept {
-                    if !io.exists(f).await.map_err(at("drop a table with purge"))? {
-                        return Err((
-                            "purge a table without deleting the files of the table that took its location",
-                            anyhow::anyhow!("{f} is gone"),
-                        ));
-                    }
-                }
-                return Ok(());
-            }
-            if t.elapsed() > std::time::Duration::from_secs(10) {
+        if removed != 1 || rows != ["kept"] || table.metadata().snapshots().count() != 1 {
+            return Err((
+                "rewrite a table in place",
+                anyhow::anyhow!(
+                    "removed {removed} rows, left {rows:?} in {} snapshots",
+                    table.metadata().snapshots().count()
+                ),
+            ));
+        }
+        for f in &before {
+            if table
+                .file_io()
+                .exists(f)
+                .await
+                .map_err(at("delete a rewritten table's old files"))?
+            {
                 return Err((
-                    "delete a purged table's files",
-                    anyhow::anyhow!("{left} data file(s) still there 10 s after the purge"),
+                    "delete a rewritten table's old files",
+                    anyhow::anyhow!("{f} is still there"),
                 ));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        self.catalog()
+            .purge_table(ident)
+            .await
+            .map_err(at("drop a table with purge"))?;
+        Ok(())
     }
 
     /// Purge a table a rewrite leaves behind (the old one renamed aside, or an unfinished new one). It shares
@@ -721,6 +1007,7 @@ impl Store {
     /// their author), the facts citing any of those episodes, the backfilled quotes of those facts, the
     /// closures those episodes are evidence for, the episodes' bodies and the namespace's search indexes.
     pub async fn forget_in(&self, ns: &str, user: &str) -> Result<Forgotten> {
+        self.sweep_rewrites(ns).await?;
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&ident).await? {
             return Ok(Forgotten::default());
@@ -802,6 +1089,7 @@ impl Store {
     /// only superseded (`replaces_source`) isn't deleted and stays, with its facts, to come back if written
     /// again. Nothing to purge, nothing rewritten.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
+        self.sweep_rewrites(ns).await?;
         let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&episodes_ident).await? {
             return Ok(Forgotten::default());
@@ -1028,14 +1316,166 @@ async fn delete_table_files(table: &iceberg::table::Table) -> Result<()> {
     Ok(())
 }
 
-/// Append `batches` (rows read from a table of the same schema) to `table`, in one commit.
-async fn append_batches(
-    store: &Store,
+/// `table` as a commit base whose current snapshot lists only `manifests` (a manifest list written for it at `path`),
+/// with totals of `totals` (rows, data files, bytes), so a snapshot built on it counts what it holds. Automatic
+/// commit retry is off for it: a retry would rebase onto the catalog's table and keep every file.
+async fn with_manifests(
+    table: &iceberg::table::Table,
+    path: &str,
+    manifests: &[iceberg::spec::ManifestFile],
+    totals: (u64, u64, u64),
+) -> Result<iceberg::table::Table> {
+    use iceberg::spec::{FormatVersion, ManifestListWriter, TableMetadata, TableProperties};
+    let meta = table.metadata();
+    let current = meta
+        .current_snapshot()
+        .context("a table with no snapshot has no files to replace")?;
+    let out = table.file_io().new_output(path)?.writer().await?;
+    let (id, parent, seq) = (
+        current.snapshot_id(),
+        current.parent_snapshot_id(),
+        current.sequence_number(),
+    );
+    let mut writer = match meta.format_version() {
+        FormatVersion::V1 => ManifestListWriter::v1(out, id, parent),
+        FormatVersion::V2 => ManifestListWriter::v2(out, id, parent, seq),
+        FormatVersion::V3 => anyhow::bail!(
+            "{} is a v3 table: rewrites support v1 and v2",
+            table.identifier()
+        ),
+    };
+    writer.add_manifests(manifests.iter().cloned())?;
+    writer.close().await?;
+    let mut json = serde_json::to_value(meta)?;
+    for s in json["snapshots"].as_array_mut().into_iter().flatten() {
+        if s["snapshot-id"].as_i64() == Some(id) {
+            s["manifest-list"] = json!(path);
+            if let Some(summary) = s["summary"].as_object_mut() {
+                summary.retain(|k, _| !k.starts_with("total-"));
+                for (k, v) in [
+                    ("total-records", totals.0),
+                    ("total-data-files", totals.1),
+                    ("total-files-size", totals.2),
+                    ("total-delete-files", 0),
+                    ("total-position-deletes", 0),
+                    ("total-equality-deletes", 0),
+                ] {
+                    summary.insert(k.into(), json!(v.to_string()));
+                }
+            }
+        }
+    }
+    json["properties"][TableProperties::PROPERTY_COMMIT_NUM_RETRIES] = json!("0");
+    let bare: TableMetadata = serde_json::from_value(json)?;
+    let mut builder = iceberg::table::Table::builder()
+        .metadata(bare)
+        .identifier(table.identifier().clone())
+        .file_io(table.file_io().clone())
+        .runtime(iceberg::Runtime::try_current()?);
+    if let Some(loc) = table.metadata_location() {
+        builder = builder.metadata_location(loc);
+    }
+    Ok(builder.build()?)
+}
+
+/// The files some snapshots reference: their manifest lists, the manifests those list, the data (and delete) files
+/// those name. `lenient`: a manifest list or manifest that is gone is skipped (a sweep stopped halfway deleted it,
+/// after everything it named); else it is an error.
+#[derive(Default)]
+struct Referenced {
+    lists: HashSet<String>,
+    manifests: HashSet<String>,
+    data: HashSet<String>,
+}
+
+async fn referenced(
+    io: &iceberg::io::FileIO,
+    lists: Vec<String>,
+    fv: iceberg::spec::FormatVersion,
+    lenient: bool,
+) -> Result<Referenced> {
+    use futures::StreamExt;
+    let mut out = Referenced::default();
+    let mut manifests = HashMap::new();
+    out.lists = lists.into_iter().collect();
+    let reads = futures::stream::iter(out.lists.iter().cloned().map(|list| {
+        let io = io.clone();
+        async move {
+            if lenient && !io.exists(&list).await? {
+                return anyhow::Ok(vec![]);
+            }
+            let bytes = io
+                .new_input(&list)?
+                .read()
+                .await
+                .with_context(|| format!("read {list}"))?;
+            Ok(iceberg::spec::ManifestList::parse_with_version(&bytes, fv)?
+                .consume_entries()
+                .into_iter()
+                .collect())
+        }
+    }))
+    .buffer_unordered(32);
+    let read: Vec<Vec<iceberg::spec::ManifestFile>> = reads.try_collect().await?;
+    for m in read.into_iter().flatten() {
+        manifests.entry(m.manifest_path.clone()).or_insert(m);
+    }
+    out.manifests = manifests.keys().cloned().collect();
+    let loads = futures::stream::iter(manifests.into_values().map(|m| {
+        let io = io.clone();
+        async move {
+            let io = &io;
+            if lenient && !io.exists(&m.manifest_path).await? {
+                return anyhow::Ok(vec![]);
+            }
+            let manifest = m
+                .load_manifest(io)
+                .await
+                .with_context(|| format!("read {}", m.manifest_path))?;
+            Ok(manifest
+                .entries()
+                .iter()
+                .map(|e| e.data_file().file_path().to_string())
+                .collect())
+        }
+    }))
+    .buffer_unordered(32);
+    let paths: Vec<Vec<String>> = loads.try_collect().await?;
+    out.data = paths.into_iter().flatten().collect();
+    Ok(out)
+}
+
+/// Delete `paths`, 32 at a time; one already gone is skipped.
+async fn delete_files<'a>(
+    io: &iceberg::io::FileIO,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    use futures::StreamExt;
+    let paths: Vec<String> = paths.map(String::from).collect();
+    futures::stream::iter(paths.into_iter().map(|p| {
+        let io = io.clone();
+        async move {
+            if let Err(e) = io.delete(&p).await
+                && io.exists(&p).await?
+            {
+                return Err(anyhow::Error::from(e).context(format!("delete {p}")));
+            }
+            anyhow::Ok(())
+        }
+    }))
+    .buffer_unordered(32)
+    .try_collect::<Vec<()>>()
+    .await?;
+    Ok(())
+}
+
+/// Write `batches` (rows read from `table`) as new data files of it, uncommitted.
+async fn write_batches(
     table: &iceberg::table::Table,
     batches: &[RecordBatch],
-) -> Result<()> {
+) -> Result<Vec<iceberg::spec::DataFile>> {
     let Some(first) = batches.first() else {
-        return Ok(());
+        return Ok(vec![]);
     };
     let all = arrow_select::concat::concat_batches(&first.schema(), batches)?;
     let schema = all.schema();
@@ -1045,13 +1485,38 @@ async fn append_batches(
         .zip(all.columns())
         .map(|(f, c)| (f.name().as_str(), c.clone()))
         .collect();
-    crate::append(
-        &*store.catalog(),
-        table,
-        columns,
-        crate::OnConflict::Recommit,
-    )
-    .await
+    crate::write_data_files(table, columns).await
+}
+
+/// The rows of data files of `table` (none committed yet), read as a planned scan task of it (`template`) reads.
+async fn read_data_files(
+    table: &iceberg::table::Table,
+    template: Option<&iceberg::scan::FileScanTask>,
+    files: &[iceberg::spec::DataFile],
+) -> Result<Vec<RecordBatch>> {
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    let template = template.context("no scan task of the table to read its new files with")?;
+    let tasks = files
+        .iter()
+        .map(|f| iceberg::scan::FileScanTask {
+            file_size_in_bytes: f.file_size_in_bytes(),
+            start: 0,
+            length: f.file_size_in_bytes(),
+            record_count: Some(f.record_count()),
+            data_file_path: f.file_path().to_string(),
+            data_file_format: f.file_format(),
+            deletes: vec![],
+            partition: Some(f.partition().clone()),
+            ..template.clone()
+        })
+        .collect();
+    let read = crate::read_tasks(table, tasks, HashMap::new()).await?;
+    Ok(read
+        .into_values()
+        .flat_map(|v| v.iter().cloned().collect::<Vec<_>>())
+        .collect())
 }
 
 /// Purge every namespace of `org` (its own and its teams') with its search indexes: (namespaces,

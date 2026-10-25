@@ -1,8 +1,8 @@
 //! The offboarding and isolation flows on a real Iceberg REST catalog over object storage, with two
 //! `memstore serve` OS processes (the built binary) sharing it, driven over HTTP. Every other test runs on the
 //! in-memory catalog with its servers in the test's own process; these exercise what only a REST catalog
-//! does: table renames, a table created at a location another table still holds, purges done by the catalog
-//! server, and the files left in an object store, listed there.
+//! does: rewrites committed through the REST protocol, purges done by the catalog server, and the files left in
+//! an object store, listed there.
 //!
 //! - Offboarding: a person forgotten through one process is gone from every read path of both, and their
 //!   tags are in no object under the org's tables or search index; an org deleted through the other leaves
@@ -530,8 +530,8 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
     );
     let (a, b) = (sa.url.as_str(), sb.url.as_str());
 
-    // Whether this catalog can rewrite a table: rename it, create one at its location, purge the old one
-    // so its files go. The fixture can; Polaris, as it ships, can't (see the README).
+    // Whether this catalog can rewrite a table in place (one commit replacing its files, the old snapshots expired
+    // and their files deleted) and drop one with purge. The fixture can.
     let can_rewrite = store.check_rewrites().await;
     if let Err(e) = &can_rewrite {
         eprintln!("this catalog can't rewrite tables: {e:#}");
