@@ -432,6 +432,25 @@ fn to_batch(rows: &[(String, String, Passage)], vecs: Vec<Vec<f32>>) -> Result<R
 }
 
 /// Index rows as (data file, passage).
+/// The columns [`decode`] reads.
+const COLUMNS: &[&str] = &[
+    "data_file",
+    "episode_id",
+    "source",
+    "source_kind",
+    "text",
+    "chunk",
+    "occurred_at",
+    "about",
+];
+
+/// Passage rows read from the index (see `search::rows`), with their data file: a chunk of text each (about
+/// 1 KB), so at most some tens of MB.
+const ROWS_MAX: usize = 50_000;
+
+static ROWS: std::sync::LazyLock<search::rows::RowCache<(String, Passage)>> =
+    std::sync::LazyLock::new(|| search::rows::RowCache::new(ROWS_MAX));
+
 fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
     let s = |n: &str| crate::strings(b, n);
     let (file, id, source, kind, text) = (
@@ -631,7 +650,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         ))],
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
-    OPEN.lock().unwrap().remove(&p_uri);
+    {
+        let mut open = OPEN.lock().unwrap();
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        open.remove(&p_uri);
+    }
     record_coverage(store, scope, heads).await?;
     Ok((out.len(), fresh.len(), missing.len()))
 }
@@ -664,14 +687,53 @@ struct OpenIndex {
 static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Past the staleness window a read still gets the open index at once and a check for a newer one runs in
+/// the background, as for the facts index (see `search::open_cached`).
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
-    let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
+    let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
-    if let Some(o) = &cached
-        && o.checked.elapsed() < store.max_staleness()
-    {
-        return Ok(o.clone());
+    if let Some(o) = &cached {
+        let age = o.checked.elapsed();
+        if age < store.max_staleness() {
+            return Ok(o.clone());
+        }
+        if age < store.hard_staleness() {
+            if RECHECKING.lock().unwrap().insert(p_uri.clone()) {
+                let (store, scope, o) = (store.clone(), scope.clone(), o.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = recheck(&store, &scope, Some(o)).await {
+                        eprintln!(
+                            "memstore: checking the passage index of {scope} failed (searching the one open): {e:#}"
+                        );
+                    }
+                    RECHECKING
+                        .lock()
+                        .unwrap()
+                        .remove(&uri(&store, &scope, "passages"));
+                });
+            }
+            return Ok(o.clone());
+        }
     }
+    recheck(store, scope, cached).await
+}
+
+/// Passage indexes whose re-check is under way.
+static RECHECKING: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Bumped whenever open passage indexes are dropped, so a re-check begun before doesn't put back what it
+/// read then.
+static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The passage index as it is now: `cached`'s handles when `files` hasn't changed, else opened again.
+async fn recheck(
+    store: &Store,
+    scope: &Scope,
+    cached: Option<Arc<OpenIndex>>,
+) -> Result<Arc<OpenIndex>> {
+    let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
+    let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     let files = open(&f_uri).await?;
     let version = files.as_ref().map(|f| f.version().version);
     let fresh = match cached {
@@ -692,8 +754,37 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
         },
     };
     let fresh = Arc::new(fresh);
-    OPEN.lock().unwrap().insert(p_uri, fresh.clone());
+    let mut open = OPEN.lock().unwrap();
+    if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
+        open.insert(p_uri, fresh.clone());
+    }
     Ok(fresh)
+}
+
+/// Open the scope's passage index and load its index files: one keyword and one vector query for `text`
+/// (embedded as `q`), for row ids only (see `search::warm`).
+pub async fn warm(
+    store: &Store,
+    scope: &Scope,
+    text: &str,
+    q: &arrow_array::Float32Array,
+) -> Result<()> {
+    let index = open_cached(store, scope).await?;
+    let Some(ds) = &index.passages else {
+        return Ok(());
+    };
+    let mut scan = ds.scan();
+    scan.full_text_search(FullTextSearchQuery::new(text.to_string()).limit(Some(1)))?;
+    search::rows::ids(scan).await?;
+    if search::rows::nearest_flat(ds, "vec", q, 1, None)
+        .await?
+        .is_none()
+    {
+        let mut scan = ds.scan();
+        scan.nearest("vec", q, 1)?.nprobes(search::NPROBES);
+        search::rows::ids(scan).await?;
+    }
+    Ok(())
 }
 
 /// The dataset version of each part of the scope's passage index that reads use now; empty without one.
@@ -926,6 +1017,8 @@ pub async fn search(
     if let Some(ds) = index.passages.as_ref().filter(|_| !nothing) {
         loop {
             let mut saturated = false;
+            // The keyword and the vector query run at once; their rows are taken in this order after.
+            let mut queries = vec![];
             for by_vector in [false, true] {
                 if !by_vector && q_terms.is_empty() {
                     continue;
@@ -941,26 +1034,51 @@ pub async fn search(
                         FullTextSearchQuery::new(fts.clone()).limit(Some(fetch as i64)),
                     )?;
                 }
-                let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
-                saturated |= batches.iter().map(|b| b.num_rows()).sum::<usize>() >= fetch;
-                for b in &batches {
-                    let col = if by_vector { "_distance" } else { "_score" };
-                    let v = b
-                        .column_by_name(col)
-                        .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned());
-                    for (i, (file, p)) in decode(b).into_iter().enumerate() {
-                        if !files.contains_key(&file) || !visible(&p) {
-                            continue;
+                // Row ids only: the rows come from the row cache (see `search::rows`).
+                let (q_vec, sql) = (&q_vec, &sql);
+                queries.push(async move {
+                    // Without a vector index, the embeddings held in memory are searched.
+                    let flat = match by_vector {
+                        true => {
+                            search::rows::nearest_flat(ds, "vec", q_vec, fetch, sql.as_deref())
+                                .await?
                         }
-                        let x = v.as_ref().map_or(0.0, |s| s.value(i));
-                        let e = hits
-                            .entry((p.episode_id.clone(), p.chunk))
-                            .or_insert((p, None, None));
-                        if by_vector {
-                            e.2 = Some(e.2.map_or(x, |d: f32| d.min(x)));
-                        } else {
-                            e.1 = Some(e.1.map_or(x, |s: f32| s.max(x)));
-                        }
+                        false => None,
+                    };
+                    let ids = match flat {
+                        Some(ids) => ids,
+                        None => search::rows::ids(scan).await?,
+                    };
+                    anyhow::Ok((by_vector, ids))
+                });
+            }
+            let lists = futures::future::try_join_all(queries).await?;
+            let ids: Vec<u64> = lists
+                .iter()
+                .flat_map(|(_, l)| l.iter().map(|(id, _)| *id))
+                .collect();
+            let rows: HashMap<u64, Arc<(String, Passage)>> = ids
+                .iter()
+                .copied()
+                .zip(ROWS.get(ds, &ids, COLUMNS, |b| Ok(decode(b))).await?)
+                .collect();
+            for (by_vector, list) in lists {
+                saturated |= list.len() >= fetch;
+                for (id, x) in list {
+                    let (file, p) = &*rows[&id];
+                    if !files.contains_key(file) || !visible(p) {
+                        continue;
+                    }
+                    let x = x.unwrap_or(0.0);
+                    let e = hits.entry((p.episode_id.clone(), p.chunk)).or_insert((
+                        p.clone(),
+                        None,
+                        None,
+                    ));
+                    if by_vector {
+                        e.2 = Some(e.2.map_or(x, |d: f32| d.min(x)));
+                    } else {
+                        e.1 = Some(e.1.map_or(x, |s: f32| s.max(x)));
                     }
                 }
             }
@@ -1389,5 +1507,9 @@ pub async fn read(
 
 /// Forget this process's open passage indexes under `prefix` (their files are being deleted).
 pub fn forget_open(prefix: &str) {
-    OPEN.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
+    let mut open = OPEN.lock().unwrap();
+    DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    open.retain(|k, _| !k.starts_with(prefix));
+    // Their rows (forgotten source text among them) leave memory with them.
+    ROWS.clear();
 }

@@ -924,6 +924,24 @@ pub async fn serve_with(
             }
         });
     }
+    // What the first reads after a start need, loaded now rather than in a caller's request: the ledger every
+    // scope's visibility reads (minutes to read cold where it holds thousands of files), and the served scope's
+    // tables and indexes. A reader arriving meanwhile waits for the same loads, not for loads of its own.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let store = st.store.read().unwrap().clone();
+            let started = Instant::now();
+            match search::warm(&store, &st.scope).await {
+                Ok(()) => eprintln!(
+                    "warmed {} in {} ms",
+                    st.scope,
+                    started.elapsed().as_millis()
+                ),
+                Err(e) => eprintln!("warming {} failed (reads load it): {e:#}", st.scope),
+            }
+        });
+    }
     let every = catalog_refresh();
     tokio::spawn(async move {
         loop {
@@ -6321,26 +6339,19 @@ fn episode_kinds(v: &Value) -> std::result::Result<Vec<&'static str>, String> {
         .collect()
 }
 
-/// The best passages for `query` from episodes none of `hits` cites (of `kinds`, when given), one per
-/// episode, each cut to the window that matches best. Only episodes that occurred in `when` (from, to), as the
-/// search's dates keep its facts ([`occurred_window`]), ranked as of its end.
-async fn uncited_passages(
+/// The best passages for `query`, for [`uncited_passages`] to pick from: only of episodes that occurred in
+/// `when` (from, to), as the search's dates keep its facts ([`occurred_window`]), ranked as of its end.
+/// Independent of the facts found, so it runs while they are searched.
+async fn passage_pool(
     session: &Session,
     store: &Store,
     who: &Principal,
     query: &str,
-    hits: &[Value],
-    kinds: &[&str],
     when: (Option<i64>, Option<i64>),
-) -> Result<Vec<Value>> {
+) -> Result<Vec<search::passages::PassageHit>> {
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
-    let cited: HashSet<&str> = hits
-        .iter()
-        .flat_map(|h| h["source_episodes"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .collect();
     let rank = search::Rank {
         as_of: Some(when.1.unwrap_or_else(|| session.now())),
         diverse: true,
@@ -6351,7 +6362,7 @@ async fn uncited_passages(
         occurred_to: when.1,
         ..Default::default()
     };
-    let found = search::passages::search(
+    search::passages::search(
         store,
         session.scope(),
         session.vis(),
@@ -6363,7 +6374,23 @@ async fn uncited_passages(
         PASSAGES * 4,
         rank,
     )
-    .await?;
+    .await
+}
+
+/// [`passage_pool`]'s passages from episodes none of `hits` cites (of `kinds`, when given), one per episode,
+/// each cut to the window that matches best.
+fn uncited_passages(
+    session: &Session,
+    query: &str,
+    found: Vec<search::passages::PassageHit>,
+    hits: &[Value],
+    kinds: &[&str],
+) -> Vec<Value> {
+    let cited: HashSet<&str> = hits
+        .iter()
+        .flat_map(|h| h["source_episodes"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
     // A passage near in meaning alone isn't an answer (a search always finds something near): it must say
     // one of the query's words.
     let words = search::stems(query);
@@ -6398,7 +6425,7 @@ async fn uncited_passages(
             break;
         }
     }
-    Ok(out)
+    out
 }
 
 /// Whether a query word names something memory either mentions or doesn't (`AI-VeriSim`, `AutoDrive`, `IDPS`,
@@ -7071,37 +7098,47 @@ async fn mcp(
                         };
                         cards::search(session, &store, who, &ask).await
                     } else {
-                    match facts(
-                        session,
-                        &store,
-                        who,
-                        query,
-                        k,
-                        valid_at,
-                        rank_at,
-                        0,
-                        &page,
-                        explain,
-                        &tags,
-                        only.as_ref(),
-                    )
-                    .await
-                    {
+                    // The first page's source text is searched while the facts are.
+                    let first = matches!(page, Value::Null);
+                    let (searched, pool) = tokio::join!(
+                        facts(
+                            session,
+                            &store,
+                            who,
+                            query,
+                            k,
+                            valid_at,
+                            rank_at,
+                            0,
+                            &page,
+                            explain,
+                            &tags,
+                            only.as_ref(),
+                        ),
+                        async {
+                            match first {
+                                true => Some(passage_pool(session, &store, who, query, when).await),
+                                false => None,
+                            }
+                        }
+                    );
+                    match searched {
                         Ok((hits, next)) => {
                             // A name the search asks about that nothing in memory mentions: say so, so the
                             // reader stops looking rather than reading the nearest matches as an answer.
                             // And the source text that matches from episodes no hit cites: what was said that
                             // no fact was extracted from (a Slack thread off the goal, a remembered note).
-                            let first = matches!(page, Value::Null);
-                            let found = match first {
-                                true => match (
+                            let found = match pool {
+                                Some(pool) => match (
                                     unmentioned(session, &store, who, query, &hits).await,
-                                    uncited_passages(session, &store, who, query, &hits, &kinds, when).await,
+                                    pool,
                                 ) {
-                                    (Ok(m), Ok(p)) => Ok((m, p)),
+                                    (Ok(m), Ok(p)) => {
+                                        Ok((m, uncited_passages(session, query, p, &hits, &kinds)))
+                                    }
                                     (Err(e), _) | (_, Err(e)) => Err(e),
                                 },
-                                false => Ok((vec![], vec![])),
+                                None => Ok((vec![], vec![])),
                             };
                             found.map(|(missing, passages)| {
                             let v = match (first, missing.is_empty() && passages.is_empty()) {

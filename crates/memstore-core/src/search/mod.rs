@@ -14,6 +14,7 @@ pub mod embed;
 pub mod embed_cache;
 pub mod manage;
 pub mod passages;
+pub mod rows;
 pub mod when;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -173,18 +174,39 @@ static QUERY_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32
     std::sync::LazyLock::new(Default::default);
 const QUERY_CACHE_MAX: usize = 1024;
 
+/// Search texts being embedded now: a search's facts and its source text are searched at once, and both
+/// embed the query, which is computed once.
+#[allow(clippy::type_complexity)]
+static EMBEDDING: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Vec<f32>>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// The unit-length embedding of one text (a search's), from the cache of recent ones when it is there.
 pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
     if let Some(v) = QUERY_CACHE.lock().unwrap().get(text) {
         return Ok(v.clone());
     }
-    let v = embed(vec![text.to_string()]).await?.remove(0);
-    let mut cache = QUERY_CACHE.lock().unwrap();
-    if cache.len() >= QUERY_CACHE_MAX {
-        cache.clear();
-    }
-    cache.insert(text.to_string(), v.clone());
-    Ok(v)
+    let cell = EMBEDDING
+        .lock()
+        .unwrap()
+        .entry(text.to_string())
+        .or_default()
+        .clone();
+    let v = cell
+        .get_or_try_init(|| async {
+            let v = embed(vec![text.to_string()]).await?.remove(0);
+            let mut cache = QUERY_CACHE.lock().unwrap();
+            if cache.len() >= QUERY_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(text.to_string(), v.clone());
+            anyhow::Ok(v)
+        })
+        .await
+        .cloned();
+    // Done (or failed, and the next search tries again): it is in the cache now.
+    EMBEDDING.lock().unwrap().remove(text);
+    v
 }
 
 /// Unit-length embeddings of `texts`, from the process's provider (`crate::search::embed`).
@@ -750,7 +772,7 @@ fn key_hash(ekey: &str) -> u64 {
 
 /// The dataset version of each part of the scope's facts index that reads use now; empty without an index.
 pub async fn current_versions(store: &Store, scope: &Scope) -> Result<BTreeMap<String, u64>> {
-    let o = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let o = open_cached(store, scope).await?;
     let mut out = BTreeMap::new();
     if let Some(v) = o.files_version {
         out.insert("files".to_string(), v);
@@ -767,7 +789,7 @@ pub async fn current_versions(store: &Store, scope: &Scope) -> Result<BTreeMap<S
 /// none, when it recorded none).
 async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Result<Arc<OpenIndex>> {
     let Some(pin) = pin else {
-        return open_cached(store.index_base(), scope, store.max_staleness()).await;
+        return open_cached(store, scope).await;
     };
     let Some(c) = &pin.facts else {
         return Ok(Arc::new(OpenIndex::none()));
@@ -822,18 +844,60 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
     })
 }
 
-async fn open_cached(
-    base: &str,
-    scope: &Scope,
-    max_age: std::time::Duration,
-) -> Result<Arc<OpenIndex>> {
+/// The scope's current index, opened once per process. Past the store's staleness window the next read
+/// still gets it at once and starts a check for a newer one in the background (one at a time per index),
+/// as cached tables are refreshed: opening `files` is a few object-store round trips, which every read
+/// would otherwise wait for. A reader waits only for the first open, or once the copy is older than the
+/// hard staleness limit. This process's own updates drop the copy, so it reads them at once.
+async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
+    let base = store.index_base();
     let uri = base_uri(base, scope);
     let cached = OPEN.lock().unwrap().get(&uri).cloned();
-    if let Some(o) = &cached
-        && o.checked.elapsed() < max_age
-    {
-        return Ok(o.clone());
+    if let Some(o) = &cached {
+        let age = o.checked.elapsed();
+        if age < store.max_staleness() {
+            return Ok(o.clone());
+        }
+        if age < store.hard_staleness() {
+            if RECHECKING.lock().unwrap().insert(uri.clone()) {
+                let (base, scope, o) = (base.to_string(), scope.clone(), o.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = recheck(&base, &scope, Some(o)).await {
+                        eprintln!(
+                            "memstore: checking the search index of {scope} failed (searching the one open): {e:#}"
+                        );
+                    }
+                    RECHECKING.lock().unwrap().remove(&base_uri(&base, &scope));
+                });
+            }
+            return Ok(o.clone());
+        }
     }
+    recheck(base, scope, cached).await
+}
+
+/// Indexes whose re-check is under way (see [`open_cached`]).
+static RECHECKING: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Bumped whenever open indexes are dropped (an update wrote, an index was deleted): a re-check that began
+/// before doesn't put back what it read then.
+static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn drop_open(drop: impl Fn(&str) -> bool) {
+    let mut open = OPEN.lock().unwrap();
+    DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    open.retain(|k, _| !drop(k));
+}
+
+/// The scope's index as it is now: `cached`'s handles when `files` hasn't changed since, else opened again.
+async fn recheck(
+    base: &str,
+    scope: &Scope,
+    cached: Option<Arc<OpenIndex>>,
+) -> Result<Arc<OpenIndex>> {
+    let uri = base_uri(base, scope);
+    let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     let unchanged = match &cached {
         Some(o) => match open_part(base, scope, Part::Files).await? {
             Some(f) => Some(f.version().version) == o.files_version,
@@ -852,7 +916,10 @@ async fn open_cached(
         },
         _ => load_index(base, scope).await?,
     });
-    OPEN.lock().unwrap().insert(uri, fresh.clone());
+    let mut open = OPEN.lock().unwrap();
+    if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
+        open.insert(uri, fresh.clone());
+    }
     Ok(fresh)
 }
 
@@ -1065,7 +1132,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         ))],
     )?;
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
-    OPEN.lock().unwrap().remove(&base_uri(base, scope));
+    let dir = base_uri(base, scope);
+    drop_open(|k| k == dir);
     record_facts_coverage(store, scope, heads).await?;
     Ok((n_rows, files.len()))
 }
@@ -1381,6 +1449,61 @@ const FACT_COLUMNS: &[&str] = &[
     "tags",
 ];
 
+/// A fact row of an index part, decoded: its data file, commit, the fact and its embedding.
+struct FactRow {
+    file: String,
+    commit: String,
+    fact: Fact,
+    vec: Option<Vec<f32>>,
+}
+
+/// Fact rows read from index parts (see [`rows`]): about 2.5 KB each with the embedding, so at most a few
+/// hundred MB.
+const FACT_ROWS_MAX: usize = 100_000;
+
+static FACT_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
+    std::sync::LazyLock::new(|| rows::RowCache::new(FACT_ROWS_MAX));
+
+fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
+    let file = crate::strings(b, "data_file");
+    let vecs = b
+        .column_by_name("vec")
+        .map(|c| c.as_fixed_size_list().clone());
+    Ok(crate::decode_facts(b, "sources")
+        .into_iter()
+        .enumerate()
+        .map(|(i, (commit, fact))| FactRow {
+            file: file[i].clone(),
+            commit,
+            fact,
+            vec: vecs.as_ref().map(|vs| {
+                vs.value(i)
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .values()
+                    .to_vec()
+            }),
+        })
+        .collect())
+}
+
+/// The rows `ids` of index part `ds`, by id: from the row cache, the missing ones in one read.
+async fn fact_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
+    let columns: Vec<&str> = FACT_COLUMNS.iter().copied().chain(["vec"]).collect();
+    let rows = FACT_ROWS.get(ds, &ids, &columns, decode_rows).await?;
+    Ok(ids.into_iter().zip(rows).collect())
+}
+
+/// Whether a scan with `filter` reads few rows, which its scalar indexes find: an entity's, a key's, or
+/// some facts' by id. Its rows come from the row cache; any other scan reads its rows directly.
+fn keyed(filter: &Filter) -> bool {
+    match filter {
+        Filter::Eq(Col::Entity | Col::EKey | Col::FactId, _)
+        | Filter::In(Col::Entity | Col::EKey | Col::FactId, _) => true,
+        Filter::And(fs) => fs.iter().any(keyed),
+        _ => false,
+    }
+}
+
 /// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the
 /// index (the filter as a prefilter, served by its scalar indexes) for files it holds that are
 /// still current, and from the unindexed tail in memory. With `history`, superseded rows (the
@@ -1391,12 +1514,29 @@ pub async fn scan(
     filter: &Filter,
     history: bool,
 ) -> Result<Vec<(String, Fact)>> {
-    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let index = open_cached(store, scope).await?;
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let sql = filter.to_sql();
     let mut out = vec![];
     let parts = [Some(&index.open), history.then_some(&index.closed)];
     for ds in parts.into_iter().flatten().flatten() {
+        if keyed(filter) {
+            let mut scan = ds.scan();
+            scan.filter(&sql)?;
+            let ids: Vec<u64> = rows::ids(scan)
+                .await?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let rows = fact_rows(ds, ids.clone()).await?;
+            for id in &ids {
+                let r = &rows[id];
+                if current.contains(&r.file) && filter.matches(&r.fact) {
+                    out.push((r.commit.clone(), r.fact.clone()));
+                }
+            }
+            continue;
+        }
         let batches: Vec<RecordBatch> = ds
             .scan()
             .filter(&sql)?
@@ -1431,7 +1571,7 @@ pub async fn scan(
 /// (and so does the visibility state it was read under).
 pub async fn files_stamp(store: &Store, scope: &Scope) -> Result<u64> {
     use std::hash::{Hash, Hasher};
-    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let index = open_cached(store, scope).await?;
     let (current, _) = store.fact_files(scope, &index.held).await?;
     let mut keys: Vec<&String> = current.iter().collect();
     keys.sort_unstable();
@@ -1464,7 +1604,7 @@ pub async fn newest_versions(
     const CHUNK: usize = 500;
     // Only keys with another version can have a newer one: more than one row in the index, or rows it
     // doesn't hold yet. The rest have one version, which nothing supersedes.
-    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let index = open_cached(store, scope).await?;
     let multi = index.multi_keys().await?;
     let (_, tail) = store.fact_files(scope, &index.held).await?;
     let mut unindexed = HashSet::new();
@@ -1719,6 +1859,31 @@ pub async fn search(
     session.search(store, who, query, k, valid_at, rank).await
 }
 
+/// Load what a scope's first search reads, so it isn't one reader's wait: the ledger and the scope's tables
+/// (the visibility state), the embedding model, and the fact and passage indexes with their index files: one
+/// query of each, for row ids only, so no row is read for anyone.
+pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
+    store.pin(scope, crate::MAIN).await?;
+    let query = "warm up";
+    let q = Float32Array::from(embed_text(query).await?);
+    let index = open_cached(store, scope).await?;
+    store.fact_files(scope, &index.held).await?;
+    let keyword = keyword_queries(&fact_terms(query))?;
+    for ds in [&index.open, &index.closed].into_iter().flatten() {
+        for (k, _) in &keyword {
+            let mut scan = ds.scan();
+            scan.full_text_search(FullTextSearchQuery::new_query(k.clone()).limit(Some(1)))?;
+            rows::ids(scan).await?;
+        }
+        if rows::nearest_flat(ds, "vec", &q, 1, None).await?.is_none() {
+            let mut scan = ds.scan();
+            scan.nearest("vec", &q, 1)?.nprobes(NPROBES);
+            rows::ids(scan).await?;
+        }
+    }
+    passages::warm(store, scope, query, &q).await
+}
+
 /// Index rows fetched per search part start at this multiple of `k`, and grow by 4x while too
 /// few of them are visible to the principal (a selective filter or a narrow ACL), up to
 /// MAX_FETCH, so a principal who may see few facts still gets their top `k`.
@@ -1969,35 +2134,22 @@ async fn ranked(
     // every candidate has both signals: otherwise a fact that only keywords find (outside the nearest pool,
     // say behind hundreds of near-duplicates of one entity) is outvoted by any fact both lists happen to hold.
     let q = q_vec.values();
-    // `signal`: which keyword ranking the batch is (see `keyword_queries`), none for the vector one.
-    let take = |b: &RecordBatch, signal: Option<usize>| {
-        let file = crate::strings(b, "data_file");
-        let col = |n: &str| {
-            b.column_by_name(n)
-                .and_then(|c| c.as_any().downcast_ref::<Float32Array>().cloned())
-        };
-        let (score, dist) = (col("_score"), col("_distance"));
-        let vecs = b
-            .column_by_name("vec")
-            .map(|c| c.as_fixed_size_list().clone());
-        for (i, (commit, fact)) in crate::decode_facts(b, "sources").into_iter().enumerate() {
-            if !current.contains(&file[i]) {
+    // `signal`: which keyword ranking the rows are (see `keyword_queries`), none for the vector one; each row
+    // with its score in that ranking, or its distance.
+    let take = |rows: &[(Arc<FactRow>, Option<f32>)], signal: Option<usize>| {
+        for (row, x) in rows {
+            if !current.contains(&row.file) {
                 continue;
             }
-            let d = match &dist {
-                Some(d) => Some(d.value(i)),
-                None => vecs.as_ref().map(|vs| {
-                    let row = vs.value(i);
-                    let e = row.as_primitive::<arrow_array::types::Float32Type>();
-                    e.values()
-                        .iter()
-                        .zip(q.iter())
-                        .map(|(a, b)| (a - b) * (a - b))
-                        .sum()
-                }),
+            let d = match signal {
+                None => *x,
+                Some(_) => row
+                    .vec
+                    .as_ref()
+                    .map(|e| e.iter().zip(q.iter()).map(|(a, b)| (a - b) * (a - b)).sum()),
             };
-            let kw = signal.zip(score.as_ref().map(|s| s.value(i)));
-            consider(fact, &commit, kw, d, false);
+            let kw = signal.zip(*x);
+            consider(row.fact.clone(), &row.commit, kw, d, false);
         }
     };
     let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
@@ -2006,7 +2158,11 @@ async fn ranked(
     let fetch = pool;
     // Whether some ranked list was cut at `fetch` rows (more candidates exist past it).
     let mut saturated = false;
-    for (ds, filter) in &parts {
+    // Every ranked list of every part is one query of the part's indexes for row ids, and all run at once. The
+    // rows come from the row cache after (see `fact_rows`), each part's missing ones in one read, and are
+    // taken list by list in this order.
+    let mut queries = vec![];
+    for (part, (ds, filter)) in parts.iter().enumerate() {
         // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
         // the query, which makes the index return the BM25 top-k; a scanner limit would
         // truncate an unranked match stream instead.
@@ -2044,10 +2200,37 @@ async fn ranked(
                     scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
                 }
             }
-            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
-            saturated |= batches.iter().map(|b| b.num_rows()).sum::<usize>() >= fetch;
-            batches.iter().for_each(|b| take(b, signal));
+            let q_vec = &q_vec;
+            queries.push(async move {
+                // A part with no vector index is searched by its embeddings held in memory.
+                let flat = match signal {
+                    None => rows::nearest_flat(ds, "vec", q_vec, fetch, filter.as_deref()).await?,
+                    Some(_) => None,
+                };
+                let ids = match flat {
+                    Some(ids) => ids,
+                    None => rows::ids(scan).await?,
+                };
+                anyhow::Ok((part, signal, ids))
+            });
         }
+    }
+    let lists = futures::future::try_join_all(queries).await?;
+    let fetched = futures::future::try_join_all(parts.iter().enumerate().map(|(part, (ds, _))| {
+        let ids: Vec<u64> = lists
+            .iter()
+            .filter(|l| l.0 == part)
+            .flat_map(|l| l.2.iter().map(|(id, _)| *id))
+            .collect();
+        fact_rows(ds, ids)
+    }))
+    .await?;
+    for (part, signal, ids) in &lists {
+        saturated |= ids.len() >= fetch;
+        let rows = &fetched[*part];
+        let listed: Vec<(Arc<FactRow>, Option<f32>)> =
+            ids.iter().map(|(id, x)| (rows[id].clone(), *x)).collect();
+        take(&listed, *signal);
     }
     // Candidates the any-terms keyword ranking didn't reach (the vector list found them) that share a word
     // with the query: their keyword score too, from the index (a keyword search over just them), so both
@@ -2061,12 +2244,24 @@ async fn ranked(
         .collect();
     if !unscored.is_empty() && !keyword.is_empty() {
         let only = Filter::In(Col::FactId, unscored.clone()).to_sql();
-        for (ds, _) in &parts {
-            let mut scan = ds.scan();
-            scan.filter(&only)?.prefilter(true);
-            scan.full_text_search(fts(&keyword[0].0).limit(Some(unscored.len() as i64)))?;
-            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
-            batches.iter().for_each(|b| take(b, Some(0)));
+        let scored = futures::future::try_join_all(parts.iter().map(|(ds, _)| {
+            let (only, n, any_terms) = (&only, unscored.len(), &keyword[0].0);
+            async move {
+                let mut scan = ds.scan();
+                scan.filter(only)?.prefilter(true);
+                scan.full_text_search(fts(any_terms).limit(Some(n as i64)))?;
+                let ids = rows::ids(scan).await?;
+                let rows = fact_rows(ds, ids.iter().map(|(id, _)| *id).collect()).await?;
+                anyhow::Ok(
+                    ids.iter()
+                        .map(|(id, x)| (rows[id].clone(), *x))
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }))
+        .await?;
+        for rows in &scored {
+            take(rows, Some(0));
         }
     }
 
@@ -2332,26 +2527,26 @@ async fn ranked(
 /// index's BTree key index for files it holds that are still current, and by scanning the
 /// unindexed tail for the rest.
 pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Vec<(String, Fact)>> {
-    let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
+    let index = open_cached(store, scope).await?;
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let mut out = vec![];
     let literal = key.text().replace('\'', "''");
     for ds in [&index.open, &index.closed].into_iter().flatten() {
-        let batches: Vec<RecordBatch> = ds
-            .scan()
-            .filter(&format!("{} = '{literal}'", key.column()))?
-            .try_into_stream()
+        // The key index finds the row ids; the rows come from the row cache.
+        let mut scan = ds.scan();
+        scan.filter(&format!("{} = '{literal}'", key.column()))?;
+        let ids: Vec<u64> = rows::ids(scan)
             .await?
-            .try_collect()
-            .await?;
-        for b in &batches {
-            let file = crate::strings(b, "data_file");
-            for (i, row) in crate::decode_facts(b, "sources").into_iter().enumerate() {
-                // Re-check the real fields: a value containing the separator could otherwise
-                // make one key column value collide with another key's.
-                if current.contains(&file[i]) && key.matches(&row.1) {
-                    out.push(row);
-                }
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let rows = fact_rows(ds, ids.clone()).await?;
+        for id in &ids {
+            let r = &rows[id];
+            // Re-check the real fields: a value containing the separator could otherwise
+            // make one key column value collide with another key's.
+            if current.contains(&r.file) && key.matches(&r.fact) {
+                out.push((r.commit.clone(), r.fact.clone()));
             }
         }
     }
@@ -2439,7 +2634,10 @@ pub async fn subdirs(dir: &str) -> Result<Vec<String>> {
 /// Delete `dir` and everything under it, and forget this process's open handles there.
 pub async fn remove_dir(dir: &str) -> Result<()> {
     let prefix = format!("{}/", dir.trim_end_matches('/'));
-    OPEN.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
+    drop_open(|k| k.starts_with(&prefix));
+    // Rows of the deleted indexes (forgotten memory among them) leave memory with them.
+    FACT_ROWS.clear();
+    rows::clear_flat();
     passages::forget_open(&prefix);
     let local = dir.strip_prefix("file://").unwrap_or(dir);
     if !local.contains("://") {

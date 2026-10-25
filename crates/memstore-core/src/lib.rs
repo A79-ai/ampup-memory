@@ -1723,6 +1723,10 @@ impl Store {
             let (catalog, cache) = (self.catalog(), self.cache.clone());
             let (ns, name) = (ns.to_string(), name.to_string());
             tokio::spawn(async move {
+                // One load of a table at a time: a reader that finds the cache past the hard limit meanwhile
+                // waits for this one rather than reading the whole table again beside it.
+                let loading = cache.loading(&format!("{ns}.{name}"));
+                let _turn = loading.lock().await;
                 if let Err(e) = refresh(&*catalog, &cache, &ns, &name).await {
                     eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
                 }
@@ -1738,6 +1742,11 @@ impl Store {
 
     pub fn max_staleness(&self) -> Duration {
         self.max_staleness
+    }
+
+    /// How old a cached read may get before a reader waits for a fresh one (`MEMSTORE_HARD_STALENESS_MS`).
+    pub fn hard_staleness(&self) -> Duration {
+        self.hard_staleness
     }
 
     pub fn invalidate(&self, ns: &str, name: &str) {
@@ -3201,6 +3210,10 @@ impl Store {
     /// The ledger as it is now, read from the catalog. While an org's rows are removed from it (an org
     /// delete rewrites it) the table is missing for a moment: wait for it rather than fail the commit.
     async fn ledger_now(&self) -> Result<Snapshot> {
+        // After any load of the ledger under way (a reader's, or a refresh's): that one read the whole table
+        // when cold, and this one then reads only what was appended since. A cold ledger takes minutes to read.
+        let loading = self.cache.loading(&format!("{SYSTEM_NS}.{LEDGER}"));
+        let _turn = loading.lock().await;
         for attempt in 0u32.. {
             match refresh(&*self.catalog(), &self.cache, SYSTEM_NS, LEDGER).await {
                 Err(_) if attempt < 100 && self.ledger_aside().await => {
