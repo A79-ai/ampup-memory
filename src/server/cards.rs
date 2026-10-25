@@ -262,26 +262,56 @@ pub(super) async fn search(
         .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
         .collect();
     only.extend(ask.only.cloned());
-    let pool = match only.is_empty() {
-        true => {
-            session
-                .search(store, who, ask.query, POOL, ask.valid_at, rank)
-                .await?
-        }
-        false => {
-            session
-                .search_filtered(
-                    store,
-                    who,
-                    ask.query,
-                    POOL,
-                    ask.valid_at,
-                    &search::Filter::And(only),
-                    rank,
-                )
-                .await?
+    let facts = async {
+        match only.is_empty() {
+            true => {
+                session
+                    .search(store, who, ask.query, POOL, ask.valid_at, rank)
+                    .await
+            }
+            false => {
+                session
+                    .search_filtered(
+                        store,
+                        who,
+                        ask.query,
+                        POOL,
+                        ask.valid_at,
+                        &search::Filter::And(only),
+                        rank,
+                    )
+                    .await
+            }
         }
     };
+    // Source text that matches, for the first page (see below): searched while the facts are.
+    let passage_filter = search::passages::PassageFilter {
+        occurred_from: ask.since,
+        occurred_to: ask.until,
+        ..Default::default()
+    };
+    let source_text = async {
+        match offset {
+            0 => Some(
+                search::passages::search(
+                    store,
+                    session.scope(),
+                    session.vis(),
+                    session.index_pin(),
+                    who,
+                    Some(ask.query),
+                    &[],
+                    &passage_filter,
+                    PASSAGE_POOL,
+                    rank,
+                )
+                .await,
+            ),
+            _ => None,
+        }
+    };
+    let (pool, found) = tokio::join!(facts, source_text);
+    let pool = pool?;
 
     // A name nothing mentions, said once, on the first page.
     let missing = match offset {
@@ -423,24 +453,7 @@ pub(super) async fn search(
         .flat_map(|h| h.fact.source_episodes.iter().map(String::as_str))
         .collect();
     let mut passages: Vec<search::passages::PassageHit> = vec![];
-    if offset == 0 {
-        let found = search::passages::search(
-            store,
-            session.scope(),
-            session.vis(),
-            session.index_pin(),
-            who,
-            Some(ask.query),
-            &[],
-            &search::passages::PassageFilter {
-                occurred_from: ask.since,
-                occurred_to: ask.until,
-                ..Default::default()
-            },
-            PASSAGE_POOL,
-            rank,
-        )
-        .await;
+    if let Some(found) = found {
         let mut seen = HashSet::new();
         // A scope with no source text indexed answers with facts alone.
         passages = found
