@@ -1361,29 +1361,43 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     );
     // Vectors of the rows about to be cleared, by text: a rewritten or re-added file mostly
     // carries the same facts, and embedding is the slow part of an update.
+    // Streamed a batch at a time and capped (`MEMSTORE_INDEX_KNOWN_BYTES`): a scope whose files were all
+    // rewritten clears every row, and holding all their vectors at once OOM-killed the server before the
+    // update's first chunk. Rows past the cap are embedded again.
     let mut known: HashMap<String, Vec<f32>> = HashMap::new();
+    let cap = index_knob("KNOWN_BYTES", 1 << 30);
+    let mut held_bytes = 0;
     if !clear.is_empty() {
-        for part in [Part::Open, Part::Closed] {
+        'parts: for part in [Part::Open, Part::Closed] {
             let Some(d) = open_part(base, scope, part).await? else {
                 continue;
             };
-            let batches: Vec<RecordBatch> = d
+            let mut batches = d
                 .scan()
                 .filter(&in_list(&clear))?
                 .project(&["text", "vec"])?
                 .try_into_stream()
-                .await?
-                .try_collect()
                 .await?;
-            for b in &batches {
+            while let Some(b) = batches.try_next().await? {
                 let (t, v) = (
                     b.column(0).as_string::<i32>(),
                     b.column(1).as_fixed_size_list(),
                 );
                 for i in 0..b.num_rows() {
+                    if held_bytes >= cap {
+                        eprintln!(
+                            "memstore: index of {}: {} known vectors kept ({} MB), the rest embedded again",
+                            scope.namespace(),
+                            known.len(),
+                            held_bytes >> 20
+                        );
+                        break 'parts;
+                    }
                     let row = v.value(i);
                     let f = row.as_primitive::<arrow_array::types::Float32Type>();
-                    known.insert(t.value(i).to_string(), f.values().to_vec());
+                    let text = t.value(i);
+                    held_bytes += text.len() + f.len() * 4;
+                    known.insert(text.to_string(), f.values().to_vec());
                 }
             }
         }

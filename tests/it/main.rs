@@ -7,6 +7,7 @@
 
 mod access_flow;
 mod cache_budget;
+mod index_known_cap;
 mod isolation;
 mod local_serve;
 mod merge_subjects;
