@@ -161,11 +161,15 @@ enum Cmd {
         #[arg(long)]
         workspaces: bool,
     },
-    /// Expire all but the last `keep` Iceberg snapshots of the system tables and a scope's tables (serve does it on a timer)
+    /// Expire all but the last `keep` Iceberg snapshots of the system tables and a scope's tables, and delete the
+    /// metadata only they named (every commit does this as it goes, and serve on a timer)
     Maintain {
         scope: String,
         #[arg(default_value_t = 10)]
         keep: usize,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
     },
     /// Rewrite the system ledger into one data file, keeping every row, under fresh table metadata (the old
     /// table's files and snapshots are purged), so a cold read of it reads a few files instead of one per
@@ -1024,6 +1028,13 @@ async fn runs(store: &Store, cmd: RunsCmd) -> Result<()> {
     Ok(())
 }
 
+async fn maintain(store: &Store, scope: &str, keep: usize) -> Result<()> {
+    for (table, before, after) in store.maintain(&Scope::parse(scope)?, keep).await? {
+        println!("{table}: {before} -> {after} snapshots");
+    }
+    Ok(())
+}
+
 async fn qa_log(store: &Store, scope: &str) -> Result<()> {
     for l in memstore::qa_log::list(store, &Scope::parse(scope)?, None).await? {
         println!("{}", serde_json::to_string(&l)?);
@@ -1384,6 +1395,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return qa_log(&store, scope).await;
+        }
+        Cmd::Maintain {
+            scope,
+            keep,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return maintain(&store, scope, *keep).await;
         }
         Cmd::Brief {
             scope,
@@ -1782,11 +1801,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             reads,
             gap_ms,
         } => bench(&store, &Scope::parse(&scope)?, reads, gap_ms).await?,
-        Cmd::Maintain { scope, keep } => {
-            for (table, before, after) in store.maintain(&Scope::parse(&scope)?, keep).await? {
-                println!("{table}: {before} -> {after} snapshots");
-            }
-        }
+        Cmd::Maintain { scope, keep, .. } => maintain(&store, &scope, keep).await?,
         Cmd::CompactLedger { .. } => compact_ledger(&store).await?,
         Cmd::Schema(SchemaCmd::Get { scope, branch, .. }) => {
             schema_get(&store, &scope, &branch).await?

@@ -3470,13 +3470,12 @@ impl Store {
             .await
     }
 
-    /// Table maintenance: expire all but the last `keep` Iceberg snapshots of the system tables (the
-    /// ledger, the directory and its snapshots, installations, key usage, the audit log) and the
-    /// scope's tables. Every commit adds a snapshot to the table metadata, which each later commit
-    /// reads and rewrites, so commits slow down as snapshots pile up, and past the catalog's limit on
-    /// metadata size (BigLake: "Table metadata is too large", a 429) every write fails. Pinned
-    /// sessions pin ledger commits, not Iceberg snapshots, so they are unaffected. Data files are
-    /// not deleted here. Returns (table, snapshots before, after) per table that exists.
+    /// Table maintenance: expire the Iceberg history of the system tables (the ledger, the directory and its
+    /// snapshots, installations, key usage, the audit log) and the scope's tables past the newest `keep`
+    /// snapshots and the grace of [`History`], and delete the manifest lists and metadata files only that history
+    /// named. Every commit does this too once a table has `keep` snapshots to expire (`append`); this catches a
+    /// table no one has written to since. Pinned sessions pin ledger commits, not Iceberg snapshots, so they are
+    /// unaffected. Returns (table, snapshots before, after) per table that exists.
     pub async fn maintain(
         &self,
         scope: &Scope,
@@ -3519,35 +3518,23 @@ impl Store {
             if !self.has_table(&ident).await? {
                 continue;
             }
-            let mut before = None;
-            for attempt in 0u32.. {
-                let table = self.table(tns, name).await?;
-                let n = table.metadata().snapshots().count();
-                before.get_or_insert(n);
-                if n <= if attempt == 0 { over.max(keep) } else { keep } {
-                    break;
-                }
-                let tx = Transaction::new(&table);
-                let result = tx
-                    .expire_snapshots()
-                    .expire_older_than_ms(chrono::Utc::now().timestamp_millis())
-                    .retain_last(keep)
-                    .apply(tx)?
-                    .commit(&*self.catalog())
-                    .await;
-                match result {
-                    Ok(_) => break,
-                    // A writer committed meanwhile: expire against the newer metadata.
-                    Err(e)
-                        if attempt < 20
-                            && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                                || e.retryable()) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            let after = self.table(tns, name).await?.metadata().snapshots().count();
+            let table = self.table(tns, name).await?;
+            let n = table.metadata().snapshots().count();
+            let history = History {
+                keep,
+                ..History::from_env()
+            };
+            let (before, after) = if n > over.max(keep) {
+                let fresh = self.catalog().load_table(&ident).await?;
+                expire_history(&*self.catalog(), &fresh, history).await?
+            } else {
+                // Trimmed already, but a local table may still hold what was there from before.
+                delete_retired().await;
+                sweep_local(&*self.catalog(), &table, history).await;
+                (n, n)
+            };
             self.invalidate(tns, name);
-            out.push((format!("{tns}.{name}"), before.unwrap_or(after), after));
+            out.push((format!("{tns}.{name}"), before, after));
         }
         Ok(out)
     }
@@ -6542,7 +6529,10 @@ pub async fn append(
             }
         };
         let e = match result {
-            Ok(_) => return Ok(()),
+            Ok(after) => {
+                trim_history(catalog, &table, &after).await;
+                return Ok(());
+            }
             Err(e) => anyhow::Error::from(e),
         };
         let conflict = is_commit_conflict(&e);
@@ -6590,6 +6580,324 @@ async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> 
         .try_collect()
         .await?;
     Ok(tasks.iter().any(|t| paths.contains(&t.data_file_path)))
+}
+
+/// How much of a table's Iceberg history is kept. Every commit adds a snapshot, and writes a new metadata file
+/// that lists every snapshot so far and a manifest list that names every manifest so far, so with nothing
+/// removed a table's metadata grows with the square of its commits: a replay's local ledger reached 2,500
+/// commits and 2.6 GB of metadata over 10 MB of manifests and 8 MB of rows, and past a catalog's limit on
+/// metadata size every write fails. What is kept: the newest `MEMSTORE_MAINTAIN_KEEP` snapshots (default 10;
+/// 0 keeps everything) and that many entries of the metadata log. The tables are append-only (no row deletes; a
+/// deletion rewrites the table and purges the old one), so the newest snapshot names every manifest and data file,
+/// and an expired snapshot leaves behind only its manifest list. That is deleted once the snapshot stopped being
+/// current `MEMSTORE_MAINTAIN_GRACE_SECS` ago (default 120, twice the longest a cached handle is used,
+/// `MEMSTORE_HARD_STALENESS_MS`): a handle loaded before then may still plan a scan from it.
+#[derive(Clone, Copy, Debug)]
+pub struct History {
+    pub keep: usize,
+    pub grace: Duration,
+}
+
+impl History {
+    pub fn from_env() -> Self {
+        static FROM_ENV: std::sync::LazyLock<History> = std::sync::LazyLock::new(|| History {
+            keep: std::env::var("MEMSTORE_MAINTAIN_KEEP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10),
+            grace: Duration::from_secs(
+                std::env::var("MEMSTORE_MAINTAIN_GRACE_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(120),
+            ),
+        });
+        *FROM_ENV
+    }
+
+    /// The snapshots of `table` past the newest `keep` on the current snapshot's line.
+    fn expirable(&self, table: &Table) -> Vec<i64> {
+        if self.keep == 0 {
+            return vec![];
+        }
+        line(table)
+            .iter()
+            .skip(self.keep)
+            .map(|s| s.snapshot_id())
+            .collect()
+    }
+}
+
+/// The current snapshot and its ancestors, newest first.
+fn line(table: &Table) -> Vec<iceberg::spec::SnapshotRef> {
+    let meta = table.metadata();
+    let mut line = vec![];
+    let mut at = meta.current_snapshot().cloned();
+    while let Some(s) = at {
+        at = s
+            .parent_snapshot_id()
+            .and_then(|p| meta.snapshot_by_id(p).cloned());
+        line.push(s);
+    }
+    line
+}
+
+/// Manifest lists of expired snapshots, each deleted once its grace is over (ms since the epoch): checked on every
+/// commit's trim. What a process leaves here when it exits stays (the next trim of a local store sweeps it).
+static RETIRED: std::sync::LazyLock<Mutex<Vec<(iceberg::io::FileIO, String, i64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Delete the retired manifest lists whose grace is over.
+async fn delete_retired() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let due: Vec<_> = {
+        let mut retired = RETIRED.lock().unwrap();
+        let (due, wait) = std::mem::take(&mut *retired)
+            .into_iter()
+            .partition(|(_, _, at)| *at <= now);
+        *retired = wait;
+        due
+    };
+    for (io, path, _) in due {
+        let _ = io.delete(&path).await;
+    }
+}
+
+/// After a commit: delete the metadata files that left the metadata log with it, and expire the table's history
+/// once there are [`History::keep`] snapshots to expire, so it's done once every so many commits, not on each.
+/// Best effort: what is left over is deleted by a later commit's round (or never: it is only space).
+async fn trim_history(catalog: &dyn Catalog, before: &Table, after: &Table) {
+    delete_retired().await;
+    forget_metadata(before, after).await;
+    let history = History::from_env();
+    if history.keep > 0
+        && history.expirable(after).len() >= history.keep
+        && let Err(e) = expire_history(catalog, after, history).await
+    {
+        eprintln!(
+            "memstore: expiring the history of {} failed (left for a later commit): {e:#}",
+            after.identifier()
+        );
+    }
+}
+
+/// The metadata files `before` names (its own and its log) that `after` no longer does, nor an older commit this
+/// process saw on the table (callers may append from a handle loaded long before, whose log is older than what the
+/// commit dropped). Only what is older than `after` is ever deleted: commits on one table may finish out of order,
+/// and a newer one's files are its own. Nothing reads them: a table is loaded from its current metadata file, and no
+/// read travels back in time.
+async fn forget_metadata(before: &Table, after: &Table) {
+    type Seen = HashMap<uuid::Uuid, (i64, HashSet<String>)>;
+    static SEEN: std::sync::LazyLock<Mutex<Seen>> = std::sync::LazyLock::new(Default::default);
+    let named = |t: &Table| -> HashSet<String> {
+        t.metadata()
+            .metadata_log()
+            .iter()
+            .map(|l| l.metadata_file.clone())
+            .chain(t.metadata_location().map(str::to_string))
+            .collect()
+    };
+    let kept = named(after);
+    let mut gone = named(before);
+    let at = after.metadata().last_updated_ms();
+    {
+        let mut seen = SEEN.lock().unwrap();
+        let entry = seen
+            .entry(after.metadata().uuid())
+            .or_insert((i64::MIN, HashSet::new()));
+        if entry.0 < at {
+            gone.extend(std::mem::replace(entry, (at, kept.clone())).1);
+        }
+    }
+    for path in gone.difference(&kept) {
+        // Gone already (another writer's commit dropped it first) is fine.
+        let _ = after.file_io().delete(path).await;
+    }
+}
+
+/// Expire the snapshots of `table` past what `history` keeps, then delete their manifest lists and the
+/// metadata files that left the log. Returns the snapshots before and after.
+pub async fn expire_history(
+    catalog: &dyn Catalog,
+    table: &Table,
+    history: History,
+) -> Result<(usize, usize)> {
+    let before = table.metadata().snapshots().count();
+    let mut table = table.clone();
+    if history.keep == 0 {
+        return Ok((before, before));
+    }
+    // The metadata log is kept as long as the snapshots: what leaves it is deleted on every commit. Best
+    // effort, in a commit of its own, so a catalog that refuses the property still expires.
+    let key = TableProperties::PROPERTY_METADATA_PREVIOUS_VERSIONS_MAX;
+    let want = history.keep.to_string();
+    if table.metadata().properties().get(key) != Some(&want) {
+        let tx = Transaction::new(&table);
+        match tx
+            .update_table_properties()
+            .set(key.into(), want)
+            .apply(tx)
+            .map(|tx| tx.commit(catalog))
+        {
+            Ok(commit) => match commit.await {
+                Ok(after) => {
+                    forget_metadata(&table, &after).await;
+                    table = after;
+                }
+                Err(e) => eprintln!(
+                    "memstore: setting {key} on {} failed: {e}",
+                    table.identifier()
+                ),
+            },
+            Err(e) => eprintln!(
+                "memstore: setting {key} on {} failed: {e}",
+                table.identifier()
+            ),
+        }
+    }
+    for attempt in 0u32.. {
+        let ids = history.expirable(&table);
+        if ids.is_empty() {
+            break;
+        }
+        let tx = Transaction::new(&table);
+        let result = tx
+            .expire_snapshots()
+            .expire_snapshot_ids(ids.iter().copied())
+            // By id alone: no age cutoff of its own.
+            .expire_older_than_ms(0)
+            .retain_last(history.keep.max(1))
+            .apply(tx)?
+            .commit(catalog)
+            .await;
+        match result {
+            Ok(after) => {
+                let left: HashSet<i64> = after
+                    .metadata()
+                    .snapshots()
+                    .map(|s| s.snapshot_id())
+                    .collect();
+                // When each stopped being current: when the snapshot after it on the line was made.
+                let line = line(&table);
+                let until: HashMap<i64, i64> = line
+                    .windows(2)
+                    .map(|w| (w[1].snapshot_id(), w[0].timestamp_ms()))
+                    .collect();
+                let now = chrono::Utc::now().timestamp_millis();
+                RETIRED.lock().unwrap().extend(
+                    ids.iter()
+                        .filter(|id| !left.contains(id))
+                        .filter_map(|id| table.metadata().snapshot_by_id(*id))
+                        .map(|s| {
+                            let until = until.get(&s.snapshot_id()).copied().unwrap_or(now);
+                            (
+                                after.file_io().clone(),
+                                s.manifest_list().to_string(),
+                                until + history.grace.as_millis() as i64,
+                            )
+                        }),
+                );
+                forget_metadata(&table, &after).await;
+                table = after;
+                break;
+            }
+            // A writer committed meanwhile: expire against the newer metadata.
+            Err(e)
+                if attempt < 20
+                    && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                        || e.retryable()) =>
+            {
+                table = catalog.load_table(table.identifier()).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    delete_retired().await;
+    sweep_local(catalog, &table, history).await;
+    Ok((before, table.metadata().snapshots().count()))
+}
+
+/// A table on the local filesystem may hold metadata from before its history was trimmed (every metadata file
+/// and manifest list since it was created): delete the metadata files numbered below the oldest one its log
+/// names, and the manifest lists no snapshot names, unless they wait out their grace in [`RETIRED`]; either only
+/// once older than the grace (a newer one may be a commit in flight). An object store has no listing here, so
+/// its leftovers stay. Never while the table is rewritten
+/// ([`Store::rewrite_table`]): the old table, renamed aside, keeps its files in the same directory until it is
+/// purged.
+async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) {
+    let meta = table.metadata();
+    let Some(dir) = meta.location().strip_prefix("file://") else {
+        return;
+    };
+    let ident = table.identifier();
+    let aside = format!("{}{}", ident.name(), offboard::OLD_TAG);
+    if meta.properties().contains_key(offboard::REWRITE_PROP)
+        || !catalog
+            .list_tables(ident.namespace())
+            .await
+            .is_ok_and(|ts| ts.iter().all(|t| !t.name().starts_with(&aside)))
+    {
+        return;
+    }
+    let dir = std::path::PathBuf::from(dir).join("metadata");
+    let version = |path: &str| -> Option<u64> {
+        let name = path.rsplit('/').next()?;
+        name.strip_suffix(".metadata.json")?
+            .split('-')
+            .next()?
+            .parse()
+            .ok()
+    };
+    let Some(oldest) = meta
+        .metadata_log()
+        .iter()
+        .map(|l| l.metadata_file.as_str())
+        .chain(table.metadata_location())
+        .filter_map(version)
+        .min()
+    else {
+        return;
+    };
+    let file = |p: &str| p.rsplit('/').next().map(str::to_string);
+    let mut lists: HashSet<String> = meta
+        .snapshots()
+        .filter_map(|s| file(s.manifest_list()))
+        .collect();
+    lists.extend(
+        RETIRED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, p, _)| file(p)),
+    );
+    let grace = history.grace;
+    let swept = tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // A file younger than the grace may be another table's: a rewrite renames this one aside and
+            // creates its successor, numbered from 0, in this directory, after the check above.
+            let old = || {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > grace))
+            };
+            let stale = if name.ends_with(".metadata.json") {
+                version(&name).is_some_and(|v| v < oldest) && old()
+            } else if name.starts_with("snap-") && name.ends_with(".avro") {
+                !lists.contains(&name) && old()
+            } else {
+                false
+            };
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+    let _ = swept.await;
 }
 
 /// How long a reader or writer waits for a table a rewrite (`offboard`) has renamed aside or not yet filled.
