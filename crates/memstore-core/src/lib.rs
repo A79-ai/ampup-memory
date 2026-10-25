@@ -2168,6 +2168,19 @@ impl Store {
             return Err(e).with_context(|| format!("create namespace {ns}"));
         }
         let ident = TableIdent::new(ns_ident.clone(), name.into());
+        // A table renamed aside by a rewrite (`offboard`) is missing for a moment: wait for the rewritten
+        // one rather than make an empty table in its place.
+        let waited = Instant::now();
+        while !self.catalog().table_exists(&ident).await?
+            && is_aside(&*self.catalog(), &ns_ident, name).await
+        {
+            anyhow::ensure!(
+                waited.elapsed() < REWRITE_WAIT,
+                "{ns}.{name} has been renamed aside by a rewrite for {}s",
+                REWRITE_WAIT.as_secs()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         if !self.catalog().table_exists(&ident).await? {
             let creation = TableCreation::builder()
                 .name(name.into())
@@ -2790,7 +2803,10 @@ impl Store {
                     self.invalidate(SYSTEM_NS, LEDGER);
                     return Ok(());
                 }
-                Err(e) if is_commit_conflict(&e) && attempt < 200 => {
+                // A lost race, or the ledger renamed aside by a rewrite under this commit.
+                Err(e)
+                    if attempt < 200 && (is_commit_conflict(&e) || self.ledger_aside().await) =>
+                {
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 50) as u64
                             * (attempt.min(8) as u64 + 1);
@@ -3194,7 +3210,10 @@ impl Store {
                     self.invalidate(SYSTEM_NS, LEDGER);
                     return Ok(());
                 }
-                Err(e) if is_commit_conflict(&e) && attempt < 200 => {
+                // A lost race, or the ledger renamed aside by a rewrite under this commit.
+                Err(e)
+                    if attempt < 200 && (is_commit_conflict(&e) || self.ledger_aside().await) =>
+                {
                     // Jittered backoff so racing writers spread out.
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 50) as u64
@@ -3212,17 +3231,10 @@ impl Store {
     async fn ledger_now(&self) -> Result<Snapshot> {
         // After any load of the ledger under way (a reader's, or a refresh's): that one read the whole table
         // when cold, and this one then reads only what was appended since. A cold ledger takes minutes to read.
+        // `refresh` waits out a rewrite of the ledger.
         let loading = self.cache.loading(&format!("{SYSTEM_NS}.{LEDGER}"));
         let _turn = loading.lock().await;
-        for attempt in 0u32.. {
-            match refresh(&*self.catalog(), &self.cache, SYSTEM_NS, LEDGER).await {
-                Err(_) if attempt < 100 && self.ledger_aside().await => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                r => return r,
-            }
-        }
-        unreachable!()
+        refresh(&*self.catalog(), &self.cache, SYSTEM_NS, LEDGER).await
     }
 
     /// Whether the catalog has a ledger (a fresh one has none until its first scope), or one being rewritten.
@@ -3238,11 +3250,7 @@ impl Store {
         if self.has_table(&ident).await.unwrap_or(true) {
             return false;
         }
-        let aside = format!("{LEDGER}__old_");
-        self.catalog()
-            .list_tables(&ns)
-            .await
-            .is_ok_and(|ts| ts.iter().any(|t| t.name().starts_with(&aside)))
+        is_aside(&*self.catalog(), &ns, LEDGER).await
     }
 
     /// Microseconds since the epoch, shifted by this store's test clock offset.
@@ -6460,9 +6468,49 @@ async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> 
     Ok(tasks.iter().any(|t| paths.contains(&t.data_file_path)))
 }
 
-/// Reload a table's metadata and read only the data files not already cached.
+/// How long a reader or writer waits for a table a rewrite (`offboard`) has renamed aside or not yet filled.
+const REWRITE_WAIT: Duration = Duration::from_secs(300);
+
+/// Whether a table of `ns` is renamed aside as `<name>__old_<id>` by a rewrite under way (or stopped).
+async fn is_aside(catalog: &dyn Catalog, ns: &NamespaceIdent, name: &str) -> bool {
+    let aside = format!("{name}{}", offboard::OLD_TAG);
+    catalog
+        .list_tables(ns)
+        .await
+        .is_ok_and(|ts| ts.iter().any(|t| t.name().starts_with(&aside)))
+}
+
+/// The ledger is being rewritten (compacted, or an org's rows removed): the table holds only part of its rows.
+#[derive(Debug)]
+struct Rewriting;
+
+impl std::fmt::Display for Rewriting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the ledger is being rewritten")
+    }
+}
+
+impl std::error::Error for Rewriting {}
+
+/// Reload a table's metadata and read only the data files not already cached. The ledger is never read while a
+/// rewrite has it aside or half filled: a commit would take its parents from part of it, and a reader would
+/// miss commits. That waits up to [`REWRITE_WAIT`].
 async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> Result<Snapshot> {
-    with_retries(|| refresh_once(catalog, cache, ns, name)).await
+    let waited = Instant::now();
+    loop {
+        match with_retries(|| refresh_once(catalog, cache, ns, name)).await {
+            Err(e)
+                if ns == SYSTEM_NS
+                    && name == LEDGER
+                    && waited.elapsed() < REWRITE_WAIT
+                    && (e.is::<Rewriting>()
+                        || is_aside(catalog, &NamespaceIdent::new(ns.into()), name).await) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            r => return r,
+        }
+    }
 }
 
 async fn refresh_once(
@@ -6479,6 +6527,15 @@ async fn refresh_once(
         .load_table(&ident)
         .await
         .with_context(|| format!("load table {key}"))?;
+    if ns == SYSTEM_NS
+        && name == LEDGER
+        && table
+            .metadata()
+            .properties()
+            .contains_key(offboard::REWRITE_PROP)
+    {
+        return Err(Rewriting.into());
+    }
     let snapshot_id = table.metadata().current_snapshot().map(|s| s.snapshot_id());
     let schema_id = table.metadata().current_schema_id();
     // Cached batches are only reusable under the schema they were decoded with.
@@ -6489,7 +6546,7 @@ async fn refresh_once(
         }
         _ => {
             let appended = match &reusable {
-                Some(p) => read_appended(&table, p).await?,
+                Some(p) => read_appended(&table, p.snapshot_id, &p.files, &p.planned).await?,
                 None => None,
             };
             let (files, planned) = match appended {
@@ -6788,15 +6845,15 @@ async fn manifest_list(
 /// it is read here; a purge or a rewrite replaces files, so it is never read here.
 async fn read_appended(
     table: &Table,
-    prev: &CacheEntry,
+    since: Option<i64>,
+    prev_files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    prev_planned: &Planned,
 ) -> Result<Option<(HashMap<String, Arc<Vec<RecordBatch>>>, Planned)>> {
     use iceberg::spec::{DataContentType, ManifestContentType, ManifestStatus, Operation};
     let meta = table.metadata();
-    let (Some(current), Some(since), Some(template)) = (
-        meta.current_snapshot(),
-        prev.snapshot_id,
-        &prev.planned.template,
-    ) else {
+    let (Some(current), Some(since), Some(template)) =
+        (meta.current_snapshot(), since, &prev_planned.template)
+    else {
         return Ok(None);
     };
     // Back from the current snapshot to the cached one, every step an append under the template's schema: a
@@ -6823,7 +6880,7 @@ async fn read_appended(
         .map(|m| m.manifest_path.clone())
         .collect();
     // A manifest the cached snapshot named is gone: manifests were rewritten.
-    if !prev.planned.manifests.is_subset(&manifests) {
+    if !prev_planned.manifests.is_subset(&manifests) {
         return Ok(None);
     }
     let mut tasks = vec![];
@@ -6831,7 +6888,7 @@ async fn read_appended(
         if m.content != ManifestContentType::Data {
             return Ok(None);
         }
-        if prev.planned.manifests.contains(&m.manifest_path) {
+        if prev_planned.manifests.contains(&m.manifest_path) {
             continue;
         }
         let manifest = m.load_manifest(table.file_io()).await?;
@@ -6853,7 +6910,7 @@ async fn read_appended(
             });
         }
     }
-    let mut keys: HashSet<String> = prev.files.keys().cloned().collect();
+    let mut keys: HashSet<String> = prev_files.keys().cloned().collect();
     keys.extend(tasks.iter().map(file_key));
     // MEMSTORE_CHECK_PLAN (set in CI's test run): every incremental read is checked against a full plan, its
     // files and how each new one is read. A divergence aborts the process: a refresh in the background only
@@ -6887,12 +6944,26 @@ async fn read_appended(
         manifests: Arc::new(manifests),
         template: Some(template.clone()),
     };
-    let mut files = read_tasks(table, tasks, prev.files.clone()).await?;
+    let mut files = read_tasks(table, tasks, prev_files.clone()).await?;
     // Every file the cached snapshot had is still there (nothing was removed).
-    for (k, b) in &prev.files {
+    for (k, b) in prev_files {
         files.entry(k.clone()).or_insert_with(|| b.clone());
     }
     Ok(Some((files, planned)))
+}
+
+/// `table`'s files now, given a read of the same table at its snapshot `since` ([`read_planned`]'s answer): only
+/// the manifests appended after it are read when nothing but appends came after, else a full plan.
+async fn read_since(
+    table: &Table,
+    since: Option<i64>,
+    files: HashMap<String, Arc<Vec<RecordBatch>>>,
+    planned: Planned,
+) -> Result<(HashMap<String, Arc<Vec<RecordBatch>>>, Planned)> {
+    match read_appended(table, since, &files, &planned).await? {
+        Some(read) => Ok(read),
+        None => read_planned(table, files).await,
+    }
 }
 
 /// Decoded batches per task's file, reusing `cached` for files already read.
