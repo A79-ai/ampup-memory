@@ -167,6 +167,16 @@ enum Cmd {
         #[arg(default_value_t = 10)]
         keep: usize,
     },
+    /// Rewrite the system ledger into one data file, keeping every row, under fresh table metadata (the old
+    /// table's files and snapshots are purged), so a cold read of it reads a few files instead of one per
+    /// commit. Servers keep running: their commits wait while the tables are swapped. Prints the rows and a
+    /// checksum before and after, and puts the old table back if they differ. Run again after an interrupted
+    /// run: it finishes or undoes that one first
+    CompactLedger {
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Register memstore's hooks and MCP server in a coding agent: `memstore hooks install --harness codex`
     /// (codex, gemini, cursor or copilot; Claude Code installs its plugin). `uninstall` takes them out
     Hooks {
@@ -1029,6 +1039,26 @@ fn extract_price() -> Result<Option<(f64, f64)>> {
     }
 }
 
+/// `memstore compact-ledger`: the rows and their checksum before and after.
+async fn compact_ledger(store: &Store) -> Result<()> {
+    let started = std::time::Instant::now();
+    let Some(c) = store.compact_ledger().await? else {
+        println!("no ledger to compact");
+        return Ok(());
+    };
+    println!(
+        "before: {} in {} data files, {} snapshots",
+        c.before, c.files_before, c.snapshots_before
+    );
+    println!("committed meanwhile: {}", c.late);
+    println!("after:  {} in {} data files", c.after, c.files_after);
+    println!(
+        "compacted memory_system.ledger in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 /// `memstore retract-facts`: as the catalog's owner.
 async fn retract_facts(
     store: &Store,
@@ -1646,6 +1676,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return retract_facts(&store, scope, fact.as_deref(), extractor.as_deref()).await;
         }
+        Cmd::CompactLedger { local: Some(dir) } => {
+            return compact_ledger(&Store::new(memstore::platform::local_dir(dir).await?)).await;
+        }
         Cmd::MergeSubjects {
             scope,
             from,
@@ -1749,6 +1782,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 println!("{table}: {before} -> {after} snapshots");
             }
         }
+        Cmd::CompactLedger { .. } => compact_ledger(&store).await?,
         Cmd::Schema(SchemaCmd::Get { scope, branch, .. }) => {
             schema_get(&store, &scope, &branch).await?
         }

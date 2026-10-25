@@ -710,8 +710,13 @@ impl Catalog for LocalDirCatalog {
         self.forget_table(ident)
     }
     async fn purge_table(&self, ident: &iceberg::TableIdent) -> iceberg::Result<()> {
-        self.inner.purge_table(ident).await?;
-        self.forget_table(ident)
+        let purged = self.inner.purge_table(ident).await;
+        // The in-memory catalog drops the table before deleting its files: a purge that fails partway has still
+        // dropped it, and it must not come back when this directory is opened again.
+        if purged.is_ok() || !self.inner.table_exists(ident).await? {
+            self.forget_table(ident)?;
+        }
+        purged
     }
     async fn table_exists(&self, ident: &iceberg::TableIdent) -> iceberg::Result<bool> {
         self.inner.table_exists(ident).await
