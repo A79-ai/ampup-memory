@@ -421,7 +421,11 @@ pub async fn for_session(
         );
         for i in 0..ids.len() {
             let (id, source) = (&ids[i], &sources[i]);
+            // What the share pass wrote: under its own author, which no caller is ([`SHARER`]), for everyone.
             let to = if *source == shared_source {
+                if vis.acls.get(id).map(Vec::as_slice) != Some(&["*".to_string()][..]) {
+                    continue;
+                }
                 &mut team
             } else if source
                 .strip_prefix(&own)
