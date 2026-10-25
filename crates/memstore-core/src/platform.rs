@@ -38,10 +38,11 @@ fn secret(var: &str) -> Option<String> {
 
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     if env("MEMSTORE_PLATFORM")? == "local" {
-        return open_from_env().await;
+        return Ok(open_from_env().await?.0);
     }
+    let (c, lasts) = open_from_env().await?;
     Ok(Arc::new(Fresh {
-        held: tokio::sync::Mutex::new((open_from_env().await?, std::time::Instant::now())),
+        held: tokio::sync::Mutex::new((c, reopen_at(lasts))),
     }))
 }
 
@@ -49,25 +50,51 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
 /// token, vended storage credentials, a gcloud token) last about an hour.
 const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 
-/// The environment's catalog, opened again once [`FRESH_FOR`] has passed, so a command that runs longer than
-/// its tokens last still commits (a run on OpenRouter's Batch API waits for its batch, often over an hour).
-/// `serve` replaces its whole store on a timer as well.
+/// How long before its token runs out a catalog is opened again, when the token says how long it lasts: past the
+/// minute a cached table handle may still be used after it (`MEMSTORE_HARD_STALENESS_MS`).
+const BEFORE_EXPIRY: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// When a catalog opened now is opened again: after [`fresh_for`], or two minutes before its token runs out when the
+/// token says how long it has left. A metadata server hands out its cached token with whatever life it has left
+/// (minutes, at times), so an hour can't be assumed from the moment of opening.
+fn reopen_at(lasts: Option<std::time::Duration>) -> std::time::Instant {
+    std::time::Instant::now() + reopen_after(fresh_for(), lasts)
+}
+
+fn reopen_after(
+    fresh: std::time::Duration,
+    lasts: Option<std::time::Duration>,
+) -> std::time::Duration {
+    match lasts {
+        Some(t) => fresh.min(t.saturating_sub(BEFORE_EXPIRY)),
+        None => fresh,
+    }
+}
+
+/// The environment's catalog, opened again before its token runs out ([`reopen_at`]), so a command that runs
+/// longer than its tokens last still commits (a run on OpenRouter's Batch API waits for its batch, often over an
+/// hour). `serve` replaces its whole store on a timer as well.
 #[derive(Debug)]
 struct Fresh {
+    /// The catalog, and when it is opened again.
     held: tokio::sync::Mutex<(Arc<dyn Catalog>, std::time::Instant)>,
 }
 
 impl Fresh {
     async fn get(&self) -> iceberg::Result<Arc<dyn Catalog>> {
         let mut held = self.held.lock().await;
-        if held.1.elapsed() >= fresh_for() {
-            let c = open_from_env().await.map_err(|e| {
+        if std::time::Instant::now() >= held.1 {
+            let (c, lasts) = open_from_env().await.map_err(|e| {
                 iceberg::Error::new(
                     iceberg::ErrorKind::Unexpected,
                     format!("opening the catalog again for fresh credentials: {e:#}"),
                 )
             })?;
-            *held = (c, std::time::Instant::now());
+            eprintln!(
+                "memstore: catalog opened again for fresh credentials (its token has {}s left)",
+                lasts.map_or("unknown".into(), |t| t.as_secs().to_string())
+            );
+            *held = (c, reopen_at(lasts));
         }
         Ok(held.0.clone())
     }
@@ -168,8 +195,8 @@ impl Catalog for Fresh {
     }
 }
 
-/// The catalog `MEMSTORE_PLATFORM` names, opened now.
-async fn open_from_env() -> Result<Arc<dyn Catalog>> {
+/// The catalog `MEMSTORE_PLATFORM` names, opened now, and how long its token lasts when the token says.
+async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration>)> {
     let platform = env("MEMSTORE_PLATFORM")?;
     if platform == "local" {
         // The local catalog lives in this process's memory: a new one would know none of the tables
@@ -180,14 +207,19 @@ async fn open_from_env() -> Result<Arc<dyn Catalog>> {
         let mut held = LOCAL.lock().await;
         let held = held.get_or_insert_with(HashMap::new);
         if let Some(c) = held.get(&warehouse) {
-            return Ok(c.clone());
+            return Ok((c.clone(), None));
         }
         let c = local(&warehouse).await?;
         held.insert(warehouse, c.clone());
-        return Ok(c);
+        return Ok((c, None));
     }
+    let mut lasts = None;
     let props = match platform.as_str() {
-        "gcp" => gcp_props(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?)?,
+        "gcp" => {
+            let (token, ttl) = gcp_token_lasting()?;
+            lasts = ttl;
+            gcp_props_with(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?, token)
+        }
         // A service user's PAT wins (Native Apps: Horizon REST doesn't accept the app's own identity).
         "snowflake" if snowflake_pat().is_some() => {
             let mut props = snowflake_props(
@@ -254,7 +286,7 @@ async fn open_from_env() -> Result<Arc<dyn Catalog>> {
         }
         other => bail!("unknown MEMSTORE_PLATFORM {other}"),
     };
-    rest(&platform, props).await
+    Ok((rest(&platform, props).await?, lasts))
 }
 
 /// An Iceberg REST catalog from its props (`uri`, `warehouse`, auth, and storage props such as
@@ -396,8 +428,11 @@ impl FileWrite for BoundedWrite {
 
 /// GCP: BigLake metastore Iceberg REST catalog over a Cloud Storage bucket (end-user credentials).
 pub fn gcp_props(project: &str, bucket: &str) -> Result<HashMap<String, String>> {
-    let token = gcp_token()?;
-    Ok(HashMap::from([
+    Ok(gcp_props_with(project, bucket, gcp_token()?))
+}
+
+fn gcp_props_with(project: &str, bucket: &str, token: String) -> HashMap<String, String> {
+    HashMap::from([
         (
             "uri".into(),
             "https://biglake.googleapis.com/iceberg/v1/restcatalog".into(),
@@ -406,7 +441,7 @@ pub fn gcp_props(project: &str, bucket: &str) -> Result<HashMap<String, String>>
         ("token".into(), token.clone()),
         ("header.x-goog-user-project".into(), project.into()),
         (iceberg::io::GCS_TOKEN.into(), token),
-    ]))
+    ])
 }
 
 /// Snowflake: Horizon Catalog Iceberg REST endpoint. The PAT is exchanged for a session token
@@ -751,11 +786,15 @@ pub fn google_token() -> Result<String> {
     gcp_token()
 }
 
-// ponytail: shells out to gcloud and never refreshes (1h token). Swap for workload identity
-// via the metadata server when the engine runs on GKE/Cloud Run.
 fn gcp_token() -> Result<String> {
+    Ok(gcp_token_lasting()?.0)
+}
+
+/// A Google access token, and how long it has left when its source says (the metadata server does; gcloud and
+/// `GCP_ACCESS_TOKEN` don't, and the caller assumes an hour from now).
+fn gcp_token_lasting() -> Result<(String, Option<std::time::Duration>)> {
     if let Ok(t) = std::env::var("GCP_ACCESS_TOKEN") {
-        return Ok(t);
+        return Ok((t, None));
     }
     // Cloud Run services and jobs, and GKE pods (workload identity), have no gcloud: the service account's token
     // from the metadata server.
@@ -763,7 +802,7 @@ fn gcp_token() -> Result<String> {
         .iter()
         .any(|k| std::env::var(k).is_ok())
     {
-        return metadata_token();
+        return metadata_token_lasting();
     }
     let out = std::process::Command::new("gcloud")
         .args(["auth", "application-default", "print-access-token"])
@@ -774,7 +813,7 @@ fn gcp_token() -> Result<String> {
         "gcloud: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    Ok((String::from_utf8(out.stdout)?.trim().to_string(), None))
 }
 
 fn metadata(path: &str) -> Result<String> {
@@ -794,13 +833,23 @@ fn metadata(path: &str) -> Result<String> {
 }
 
 fn metadata_token() -> Result<String> {
+    Ok(metadata_token_lasting()?.0)
+}
+
+/// The service account's token from the metadata server, and the life it has left (`expires_in`): the server hands
+/// out its cached token, so that can be minutes.
+fn metadata_token_lasting() -> Result<(String, Option<std::time::Duration>)> {
     let v: serde_json::Value =
         serde_json::from_str(&metadata("instance/service-accounts/default/token")?)
             .context("metadata token response")?;
-    v["access_token"]
+    let token = v["access_token"]
         .as_str()
         .map(String::from)
-        .context("no access_token from the metadata server")
+        .context("no access_token from the metadata server")?;
+    Ok((
+        token,
+        v["expires_in"].as_u64().map(std::time::Duration::from_secs),
+    ))
 }
 
 /// Whether this Cloud Run service still makes Cloud Run IAM verify every caller's token (no `allUsers` invoker,
@@ -1119,6 +1168,29 @@ fn env(k: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_catalog_is_opened_again_before_its_token_runs_out() {
+        use std::time::Duration;
+        let fresh = Duration::from_secs(45 * 60);
+        // Unknown lifetime: the fixed window.
+        assert_eq!(super::reopen_after(fresh, None), fresh);
+        // A fresh hour-long token: the fixed window still comes first.
+        assert_eq!(
+            super::reopen_after(fresh, Some(Duration::from_secs(3600))),
+            fresh
+        );
+        // A cached token with 11 minutes left: two minutes before it runs out.
+        assert_eq!(
+            super::reopen_after(fresh, Some(Duration::from_secs(11 * 60))),
+            Duration::from_secs(9 * 60)
+        );
+        // Under two minutes left: opened again on the next call.
+        assert_eq!(
+            super::reopen_after(fresh, Some(Duration::from_secs(90))),
+            Duration::ZERO
+        );
+    }
+
     use super::google_caller;
 
     fn stripped(claims: serde_json::Value) -> String {
