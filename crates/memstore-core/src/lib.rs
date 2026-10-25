@@ -605,7 +605,7 @@ struct CacheEntry {
 #[derive(Clone, Default)]
 struct Planned {
     manifests: Arc<HashSet<String>>,
-    template: Option<FileScanTask>,
+    pub(crate) template: Option<FileScanTask>,
 }
 
 #[derive(Default)]
@@ -6552,58 +6552,24 @@ pub async fn append(
         }
         false => table,
     };
-    let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
-    let rows = columns.first().map_or(0, |(_, c)| c.len());
-    let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();
-    let ordered = arrow_schema
-        .fields()
-        .iter()
-        .map(|field| match named.remove(field.name().as_str()) {
-            Some(c) => Ok(c),
-            None if field.is_nullable() => Ok(arrow_array::new_null_array(field.data_type(), rows)),
-            None => anyhow::bail!(
-                "no value for required column {} of {}",
-                field.name(),
-                table.identifier()
-            ),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if let Some((name, _)) = named.iter().find(|(_, c)| c.null_count() < c.len()) {
-        anyhow::bail!(
-            "{} has no column {name}; run ensure_scope to evolve it",
-            table.identifier()
-        );
-    }
-    let batch = RecordBatch::try_new(arrow_schema, ordered)?;
-    // A failed write leaves at most an unreferenced file; write a fresh one.
-    let files = with_retries(|| async {
-        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-            ParquetWriterBuilder::new(
-                Default::default(),
-                table.metadata().current_schema().clone(),
-            ),
-            table.file_io().clone(),
-            DefaultLocationGenerator::new(table.metadata())?,
-            DefaultFileNameGenerator::new(
-                uuid::Uuid::new_v4().to_string(),
-                None,
-                DataFileFormat::Parquet,
-            ),
-        );
-        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-        writer.write(batch.clone()).await?;
-        Ok(writer.close().await?)
-    })
-    .await?;
-    let ours: HashSet<String> = files.iter().map(|f| f.file_path().to_string()).collect();
+    let files = write_data_files(table, columns, None).await?;
+    // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
+    // the table still has (not only the current one: a rewrite may have replaced it since).
+    let append_id = uuid::Uuid::new_v4().to_string();
     let mut table = table.clone();
     for attempt in 0u32.. {
+        // A manifest path of this try's own: refused for sure, it is deleted (its column bounds hold our values).
+        let commit_uuid = uuid::Uuid::now_v7();
         let tx = Transaction::new(&table);
-        // No duplicate scan: it reads every manifest of the table on every append, and our files are fresh
-        // UUIDs; a commit whose answer was lost is resolved below (`contains_files`).
+        // No duplicate scan: it reads every manifest of the table on every append, and our files are fresh UUIDs.
         let tx = tx
             .fast_append()
             .with_check_duplicate(false)
+            .set_commit_uuid(commit_uuid)
+            .set_snapshot_properties(HashMap::from([(
+                APPEND_ID_PROP.to_string(),
+                append_id.clone(),
+            )]))
             .add_data_files(files.clone())
             .apply(tx)?;
         let result = match on_conflict {
@@ -6633,12 +6599,40 @@ pub async fn append(
         tokio::time::sleep(Duration::from_millis(ms)).await;
         let fresh =
             with_retries(|| async { Ok(catalog.load_table(table.identifier()).await?) }).await?;
-        if !conflict && contains_files(&fresh, &ours).await? {
+        if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(());
         }
+        // Refused for sure (a 409 with no retry inside the transaction: the table turns them off), so nothing of
+        // this try is referenced: its manifest goes.
+        let refused = e.chain().any(|c| {
+            c.downcast_ref::<iceberg::Error>()
+                .is_some_and(|ie| ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts)
+        }) && table
+            .metadata()
+            .properties()
+            .get(TableProperties::PROPERTY_COMMIT_NUM_RETRIES)
+            .is_some_and(|n| n == "0");
+        if refused {
+            let _ = table
+                .file_io()
+                .delete(format!(
+                    "{}/metadata/{commit_uuid}-m0.avro",
+                    table.metadata().location().trim_end_matches('/')
+                ))
+                .await;
+        }
         match (conflict, on_conflict) {
-            // The ledger's compare-and-set lost a race: the caller recomputes parents.
-            (true, OnConflict::Fail) => return Err(e),
+            // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files. These
+            // go when no try of this append can still land (the first, refused for sure): a forget or an org
+            // delete can't reach a file no snapshot references.
+            (true, OnConflict::Fail) => {
+                if attempt == 0 && refused {
+                    for f in &files {
+                        let _ = table.file_io().delete(f.file_path()).await;
+                    }
+                }
+                return Err(e);
+            }
             // Data appends commute: re-commit the same files onto the newer snapshot.
             (_, OnConflict::Recommit) => table = fresh,
             // Not committed, and no one else moved the ledger: retry against our snapshot.
@@ -6648,26 +6642,98 @@ pub async fn append(
     unreachable!()
 }
 
-/// The catalog could not tell whether a commit was applied.
-fn commit_state_unknown(e: &anyhow::Error) -> bool {
-    let text = format!("{e:#}");
-    text.contains("commit state is unknown") || text.contains("CommitStateUnknown")
+/// Where new data files go: the table's data location, or a directory of their own (a rewrite's).
+#[derive(Clone)]
+enum DataDir {
+    Default(DefaultLocationGenerator),
+    Under(String),
 }
 
-/// Whether the table's current snapshot already references any of these data files.
-async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> {
-    if table.metadata().current_snapshot().is_none() {
-        return Ok(false);
+impl iceberg::writer::file_writer::location_generator::LocationGenerator for DataDir {
+    fn generate_location(
+        &self,
+        partition_key: Option<&iceberg::spec::PartitionKey>,
+        file_name: &str,
+    ) -> String {
+        match self {
+            DataDir::Default(g) => g.generate_location(partition_key, file_name),
+            DataDir::Under(d) => format!("{d}/{file_name}"),
+        }
     }
-    let tasks: Vec<FileScanTask> = table
-        .scan()
-        .select_all()
-        .build()?
-        .plan_files()
-        .await?
-        .try_collect()
-        .await?;
-    Ok(tasks.iter().any(|t| paths.contains(&t.data_file_path)))
+}
+
+/// The snapshot summary property naming the append that made it ([`append`]).
+const APPEND_ID_PROP: &str = "memstore.append-id";
+
+/// Whether a snapshot `table` still has carries `key` = `id` in its summary.
+pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {
+    table.metadata().snapshots().any(|s| {
+        s.summary()
+            .additional_properties
+            .get(key)
+            .is_some_and(|v| v == id)
+    })
+}
+
+/// Write `columns` as new data files of `table` (matched to its current schema by name, as [`append`]
+/// takes them), without committing them.
+pub(crate) async fn write_data_files(
+    table: &Table,
+    columns: Vec<(&str, ArrayRef)>,
+    dir: Option<&str>,
+) -> Result<Vec<iceberg::spec::DataFile>> {
+    let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+    let rows = columns.first().map_or(0, |(_, c)| c.len());
+    let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();
+    let ordered = arrow_schema
+        .fields()
+        .iter()
+        .map(|field| match named.remove(field.name().as_str()) {
+            Some(c) => Ok(c),
+            None if field.is_nullable() => Ok(arrow_array::new_null_array(field.data_type(), rows)),
+            None => anyhow::bail!(
+                "no value for required column {} of {}",
+                field.name(),
+                table.identifier()
+            ),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some((name, _)) = named.iter().find(|(_, c)| c.null_count() < c.len()) {
+        anyhow::bail!(
+            "{} has no column {name}; run ensure_scope to evolve it",
+            table.identifier()
+        );
+    }
+    let batch = RecordBatch::try_new(arrow_schema, ordered)?;
+    // A failed write leaves at most an unreferenced file; write a fresh one.
+    with_retries(|| async {
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(
+                Default::default(),
+                table.metadata().current_schema().clone(),
+            ),
+            table.file_io().clone(),
+            match dir {
+                Some(d) => DataDir::Under(d.trim_end_matches('/').to_string()),
+                None => DataDir::Default(DefaultLocationGenerator::new(table.metadata())?),
+            },
+            DefaultFileNameGenerator::new(
+                uuid::Uuid::new_v4().to_string(),
+                None,
+                DataFileFormat::Parquet,
+            ),
+        );
+        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
+        writer.write(batch.clone()).await?;
+        Ok(writer.close().await?)
+    })
+    .await
+}
+
+/// The catalog could not tell whether a commit was applied.
+pub(crate) fn commit_state_unknown(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("commit state is unknown") || text.contains("CommitStateUnknown")
 }
 
 /// How much of a table's Iceberg history is kept. Every commit adds a snapshot, and writes a new metadata file
@@ -6675,9 +6741,10 @@ async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> 
 /// removed a table's metadata grows with the square of its commits: a replay's local ledger reached 2,500
 /// commits and 2.6 GB of metadata over 10 MB of manifests and 8 MB of rows, and past a catalog's limit on
 /// metadata size every write fails. What is kept: the newest `MEMSTORE_MAINTAIN_KEEP` snapshots (default 10;
-/// 0 keeps everything) and that many entries of the metadata log. The tables are append-only (no row deletes; a
-/// deletion rewrites the table and purges the old one), so the newest snapshot names every manifest and data file,
-/// and an expired snapshot leaves behind only its manifest list. That is deleted once the snapshot stopped being
+/// 0 keeps everything) and that many entries of the metadata log. The tables are append-only (no row deletes), so
+/// the newest snapshot names every manifest and data file, and an expired snapshot leaves behind only its manifest
+/// list; a rewrite (`offboard`) replaces the files in one commit and deletes the replaced manifests and data files
+/// itself, from the list it wrote before committing, whether or not this has expired their snapshots by then. That is deleted once the snapshot stopped being
 /// current `MEMSTORE_MAINTAIN_GRACE_SECS` ago (default 120, twice the longest a cached handle is used,
 /// `MEMSTORE_HARD_STALENESS_MS`): a handle loaded before then may still plan a scan from it.
 #[derive(Clone, Copy, Debug)]
@@ -6909,9 +6976,9 @@ pub async fn expire_history(
 /// and manifest list since it was created): delete the metadata files numbered below the oldest one its log
 /// names, and the manifest lists no snapshot names, unless they wait out their grace in [`RETIRED`]; either only
 /// once older than the grace (a newer one may be a commit in flight). An object store has no listing here, so
-/// its leftovers stay. Never while the table is rewritten
-/// ([`Store::rewrite_table`]): the old table, renamed aside, keeps its files in the same directory until it is
-/// purged.
+/// its leftovers stay. Never while an older version's rename-based rewrite has the table aside: the old table keeps
+/// its files in the same directory until it is purged. (A rewrite in place writes its data files under `data/`,
+/// which this leaves alone.)
 async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) {
     let meta = table.metadata();
     let Some(dir) = meta.location().strip_prefix("file://") else {
@@ -7137,9 +7204,9 @@ async fn load_plan_once(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<F
 /// before committing; given this catalog, it commits against exactly the snapshot the caller
 /// read, so the catalog's own snapshot requirement turns the commit into a compare-and-set.
 #[derive(Debug)]
-struct PinnedCatalog<'a> {
-    inner: &'a dyn Catalog,
-    pinned: Table,
+pub(crate) struct PinnedCatalog<'a> {
+    pub(crate) inner: &'a dyn Catalog,
+    pub(crate) pinned: Table,
 }
 
 #[async_trait::async_trait]
@@ -7210,7 +7277,7 @@ impl Catalog for PinnedCatalog<'_> {
 }
 
 /// A commit lost a race on the table's snapshot (the catalog rejected its requirements).
-fn is_commit_conflict(e: &anyhow::Error) -> bool {
+pub(crate) fn is_commit_conflict(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<iceberg::Error>().is_some_and(|ie| {
             ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts || ie.retryable()
@@ -7245,7 +7312,7 @@ impl std::fmt::Display for AboutRefused {
 impl std::error::Error for AboutRefused {}
 
 /// Cache key of a data file: its path plus its delete files, so new row deletes force a re-read.
-fn file_key(task: &FileScanTask) -> String {
+pub(crate) fn file_key(task: &FileScanTask) -> String {
     let mut key = task.data_file_path.clone();
     for d in &task.deletes {
         key.push('|');
@@ -7269,7 +7336,7 @@ async fn read_task(table: &Table, task: FileScanTask) -> Result<Vec<RecordBatch>
 
 /// Object stores and catalogs answer some requests with transient 5xx / throttling errors and
 /// expect a retry. Anything else (not found, denied, a commit conflict) is returned at once.
-fn is_transient(e: &anyhow::Error) -> bool {
+pub(crate) fn is_transient(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}");
     [
         "status: 500",
@@ -7286,7 +7353,7 @@ fn is_transient(e: &anyhow::Error) -> bool {
     .any(|m| text.contains(m))
 }
 
-async fn with_retries<T, F, Fut>(op: F) -> Result<T>
+pub(crate) async fn with_retries<T, F, Fut>(op: F) -> Result<T>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -7481,22 +7548,8 @@ async fn read_appended(
     Ok(Some((files, planned)))
 }
 
-/// `table`'s files now, given a read of the same table at its snapshot `since` ([`read_planned`]'s answer): only
-/// the manifests appended after it are read when nothing but appends came after, else a full plan.
-async fn read_since(
-    table: &Table,
-    since: Option<i64>,
-    files: HashMap<String, Arc<Vec<RecordBatch>>>,
-    planned: Planned,
-) -> Result<(HashMap<String, Arc<Vec<RecordBatch>>>, Planned)> {
-    match read_appended(table, since, &files, &planned).await? {
-        Some(read) => Ok(read),
-        None => read_planned(table, files).await,
-    }
-}
-
 /// Decoded batches per task's file, reusing `cached` for files already read.
-async fn read_tasks(
+pub(crate) async fn read_tasks(
     table: &Table,
     tasks: Vec<FileScanTask>,
     mut cached: HashMap<String, Arc<Vec<RecordBatch>>>,

@@ -514,4 +514,38 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         assert!(body.contains(want), "{want} not in acme's audit: {body}");
     }
     assert!(!body.contains("xqoldslack"), "{body}");
+
+    // A purge stopped right after its last rewrite (the episodes table's) committed, before the files it replaced
+    // were deleted (as if the process were killed there): the old note's episode row is out of the table but still
+    // in its old data files. The next purge, which finds nothing left to remove, still deletes them. Notes age out
+    // now too.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "retention", "org": "acme",
+            "rules": ["slack:=30d", "slack:C-legal:=forever", "note:=30d"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    unsafe { std::env::set_var("MEMSTORE_STOP_AFTER_REWRITE", "episodes") };
+    let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
+    unsafe { std::env::remove_var("MEMSTORE_STOP_AFTER_REWRITE") };
+    assert!(!ok, "the purge should have stopped: {out}{err}");
+    let episode_files = |id: &str| -> Vec<PathBuf> {
+        in_files(id)
+            .into_iter()
+            .filter(|f| f.to_string_lossy().contains("/episodes/"))
+            .collect()
+    };
+    assert_eq!(in_files("xqoldnote"), Vec::<PathBuf>::new(), "{out}{err}");
+    assert!(
+        !episode_files(&note).is_empty(),
+        "no replaced episodes file left to recover: {out}{err}"
+    );
+    let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
+    assert!(ok, "{out}{err}");
+    assert_eq!(episode_files(&note), Vec::<PathBuf>::new());
+    for t in ["xqyoungslack", "xqlegalslack", "xqteamslack"] {
+        assert!(!in_files(t).is_empty(), "{t} went with the purge");
+    }
 }

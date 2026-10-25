@@ -171,11 +171,11 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
-    /// Rewrite the system ledger into one data file, keeping every row, under fresh table metadata (the old
-    /// table's files and snapshots are purged), so a cold read of it reads a few files instead of one per
-    /// commit. Servers keep running: their commits wait while the tables are swapped. Prints the rows and a
-    /// checksum before and after, and puts the old table back if they differ. Run again after an interrupted
-    /// run: it finishes or undoes that one first
+    /// Rewrite the system ledger into one data file, keeping every row, in one commit, then expire every older
+    /// snapshot and delete the files only they referenced, so a cold read of it reads a few files instead of one
+    /// per commit. Servers keep running and never wait: ledger commits landing meanwhile are carried over. Prints
+    /// the rows and a checksum as read, as carried over and as committed, and commits nothing unless the new files
+    /// hold exactly the rows read. Run again after an interrupted run: it finishes that one's deletes first
     CompactLedger {
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
