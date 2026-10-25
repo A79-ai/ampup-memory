@@ -87,6 +87,10 @@ pub struct Extract {
     /// names (`person:alex` for `"names": ["Alex Valdez"]`) are filed under `id`, so the writer is one subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<Writer>,
+    /// A cap once set on how many subjects not yet in memory one episode may name (#285, taken back in #288):
+    /// read so a schema version that set it still parses, never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_subjects_per_episode: Option<u32>,
 }
 
 /// `extract.writer`: the id the episodes' writer is known by (`person:me`), and the names they go by.
@@ -169,6 +173,15 @@ mod outcomes_tests {
         assert!(threads.asked_for("slack:ampup:thread:C1:2"));
         assert!(!threads.asked_for("ampup:meeting:1"));
         assert!(!threads.is_off() && parse("[]").is_off() && Outcomes::default().is_off());
+    }
+
+    /// A schema version that set the cap #288 took back still parses (staging held one).
+    #[test]
+    fn a_schema_that_set_the_old_subject_cap_still_parses() {
+        let e: super::Extract =
+            serde_json::from_str(r#"{"facts_per_episode": 40, "new_subjects_per_episode": 3}"#)
+                .unwrap();
+        assert_eq!(e.facts_per_episode, Some(40));
     }
 }
 

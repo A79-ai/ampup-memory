@@ -312,6 +312,24 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Merge one subject into another, for every reader: its facts move under the survivor with their sources,
+    /// refs to it now name the survivor, its name becomes the survivor's alias, and the old rows are retracted.
+    /// One pair on the command line, or many from a file of `from<TAB>into` lines
+    MergeSubjects {
+        scope: String,
+        /// The subject that goes (topic:avatar_voice_ui)
+        #[arg(required_unless_present = "plan", conflicts_with = "plan")]
+        from: Option<String>,
+        /// The subject that stays (topic:avatar_voice_selector)
+        #[arg(required_unless_present = "plan", conflicts_with = "plan")]
+        into: Option<String>,
+        /// A file of `from<TAB>into` lines, merged in order
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Summarise what the schema's extracted facts add up to, per subject (item statuses, element scores,
     /// flags), as its `extract.aggregates` says
     Aggregate {
@@ -1026,6 +1044,35 @@ async fn retract_facts(
     Ok(())
 }
 
+/// `memstore merge-subjects`: as the catalog's owner, one pair or a plan file's pairs in order.
+async fn merge_subjects(
+    store: &Store,
+    scope: &str,
+    from: Option<&str>,
+    into: Option<&str>,
+    plan: Option<&std::path::Path>,
+) -> Result<()> {
+    let actor = memstore::people::cli::owner().user;
+    let scope = Scope::parse(scope)?;
+    let pairs: Vec<(String, String)> = match plan {
+        Some(p) => std::fs::read_to_string(p)?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                l.split_once('\t')
+                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                    .ok_or_else(|| anyhow::anyhow!("not `from<TAB>into`: {l}"))
+            })
+            .collect::<Result<_>>()?,
+        None => vec![(from.unwrap().to_string(), into.unwrap().to_string())],
+    };
+    for (from, into) in pairs {
+        let n = store.merge_subjects(&scope, &actor, &from, &into).await?;
+        println!("{from} -> {into}: {n} facts moved");
+    }
+    Ok(())
+}
+
 /// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write, or
 /// with `show` a subject's current aggregates as the operator reads them.
 async fn aggregate(
@@ -1599,6 +1646,23 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return retract_facts(&store, scope, fact.as_deref(), extractor.as_deref()).await;
         }
+        Cmd::MergeSubjects {
+            scope,
+            from,
+            into,
+            plan,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return merge_subjects(
+                &store,
+                scope,
+                from.as_deref(),
+                into.as_deref(),
+                plan.as_deref(),
+            )
+            .await;
+        }
         Cmd::EpisodeType(e) => return episode_type(e),
         Cmd::Dataset(d) => return dataset(d).await,
         _ => {}
@@ -1734,6 +1798,22 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             extractor,
             ..
         } => retract_facts(&store, &scope, fact.as_deref(), extractor.as_deref()).await?,
+        Cmd::MergeSubjects {
+            scope,
+            from,
+            into,
+            plan,
+            ..
+        } => {
+            merge_subjects(
+                &store,
+                &scope,
+                from.as_deref(),
+                into.as_deref(),
+                plan.as_deref(),
+            )
+            .await?
+        }
         Cmd::Query { scope, user, query } => {
             let text = match query.strip_prefix('@') {
                 Some(path) => std::fs::read_to_string(path)?,

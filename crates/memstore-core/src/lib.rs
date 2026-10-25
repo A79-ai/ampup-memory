@@ -855,6 +855,14 @@ impl Vis {
 
     /// The fact as this reader sees it: its quote filled in from `fact_quotes` when it was written
     /// without one, and its `valid_to` as [`Vis::valid_to`] gives it.
+    /// The fact with its backfilled quote, whoever reads.
+    pub fn with_quote(&self, mut f: Fact) -> Fact {
+        if f.quote.is_none() {
+            f.quote = self.quotes.get(&f.fact_id).cloned();
+        }
+        f
+    }
+
     pub fn annotate(&self, mut f: Fact, who: &Principal) -> Fact {
         if f.quote.is_none() {
             f.quote = self.quotes.get(&f.fact_id).cloned();
@@ -5162,22 +5170,47 @@ impl Store {
                 .count()
         };
         let n_before = gone(&before);
+        let ids: Vec<&str> = fact_id.into_iter().collect();
+        self.retract_writes(scope, actor, &ids, actor_prefix)
+            .await?;
+        let after = self.visibility(scope, MAIN).await?;
+        Ok(n_before.saturating_sub(gone(&after)))
+    }
+
+    /// One commit on main retracting each fact in `fact_ids` by id, and the extractor `actor_prefix` names.
+    async fn retract_writes(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        fact_ids: &[&str],
+        actor_prefix: Option<&str>,
+    ) -> Result<()> {
+        let ns = scope.namespace();
         let commit_id = uuid::Uuid::new_v4().to_string();
         let table = self.write_target(&ns, RETRACTIONS).await?;
-        let opt = |v: Option<&str>| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
+        let mut rows: Vec<(Option<&str>, Option<&str>)> =
+            fact_ids.iter().map(|f| (Some(*f), None)).collect();
+        if let Some(p) = actor_prefix {
+            rows.push((None, Some(p)));
+        }
+        let n = rows.len();
+        let col = |vals: Vec<Option<&str>>| -> ArrayRef { Arc::new(StringArray::from(vals)) };
         append(
             &*self.catalog(),
             &table,
             vec![
                 (
                     "commit_id",
-                    Arc::new(StringArray::from(vec![commit_id.as_str()])) as ArrayRef,
+                    Arc::new(StringArray::from(vec![commit_id.as_str(); n])) as ArrayRef,
                 ),
-                ("episode_id", opt(None)),
-                ("source", opt(None)),
-                ("recorded_at", ts([Some(now_micros())].into_iter())),
-                ("fact_id", opt(fact_id)),
-                ("actor_prefix", opt(actor_prefix)),
+                ("episode_id", col(vec![None; n])),
+                ("source", col(vec![None; n])),
+                (
+                    "recorded_at",
+                    ts(std::iter::repeat_n(Some(now_micros()), n)),
+                ),
+                ("fact_id", col(rows.iter().map(|r| r.0).collect())),
+                ("actor_prefix", col(rows.iter().map(|r| r.1).collect())),
             ],
             OnConflict::Recommit,
         )
@@ -5187,8 +5220,122 @@ impl Store {
             Ok(l.heads(MAIN))
         })
         .await?;
-        let after = self.visibility(scope, MAIN).await?;
-        Ok(n_before.saturating_sub(gone(&after)))
+        Ok(())
+    }
+
+    /// Merge subject `from` into `into`, on main: every fact `from` holds now moves under `into`, every ref
+    /// to `from` now names `into`, `from`'s name becomes an alias of `into` (so a search for either name
+    /// finds it), and the rows left under `from` are retracted. Sources, quotes, cites and valid times
+    /// travel with the facts, so nothing recorded is lost; a fact `into` already holds is not written twice.
+    /// Returns how many facts moved.
+    pub async fn merge_subjects(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        from: &str,
+        into: &str,
+    ) -> Result<usize> {
+        anyhow::ensure!(from != into, "merge two different subjects");
+        self.ensure_scope(scope).await?;
+        let vis = self.visibility(scope, MAIN).await?;
+        let of = |id: &str| {
+            search::Filter::Or(vec![
+                search::Filter::Eq(search::Col::Entity, search::Lit::Str(id.into())),
+                search::Filter::Eq(search::Col::ValueRef, search::Lit::Str(id.into())),
+                // A ref written before the scope had a schema is a plain value.
+                search::Filter::Eq(search::Col::Value, search::Lit::Str(id.into())),
+            ])
+        };
+        // The engine's own view, whoever may read each fact: the whole history, so what `from` held once
+        // stays readable under `into`.
+        let held_by = |rows: Vec<(String, Fact)>| -> Vec<(String, Fact)> {
+            rows.into_iter()
+                .filter(|(c, f)| {
+                    vis.committed.contains(c) && !vis.retracted_facts.contains(&f.fact_id)
+                })
+                .map(|(c, f)| (c, vis.with_quote(f)))
+                .collect()
+        };
+        let old = held_by(search::scan(self, scope, &of(from), true).await?);
+        let held: HashSet<(String, String)> =
+            held_by(search::scan(self, scope, &of(into), true).await?)
+                .into_iter()
+                .map(|(_, f)| (f.predicate, f.value))
+                .collect();
+        // Each moved fact is committed by the writer of the original, so withdrawing an extractor still takes
+        // what it wrote wherever it now sits; the closures that ended the original carry over to the copy, so
+        // each reader still sees the end only when they may see the episode that closed it.
+        let mut moved: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
+        let mut closures = vec![];
+        let mut named = false;
+        for (commit, f) in &old {
+            let mut g = f.clone();
+            g.fact_id = uuid::Uuid::new_v4().to_string();
+            if g.entity == from {
+                g.entity = into.into();
+                if g.predicate == query::schema::NAME {
+                    g.predicate = query::schema::ALIAS.into();
+                    named = true;
+                }
+            }
+            if g.value_ref.as_deref() == Some(from) || g.value == from {
+                g.value = into.into();
+            }
+            // Typed columns are filled again from the schema on write.
+            g.entity_type = None;
+            g.value_type = None;
+            g.value_num = None;
+            g.value_ts = None;
+            g.value_ref = None;
+            g.unit = None;
+            if held.contains(&(g.predicate.clone(), g.value.clone())) {
+                continue;
+            }
+            for (end, episode) in vis.closures.get(&f.fact_id).into_iter().flatten() {
+                if vis.acls.contains_key(episode) {
+                    closures.push(Closure {
+                        fact_id: g.fact_id.clone(),
+                        valid_to: *end,
+                        episode_id: episode.clone(),
+                    });
+                }
+            }
+            let by = vis.actors.get(commit).map_or(actor, String::as_str);
+            moved.entry(by.to_string()).or_default().push(g);
+        }
+        if !named {
+            // A subject without a `_name` is still found by the words of its id.
+            let words = from
+                .split_once(':')
+                .map_or(from, |(_, s)| s)
+                .replace('_', " ");
+            if !held.contains(&(query::schema::ALIAS.into(), words.clone())) {
+                let mut alias = Fact::new(into, query::schema::ALIAS, &words);
+                alias.source_episodes = old
+                    .iter()
+                    .flat_map(|(_, f)| f.source_episodes.clone())
+                    .collect();
+                alias.source_episodes.sort();
+                alias.source_episodes.dedup();
+                if !alias.source_episodes.is_empty() {
+                    moved.entry(actor.to_string()).or_default().push(alias);
+                }
+            }
+        }
+        if old.is_empty() && moved.is_empty() {
+            return Ok(0);
+        }
+        for (by, facts) in &moved {
+            self.commit(scope, by, &[], facts).await?;
+        }
+        if !closures.is_empty() {
+            self.commit_full(scope, MAIN, actor, &[], &[], &[], &closures, None)
+                .await?;
+        }
+        let gone: Vec<&str> = old.iter().map(|(_, f)| f.fact_id.as_str()).collect();
+        self.retract_writes(scope, actor, &gone, None).await?;
+        self.visibility(scope, MAIN).await?;
+        Ok(old.len())
     }
 
     /// Set the scope's retention policy, on main, for every branch: episodes older than their source's

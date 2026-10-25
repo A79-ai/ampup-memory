@@ -1,4 +1,30 @@
-# memstore for Claude Code
+# The memstore plugin
+
+One plugin for Claude Code, Cursor, Codex and ChatGPT. Each host reads its own manifest, and they all share the
+skills in [`skills/`](skills):
+
+| | Claude Code | Cursor | Codex | ChatGPT |
+|---|---|---|---|---|
+| Manifest | `.claude-plugin/plugin.json` | `.cursor-plugin/plugin.json` | `plugin.json` (Agent Plugins 1.0) | `plugin.json` (the same) |
+| MCP server | `memstore mcp` (stdio, signed in as the CLI is) | the same | the team's server over HTTPS, OAuth sign-in | the same |
+| Hooks | every session event, below | session start, stop, compaction, end | through `memstore hooks install --harness codex` | none |
+| Commands | `/memstore:outcome`, `remember`, `search`, `brief`, `forget`, `status` | `memstore-search`, `memstore-remember`, `memstore-brief` | none | none |
+
+The skills:
+
+- [`memstore-advice`](skills/memstore-advice/SKILL.md): run the conversation as a memstore session (start,
+  advice per task, end with the outcome) so the memory advises on the task and learns whether its advice helped.
+- [`memstore-recall`](skills/memstore-recall/SKILL.md): read the memory before guessing, answer with each
+  claim's source, apply the user's stored preferences, read where something stands from its summary
+  (`get_brief`) where the schema summarises it, and say plainly when the memory has no answer.
+- [`memstore-remember`](skills/memstore-remember/SKILL.md): write what lasts: the user's preferences and
+  corrections, decisions and procedures, for them alone, without being asked (memstore shares one with the team
+  once at least three people have said the same); never ephemeral chat or secrets. Forget with confirmation.
+
+As with mem0's and Zep's plugins, the skills are about using memory, not about one domain: which subjects get a
+summary, and what it scores, is the team's schema's choice.
+
+## In Claude Code
 
 This plugin connects Claude Code to memstore. Each session starts with what the memory has learned about the task, and each session teaches the memory something when it ends:
 
@@ -12,8 +38,8 @@ This plugin connects Claude Code to memstore. Each session starts with what the 
   (`.claude/rules`, `.cursor/rules`) are imported into the team's memory, and your Claude Code memory files for
   the repo into your own memory, which only you read. A file is sent again only when it changed. The server turns
   them into facts even where nothing else is extracted, so the team's first sessions already recall something.
-- **Commands.** `/memstore:outcome good|bad [why]` rates the session, `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` (`memstore doctor` in a terminal) says whether the memory works here: where it is and whether it's up, who you're calling as and until when, the org, what the memory runs there (extraction, advice learning and its evidence bar), and how the last hook went, with any warning it had.
-- **Tools.** The memstore MCP server's tools are available to Claude: by default `start_session`, `get_advice`, `end_session`, `search_memory`, `get_episode` and `remember_memory`, and the rest with `MEMSTORE_MCP_TOOLS=all` on the server.
+- **Commands.** `/memstore:outcome good|bad [why]` rates the session, `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:brief <name> [refresh]` says where something stands from its summary, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` (`memstore doctor` in a terminal) says whether the memory works here: where it is and whether it's up, who you're calling as and until when, the org, what the memory runs there (extraction, advice learning and its evidence bar), and how the last hook went, with any warning it had.
+- **Tools.** The memstore MCP server's tools are available to Claude: by default `start_session`, `get_advice`, `end_session`, `search_memory`, `get_episode` and `remember_memory`, plus `get_brief` and `list_briefs` where the schema summarises its subjects, and the rest with `MEMSTORE_MCP_TOOLS=all` on the server.
 
 Words that look like secrets are redacted from everything the hooks send: notes, session traces, prompts and outcomes. That covers known key prefixes, JWTs, long random-looking strings, and the value of `password=`, `token:` and the like, including inside JSON and YAML.
 
@@ -47,6 +73,43 @@ MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
 | `MEMSTORE_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |
 | `MEMSTORE_CAPTURE` | on | Set it to `off` to stop sessions being remembered, and to end them without their trace. Advice and recall still work. |
 | `MEMSTORE_RECALL` | first prompt | `every` recalls facts on every prompt. Advice comes on the first prompt only. |
+
+## In Cursor
+
+The plugin gives Cursor the skills, three commands, the hooks and the MCP server. Like Claude Code, it needs the
+`memstore` binary on your `PATH` and a sign-in (`memstore join <server> --org <org>`). Cursor's prompt hook can't
+add context, so a session gets what the memory knows at its start, but no advice at its first prompt: the
+`memstore-advice` skill asks for it instead. Install it from this repository in Cursor's plugin settings
+(`.cursor-plugin/marketplace.json` lists it). Use the plugin or `memstore hooks install --harness cursor`, not
+both, or every session's hooks run twice.
+
+## In Codex
+
+Codex reads the portable manifest (`plugin.json`, `mcp.json`, `skills/`):
+
+```bash
+codex plugin marketplace add A79-ai/ampup-memory   # .agents/plugins/marketplace.json
+codex plugin add memstore@memstore
+codex mcp login memstore                            # OAuth sign-in to the team's server
+```
+
+The plugin declares no hooks (Codex runs a plugin's hooks only in its desktop app, after you trust them). For
+sessions recorded as runs and advice at the first prompt, also run `memstore hooks install --harness codex`.
+
+## In ChatGPT
+
+ChatGPT reads the same portable manifest. A workspace admin imports the plugin from this repository (**Admin** >
+**Plugins**) and chooses who gets it. Each person signs in to the team's server with OAuth when they first use it.
+ChatGPT runs no hooks, so the `memstore-advice` skill opens and ends each session. `mcp.json` names A79's hosted
+server; a team running its own changes that URL.
+
+Without hooks, what the user tells the agent outlasts the conversation only if it's written down. Two things make
+sure it is. The `memstore-remember` skill and the server's instructions ask the agent to call `remember_memory` in
+the turn a preference, correction, decision or procedure is stated. The server also keeps these from the user's
+words in the session calls, writing each once ([root README](../../README.md#mcp-tools), "Kept from what the user
+said"). Measured on Claude Code with every hook off, three runs per prompt and arm: Haiku 5.5 kept 18 of 18 and
+Sonnet 5.5 15 of 18. The misses were preferences where the agent called no tool at all. A "thanks, that's all"
+kept nothing in any run.
 
 ## Notes
 

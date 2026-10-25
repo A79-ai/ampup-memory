@@ -31,6 +31,7 @@ pub mod feedback;
 pub mod harness;
 pub mod hook;
 pub mod hook_install;
+pub mod keep;
 pub mod people;
 pub mod provision;
 pub mod qa_log;
