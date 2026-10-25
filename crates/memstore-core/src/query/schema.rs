@@ -64,10 +64,6 @@ pub struct Extract {
     /// Facts each episode may write at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts_per_episode: Option<u32>,
-    /// Retired: the cap on new subjects per episode (#285, reverted by #288). Schemas set while it existed still
-    /// carry it, so it is read and dropped rather than refused; it does nothing and is never written back.
-    #[serde(default, skip_serializing, rename = "new_subjects_per_episode")]
-    pub retired_new_subjects_per_episode: Option<serde::de::IgnoredAny>,
     /// How what it extracts is summarised per subject (GM4): the entity type summarised (`deal`), which
     /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
     /// extracted; the brief (`get_brief`) reads the result.
@@ -186,24 +182,6 @@ mod outcomes_tests {
             serde_json::from_str(r#"{"facts_per_episode": 40, "new_subjects_per_episode": 3}"#)
                 .unwrap();
         assert_eq!(e.facts_per_episode, Some(40));
-    }
-}
-
-#[cfg(test)]
-mod retired_tests {
-    use super::Extract;
-
-    #[test]
-    fn a_retired_field_is_read_and_dropped() {
-        let x: Extract =
-            serde_json::from_str(r#"{"facts_per_episode": 40, "new_subjects_per_episode": 1}"#)
-                .unwrap();
-        assert_eq!(x.facts_per_episode, Some(40));
-        assert_eq!(
-            serde_json::to_value(&x).unwrap(),
-            serde_json::json!({"sources": {}, "facts_per_episode": 40})
-        );
-        assert!(serde_json::from_str::<Extract>(r#"{"no_such_field": 1}"#).is_err());
     }
 }
 
