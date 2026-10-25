@@ -328,8 +328,9 @@ impl Store {
     /// the writer's target size allows (512 MB each), under a fresh table whose metadata holds none of the old
     /// snapshots. The rows are counted and checksummed as read, as committed meanwhile and as in the new
     /// table; if the new table doesn't hold exactly the first two, it is dropped, the old one is put back and
-    /// this fails. None if there is no such table.
-    pub async fn compact_table(&self, ns: &str, name: &str) -> Result<Option<Compacted>> {
+    /// this fails. None if there is no such table. Only for the ledger: its writers wait while it is
+    /// rewritten, and another table's would land rows the sum doesn't count.
+    async fn compact_table(&self, ns: &str, name: &str) -> Result<Option<Compacted>> {
         let Some(r) = self.rewrite(ns, name, &mut keep_all, true).await? else {
             return Ok(None);
         };
@@ -341,6 +342,22 @@ impl Store {
             late: r.late,
             after: r.after,
         }))
+    }
+
+    /// `ns.name` as the catalog has it now, if it is still the rewrite of `old_name` this process is making:
+    /// another rewrite started meanwhile may have taken it for a stopped one and put the old table back, and
+    /// appending to that would add its rows twice.
+    async fn ours(&self, ident: &TableIdent, old_name: &str) -> Result<iceberg::table::Table> {
+        let t = self.catalog().load_table(ident).await?;
+        anyhow::ensure!(
+            t.metadata()
+                .properties()
+                .get(REWRITE_PROP)
+                .map(String::as_str)
+                == Some(old_name),
+            "another rewrite of {ident} took over from this one (run one at a time): stopped"
+        );
+        Ok(t)
     }
 
     /// [`Store::rewrite_table`] (`compact`: also when no row is removed). None when there was nothing to do.
@@ -425,22 +442,28 @@ impl Store {
             .collect();
         let (late_kept, late_removed) = filter_files(late.into_iter(), keep)?;
         removed += late_removed;
-        let new = self.catalog().load_table(&ident).await?;
+        let new = self.ours(&ident, &old_name).await?;
         append_batches(self, &new, &late_kept).await?;
-        // The new table holds exactly the rows kept and carried over, or the old one is put back. It is
-        // still marked meanwhile: the ledger's writers and readers wait for it, and a recovery undoes it.
-        let new = self.catalog().load_table(&ident).await?;
-        let written = read_files(&new, HashMap::new()).await?;
-        let after = Digest::of(written.values().flat_map(|v| v.iter()))?;
+        let new = self.ours(&ident, &old_name).await?;
         let late_digest = Digest::of(&late_kept)?;
         step(&format!("carried over {late_digest} committed meanwhile"));
-        if after != kept_digest.plus(late_digest) {
-            self.recover_rewrite(ns, name).await?;
-            anyhow::bail!(
-                "the rewritten {ns}.{name} holds {after}, not the {kept_digest} read plus the {late_digest} \
-                 committed meanwhile: dropped it and put the old table back"
-            );
-        }
+        // A compaction (of the ledger, whose writers and readers wait while it is marked, so nothing else lands
+        // in it) checks that the new table holds exactly the rows kept and carried over, or puts the old one
+        // back. Other tables take writers' commits as soon as the new one exists, so no such sum holds there.
+        let (after, files_after) = if compact {
+            let written = read_files(&new, HashMap::new()).await?;
+            let after = Digest::of(written.values().flat_map(|v| v.iter()))?;
+            if after != kept_digest.plus(late_digest) {
+                self.recover_rewrite(ns, name).await?;
+                anyhow::bail!(
+                    "the rewritten {ns}.{name} holds {after}, not the {kept_digest} read plus the {late_digest} \
+                     committed meanwhile: dropped it and put the old table back"
+                );
+            }
+            (after, written.len())
+        } else {
+            (kept_digest.plus(late_digest), 0)
+        };
         let tx = Transaction::new(&new);
         tx.update_table_properties()
             .remove(REWRITE_PROP.into())
@@ -457,7 +480,7 @@ impl Store {
             removed,
             files_before: before.len(),
             snapshots_before: old_now.metadata().snapshots().count(),
-            files_after: written.len(),
+            files_after,
             kept: kept_digest,
             late: late_digest,
             after,
