@@ -855,13 +855,10 @@ impl Vis {
 
     /// The fact as this reader sees it: its quote filled in from `fact_quotes` when it was written
     /// without one, and its `valid_to` as [`Vis::valid_to`] gives it.
-    /// The fact as the engine holds it, whoever reads: its backfilled quote, ended by its newest closure.
-    pub fn settle(&self, mut f: Fact) -> Fact {
+    /// The fact with its backfilled quote, whoever reads.
+    pub fn with_quote(&self, mut f: Fact) -> Fact {
         if f.quote.is_none() {
             f.quote = self.quotes.get(&f.fact_id).cloned();
-        }
-        if let Some((end, _)) = self.closures.get(&f.fact_id).and_then(|c| c.first()) {
-            f.valid_to = Some(f.valid_to.map_or(*end, |t| t.min(*end)));
         }
         f
     }
@@ -5251,23 +5248,27 @@ impl Store {
         };
         // The engine's own view, whoever may read each fact: the whole history, so what `from` held once
         // stays readable under `into`.
-        let held_by = |rows: Vec<(String, Fact)>| -> Vec<Fact> {
+        let held_by = |rows: Vec<(String, Fact)>| -> Vec<(String, Fact)> {
             rows.into_iter()
                 .filter(|(c, f)| {
                     vis.committed.contains(c) && !vis.retracted_facts.contains(&f.fact_id)
                 })
-                .map(|(_, f)| vis.settle(f))
+                .map(|(c, f)| (c, vis.with_quote(f)))
                 .collect()
         };
         let old = held_by(search::scan(self, scope, &of(from), true).await?);
         let held: HashSet<(String, String)> =
             held_by(search::scan(self, scope, &of(into), true).await?)
                 .into_iter()
-                .map(|f| (f.predicate, f.value))
+                .map(|(_, f)| (f.predicate, f.value))
                 .collect();
-        let mut moved = vec![];
+        // Each moved fact is committed by the writer of the original, so withdrawing an extractor still takes
+        // what it wrote wherever it now sits; the closures that ended the original carry over to the copy, so
+        // each reader still sees the end only when they may see the episode that closed it.
+        let mut moved: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
+        let mut closures = vec![];
         let mut named = false;
-        for f in &old {
+        for (commit, f) in &old {
             let mut g = f.clone();
             g.fact_id = uuid::Uuid::new_v4().to_string();
             if g.entity == from {
@@ -5287,9 +5288,20 @@ impl Store {
             g.value_ts = None;
             g.value_ref = None;
             g.unit = None;
-            if !held.contains(&(g.predicate.clone(), g.value.clone())) {
-                moved.push(g);
+            if held.contains(&(g.predicate.clone(), g.value.clone())) {
+                continue;
             }
+            for (end, episode) in vis.closures.get(&f.fact_id).into_iter().flatten() {
+                if vis.acls.contains_key(episode) {
+                    closures.push(Closure {
+                        fact_id: g.fact_id.clone(),
+                        valid_to: *end,
+                        episode_id: episode.clone(),
+                    });
+                }
+            }
+            let by = vis.actors.get(commit).map_or(actor, String::as_str);
+            moved.entry(by.to_string()).or_default().push(g);
         }
         if !named {
             // A subject without a `_name` is still found by the words of its id.
@@ -5299,24 +5311,28 @@ impl Store {
                 .replace('_', " ");
             if !held.contains(&(query::schema::ALIAS.into(), words.clone())) {
                 let mut alias = Fact::new(into, query::schema::ALIAS, &words);
-                alias.source_episodes =
-                    old.iter().flat_map(|f| f.source_episodes.clone()).collect();
+                alias.source_episodes = old
+                    .iter()
+                    .flat_map(|(_, f)| f.source_episodes.clone())
+                    .collect();
                 alias.source_episodes.sort();
                 alias.source_episodes.dedup();
                 if !alias.source_episodes.is_empty() {
-                    moved.push(alias);
+                    moved.entry(actor.to_string()).or_default().push(alias);
                 }
             }
         }
         if old.is_empty() && moved.is_empty() {
             return Ok(0);
         }
-        if !moved.is_empty() {
-            self.commit(scope, actor, &[], &moved)
-                .await
-                .context("commit moved")?;
+        for (by, facts) in &moved {
+            self.commit(scope, by, &[], facts).await?;
         }
-        let gone: Vec<&str> = old.iter().map(|f| f.fact_id.as_str()).collect();
+        if !closures.is_empty() {
+            self.commit_full(scope, MAIN, actor, &[], &[], &[], &closures, None)
+                .await?;
+        }
+        let gone: Vec<&str> = old.iter().map(|(_, f)| f.fact_id.as_str()).collect();
         self.retract_writes(scope, actor, &gone, None).await?;
         self.visibility(scope, MAIN).await?;
         Ok(old.len())
