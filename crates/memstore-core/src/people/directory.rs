@@ -49,7 +49,10 @@ pub struct Event {
     /// `member.add` (or a role change), `member.remove`, `member.forget` (a tombstone: the person's
     /// memories were deleted), `team.add` (a member joins a team), `team.remove`, `org.profile`,
     /// `auth.provider`, `org.auth0` (the org's Auth0 Organization), `domain.add`, `domain.remove`,
-    /// `group.map`, `group.unmap`, `key.create`, `key.revoke`.
+    /// `group.map`, `group.unmap`, `key.create`, `key.revoke`. Deployment-wide, with no org (`""`):
+    /// `user.disable` and `user.enable` (every request as `user` refused, or let back in), `closure.set` (the
+    /// groups added to and removed from `user`'s closure, JSON [`ClosureEdit`]; both empty clears it) and
+    /// `team.csv` (the pilot team csv, the detail).
     pub op: String,
     pub org: String,
     pub team: Option<String>,
@@ -74,11 +77,26 @@ pub struct Event {
 /// as of the change before, refuses directory writes, and raises `memstore_directory_blocked`). Only a
 /// change that needs it is written at it ([`SOURCES_VERSION`]); every other change stays at 1, so an
 /// older reader folds on until a change it would get wrong.
-pub const EVENT_VERSION: i64 = 2;
+pub const EVENT_VERSION: i64 = 3;
 
 /// The version of a change that holds a key to source prefixes (`key.create` with sources, `key.sources`):
 /// an engine before it would fold the key without them, free to write any source.
 pub const SOURCES_VERSION: i64 = 2;
+
+/// The version of a deployment-wide access change that narrows access (`user.disable`, `closure.set`,
+/// `team.csv`): an engine before them kept these in its own process only, and folding on without them would
+/// let a user disabled through another server in, or keep a group removed through it. (`user.enable` stays
+/// at 1: an engine that misses it only refuses more.)
+pub const USERS_VERSION: i64 = 3;
+
+/// A user's closure edit (`closure.set`): groups added to, and removed from, what their token carries.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClosureEdit {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
 
 impl Event {
     pub fn new(actor: &str, op: &str, org: &str) -> Self {
@@ -175,6 +193,13 @@ impl Event {
                     format!(" and {org}/{team}")
                 }
             ),
+            "user.disable" => format!("disable {user}"),
+            "user.enable" => format!("let {user} back in"),
+            "closure.set" => format!(
+                "set {user}'s closure edit: {}",
+                self.detail.as_deref().unwrap_or("{}")
+            ),
+            "team.csv" => "replace the team csv".into(),
             "domain.remove" => format!(
                 "emails at {} no longer join {org}",
                 self.detail.as_deref().unwrap_or("")
@@ -894,7 +919,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 6;
+pub const SNAPSHOT_FORMAT: i64 = 7;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -1028,6 +1053,16 @@ pub struct Directory {
     /// so creating the name again purges whatever is there first.
     #[serde(skip)]
     pub purged: BTreeSet<String>,
+    /// The last `user.disable` or `user.enable` about each user (by [`user_id`]): true, disabled. Every
+    /// server refuses a disabled user, whichever server disabled them.
+    #[serde(skip)]
+    pub disabled: BTreeMap<String, bool>,
+    /// Each user's closure edit (`closure.set`), by [`crate::auth::acl::norm_id`].
+    #[serde(skip)]
+    pub closure_edits: BTreeMap<String, ClosureEdit>,
+    /// The pilot team csv last pushed (`team.csv`), replacing the one a server started with.
+    #[serde(skip)]
+    pub team_csv: Option<String>,
 }
 
 /// User ids are compared as the IdP's emails are: case-insensitively.
@@ -1051,6 +1086,9 @@ impl Directory {
             retired_keys: BTreeSet::new(),
             purging: BTreeSet::new(),
             purged: BTreeSet::new(),
+            disabled: BTreeMap::new(),
+            closure_edits: BTreeMap::new(),
+            team_csv: None,
         }
     }
 
@@ -1063,6 +1101,35 @@ impl Directory {
         for e in events {
             let user = e.user.as_deref().map(user_id);
             let team = e.team.as_deref();
+            match (e.op.as_str(), &user) {
+                ("user.disable" | "user.enable", Some(_)) => {
+                    self.disabled.insert(
+                        crate::auth::acl::disabled_id(e.user.as_deref().unwrap_or_default()),
+                        e.op == "user.disable",
+                    );
+                    continue;
+                }
+                ("closure.set", Some(_)) => {
+                    // Keyed as closures compare ids: an email case-insensitively, any other id exactly.
+                    let u = crate::auth::acl::norm_id(e.user.as_deref().unwrap_or_default());
+                    let edit: ClosureEdit = e
+                        .detail
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str(d).ok())
+                        .unwrap_or_default();
+                    if edit.add.is_empty() && edit.remove.is_empty() {
+                        self.closure_edits.remove(&u);
+                    } else {
+                        self.closure_edits.insert(u, edit);
+                    }
+                    continue;
+                }
+                ("team.csv", _) => {
+                    self.team_csv = e.detail.clone();
+                    continue;
+                }
+                _ => {}
+            }
             if e.op == "org.create" {
                 orgs.entry(e.org.clone()).or_insert_with(|| Org {
                     created_at: e.at,
@@ -1284,7 +1351,8 @@ impl Directory {
             })
             .collect();
         json!({"orgs": orgs, "retired_keys": self.retired_keys, "purging": self.purging,
-               "purged": self.purged})
+               "purged": self.purged, "disabled": self.disabled,
+               "closure_edits": self.closure_edits, "team_csv": self.team_csv})
         .to_string()
     }
 
@@ -1298,6 +1366,12 @@ impl Directory {
             purging: BTreeSet<String>,
             #[serde(default)]
             purged: BTreeSet<String>,
+            #[serde(default)]
+            disabled: BTreeMap<String, bool>,
+            #[serde(default)]
+            closure_edits: BTreeMap<String, ClosureEdit>,
+            #[serde(default)]
+            team_csv: Option<String>,
         }
         let snap: Snap = serde_json::from_str(text)?;
         let orgs = snap
@@ -1345,6 +1419,9 @@ impl Directory {
             retired_keys: snap.retired_keys,
             purging: snap.purging,
             purged: snap.purged,
+            disabled: snap.disabled,
+            closure_edits: snap.closure_edits,
+            team_csv: snap.team_csv,
         })
     }
 

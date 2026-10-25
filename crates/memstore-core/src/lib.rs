@@ -3627,6 +3627,15 @@ impl Store {
         Ok(f)
     }
 
+    /// Where the catalog keeps the system tables (`memory_system`): the ledger's location without its last
+    /// segment, e.g. `gs://bucket/warehouse/memory_system`. Small objects the servers on this catalog share
+    /// (the background writer's lease) live under it.
+    pub async fn system_location(&self) -> Result<String> {
+        let t = self.table(SYSTEM_NS, LEDGER).await?;
+        let loc = t.metadata().location().trim_end_matches('/');
+        Ok(loc.rsplit_once('/').map_or(loc, |(p, _)| p).to_string())
+    }
+
     /// The directory's metrics (load latency, commit retries, the version gate).
     pub fn directory_metrics(&self) -> &metrics::DirMetrics {
         &self.dir.metrics
