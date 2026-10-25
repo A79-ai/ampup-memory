@@ -39,5 +39,6 @@ Then say in one line what was remembered and who can read it. The tool's answer 
 ## Forget
 
 `forget_memory`, where the server offers it, takes the episode id that `remember_memory` answered with. Only its
-author can forget it. If the user gives words, not an id, find it with `search_memory` first. Show them what you
-found and which episode you'll forget, and wait for them to confirm. Forgetting can't be undone.
+author can forget it. If the user gives words, not an id, call `forget_memory` with `matching` (those words): it
+forgets nothing and lists their notes that hold them, with ids. Show them what you found and which episode you'll
+forget, and wait for them to confirm. Forgetting can't be undone.

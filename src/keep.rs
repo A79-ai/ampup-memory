@@ -467,6 +467,68 @@ pub async fn for_session(
     Ok((texts(&mine), texts(&team)))
 }
 
+/// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace aside) that hold
+/// every word of `matching`, newest first, at most 10: each episode id with the start of its text. What
+/// `forget_memory` answers when given words rather than an id, so the user can say which to forget.
+pub async fn own_matching(
+    session: &crate::Session,
+    store: &crate::Store,
+    who: &crate::Principal,
+    matching: &str,
+) -> Result<Vec<(String, String)>> {
+    let own = format!("{}:{}:", crate::REMEMBER_SOURCE, who.user());
+    let vis = session.vis();
+    let snap = store
+        .rows(&session.scope().namespace(), crate::EPISODES)
+        .await?;
+    let mut found: HashMap<String, i64> = HashMap::new();
+    for b in snap.rows.iter() {
+        let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
+        let (commits, at) = (
+            crate::strings(b, "commit_id"),
+            crate::timestamps(b, "occurred_at"),
+        );
+        for i in 0..ids.len() {
+            let theirs = sources[i]
+                .strip_prefix(&own)
+                .is_some_and(|s| !s.starts_with("run:"));
+            if theirs && vis.committed.contains(&commits[i]) && vis.can_see_episode(&ids[i], who) {
+                found.insert(ids[i].clone(), at[i].unwrap_or_default());
+            }
+        }
+    }
+    let mut ids: Vec<(String, i64)> = found.into_iter().collect();
+    ids.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    let words: Vec<String> = matching.split_whitespace().map(str::to_lowercase).collect();
+    let mut out = vec![];
+    // Newest first, a page of bodies at a time, until ten match.
+    for page in ids.chunks(64) {
+        let bodies = store
+            .episode_bodies(
+                session.scope(),
+                page.iter().map(|(id, _)| id.clone()).collect(),
+            )
+            .await?;
+        for (id, _) in page {
+            let Some(text) = bodies
+                .get(id)
+                .map(|b| String::from_utf8_lossy(b).to_string())
+            else {
+                continue;
+            };
+            let lower = text.to_lowercase();
+            if words.iter().all(|w| lower.contains(w.as_str())) {
+                let start: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                out.push((id.clone(), start.chars().take(200).collect()));
+                if out.len() == 10 {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether a note's own source (what follows its author) is a coding agent's session note, which the hooks file
 /// as `<harness>:<repo>:<session id>`, a UUID.
 fn session_note(source: &str) -> bool {
@@ -515,32 +577,4 @@ fn groups(reply: &str) -> Vec<(String, Vec<usize>)> {
         })
         .take(10)
         .collect()
-}
-
-/// `out` (a session tool's answer) with what the server kept: a `remembered` field where it is a JSON object,
-/// else a closing paragraph. The agent reads that it was remembered, so it doesn't remember it again.
-pub fn with_kept(out: String, kept: &[(Kept, String)]) -> String {
-    if kept.is_empty() {
-        return out;
-    }
-    let lines: Vec<String> = kept
-        .iter()
-        .map(|(k, readers)| format!("{} (visible to {readers})", k.text))
-        .collect();
-    match serde_json::from_str::<Value>(&out) {
-        Ok(Value::Object(mut o)) => {
-            o.insert("remembered".into(), serde_json::json!(lines));
-            o.insert(
-                "remembered_note".into(),
-                serde_json::json!(
-                    "memstore kept these from what the user said; don't remember them again"
-                ),
-            );
-            Value::Object(o).to_string()
-        }
-        _ => format!(
-            "{out}\n\nmemstore kept from what the user said (don't remember these again):\n- {}",
-            lines.join("\n- ")
-        ),
-    }
 }

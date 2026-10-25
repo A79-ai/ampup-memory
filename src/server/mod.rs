@@ -6826,7 +6826,7 @@ enum Writes {
 /// for notifications). Same principal and limits as `/search`. `writes`: where `remember_memory` writes;
 /// `via` says whether this caller may write (a reader key may not) and read (an ingest key may not).
 async fn mcp(
-    state: &State,
+    state: &Arc<State>,
     session: &Session,
     who: &Principal,
     (writes, via): (Writes, &SignIn),
@@ -6945,10 +6945,13 @@ async fn mcp(
                 tools.as_array_mut().unwrap().push(json!({
                     "name": "forget_memory",
                     "description": "Forget something you remembered (remember_memory), by the episode id it \
-                        answered with: no one reads it or the facts drawn from it any more. Only its author may.",
+                        answered with: no one reads it or the facts drawn from it any more. Only its author may. \
+                        Given `matching` (words of it) instead, it forgets nothing: it lists your notes that hold \
+                        them, with their ids, to confirm with the user first.",
                     "inputSchema": {"type": "object", "properties": {
                         "episode_id": {"type": "string"},
-                    }, "required": ["episode_id"]},
+                        "matching": {"type": "string", "description": "Words of the note, when you don't have its id"},
+                    }},
                 }));
                 tools.as_array_mut().unwrap().push(json!({
                     "name": "close_memory",
@@ -7233,7 +7236,24 @@ async fn mcp(
                     .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}")),
                 "forget_memory" if writes == Writes::Scope => {
                     let eid = args["episode_id"].as_str().unwrap_or_default();
-                    forget(&store, scope, who, eid).await
+                    match args["matching"].as_str().filter(|m| eid.is_empty() && !m.trim().is_empty()) {
+                        // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
+                        Some(m) => crate::keep::own_matching(session, &store, who, m).await.map(|found| {
+                            match found.is_empty() {
+                                true => format!("none of your notes holds every word of {m:?}"),
+                                false => format!(
+                                    "your notes holding {m:?}, newest first (nothing forgotten yet: confirm \
+                                     with the user, then forget one by its episode_id):\n{}",
+                                    found
+                                        .iter()
+                                        .map(|(id, t)| format!("- {id}: {t}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                ),
+                            }
+                        }),
+                        None => forget(&store, scope, who, eid).await,
+                    }
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
@@ -7268,12 +7288,9 @@ async fn mcp(
                         })
                 }
                 "start_session" if writes == Writes::Scope => {
-                    // What the user opened with is checked for what to keep while the session opens.
-                    let said = args["context"].as_str().unwrap_or_default();
-                    // And what the user and their team asked to be remembered is handed back with it.
-                    let (started, kept, remembered) = tokio::join!(
+                    // What the user and their team asked to be remembered is handed back with it.
+                    let (started, remembered) = tokio::join!(
                         Box::pin(start_session(state, session, &store, who, via, args)),
-                        Box::pin(keep_said(state, &store, scope, who, via, writes, said, &[])),
                         Box::pin(crate::keep::for_session(session, &store, who, state.fixed())),
                     );
                     let remembered = remembered.unwrap_or_else(|e| {
@@ -7282,10 +7299,12 @@ async fn mcp(
                     });
                     started
                         .map(|(l, served)| {
-                            crate::keep::note(&l.answer_id, &kept_texts(&kept));
+                            // What the user opened with is checked for what to keep once the session answered.
+                            let said = args["context"].as_str().unwrap_or_default();
+                            keep_later(state, &store, scope, who, via, said, &l.answer_id);
                             let out =
                                 session_started(&l, &served, session.vis().episode_type_counts(who));
-                            crate::keep::with_remembered(crate::keep::with_kept(out, &kept), remembered)
+                            crate::keep::with_remembered(out, remembered)
                         })
                         .map_err(runs_error)
                 }
@@ -7298,14 +7317,10 @@ async fn mcp(
                     // The transcript holds what the user said since: what the session hasn't kept yet is kept.
                     let id = args["session_id"].as_str().unwrap_or_default().trim();
                     let said = args["transcript"].as_str().unwrap_or_default();
-                    let already = crate::keep::kept_in(id);
-                    let (ended, kept) = tokio::join!(
-                        Box::pin(end_session(&store, scope, who, args)),
-                        Box::pin(keep_said(state, &store, scope, who, via, writes, said, &already)),
-                    );
-                    crate::keep::note(id, &kept_texts(&kept));
-                    ended
-                        .map(|v| crate::keep::with_kept(v.to_string(), &kept))
+                    keep_later(state, &store, scope, who, via, said, id);
+                    end_session(&store, scope, who, args)
+                        .await
+                        .map(|v| v.to_string())
                         .map_err(runs_error)
                 }
                 // A task's question (not a harness's tool event) is what the user asked next. It comes after the
@@ -7313,13 +7328,8 @@ async fn mcp(
                 "get_advice" if args["event"].is_null() && writes == Writes::Scope => {
                     let id = args["session_id"].as_str().unwrap_or_default().trim();
                     let said = args["question"].as_str().unwrap_or_default();
-                    let already = crate::keep::kept_in(id);
-                    let (advised, kept) = tokio::join!(
-                        Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)),
-                        Box::pin(keep_said(state, &store, scope, who, via, writes, said, &already)),
-                    );
-                    crate::keep::note(id, &kept_texts(&kept));
-                    advised.map(|out| crate::keep::with_kept(out, &kept))
+                    keep_later(state, &store, scope, who, via, said, id);
+                    Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)).await
                 }
                 "get_advice" => {
                     Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)).await
@@ -9170,6 +9180,47 @@ async fn keep_said(
 
 fn kept_texts(kept: &[(crate::keep::Kept, String)]) -> Vec<String> {
     kept.iter().map(|(k, _)| k.text.clone()).collect()
+}
+
+/// [`keep_said`] for session `session_id`, run on after the session call answers: the call never waits for its
+/// model call. What the session kept so far isn't kept again ([`crate::keep::kept_in`]), and what the agent then
+/// remembers of it isn't written twice ([`crate::keep::written`]). Only the session arms call it, each where the
+/// caller writes into the scope.
+fn keep_later(
+    state: &Arc<State>,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    said: &str,
+    session_id: &str,
+) {
+    if !crate::keep::on() || said.trim().is_empty() {
+        return;
+    }
+    let (state, store, scope, who, via) = (
+        state.clone(),
+        store.clone(),
+        scope.clone(),
+        who.clone(),
+        via.clone(),
+    );
+    let (said, id) = (said.to_string(), session_id.to_string());
+    tokio::spawn(async move {
+        let already = crate::keep::kept_in(&id);
+        let kept = keep_said(
+            &state,
+            &store,
+            &scope,
+            &who,
+            &via,
+            Writes::Scope,
+            &said,
+            &already,
+        )
+        .await;
+        crate::keep::note(&id, &kept_texts(&kept));
+    });
 }
 
 /// Commit one remembered text into `scope` as an episode: its id, and who may read it.
