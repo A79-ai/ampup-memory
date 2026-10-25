@@ -287,8 +287,8 @@ struct Run {
 
 /// One compiled AIP skill, as the scope's routing index lists it.
 #[derive(Clone)]
-struct SkillRef {
-    slug: String,
+pub(crate) struct SkillRef {
+    pub(crate) slug: String,
     when: String,
 }
 
@@ -623,7 +623,11 @@ fn reader(acl: &[String]) -> Principal {
 
 /// Every compiled AIP skill `who` may read, from the scope's routing indexes, one per audience (`- `slug`: when
 /// (`aip key`)`, as `crate::compile` writes them).
-async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec<SkillRef>> {
+pub(crate) async fn skills(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+) -> Result<Vec<SkillRef>> {
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     for k in session.documents(who, crate::compile::SKILLS, None) {

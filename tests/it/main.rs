@@ -6,6 +6,7 @@
 //! build a binary of its own, and a file here without its `mod` line, which would never run).
 
 mod access_flow;
+mod advice_files;
 mod cache_budget;
 mod index_known_cap;
 mod isolation;

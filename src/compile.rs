@@ -197,13 +197,13 @@ struct Skill {
 
 /// What a skill document's first line records, so an update keeps its sources and audience.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-struct Meta {
+pub(crate) struct Meta {
     slug: String,
     acl: Vec<String>,
     sources: Vec<String>,
     /// Each source's name, as `sources` orders them.
     #[serde(default)]
-    names: Vec<String>,
+    pub(crate) names: Vec<String>,
     compiler: String,
 }
 
@@ -445,7 +445,7 @@ fn index_key(acl: &[String]) -> String {
 }
 
 /// A skill document's meta line and text.
-fn parse_skill(body: &[u8]) -> Option<(Meta, String)> {
+pub(crate) fn parse_skill(body: &[u8]) -> Option<(Meta, String)> {
     let text = String::from_utf8_lossy(body).into_owned();
     let first = text.lines().next()?;
     let json = first

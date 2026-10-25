@@ -4758,6 +4758,26 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let args = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+        // `files`: review checks keyed by the files a change touches (`crate::advice_files`), not a routed answer.
+        if !args["files"].is_null() {
+            return Ok(match advice_files(&session, &store, &who, &args).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<ToolError>() {
+                    Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
+                    None => match e.downcast_ref::<FilesAsked>() {
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("advice by files failed: {e:#}");
+                            crate::report::failure("advice_files", &e);
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "advice failed"}),
+                            )
+                        }
+                    },
+                },
+            });
+        }
         let question = args["question"]
             .as_str()
             .map(|q| q.trim().to_string())
@@ -8436,6 +8456,105 @@ async fn advice(
         notes.as_ref(),
     )
     .await
+}
+
+/// What's wrong with a `POST /advice {files}` call: a 400.
+#[derive(Debug)]
+struct FilesAsked(String);
+impl std::fmt::Display for FilesAsked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for FilesAsked {}
+
+/// Most changed files a `POST /advice {files}` call may name, and most issue keys.
+const ADVICE_FILES: usize = 1_000;
+const ADVICE_ISSUES: usize = 10;
+
+/// `POST /advice {files, title?, pr?, repo?, issues?, top?}`: review checks for a change, from the skills whose
+/// sources changed its files, with its linked issues (`crate::advice_files`). Outside sessions only: no arm decides
+/// these.
+async fn advice_files(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    args: &Value,
+) -> Result<Value> {
+    let asked = |m: &str| anyhow::Error::new(FilesAsked(m.into()));
+    if !args["session_id"].is_null() {
+        return Err(asked(
+            "advice by files is served outside sessions: drop session_id",
+        ));
+    }
+    let strings = |v: &Value, what: &str, max: usize| -> Result<Vec<String>> {
+        let list = match v {
+            Value::Null => return Ok(vec![]),
+            Value::Array(a) => a,
+            _ => return Err(asked(&format!("{what} is a list of strings"))),
+        };
+        if list.len() > max {
+            return Err(asked(&format!("{what} names at most {max}")));
+        }
+        list.iter()
+            .map(|s| {
+                s.as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| asked(&format!("{what} is a list of strings")))
+            })
+            .collect()
+    };
+    let files = strings(&args["files"], "files", ADVICE_FILES)?;
+    if files.is_empty() {
+        return Err(asked("files names the changed paths"));
+    }
+    let issues = strings(&args["issues"], "issues", ADVICE_ISSUES)?;
+    let title = match &args["title"] {
+        Value::Null => "",
+        Value::String(t) => t.trim(),
+        _ => return Err(asked("title is a string")),
+    };
+    let pr = match &args["pr"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .ok_or_else(|| asked("pr is a pull request's number"))?,
+        ),
+    };
+    let repo = match &args["repo"] {
+        Value::Null => None,
+        Value::String(r) if r.contains('/') => Some(r.trim()),
+        _ => return Err(asked("repo is owner/repo")),
+    };
+    let top = match &args["top"] {
+        Value::Null => crate::advice_files::TOP,
+        v => match v.as_u64() {
+            Some(n @ 1..=10) => n as usize,
+            _ => return Err(asked("top is 1 to 10")),
+        },
+    };
+    let Some(cx) = crate::extract::Extractor::route_from_env()? else {
+        return Err(
+            ToolError("advice is condensed by a model: this server has none".into()).into(),
+        );
+    };
+    let found = crate::advice_files::checks(
+        session,
+        store,
+        who,
+        &cx,
+        crate::advice_files::Asked {
+            files: &files,
+            title,
+            pr,
+            repo,
+            issues: &issues,
+            top,
+        },
+    )
+    .await?;
+    Ok(serde_json::to_value(found)?)
 }
 
 /// The `get_advice` tool, offered to readers where a model routes it ([`offers_advice`]).
