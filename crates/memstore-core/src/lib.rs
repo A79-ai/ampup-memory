@@ -611,6 +611,9 @@ struct Planned {
 #[derive(Default)]
 struct Cache {
     entries: Mutex<HashMap<String, CacheEntry>>,
+    /// Per namespace: when it was last read, on [`Cache::clock`] (the cache budget evicts the least recent).
+    used: Mutex<HashMap<String, u64>>,
+    clock: std::sync::atomic::AtomicU64,
     refreshing: Mutex<HashSet<String>>,
     /// Per table: held by the reader doing a blocking refresh, so readers that arrive meanwhile wait for
     /// its rows instead of each asking the catalog.
@@ -626,6 +629,15 @@ impl Cache {
             .or_default()
             .clone()
     }
+}
+
+/// The most decoded table rows the cache holds, in bytes (`MEMSTORE_CACHE_BYTES`, default 3 GiB; 0 for no
+/// limit). Past it, whole scopes are dropped, least recently read first, and loaded again when next read.
+fn cache_budget() -> usize {
+    std::env::var("MEMSTORE_CACHE_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3 << 30)
 }
 
 /// A duration in milliseconds from the environment, or `default`.
@@ -1692,6 +1704,7 @@ impl Store {
     /// one load.
     pub async fn rows(&self, ns: &str, name: &str) -> Result<Snapshot> {
         let key = format!("{ns}.{name}");
+        self.touch(ns);
         if let Some(snap) = self.cached_rows(ns, name, &key) {
             return Ok(snap);
         }
@@ -1701,7 +1714,112 @@ impl Store {
         if let Some(snap) = self.cached_rows(ns, name, &key) {
             return Ok(snap);
         }
-        refresh(&*self.catalog(), &self.cache, ns, name).await
+        let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
+        self.trim(ns);
+        Ok(snap)
+    }
+
+    /// Mark `ns` as just read, for the cache budget.
+    fn touch(&self, ns: &str) {
+        if ns == SYSTEM_NS {
+            return;
+        }
+        let at = self
+            .cache
+            .clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut used = self.cache.used.lock().unwrap();
+        match used.get_mut(ns) {
+            Some(t) => *t = at,
+            None => {
+                used.insert(ns.to_string(), at);
+            }
+        }
+    }
+
+    /// The bytes of decoded table rows each namespace holds in the cache (the system tables aside).
+    fn cached_bytes(&self) -> HashMap<String, usize> {
+        let entries = self.cache.entries.lock().unwrap();
+        let mut by: HashMap<String, usize> = HashMap::new();
+        for (key, e) in entries.iter() {
+            let Some((ns, _)) = key.rsplit_once('.') else {
+                continue;
+            };
+            if ns == SYSTEM_NS {
+                continue;
+            }
+            // `snap.rows` shares these batches' buffers: count the files only.
+            let bytes: usize = e
+                .files
+                .values()
+                .flat_map(|b| b.iter())
+                .map(|b| b.get_array_memory_size())
+                .sum();
+            *by.entry(ns.to_string()).or_default() += bytes;
+        }
+        by
+    }
+
+    /// Keep the cache within its budget ([`cache_budget`]): drop whole namespaces, least recently read first,
+    /// never `keep` (the one being read), so a namespace bigger than the budget is served and logged, not
+    /// thrown out and loaded again on every read.
+    fn trim(&self, keep: &str) {
+        let budget = cache_budget();
+        let by = self.cached_bytes();
+        let mut total: usize = by.values().sum();
+        crate::metrics::CACHE_BYTES.set(total as i64);
+        if budget == 0 || total <= budget {
+            return;
+        }
+        let used = self.cache.used.lock().unwrap().clone();
+        let mut victims: Vec<(&String, &usize)> = by.iter().filter(|(ns, _)| *ns != keep).collect();
+        victims.sort_by_key(|(ns, _)| used.get(*ns).copied().unwrap_or(0));
+        for (ns, bytes) in victims {
+            if total <= budget {
+                break;
+            }
+            self.evict(ns);
+            total -= bytes;
+            eprintln!(
+                "memstore: cache over its budget ({} MB): dropped {ns} ({} MB) until it is read again",
+                budget >> 20,
+                bytes >> 20
+            );
+        }
+        if total > budget {
+            eprintln!(
+                "memstore: cache over its budget ({} MB) with only {keep} left in it ({} MB)",
+                budget >> 20,
+                total >> 20
+            );
+        }
+        crate::metrics::CACHE_BYTES.set(total as i64);
+    }
+
+    /// Forget everything cached for `ns`: its tables' rows, its visibility states (and the views on them), its
+    /// fact plans and decoded files. The next read loads it again.
+    fn evict(&self, ns: &str) {
+        let prefix = format!("{ns}.");
+        self.cache
+            .entries
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.vis.lock().unwrap().retain(|(n, _), _| n != ns);
+        self.plans.lock().unwrap().remove(ns);
+        // Bumped, never removed: a plan load that began before this must not be cached after it.
+        *self
+            .plan_generation
+            .lock()
+            .unwrap()
+            .entry(ns.to_string())
+            .or_default() += 1;
+        self.tail.lock().unwrap().remove(ns);
+        self.no_side_table
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.cache.used.lock().unwrap().remove(ns);
     }
 
     /// A table's cached rows, if fresh enough to serve without blocking; past the staleness window

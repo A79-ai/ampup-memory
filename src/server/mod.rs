@@ -418,6 +418,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
+    metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
     let metrics_port = match options.metrics_port {

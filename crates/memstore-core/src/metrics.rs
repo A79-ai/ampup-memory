@@ -276,3 +276,13 @@ pub static EXTRACTION_BACKLOG: std::sync::LazyLock<IntGauge> = std::sync::LazyLo
     )
     .unwrap()
 });
+
+/// Bytes of decoded table rows the store's cache holds, the system tables aside: what `MEMSTORE_CACHE_BYTES`
+/// caps. Set after each cold load of a table.
+pub static CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_cache_bytes",
+        "Bytes of decoded table rows the cache holds (MEMSTORE_CACHE_BYTES caps it)",
+    )
+    .unwrap()
+});
