@@ -789,11 +789,16 @@ fn main() -> Result<()> {
         Cmd::Serve { .. } | Cmd::Agent(_) => memstore::report::init(),
         _ => None,
     };
-    // Debug builds poll deep futures (nested query sub-queries over Lance scans) with large
-    // frames; tokio's default 2 MiB worker stacks are too small for them.
+    // Debug builds poll deep futures (nested query sub-queries over Lance scans, the MCP handler's tool calls) with
+    // large frames; tokio's default 2 MiB worker stacks are too small for them, and in a debug build 8 MiB is too:
+    // a session tool's first call overflowed it. Reserved, not committed, so the debug size costs nothing idle.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(8 << 20)
+        .thread_stack_size(if cfg!(debug_assertions) {
+            32 << 20
+        } else {
+            8 << 20
+        })
         .build()?;
     // The command itself is polled by the thread that blocks on it, not a worker: in a debug build its frames (the
     // command's own, then a compile's reading the catalog) outgrow the 8 MiB a process's main thread gets, and

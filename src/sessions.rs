@@ -308,6 +308,80 @@ async fn keep_conversation(
     Ok(true)
 }
 
+/// Writes `kept` as session `id`'s conversation on its row as it stands now, as fire writes it: a step or an end
+/// that landed during the commit keeps its changes. `reopen` reopens a session the server ended idle
+/// ([`reopen_idle`]); any other ended session is refused, never brought back.
+async fn write_conversation(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    kept: Option<String>,
+    reopen: bool,
+) -> Result<()> {
+    let mut fresh = Box::pin(find(store, scope, who, id)).await?;
+    if reopen {
+        reopen_idle(&mut fresh);
+    }
+    let fs = fresh.session.as_mut().expect("a session");
+    if fs.ended_at.is_some() {
+        return Err(refuse(format!("session {id} has ended")));
+    }
+    fs.conversation = kept;
+    store.write_qa(scope, who.user(), &fresh).await
+}
+
+/// Reopens session `l` if the server ended it idle: its owner is back in it (a turn's conversation, or its end
+/// with the transcript), as a person away from the keyboard past the idle time is. The idle end's transcript,
+/// outcome and verdicts are dropped, so the session's fuller end is the one judged. Whether it reopened; a session
+/// ended otherwise stays ended.
+fn reopen_idle(l: &mut Logged) -> bool {
+    let s = l.session.as_mut().expect("a session");
+    if s.ended_at.is_none() || s.ended_by.as_deref() != Some("idle") {
+        return false;
+    }
+    s.ended_at = None;
+    s.ended_by = None;
+    s.verdicts = None;
+    l.episodes.clear();
+    l.answer = None;
+    true
+}
+
+/// Keeps `conversation` as session `id`'s conversation so far, with no model call: a harness's Stop hook sends it
+/// every few minutes, so a long session the server ends idle still has its conversation, and a session it ended
+/// idle while its owner was away reopens ([`reopen_idle`]).
+pub async fn keep(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    signed: &str,
+    id: &str,
+    conversation: &str,
+) -> Result<()> {
+    let mut l = Box::pin(find(store, scope, who, id)).await?;
+    reopen_idle(&mut l);
+    let s = l.session.as_mut().expect("a session");
+    if s.ended_at.is_some() {
+        return Err(refuse(format!("session {id} has ended")));
+    }
+    if Box::pin(keep_conversation(
+        store,
+        scope,
+        who,
+        signed,
+        id,
+        s,
+        Some(conversation),
+    ))
+    .await?
+    {
+        let kept = s.conversation.clone();
+        Box::pin(write_conversation(store, scope, who, id, kept, true)).await?;
+    }
+    Ok(())
+}
+
 /// The note of situation `k`, as the caller may read it.
 async fn served_note(
     store: &Store,
@@ -404,16 +478,8 @@ pub async fn revisit(
     ))
     .await?
     {
-        // The row as it stands now, as fire writes it: a step or an end that landed during the commit keeps its
-        // changes, and an ended session isn't brought back.
         let kept = s.conversation.clone();
-        let mut fresh = Box::pin(find(store, scope, who, &id)).await?;
-        let fs = fresh.session.as_mut().expect("a session");
-        if fs.ended_at.is_some() {
-            return Err(refuse(format!("session {id} has ended")));
-        }
-        fs.conversation = kept;
-        store.write_qa(scope, who.user(), &fresh).await?;
+        Box::pin(write_conversation(store, scope, who, &id, kept, false)).await?;
     }
     let Some(k) = last else {
         return Ok(None);
@@ -682,6 +748,11 @@ pub async fn end(
     args: &Value,
 ) -> Result<Logged> {
     let id = l.answer_id.clone();
+    // Its owner ending a session the server ended idle, with the transcript: the whole transcript replaces the idle
+    // end's. The sweep (no arguments) never reopens one, nor does an end with no transcript to replace it with.
+    if text(args, "transcript").is_some() {
+        reopen_idle(&mut l);
+    }
     let s = l.session.as_mut().expect("a session");
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
@@ -766,7 +837,7 @@ pub async fn judge(
     scope: &Scope,
     who: &Principal,
     cx: &Extractor,
-    mut l: Logged,
+    l: Logged,
 ) -> Result<Logged> {
     let s = l.session.as_ref().expect("a session");
     let mut notes = vec![];
@@ -809,9 +880,16 @@ pub async fn judge(
             Err(e) => json!({"unscored": head(&format!("{e:#}"), 300)}),
         }
     };
-    l.session.as_mut().unwrap().verdicts = Some(verdicts.to_string());
-    store.write_qa(scope, &l.asker.clone(), &l).await?;
-    Ok(l)
+    // On the row as it stands now, and only if it is still the session judged: its owner may have come back to it
+    // during the model call (reopened, or ended it with a fuller transcript), which this copy would undo.
+    let mut fresh = Box::pin(find(store, scope, who, &l.answer_id)).await?;
+    let fs = fresh.session.as_mut().expect("a session");
+    if fs.ended_at.is_none() || fs.verdicts.is_some() || fresh.episodes != l.episodes {
+        return Ok(fresh);
+    }
+    fs.verdicts = Some(verdicts.to_string());
+    store.write_qa(scope, &fresh.asker.clone(), &fresh).await?;
+    Ok(fresh)
 }
 
 /// The judge's reply, kept to the notes the session was served and to the shape asked for.
@@ -875,6 +953,17 @@ pub async fn sweep(
             if l.updated_at > before {
                 continue;
             }
+            // Read again: a turn's conversation may have landed since the list was read.
+            let who = Principal::from_parts(l.asker.clone(), vec![]);
+            let l = match Box::pin(find(store, scope, &who, &l.answer_id)).await {
+                Ok(f)
+                    if f.updated_at <= before
+                        && f.session.as_ref().is_some_and(|s| s.ended_at.is_none()) =>
+                {
+                    f
+                }
+                _ => continue,
+            };
             let asker = l.asker.clone();
             // One session failing doesn't hold up the rest: it is tried again at the next sweep.
             match end(store, scope, &asker, &signed(&asker), l, &Value::Null).await {

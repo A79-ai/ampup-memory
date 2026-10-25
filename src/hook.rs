@@ -502,6 +502,11 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     if event == "end" && !detached && detach(&raw, event, harness).is_ok() {
         return Ok(());
     }
+    // A Stop due to keep the session's conversation (`keep_due`) hands it, and the note, to a copy of this
+    // process as well: a commit takes seconds, which the turn's end shouldn't wait for.
+    if event == "stop" && !detached && keep_due(&input) && detach(&raw, event, harness).is_ok() {
+        return Ok(());
+    }
     let timeout = match (ending || event == "end", detached) {
         (_, true) => Duration::from_secs(30),
         (true, false) => Duration::from_millis(900),
@@ -521,12 +526,22 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             remembered
         }
         "session-end" => remember_session(&client, &input, 0, harness).await,
+        "stop" if detached => {
+            let (remembered, kept) = tokio::join!(
+                remember_session(&client, &input, EVERY, harness),
+                keep_session(&client, &input, harness)
+            );
+            if let Err(e) = kept {
+                warn(format!("the session's conversation wasn't kept: {e:#}"));
+            }
+            remembered
+        }
         "stop" => remember_session(&client, &input, EVERY, harness).await,
         "session-start" => {
             let repo = repo_name(&input);
             let about = format!("about {repo}");
             let (opened, recalled, imported) = tokio::join!(
-                open_session(&client, &input, harness, ""),
+                continue_or_open(&client, &input, harness),
                 recall(&client, &repo, &about),
                 import_starter(&client, &input)
             );
@@ -1123,6 +1138,11 @@ async fn open_session(
         .as_str()
         .context("start_session answered no session_id")?;
     std::fs::write(m, id)?;
+    // Where in the harness's transcript this session starts: a resumed conversation's earlier turns were another
+    // session's, and its trace leaves them out.
+    if let Some(f) = marker("from", session_of(input)) {
+        let _ = std::fs::write(f, transcript_entries(input, harness).len().to_string());
+    }
     // The agent asks for advice again, when the task changes, in this session (the `memstore-advice` skill).
     let mut context = format!(
         "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it)"
@@ -1188,15 +1208,93 @@ fn capped(text: &str) -> String {
 
 /// Ends this harness session's memstore session (`end_session`) with the condensed transcript (none with
 /// `MEMSTORE_CAPTURE=off`).
+/// The harness transcript's entries (none when there is no transcript yet).
+fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
+    transcript_of(input)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| entries_of(&t, harness))
+        .unwrap_or_default()
+}
+
+/// The stretch of the transcript since this harness session's memstore session started (`open_session` keeps
+/// where), as a run.
+fn trace_since(input: &Value, harness: Harness) -> Segment {
+    let entries = transcript_entries(input, harness);
+    let from: usize = marker("from", session_of(input))
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0);
+    segment(entries.get(from..).unwrap_or_default(), harness)
+}
+
+/// At a SessionStart: a resumed conversation or a compacted one continues the memstore session this harness
+/// session has open (one session, not one per resume); anything else opens one.
+async fn continue_or_open(
+    client: &Client,
+    input: &Value,
+    harness: Harness,
+) -> Result<Option<String>> {
+    let source = field(input, &["source"]).unwrap_or_default();
+    match session_id(input) {
+        Some(id) if ["resume", "compact"].contains(&source) => Ok(Some(format!(
+            "memstore session: {id} (continued; pass it as session_id to get_advice when the task changes; the \
+             hooks end it)"
+        ))),
+        _ => open_session(client, input, harness, "").await,
+    }
+}
+
+/// How often at most a Stop sends the session's conversation so far: well inside the server's idle time (30
+/// minutes by default), so a session someone is working in is never ended idle, and a session ended idle while
+/// they were away reopens with their next turn.
+const KEEP_EVERY: Duration = Duration::from_secs(300);
+
+/// The most of the conversation a Stop sends: the server keeps its last 20,000 characters.
+const KEEP_CHARS: usize = 20_000;
+
+/// Whether this Stop sends the conversation: the session is open and none was sent in the last [`KEEP_EVERY`].
+/// Marks it sent when due, so two Stops close together send it once.
+fn keep_due(input: &Value) -> bool {
+    if std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() == "off" || session_id(input).is_none()
+    {
+        return false;
+    }
+    let Some(m) = marker("kept", session_of(input)) else {
+        return false;
+    };
+    let fresh = std::fs::metadata(&m)
+        .and_then(|md| md.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < KEEP_EVERY));
+    !fresh && std::fs::write(&m, "").is_ok()
+}
+
+/// Sends the session's conversation so far (its trace since it started, the end of it) with a Stop event, which
+/// the server keeps with no model call.
+async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Result<()> {
+    let Some(id) = session_id(input) else {
+        return Ok(());
+    };
+    let trace = trace_since(input, harness).trace;
+    if trace.trim().is_empty() {
+        return Ok(());
+    }
+    let n = trace.chars().count();
+    let tail: String = trace.chars().skip(n.saturating_sub(KEEP_CHARS)).collect();
+    client
+        .tool(
+            "get_advice",
+            json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": tail}),
+        )
+        .await?;
+    Ok(())
+}
+
 async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result<()> {
     let Some(id) = session_id(input) else {
         return Ok(());
     };
     let capture = std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() != "off";
-    let seg = transcript_of(input)
-        .filter(|_| capture)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| segment(&entries_of(&t, harness), harness));
+    let seg = capture.then(|| trace_since(input, harness));
     let mut args = json!({"session_id": id});
     if let Some(seg) = seg {
         if !seg.trace.trim().is_empty() {
@@ -1206,13 +1304,15 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
             args["outcome"] = json!(o);
         }
     }
-    client.tool("end_session", args).await?;
-    for kind in ["session", "advised"] {
+    let ended = client.tool("end_session", args).await;
+    // Gone whether or not the end landed: a session the server refuses to end (ended already) is no longer this
+    // harness session's, and a stale marker would hold up the next one's.
+    for kind in ["session", "advised", "from", "kept"] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);
         }
     }
-    Ok(())
+    ended.map(|_| ())
 }
 
 /// Hands a session-end hook to a copy of this process that outlives it, and returns at once: the copy gets the
