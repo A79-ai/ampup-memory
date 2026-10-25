@@ -6511,14 +6511,24 @@ pub async fn append(
             // go unless an earlier try's answer was lost (it may still land): a forget or an org delete can't reach
             // a file no snapshot references.
             (true, OnConflict::Fail) => {
-                let refused = e.chain().any(|c| {
-                    c.downcast_ref::<iceberg::Error>()
-                        .is_some_and(|ie| ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts)
-                });
-                if attempt == 0 && refused {
-                    for f in &ours {
-                        let _ = table.file_io().delete(f).await;
+                // Whether one of our tries landed after all (an answer lost, a retry inside the transaction then
+                // refused): a snapshot added since the pinned one names our files. Then the write is done.
+                match added_since(&fresh, &table, &ours).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        let refused = e.chain().any(|c| {
+                            c.downcast_ref::<iceberg::Error>().is_some_and(|ie| {
+                                ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                            })
+                        });
+                        if attempt == 0 && refused {
+                            for f in &ours {
+                                let _ = table.file_io().delete(f).await;
+                            }
+                        }
                     }
+                    // Unknown: the files stay.
+                    Err(_) => {}
                 }
                 return Err(e);
             }
@@ -6529,6 +6539,38 @@ pub async fn append(
         }
     }
     unreachable!()
+}
+
+/// Whether a snapshot of `fresh` that `base` doesn't have added a manifest naming any of `paths` (cheap: only the
+/// snapshots committed since `base` are read, and only the manifests they added).
+async fn added_since(fresh: &Table, base: &Table, paths: &HashSet<String>) -> Result<bool> {
+    let known: HashSet<i64> = base
+        .metadata()
+        .snapshots()
+        .map(|s| s.snapshot_id())
+        .collect();
+    for s in fresh.metadata().snapshots() {
+        if known.contains(&s.snapshot_id()) {
+            continue;
+        }
+        let Some(list) = manifest_list(fresh, s).await? else {
+            anyhow::bail!("an encrypted manifest list");
+        };
+        for m in list.entries() {
+            if m.added_snapshot_id != s.snapshot_id() {
+                continue;
+            }
+            let manifest = m.load_manifest(fresh.file_io()).await?;
+            if manifest
+                .entries()
+                .iter()
+                .any(|e| paths.contains(e.data_file().file_path()))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Write `columns` as new data files of `table` (matched to its current schema by name, as [`append`]

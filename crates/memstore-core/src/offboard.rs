@@ -545,7 +545,17 @@ impl Store {
                     ))
                     .await);
                 }
-                Err(e) => return Err(discard(e).await),
+                // The commit may have landed (an answer lost, a failed reload): the new files go only once a
+                // reload shows it didn't; if it did, carry on; if that can't be told, they stay (unreferenced).
+                Err(e) => match self.load_fresh(ident).await {
+                    Ok(t) if has_rewrite(&t, &rewrite_id) => break,
+                    Ok(_) => return Err(discard(e).await),
+                    Err(again) => {
+                        return Err(e.context(format!(
+                            "whether it landed is unknown ({again:#}): its new files were kept"
+                        )));
+                    }
+                },
             }
         }
         // The rows carried over, as they are: counted, and checked against `keep`.
@@ -675,10 +685,7 @@ impl Store {
         }
         let now = self.load_fresh(table.identifier()).await?;
         // A commit whose answer was lost: the table has our snapshot.
-        let ours = now.metadata().snapshots().any(|s| {
-            s.summary().additional_properties.get(REWRITE_ID_PROP) == Some(&rewrite_id.to_string())
-        });
-        Ok((!ours).then_some(now))
+        Ok((!has_rewrite(&now, rewrite_id)).then_some(now))
     }
 
     /// Take the sweep mark off `ident` without deleting anything ([`SWEEP_PROP`]).
@@ -1376,6 +1383,16 @@ async fn with_manifests(
         builder = builder.metadata_location(loc);
     }
     Ok(builder.build()?)
+}
+
+/// Whether `table` has the snapshot of the rewrite `rewrite_id` ([`REWRITE_ID_PROP`]).
+fn has_rewrite(table: &iceberg::table::Table, rewrite_id: &str) -> bool {
+    table.metadata().snapshots().any(|s| {
+        s.summary()
+            .additional_properties
+            .get(REWRITE_ID_PROP)
+            .is_some_and(|id| id == rewrite_id)
+    })
 }
 
 /// The files some snapshots reference: their manifest lists, the manifests those list, the data (and delete) files
