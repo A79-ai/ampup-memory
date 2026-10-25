@@ -1078,18 +1078,36 @@ pub(crate) async fn build_index(
     name: &str,
     params: &dyn lance_index::IndexParams,
 ) -> Result<()> {
-    let built = ds.load_indices().await?.iter().any(|i| {
-        i.name == name
-            && i.fragment_bitmap.as_ref().is_some_and(|b| {
-                ds.fragments()
-                    .iter()
-                    .all(|f| u32::try_from(f.id).is_ok_and(|id| b.contains(id)))
-            })
-    });
-    if built {
+    let indices = ds.load_indices().await?;
+    let mine: Vec<_> = indices.iter().filter(|i| i.name == name).collect();
+    let covered = |id: u64| {
+        u32::try_from(id).is_ok_and(|id| {
+            mine.iter()
+                .any(|i| i.fragment_bitmap.as_ref().is_some_and(|b| b.contains(id)))
+        })
+    };
+    if !mine.is_empty() && ds.fragments().iter().all(|f| covered(f.id)) {
         return Ok(());
     }
     let uri = ds.uri().to_string();
+    if !mine.is_empty() {
+        // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
+        // for staging's ampup passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
+        // ponytail: deltas accumulate, one per update; merge or retrain them offline when search slows.
+        return retrying(&format!("index {name} of {uri} (new rows)"), || {
+            let mut ds = ds.clone();
+            async move {
+                ds.optimize_indices(
+                    &lance_index::optimize::OptimizeOptions::append()
+                        .index_names(vec![name.into()]),
+                )
+                .await?;
+                Ok(ds)
+            }
+        })
+        .await
+        .map(|d| *ds = d);
+    }
     retrying(&format!("index {name} of {uri}"), || {
         let mut ds = ds.clone();
         async move {
@@ -1461,8 +1479,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let closed = open_part(base, scope, Part::Closed).await?;
     for (ds, time_cols) in [(open, false), (closed, true)] {
         let Some(mut ds) = ds else { continue };
-        // ponytail: full index rebuild per update; switch to optimize_indices (merge new
-        // fragments into the existing indexes) when rebuild time at 10M facts matters.
+        // New rows go into delta indexes beside the existing ones (`build_index`); a scope with no index yet
+        // gets a full build.
         for (col, _, _) in FTS_FIELDS {
             build_index(
                 &mut ds,
@@ -3074,4 +3092,103 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
     TAIL_CACHE.lock().unwrap().clear();
     remove_dir(&dir).await
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use arrow_array::{FixedSizeListArray, StringArray, types::Float32Type};
+
+    fn rows(from: usize, n: usize) -> (Arc<Schema>, RecordBatch) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 8),
+                false,
+            ),
+        ]));
+        let text =
+            StringArray::from_iter_values((from..from + n).map(|i| format!("note {i} word{i}")));
+        let vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (from..from + n).map(|i| Some((0..8).map(move |d| Some(((i * 7 + d) % 13) as f32)))),
+            8,
+        );
+        let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(text), Arc::new(vec)]).unwrap();
+        (schema, b)
+    }
+
+    /// A second update indexes only the new rows, beside the existing indexes, instead of training on every
+    /// row again; the new rows are found by both indexes, and an update with nothing new does nothing.
+    #[tokio::test]
+    async fn an_index_takes_new_rows_without_a_rebuild() {
+        let dir = std::env::temp_dir().join(format!("memstore-index-{}", uuid::Uuid::new_v4()));
+        let uri = dir.join("p.lance").display().to_string();
+        let (schema, b) = rows(0, 300);
+        let mut ds = append_rows(&uri, vec![b], schema.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let ivf = lance::index::vector::VectorIndexParams::ivf_flat(
+            4,
+            lance_linalg::distance::MetricType::L2,
+        );
+        let fts = InvertedIndexParams::default();
+        build_index(&mut ds, &["vec"], IndexType::Vector, "vec", &ivf)
+            .await
+            .unwrap();
+        build_index(&mut ds, &["text"], IndexType::Inverted, "text", &fts)
+            .await
+            .unwrap();
+        let first: HashSet<_> = ds
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .map(|i| i.uuid)
+            .collect();
+
+        let (_, b) = rows(300, 50);
+        let mut ds = append_rows(&uri, vec![b], schema).await.unwrap().unwrap();
+        build_index(&mut ds, &["vec"], IndexType::Vector, "vec", &ivf)
+            .await
+            .unwrap();
+        build_index(&mut ds, &["text"], IndexType::Inverted, "text", &fts)
+            .await
+            .unwrap();
+
+        // The first indexes are still there: the new rows went into deltas, nothing was rebuilt.
+        let now = ds.load_indices().await.unwrap();
+        assert!(
+            first.iter().all(|u| now.iter().any(|i| i.uuid == *u)),
+            "an index was rebuilt"
+        );
+        let hits = ds
+            .scan()
+            .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                "word321".into(),
+            ))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(hits.num_rows(), 1, "a new row is found by the text index");
+        let q = arrow_array::Float32Array::from_iter_values(
+            (0..8).map(|d| ((321 * 7 + d) % 13) as f32),
+        );
+        let near = ds
+            .scan()
+            .nearest("vec", &q, 1)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(near.num_rows(), 1);
+
+        let v = ds.version().version;
+        build_index(&mut ds, &["vec"], IndexType::Vector, "vec", &ivf)
+            .await
+            .unwrap();
+        assert_eq!(ds.version().version, v, "nothing new, nothing written");
+    }
 }
