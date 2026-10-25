@@ -583,6 +583,9 @@ struct IndexArgs {
     /// With --wait: give up after this many seconds
     #[arg(long, default_value_t = 600)]
     timeout: u64,
+    /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+    #[arg(long)]
+    local: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -1226,6 +1229,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
             return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
         }
+        Cmd::Index(IndexArgs {
+            cmd: None,
+            scope: Some(scope),
+            wait: false,
+            local: Some(dir),
+            ..
+        }) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return index_scope(&store, &Scope::parse(scope)?).await;
+        }
         Cmd::Check(
             c @ CheckCmd::Collisions {
                 local: Some(dir), ..
@@ -1821,6 +1834,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             wait: true,
             branch,
             timeout,
+            ..
         }) => {
             let s = memstore::search::manage::wait(
                 &store,
@@ -1841,32 +1855,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope: Some(scope),
             ..
         }) => {
-            let scope = Scope::parse(&scope)?;
-            // Texts embedded by the model and reused from the embedding cache, during what follows.
-            let since = |(h0, m0): (u64, u64)| {
-                let (h, m) = memstore::search::embed_cache::counts();
-                (m - m0, h - h0)
-            };
-            let (t, c) = (
-                std::time::Instant::now(),
-                memstore::search::embed_cache::counts(),
-            );
-            let (rows, files) = memstore::search::update(&store, &scope).await?;
-            let (embedded, reused) = since(c);
-            println!(
-                "indexed {rows} rows from {files} new data files ({embedded} embedded, {reused} from the embedding cache) in {:.1}s",
-                t.elapsed().as_secs_f64()
-            );
-            let (t, c) = (
-                std::time::Instant::now(),
-                memstore::search::embed_cache::counts(),
-            );
-            let (passages, files, _) = memstore::search::passages::update(&store, &scope).await?;
-            let (embedded, reused) = since(c);
-            println!(
-                "indexed {passages} passages ({embedded} embedded, {reused} from the embedding cache, the rest kept their vectors) from {files} new episodes files in {:.1}s",
-                t.elapsed().as_secs_f64()
-            );
+            index_scope(&store, &Scope::parse(&scope)?).await?;
         }
         Cmd::Serve {
             scope,
@@ -2103,6 +2092,36 @@ async fn backfill(
     };
     let r = memstore::extract::goals::backfill(store, &Scope::parse(scope)?, &ex, &opts).await?;
     println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
+/// Bring a scope's facts and passage indexes up to date (`memstore index <scope>`).
+async fn index_scope(store: &Store, scope: &Scope) -> Result<()> {
+    // Texts embedded by the model and reused from the embedding cache, during what follows.
+    let since = |(h0, m0): (u64, u64)| {
+        let (h, m) = memstore::search::embed_cache::counts();
+        (m - m0, h - h0)
+    };
+    let (t, c) = (
+        std::time::Instant::now(),
+        memstore::search::embed_cache::counts(),
+    );
+    let (rows, files) = memstore::search::update(store, scope).await?;
+    let (embedded, reused) = since(c);
+    println!(
+        "indexed {rows} rows from {files} new data files ({embedded} embedded, {reused} from the embedding cache) in {:.1}s",
+        t.elapsed().as_secs_f64()
+    );
+    let (t, c) = (
+        std::time::Instant::now(),
+        memstore::search::embed_cache::counts(),
+    );
+    let (passages, files, _) = memstore::search::passages::update(store, scope).await?;
+    let (embedded, reused) = since(c);
+    println!(
+        "indexed {passages} passages ({embedded} embedded, {reused} from the embedding cache, the rest kept their vectors) from {files} new episodes files in {:.1}s",
+        t.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
