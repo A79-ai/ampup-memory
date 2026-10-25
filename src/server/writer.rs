@@ -12,71 +12,143 @@
 //! - `beat-<n>`: the holder's heartbeat, rewritten every [`BEAT`] by the holder alone, and marked released
 //!   when it stops.
 //!
-//! A server takes epoch n+1 only when epoch n's holder released it or hasn't beaten for [`TTL`]. A holder
-//! stops writing as soon as it sees a newer epoch, and once its last heartbeat is [`FENCE`] old (less than
-//! [`TTL`], so it has stopped before anyone may take over), however long a heartbeat write hangs. On a
-//! rolling deploy the old server holds the lease until it is stopped (SIGTERM releases it), and the new one
-//! starts writing within a [`BEAT`] of that.
+//! A server takes epoch n+1 only when epoch n's holder released it, or when epoch n's heartbeat hasn't
+//! changed for [`TTL`] as the waiting server's own clock runs (it compares what it reads, never the holder's
+//! clock with its own). A holder stops writing as soon as it sees a newer epoch, and once its last heartbeat
+//! is [`FENCE`] old by its own clock (less than [`TTL`], so it has stopped before anyone may take over),
+//! however long a heartbeat write hangs. Its background work goes through a store fenced by the lease
+//! ([`crate::Store::fenced`]), so a commit is refused, not written, once the lease is lost, even mid-round.
+//! On a rolling deploy the old server stops its background work and releases the lease on SIGTERM, and the
+//! new one starts writing within a [`BEAT`] of that.
 //!
-//! Until the lease's location is known (the catalog answers) a server doesn't write. Only
-//! `MEMSTORE_WRITER_LEASE=off` makes a server write without it: for a catalog no other server shares.
+//! The lease is reached the way the catalog reaches the system tables: with the ledger table's own storage
+//! credentials (vended per table by Snowflake, Databricks and other REST catalogs, or the ones the catalog
+//! was configured with), taken again every few minutes, since vended credentials and tokens last about an
+//! hour. Where those credentials reach only the ledger's own directory (vended credentials are scoped to a
+//! table), the lease lives in it (`<ledger>/_writer/`): every server on the catalog finds the same place,
+//! since each tries the system tables' directory first. A location of a kind the lease can't be kept in
+//! (anything but a local directory, `gs://`, `s3://` or an Azure `abfss://` path) is an error: logged,
+//! `memstore_writer_lease_failing` is 1, and `/ready` answers 503 saying so, rather than every server
+//! writing (or none). Until the lease's location is known (the catalog answers) a server doesn't write.
+//! Only `MEMSTORE_WRITER_LEASE=off` makes a server write without it: for a catalog no other server shares.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::Store;
 
 /// How often the holder beats, and a waiting server looks.
 pub const BEAT: Duration = Duration::from_secs(10);
-/// A holder that hasn't beaten for this long has lost the lease: another server may take it.
+/// A holder whose heartbeat hasn't changed for this long has lost the lease: another server may take it.
 pub const TTL: Duration = Duration::from_secs(60);
 /// A holder whose last heartbeat is this old stops writing, before anyone may take over.
 pub const FENCE: Duration = Duration::from_secs(40);
+/// How often the lease's storage credentials are taken again from the catalog (and after a failed beat).
+const RECREDENTIAL: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize)]
 struct Beat {
     holder: String,
-    /// µs since the epoch, the holder's clock.
+    /// µs since the epoch, the holder's clock: for people reading the object, never compared.
     at: i64,
     #[serde(default)]
     released: bool,
+}
+
+/// Where the lease lives, and how it is reached now.
+struct Place {
+    /// `<location>/_writer`, for the logs and `/ready`.
+    dir: String,
+    op: opendal::Operator,
+    /// When `op`'s credentials were taken.
+    built: Instant,
 }
 
 pub struct Lease {
     /// No lease kept: this server writes alone (`MEMSTORE_WRITER_LEASE=off`).
     alone: bool,
     held: AtomicBool,
-    /// When this server's last heartbeat as holder landed (µs since the epoch): it holds the lease only
-    /// while that is under [`FENCE`] old.
+    /// When this server's last heartbeat as holder was taken (µs on this process's monotonic clock, [`mono`]),
+    /// once it landed: it holds the lease only while that is under [`FENCE`] old.
     beat_ok: AtomicI64,
-    /// Released for good: the server is stopping, and never takes the lease again.
+    /// Stopped for good: the server is stopping, and never writes or takes the lease again.
     stopped: AtomicBool,
-    /// Where the lease lives, once the catalog said.
-    op: OnceLock<opendal::Operator>,
+    place: Mutex<Option<Place>>,
+    /// Why the lease can't be kept where the catalog is, if so: `/ready` answers 503 with it.
+    unplaceable: Mutex<Option<String>>,
+    /// The last failure to beat or take the lease, until one succeeds.
+    failing: Mutex<Option<String>>,
     holder: String,
     /// The epoch this server holds.
     mine: tokio::sync::Mutex<Option<u64>>,
+    /// The newest epoch's heartbeat as this server last read it, and when it first read it so: a heartbeat
+    /// unchanged for [`TTL`] has lapsed.
+    seen: Mutex<Option<(u64, Vec<u8>, Instant)>>,
+}
+
+/// An error as it may be logged: its chain, with every URL's query string dropped. Storage errors (opendal's
+/// `uri` context, a catalog's file IO) name the request's URL, whose query can hold a signed URL's signature or
+/// a vended SAS token; the scheme, host and path stay, which is what a reader needs.
+pub fn redacted(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    let mut out = String::with_capacity(text.len());
+    let mut in_url = false;
+    let mut dropping = false;
+    let mut word_start = 0;
+    for (i, c) in text.char_indices() {
+        let ends_word = c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ')' | ']' | '>');
+        if ends_word {
+            in_url = false;
+            dropping = false;
+            word_start = i + c.len_utf8();
+            out.push(c);
+            continue;
+        }
+        if !in_url && text[word_start..i].ends_with(":/") && c == '/' {
+            in_url = true;
+        }
+        if in_url && c == '?' {
+            dropping = true;
+            out.push_str("?<redacted>");
+        }
+        if !dropping {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// µs since this process started, on a clock that never goes back.
+fn mono() -> i64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_micros() as i64
 }
 
 impl Lease {
     fn new(alone: bool) -> Arc<Lease> {
         let host = std::env::var("HOSTNAME").unwrap_or_default();
+        mono();
         Arc::new(Lease {
             alone,
             held: AtomicBool::new(false),
-            beat_ok: AtomicI64::new(0),
+            beat_ok: AtomicI64::new(i64::MIN / 2),
             stopped: AtomicBool::new(false),
-            op: OnceLock::new(),
+            place: Mutex::new(None),
+            unplaceable: Mutex::new(None),
+            failing: Mutex::new(None),
             holder: format!(
                 "{host}:{}:{}",
                 std::process::id(),
                 uuid::Uuid::new_v4().simple()
             ),
             mine: Default::default(),
+            seen: Mutex::new(None),
         })
     }
 
@@ -90,30 +162,88 @@ impl Lease {
         Lease::new(false)
     }
 
-    /// Whether this server does the background writing now. Checked before every round of it.
+    /// Whether this server does the background writing now. Checked before every round of it, every scope
+    /// in a round, and (through a fenced store, [`Lease::fence`]) every commit.
     pub fn holds(&self) -> bool {
-        self.alone
-            || (self.held.load(Ordering::Acquire)
-                && crate::now_micros() - self.beat_ok.load(Ordering::Acquire)
-                    < FENCE.as_micros() as i64)
+        !self.stopped.load(Ordering::Acquire)
+            && (self.alone
+                || (self.held.load(Ordering::Acquire)
+                    && mono() - self.beat_ok.load(Ordering::Acquire) < FENCE.as_micros() as i64))
+    }
+
+    /// [`Lease::holds`], as a store's fence ([`crate::Store::fenced`]).
+    pub fn fence(self: &Arc<Self>) -> crate::Fence {
+        let me = self.clone();
+        Arc::new(move || me.holds())
+    }
+
+    /// Why the lease can't be kept where this server's catalog is (a location of a kind that takes none): the
+    /// server isn't ready while so.
+    pub fn unplaceable(&self) -> Option<String> {
+        self.unplaceable.lock().unwrap().clone()
+    }
+
+    /// For `/ready`, which answers without credentials: whether this server writes, and the lease's state
+    /// (`off`, `locating`, `kept`, `failing` or `unplaceable`; the log says where it is and why).
+    pub fn status(&self) -> Value {
+        let lease = if self.alone {
+            "off"
+        } else if self.unplaceable.lock().unwrap().is_some() {
+            "unplaceable"
+        } else if self.place.lock().unwrap().is_none() {
+            "locating"
+        } else if self.failing.lock().unwrap().is_some() {
+            "failing"
+        } else {
+            "kept"
+        };
+        json!({"writer": self.holds(), "lease": lease})
+    }
+
+    fn report(&self) {
+        crate::metrics::WRITER_LEASE_HELD.set(i64::from(self.holds()));
+        let failing = self.unplaceable.lock().unwrap().is_some()
+            || self.failing.lock().unwrap().is_some();
+        crate::metrics::WRITER_LEASE_FAILING.set(i64::from(failing));
     }
 
     /// Keep the lease for as long as the server runs: find where it lives, then take it when it's free and
     /// beat while holding it.
     pub async fn run(self: Arc<Self>, store: impl Fn() -> Store + Send + 'static) {
         if self.alone {
+            self.report();
             return;
         }
         let mut wait = Duration::from_secs(1);
-        while self.op.get().is_none() {
-            match store().system_location().await.and_then(|l| operator(&l)) {
-                Ok(op) => {
-                    let _ = self.op.set(op);
+        loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            // Bounded: a catalog or store that hangs is a failure to say (and retry), not a silent wait.
+            let located = match tokio::time::timeout(3 * BEAT, locate(&store())).await {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!(
+                    "finding it took over {}s",
+                    (3 * BEAT).as_secs()
+                )),
+            };
+            match located {
+                Ok(Located::At(place)) => {
+                    eprintln!("writer lease: kept at {}", place.dir);
+                    *self.place.lock().unwrap() = Some(place);
+                    break;
+                }
+                Ok(Located::Never(why)) => {
+                    eprintln!("ERROR writer lease: {why}: nothing is written in the background, and /ready answers 503");
+                    *self.unplaceable.lock().unwrap() = Some(why);
+                    self.report();
+                    return;
                 }
                 Err(e) => {
-                    eprintln!(
-                        "writer lease: not known yet, nothing written in the background: {e:#}"
-                    );
+                    let e = redacted(&e);
+                    eprintln!("writer lease: not known yet, nothing written in the background: {e}");
+                    *self.failing.lock().unwrap() = Some(e);
+                    self.report();
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(BEAT);
                 }
@@ -123,57 +253,121 @@ impl Lease {
             if self.stopped.load(Ordering::Acquire) {
                 return;
             }
+            let stale = {
+                let place = self.place.lock().unwrap();
+                place.as_ref().is_none_or(|p| p.built.elapsed() >= RECREDENTIAL)
+            } || self.failing.lock().unwrap().is_some();
+            if stale {
+                self.recredential(&store()).await;
+            }
             // A heartbeat that hangs is a failed one: the fence holds whatever the store does.
             let r = match tokio::time::timeout(BEAT, self.tick()).await {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("the lease took over {}s", BEAT.as_secs())),
             };
-            if let Err(e) = r {
-                let mut mine = self.mine.lock().await;
-                let age = crate::now_micros() - self.beat_ok.load(Ordering::Acquire);
-                match *mine {
-                    Some(n) if age >= TTL.as_micros() as i64 => {
-                        // Someone else may hold it now: take it again only as a newcomer.
-                        *mine = None;
-                        self.held.store(false, Ordering::Release);
-                        eprintln!(
-                            "writer lease: epoch {n} lapsed, background writing stopped: {e:#}"
-                        );
+            match r {
+                Ok(()) => *self.failing.lock().unwrap() = None,
+                Err(e) => {
+                    let e = redacted(&e);
+                    *self.failing.lock().unwrap() = Some(e.clone());
+                    let mut mine = self.mine.lock().await;
+                    let age = mono() - self.beat_ok.load(Ordering::Acquire);
+                    match *mine {
+                        Some(n) if age >= TTL.as_micros() as i64 => {
+                            // Someone else may hold it now: take it again only as a newcomer.
+                            *mine = None;
+                            self.held.store(false, Ordering::Release);
+                            eprintln!(
+                                "writer lease: epoch {n} lapsed, background writing stopped: {e}"
+                            );
+                        }
+                        Some(n) => eprintln!("writer lease: heartbeat of epoch {n} failed: {e}"),
+                        None => eprintln!("writer lease: {e}"),
                     }
-                    Some(n) => eprintln!("writer lease: heartbeat of epoch {n} failed: {e:#}"),
-                    None => eprintln!("writer lease: {e:#}"),
                 }
             }
+            self.report();
             tokio::time::sleep(BEAT).await;
         }
     }
 
+    /// The lease's storage credentials, taken again from the ledger's latest load (vended ones last about an
+    /// hour). The lease stays where it is; a failure keeps the credentials it had.
+    async fn recredential(&self, store: &Store) {
+        let Some(dir) = self.place.lock().unwrap().as_ref().map(|p| p.dir.clone()) else {
+            return;
+        };
+        let built = async {
+            let s = store.system_storage().await?;
+            operator(&dir, &s.props)
+        };
+        let built = match tokio::time::timeout(BEAT, built).await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("the catalog took over {}s", BEAT.as_secs())),
+        };
+        match built {
+            Ok(op) => {
+                *self.place.lock().unwrap() = Some(Place {
+                    dir,
+                    op,
+                    built: Instant::now(),
+                })
+            }
+            Err(e) => eprintln!("writer lease: storage credentials not renewed (kept): {}", redacted(&e)),
+        }
+    }
+
+    fn op(&self) -> Result<opendal::Operator> {
+        self.place
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.op.clone())
+            .context("the writer lease's location isn't known yet")
+    }
+
     async fn tick(&self) -> Result<()> {
-        let op = self.op.get().expect("a lease location");
+        let op = self.op()?;
         let mut mine = self.mine.lock().await;
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        let epochs: Vec<u64> = op
-            .list("/")
-            .await
-            .context("list the writer lease")?
-            .iter()
-            .filter_map(|e| e.name().strip_prefix("epoch-")?.parse::<u64>().ok())
-            .collect();
+        let listed = op.list("/").await.context("list the writer lease")?;
+        let number = |prefix: &str| -> Vec<u64> {
+            listed
+                .iter()
+                .filter_map(|e| e.name().strip_prefix(prefix)?.parse::<u64>().ok())
+                .collect()
+        };
+        let epochs = number("epoch-");
         let top = epochs.iter().copied().max();
+        // The next epoch is past every one ever seen here, heartbeats included: an epoch object that went
+        // missing (a cleanup of the directory it is in) never lets its number be taken again.
+        let newest = top.into_iter().chain(number("beat-")).max();
         if let Some(n) = *mine {
-            if top.is_some_and(|t| t > n) {
+            // Ours no longer: a newer epoch, or ours gone (its holder can't tell it still holds it).
+            let lost = top.is_some_and(|t| t > n) || !epochs.contains(&n);
+            // Past the fence (heartbeats failing for FENCE): a waiter may have judged it lapsed and taken the
+            // next epoch after this listing. Not resumed: taken again as the next epoch, if still free.
+            let fenced = mono() - self.beat_ok.load(Ordering::Acquire) >= FENCE.as_micros() as i64;
+            if lost || fenced {
                 *mine = None;
-                if self.held.swap(false, Ordering::AcqRel) {
+                if self.held.swap(false, Ordering::AcqRel) || lost {
                     eprintln!(
-                        "writer lease: epoch {} was taken after ours ({n}): background writing stopped",
-                        top.unwrap()
+                        "writer lease: epoch {n} {}: background writing stopped",
+                        if lost {
+                            "was taken after ours, or is gone"
+                        } else {
+                            "is past its fence"
+                        }
                     );
                 }
-                return Ok(());
+                if lost {
+                    return Ok(());
+                }
+                return self.take(&op, &mut *mine, newest.map_or(n + 1, |m| m.max(n) + 1)).await;
             }
-            self.beat(n, false).await?;
+            self.beat(&op, n, false).await?;
             if !self.held.swap(true, Ordering::AcqRel) {
                 eprintln!("writer lease: heartbeat back (epoch {n}): background writing resumed");
             }
@@ -186,12 +380,21 @@ impl Lease {
         }
         let free = match top {
             None => true,
-            Some(n) => self.lapsed(n).await?,
+            Some(n) => self.lapsed(&op, n).await?,
         };
         if !free {
             return Ok(());
         }
-        let next = top.map_or(1, |n| n + 1);
+        self.take(&op, &mut *mine, newest.map_or(1, |n| n + 1)).await
+    }
+
+    /// Take epoch `next` if no one has: a conditional create, so of several servers exactly one gets it.
+    async fn take(
+        &self,
+        op: &opendal::Operator,
+        mine: &mut Option<u64>,
+        next: u64,
+    ) -> Result<()> {
         let body = serde_json::to_vec(&Beat {
             holder: self.holder.clone(),
             at: crate::now_micros(),
@@ -203,7 +406,7 @@ impl Lease {
             Err(e) => return Err(e).context("take the writer lease"),
         }
         *mine = Some(next);
-        self.beat(next, false).await?;
+        self.beat(op, next, false).await?;
         self.held.store(true, Ordering::Release);
         eprintln!(
             "writer lease: epoch {next} is ours ({}): this server does the background writing",
@@ -212,62 +415,83 @@ impl Lease {
         Ok(())
     }
 
-    /// Whether epoch `n`'s holder let it go: released, or no heartbeat (nor the epoch itself) for [`TTL`].
-    /// One that can't be read is held: never two writers on a guess.
-    async fn lapsed(&self, n: u64) -> Result<bool> {
-        let op = self.op.get().expect("a lease location");
+    /// Whether epoch `n`'s holder let it go: released, or its heartbeat (or, before its first, the epoch
+    /// itself) unchanged for [`TTL`] since this server first read it so. Only this server's clock is used:
+    /// a holder's clock that runs ahead or behind never shortens the wait. One that can't be read is held:
+    /// never two writers on a guess.
+    async fn lapsed(&self, op: &opendal::Operator, n: u64) -> Result<bool> {
         let read = |path: String| async move {
             match op.read(&path).await {
-                Ok(b) => serde_json::from_slice::<Beat>(&b.to_vec())
-                    .map(Some)
-                    .with_context(|| format!("{path} is unreadable: held")),
+                Ok(b) => Ok(Some(b.to_vec())),
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(anyhow::Error::from(e).context(format!("read {path}"))),
             }
         };
-        let last = match read(beat(n)).await? {
-            Some(b) if b.released => return Ok(true),
-            Some(b) => Some(b.at),
-            None => read(epoch(n)).await?.map(|b| b.at),
+        let body = match read(beat(n)).await? {
+            Some(b) => b,
+            None => match read(epoch(n)).await? {
+                Some(b) => b,
+                // Listed a moment ago and gone now (cleared as long gone): the next look lists the newest.
+                None => return Ok(false),
+            },
         };
-        Ok(last.is_some_and(|at| crate::now_micros() - at >= TTL.as_micros() as i64))
+        let parsed = serde_json::from_slice::<Beat>(&body)
+            .with_context(|| format!("epoch {n}'s heartbeat is unreadable: held"))?;
+        if parsed.released {
+            return Ok(true);
+        }
+        let mut seen = self.seen.lock().unwrap();
+        match &*seen {
+            Some((m, b, since)) if *m == n && *b == body => Ok(since.elapsed() >= TTL),
+            _ => {
+                *seen = Some((n, body, Instant::now()));
+                Ok(false)
+            }
+        }
     }
 
     /// Write epoch `n`'s heartbeat. Its time counts toward [`Lease::holds`] only once it has landed, and is
     /// taken before writing: a slow write never extends the fence.
-    async fn beat(&self, n: u64, released: bool) -> Result<()> {
-        let op = self.op.get().expect("a lease location");
-        let at = crate::now_micros();
+    async fn beat(&self, op: &opendal::Operator, n: u64, released: bool) -> Result<()> {
+        let taken = mono();
         let body = serde_json::to_vec(&Beat {
             holder: self.holder.clone(),
-            at,
+            at: crate::now_micros(),
             released,
         })?;
         op.write(&beat(n), body)
             .await
             .context("write the writer heartbeat")?;
         if !released {
-            self.beat_ok.fetch_max(at, Ordering::AcqRel);
+            self.beat_ok.fetch_max(taken, Ordering::AcqRel);
         }
         Ok(())
     }
 
+    /// Stop writing now and for good: [`Lease::holds`] is false from here on, so every fenced commit is
+    /// refused. The server is stopping; [`Lease::release`] then lets the lease go.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.held.store(false, Ordering::Release);
+        self.report();
+    }
+
     /// Stop writing and let the lease go now (the server is stopping), so the next server need not wait
-    /// out [`TTL`].
+    /// out [`TTL`]. Called once the background work has stopped.
     pub async fn release(&self) {
         if self.alone {
             return;
         }
-        self.stopped.store(true, Ordering::Release);
-        self.held.store(false, Ordering::Release);
+        self.stop();
         // Under the lock: a tick in flight finishes first, and none starts after.
         let mine = self.mine.lock().await.take();
         self.held.store(false, Ordering::Release);
-        if let (Some(n), Some(_)) = (mine, self.op.get()) {
-            match self.beat(n, true).await {
+        if let (Some(n), Ok(op)) = (mine, self.op()) {
+            match self.beat(&op, n, true).await {
                 Ok(()) => eprintln!("writer lease: epoch {n} released"),
                 Err(e) => eprintln!(
-                    "writer lease: epoch {n} not released ({e:#}): the next server takes it in {}s",
+                    "writer lease: epoch {n} not released ({}): the next server takes it in {}s",
+                    redacted(&e),
                     TTL.as_secs()
                 ),
             }
@@ -275,23 +499,200 @@ impl Lease {
     }
 }
 
-/// The object store at `<location>/_writer`.
-fn operator(location: &str) -> Result<opendal::Operator> {
-    let dir = format!("{}/_writer", location.trim_end_matches('/'));
-    let local = |path: &str| -> Result<opendal::Operator> {
-        // A plain directory: the conditional create is an exclusive open (the default local operator's
-        // write-then-rename would replace an epoch another server just made).
-        std::fs::create_dir_all(path).with_context(|| format!("create {path}"))?;
-        Ok(opendal::Operator::via_iter(
-            "fs",
-            [("root".to_string(), path.to_string())],
-        )?)
+enum Located {
+    At(Place),
+    /// The lease can't be kept there, ever: why.
+    Never(String),
+}
+
+/// Where the lease lives on `store`'s catalog: `<memory_system>/_writer`, or inside the ledger's own
+/// directory where the catalog's credentials reach only that. An error: not known yet (try again).
+async fn locate(store: &Store) -> Result<Located> {
+    let s = store.system_storage().await?;
+    let scheme = s
+        .system
+        .split_once("://")
+        .map_or("file", |(scheme, _)| scheme)
+        .to_ascii_lowercase();
+    let at = |location: &str| format!("{}/_writer", location.trim_end_matches('/'));
+    let place = |dir: String, op| Place {
+        dir,
+        op,
+        built: Instant::now(),
     };
-    match dir.strip_prefix("file://") {
-        Some(path) => local(path),
-        None if dir.contains("://") => crate::search::embed_cache::operator(&dir),
-        None => local(&dir),
+    match scheme.as_str() {
+        "file" => {
+            let dir = at(&s.system);
+            Ok(Located::At(place(dir.clone(), operator(&dir, &s.props)?)))
+        }
+        "gs" | "gcs" | "s3" | "s3a" | "s3n" | "abfs" | "abfss" => {
+            // Decided by what the lease needs, a write and a list there, not a list alone: a place this
+            // server can list but not write would leave every server failing to take it.
+            let system = at(&s.system);
+            let op = operator(&system, &s.props)?;
+            match probe(&op).await {
+                Ok(()) => return Ok(Located::At(place(system, op))),
+                Err(e) if e.kind() != opendal::ErrorKind::PermissionDenied => {
+                    return Err(e).context(format!("write and list {system}"));
+                }
+                Err(_) => {}
+            }
+            // Credentials scoped to the ledger table (vended): its own directory, if they reach it.
+            let ledger = at(&s.ledger);
+            let op = operator(&ledger, &s.props)?;
+            probe(&op).await.with_context(|| {
+                format!(
+                    "write and list {ledger} (the catalog's credentials are refused at {system})"
+                )
+            })?;
+            Ok(Located::At(place(ledger, op)))
+        }
+        other => Ok(Located::Never(format!(
+            "the system tables are at {other}://, where the writer lease can't be kept (a local directory, gs://, \
+             s3:// or abfss:// only); set MEMSTORE_WRITER_LEASE=off if this is the catalog's only server"
+        ))),
     }
+}
+
+/// Whether the lease can be kept through `op`: an object written, listed and deleted.
+async fn probe(op: &opendal::Operator) -> opendal::Result<()> {
+    let name = format!("probe-{}", uuid::Uuid::new_v4().simple());
+    op.write(&name, "probe").await?;
+    op.list("/").await?;
+    op.delete(&name).await
+}
+
+/// The object store at `dir` (`<location>/_writer`), reached with `props`, the catalog's file IO properties
+/// for the system tables (as iceberg reads them: `gcs.*`, `s3.*`, `client.*`, `adls.*`). Without
+/// credentials there, the environment's (application default credentials, the instance's role).
+fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Operator> {
+    opendal::init_default_registry();
+    let prop = |k: &str| props.get(k).filter(|v| !v.is_empty()).cloned();
+    let truthy = |k: &str| {
+        prop(k).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "t" | "1" | "on"))
+    };
+    let mut config: Vec<(String, String)> = vec![];
+    let mut set = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            config.push((k.to_string(), v));
+        }
+    };
+    let (scheme, rest) = dir.split_once("://").unwrap_or(("file", dir));
+    let scheme = scheme.to_ascii_lowercase();
+    let bucket_root = |rest: &str| {
+        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+        (bucket.to_string(), format!("/{}", prefix.trim_matches('/')))
+    };
+    let service = match scheme.as_str() {
+        "file" => {
+            // A plain directory: the conditional create is an exclusive open (the default local operator's
+            // write-then-rename would replace an epoch another server just made).
+            std::fs::create_dir_all(rest).with_context(|| format!("create {rest}"))?;
+            set("root", Some(rest.to_string()));
+            "fs"
+        }
+        "gs" | "gcs" => {
+            let (bucket, root) = bucket_root(rest);
+            set("bucket", Some(bucket));
+            set("root", Some(root));
+            set("token", prop("gcs.oauth2.token"));
+            set("credential", prop("gcs.credentials-json"));
+            set("endpoint", prop("gcs.service.path"));
+            // As iceberg reads them (an emulator, a public bucket).
+            if props.contains_key("gcs.no-auth") {
+                set("skip_signature", Some("true".into()));
+                set("disable_vm_metadata", Some("true".into()));
+                set("disable_config_load", Some("true".into()));
+            }
+            if truthy("gcs.allow-anonymous") {
+                set("skip_signature", Some("true".into()));
+            }
+            "gcs"
+        }
+        "s3" | "s3a" | "s3n" => {
+            let (bucket, root) = bucket_root(rest);
+            set("bucket", Some(bucket));
+            set("root", Some(root));
+            set("endpoint", prop("s3.endpoint"));
+            set("access_key_id", prop("s3.access-key-id"));
+            set("secret_access_key", prop("s3.secret-access-key"));
+            set("session_token", prop("s3.session-token"));
+            set("region", prop("client.region").or_else(|| prop("s3.region")));
+            set("role_arn", prop("client.assume-role.arn"));
+            set("external_id", prop("client.assume-role.external-id"));
+            set(
+                "role_session_name",
+                prop("client.assume-role.session-name"),
+            );
+            // Iceberg's default: virtual-host style, unless the catalog asks for path style.
+            set(
+                "enable_virtual_host_style",
+                Some((!truthy("s3.path-style-access")).to_string()),
+            );
+            // Server-side encryption as the catalog asks for it (a bucket policy may refuse writes without).
+            match prop("s3.sse.type").map(|t| t.to_ascii_lowercase()).as_deref() {
+                None | Some("none") => {}
+                Some("s3") => set("server_side_encryption", Some("AES256".into())),
+                Some("kms") => {
+                    set("server_side_encryption", Some("aws:kms".into()));
+                    set(
+                        "server_side_encryption_aws_kms_key_id",
+                        prop("s3.sse.key"),
+                    );
+                }
+                Some("custom") => {
+                    set(
+                        "server_side_encryption_customer_algorithm",
+                        Some("AES256".into()),
+                    );
+                    set("server_side_encryption_customer_key", prop("s3.sse.key"));
+                    set(
+                        "server_side_encryption_customer_key_md5",
+                        prop("s3.sse.md5"),
+                    );
+                }
+                Some(other) => anyhow::bail!("s3.sse.type {other}: expected none, s3, kms or custom"),
+            }
+            "s3"
+        }
+        "abfs" | "abfss" => {
+            // abfss://<filesystem>@<account>.dfs.core.windows.net/<path>
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let (filesystem, host) = authority
+                .split_once('@')
+                .with_context(|| format!("{dir}: no <filesystem>@<account> in it"))?;
+            let account = host.split('.').next().unwrap_or_default().to_string();
+            let http = if scheme == "abfss" { "https" } else { "http" };
+            set("filesystem", Some(filesystem.to_string()));
+            set("endpoint", Some(format!("{http}://{host}")));
+            set("root", Some(format!("/{}", path.trim_matches('/'))));
+            set("account_name", prop("adls.account-name").or(Some(account.clone())));
+            set("account_key", prop("adls.account-key"));
+            // A vended SAS token is keyed by the account's host (`adls.sas-token.<account>.dfs.core.windows.net`).
+            let sas = prop("adls.sas-token").or_else(|| {
+                props
+                    .iter()
+                    .find(|(k, v)| {
+                        !v.is_empty()
+                            && k.strip_prefix("adls.sas-token.")
+                                .is_some_and(|h| h == host || h.split('.').next() == Some(&account))
+                    })
+                    .map(|(_, v)| v.clone())
+            });
+            set("sas_token", sas);
+            set("tenant_id", prop("adls.tenant-id"));
+            set("client_id", prop("adls.client-id"));
+            set("client_secret", prop("adls.client-secret"));
+            set("authority_host", prop("adls.authority-host"));
+            "azdls"
+        }
+        other => anyhow::bail!("{other}:// can't hold the writer lease"),
+    };
+    // Bounded: a request that hangs fails (the lease's own loop retries; a conditional create is never retried
+    // blind, which could take an epoch twice over).
+    Ok(opendal::Operator::via_iter(service, config)
+        .with_context(|| format!("the writer lease's object store {dir}"))?
+        .layer(opendal::layers::TimeoutLayer::new().with_timeout(BEAT)))
 }
 
 fn epoch(n: u64) -> String {

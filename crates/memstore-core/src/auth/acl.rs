@@ -159,9 +159,13 @@ impl AclIndex {
 /// caller's next request: no token re-minting, no re-indexing.
 #[derive(Default)]
 pub struct ClosureStore {
-    /// The pilot team csv's closures by email (`crate::people::team`), under every caller's token groups and
-    /// the edits; replaced whole when the csv is reloaded.
+    /// The pilot team csv's closures by email (`crate::people::team`) in force, under every caller's token
+    /// groups and the edits: [`Self::team_of`] the two sources below.
     team: Mutex<HashMap<String, Vec<String>>>,
+    /// This server's team csv (`MEMSTORE_TEAM_CSV`), read at start.
+    team_file: Mutex<Option<HashMap<String, Vec<String>>>>,
+    /// The team csv last pushed to the directory (`POST /team`, `team.csv`), until a clear.
+    team_pushed: Mutex<Option<HashMap<String, Vec<String>>>>,
     edits: Mutex<HashMap<String, Edit>>,
     generation: AtomicU64,
     /// Users refused outright (lower-cased: an IdP's casing of an email must not slip past), and the file
@@ -170,10 +174,12 @@ pub struct ClosureStore {
     disabled_file: Option<std::path::PathBuf>,
     /// What the directory says, deployment-wide (`user.disable`/`user.enable`): the last decision about
     /// each user, whichever server made it. It overrides the file: a user the directory let back in
-    /// through another server is in, though this server's file still lists them.
+    /// through another server is in, though this server's file still lists them. (A server puts its file's
+    /// users the directory has no word about into the directory at start: [`Self::undecided_in_file`].)
     shared_disabled: Mutex<std::collections::BTreeMap<String, bool>>,
-    /// The directory digest the edits, team and decisions above were last synced from ([`Self::sync`]).
-    synced: Mutex<Option<String>>,
+    /// The directory fold the edits, team and decisions above were last synced from ([`Self::sync`]): how
+    /// many changes it holds, and its digest. A fold with fewer changes is older and never taken.
+    synced: Mutex<Option<(u64, String)>>,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -216,18 +222,37 @@ impl ClosureStore {
         })
     }
 
-    /// Take the deployment-wide state from the directory (`dir`, folded to `digest`): its disabled-user
-    /// decisions, every user's closure edit, and its team csv (replacing the one this server started with)
-    /// where one was pushed. Every server shares these: a change made through one is in force on every other
-    /// once it has read the directory, which it does before each sign-in decision. Unchanged since the
-    /// last sync (the same digest): nothing to do. A team csv that doesn't parse is an error, and nothing is
-    /// taken from this directory.
-    pub fn sync(&self, digest: &str, dir: &crate::people::directory::Directory) -> Result<()> {
+    /// The users this server's disabled-users file lists that the directory (`dir`) has no decision about:
+    /// a server puts them in the directory (`user.disable`) at start, so every other server refuses them too.
+    pub fn undecided_in_file(&self, dir: &crate::people::directory::Directory) -> Vec<String> {
+        self.disabled
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| !dir.disabled.contains_key(*u))
+            .cloned()
+            .collect()
+    }
+
+    /// Take the deployment-wide state from the directory (`dir`, folded to `events` changes with `digest`): its
+    /// disabled-user decisions, every user's closure edit, and its pushed team csv. Every server shares these:
+    /// a change made through one is in force on every other once it has read the directory, which it does
+    /// before each sign-in decision. Unchanged since the last sync (the same digest), or older than it (fewer
+    /// changes: a request that read the directory before another request's newer read), nothing to do. A team
+    /// csv that doesn't parse is an error, and nothing is taken from this directory.
+    pub fn sync(
+        &self,
+        events: u64,
+        digest: &str,
+        dir: &crate::people::directory::Directory,
+    ) -> Result<()> {
         let mut synced = self.synced.lock().unwrap();
-        if synced.as_deref() == Some(digest) {
+        if let Some((n, d)) = &*synced
+            && (events < *n || (events == *n && d == digest))
+        {
             return Ok(());
         }
-        let team = match &dir.team_csv {
+        let pushed = match &dir.team_csv {
             Some(csv) => Some(
                 crate::people::team::Team::parse(csv)
                     .context("the directory's team csv")?
@@ -249,17 +274,16 @@ impl ClosureStore {
                 (u.clone(), edit)
             })
             .collect();
-        if let Some(team) = team {
-            *self.team.lock().unwrap() = team;
-        }
-        *synced = Some(digest.to_string());
+        *self.team_pushed.lock().unwrap() = pushed;
+        self.recompute_team();
+        *synced = Some((events, digest.to_string()));
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
-    /// Refuse (or let back in) every request made as `user`, once the directory holds the change (the server
-    /// writes `user.disable`/`user.enable` there first, for every other server). Kept on disk too when there is
-    /// a file: a disable that couldn't be saved is an error, not a silent loss at the next restart.
+    /// Keep `user` in (or out of) this server's disabled-users file, when it has one, as the directory now
+    /// says (the server wrote `user.disable`/`user.enable` there first; [`Self::sync`] puts it in force). A
+    /// change that couldn't be saved is an error, not a silent loss at the next restart.
     pub fn set_disabled(&self, user: &str, disabled: bool) -> Result<()> {
         let mut set = self.disabled.lock().unwrap();
         let mut next = set.clone();
@@ -275,11 +299,6 @@ impl ClosureStore {
                 .with_context(|| format!("save {}", path.display()))?;
         }
         *set = next;
-        // The directory holds it now too (the server wrote it there first): in force here at once.
-        self.shared_disabled
-            .lock()
-            .unwrap()
-            .insert(disabled_id(user), disabled);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -295,11 +314,41 @@ impl ClosureStore {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    /// Replace the team csv's closures (emails already normalized).
+    /// This server's own team csv's closures (`MEMSTORE_TEAM_CSV`, emails already normalized).
     pub fn set_team(&self, closures: HashMap<String, Vec<String>>) {
-        *self.team.lock().unwrap() = closures;
+        *self.team_file.lock().unwrap() = Some(closures);
+        self.recompute_team();
         self.generation.fetch_add(1, Ordering::Release);
     }
+
+    fn recompute_team(&self) {
+        let file = self.team_file.lock().unwrap();
+        let pushed = self.team_pushed.lock().unwrap();
+        *self.team.lock().unwrap() = team_of(file.as_ref(), pushed.as_ref());
+    }
+}
+
+/// The team closures in force from a server's own csv (`MEMSTORE_TEAM_CSV`) and the one pushed to the
+/// directory (`POST /team`, until `DELETE /team` clears it). Either alone is the team. With both, the team is
+/// the people both list, each with the groups the pushed csv (the later word, a reorg) gives them: someone
+/// taken out of either (a leaver removed from the config file after a push, or from a push while the file
+/// still lists them) holds no team group, and a joiner needs both.
+pub fn team_of(
+    file: Option<&HashMap<String, Vec<String>>>,
+    pushed: Option<&HashMap<String, Vec<String>>>,
+) -> HashMap<String, Vec<String>> {
+    match (file, pushed) {
+        (None, None) => HashMap::new(),
+        (Some(t), None) | (None, Some(t)) => t.clone(),
+        (Some(f), Some(p)) => p
+            .iter()
+            .filter(|(person, _)| f.contains_key(*person))
+            .map(|(person, groups)| (person.clone(), groups.clone()))
+            .collect(),
+    }
+}
+
+impl ClosureStore {
 
     /// Bumps whenever any caller's closure was edited; a cached principal is only good for the
     /// generation it was made in.

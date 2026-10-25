@@ -23,8 +23,9 @@ iceberg = "0.10.1"
 iceberg-catalog-rest = "0.10.1"
 iceberg-storage-opendal = { version = "0.10.1", features = ["opendal-gcs", "opendal-azdls", "opendal-fs", "opendal-s3"] }
 # The embedding cache's object store (crates/memstore-core/src/search/embed_cache.rs) and the model-call cache's
-# (src/extract/cache.rs): the opendal iceberg-storage-opendal already builds.
-opendal = { version = "0.57", features = ["services-gcs", "services-s3", "services-fs"] }
+# (src/extract/cache.rs), and the writer lease's (src/server/writer.rs, which takes azdls for abfss:// catalogs):
+# the opendal iceberg-storage-opendal already builds.
+opendal = { version = "0.57", features = ["services-gcs", "services-s3", "services-fs", "services-azdls"] }
 # Only the object stores memstore keeps indexes in (a local path, gs://, s3://, abfss://). Lance's defaults add OSS,
 # COS, TOS, GooseFS, Hugging Face and geo: 113 build units, about an eighth of a cold build.
 lance = { version = "13", default-features = false, features = ["aws", "azure", "gcp"] }
