@@ -23,11 +23,14 @@
 //!
 //! The lease is reached with the first of these that can write beside the system tables: the ledger table's
 //! own storage credentials (vended per table by Snowflake, Databricks and other REST catalogs, or the ones the
-//! catalog was configured with), taken again every few minutes since they last about an hour; else the
-//! server's own identity (a GKE workload's: BigLake vends table-scoped tokens, and this is how the lease was
-//! always reached there). Where neither can (vended credentials and no identity of its own), the lease lives in
-//! the ledger's own directory (`<ledger>/_writer/`). Every server tries the same places in the same order, deciding
-//! by a probe write, so they all find the same one. A location of a kind the lease can't be kept in
+//! catalog was configured with), taken again every few minutes since they last about an hour; else, only where
+//! the operator named the bucket for it (`MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET`), the server's own identity,
+//! built from the location alone (no endpoint or identity setting from the catalog, which could otherwise send
+//! this server's tokens elsewhere). Where neither can (vended credentials and no identity of its own), the
+//! lease lives in the ledger's own directory (`<ledger>/_writer/`). Every server tries the same places in the
+//! same order, deciding by a probe write, and moves on only on a refusal (anything else is tried again), so
+//! they all find the same one; each looks again every few minutes, and before taking an epoch at the ledger's
+//! directory, and moves (letting go of what it holds) if an earlier place has become reachable. A location of a kind the lease can't be kept in
 //! (anything but a local directory, `gs://`, `s3://` or an Azure `abfss://` path) is an error: logged,
 //! `memstore_writer_lease_failing` is 1, and `/ready` answers 503 saying so, rather than every server
 //! writing (or none). Until the lease's location is known (the catalog answers) a server doesn't write.
@@ -69,9 +72,9 @@ struct Place {
     op: opendal::Operator,
     /// When `op`'s credentials were taken.
     built: Instant,
-    /// Reached with the environment's own credentials (the instance's or workload's identity), not the
-    /// catalog's: they renew themselves.
-    ambient: bool,
+    /// Not the first place tried (the ledger's own directory): before taking an epoch here, the earlier
+    /// places are tried again, so this server never takes one beside a peer that holds the lease there.
+    fallback: bool,
 }
 
 pub struct Lease {
@@ -261,14 +264,21 @@ impl Lease {
             if self.stopped.load(Ordering::Acquire) {
                 return;
             }
+            // Found again every few minutes, after a failure, and before a server not holding the lease may
+            // take an epoch at a fallback place (the earlier places may have become reachable).
             let stale = {
                 let place = self.place.lock().unwrap();
-                place
-                    .as_ref()
-                    .is_none_or(|p| p.built.elapsed() >= RECREDENTIAL)
+                place.as_ref().is_none_or(|p| {
+                    p.built.elapsed() >= RECREDENTIAL
+                        || (p.fallback && !self.held.load(Ordering::Acquire))
+                })
             } || self.failing.lock().unwrap().is_some();
             if stale {
-                self.recredential(&store()).await;
+                self.relocate(&store()).await;
+            }
+            if self.unplaceable.lock().unwrap().is_some() {
+                self.report();
+                return;
             }
             // A heartbeat that hangs is a failed one: the fence holds whatever the store does.
             let r = match tokio::time::timeout(BEAT, self.tick()).await {
@@ -301,42 +311,55 @@ impl Lease {
         }
     }
 
-    /// The lease's storage credentials, taken again from the ledger's latest load (vended ones last about an
-    /// hour). The lease stays where it is; a failure keeps the credentials it had.
-    async fn recredential(&self, store: &Store) {
-        let Some((dir, ambient)) = self
+    /// Find the lease's place again, with fresh credentials (vended ones last about an hour): every few minutes,
+    /// after a failure, and before taking an epoch at a fallback place. Where it is now somewhere else (an
+    /// earlier place became reachable, as it is for this server's peers), this server lets go of any epoch it
+    /// holds at the old place and moves, so it never holds one apart from its peers for long. A failure keeps
+    /// the place and credentials it had.
+    async fn relocate(&self, store: &Store) {
+        let found = match tokio::time::timeout(3 * BEAT, locate(store)).await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!(
+                "finding it took over {}s",
+                (3 * BEAT).as_secs()
+            )),
+        };
+        let place = match found {
+            Ok(Located::At(p)) => p,
+            Ok(Located::Never(why)) => {
+                eprintln!("ERROR writer lease: {why}");
+                *self.unplaceable.lock().unwrap() = Some(why);
+                self.leave().await;
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "writer lease: not found again (kept where it was): {}",
+                    redacted(&e)
+                );
+                return;
+            }
+        };
+        let moved = self
             .place
             .lock()
             .unwrap()
             .as_ref()
-            .map(|p| (p.dir.clone(), p.ambient))
-        else {
-            return;
-        };
-        if ambient {
-            return; // the environment's own credentials renew themselves
+            .is_some_and(|p| p.dir != place.dir);
+        if moved {
+            eprintln!("writer lease: now kept at {}", place.dir);
+            self.leave().await;
         }
-        let built = async {
-            let s = store.system_storage().await?;
-            operator(&dir, &s.props)
-        };
-        let built = match tokio::time::timeout(BEAT, built).await {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!("the catalog took over {}s", BEAT.as_secs())),
-        };
-        match built {
-            Ok(op) => {
-                *self.place.lock().unwrap() = Some(Place {
-                    dir,
-                    op,
-                    built: Instant::now(),
-                    ambient: false,
-                })
-            }
-            Err(e) => eprintln!(
-                "writer lease: storage credentials not renewed (kept): {}",
-                redacted(&e)
-            ),
+        *self.place.lock().unwrap() = Some(place);
+    }
+
+    /// Let go of the epoch this server holds where the lease was kept (it is moving, or can't be kept).
+    async fn leave(&self) {
+        let mine = self.mine.lock().await.take();
+        self.held.store(false, Ordering::Release);
+        if let (Some(n), Ok(op)) = (mine, self.op()) {
+            let _ = self.beat(&op, n, true).await;
+            eprintln!("writer lease: epoch {n} let go: background writing stopped");
         }
     }
 
@@ -536,62 +559,50 @@ async fn locate(store: &Store) -> Result<Located> {
         .map_or("file", |(scheme, _)| scheme)
         .to_ascii_lowercase();
     let at = |location: &str| format!("{}/_writer", location.trim_end_matches('/'));
-    let place = |dir: String, op, ambient| Place {
+    let place = |dir: String, op| Place {
         dir,
         op,
         built: Instant::now(),
-        ambient,
+        fallback: false,
     };
     match scheme.as_str() {
         "file" => {
             let dir = at(&s.system);
-            Ok(Located::At(place(
-                dir.clone(),
-                operator(&dir, &s.props)?,
-                false,
-            )))
+            Ok(Located::At(place(dir.clone(), operator(&dir, &s.props)?)))
         }
         "gs" | "gcs" | "s3" | "s3a" | "s3n" | "abfs" | "abfss" => {
             // Decided by what the lease needs, a write and a list there, not a list alone: a place this
             // server can list but not write would leave every server failing to take it. Every server on
-            // the catalog tries the same places in the same order, so they agree; only a lasting refusal (not
-            // a temporary failure, which is tried again) moves on to the next.
+            // the catalog tries the same places in the same order, so they agree.
             let system = at(&s.system);
-            let tried = |e: opendal::Error, what: &str| -> Result<()> {
-                if e.is_temporary() {
-                    Err(anyhow::Error::from(e).context(format!("write and list {what}")))
-                } else {
-                    let e = anyhow::Error::from(e);
+            // Only a refusal (PermissionDenied) moves on to the next place: any other failure (an outage, a
+            // timeout, a missing credential) is an error, tried again later, so two servers never settle on
+            // different places because they met different passing failures.
+            let refused = |e: opendal::Error, what: &str, whose: &str| -> Result<()> {
+                if e.kind() == opendal::ErrorKind::PermissionDenied {
                     eprintln!(
-                        "writer lease: the catalog's credentials can't keep it at {what}: {}",
-                        redacted(&e)
+                        "writer lease: {whose} credentials are refused at {what}: {}",
+                        redacted(&anyhow::Error::from(e))
                     );
                     Ok(())
+                } else {
+                    Err(anyhow::Error::from(e).context(format!("write and list {what}")))
                 }
             };
             // 1. The system tables' directory, with the catalog's credentials for them.
             let op = operator(&system, &s.props)?;
             match probe(&op).await {
-                Ok(()) => return Ok(Located::At(place(system, op, false))),
-                Err(e) => tried(e, &system)?,
+                Ok(()) => return Ok(Located::At(place(system, op))),
+                Err(e) => refused(e, &system, "the catalog's")?,
             }
-            // 2. The same, with this environment's own credentials (a workload's identity): where the catalog
-            // vends credentials scoped to each table (BigLake does), these are what reach beside them, as the
-            // lease always did on GKE.
-            // Without such an identity this may only time out (no metadata server), so a second failure moves
-            // on whatever its kind: an outage of the store itself fails the next place too, and is tried again.
-            let op = operator(&system, &without_credentials(&s.props))?;
-            for attempt in 0..2 {
+            // 2. The same, with this server's own identity (a GKE workload's), only where the operator named
+            // that bucket for it (`MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET`): built from the location alone, never
+            // the catalog's endpoints or identity settings, so a catalog can't send this server's own tokens
+            // anywhere but the bucket the operator named.
+            if let Some(op) = identity_operator(&system)? {
                 match probe(&op).await {
-                    Ok(()) => return Ok(Located::At(place(system, op, true))),
-                    Err(e) if attempt == 0 && e.is_temporary() => continue,
-                    Err(e) => {
-                        eprintln!(
-                            "writer lease: this server's own credentials can't keep it at {system}: {}",
-                            redacted(&anyhow::Error::from(e))
-                        );
-                        break;
-                    }
+                    Ok(()) => return Ok(Located::At(place(system, op))),
+                    Err(e) => refused(e, &system, "this server's own")?,
                 }
             }
             // 3. Nothing reaches beside the tables (credentials vended per table, no identity of its own: a
@@ -601,7 +612,10 @@ async fn locate(store: &Store) -> Result<Located> {
             probe(&op).await.with_context(|| {
                 format!("write and list {ledger} (nothing this server holds may write at {system})")
             })?;
-            Ok(Located::At(place(ledger, op, false)))
+            Ok(Located::At(Place {
+                fallback: true,
+                ..place(ledger, op)
+            }))
         }
         other => Ok(Located::Never(format!(
             "the system tables are at {other}://, where the writer lease can't be kept (a local directory, gs://, \
@@ -610,25 +624,27 @@ async fn locate(store: &Store) -> Result<Located> {
     }
 }
 
-/// The catalog's storage settings without its credentials (endpoints, regions, encryption stay): an operator
-/// built from them uses the environment's own.
-fn without_credentials(props: &HashMap<String, String>) -> HashMap<String, String> {
-    const SECRET: [&str; 9] = [
-        "token",
-        "credential",
-        "access-key-id",
-        "secret-access-key",
-        "session-token",
-        "account-key",
-        "sas-token",
-        "client-secret",
-        "assume-role",
-    ];
-    props
-        .iter()
-        .filter(|(k, _)| !SECRET.iter().any(|s| k.contains(s)))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+/// The lease's store at `dir` reached with this server's own identity (application default credentials, the
+/// instance's or workload's), where the operator allows it: `MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET` names the
+/// bucket (or ADLS filesystem), and `dir` must be in it. None otherwise. Nothing comes from the catalog: no
+/// endpoint, region or identity-provider setting, so the server's own tokens go only to the store's own
+/// endpoint for that bucket.
+fn identity_operator(dir: &str) -> Result<Option<opendal::Operator>> {
+    let Ok(allowed) = std::env::var("MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET") else {
+        return Ok(None);
+    };
+    let bucket = dir
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
+        .map(|b| b.split('@').next().unwrap_or(b))
+        .unwrap_or_default();
+    if allowed.trim().is_empty() || bucket != allowed.trim() {
+        eprintln!(
+            "writer lease: not trying this server's own identity at {dir}: MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET names another bucket"
+        );
+        return Ok(None);
+    }
+    operator(dir, &HashMap::new()).map(Some)
 }
 
 /// Whether the lease can be kept through `op`: an object written, listed and deleted.
