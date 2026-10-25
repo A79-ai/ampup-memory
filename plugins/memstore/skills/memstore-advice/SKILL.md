@@ -26,9 +26,16 @@ session and will end it. Use the `session_id` it gives, skip step 1, and leave s
    the org's documents. Its evidence line says how often it has helped before. Advice with no evidence yet is a
    candidate, so check its steps against the data before relying on them. The memstore `skills` tool, where it
    is offered, lists every skill the memory has learned.
-3. **New task, new advice.** When the user moves to a different kind of task, call `get_advice` with the
-   `session_id`, the new task as `question`, and a few lines of `conversation_so_far`. Don't call it again
-   for the same task. It tells you when the advice was given earlier in the session.
+3. **Ask at the moments that matter, not after every step.** Call `get_advice` with the `session_id`, the
+   task as `question`, a few lines of `conversation_so_far`, and the `moment`:
+   - `start` (the default): before substantive work. Orient first (find the files, read what's there), then
+     ask before you write, edit or answer. Ask again with `start` when the user moves to a different kind of
+     task.
+   - `fork`: choosing between approaches, or about to change something shared or hard to undo.
+   - `stuck`: the same error came back, or the approach isn't converging.
+   - `done`: about to declare the task finished. Save the result first (write the file, commit).
+
+   A later moment re-reads the advice the session was given, so it is quick. If it has nothing, carry on.
 4. **End.** When the conversation is over (the user is done, or the task is finished or abandoned), call
    `end_session` with the `session_id` and:
    - `transcript`: a condensed account of what was asked and what you did, including the tool calls that

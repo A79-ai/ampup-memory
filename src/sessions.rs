@@ -233,25 +233,7 @@ pub async fn advise(
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
-    let mut changed = false;
-    if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
-        crate::qa_log::daily_cap(store, scope, who)
-            .await
-            .map_err(relay)?;
-        let body = crate::hook::redact(&tail(c, MAX_TRANSCRIPT));
-        let acl: Vec<&str> = s.acl.iter().map(String::as_str).collect();
-        let ep = Episode::sourced(
-            &format!("{signed}session:{id}:conversation"),
-            body.as_bytes(),
-            &acl,
-        )
-        .version_of(&format!("sessions/{id}/conversation"));
-        store
-            .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
-            .await?;
-        s.conversation = Some(ep.episode_id);
-        changed = true;
-    }
+    let mut changed = keep_conversation(store, scope, who, signed, &id, s, conversation).await?;
     let served = match found {
         None => Served::None,
         Some(a) if s.arm == "holdout" => {
@@ -292,6 +274,163 @@ pub async fn advise(
         store.write_qa(scope, who.user(), &l).await?;
     }
     Ok(served)
+}
+
+/// Keeps `conversation` (redacted, its tail) as session `s`'s conversation so far, an episode of the asker's own
+/// signed `signed`; whether there was one to keep.
+async fn keep_conversation(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    signed: &str,
+    id: &str,
+    s: &mut SessionPart,
+    conversation: Option<&str>,
+) -> Result<bool> {
+    let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(false);
+    };
+    crate::qa_log::daily_cap(store, scope, who)
+        .await
+        .map_err(relay)?;
+    let body = crate::hook::redact(&tail(c, MAX_TRANSCRIPT));
+    let acl: Vec<&str> = s.acl.iter().map(String::as_str).collect();
+    let ep = Episode::sourced(
+        &format!("{signed}session:{id}:conversation"),
+        body.as_bytes(),
+        &acl,
+    )
+    .version_of(&format!("sessions/{id}/conversation"));
+    store
+        .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
+        .await?;
+    s.conversation = Some(ep.episode_id);
+    Ok(true)
+}
+
+/// The note of situation `k`, as the caller may read it.
+async fn served_note(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    k: &str,
+) -> Result<Option<String>> {
+    let pinned = store.pin(scope, MAIN).await?;
+    Ok(pinned
+        .document(store, who, &format!("{}{k}", crate::advice::PREFIX), None)
+        .await?
+        .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// Where in a task an agent asks for advice (`get_advice`'s `moment`). The first ask routes the task to a
+/// situation; the later ones (a fork, being stuck, being done) re-read the note it was served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// Before substantive work: route the task to its situation.
+    Start,
+    /// Choosing between approaches, or about to change something shared or hard to undo.
+    Fork,
+    /// The same error again, or an approach that isn't converging.
+    Stuck,
+    /// About to declare the task done.
+    Done,
+}
+
+impl Moment {
+    pub fn parse(v: &Value) -> Result<Self> {
+        match v.as_str() {
+            None | Some("start") => Ok(Self::Start),
+            Some("fork") => Ok(Self::Fork),
+            Some("stuck") => Ok(Self::Stuck),
+            Some("done") => Ok(Self::Done),
+            Some(other) => Err(refuse(format!(
+                "moment {other:?} is start, fork, stuck or done"
+            ))),
+        }
+    }
+
+    /// What the moment says above the note's sections it re-serves, and those sections, in order.
+    fn cut(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Start => ("", &[]),
+            Self::Fork => (
+                "Before you choose: the path past runs of this task took, and where they went wrong.",
+                &["Steps", "Pitfalls"],
+            ),
+            Self::Stuck => (
+                "Past runs of this task went wrong here. Check your approach against these before trying \
+                 another fix.",
+                &["Pitfalls"],
+            ),
+            Self::Done => (
+                "Before you declare done, check your result against these.",
+                &["Pitfalls", "Verification"],
+            ),
+        }
+    }
+}
+
+/// A later moment of open session `l` (not [`Moment::Start`]): the note it was served last, cut to what the
+/// moment needs, as `(situation, text)`, read without a model call; none when the session was served no note
+/// (or withheld one: the holdout arm reads alike). The conversation so far is kept as an advice step keeps it.
+pub async fn revisit(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    signed: &str,
+    mut l: Logged,
+    moment: Moment,
+    conversation: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    let id = l.answer_id.clone();
+    let s = l.session.as_mut().expect("a session");
+    if s.ended_at.is_some() {
+        return Err(refuse(format!("session {id} has ended")));
+    }
+    let last = s.served.last().cloned();
+    // No note yet, at a fork or stuck: the caller routes it as an advice step, which keeps the conversation.
+    if last.is_none() && moment != Moment::Done {
+        return Ok(None);
+    }
+    // Boxed: inline, the commit's and the re-read's futures overflow a worker's stack.
+    if Box::pin(keep_conversation(
+        store,
+        scope,
+        who,
+        signed,
+        &id,
+        s,
+        conversation,
+    ))
+    .await?
+    {
+        // The row as it stands now, as fire writes it: a step or an end that landed during the commit keeps its
+        // changes, and an ended session isn't brought back.
+        let kept = s.conversation.clone();
+        let mut fresh = Box::pin(find(store, scope, who, &id)).await?;
+        let fs = fresh.session.as_mut().expect("a session");
+        if fs.ended_at.is_some() {
+            return Err(refuse(format!("session {id} has ended")));
+        }
+        fs.conversation = kept;
+        store.write_qa(scope, who.user(), &fresh).await?;
+    }
+    let Some(k) = last else {
+        return Ok(None);
+    };
+    let Some(note) = Box::pin(served_note(store, scope, who, &k)).await? else {
+        return Ok(None);
+    };
+    let (lead, sections) = moment.cut();
+    let body: Vec<String> = sections
+        .iter()
+        .filter_map(|h| {
+            crate::advice::section_body(&note, h)
+                .filter(|b| !b.is_empty())
+                .map(|b| format!("## {h}\n{b}"))
+        })
+        .collect();
+    Ok((!body.is_empty()).then(|| (k, format!("{lead}\n\n{}", body.join("\n\n")))))
 }
 
 /// An event in a session's run, sent with `get_advice` (`event`): a tool about to be called, a tool's result,
@@ -410,12 +549,7 @@ pub async fn fire(
     let Some(k) = s.served.last().cloned() else {
         return Ok(none);
     };
-    let pinned = store.pin(scope, MAIN).await?;
-    let Some(note) = pinned
-        .document(store, who, &format!("{}{k}", crate::advice::PREFIX), None)
-        .await?
-        .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
-    else {
+    let Some(note) = served_note(store, scope, who, &k).await? else {
         return Ok(none);
     };
     let triggers = crate::advice::triggers(&note);
