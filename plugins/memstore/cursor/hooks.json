@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [{ "command": "memstore hook session-start --harness cursor", "timeout": 30 }],
+    "stop": [{ "command": "memstore hook stop --harness cursor", "timeout": 30 }],
+    "preCompact": [{ "command": "memstore hook session-end --harness cursor", "timeout": 30 }],
+    "sessionEnd": [{ "command": "memstore hook end --harness cursor", "timeout": 30 }]
+  }
+}

@@ -15,13 +15,11 @@ use anyhow::{Context, Result};
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array, RecordBatch,
-    RecordBatchIterator, StringArray, cast::AsArray,
+    StringArray, cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
-use lance::dataset::{WriteMode, WriteParams};
-use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
@@ -324,22 +322,7 @@ async fn append(
     batches: Vec<RecordBatch>,
     schema: Arc<Schema>,
 ) -> Result<Option<Dataset>> {
-    let mut ds = open(uri).await?;
-    if batches.iter().all(|b| b.num_rows() == 0) {
-        return Ok(ds);
-    }
-    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    match &mut ds {
-        Some(d) => d.append(reader, None).await?,
-        None => {
-            let params = WriteParams {
-                mode: WriteMode::Create,
-                ..Default::default()
-            };
-            ds = Some(Dataset::write(reader, uri, Some(params)).await?);
-        }
-    }
-    Ok(ds)
+    search::append_rows(uri, batches, schema).await
 }
 
 /// An episodes table row, as the index needs it.
@@ -496,8 +479,9 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
 
 /// Bring a scope's passage index up to date: drop rows of episodes files no longer current,
 /// chunk the episodes of files it doesn't hold and embed the chunks it has no vector for (a
-/// rewritten file keeps its chunks' vectors), then mark those files (the commit point of an
-/// update) and rebuild the indexes. Returns (passages written, files, chunks embedded).
+/// rewritten file keeps its chunks' vectors), a part of the episodes at a time as the facts
+/// index is written (see `search::Progress`), rebuild the indexes, then mark those files (the
+/// commit point of an update). Returns (passages written, files, chunks embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     crate::workspace::check_index(store, scope).await?;
     // The heads before the files are read: every commit reachable from them has its rows in those files.
@@ -511,14 +495,33 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let current: HashSet<&String> = files.keys().collect();
     let fresh: Vec<(&String, &Arc<Vec<RecordBatch>>)> =
         files.iter().filter(|(k, _)| !held.contains(*k)).collect();
+    let parts = [("passages", p_uri.clone())];
+    let mut progress = search::Progress::load(&dir_uri(store, scope)).await?;
+    progress.roll_back(&parts).await?;
+    let resumed: usize = fresh.iter().map(|(k, _)| progress.written(k)).sum();
+    if resumed > 0 {
+        eprintln!(
+            "memstore: passage index of {}: resuming an interrupted update, {resumed} episodes already written",
+            scope.namespace()
+        );
+    }
     let mut clear: Vec<String> = held
         .iter()
+        .chain(&progress.files())
         .filter(|k| !current.contains(k))
         .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
         .collect();
     let stale = clear.len();
-    // Rows of files about to be added are cleared too, so a crashed update is redone cleanly.
-    clear.extend(fresh.iter().map(|(k, _)| (*k).clone()));
+    // Rows of files about to be added are cleared too, unless a recorded chunk wrote them, so a
+    // crashed update is redone cleanly.
+    clear.extend(
+        fresh
+            .iter()
+            .filter(|(k, _)| progress.written(k) == 0)
+            .map(|(k, _)| (*k).clone()),
+    );
     // Vectors of the rows about to be cleared, by text: a rewritten file (compaction, a new
     // delete) mostly carries the same chunks, and embedding is the slow part of an update.
     let mut known: HashMap<String, Vec<f32>> = HashMap::new();
@@ -546,9 +549,14 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         }
     }
     for u in [&p_uri, &f_uri] {
-        if let Some(mut d) = open(u).await? {
+        if let Some(d) = open(u).await? {
             for keys in clear.chunks(500) {
-                d.delete(&search::in_list(keys)).await?;
+                search::retrying(&format!("clear {u}"), || {
+                    let mut d = d.clone();
+                    let filter = search::in_list(keys);
+                    async move { Ok(d.delete(&filter).await?) }
+                })
+                .await?;
             }
         }
     }
@@ -556,74 +564,93 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         record_coverage(store, scope, heads).await?;
         return Ok((0, 0, 0));
     }
-    let rows: Vec<(String, EpisodeRow)> = fresh
+    let total: usize = fresh
         .iter()
-        .flat_map(|(k, bs)| {
-            bs.iter()
-                .flat_map(episode_rows)
-                .map(|r| ((*k).clone(), r))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let ids: Vec<String> = rows
-        .iter()
-        .map(|(_, r)| r.id.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let bodies = store.episode_bodies(scope, ids).await?;
-    let mut out: Vec<(String, String, Passage)> = vec![];
-    for (file, r) in &rows {
-        let Some(body) = bodies.get(&r.id) else {
-            continue;
-        };
-        for (i, text) in chunks_with(&String::from_utf8_lossy(body), store.chunking())
+        .flat_map(|(_, b)| b.iter())
+        .map(|b| b.num_rows())
+        .sum();
+    let (mut n_out, mut n_missing, mut n_episodes) = (0, 0, 0);
+    // An episode makes a few passages: a chunk is a quarter as many episodes as facts.
+    for chunk in search::chunks(
+        fresh.iter().map(|(k, b)| (*k, b.as_slice())),
+        |k| progress.written(k),
+        (search::chunk_rows() / 4).max(1),
+    ) {
+        let rows: Vec<(String, EpisodeRow)> = chunk
+            .iter()
+            .flat_map(|(k, b)| episode_rows(b).into_iter().map(|r| (k.clone(), r)))
+            .collect();
+        let ids: Vec<String> = rows
+            .iter()
+            .map(|(_, r)| r.id.clone())
+            .collect::<HashSet<_>>()
             .into_iter()
-            .enumerate()
-        {
-            out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
+            .collect();
+        let bodies = store.episode_bodies(scope, ids).await?;
+        let mut out: Vec<(String, String, Passage)> = vec![];
+        for (file, r) in &rows {
+            let Some(body) = bodies.get(&r.id) else {
+                continue;
+            };
+            for (i, text) in chunks_with(&String::from_utf8_lossy(body), store.chunking())
+                .into_iter()
+                .enumerate()
+            {
+                out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
+            }
         }
-    }
-    let missing: Vec<String> = out
-        .iter()
-        .map(|r| &r.2.text)
-        .filter(|t| !known.contains_key(*t))
-        .cloned()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    for part in missing.chunks(4096) {
-        known.extend(
-            part.iter()
-                .cloned()
-                .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
+        let missing: Vec<String> = out
+            .iter()
+            .map(|r| &r.2.text)
+            .filter(|t| !known.contains_key(*t))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for part in missing.chunks(4096) {
+            known.extend(
+                part.iter()
+                    .cloned()
+                    .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
+            );
+        }
+        let mut batches = vec![];
+        for part in out.chunks(4096) {
+            let vecs = part.iter().map(|r| known[&r.2.text].clone()).collect();
+            batches.push(to_batch(part, vecs)?);
+        }
+        append(&p_uri, batches, schema()).await?;
+        let through = search::through(&chunk, |k| progress.written(k));
+        progress.record(&through, &parts).await?;
+        n_out += out.len();
+        n_missing += missing.len();
+        n_episodes += chunk.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
+        eprintln!(
+            "memstore: passage index of {}: wrote {} of {total} episodes ({n_out} passages)",
+            scope.namespace(),
+            resumed + n_episodes
         );
     }
-    let mut batches = vec![];
-    for part in out.chunks(4096) {
-        let vecs = part.iter().map(|r| known[&r.2.text].clone()).collect();
-        batches.push(to_batch(part, vecs)?);
-    }
-    if let Some(mut ds) = append(&p_uri, batches, schema()).await? {
-        ds.create_index(
+    if let Some(mut ds) = open(&p_uri).await? {
+        search::build_index(
+            &mut ds,
             &["text"],
             IndexType::Inverted,
-            Some("passages_text".into()),
+            "passages_text",
             &InvertedIndexParams::default(),
-            true,
         )
         .await?;
         let rows = ds.count_rows(None).await?;
         if rows >= search::VEC_INDEX_ROWS {
-            ds.create_index(
+            search::build_index(
+                &mut ds,
                 &["vec"],
                 IndexType::Vector,
-                Some("vec".into()),
+                "vec",
                 &lance::index::vector::VectorIndexParams::ivf_flat(
                     (rows as f64).sqrt() as usize,
                     lance_linalg::distance::MetricType::L2,
                 ),
-                true,
             )
             .await?;
         }
@@ -633,12 +660,12 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             ("source_kind", BuiltinIndexType::Bitmap, IndexType::Bitmap),
             ("about", BuiltinIndexType::LabelList, IndexType::LabelList),
         ] {
-            ds.create_index(
+            search::build_index(
+                &mut ds,
                 &[col],
                 index_type,
-                Some(col.into()),
+                col,
                 &ScalarIndexParams::for_builtin(kind),
-                true,
             )
             .await?;
         }
@@ -650,13 +677,14 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         ))],
     )?;
     append(&f_uri, vec![marks], search::files_schema()).await?;
+    progress.clear().await?;
     {
         let mut open = OPEN.lock().unwrap();
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         open.remove(&p_uri);
     }
     record_coverage(store, scope, heads).await?;
-    Ok((out.len(), fresh.len(), missing.len()))
+    Ok((n_out, fresh.len(), n_missing))
 }
 
 /// Record in the index's manifest that it now covers `heads` (read before its files were), with each
@@ -933,6 +961,9 @@ pub async fn search(
     let index = index_for(store, scope, pin).await?;
     mark!("index");
     let files = store.episode_files(scope).await?;
+    // Index rows are used only for current files the index marks: an update in progress (or interrupted)
+    // writes rows before it marks their files, and those files are read directly, in the tail.
+    let held = |file: &String| files.contains_key(file) && index.held.contains(file);
     // Of a document kept in versions, only the one current by the filter's end shows.
     let visible = |p: &Passage| {
         vis.can_see_episode(&p.episode_id, who)
@@ -977,7 +1008,7 @@ pub async fn search(
             let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
             for b in &batches {
                 for (file, p) in decode(b) {
-                    if files.contains_key(&file) && visible(&p) {
+                    if held(&file) && visible(&p) {
                         out.insert((p.episode_id.clone(), p.chunk), p);
                     }
                 }
@@ -1066,7 +1097,7 @@ pub async fn search(
                 saturated |= list.len() >= fetch;
                 for (id, x) in list {
                     let (file, p) = &*rows[&id];
-                    if !files.contains_key(file) || !visible(p) {
+                    if !held(file) || !visible(p) {
                         continue;
                     }
                     let x = x.unwrap_or(0.0);

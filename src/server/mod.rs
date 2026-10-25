@@ -651,6 +651,12 @@ pub async fn serve_with(
                 // several model calls long, holding a slot the other scopes need), and tried at the next tick.
                 let busy: Vec<Scope> = futures::stream::iter(scopes)
                     .map(|scope| async move {
+                        // What enough people each said in their own memory, shared with everyone in it.
+                        if crate::keep::on()
+                            && let Err(e) = crate::keep::share(store, &scope, agg).await
+                        {
+                            eprintln!("sharing what people said in {scope} failed: {e:#}");
+                        }
                         let due = crate::aggregate::When::Due;
                         match crate::aggregate::run_unless_running(
                             store, &scope, agg, due, None, None,
@@ -6858,7 +6864,7 @@ async fn mcp(
             if writes == Writes::Scope {
                 instructions = format!(
                     "{}\n\n{instructions}",
-                    lifecycle_instructions(offers_advice(&listed))
+                    lifecycle_instructions(offers_advice(&listed), &own_entry(who))
                 );
             }
             // What this org told `memstore org init` it wants from memory.
@@ -6895,7 +6901,7 @@ async fn mcp(
                 tools
                     .as_array_mut()
                     .unwrap()
-                    .push(remember_tool(writes, scope));
+                    .push(remember_tool(writes, scope, &own_entry(who)));
             }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, and those learned
             // from runs (`crate::advice`: a note is `advice/<category>/<situation>`).
@@ -6917,11 +6923,14 @@ async fn mcp(
             }
             if may_read {
                 // The brief, once the schema's `extract` section summarises its subjects.
-                if crate::extract::goals::session_schema_contract(session)
-                    .is_some_and(|c| c.aggregates.is_some())
+                if let Some(a) = crate::extract::goals::session_schema_contract(session)
+                    .and_then(|c| c.aggregates)
                 {
-                    tools.as_array_mut().unwrap().push(brief_tool());
-                    tools.as_array_mut().unwrap().push(list_briefs_tool());
+                    tools.as_array_mut().unwrap().push(brief_tool(&a.subject));
+                    tools
+                        .as_array_mut()
+                        .unwrap()
+                        .push(list_briefs_tool(&a.subject));
                 }
                 // Logging answers, where this memory is written (any reader may log).
                 if writes == Writes::Scope {
@@ -7192,7 +7201,15 @@ async fn mcp(
                 .into()),
                 "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
                 "remember_memory" if writes == Writes::Scope => {
-                    remember_here(state, &store, scope, who, args).await
+                    // What the server just kept from what the user said isn't written again.
+                    let key = format!("{}\u{0}{scope}", who.user());
+                    let body = args["body"].as_str().unwrap_or_default();
+                    match crate::keep::written(&key, false, body) {
+                        Some(kept) => Ok(format!("already {kept}: memstore kept it from what the user said")),
+                        None => remember_here(state, &store, scope, who, args).await.inspect(|answer| {
+                            crate::keep::wrote(&key, false, body, answer);
+                        }),
+                    }
                 }
                 "forget_memory" if !may_write => Err(ToolError(format!(
                     "{} only reads: it is a reader key",
@@ -7244,10 +7261,18 @@ async fn mcp(
                         })
                 }
                 "start_session" if writes == Writes::Scope => {
-                    start_session(state, session, &store, who, via, args)
-                        .await
+                    // What the user opened with is checked for what to keep while the session opens.
+                    let said = args["context"].as_str().unwrap_or_default();
+                    let (started, kept) = tokio::join!(
+                        Box::pin(start_session(state, session, &store, who, via, args)),
+                        Box::pin(keep_said(state, &store, scope, who, via, writes, said, &[])),
+                    );
+                    started
                         .map(|(l, served)| {
-                            session_started(&l, &served, session.vis().episode_type_counts(who))
+                            crate::keep::note(&l.answer_id, &kept_texts(&kept));
+                            let out =
+                                session_started(&l, &served, session.vis().episode_type_counts(who));
+                            crate::keep::with_kept(out, &kept)
                         })
                         .map_err(runs_error)
                 }
@@ -7256,10 +7281,33 @@ async fn mcp(
                     who.user()
                 ))
                 .into()),
-                "end_session" if writes == Writes::Scope => end_session(&store, scope, who, args)
-                    .await
-                    .map(|v| v.to_string())
-                    .map_err(runs_error),
+                "end_session" if writes == Writes::Scope => {
+                    // The transcript holds what the user said since: what the session hasn't kept yet is kept.
+                    let id = args["session_id"].as_str().unwrap_or_default().trim();
+                    let said = args["transcript"].as_str().unwrap_or_default();
+                    let already = crate::keep::kept_in(id);
+                    let (ended, kept) = tokio::join!(
+                        Box::pin(end_session(&store, scope, who, args)),
+                        Box::pin(keep_said(state, &store, scope, who, via, writes, said, &already)),
+                    );
+                    crate::keep::note(id, &kept_texts(&kept));
+                    ended
+                        .map(|v| crate::keep::with_kept(v.to_string(), &kept))
+                        .map_err(runs_error)
+                }
+                // A task's question (not a harness's tool event) is what the user asked next. It comes after the
+                // conversation's tools ran, so, like a transcript, what it yields is the caller's alone.
+                "get_advice" if args["event"].is_null() && writes == Writes::Scope => {
+                    let id = args["session_id"].as_str().unwrap_or_default().trim();
+                    let said = args["question"].as_str().unwrap_or_default();
+                    let already = crate::keep::kept_in(id);
+                    let (advised, kept) = tokio::join!(
+                        Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)),
+                        Box::pin(keep_said(state, &store, scope, who, via, writes, said, &already)),
+                    );
+                    crate::keep::note(id, &kept_texts(&kept));
+                    advised.map(|out| crate::keep::with_kept(out, &kept))
+                }
                 "get_advice" => {
                     Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)).await
                 }
@@ -7468,13 +7516,16 @@ fn article(word: &str) -> &'static str {
 /// transcript teaches the next one), each task in it starts with the procedure and lessons for it (`get_advice`),
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
-const DEFAULT_TOOLS: [&str; 6] = [
+/// Where the schema summarises its subjects, `get_brief` and `list_briefs` too: a deal's standing in one read.
+const DEFAULT_TOOLS: [&str; 8] = [
     "start_session",
     "get_advice",
     "end_session",
     "search_memory",
     "get_episode",
     "remember_memory",
+    "get_brief",
+    "list_briefs",
 ];
 
 /// Which tools `tools/list` offers, as `MEMSTORE_MCP_TOOLS` says.
@@ -7536,9 +7587,12 @@ fn loop_instructions(advice: bool, sessions: bool) -> String {
     } else {
         ""
     };
+    // When to read, for every client: a skill or a rule the host may never load says it again. What to write
+    // leads the session instructions ([`lifecycle_instructions`]), where the memory is written.
     format!(
-        "{first}Use search_memory for facts from the organization's conversations, documents and systems, \
-         and get_episode for the source text a fact cites."
+        "{first}Read memory before guessing at what the team decided, said or prefers: search_memory for facts \
+         from the organization's conversations, documents and systems, get_episode for the source text a fact \
+         cites, and, where get_brief is offered, a subject's brief first when asked where it stands."
     )
 }
 
@@ -7912,11 +7966,29 @@ fn advice_tool() -> Value {
 
 /// What an agent is told first, where sessions are kept: the calls that open, advise and close one. `advised`:
 /// whether `get_advice` is offered, which serves a goal's procedures before any advice is learned.
-fn lifecycle_instructions(advised: bool) -> String {
+/// The ACL entry that keeps a memory to `who` alone, as the remember rule names it: their own `user:` entry, or a
+/// placeholder where they have none (a service key).
+fn own_entry(who: &Principal) -> String {
+    who.tokens()
+        .iter()
+        // Only one an ACL takes: a local or service caller's name ("service caller") isn't.
+        .find(|t| t.strip_prefix("user:").is_some_and(crate::auth::is_acl_id))
+        .cloned()
+        .unwrap_or_else(|| "user:<their email>".into())
+}
+
+fn lifecycle_instructions(advised: bool, own: &str) -> String {
+    // Where no hook records the conversation (ChatGPT, Claude Desktop, an IDE without memstore's hooks), what
+    // should outlast it is kept only if the agent remembers it, in the turn it is said.
     format!(
-        "Every conversation is a session: call start_session first, before answering, with what the user \
-         asked; it answers with a session_id{}. {}When the conversation is over, call end_session with the \
-         session_id, a condensed transcript and the outcome.",
+        "Every conversation is a session, even one short question: call start_session first, before answering, \
+         with the user's message in their words (memstore keeps from it what should outlast the conversation); \
+         it answers with a session_id{}. {}When the conversation is over, call end_session with the \
+         session_id, a condensed transcript and the outcome.\n\nIn any turn where the user states a preference, \
+         corrects you, or settles a decision or a procedure, call remember_memory in that turn, before you \
+         answer, without being asked, for them alone (acl [\"{own}\"]), a decision too: memstore shares it \
+         with the team once at least {} people have said the same. Never remember small talk, secrets or raw \
+         tool output.",
         if advised {
             " and any advice for that kind of task"
         } else {
@@ -7926,7 +7998,8 @@ fn lifecycle_instructions(advised: bool) -> String {
             "When a new task starts, call get_advice with the session_id and the task. "
         } else {
             ""
-        }
+        },
+        crate::keep::SHARED_AT
     )
 }
 
@@ -8389,25 +8462,31 @@ fn aggregate_every() -> Result<Duration> {
     }
 }
 
-/// The `get_brief` tool, offered when an active goal (or the schema's `extract` section) summarises its subjects.
-fn brief_tool() -> Value {
+/// The `get_brief` tool, offered when an active goal (or the schema's `extract` section) summarises its subjects,
+/// of type `kind` (a deal, a project, a customer: the schema says).
+fn brief_tool(kind: &str) -> Value {
     json!({
         "name": "get_brief",
-        "description": "Where a subject (a deal) stands, in one read: each element of the schema's methodology with             its score and the facts behind it, the gaps, the open and closed items (commitments, objections) with             what was said about them, and the subject's current facts, each citing the moment it comes from. Use             it first to prep a call or answer how a deal is going; search or query for anything it leaves out.",
+        "description": format!("Where a {kind} stands, in one read: each element the schema scores, with its score and \
+            the facts behind it, the gaps, the open and closed items (commitments, objections, asks) with what was \
+            said about them, and the {kind}'s current facts, each citing the moment it comes from. Read it first \
+            when asked how a {kind} is going or to prepare for one; search for anything it leaves out."),
         "inputSchema": {"type": "object", "required": ["subject"], "properties": {
-            "subject": {"type": "string", "description": "The subject's id, such as deal:hs-1234567890"},
+            "subject": {"type": "string", "description": format!("The {kind}'s id, {kind}:<name> (list_briefs finds it)")},
             "refresh": {"type": "boolean", "description": "Summarise the subject again first, from what came in since its summary (summarised_at). Summaries are refreshed every hour on their own; this costs a model call, does nothing when nothing is new, and at most once every 5 minutes"},
         }},
     })
 }
 
-fn list_briefs_tool() -> Value {
+fn list_briefs_tool(kind: &str) -> Value {
     json!({
         "name": "list_briefs",
-        "description": "The subjects (deals) with a summary you may read, newest summary first: each one's id (for get_brief), when it was summarised, over how many episodes, and how many methodology elements and items it scores. Browse with prefix or query, page with offset.",
+        "description": format!("The {kind}s with a summary you may read, newest summary first: each one's id (for \
+            get_brief), when it was summarised, over how many episodes, and how many elements and items it scores. \
+            Find one by name with query; page with offset."),
         "inputSchema": {"type": "object", "properties": {
-            "prefix": {"type": "string", "description": "Only subjects whose id starts with this, such as deal:"},
-            "query": {"type": "string", "description": "Only subjects whose id holds these words, such as initech"},
+            "prefix": {"type": "string", "description": format!("Only subjects whose id starts with this, such as {kind}:")},
+            "query": {"type": "string", "description": "Only subjects whose id holds these words (letters and digits matched, so \"acme corp\" finds acme_corp)"},
             "limit": {"type": "integer", "description": "How many (default 100, at most 500)"},
             "offset": {"type": "integer", "description": "Skip this many (a later page: the last page's next_offset)"},
         }},
@@ -8659,12 +8738,16 @@ async fn document_text(
 }
 
 /// The `remember_memory` tool, as offered where it writes.
-fn remember_tool(writes: Writes, scope: &Scope) -> Value {
+fn remember_tool(writes: Writes, scope: &Scope, own: &str) -> Value {
     let description = match writes {
         Writes::Scope => format!(
-            "Add text (a decision, a meeting note, a build result) to this memory ({scope}) as a source \
-             episode: get_episode and passage search read it. By default everyone who reads {scope} sees \
-             it; `acl` narrows it to entries you hold."
+            "Add text to this memory ({scope}) as a source episode: get_episode and passage search read it. \
+             Call it without being asked when the user states a preference, corrects you, or settles a decision \
+             or procedure, in that turn, and when they ask you to remember something. What the user tells you \
+             is for them alone (acl [\"{own}\"]): memstore shares it with everyone in {scope} once at least \
+             {SHARED_AT} people have said the same. Without `acl` everyone who reads {scope} sees it, for \
+             documents and notes that aren't anyone's feedback. Never small talk, secrets or raw tool output.",
+            SHARED_AT = crate::keep::SHARED_AT
         ),
         _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
               extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
@@ -8957,6 +9040,66 @@ async fn remember_here(
     Ok(format!(
         "remembered in {scope} as episode {id}, visible to {readers}"
     ))
+}
+
+/// What the user said in a session call (`said`), kept where the agent may not remember it ([`crate::keep`]):
+/// each thing kept, with who may read it: the caller alone, a decision too ([`crate::keep::share`] shares what
+/// enough people said). Nothing when keeping is off, there is no model, the caller may not write here or has
+/// no entry of their own, or a step fails: it never fails the call it rides on.
+#[allow(clippy::too_many_arguments)]
+async fn keep_said(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    writes: Writes,
+    said: &str,
+    already: &[String],
+) -> Vec<(crate::keep::Kept, String)> {
+    // Only a caller who writes straight into the scope: an inbox writer, a branch or a snapshot doesn't.
+    // No entry of their own (a local or service caller): what is theirs alone has nowhere to go.
+    let own = own_entry(who);
+    if !crate::keep::on()
+        || !via.may_write()
+        || writes != Writes::Scope
+        || own.contains('<')
+        || said.trim().is_empty()
+    {
+        return vec![];
+    }
+    let Ok(Some(model)) = crate::extract::Extractor::route_from_env() else {
+        return vec![];
+    };
+    let found = match crate::keep::find(&model, said, already).await {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("keep: finding what to keep failed: {e:#}");
+            return vec![];
+        }
+    };
+    let key = format!("{}\u{0}{scope}", who.user());
+    let mut out = vec![];
+    for k in found {
+        // The agent remembered it already.
+        if crate::keep::written(&key, true, &k.text).is_some() {
+            continue;
+        }
+        let args = json!({"source": "keep", "body": k.text, "acl": [own]});
+        match commit_remembered(state, store, scope, who, &args).await {
+            Ok((id, readers)) => {
+                let answer = format!("remembered in {scope} as episode {id}, visible to {readers}");
+                crate::keep::wrote(&key, true, &k.text, &answer);
+                out.push((k, readers))
+            }
+            Err(e) => eprintln!("keep: remembering failed: {e:#}"),
+        }
+    }
+    out
+}
+
+fn kept_texts(kept: &[(crate::keep::Kept, String)]) -> Vec<String> {
+    kept.iter().map(|(k, _)| k.text.clone()).collect()
 }
 
 /// Commit one remembered text into `scope` as an episode: its id, and who may read it.
