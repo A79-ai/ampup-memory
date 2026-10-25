@@ -8,6 +8,7 @@
 mod access_flow;
 mod isolation;
 mod local_serve;
+mod merge_subjects;
 mod offboarding;
 mod org_retract;
 mod rest_catalog;
