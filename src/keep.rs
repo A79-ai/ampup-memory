@@ -232,12 +232,19 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         }
     }
     let authors: HashSet<&str> = notes.iter().map(|(_, a)| a.as_str()).collect();
-    if authors.len() < SHARED_AT {
-        return Ok(0);
-    }
     let seen = notes.len() + shared_ids.len();
     let key = scope.to_string();
     if SHARE_SEEN.lock().unwrap().get(&key) == Some(&seen) {
+        return Ok(0);
+    }
+    // Counts only, logged once each time what there is to share changes: never what anyone said.
+    if authors.len() < SHARED_AT {
+        eprintln!(
+            "keep: share in {scope}: {} kept notes from {} people, fewer than {SHARED_AT}",
+            notes.len(),
+            authors.len()
+        );
+        SHARE_SEEN.lock().unwrap().insert(key, seen);
         return Ok(0);
     }
     // The newest.
@@ -305,13 +312,17 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
     );
     let reply = model.complete_with(&prompt, 800).await?;
     let mut wrote = 0;
-    for (text, named) in groups(&reply) {
+    let found = groups(&reply);
+    let groups_n = found.len();
+    let (mut too_few, mut unbacked, mut repeated) = (0, 0, 0);
+    for (text, named) in found {
         let cited: Vec<&(&str, HashSet<String>)> = named
             .iter()
             .filter_map(|n| n.checked_sub(1).and_then(|i| by_line.get(i)))
             .collect();
         let who: HashSet<&str> = cited.iter().map(|(a, _)| *a).collect();
         if who.len() < SHARED_AT {
+            too_few += 1;
             continue;
         }
         // The model groups, but what crosses to the team is checked here: every word of the sentence is in the
@@ -345,15 +356,15 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
                 let t = model.complete_with(&again, 120).await?;
                 let t = t.trim().trim_matches('"').trim().to_string();
                 if !backed(&t) || t.len() > 1000 {
-                    eprintln!(
-                        "keep: not shared with {scope}, words fewer than {SHARED_AT} people used: {text}"
-                    );
+                    // Not its text: it holds words fewer than SHARED_AT people used.
+                    unbacked += 1;
                     continue;
                 }
                 t
             }
         };
         if already.iter().any(|a| same(a, &text)) {
+            repeated += 1;
             continue;
         }
         let ep = crate::Episode::sourced(&shared_source, text.as_bytes(), &["*"]);
@@ -364,6 +375,13 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         );
         wrote += 1;
     }
+    eprintln!(
+        "keep: share in {scope}: {} kept notes from {} people; {} groups found, {too_few} by fewer than \
+         {SHARED_AT} people, {unbacked} in words fewer than {SHARED_AT} used, {repeated} already shared, {wrote} shared",
+        notes.len(),
+        people.len(),
+        groups_n
+    );
     SHARE_SEEN.lock().unwrap().insert(key, seen + wrote);
     Ok(wrote)
 }

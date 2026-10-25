@@ -9439,6 +9439,7 @@ async fn keep_said(
     };
     let key = format!("{}\u{0}{scope}", who.user());
     let mut out = vec![];
+    let found_n = found.len();
     for k in found {
         // Written even where the agent remembered it already: what [`crate::keep::share`] counts is what the
         // server kept, so each person who said it counts once.
@@ -9452,6 +9453,13 @@ async fn keep_said(
             Err(e) => eprintln!("keep: remembering failed: {e:#}"),
         }
     }
+    // Counts only, never what was said or who said it.
+    eprintln!(
+        "keep: {scope}: kept {} of {} found in {} chars said",
+        out.len(),
+        found_n,
+        said.chars().count()
+    );
     out
 }
 
