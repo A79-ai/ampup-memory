@@ -395,6 +395,9 @@ pub fn org_key_caller(token: &str, keys: &[OrgKey]) -> Result<Caller> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
+    if k.expires_at.is_some_and(|t| now >= t) {
+        crate::metrics::EXPIRED_KEY_REFUSALS.inc();
+    }
     anyhow::ensure!(
         k.expires_at.is_none_or(|t| now < t),
         "api key {} expired",

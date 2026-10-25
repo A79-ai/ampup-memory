@@ -255,6 +255,17 @@ pub static STORE_COMMIT_FAILURES: std::sync::LazyLock<IntCounter> =
         .unwrap()
     });
 
+/// Requests whose API key matched one past its expiry. A person's expired sign-in isn't one: it refreshes,
+/// where a service still sending an expired key is failing every request. Served as
+/// `memstore_expired_key_refusals_total`; the `key_expiry` alert reads it.
+pub static EXPIRED_KEY_REFUSALS: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(|| {
+    IntCounter::new(
+        "memstore_expired_key_refusals_total",
+        "Requests refused because their API key had expired",
+    )
+    .unwrap()
+});
+
 /// Episodes the last extraction round found waiting to be read, summed over the scopes it visited (each
 /// scope's round reads at most 200, so this is at most 200 per scope). 0 without an extraction model.
 /// The `extraction_backlog` alert reads it.

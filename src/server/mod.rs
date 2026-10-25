@@ -416,6 +416,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
+    metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
@@ -5985,6 +5986,11 @@ async fn export_telemetry(
     state.metrics.register(Box::new(firing.clone()));
     let dirs = crate::alerts::written_dirs(Some(outbox.mirror()));
     let mut alerts_at = std::time::Instant::now() + alerts_every;
+    // Keys used lately that expire soon, for `key_expiry`: read from the directory and the key-usage table
+    // every 10th evaluation (10 minutes by default), not every one: expiry is days away, and a refused
+    // expired key is counted apart.
+    let mut keys_expiring = 0;
+    let mut keys_at = std::time::Instant::now();
     let mut last: Option<(std::time::Instant, Vec<crate::telemetry::Condition>)> = None;
     let mut retry_at = std::time::Instant::now();
     let mut failing = false;
@@ -6056,7 +6062,18 @@ async fn export_telemetry(
         }
         if std::time::Instant::now() >= alerts_at {
             alerts_at = std::time::Instant::now() + alerts_every;
-            let events = evaluator.step(chrono::Utc::now(), &alert_readings(&state, &dirs));
+            if std::time::Instant::now() >= keys_at {
+                keys_at = std::time::Instant::now() + alerts_every * 10;
+                match keys_expiring_now(&state).await {
+                    Ok(n) => keys_expiring = n,
+                    Err(err) => {
+                        eprintln!("alerts: keys' expiry unread (kept {keys_expiring}): {err:#}")
+                    }
+                }
+            }
+            let mut readings = alert_readings(&state, &dirs);
+            readings.keys_expiring = keys_expiring;
+            let events = evaluator.step(chrono::Utc::now(), &readings);
             evaluator.export(&firing);
             for e in &events {
                 eprintln!(
@@ -6232,10 +6249,25 @@ fn alert_readings(state: &State, dirs: &[std::path::PathBuf]) -> crate::alerts::
             != 0,
         extraction_backlog: crate::metrics::EXTRACTION_BACKLOG.get().max(0) as u64,
         commit_failures: crate::metrics::STORE_COMMIT_FAILURES.get(),
+        expired_key_refusals: crate::metrics::EXPIRED_KEY_REFUSALS.get(),
         ..Default::default()
     };
     r.from_metrics(&state.metrics);
     r
+}
+
+/// API keys, across every org, used in the last week that expire within days (`crate::alerts::keys_expiring`).
+async fn keys_expiring_now(state: &State) -> Result<u64> {
+    let store = state.store.read().unwrap().clone();
+    let dir = store.directory().await?;
+    let usage = state.key_usage(&store).await;
+    let keys = dir
+        .dir
+        .orgs
+        .values()
+        .flat_map(|o| o.keys.values())
+        .map(|k| (k.expires_at, usage.get(&k.sha256).copied()));
+    Ok(crate::alerts::keys_expiring(keys, chrono::Utc::now()))
 }
 
 /// The state payload this server would send its control plane now (`crate::telemetry`).

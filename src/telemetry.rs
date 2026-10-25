@@ -511,16 +511,19 @@ pub enum AlertName {
     ExtractionBacklog,
     #[serde(rename = "store_commit_failures")]
     StoreCommitFailures,
+    #[serde(rename = "key_expiry")]
+    KeyExpiry,
 }
 
 impl AlertName {
-    pub const ALL: [AlertName; 6] = [
+    pub const ALL: [AlertName; 7] = [
         AlertName::Http5xxRate,
         AlertName::P99Latency,
         AlertName::DiskUsage,
         AlertName::DirectoryBlocked,
         AlertName::ExtractionBacklog,
         AlertName::StoreCommitFailures,
+        AlertName::KeyExpiry,
     ];
 
     /// Its name on the wire and on `/metrics`.
@@ -532,6 +535,7 @@ impl AlertName {
             AlertName::DirectoryBlocked => "directory_blocked",
             AlertName::ExtractionBacklog => "extraction_backlog",
             AlertName::StoreCommitFailures => "store_commit_failures",
+            AlertName::KeyExpiry => "key_expiry",
         }
     }
 }

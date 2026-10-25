@@ -14,6 +14,7 @@
 //! | `directory_blocked` | the directory log holds a change newer than this engine reads | | while it holds |
 //! | `extraction_backlog` | episodes the extraction round finds waiting, above 100 for 15 min | while it holds | |
 //! | `store_commit_failures` | store commits that failed over the last 10 min | 1 or more | more than 5 |
+//! | `key_expiry` | an API key used in the last 7 days expires within 3 days; requests refused for an expired API key over the last 10 min | a key expiring | a key refused |
 //!
 //! An alert fires once its condition held on [`FIRE_AFTER`] evaluations in a row, and resolves once it was
 //! clear on [`RESOLVE_AFTER`] in a row. It is sent when it fires, on each change of severity, every
@@ -73,6 +74,12 @@ pub const EXTRACTION_BACKLOG_FOR: TimeDelta = TimeDelta::minutes(15);
 /// `store_commit_failures` looks back this far; more failures than this in it is critical.
 pub const COMMIT_WINDOW: TimeDelta = TimeDelta::minutes(10);
 pub const COMMIT_FAILURES_CRITICAL: u64 = 5;
+/// `key_expiry`: a key used within [`KEY_USED_WITHIN`] that expires within [`KEY_EXPIRES_WITHIN`] is a
+/// warning (a key nobody uses can lapse quietly); a request refused for an expired key within
+/// [`KEY_REFUSAL_WINDOW`] is critical (a service still sending it fails every call).
+pub const KEY_USED_WITHIN: TimeDelta = TimeDelta::days(7);
+pub const KEY_EXPIRES_WITHIN: TimeDelta = TimeDelta::days(3);
+pub const KEY_REFUSAL_WINDOW: TimeDelta = TimeDelta::minutes(10);
 
 /// What the rules read, at one evaluation. Counters are totals since the server started; the rules take
 /// what they gained over their window.
@@ -93,6 +100,10 @@ pub struct Readings {
     pub extraction_backlog: u64,
     /// Store commits that failed.
     pub commit_failures: u64,
+    /// Requests refused because their API key had expired.
+    pub expired_key_refusals: u64,
+    /// API keys used within [`KEY_USED_WITHIN`] that expire within [`KEY_EXPIRES_WITHIN`] ([`keys_expiring`]).
+    pub keys_expiring: u64,
 }
 
 impl Readings {
@@ -138,6 +149,22 @@ impl Readings {
         self.requests_5xx = bad;
         self.latency = buckets;
     }
+}
+
+/// How many keys, each (expires_at in seconds since the epoch, last used in µs since the epoch), were used
+/// within [`KEY_USED_WITHIN`] of `now` and expire within [`KEY_EXPIRES_WITHIN`] of it, not yet expired.
+pub fn keys_expiring(
+    keys: impl IntoIterator<Item = (Option<i64>, Option<i64>)>,
+    now: DateTime<Utc>,
+) -> u64 {
+    let soon = (now + KEY_EXPIRES_WITHIN).timestamp();
+    let used_since = (now - KEY_USED_WITHIN).timestamp_micros();
+    keys.into_iter()
+        .filter(|(expires, used)| {
+            expires.is_some_and(|t| t > now.timestamp() && t <= soon)
+                && used.is_some_and(|u| u >= used_since)
+        })
+        .count() as u64
 }
 
 /// The share used of the fullest disk holding one of `dirs` (each read where it is, or at its nearest
@@ -278,6 +305,10 @@ impl Evaluator {
             .flatten();
         let commits = self.before(now, COMMIT_WINDOW).unwrap_or(&zero);
         let failed = r.commit_failures.saturating_sub(commits.commit_failures);
+        let keys = self.before(now, KEY_REFUSAL_WINDOW).unwrap_or(&zero);
+        let expired = r
+            .expired_key_refusals
+            .saturating_sub(keys.expired_key_refusals);
         if r.extraction_backlog > EXTRACTION_BACKLOG_MAX {
             self.backlog_since.get_or_insert(now);
         } else {
@@ -319,6 +350,14 @@ impl Evaluator {
                     _ => Some(Severity::Warning),
                 },
             ),
+            (
+                AlertName::KeyExpiry,
+                if expired > 0 {
+                    Some(Severity::Critical)
+                } else {
+                    (r.keys_expiring > 0).then_some(Severity::Warning)
+                },
+            ),
         ])
     }
 
@@ -326,7 +365,7 @@ impl Evaluator {
     pub fn step(&mut self, now: DateTime<Utc>, r: &Readings) -> Vec<AlertEvent> {
         let conditions = self.conditions(now, r);
         self.history.push_back((now, r.clone()));
-        let longest = HTTP_WINDOW.max(COMMIT_WINDOW);
+        let longest = HTTP_WINDOW.max(COMMIT_WINDOW).max(KEY_REFUSAL_WINDOW);
         while self.history.len() > 1 && self.history[1].0 <= now - longest {
             self.history.pop_front();
         }
