@@ -412,7 +412,7 @@ impl Lease {
                     return Ok(());
                 }
                 return self
-                    .take(&op, &mut *mine, newest.map_or(n + 1, |m| m.max(n) + 1))
+                    .take(&op, &mut mine, newest.map_or(n + 1, |m| m.max(n) + 1))
                     .await;
             }
             self.beat(&op, n, false).await?;
@@ -433,8 +433,7 @@ impl Lease {
         if !free {
             return Ok(());
         }
-        self.take(&op, &mut *mine, newest.map_or(1, |n| n + 1))
-            .await
+        self.take(&op, &mut mine, newest.map_or(1, |n| n + 1)).await
     }
 
     /// Take epoch `next` if no one has: a conditional create, so of several servers exactly one gets it.
