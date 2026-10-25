@@ -298,6 +298,64 @@ pub static EXTRACTION_BACKLOG: std::sync::LazyLock<IntGauge> = std::sync::LazyLo
     .unwrap()
 });
 
+/// Live data files of the system ledger (`memory_system.ledger`): one per ledger commit since its last compaction,
+/// and what a cold read (each server's first, at start) reads. Set on every maintenance round, by every server.
+pub static LEDGER_DATA_FILES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_ledger_data_files",
+        "Live data files of the system ledger (one per commit since its last compaction)",
+    )
+    .unwrap()
+});
+
+/// When the ledger's last compaction committed (unix seconds; 0 while unknown), as the ledger records it: the same
+/// on every server, whichever ran it (`serve`'s timer or `memstore compact-ledger`).
+pub static LEDGER_COMPACTED_AT: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_ledger_compaction_last_success_timestamp_seconds",
+        "Unix time the system ledger's last compaction committed (0: unknown)",
+    )
+    .unwrap()
+});
+
+/// Seconds a ledger compaction run by this server's timer took, read to sweep.
+pub static LEDGER_COMPACTION_SECONDS: std::sync::LazyLock<Histogram> =
+    std::sync::LazyLock::new(|| {
+        Histogram::with_opts(
+            HistogramOpts::new(
+                "memstore_ledger_compaction_duration_seconds",
+                "Seconds a ledger compaction run by this server's timer took, read to sweep",
+            )
+            .buckets(vec![
+                0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+            ]),
+        )
+        .unwrap()
+    });
+
+/// Ledger compactions (or sweeps of an interrupted one) by this server's timer that failed.
+pub static LEDGER_COMPACTION_FAILURES: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
+    || {
+        IntCounter::new(
+            "memstore_ledger_compaction_failures_total",
+            "Ledger compactions (or sweeps of an interrupted one) by this server's timer that failed",
+        )
+        .unwrap()
+    },
+);
+
+/// 1 while the ledger holds more data files than the timer compacts in one run
+/// (`MEMSTORE_LEDGER_COMPACT_MAX_FILES`): an operator runs `memstore compact-ledger` once.
+pub static LEDGER_COMPACTION_CLI_NEEDED: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(
+    || {
+        IntGauge::new(
+            "memstore_ledger_compaction_cli_needed",
+            "1 while the ledger holds more data files than the timer compacts (run memstore compact-ledger once)",
+        )
+        .unwrap()
+    },
+);
+
 /// Bytes of decoded table rows the store's cache holds, the system tables aside: what `MEMSTORE_CACHE_BYTES`
 /// caps. Set after each cold load of a table.
 pub static CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {

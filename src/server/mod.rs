@@ -25,6 +25,7 @@ use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, se
 use crate::{audit, auth, metrics};
 
 mod cards;
+pub mod compaction;
 mod episode_page;
 pub mod ratelimit;
 pub mod writer;
@@ -457,6 +458,13 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
     metrics.register(Box::new(crate::metrics::WRITER_LEASE_HELD.clone()));
     metrics.register(Box::new(crate::metrics::WRITER_LEASE_FAILING.clone()));
+    metrics.register(Box::new(crate::metrics::LEDGER_DATA_FILES.clone()));
+    metrics.register(Box::new(crate::metrics::LEDGER_COMPACTED_AT.clone()));
+    metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_SECONDS.clone()));
+    metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_FAILURES.clone()));
+    metrics.register(Box::new(
+        crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.clone(),
+    ));
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
     let metrics_port = match options.metrics_port {
@@ -991,7 +999,9 @@ pub async fn serve_with(
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `MEMSTORE_MAINTAIN_SECS`
     // (default 600; 0: never), keeping the newest `MEMSTORE_MAINTAIN_KEEP` (default 10) of a table that
-    // holds twice that.
+    // holds twice that. Each round also looks at the ledger's data files, and the writer lease's holder
+    // compacts it when they pile up (`compaction`, `MEMSTORE_LEDGER_COMPACT*`).
+    let compact = compaction::Config::from_env()?;
     let every = std::env::var("MEMSTORE_MAINTAIN_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1022,6 +1032,7 @@ pub async fn serve_with(
                         Err(e) => eprintln!("maintaining {scope} failed: {e:#}"),
                     }
                 }
+                compaction::round(&st, &compact).await;
             }
         });
     }

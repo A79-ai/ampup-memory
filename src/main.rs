@@ -175,8 +175,13 @@ enum Cmd {
     /// snapshot and delete the files only they referenced, so a cold read of it reads a few files instead of one
     /// per commit. Servers keep running and never wait: ledger commits landing meanwhile are carried over. Prints
     /// the rows and a checksum as read, as carried over and as committed, and commits nothing unless the new files
-    /// hold exactly the rows read. Run again after an interrupted run: it finishes that one's deletes first
+    /// hold exactly the rows read. Run again after an interrupted run: it finishes that one's deletes first.
+    /// Logs each step (read, write, catch-up, swap, sweep) with its time to stderr. `serve` does this on its
+    /// maintenance timer up to MEMSTORE_LEDGER_COMPACT_MAX_FILES data files; past that, run this once
     CompactLedger {
+        /// Report the ledger's files now and what a compaction would leave, writing nothing
+        #[arg(long)]
+        dry_run: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -1055,13 +1060,63 @@ fn extract_price() -> Result<Option<(f64, f64)>> {
     }
 }
 
-/// `memstore compact-ledger`: the rows and their checksum before and after.
-async fn compact_ledger(store: &Store) -> Result<()> {
+/// `memstore compact-ledger`: each step on stderr as it goes; the rows and their checksum before and after, and the
+/// summary `serve`'s timer logs (counts only), on stdout. `--dry-run`: the ledger's files now and what a compaction
+/// would leave, nothing written.
+async fn compact_ledger(store: &Store, dry_run: bool) -> Result<()> {
     let started = std::time::Instant::now();
-    let Some(c) = store.compact_ledger().await? else {
+    let Some(before) = store.ledger_status().await? else {
         println!("no ledger to compact");
         return Ok(());
     };
+    let interrupted = if before.unswept {
+        "an earlier compaction committed and wasn't swept: this run finishes it first"
+    } else if before.pending > 0 {
+        "a pass of an earlier run never landed (or one is running now): its files go with a sweep once it is an \
+         hour old"
+    } else {
+        "none"
+    };
+    if dry_run {
+        let after_files = before.data_files_after();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": true,
+                "rows": before.rows,
+                "bytes": before.bytes,
+                "snapshots": before.snapshots,
+                "data_files_now": before.data_files,
+                "data_files_after": after_files,
+                "metadata_files_now": before.metadata_files(),
+                // One manifest of the new files, one manifest list, and the table's metadata files.
+                "metadata_files_after": u64::from(after_files > 0) + 1 + before.metadata_logs as u64,
+                "last_compacted": before.compacted_at_ms.map(|ms| memstore::audit::rfc3339(ms * 1000)),
+                "interrupted_run": interrupted,
+            }))?
+        );
+        println!(
+            "would rewrite {} rows from {} data files into {}, then expire {} snapshots and delete the files only \
+             they referenced; nothing was written",
+            before.rows,
+            before.data_files,
+            before.data_files_after(),
+            before.snapshots
+        );
+        return Ok(());
+    }
+    if interrupted != "none" {
+        eprintln!("interrupted run: {interrupted}");
+    }
+    let Some(c) = store
+        .compact_ledger(&|step: &str| eprintln!("{step}"))
+        .await?
+    else {
+        println!("no ledger to compact");
+        return Ok(());
+    };
+    let took = started.elapsed();
+    let after = store.ledger_status().await?.unwrap_or_default();
     println!(
         "before: {} in {} data files, {} snapshots",
         c.before, c.files_before, c.snapshots_before
@@ -1069,8 +1124,25 @@ async fn compact_ledger(store: &Store) -> Result<()> {
     println!("committed meanwhile: {}", c.late);
     println!("after:  {} in {} data files", c.after, c.files_after);
     println!(
+        "{}",
+        serde_json::json!({
+            "result": "ok",
+            "rows": c.after.rows,
+            "rows_carried_over": c.late.rows,
+            "data_files_before": before.data_files,
+            "data_files_after": after.data_files,
+            "metadata_files_before": before.metadata_files(),
+            "metadata_files_after": after.metadata_files(),
+            "bytes_before": before.bytes,
+            "bytes_after": after.bytes,
+            "duration_ms": took.as_millis() as u64,
+            "swap_tries": c.swap_tries,
+            "restarts": c.restarts,
+        })
+    );
+    println!(
         "compacted memory_system.ledger in {:.1}s",
-        started.elapsed().as_secs_f64()
+        took.as_secs_f64()
     );
     Ok(())
 }
@@ -1700,8 +1772,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return retract_facts(&store, scope, fact.as_deref(), extractor.as_deref()).await;
         }
-        Cmd::CompactLedger { local: Some(dir) } => {
-            return compact_ledger(&Store::new(memstore::platform::local_dir(dir).await?)).await;
+        Cmd::CompactLedger {
+            dry_run,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return compact_ledger(&store, *dry_run).await;
         }
         Cmd::MergeSubjects {
             scope,
@@ -1802,7 +1878,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             gap_ms,
         } => bench(&store, &Scope::parse(&scope)?, reads, gap_ms).await?,
         Cmd::Maintain { scope, keep, .. } => maintain(&store, &scope, keep).await?,
-        Cmd::CompactLedger { .. } => compact_ledger(&store).await?,
+        Cmd::CompactLedger { dry_run, .. } => compact_ledger(&store, dry_run).await?,
         Cmd::Schema(SchemaCmd::Get { scope, branch, .. }) => {
             schema_get(&store, &scope, &branch).await?
         }

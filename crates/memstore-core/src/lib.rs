@@ -2955,6 +2955,7 @@ impl Store {
     /// (scope, branch)'s rows form a chain: the first names the current heads, each next one
     /// the previous row.
     async fn append_ledger_rows(&self, entries: &[(&str, String, &str, &str)]) -> Result<()> {
+        let started = Instant::now();
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
             let mut ledgers: HashMap<&str, Ledger> = HashMap::new();
@@ -2998,6 +2999,7 @@ impl Store {
             match append(&*self.catalog(), &snap.table, columns, OnConflict::Fail).await {
                 Ok(()) => {
                     self.invalidate(SYSTEM_NS, LEDGER);
+                    note_ledger_wait(started);
                     return Ok(());
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit.
@@ -3384,6 +3386,7 @@ impl Store {
         parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
     ) -> Result<()> {
         let ns = scope.namespace();
+        let started = Instant::now();
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
             let ledger = Ledger::from_batches(&snap.rows, &ns);
@@ -3406,6 +3409,7 @@ impl Store {
             match append(&*self.catalog(), &snap.table, columns, OnConflict::Fail).await {
                 Ok(()) => {
                     self.invalidate(SYSTEM_NS, LEDGER);
+                    note_ledger_wait(started);
                     return Ok(());
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit.
@@ -7082,6 +7086,22 @@ impl std::error::Error for Rewriting {}
 /// Reload a table's metadata and read only the data files not already cached. The ledger is never read while a
 /// rewrite has it aside or half filled: a commit would take its parents from part of it, and a reader would
 /// miss commits. That waits up to [`REWRITE_WAIT`].
+/// The longest a ledger append of this process took to land (µs: from its first read of the ledger to its commit,
+/// retries included) since [`take_ledger_wait`] last read it: how long a writer waited around a ledger compaction.
+static LEDGER_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_ledger_wait(started: Instant) {
+    LEDGER_WAIT_MAX_US.fetch_max(
+        started.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The longest ledger append of this process since the last call, and start counting again.
+pub fn take_ledger_wait() -> Duration {
+    Duration::from_micros(LEDGER_WAIT_MAX_US.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> Result<Snapshot> {
     let waited = Instant::now();
     loop {

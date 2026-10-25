@@ -54,6 +54,73 @@ const REWRITE_ID_PROP: &str = "memstore.rewrite-id";
 const PENDING_PREFIX: &str = "memstore.rewrite-pending.";
 /// A pass named for longer than this never landed and isn't running: a sweep deletes its files.
 const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
+/// A table rewritten in place carries this property: when its last rewrite committed (ms since the epoch). Set by
+/// the commit that swaps the files, so `serve`'s ledger compaction knows how long ago the last one was.
+pub const COMPACTED_AT_PROP: &str = "memstore.compacted-at";
+/// How often a pass is started again from a fresh read after another rewrite of the table landed first (a forget
+/// racing a compaction): each try either lands or gives up with nothing of it committed.
+const MEANWHILE_TRIES: u32 = 5;
+
+/// A rewrite pass gave up because another rewrite of the table committed after its read: nothing of the pass was
+/// committed and its files are gone (or named for a later sweep), so a pass from a fresh read is safe.
+#[derive(Debug)]
+struct RewrittenMeanwhile(String);
+
+impl std::fmt::Display for RewrittenMeanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} was rewritten by something else meanwhile (run one rewrite at a time): nothing was changed",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for RewrittenMeanwhile {}
+
+/// Where a rewrite's progress goes: `compact-ledger` prints it, everything else drops it.
+pub type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// A [`Progress`] that drops every step.
+pub fn quiet(_: &str) {}
+
+/// The system ledger as its current snapshot lists it ([`Store::ledger_status`]): counts only.
+#[derive(Clone, Debug, Default)]
+pub struct LedgerStatus {
+    /// Live data files: what a cold read reads, one per ledger commit since the last compaction.
+    pub data_files: u64,
+    pub rows: u64,
+    /// Bytes of those data files.
+    pub bytes: u64,
+    pub snapshots: usize,
+    /// Manifests the current snapshot lists.
+    pub manifests: usize,
+    /// Metadata files the table's metadata names: the current one and its log.
+    pub metadata_logs: usize,
+    /// When the last compaction (or forget) of the ledger committed, if known.
+    pub compacted_at_ms: Option<i64>,
+    /// A rewrite committed and its sweep didn't finish (killed after its swap).
+    pub unswept: bool,
+    /// Rewrite passes named on the table that haven't landed: running, or killed before their swap...
+    pub pending: usize,
+    /// ...of which this many are over an hour old: a sweep deletes their files.
+    pub stale_pending: usize,
+}
+
+impl LedgerStatus {
+    /// Metadata files the table references: manifests, a manifest list per snapshot, and its metadata files.
+    pub fn metadata_files(&self) -> usize {
+        self.manifests + self.snapshots + self.metadata_logs
+    }
+
+    /// The data files a compaction leaves: the rows go to files of up to 512 MB each.
+    pub fn data_files_after(&self) -> u64 {
+        if self.rows == 0 {
+            return 0;
+        }
+        self.bytes.div_ceil(512 * 1024 * 1024).max(1)
+    }
+}
 
 /// How a rewrite's commit went ([`Store::replace_files`]).
 enum Replaced {
@@ -100,6 +167,10 @@ struct Rewritten {
     after: Digest,
     /// Rows carried over as they were committed meanwhile that `keep` drops: another pass removes them.
     late_dropped: usize,
+    /// Passes started again from a fresh read because another rewrite landed first.
+    restarts: u32,
+    /// Commit tries of the swap (1: the first landed; each more one lost to a writer's commit).
+    swap_tries: u32,
 }
 
 /// What [`Store::compact_table`] did: the old table's data files and snapshots, the new table's data files,
@@ -113,6 +184,10 @@ pub struct Compacted {
     pub before: Digest,
     pub late: Digest,
     pub after: Digest,
+    /// Passes started again from a fresh read because another rewrite of the table landed first.
+    pub restarts: u32,
+    /// Commit tries of the swap: each one past the first lost to a writer's commit and caught up.
+    pub swap_tries: u32,
 }
 
 /// A count of rows and a checksum of their contents that ignores their order and their files: the sum of a
@@ -324,8 +399,88 @@ impl Store {
     /// manifest, and a cold read (each server's first, at boot) reads them all. One commit swaps the files, so
     /// writers and readers never wait: a ledger commit landing meanwhile is carried over (the compaction's
     /// commit is the one retried). None if there is no ledger.
-    pub async fn compact_ledger(&self) -> Result<Option<Compacted>> {
-        self.compact_table(SYSTEM_NS, LEDGER).await
+    pub async fn compact_ledger(&self, progress: Progress<'_>) -> Result<Option<Compacted>> {
+        self.compact_table(SYSTEM_NS, LEDGER, progress).await
+    }
+
+    /// The system ledger's files as its current snapshot lists them, from its metadata and manifest list alone
+    /// (no data file is read): what a compaction would merge ([`Store::compact_ledger`]), and whether a rewrite
+    /// of it was interrupted. None if there is no ledger.
+    pub async fn ledger_status(&self) -> Result<Option<LedgerStatus>> {
+        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), LEDGER.into());
+        if !self.catalog().table_exists(&ident).await? {
+            return Ok(None);
+        }
+        let table = self.load_fresh(&ident).await?;
+        let meta = table.metadata();
+        let props = meta.properties();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut status = LedgerStatus {
+            snapshots: meta.snapshots().count(),
+            metadata_logs: meta.metadata_log().len() + 1,
+            compacted_at_ms: props
+                .get(COMPACTED_AT_PROP)
+                .and_then(|v| v.parse().ok())
+                // A compaction made before the property was set: its snapshot, while it is kept.
+                .or_else(|| {
+                    meta.snapshots()
+                        .filter(|s| {
+                            s.summary()
+                                .additional_properties
+                                .contains_key(REWRITE_ID_PROP)
+                        })
+                        .map(|s| s.timestamp_ms())
+                        .max()
+                }),
+            unswept: props.contains_key(SWEEP_PROP),
+            pending: props
+                .keys()
+                .filter(|k| k.starts_with(PENDING_PREFIX))
+                .count(),
+            stale_pending: props
+                .iter()
+                .filter(|(k, v)| {
+                    k.starts_with(PENDING_PREFIX)
+                        && v.parse::<i64>()
+                            .is_ok_and(|at| now_ms - at > PENDING_STALE_MS)
+                })
+                .count(),
+            ..Default::default()
+        };
+        let Some(current) = meta.current_snapshot() else {
+            return Ok(Some(status));
+        };
+        let list = crate::manifest_list(&table, current)
+            .await?
+            .context("the ledger is encrypted")?;
+        for m in list.entries() {
+            status.manifests += 1;
+            if m.content == iceberg::spec::ManifestContentType::Data {
+                status.data_files += u64::from(m.added_files_count.unwrap_or(0))
+                    + u64::from(m.existing_files_count.unwrap_or(0));
+                status.rows += m.added_rows_count.unwrap_or(0) + m.existing_rows_count.unwrap_or(0);
+            }
+        }
+        status.bytes = current
+            .summary()
+            .additional_properties
+            .get("total-files-size")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        Ok(Some(status))
+    }
+
+    /// Finish a rewrite of the system ledger that stopped after its commit (expire what it replaced, delete the
+    /// files only that referenced), and delete the files of passes that never landed and are an hour old
+    /// ([`Store::sweep_rewrite`]). Returns how many files were deleted; 0 if there is no ledger.
+    pub async fn sweep_ledger(&self) -> Result<usize> {
+        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), LEDGER.into());
+        if !self.catalog().table_exists(&ident).await? {
+            return Ok(0);
+        }
+        let n = self.sweep_rewrite(&ident).await?;
+        self.forget_cached(SYSTEM_NS, LEDGER);
+        Ok(n)
     }
 
     /// Drop everything this store holds in memory about a table.
@@ -357,7 +512,7 @@ impl Store {
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
     ) -> Result<usize> {
         Ok(self
-            .rewrite(ns, name, keep, false)
+            .rewrite(ns, name, keep, false, &quiet)
             .await?
             .map_or(0, |r| r.removed))
     }
@@ -366,8 +521,16 @@ impl Store {
     /// writer's target size allows (512 MB each), and expire every older snapshot. The rows are counted and
     /// checksummed as read, as committed meanwhile and as written; nothing is committed unless the files written
     /// hold exactly the first two. None if there is no such table.
-    async fn compact_table(&self, ns: &str, name: &str) -> Result<Option<Compacted>> {
-        let Some(r) = self.rewrite(ns, name, &mut keep_all, true).await? else {
+    async fn compact_table(
+        &self,
+        ns: &str,
+        name: &str,
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
+        let Some(r) = self
+            .rewrite(ns, name, &mut keep_all, true, progress)
+            .await?
+        else {
             return Ok(None);
         };
         Ok(Some(Compacted {
@@ -377,6 +540,8 @@ impl Store {
             before: r.kept,
             late: r.late,
             after: r.after,
+            restarts: r.restarts,
+            swap_tries: r.swap_tries,
         }))
     }
 
@@ -393,6 +558,7 @@ impl Store {
         name: &str,
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
         compact: bool,
+        progress: Progress<'_>,
     ) -> Result<Option<Rewritten>> {
         let nsi = NamespaceIdent::new(ns.into());
         let ident = TableIdent::new(nsi.clone(), name.into());
@@ -406,24 +572,43 @@ impl Store {
         }
         let started = std::time::Instant::now();
         let step = |what: &str| {
-            if compact {
-                eprintln!(
-                    "compact {ns}.{name}: {what} ({:.1}s)",
-                    started.elapsed().as_secs_f64()
-                );
-            }
+            progress(&format!(
+                "[{:>6.1}s] {ns}.{name} {what}",
+                started.elapsed().as_secs_f64()
+            ))
         };
         let mut out: Option<Rewritten> = None;
         // Rows committed while a pass ran are carried over as they are; if `keep` drops any of them, another pass.
         for pass in 0u32.. {
-            // A rewrite stopped after its commit, before its old files were deleted.
-            self.sweep_rewrite(&ident).await?;
-            let Some(r) = self
-                .rewrite_pass(&ident, keep, compact && pass == 0, &step)
-                .await?
-            else {
+            // A pass that lost to another rewrite of the table (a forget and a compaction at once) committed
+            // nothing: it starts again from a fresh read, which holds what the other one committed.
+            let mut restarts = 0u32;
+            let r = loop {
+                // A rewrite stopped after its commit, before its old files were deleted.
+                self.sweep_rewrite(&ident).await?;
+                match self
+                    .rewrite_pass(&ident, keep, compact && pass == 0, &step)
+                    .await
+                {
+                    Err(e) if e.is::<RewrittenMeanwhile>() && restarts + 1 < MEANWHILE_TRIES => {
+                        restarts += 1;
+                        step(&format!(
+                            "read: another rewrite landed first, nothing of this pass was committed; reading \
+                             again (try {})",
+                            restarts + 1
+                        ));
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            200 + (uuid::Uuid::new_v4().as_u128() % 800) as u64,
+                        ))
+                        .await;
+                    }
+                    r => break r?,
+                }
+            };
+            let Some(mut r) = r else {
                 break;
             };
+            r.restarts += restarts;
             self.forget_cached(ns, name);
             // Tests: a run killed right after the commit, before the replaced files are deleted.
             if std::env::var("MEMSTORE_STOP_AFTER_REWRITE").is_ok_and(|t| t == name) {
@@ -431,15 +616,16 @@ impl Store {
                     "stopped after committing the rewrite of {ns}.{name} (MEMSTORE_STOP_AFTER_REWRITE)"
                 );
             }
-            step("committed; expiring the replaced snapshots and deleting their files");
+            step("sweep: expiring the replaced snapshots, deleting the files only they referenced");
             let swept = self.sweep_rewrite(&ident).await?;
             self.forget_cached(ns, name);
-            step(&format!("deleted {swept} files; done"));
+            step(&format!("sweep: deleted {swept} files; done"));
             let again = r.late_dropped > 0;
             out = Some(match out {
                 None => r,
                 Some(o) => Rewritten {
                     removed: o.removed + r.removed,
+                    restarts: o.restarts + r.restarts,
                     ..o
                 },
             });
@@ -489,7 +675,7 @@ impl Store {
         let files_before = files.len();
         let snapshots_before = table.metadata().snapshots().count();
         step(&format!(
-            "read {files_before} data files, {snapshots_before} snapshots"
+            "read: {files_before} data files, {snapshots_before} snapshots"
         ));
         let (rows, removed) = filter_files(files.values(), keep)?;
         // The files read (a key is a data file's path, then its delete files', `|`-separated).
@@ -541,7 +727,8 @@ impl Store {
             .await);
         }
         step(&format!(
-            "wrote {kept} in {} files; committing",
+            "write: {} rows in {} files, read back and checked; swapping",
+            kept.rows,
             written.len()
         ));
         if !self.props_of(ident).await?.contains_key(&pending) {
@@ -556,18 +743,29 @@ impl Store {
         // Manifests appended since the read, loaded once each (they never change).
         let mut loaded: HashMap<String, iceberg::spec::Manifest> = HashMap::new();
         let mut carried: Vec<iceberg::spec::ManifestFile> = vec![];
+        let mut swap_tries = 0u32;
         for attempt in 0u32.. {
+            swap_tries = attempt + 1;
             // Another rewrite committed and isn't swept yet: its sweep first (its mark names what it replaced).
             if now.metadata().properties().contains_key(SWEEP_PROP) {
                 self.sweep_rewrite_but(ident, Some(&rewrite_id)).await?;
             }
             // Refreshed before each try (a pass not refreshed for an hour is taken for one that died), and checked:
             // if a sweep took it for dead, its files may be gone, so nothing is committed.
+            // Only while the name is still there: a pass a sweep took for dead never names itself again.
             let at = chrono::Utc::now().timestamp_millis().to_string();
-            self.update_props(ident, &[(pending.clone(), at.clone())], &[])
-                .await?;
+            let refreshed = match self.refresh_pending(ident, &pending, &at).await {
+                Ok(r) => r,
+                // Fenced (the writer lease lost) or the catalog failing: nothing of this try was sent.
+                Err(e) => {
+                    return Err(match unsure {
+                        true => e,
+                        false => abandon(e).await,
+                    });
+                }
+            };
             now = self.load_fresh(ident).await?;
-            if now.metadata().properties().get(&pending) != Some(&at) {
+            if !refreshed || now.metadata().properties().get(&pending) != Some(&at) {
                 return Err(anyhow::anyhow!(
                     "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its files may \
                      be gone: nothing was committed"
@@ -593,13 +791,14 @@ impl Store {
                     .iter()
                     .any(|m| m.content != ManifestContentType::Data || m.has_deleted_files())
             {
-                let why = anyhow::anyhow!(
-                    "{ident} was rewritten by something else meanwhile (run one rewrite at a time): nothing was \
-                     changed"
-                );
+                // Started again from a fresh read only when nothing of this pass can land (its answer was never
+                // lost): a typed error says so.
                 return Err(match unsure {
-                    true => why,
-                    false => abandon(why).await,
+                    true => anyhow::anyhow!(
+                        "{ident} was rewritten by something else meanwhile, and whether this rewrite's own commit \
+                         landed is unknown: its new files were kept for a later sweep"
+                    ),
+                    false => abandon(RewrittenMeanwhile(ident.to_string()).into()).await,
                 });
             }
             for m in &carried {
@@ -633,6 +832,14 @@ impl Store {
                     .chain(late.iter().map(|f| f.file_path().to_string()))
                     .collect::<Vec<String>>(),
             );
+            // A server that lost the writer lease sends nothing; unless an earlier try may still land, this pass's
+            // files and name go now rather than with a sweep an hour later.
+            if let Err(e) = self.check_fence() {
+                return Err(match unsure {
+                    true => e,
+                    false => abandon(e).await,
+                });
+            }
             let outcome = self
                 .replace_files(
                     &now,
@@ -675,7 +882,10 @@ impl Store {
                 });
             }
             if attempt % 10 == 9 {
-                step(&format!("committed to meanwhile: try {}", attempt + 2));
+                step(&format!(
+                    "catch-up: writers committed meanwhile; swap try {}",
+                    attempt + 2
+                ));
             }
             now = fresh;
         }
@@ -725,8 +935,13 @@ impl Store {
             }
         }
         step(&format!(
-            "committed {kept} plus {late_digest} carried over in {} files",
+            "catch-up: {} rows in {} files committed meanwhile, carried over as they are",
+            late_digest.rows,
             late.len()
+        ));
+        step(&format!(
+            "swap: committed {} rows plus {} carried over (swap tries: {})",
+            kept.rows, late_digest.rows, swap_tries
         ));
         Ok(Some(Rewritten {
             removed,
@@ -737,6 +952,8 @@ impl Store {
             late: late_digest,
             after,
             late_dropped,
+            restarts: 0,
+            swap_tries,
         }))
     }
 
@@ -809,6 +1026,10 @@ impl Store {
         let tx = tx
             .update_table_properties()
             .set(SWEEP_PROP.into(), sweep.clone())
+            .set(
+                COMPACTED_AT_PROP.into(),
+                chrono::Utc::now().timestamp_millis().to_string(),
+            )
             .remove(format!("{PENDING_PREFIX}{rewrite_id}"))
             .apply(tx)?;
         let catalog = self.catalog();
@@ -871,6 +1092,8 @@ impl Store {
         remove: &[String],
     ) -> Result<()> {
         for attempt in 0u32.. {
+            // A fenced store (a server's background work) commits nothing once it lost the writer lease.
+            self.check_fence()?;
             let table = self.load_fresh(ident).await?;
             let props = table.metadata().properties();
             let set: Vec<&(String, String)> = set
@@ -905,6 +1128,73 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Set a pass's pending name `key` to `at`, only if the table still holds it: false (nothing set) once a sweep
+    /// took the pass for dead.
+    async fn refresh_pending(&self, ident: &TableIdent, key: &str, at: &str) -> Result<bool> {
+        for attempt in 0u32.. {
+            self.check_fence()?;
+            let table = self.load_fresh(ident).await?;
+            if !table.metadata().properties().contains_key(key) {
+                return Ok(false);
+            }
+            let tx = Transaction::new(&table);
+            match tx
+                .update_table_properties()
+                .set(key.into(), at.into())
+                .apply(tx)?
+                .commit(&*self.catalog())
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(e)
+                    if attempt < 50
+                        && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                            || e.retryable()) => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("refresh the rewrite pass on {ident}"));
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    /// Remove each property of `pairs` whose value is still the one given; returns the keys removed.
+    async fn remove_if_unchanged(
+        &self,
+        ident: &TableIdent,
+        pairs: &[(String, String)],
+    ) -> Result<Vec<String>> {
+        for attempt in 0u32.. {
+            self.check_fence()?;
+            let table = self.load_fresh(ident).await?;
+            let props = table.metadata().properties();
+            let gone: Vec<String> = pairs
+                .iter()
+                .filter(|(k, v)| props.get(k) == Some(v))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if gone.is_empty() {
+                return Ok(gone);
+            }
+            let tx = Transaction::new(&table);
+            let mut action = tx.update_table_properties();
+            for k in &gone {
+                action = action.remove(k.clone());
+            }
+            match action.apply(tx)?.commit(&*self.catalog()).await {
+                Ok(_) => return Ok(gone),
+                Err(e)
+                    if attempt < 50
+                        && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
+                            || e.retryable()) => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("update the properties of {ident}"));
+                }
+            }
+        }
+        unreachable!()
     }
 
     /// Finish every rewrite of a table of `ns` that stopped after its commit, and delete the files of passes that
@@ -947,7 +1237,7 @@ impl Store {
         let table = self.load_fresh(ident).await?;
         let io = table.file_io().clone();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let stale: Vec<String> = table
+        let stale: Vec<(String, String)> = table
             .metadata()
             .properties()
             .iter()
@@ -958,11 +1248,13 @@ impl Store {
                     && v.parse::<i64>()
                         .is_ok_and(|at| now_ms - at > PENDING_STALE_MS)
             })
-            .map(|(k, _)| k.clone())
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        // The name goes first, then the files: a pass checks its name before each commit try, so one that was only
-        // slow (not refreshed for an hour) stops instead of committing files deleted under it.
-        self.update_props(ident, &[], &stale).await?;
+        // The name goes first, then the files: a pass checks its name before each commit try (and never names
+        // itself again once it is gone), so one that was only slow stops instead of committing files deleted under
+        // it. Only a name still as stale as it was read goes, and only its files: one the pass refreshed meanwhile
+        // (or took off by landing) is left alone.
+        let stale = self.remove_if_unchanged(ident, &stale).await?;
         for k in &stale {
             let id = &k[PENDING_PREFIX.len()..];
             io.delete_prefix(format!("{}/", rewrite_dir(&table, id)))
@@ -1011,6 +1303,7 @@ impl Store {
             if ids.is_empty() {
                 break;
             }
+            self.check_fence()?;
             let tx = Transaction::new(&table);
             let result = tx
                 .expire_snapshots()

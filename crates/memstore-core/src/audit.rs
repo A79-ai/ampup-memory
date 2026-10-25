@@ -1,6 +1,6 @@
 //! The audit log: who changed access, who signed in, who was refused, and which key read or wrote what.
 //!
-//! Five kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
+//! Six kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
 //!
 //! - `change`: a directory change (`memory_system.directory`, already an append-only log with each
 //!   change's time, actor and org). It is read from there, not copied.
@@ -13,6 +13,9 @@
 //!   diagnostic it ran in one (`crate::agent::support`). The agent writes them with the operator's admin
 //!   key (the `/admin` op `support_event`, [`SupportEvent`]); they belong to no org, so they show in the
 //!   operator's view (`memstore audit --operator`).
+//! - `maintenance`: a run of the server's own storage maintenance that rewrites a system table (the ledger's
+//!   compaction, [`maintenance`]): what it did, in counts only, and how it ended. Under no org, by the
+//!   server (`server`): the operator's view.
 //!
 //! An event belongs to an org only if its caller is authenticated as belonging to that org (a member, one
 //! of its keys, or someone its provider signed in); the server decides that against the directory.
@@ -66,6 +69,7 @@ pub enum Kind {
     Refusal,
     Key,
     Support,
+    Maintenance,
 }
 
 impl Kind {
@@ -76,6 +80,7 @@ impl Kind {
             Kind::Refusal => "refusal",
             Kind::Key => "key",
             Kind::Support => "support",
+            Kind::Maintenance => "maintenance",
         }
     }
 
@@ -86,8 +91,11 @@ impl Kind {
             "refusal" => Kind::Refusal,
             "key" => Kind::Key,
             "support" => Kind::Support,
+            "maintenance" => Kind::Maintenance,
             _ => {
-                anyhow::bail!("an audit kind is change, signin, refusal, key or support, got {s:?}")
+                anyhow::bail!(
+                    "an audit kind is change, signin, refusal, key, support or maintenance, got {s:?}"
+                )
             }
         })
     }
@@ -415,6 +423,10 @@ impl Entry {
                     o.insert("as".into(), json!(person));
                 }
             }
+            // Made by the server from counts and a fixed outcome ([`maintenance`]): shown as it is.
+            Kind::Maintenance => {
+                o.insert("detail".into(), json!(code));
+            }
             Kind::Support => match SupportEvent::from_row(self) {
                 Some(e) => {
                     o.insert("detail".into(), json!(e.describe()));
@@ -430,6 +442,23 @@ impl Entry {
         }
         v
     }
+}
+
+/// A row for a run of the server's storage maintenance: `what` ran (`ledger_compaction`), how it ended (`ok`,
+/// `failed`, ...), and what it did as named numbers (`data_files_before=812`). Codes and numbers only, so the row
+/// holds no stored value, caller text or credential. Under no org, by `server`.
+pub fn maintenance(
+    what: &'static str,
+    outcome: &'static str,
+    counts: &[(&'static str, u64)],
+) -> Entry {
+    let mut e = Entry::new(now_us(), Kind::Maintenance, None, "server".into());
+    let mut detail = format!("{what} {outcome}");
+    for (k, v) in counts {
+        detail.push_str(&format!(" {k}={v}"));
+    }
+    e.detail = Some(detail);
+    e
 }
 
 /// `2026-10-14T09:12:03Z`.
