@@ -1319,6 +1319,8 @@ pub(crate) fn through(
 /// Reads trust rows only of files `files` marks, so rows of an update in progress, or of one that
 /// was interrupted, are never served. Returns (rows written, files marked).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
+    // A fenced store (a server's background work) stops between steps once it may no longer write.
+    store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
     // The heads before the files are read: every commit reachable from them has its rows in those files.
     let heads = store.branch_heads(scope).await?;
@@ -1387,6 +1389,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         }
     }
     if !clear.is_empty() {
+        store.check_fence()?;
         for part in PARTS {
             if let Some(d) = open_part(base, scope, part).await? {
                 retrying(&format!("clear {}", part.uri(base, scope)), || {
@@ -1428,6 +1431,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             closed_rows.push(arrow_select::filter::filter_record_batch(&l, &not_open)?);
             n_rows += b.num_rows();
         }
+        store.check_fence()?;
         append_part(base, scope, Part::Open, open_rows, lance_schema()).await?;
         append_part(base, scope, Part::Closed, closed_rows, lance_schema()).await?;
         let through = through(&chunk, |k| progress.written(k));
@@ -1438,6 +1442,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             resumed + n_rows
         );
     }
+    store.check_fence()?;
     let open = open_part(base, scope, Part::Open).await?;
     let closed = open_part(base, scope, Part::Closed).await?;
     for (ds, time_cols) in [(open, false), (closed, true)] {

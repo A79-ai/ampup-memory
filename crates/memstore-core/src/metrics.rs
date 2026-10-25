@@ -266,6 +266,27 @@ pub static EXPIRED_KEY_REFUSALS: std::sync::LazyLock<IntCounter> = std::sync::La
     .unwrap()
 });
 
+/// 1 while this server holds the writer lease (does the background writing: extraction, summarising, index
+/// updates), else 0; 1 too with `MEMSTORE_WRITER_LEASE=off`. Summed over a catalog's servers it is 1: 0 for
+/// longer than a minute means nothing is extracted or indexed anywhere.
+pub static WRITER_LEASE_HELD: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_writer_lease_held",
+        "1 while this server holds the writer lease and does the background writing",
+    )
+    .unwrap()
+});
+
+/// 1 while the writer lease can't be kept from this server: its location takes no lease (`/ready` says why
+/// and answers 503), or its last attempt to beat or take it failed.
+pub static WRITER_LEASE_FAILING: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_writer_lease_failing",
+        "1 while the writer lease can't be placed, taken or kept from this server",
+    )
+    .unwrap()
+});
+
 /// Episodes the last extraction round found waiting to be read, summed over the scopes it visited (each
 /// scope's round reads at most 200, so this is at most 200 per scope). 0 without an extraction model.
 /// The `extraction_backlog` alert reads it.

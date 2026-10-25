@@ -52,7 +52,7 @@ pub struct Event {
     /// `group.map`, `group.unmap`, `key.create`, `key.revoke`. Deployment-wide, with no org (`""`):
     /// `user.disable` and `user.enable` (every request as `user` refused, or let back in), `closure.set` (the
     /// groups added to and removed from `user`'s closure, JSON [`ClosureEdit`]; both empty clears it) and
-    /// `team.csv` (the pilot team csv, the detail).
+    /// `team.csv` (the pilot team csv, the detail; no detail clears it).
     pub op: String,
     pub org: String,
     pub team: Option<String>,
@@ -199,6 +199,7 @@ impl Event {
                 "set {user}'s closure edit: {}",
                 self.detail.as_deref().unwrap_or("{}")
             ),
+            "team.csv" if self.detail.is_none() => "clear the pushed team csv".into(),
             "team.csv" => "replace the team csv".into(),
             "domain.remove" => format!(
                 "emails at {} no longer join {org}",
@@ -1060,7 +1061,9 @@ pub struct Directory {
     /// Each user's closure edit (`closure.set`), by [`crate::auth::acl::norm_id`].
     #[serde(skip)]
     pub closure_edits: BTreeMap<String, ClosureEdit>,
-    /// The pilot team csv last pushed (`team.csv`), replacing the one a server started with.
+    /// The pilot team csv last pushed (`team.csv`; none: never pushed, or cleared since). Where a server has
+    /// its own csv too (`MEMSTORE_TEAM_CSV`), only people both list hold team groups (this csv's)
+    /// ([`crate::auth::acl::team_of`]).
     #[serde(skip)]
     pub team_csv: Option<String>,
 }

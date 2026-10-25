@@ -483,6 +483,7 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
 /// index is written (see `search::Progress`), rebuild the indexes, then mark those files (the
 /// commit point of an update). Returns (passages written, files, chunks embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
     // The heads before the files are read: every commit reachable from them has its rows in those files.
     let heads = store.branch_heads(scope).await?;
