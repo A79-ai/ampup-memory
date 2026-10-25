@@ -66,7 +66,18 @@ async fn start_auth(auth: TokenAuth, disabled_file: Option<std::path::PathBuf>) 
         .unwrap();
     let store = Store::new(catalog.clone());
     store.ensure_scope(&Scope::Org).await.unwrap();
+    serve_on(store, auth, disabled_file, dir).await
+}
 
+/// A server on `store`'s catalog: another server beside one already running there (as during a rolling
+/// deploy), when `store` is that one's.
+async fn serve_on(
+    store: Store,
+    auth: TokenAuth,
+    disabled_file: Option<std::path::PathBuf>,
+    dir: tempfile::TempDir,
+) -> Env {
+    let catalog = store.catalog();
     let port = free_port();
     tokio::spawn(serve_with(
         port,
@@ -787,6 +798,59 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
         200,
         "others carry on"
     );
+
+    // Another server on the same catalog (a rolling deploy's new server, beside the old one) refuses her
+    // too, though she was disabled through the first. Let back in through it, she is in on the first as
+    // well, though the first's file still lists her; disabled again through it, the first refuses her.
+    let other = serve_on(
+        env.store.clone(),
+        token_auth(),
+        None,
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    let status_on = async |e: &Env, token: &str| {
+        e.post(
+            "/episode",
+            Some(token),
+            json!({"data": [[0, general.episode_id]]}),
+        )
+        .await
+        .0
+    };
+    // Within the directory's staleness bound (MEMSTORE_MAX_STALENESS_MS, 1s), never later.
+    let settles = async |e: &Env, token: &str, want: u16| {
+        let t = Instant::now();
+        while status_on(e, token).await != want {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "still not {want} on the other server"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    assert_eq!(
+        status_on(&other, &amy).await,
+        401,
+        "disabled through one server, refused by another"
+    );
+    assert_eq!(status_on(&other, &amy_upper).await, 401);
+    assert_eq!(status_on(&other, &ben).await, 200);
+    let disable_on = async |e: &Env, on: bool| {
+        e.post(
+            "/closure",
+            Some(OPS_KEY),
+            json!({"user": "amy@x.com", "disabled": on}),
+        )
+        .await
+        .0
+    };
+    assert_eq!(disable_on(&other, false).await, 200);
+    assert_eq!(status_on(&other, &amy).await, 200);
+    settles(&env, &amy, 200).await;
+    assert_eq!(disable_on(&other, true).await, 200);
+    settles(&env, &amy, 401).await;
+    assert_eq!(status_on(&other, &amy).await, 401);
     // A service key's user can be disabled too; an admin can't lock out their own key.
     assert_eq!(disable(OPS_KEY, "svc:app", true).await.0, 200);
     assert_eq!(read(APP_KEY, &general.episode_id).await.0, 401);

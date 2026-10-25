@@ -37,6 +37,13 @@ pub fn norm_id(id: &str) -> String {
     }
 }
 
+/// A user id as disabling compares it, wherever it is kept (the directory, a disabled-users file) or looked up:
+/// trimmed, ASCII letters folded, whatever the id. Wider than [`norm_id`] on purpose: a disable may refuse a
+/// second account that differs only in case, never miss the one it names.
+pub fn disabled_id(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
+}
+
 /// An ACL entry as compared: the ids of `user:` and `group:` entries (a Google group is an email) go through
 /// [`norm_id`].
 pub fn norm_entry(entry: &str) -> String {
@@ -161,6 +168,12 @@ pub struct ClosureStore {
     /// they are kept in so a restart doesn't let them back in.
     disabled: Mutex<std::collections::BTreeSet<String>>,
     disabled_file: Option<std::path::PathBuf>,
+    /// What the directory says, deployment-wide (`user.disable`/`user.enable`): the last decision about
+    /// each user, whichever server made it. It overrides the file: a user the directory let back in
+    /// through another server is in, though this server's file still lists them.
+    shared_disabled: Mutex<std::collections::BTreeMap<String, bool>>,
+    /// The directory digest the edits, team and decisions above were last synced from ([`Self::sync`]).
+    synced: Mutex<Option<String>>,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -177,7 +190,7 @@ impl ClosureStore {
             Ok(text) => serde_json::from_str::<Vec<String>>(&text)
                 .with_context(|| format!("disabled users file {}", path.display()))?
                 .into_iter()
-                .map(|u| u.to_ascii_lowercase())
+                .map(|u| disabled_id(&u))
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
@@ -189,21 +202,71 @@ impl ClosureStore {
         })
     }
 
-    /// Whether any of a caller's ids is disabled.
+    /// Whether any of a caller's ids is disabled: by the directory's last decision about it, else by this
+    /// server's disabled-users file.
     pub fn any_disabled(&self, ids: &[String]) -> bool {
         let set = self.disabled.lock().unwrap();
-        ids.iter().any(|id| set.contains(&id.to_ascii_lowercase()))
+        let shared = self.shared_disabled.lock().unwrap();
+        ids.iter().any(|id| {
+            let id = disabled_id(id);
+            match shared.get(&id) {
+                Some(d) => *d,
+                None => set.contains(&id),
+            }
+        })
     }
 
-    /// Refuse (or let back in) every request made as `user`. Kept on disk first when there is a file: a
-    /// disable that couldn't be saved is an error, not a silent loss at the next restart.
+    /// Take the deployment-wide state from the directory (`dir`, folded to `digest`): its disabled-user
+    /// decisions, every user's closure edit, and its team csv (replacing the one this server started with)
+    /// where one was pushed. Every server shares these: a change made through one is in force on every other
+    /// once it has read the directory, which it does before each sign-in decision. Unchanged since the
+    /// last sync (the same digest): nothing to do. A team csv that doesn't parse is an error, and nothing is
+    /// taken from this directory.
+    pub fn sync(&self, digest: &str, dir: &crate::people::directory::Directory) -> Result<()> {
+        let mut synced = self.synced.lock().unwrap();
+        if synced.as_deref() == Some(digest) {
+            return Ok(());
+        }
+        let team = match &dir.team_csv {
+            Some(csv) => Some(
+                crate::people::team::Team::parse(csv)
+                    .context("the directory's team csv")?
+                    .closures()
+                    .into_iter()
+                    .collect::<HashMap<_, _>>(),
+            ),
+            None => None,
+        };
+        *self.shared_disabled.lock().unwrap() = dir.disabled.clone();
+        *self.edits.lock().unwrap() = dir
+            .closure_edits
+            .iter()
+            .map(|(u, e)| {
+                let edit = Edit {
+                    add: e.add.clone(),
+                    remove: e.remove.clone(),
+                };
+                (u.clone(), edit)
+            })
+            .collect();
+        if let Some(team) = team {
+            *self.team.lock().unwrap() = team;
+        }
+        *synced = Some(digest.to_string());
+        self.generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Refuse (or let back in) every request made as `user`, once the directory holds the change (the server
+    /// writes `user.disable`/`user.enable` there first, for every other server). Kept on disk too when there is
+    /// a file: a disable that couldn't be saved is an error, not a silent loss at the next restart.
     pub fn set_disabled(&self, user: &str, disabled: bool) -> Result<()> {
         let mut set = self.disabled.lock().unwrap();
         let mut next = set.clone();
         if disabled {
-            next.insert(user.to_ascii_lowercase());
+            next.insert(disabled_id(user));
         } else {
-            next.remove(&user.to_ascii_lowercase());
+            next.remove(&disabled_id(user));
         }
         if let Some(path) = &self.disabled_file {
             let tmp = path.with_extension("tmp");
@@ -212,6 +275,11 @@ impl ClosureStore {
                 .with_context(|| format!("save {}", path.display()))?;
         }
         *set = next;
+        // The directory holds it now too (the server wrote it there first): in force here at once.
+        self.shared_disabled
+            .lock()
+            .unwrap()
+            .insert(disabled_id(user), disabled);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
