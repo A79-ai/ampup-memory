@@ -3834,7 +3834,10 @@ impl Store {
         let t = self.table(SYSTEM_NS, LEDGER).await?;
         let ledger = t.metadata().location().trim_end_matches('/').to_string();
         Ok(SystemStorage {
-            system: ledger.rsplit_once('/').map_or(&*ledger, |(p, _)| p).to_string(),
+            system: ledger
+                .rsplit_once('/')
+                .map_or(&*ledger, |(p, _)| p)
+                .to_string(),
             props: t.file_io().config().props().clone(),
             ledger,
         })

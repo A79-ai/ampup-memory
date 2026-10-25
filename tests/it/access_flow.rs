@@ -956,10 +956,16 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
     .await;
     teamed.ready().await;
     teamed.eventually(&dan, &sales.episode_id, true).await;
-    assert!(!other.can_read(&dan, &sales.episode_id).await, "no csv there");
+    assert!(
+        !other.can_read(&dan, &sales.episode_id).await,
+        "no csv there"
+    );
     let push = async |e: &Env, body: Option<String>| {
         let req = match &body {
-            Some(b) => e.http.post(format!("http://127.0.0.1:{}/team", e.port)).body(b.clone()),
+            Some(b) => e
+                .http
+                .post(format!("http://127.0.0.1:{}/team", e.port))
+                .body(b.clone()),
             None => e.http.delete(format!("http://127.0.0.1:{}/team", e.port)),
         };
         let res = req
@@ -986,7 +992,10 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
     other.eventually(&eve, &sales.episode_id, true).await;
     assert!(!other.can_read(&dan, &sales.episode_id).await);
     // Pushed back with Dan, while a restart's config no longer lists him: out on that server all the same.
-    assert_eq!(push(&other, Some(csv(&["dan@x.com", "eve@x.com"]))).await, 200);
+    assert_eq!(
+        push(&other, Some(csv(&["dan@x.com", "eve@x.com"]))).await,
+        200
+    );
     other.eventually(&dan, &sales.episode_id, true).await;
     std::fs::write(&team_file, csv(&["eve@x.com"])).unwrap();
     let restarted = serve_on(

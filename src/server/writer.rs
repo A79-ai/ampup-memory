@@ -21,12 +21,13 @@
 //! On a rolling deploy the old server stops its background work and releases the lease on SIGTERM, and the
 //! new one starts writing within a [`BEAT`] of that.
 //!
-//! The lease is reached the way the catalog reaches the system tables: with the ledger table's own storage
-//! credentials (vended per table by Snowflake, Databricks and other REST catalogs, or the ones the catalog
-//! was configured with), taken again every few minutes, since vended credentials and tokens last about an
-//! hour. Where those credentials reach only the ledger's own directory (vended credentials are scoped to a
-//! table), the lease lives in it (`<ledger>/_writer/`): every server on the catalog finds the same place,
-//! since each tries the system tables' directory first. A location of a kind the lease can't be kept in
+//! The lease is reached with the first of these that can write beside the system tables: the ledger table's
+//! own storage credentials (vended per table by Snowflake, Databricks and other REST catalogs, or the ones the
+//! catalog was configured with), taken again every few minutes since they last about an hour; else the
+//! server's own identity (a GKE workload's: BigLake vends table-scoped tokens, and this is how the lease was
+//! always reached there). Where neither can (vended credentials and no identity of its own), the lease lives in
+//! the ledger's own directory (`<ledger>/_writer/`). Every server tries the same places in the same order, deciding
+//! by a probe write, so they all find the same one. A location of a kind the lease can't be kept in
 //! (anything but a local directory, `gs://`, `s3://` or an Azure `abfss://` path) is an error: logged,
 //! `memstore_writer_lease_failing` is 1, and `/ready` answers 503 saying so, rather than every server
 //! writing (or none). Until the lease's location is known (the catalog answers) a server doesn't write.
@@ -68,6 +69,9 @@ struct Place {
     op: opendal::Operator,
     /// When `op`'s credentials were taken.
     built: Instant,
+    /// Reached with the environment's own credentials (the instance's or workload's identity), not the
+    /// catalog's: they renew themselves.
+    ambient: bool,
 }
 
 pub struct Lease {
@@ -202,8 +206,8 @@ impl Lease {
 
     fn report(&self) {
         crate::metrics::WRITER_LEASE_HELD.set(i64::from(self.holds()));
-        let failing = self.unplaceable.lock().unwrap().is_some()
-            || self.failing.lock().unwrap().is_some();
+        let failing =
+            self.unplaceable.lock().unwrap().is_some() || self.failing.lock().unwrap().is_some();
         crate::metrics::WRITER_LEASE_FAILING.set(i64::from(failing));
     }
 
@@ -234,14 +238,18 @@ impl Lease {
                     break;
                 }
                 Ok(Located::Never(why)) => {
-                    eprintln!("ERROR writer lease: {why}: nothing is written in the background, and /ready answers 503");
+                    eprintln!(
+                        "ERROR writer lease: {why}: nothing is written in the background, and /ready answers 503"
+                    );
                     *self.unplaceable.lock().unwrap() = Some(why);
                     self.report();
                     return;
                 }
                 Err(e) => {
                     let e = redacted(&e);
-                    eprintln!("writer lease: not known yet, nothing written in the background: {e}");
+                    eprintln!(
+                        "writer lease: not known yet, nothing written in the background: {e}"
+                    );
                     *self.failing.lock().unwrap() = Some(e);
                     self.report();
                     tokio::time::sleep(wait).await;
@@ -255,7 +263,9 @@ impl Lease {
             }
             let stale = {
                 let place = self.place.lock().unwrap();
-                place.as_ref().is_none_or(|p| p.built.elapsed() >= RECREDENTIAL)
+                place
+                    .as_ref()
+                    .is_none_or(|p| p.built.elapsed() >= RECREDENTIAL)
             } || self.failing.lock().unwrap().is_some();
             if stale {
                 self.recredential(&store()).await;
@@ -294,9 +304,18 @@ impl Lease {
     /// The lease's storage credentials, taken again from the ledger's latest load (vended ones last about an
     /// hour). The lease stays where it is; a failure keeps the credentials it had.
     async fn recredential(&self, store: &Store) {
-        let Some(dir) = self.place.lock().unwrap().as_ref().map(|p| p.dir.clone()) else {
+        let Some((dir, ambient)) = self
+            .place
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| (p.dir.clone(), p.ambient))
+        else {
             return;
         };
+        if ambient {
+            return; // the environment's own credentials renew themselves
+        }
         let built = async {
             let s = store.system_storage().await?;
             operator(&dir, &s.props)
@@ -311,9 +330,13 @@ impl Lease {
                     dir,
                     op,
                     built: Instant::now(),
+                    ambient: false,
                 })
             }
-            Err(e) => eprintln!("writer lease: storage credentials not renewed (kept): {}", redacted(&e)),
+            Err(e) => eprintln!(
+                "writer lease: storage credentials not renewed (kept): {}",
+                redacted(&e)
+            ),
         }
     }
 
@@ -365,7 +388,9 @@ impl Lease {
                 if lost {
                     return Ok(());
                 }
-                return self.take(&op, &mut *mine, newest.map_or(n + 1, |m| m.max(n) + 1)).await;
+                return self
+                    .take(&op, &mut *mine, newest.map_or(n + 1, |m| m.max(n) + 1))
+                    .await;
             }
             self.beat(&op, n, false).await?;
             if !self.held.swap(true, Ordering::AcqRel) {
@@ -385,16 +410,12 @@ impl Lease {
         if !free {
             return Ok(());
         }
-        self.take(&op, &mut *mine, newest.map_or(1, |n| n + 1)).await
+        self.take(&op, &mut *mine, newest.map_or(1, |n| n + 1))
+            .await
     }
 
     /// Take epoch `next` if no one has: a conditional create, so of several servers exactly one gets it.
-    async fn take(
-        &self,
-        op: &opendal::Operator,
-        mine: &mut Option<u64>,
-        next: u64,
-    ) -> Result<()> {
+    async fn take(&self, op: &opendal::Operator, mine: &mut Option<u64>, next: u64) -> Result<()> {
         let body = serde_json::to_vec(&Beat {
             holder: self.holder.clone(),
             at: crate::now_micros(),
@@ -515,43 +536,99 @@ async fn locate(store: &Store) -> Result<Located> {
         .map_or("file", |(scheme, _)| scheme)
         .to_ascii_lowercase();
     let at = |location: &str| format!("{}/_writer", location.trim_end_matches('/'));
-    let place = |dir: String, op| Place {
+    let place = |dir: String, op, ambient| Place {
         dir,
         op,
         built: Instant::now(),
+        ambient,
     };
     match scheme.as_str() {
         "file" => {
             let dir = at(&s.system);
-            Ok(Located::At(place(dir.clone(), operator(&dir, &s.props)?)))
+            Ok(Located::At(place(
+                dir.clone(),
+                operator(&dir, &s.props)?,
+                false,
+            )))
         }
         "gs" | "gcs" | "s3" | "s3a" | "s3n" | "abfs" | "abfss" => {
             // Decided by what the lease needs, a write and a list there, not a list alone: a place this
-            // server can list but not write would leave every server failing to take it.
+            // server can list but not write would leave every server failing to take it. Every server on
+            // the catalog tries the same places in the same order, so they agree; only a lasting refusal (not
+            // a temporary failure, which is tried again) moves on to the next.
             let system = at(&s.system);
+            let tried = |e: opendal::Error, what: &str| -> Result<()> {
+                if e.is_temporary() {
+                    Err(anyhow::Error::from(e).context(format!("write and list {what}")))
+                } else {
+                    let e = anyhow::Error::from(e);
+                    eprintln!(
+                        "writer lease: the catalog's credentials can't keep it at {what}: {}",
+                        redacted(&e)
+                    );
+                    Ok(())
+                }
+            };
+            // 1. The system tables' directory, with the catalog's credentials for them.
             let op = operator(&system, &s.props)?;
             match probe(&op).await {
-                Ok(()) => return Ok(Located::At(place(system, op))),
-                Err(e) if e.kind() != opendal::ErrorKind::PermissionDenied => {
-                    return Err(e).context(format!("write and list {system}"));
-                }
-                Err(_) => {}
+                Ok(()) => return Ok(Located::At(place(system, op, false))),
+                Err(e) => tried(e, &system)?,
             }
-            // Credentials scoped to the ledger table (vended): its own directory, if they reach it.
+            // 2. The same, with this environment's own credentials (a workload's identity): where the catalog
+            // vends credentials scoped to each table (BigLake does), these are what reach beside them, as the
+            // lease always did on GKE.
+            // Without such an identity this may only time out (no metadata server), so a second failure moves
+            // on whatever its kind: an outage of the store itself fails the next place too, and is tried again.
+            let op = operator(&system, &without_credentials(&s.props))?;
+            for attempt in 0..2 {
+                match probe(&op).await {
+                    Ok(()) => return Ok(Located::At(place(system, op, true))),
+                    Err(e) if attempt == 0 && e.is_temporary() => continue,
+                    Err(e) => {
+                        eprintln!(
+                            "writer lease: this server's own credentials can't keep it at {system}: {}",
+                            redacted(&anyhow::Error::from(e))
+                        );
+                        break;
+                    }
+                }
+            }
+            // 3. Nothing reaches beside the tables (credentials vended per table, no identity of its own: a
+            // Snowflake or Databricks app): inside the ledger's own directory.
             let ledger = at(&s.ledger);
             let op = operator(&ledger, &s.props)?;
             probe(&op).await.with_context(|| {
-                format!(
-                    "write and list {ledger} (the catalog's credentials are refused at {system})"
-                )
+                format!("write and list {ledger} (nothing this server holds may write at {system})")
             })?;
-            Ok(Located::At(place(ledger, op)))
+            Ok(Located::At(place(ledger, op, false)))
         }
         other => Ok(Located::Never(format!(
             "the system tables are at {other}://, where the writer lease can't be kept (a local directory, gs://, \
              s3:// or abfss:// only); set MEMSTORE_WRITER_LEASE=off if this is the catalog's only server"
         ))),
     }
+}
+
+/// The catalog's storage settings without its credentials (endpoints, regions, encryption stay): an operator
+/// built from them uses the environment's own.
+fn without_credentials(props: &HashMap<String, String>) -> HashMap<String, String> {
+    const SECRET: [&str; 9] = [
+        "token",
+        "credential",
+        "access-key-id",
+        "secret-access-key",
+        "session-token",
+        "account-key",
+        "sas-token",
+        "client-secret",
+        "assume-role",
+    ];
+    props
+        .iter()
+        .filter(|(k, _)| !SECRET.iter().any(|s| k.contains(s)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Whether the lease can be kept through `op`: an object written, listed and deleted.
@@ -569,7 +646,8 @@ fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Opera
     opendal::init_default_registry();
     let prop = |k: &str| props.get(k).filter(|v| !v.is_empty()).cloned();
     let truthy = |k: &str| {
-        prop(k).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "t" | "1" | "on"))
+        prop(k)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "t" | "1" | "on"))
     };
     let mut config: Vec<(String, String)> = vec![];
     let mut set = |k: &str, v: Option<String>| {
@@ -617,28 +695,28 @@ fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Opera
             set("access_key_id", prop("s3.access-key-id"));
             set("secret_access_key", prop("s3.secret-access-key"));
             set("session_token", prop("s3.session-token"));
-            set("region", prop("client.region").or_else(|| prop("s3.region")));
+            set(
+                "region",
+                prop("client.region").or_else(|| prop("s3.region")),
+            );
             set("role_arn", prop("client.assume-role.arn"));
             set("external_id", prop("client.assume-role.external-id"));
-            set(
-                "role_session_name",
-                prop("client.assume-role.session-name"),
-            );
+            set("role_session_name", prop("client.assume-role.session-name"));
             // Iceberg's default: virtual-host style, unless the catalog asks for path style.
             set(
                 "enable_virtual_host_style",
                 Some((!truthy("s3.path-style-access")).to_string()),
             );
             // Server-side encryption as the catalog asks for it (a bucket policy may refuse writes without).
-            match prop("s3.sse.type").map(|t| t.to_ascii_lowercase()).as_deref() {
+            match prop("s3.sse.type")
+                .map(|t| t.to_ascii_lowercase())
+                .as_deref()
+            {
                 None | Some("none") => {}
                 Some("s3") => set("server_side_encryption", Some("AES256".into())),
                 Some("kms") => {
                     set("server_side_encryption", Some("aws:kms".into()));
-                    set(
-                        "server_side_encryption_aws_kms_key_id",
-                        prop("s3.sse.key"),
-                    );
+                    set("server_side_encryption_aws_kms_key_id", prop("s3.sse.key"));
                 }
                 Some("custom") => {
                     set(
@@ -651,7 +729,9 @@ fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Opera
                         prop("s3.sse.md5"),
                     );
                 }
-                Some(other) => anyhow::bail!("s3.sse.type {other}: expected none, s3, kms or custom"),
+                Some(other) => {
+                    anyhow::bail!("s3.sse.type {other}: expected none, s3, kms or custom")
+                }
             }
             "s3"
         }
@@ -666,7 +746,10 @@ fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Opera
             set("filesystem", Some(filesystem.to_string()));
             set("endpoint", Some(format!("{http}://{host}")));
             set("root", Some(format!("/{}", path.trim_matches('/'))));
-            set("account_name", prop("adls.account-name").or(Some(account.clone())));
+            set(
+                "account_name",
+                prop("adls.account-name").or(Some(account.clone())),
+            );
             set("account_key", prop("adls.account-key"));
             // A vended SAS token is keyed by the account's host (`adls.sas-token.<account>.dfs.core.windows.net`).
             let sas = prop("adls.sas-token").or_else(|| {

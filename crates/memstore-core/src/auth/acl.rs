@@ -349,7 +349,6 @@ pub fn team_of(
 }
 
 impl ClosureStore {
-
     /// Bumps whenever any caller's closure was edited; a cached principal is only good for the
     /// generation it was made in.
     pub fn generation(&self) -> u64 {

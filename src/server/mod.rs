@@ -1141,7 +1141,9 @@ pub async fn serve_with(
     // seen it, callers are still sent here, and a closed port would refuse them. Meanwhile the background
     // work stops (no commit of it lands after this: the lease is stopped, so its fenced store refuses them),
     // what was already being committed lands, and the lease goes to the next server at once.
-    state.stopping.store(true, std::sync::atomic::Ordering::Release);
+    state
+        .stopping
+        .store(true, std::sync::atomic::Ordering::Release);
     let drain = shutdown_drain();
     let handover = async {
         state.writer.stop();
@@ -3149,12 +3151,7 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
 /// team groups, the pushed csv's (`auth::acl::team_of`): taking a leaver out of either is enough. Answers
 /// `{"people": n}`; a csv that doesn't parse changes nothing and says why. `DELETE /team` clears the pushed
 /// csv (each server goes back to its own, if any).
-async fn set_team(
-    state: &State,
-    token: Option<&str>,
-    body: &[u8],
-    clear: bool,
-) -> Result<Value> {
+async fn set_team(state: &State, token: Option<&str>, body: &[u8], clear: bool) -> Result<Value> {
     let actor = require_admin(state, token).await?;
     let (e, n) = if clear {
         (Event::new(&actor, "team.csv", ""), 0)
