@@ -126,7 +126,7 @@ pub enum PeopleCmd {
         /// How far back: e.g. 24h, 7d, 30m
         #[arg(long, default_value = "24h")]
         since: String,
-        /// Only change, signin, refusal, key or support
+        /// Only change, signin, refusal, key, support or maintenance
         #[arg(long)]
         kind: Option<String>,
         /// One JSON object per event, one per line

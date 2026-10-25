@@ -12,7 +12,8 @@
 //!   `org delete` is run again, which finishes it;
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
 //!   tags are in no file under the warehouse or the index, its rows are gone from the audit and key usage
-//!   tables, and globex is untouched;
+//!   tables, and globex is untouched; all along the server's maintenance timer compacts the ledger, and
+//!   a compaction after the delete leaves no ledger file naming acme's scopes;
 //! - on a catalog that can't rename a table, put a second table at one location, or delete a purged table's
 //!   files (as some REST catalogs can't), a forget and a delete are refused before anything changes.
 
@@ -289,9 +290,20 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("MEMSTORE_INDEX_URI", &index_dir) };
+    // The server's maintenance timer compacts the ledger whenever it holds more than two data files, every
+    // second: the forget and the delete below race those compactions, as they would a production server's.
+    unsafe { std::env::set_var("MEMSTORE_MAINTAIN_SECS", "1") };
+    unsafe { std::env::set_var("MEMSTORE_LEDGER_COMPACT_FILES", "2") };
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
         |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
+    // The ledger's files that hold `s` (a scope's namespace: every ledger row names its scope).
+    let ledger_with = |s: &str| -> Vec<PathBuf> {
+        files_with(&warehouse, s)
+            .into_iter()
+            .filter(|p| p.components().any(|c| c.as_os_str() == "ledger"))
+            .collect()
+    };
 
     let issuer = start_idp().await;
     let catalog = platform::local(&format!("file://{}", warehouse.display()))
@@ -842,7 +854,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     })
     .await;
 
-    // Acme is deleted by the operator: only with its name repeated.
+    // Acme is deleted by the operator: only with its name repeated. Its commits are in the ledger until then.
+    assert!(
+        !ledger_with("memory_org_acme").is_empty(),
+        "no ledger file names acme's scope before the delete"
+    );
     let (ok, _, err) = memstore(&home, &["org", "delete", "acme"]);
     assert!(!ok && err.contains("--confirm acme"), "{err}");
     let (ok, _, err) = memstore(&home, &["org", "delete", "acme", "--confirm", "acmee"]);
@@ -913,6 +929,35 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in globex_tags {
         assert!(!in_files(t).is_empty(), "{t} lost deleting acme");
     }
+    // The timer compacts the ledger again after the delete (globex's commits since give it files to merge), and
+    // brings none of acme's rows back: no ledger file, live or left over, names its scopes.
+    let deleted_at = chrono::Utc::now().timestamp_micros();
+    for t in ["xqafterdel1", "xqafterdel2", "xqafterdel3"] {
+        seed(&store, &Scope::org("globex").unwrap(), t).await;
+    }
+    let up = Instant::now();
+    while !Store::new(catalog.clone())
+        .audit_rows()
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| {
+            e.kind == Kind::Maintenance
+                && e.at >= deleted_at
+                && e.org.is_none()
+                && e.detail
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with("ledger_compaction ok"))
+        })
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(60),
+            "the server never compacted the ledger after the delete"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(ledger_with("memory_org_acme"), Vec::<PathBuf>::new());
+    assert!(!ledger_with("memory_org_globex").is_empty());
     // The name is free again, and a new acme reads nothing of the old one.
     admin(
         s,
