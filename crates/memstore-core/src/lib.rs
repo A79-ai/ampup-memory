@@ -636,6 +636,28 @@ impl Cache {
 
 /// The most decoded table rows the cache holds, in bytes (`MEMSTORE_CACHE_BYTES`, default 3 GiB; 0 for no
 /// limit). Past it, whole scopes are dropped, least recently read first, and loaded again when next read.
+/// The capacity of the Arrow buffers under `batches` not already in `seen` (by address), so buffers shared
+/// between batches (a slice, a snapshot over its files) count once. Adds what it counts to `seen`.
+pub fn distinct_bytes<'a>(
+    batches: impl Iterator<Item = &'a RecordBatch>,
+    seen: &mut HashSet<usize>,
+) -> usize {
+    fn walk(d: &arrow_data::ArrayData, seen: &mut HashSet<usize>) -> usize {
+        let mut n = 0;
+        let nulls = d.nulls().map(|b| b.buffer());
+        for b in d.buffers().iter().chain(nulls) {
+            if seen.insert(b.data_ptr().as_ptr() as usize) {
+                n += b.capacity();
+            }
+        }
+        n + d.child_data().iter().map(|c| walk(c, seen)).sum::<usize>()
+    }
+    batches
+        .flat_map(|b| b.columns().iter())
+        .map(|c| walk(&c.to_data(), seen))
+        .sum()
+}
+
 fn cache_budget() -> usize {
     std::env::var("MEMSTORE_CACHE_BYTES")
         .ok()
@@ -1796,6 +1818,42 @@ impl Store {
                 used.insert(ns.to_string(), at);
             }
         }
+    }
+
+    /// What this store holds in memory, for the server's memory log: per namespace, the distinct Arrow buffer
+    /// bytes of its cached tables (decoded files and snapshot rows together, each shared buffer counted once,
+    /// so a snapshot that copies its files shows), the decoded fact files held for the index (`tail`), and the
+    /// counts of visibility states and fact plans. The largest namespaces first.
+    pub fn memory_report(&self) -> String {
+        let mut seen = HashSet::new();
+        let mut by: HashMap<String, (usize, usize)> = HashMap::new();
+        for (key, e) in self.cache.entries.lock().unwrap().iter() {
+            let ns = key.rsplit_once('.').map_or(key.as_str(), |(n, _)| n);
+            let files = e.files.values().flat_map(|b| b.iter());
+            by.entry(ns.to_string()).or_default().0 +=
+                distinct_bytes(files.chain(e.snap.rows.iter()), &mut seen);
+        }
+        for (ns, files) in self.tail.lock().unwrap().iter() {
+            by.entry(ns.clone()).or_default().1 +=
+                distinct_bytes(files.values().flat_map(|b| b.iter()), &mut seen);
+        }
+        let (tables, tail): (usize, usize) =
+            by.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let mut top: Vec<_> = by.into_iter().collect();
+        top.sort_by_key(|(_, (t, x))| std::cmp::Reverse(t + x));
+        let top: Vec<String> = top
+            .iter()
+            .take(4)
+            .map(|(ns, (t, x))| format!("{ns} {}+{} MB", t >> 20, x >> 20))
+            .collect();
+        format!(
+            "tables {} MB, index tail {} MB, vis states {}, plans {} (largest: {})",
+            tables >> 20,
+            tail >> 20,
+            self.vis.lock().unwrap().len(),
+            self.plans.lock().unwrap().len(),
+            top.join(", ")
+        )
     }
 
     /// The bytes of decoded table rows each namespace holds in the cache (the system tables aside).

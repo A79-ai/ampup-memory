@@ -28,6 +28,15 @@ pub struct RowCache<T> {
 }
 
 impl<T> RowCache<T> {
+    /// Rows held now (for the memory log).
+    pub fn len(&self) -> usize {
+        self.held.lock().unwrap().0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn new(max: usize) -> Self {
         RowCache {
             max,
@@ -262,6 +271,24 @@ pub async fn nearest_flat(
 }
 
 /// Forget every part's embeddings (an index is deleted).
+/// Parts and the distinct bytes of their embeddings held in [`FLAT`] (for the memory log).
+pub fn flat_held() -> (usize, usize) {
+    let held = FLAT.lock().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let batches: Vec<arrow_array::RecordBatch> = held
+        .values()
+        .flatten()
+        .filter_map(|f| {
+            arrow_array::RecordBatch::try_from_iter([
+                ("id", Arc::new(f.0.clone()) as arrow_array::ArrayRef),
+                ("vec", Arc::new(f.1.clone()) as arrow_array::ArrayRef),
+            ])
+            .ok()
+        })
+        .collect();
+    (held.len(), crate::distinct_bytes(batches.iter(), &mut seen))
+}
+
 pub fn clear_flat() {
     let mut held = FLAT.lock().unwrap();
     FLAT_CLEARED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

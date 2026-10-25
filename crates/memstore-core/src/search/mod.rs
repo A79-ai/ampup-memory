@@ -410,7 +410,7 @@ fn manifest_schema() -> Arc<Schema> {
 
 /// Every update recorded in the manifest of the index in `dir`, oldest first; none without a manifest.
 pub async fn coverage(dir: &str) -> Result<Vec<Coverage>> {
-    let ds = match Dataset::open(&format!("{dir}/manifest.lance")).await {
+    let ds = match crate::search::open_ds(&format!("{dir}/manifest.lance")).await {
         Ok(d) => d,
         Err(lance::Error::DatasetNotFound { .. }) => return Ok(vec![]),
         Err(e) => return Err(e).context("open index manifest"),
@@ -458,11 +458,12 @@ pub async fn record_coverage(
     )?;
     let uri = format!("{dir}/manifest.lance");
     let reader = RecordBatchIterator::new([Ok(row)], manifest_schema());
-    match Dataset::open(&uri).await {
+    match crate::search::open_ds(&uri).await {
         Ok(mut d) => d.append(reader, None).await?,
         Err(lance::Error::DatasetNotFound { .. }) => {
             let params = WriteParams {
                 mode: WriteMode::Create,
+                session: Some(session()),
                 ..Default::default()
             };
             Dataset::write(reader, uri.as_str(), Some(params)).await?;
@@ -485,7 +486,7 @@ pub fn newest_within(records: &[Coverage], reach: &HashSet<String>) -> Option<Co
 /// Keep the dataset versions `c` names from being cleaned up, by tagging each with `tag` (a snapshot id).
 pub async fn tag_versions(dir: &str, c: &Coverage, tag: &str) -> Result<()> {
     for (part, v) in &c.versions {
-        let ds = Dataset::open(&format!("{dir}/{part}.lance")).await?;
+        let ds = crate::search::open_ds(&format!("{dir}/{part}.lance")).await?;
         if let Err(e) = ds.tags().create(tag, *v).await
             && !e.to_string().contains("already exists")
         {
@@ -500,7 +501,7 @@ pub async fn checkout(dir: &str, c: &Coverage, part: &str) -> Result<Option<Data
     let Some(v) = c.versions.get(part) else {
         return Ok(None);
     };
-    let ds = Dataset::open(&format!("{dir}/{part}.lance"))
+    let ds = crate::search::open_ds(&format!("{dir}/{part}.lance"))
         .await
         .with_context(|| format!("open {dir}/{part}.lance"))?;
     Ok(Some(ds.checkout_version(*v).await.with_context(|| {
@@ -694,7 +695,7 @@ async fn to_lance(
 }
 
 async fn open_part(base: &str, scope: &Scope, part: Part) -> Result<Option<Dataset>> {
-    match Dataset::open(&part.uri(base, scope)).await {
+    match crate::search::open_ds(&part.uri(base, scope)).await {
         Ok(d) => Ok(Some(d)),
         Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
         Err(e) => Err(e).context("open search index"),
@@ -962,6 +963,57 @@ pub fn in_list(keys: &[String]) -> String {
 }
 
 /// An index setting from `MEMSTORE_INDEX_<name>`, else `default`.
+/// The one Lance session every index dataset in this process opens with, so its index and metadata caches
+/// are bounded once: `MEMSTORE_INDEX_CACHE_BYTES` (default 1 GiB) and `MEMSTORE_INDEX_METADATA_BYTES`
+/// (default 256 MiB). Opened on its own, each dataset got a session of its own, of up to 6 GiB and 1 GiB:
+/// with every scope's index held open, a server's memory had no bound, and staging's 8 GiB pod was
+/// OOM-killed once ampup's indexes grew.
+pub(crate) fn session() -> Arc<lance::session::Session> {
+    SESSION.read().unwrap().clone()
+}
+
+static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(new_session()));
+
+fn new_session() -> Arc<lance::session::Session> {
+    Arc::new(lance::session::Session::new(
+        index_knob("CACHE_BYTES", 1 << 30),
+        index_knob("METADATA_BYTES", 256 << 20),
+        Default::default(),
+    ))
+}
+
+/// Replace the shared session with an empty one: an index deleted for good (forgotten memory among it) must
+/// leave memory with it, and one rebuilt at the same path restarts its versions, which the old caches would
+/// answer for. Lance has no cache clear; datasets opened since get the new session.
+fn new_caches() {
+    *SESSION.write().unwrap() = new_session();
+}
+
+/// What the search side holds in memory, for the server's memory log: the shared Lance session's caches,
+/// open fact and passage indexes, decoded index rows, flat-scanned embeddings and query vectors.
+pub fn memory_report() -> String {
+    let (passage_open, passage_rows) = passages::held();
+    let (flat_parts, flat_bytes) = rows::flat_held();
+    format!(
+        "lance caches {} MB, open indexes {} fact + {passage_open} passage, index rows {} fact + \
+         {passage_rows} passage, flat vectors {flat_parts} parts {} MB, query vectors {}",
+        session().size_bytes() >> 20,
+        OPEN.lock().unwrap().len(),
+        FACT_ROWS.len(),
+        flat_bytes >> 20,
+        TAIL_CACHE.lock().unwrap().len(),
+    )
+}
+
+/// Open the index dataset at `uri` in the shared [`session`].
+pub(crate) async fn open_ds(uri: &str) -> lance::Result<Dataset> {
+    lance::dataset::builder::DatasetBuilder::from_uri(uri)
+        .with_session(session())
+        .load()
+        .await
+}
+
 pub(crate) fn index_knob(name: &str, default: usize) -> usize {
     std::env::var(format!("MEMSTORE_INDEX_{name}"))
         .ok()
@@ -1031,7 +1083,7 @@ pub(crate) async fn append_rows(
     schema: Arc<Schema>,
 ) -> Result<Option<Dataset>> {
     let open = || async {
-        match Dataset::open(uri).await {
+        match crate::search::open_ds(uri).await {
             Ok(d) => Ok(Some(d)),
             Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
             Err(e) => Err(anyhow::Error::from(e).context(format!("open {uri}"))),
@@ -1059,6 +1111,7 @@ pub(crate) async fn append_rows(
                 None => {
                     let params = WriteParams {
                         mode: WriteMode::Create,
+                        session: Some(session()),
                         ..Default::default()
                     };
                     Dataset::write(reader, uri, Some(params)).await?
@@ -1164,7 +1217,7 @@ impl Progress {
             written: HashMap::new(),
             versions: BTreeMap::new(),
         };
-        let ds = match Dataset::open(&p.uri).await {
+        let ds = match crate::search::open_ds(&p.uri).await {
             Ok(d) => d,
             Err(lance::Error::DatasetNotFound { .. }) => return Ok(p),
             Err(e) => return Err(e).with_context(|| format!("open {}", p.uri)),
@@ -1211,7 +1264,7 @@ impl Progress {
         }
         let newest = |d: &Dataset| d.fragments().iter().map(|f| f.id).max();
         for (name, uri) in parts {
-            let Ok(ds) = Dataset::open(uri).await else {
+            let Ok(ds) = crate::search::open_ds(uri).await else {
                 continue;
             };
             let at = match self.versions.get(*name) {
@@ -1248,7 +1301,7 @@ impl Progress {
         parts: &[(&str, String)],
     ) -> Result<()> {
         for (name, uri) in parts {
-            if let Ok(d) = Dataset::open(uri).await {
+            if let Ok(d) = crate::search::open_ds(uri).await {
                 self.versions.insert(name.to_string(), d.version().version);
             }
         }
@@ -1275,7 +1328,7 @@ impl Progress {
     /// Empty it, once the update has marked its files. Left behind (the update stopped in between), it
     /// names only marked files, which the next update ignores.
     pub(crate) async fn clear(&self) -> Result<()> {
-        if let Ok(d) = Dataset::open(&self.uri).await {
+        if let Ok(d) = crate::search::open_ds(&self.uri).await {
             retrying(&format!("clear {}", self.uri), || {
                 let mut d = d.clone();
                 async move { Ok(d.delete("true").await?) }
@@ -3055,28 +3108,39 @@ pub async fn subdirs(dir: &str) -> Result<Vec<String>> {
 
 /// Delete `dir` and everything under it, and forget this process's open handles there.
 pub async fn remove_dir(dir: &str) -> Result<()> {
-    let prefix = format!("{}/", dir.trim_end_matches('/'));
-    drop_open(|k| k.starts_with(&prefix));
     // Rows of the deleted indexes (forgotten memory among them) leave memory with them.
-    FACT_ROWS.clear();
-    rows::clear_flat();
-    passages::forget_open(&prefix);
+    forget_cached();
     let local = dir.strip_prefix("file://").unwrap_or(dir);
-    if !local.contains("://") {
-        return match std::fs::remove_dir_all(local) {
+    let removed = if !local.contains("://") {
+        match std::fs::remove_dir_all(local) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(e).with_context(|| format!("delete index {local}"))
             }
             _ => Ok(()),
-        };
-    }
-    let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
-    match os.remove_dir_all(path).await {
-        Err(e) if !e.to_string().to_lowercase().contains("not found") => {
-            Err(e).with_context(|| format!("delete index {dir}"))
         }
-        _ => Ok(()),
-    }
+    } else {
+        let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
+        match os.remove_dir_all(path).await {
+            Err(e) if !e.to_string().to_lowercase().contains("not found") => {
+                Err(e).with_context(|| format!("delete index {dir}"))
+            }
+            _ => Ok(()),
+        }
+    };
+    // Again once the files are gone: a read during the delete may have opened and cached them meanwhile.
+    forget_cached();
+    removed
+}
+
+/// Forget what this process holds of every index: open handles, cached rows and vectors, and the Lance
+/// caches (all of them: one deleted index is rare, and the next reads load the rest again). Lance can't clear a cache, so the session is replaced, and every open handle is dropped
+/// with it (they reopen in the new session), so only one bounded session is ever in use.
+fn forget_cached() {
+    drop_open(|_| true);
+    FACT_ROWS.clear();
+    rows::clear_flat();
+    passages::forget_open("");
+    new_caches();
 }
 
 /// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every
@@ -3116,6 +3180,74 @@ mod index_tests {
         );
         let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(text), Arc::new(vec)]).unwrap();
         (schema, b)
+    }
+
+    /// The memory log counts a buffer once however many batches share it: a batch and a slice of it hold
+    /// what the batch alone does, and a second batch adds its own.
+    #[test]
+    fn shared_buffers_count_once() {
+        let (_, a) = rows(0, 300);
+        let (_, b) = rows(300, 300);
+        let alone = crate::distinct_bytes([&a].into_iter(), &mut HashSet::new());
+        assert!(alone > 300 * 8 * 4, "{alone}");
+        let slice = a.slice(10, 20);
+        let with_slice = crate::distinct_bytes([&a, &slice].into_iter(), &mut HashSet::new());
+        assert_eq!(with_slice, alone);
+        let both = crate::distinct_bytes([&a, &b].into_iter(), &mut HashSet::new());
+        assert!(both > alone);
+    }
+
+    /// Every index dataset opens in the one session, so one pair of bounded caches holds what all of them
+    /// load: two datasets, written and reopened, share it, and what their indexes loaded stays in its bound.
+    #[tokio::test]
+    async fn every_index_dataset_shares_one_bounded_session() {
+        let dir = std::env::temp_dir().join(format!("memstore-session-{}", uuid::Uuid::new_v4()));
+        let mut opened = vec![];
+        for name in ["a", "b"] {
+            let uri = dir.join(format!("{name}.lance")).display().to_string();
+            let (schema, b) = rows(0, 300);
+            let mut ds = append_rows(&uri, vec![b], schema).await.unwrap().unwrap();
+            build_index(
+                &mut ds,
+                &["text"],
+                IndexType::Inverted,
+                "text",
+                &InvertedIndexParams::default(),
+            )
+            .await
+            .unwrap();
+            let ds = open_ds(&uri).await.unwrap();
+            let mut scan = ds.scan();
+            scan.full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                "word7".into(),
+            ))
+            .unwrap();
+            scan.try_into_batch().await.unwrap();
+            opened.push(ds);
+        }
+        assert!(Arc::ptr_eq(&opened[0].session(), &opened[1].session()));
+        assert!(Arc::ptr_eq(&opened[0].session(), &session()));
+        assert!(session().size_bytes() <= (1 << 30) + (256 << 20));
+
+        // Deleted for good, then rebuilt at the same path with other rows: the old caches answer nothing.
+        // (In this test, not one of its own: a removal swaps the session other tests would compare.)
+        drop(opened);
+        let before = session();
+        remove_dir(&dir.display().to_string()).await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &session()), "the caches were kept");
+        let uri = dir.join("a.lance").display().to_string();
+        let (schema, b) = rows(1000, 10);
+        let ds = append_rows(&uri, vec![b], schema).await.unwrap().unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 10);
+        let mut scan = open_ds(&uri).await.unwrap().scan();
+        scan.full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+            "word7".into(),
+        ))
+        .unwrap();
+        assert!(
+            !matches!(scan.try_into_batch().await, Ok(b) if b.num_rows() > 0),
+            "a deleted row was served"
+        );
     }
 
     /// A second update indexes only the new rows, beside the existing indexes, instead of training on every

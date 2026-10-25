@@ -310,7 +310,7 @@ fn schema() -> Arc<Schema> {
 }
 
 async fn open(uri: &str) -> Result<Option<Dataset>> {
-    match Dataset::open(uri).await {
+    match crate::search::open_ds(uri).await {
         Ok(d) => Ok(Some(d)),
         Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
         Err(e) => Err(e).context("open passage index"),
@@ -1538,6 +1538,11 @@ pub async fn read(
 }
 
 /// Forget this process's open passage indexes under `prefix` (their files are being deleted).
+/// Open passage indexes and passage rows held (for the memory log).
+pub fn held() -> (usize, usize) {
+    (OPEN.lock().unwrap().len(), ROWS.len())
+}
+
 pub fn forget_open(prefix: &str) {
     let mut open = OPEN.lock().unwrap();
     DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

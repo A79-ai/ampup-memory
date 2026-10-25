@@ -1068,6 +1068,27 @@ pub async fn serve_with(
             st.ready.store(true, std::sync::atomic::Ordering::Release);
         });
     }
+    // What holds memory, every MEMSTORE_MEMORY_LOG_SECS (default 30, 0 for never): the process (resident,
+    // and what the allocator holds against what is live), the store's caches and the search side's.
+    let memory_every = std::env::var("MEMSTORE_MEMORY_LOG_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30u64);
+    if memory_every > 0 {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let store = st.store.read().unwrap().clone();
+                eprintln!(
+                    "memory: {} | store: {} | search: {}",
+                    crate::metrics::process_memory(),
+                    store.memory_report(),
+                    search::memory_report()
+                );
+                tokio::time::sleep(Duration::from_secs(memory_every)).await;
+            }
+        });
+    }
     let every = catalog_refresh();
     tokio::spawn(async move {
         loop {
@@ -2960,7 +2981,11 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
             let t = Instant::now();
             match search::warm(store, &scope).await {
-                Ok(()) => eprintln!("warmed {scope} in {} ms", t.elapsed().as_millis()),
+                Ok(()) => eprintln!(
+                    "warmed {scope} in {} ms ({})",
+                    t.elapsed().as_millis(),
+                    crate::metrics::process_memory()
+                ),
                 Err(e) => eprintln!("warming {scope} failed (reads load it): {e:#}"),
             }
         })

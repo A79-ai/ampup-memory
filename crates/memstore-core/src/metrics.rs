@@ -365,3 +365,43 @@ pub static CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new
     )
     .unwrap()
 });
+
+/// The process's memory, for the server's memory log: resident and peak resident (Linux), and what glibc's
+/// allocator holds against what is in use, so memory freed but kept by the allocator shows apart from
+/// memory still live.
+pub fn process_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .map_or("?".to_string(), str::to_string)
+    };
+    let mb = |kb: String| kb.parse::<u64>().map_or(kb, |k| (k >> 10).to_string());
+    format!(
+        "rss {} MB, peak {} MB, threads {}{}",
+        mb(field("VmRSS:")),
+        mb(field("VmHWM:")),
+        field("Threads:"),
+        malloc_held()
+    )
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_held() -> String {
+    // SAFETY: mallinfo2 only reads the allocator's own counters.
+    let m = unsafe { libc::mallinfo2() };
+    format!(
+        ", malloc in use {} MB, free but held {} MB, mmapped {} MB, arenas {} MB",
+        m.uordblks >> 20,
+        m.fordblks >> 20,
+        m.hblkhd >> 20,
+        m.arena >> 20
+    )
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn malloc_held() -> String {
+    String::new()
+}

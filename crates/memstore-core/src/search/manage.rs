@@ -56,7 +56,7 @@ pub async fn status(store: &Store, scope: &Scope) -> Result<Value> {
         .map(|(_, b)| b.iter().map(RecordBatch::num_rows).sum::<usize>())
         .sum();
 
-    let pheld = match Dataset::open(&format!("{pdir}/files.lance")).await {
+    let pheld = match crate::search::open_ds(&format!("{pdir}/files.lance")).await {
         Ok(f) => super::covered(&f).await?,
         Err(_) => HashSet::new(),
     };
@@ -322,7 +322,7 @@ pub async fn verify(inc: &Store, full: &Store, scope: &Scope) -> Result<String> 
             super::passages::dir_uri(full, scope),
         );
         let open = |u: String| async move {
-            match Dataset::open(&u).await {
+            match crate::search::open_ds(&u).await {
                 Ok(d) => Ok::<_, anyhow::Error>(Some(d)),
                 Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
                 Err(e) => Err(e.into()),
