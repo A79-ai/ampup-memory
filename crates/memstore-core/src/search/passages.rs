@@ -525,26 +525,38 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     );
     // Vectors of the rows about to be cleared, by text: a rewritten file (compaction, a new
     // delete) mostly carries the same chunks, and embedding is the slow part of an update.
+    // Streamed a batch at a time and capped, as the fact index's are (`search::known_budget`): a scope
+    // whose episode files were all rewritten clears every passage, and ampup's hold 1.2 GiB of vectors.
     let mut known: HashMap<String, Vec<f32>> = HashMap::new();
+    let (cap, mut held_bytes) = (search::known_budget(), 0);
     if let Some(d) = open(&p_uri).await? {
-        for keys in clear.chunks(500) {
-            let batches: Vec<RecordBatch> = d
+        'keys: for keys in clear.chunks(500) {
+            let mut batches = d
                 .scan()
                 .filter(&search::in_list(keys))?
                 .project(&["text", "vec"])?
                 .try_into_stream()
-                .await?
-                .try_collect()
                 .await?;
-            for b in &batches {
+            while let Some(b) = batches.try_next().await? {
                 let (t, v) = (
                     b.column(0).as_string::<i32>(),
                     b.column(1).as_fixed_size_list(),
                 );
                 for i in 0..b.num_rows() {
+                    if held_bytes >= cap {
+                        eprintln!(
+                            "memstore: passage index of {}: {} known vectors kept ({} MB), the rest embedded again",
+                            scope.namespace(),
+                            known.len(),
+                            held_bytes >> 20
+                        );
+                        break 'keys;
+                    }
                     let row = v.value(i);
                     let f = row.as_primitive::<arrow_array::types::Float32Type>();
-                    known.insert(t.value(i).to_string(), f.values().to_vec());
+                    let text = t.value(i);
+                    held_bytes += text.len() + f.len() * 4;
+                    known.insert(text.to_string(), f.values().to_vec());
                 }
             }
         }
@@ -608,8 +620,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        // This chunk's new vectors stay apart from `known`: added to it, every passage embedded again
+        // would be held to the end and the cap would bound nothing.
+        let mut embedded: HashMap<String, Vec<f32>> = HashMap::new();
         for part in missing.chunks(4096) {
-            known.extend(
+            embedded.extend(
                 part.iter()
                     .cloned()
                     .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
@@ -617,7 +632,13 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         }
         let mut batches = vec![];
         for part in out.chunks(4096) {
-            let vecs = part.iter().map(|r| known[&r.2.text].clone()).collect();
+            let vecs = part
+                .iter()
+                .map(|r| {
+                    let t = &r.2.text;
+                    known.get(t).or_else(|| embedded.get(t)).unwrap().clone()
+                })
+                .collect();
             batches.push(to_batch(part, vecs)?);
         }
         append(&p_uri, batches, schema()).await?;
@@ -638,7 +659,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             &["text"],
             IndexType::Inverted,
             "passages_text",
-            &InvertedIndexParams::default(),
+            &search::fts_build(InvertedIndexParams::default()),
         )
         .await?;
         let rows = ds.count_rows(None).await?;

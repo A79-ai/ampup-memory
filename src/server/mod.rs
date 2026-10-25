@@ -1074,6 +1074,19 @@ pub async fn serve_with(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(30u64);
+    let gib = |n: usize| format!("{:.2} GiB", n as f64 / (1u64 << 30) as f64);
+    let (index_cache, index_metadata) = search::session_budget();
+    eprintln!(
+        "memory budgets ({}): table cache {}, index cache {} and metadata {}, an index update's known vectors {}",
+        crate::metrics::memory_limit().map_or("no memory limit".into(), |l| format!(
+            "memory limit {}",
+            gib(l as usize)
+        )),
+        gib(crate::cache_budget()),
+        gib(index_cache),
+        gib(index_metadata),
+        gib(search::known_budget()),
+    );
     if memory_every > 0 {
         let st = state.clone();
         tokio::spawn(async move {
@@ -1095,6 +1108,9 @@ pub async fn serve_with(
             if let Err(e) = refresh(&bg).await {
                 eprintln!("refresh failed (serving the previous store): {e:#}");
             }
+            // Memory freed since (the last index update's reads and writes, tables dropped from the cache) stays
+            // in glibc's arenas until trimmed: on staging that was 0.9 to 1.4 GB of an 8 GiB pod.
+            let _ = tokio::task::spawn_blocking(crate::metrics::trim_allocator).await;
             tokio::time::sleep(every).await;
         }
     });

@@ -634,8 +634,6 @@ impl Cache {
     }
 }
 
-/// The most decoded table rows the cache holds, in bytes (`MEMSTORE_CACHE_BYTES`, default 3 GiB; 0 for no
-/// limit). Past it, whole scopes are dropped, least recently read first, and loaded again when next read.
 /// The capacity of the Arrow buffers under `batches` not already in `seen` (by address), so buffers shared
 /// between batches (a slice, a snapshot over its files) count once. Adds what it counts to `seen`.
 pub fn distinct_bytes<'a>(
@@ -658,11 +656,14 @@ pub fn distinct_bytes<'a>(
         .sum()
 }
 
-fn cache_budget() -> usize {
+/// The most decoded table rows the cache holds, in bytes (`MEMSTORE_CACHE_BYTES`, default 3 GiB or a quarter
+/// of the container's memory if that is less ([`metrics::sized`]); 0 for no limit). Past it, whole scopes are
+/// dropped, least recently read first, and loaded again when next read.
+pub fn cache_budget() -> usize {
     std::env::var("MEMSTORE_CACHE_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3 << 30)
+        .unwrap_or_else(|| metrics::sized(3 << 30, 0.25))
 }
 
 /// A duration in milliseconds from the environment, or `default`.

@@ -366,6 +366,48 @@ pub static CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new
     .unwrap()
 });
 
+/// The memory this process may use, in bytes: `MEMSTORE_MEMORY_BYTES`, else its container's limit (cgroup v2
+/// `memory.max`, v1 `memory.limit_in_bytes`); none where neither sets one.
+pub fn memory_limit() -> Option<u64> {
+    static LIMIT: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        if let Some(n) = std::env::var("MEMSTORE_MEMORY_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Some(n);
+        }
+        [
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok())
+        // cgroup v1 writes "no limit" as a number near 2^63.
+        .filter(|n| *n < 1 << 50)
+    });
+    *LIMIT
+}
+
+/// A memory budget's default: `default`, or `share` of [`memory_limit`] where that is less. The defaults were
+/// set for a large host; on staging's 8 GiB pod the table cache (3 GiB), the index caches (1.25 GiB) and an
+/// update's known vectors (1 GiB) together left too little for the server's own working memory and an
+/// index update, and it was OOM-killed.
+pub fn sized(default: usize, share: f64) -> usize {
+    match memory_limit() {
+        Some(limit) => default.min((limit as f64 * share) as usize),
+        None => default,
+    }
+}
+
+/// Hand the memory glibc's allocator holds free back to the system. A no-op elsewhere.
+pub fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns the allocator's free memory to the system.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The process's memory, for the server's memory log: resident and peak resident (Linux), and what glibc's
 /// allocator holds against what is in use, so memory freed but kept by the allocator shows apart from
 /// memory still live.

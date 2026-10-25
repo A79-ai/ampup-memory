@@ -976,11 +976,38 @@ static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Sessio
     std::sync::LazyLock::new(|| std::sync::RwLock::new(new_session()));
 
 fn new_session() -> Arc<lance::session::Session> {
+    let (cache, metadata) = session_budget();
     Arc::new(lance::session::Session::new(
-        index_knob("CACHE_BYTES", 1 << 30),
-        index_knob("METADATA_BYTES", 256 << 20),
+        cache,
+        metadata,
         Default::default(),
     ))
+}
+
+/// The shared session's bounds (`MEMSTORE_INDEX_CACHE_BYTES`, `MEMSTORE_INDEX_METADATA_BYTES`): 1 GiB of index
+/// cache and 256 MiB of metadata, or a tenth and a fortieth of the container's memory if those are less
+/// (`crate::metrics::sized`).
+pub fn session_budget() -> (usize, usize) {
+    (
+        index_knob("CACHE_BYTES", crate::metrics::sized(1 << 30, 0.1)),
+        index_knob("METADATA_BYTES", crate::metrics::sized(256 << 20, 0.025)),
+    )
+}
+
+/// The most bytes of known vectors an index update keeps (`MEMSTORE_INDEX_KNOWN_BYTES`): 1 GiB, or a tenth of
+/// the container's memory if that is less. Rows past it are embedded again.
+pub fn known_budget() -> usize {
+    index_knob("KNOWN_BYTES", crate::metrics::sized(1 << 30, 0.1))
+}
+
+/// `params` with the memory a full keyword-index build may use bounded to a tenth of the container's memory.
+/// Lance otherwise lets each build worker hold 2 GiB before it writes a partition. A build-time setting only:
+/// the index's stored settings, and with them its directory, don't change.
+pub(crate) fn fts_build(params: InvertedIndexParams) -> InvertedIndexParams {
+    match crate::metrics::memory_limit() {
+        Some(limit) => params.memory_limit_mb((limit / 10) >> 20),
+        None => params,
+    }
 }
 
 /// Replace the shared session with an empty one: an index deleted for good (forgotten memory among it) must
@@ -1436,7 +1463,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     // rewritten clears every row, and holding all their vectors at once OOM-killed the server before the
     // update's first chunk. Rows past the cap are embedded again.
     let mut known: HashMap<String, Vec<f32>> = HashMap::new();
-    let cap = index_knob("KNOWN_BYTES", 1 << 30);
+    let cap = known_budget();
     let mut held_bytes = 0;
     if !clear.is_empty() {
         'parts: for part in [Part::Open, Part::Closed] {
@@ -1540,7 +1567,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 &[col],
                 IndexType::Inverted,
                 col,
-                &fts_params(matches!(col, "t_value" | "t_quote")),
+                &fts_build(fts_params(matches!(col, "t_value" | "t_quote"))),
             )
             .await?;
         }
