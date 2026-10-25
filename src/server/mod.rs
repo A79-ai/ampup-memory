@@ -9081,10 +9081,8 @@ async fn keep_said(
     let key = format!("{}\u{0}{scope}", who.user());
     let mut out = vec![];
     for k in found {
-        // The agent remembered it already.
-        if crate::keep::written(&key, true, &k.text).is_some() {
-            continue;
-        }
+        // Written even where the agent remembered it already: what [`crate::keep::share`] counts is what the
+        // server kept, so each person who said it counts once.
         let args = json!({"source": "keep", "body": k.text, "acl": [own]});
         match commit_remembered(state, store, scope, who, &args).await {
             Ok((id, readers)) => {
@@ -9125,6 +9123,19 @@ async fn commit_remembered(
             ))
             .into());
         }
+        // `mine`: the caller's alone (a coding agent's session note, which holds what they said), named by the
+        // server since the hook doesn't know who it signs in as. A server with one caller has no one else.
+        _ if args["mine"].as_bool() == Some(true) => match own_entry(who) {
+            own if !own.contains('<') => vec![own],
+            _ if state.fixed() => vec!["*".to_string()],
+            _ => {
+                return Err(ToolError(format!(
+                    "{} can't be named in an ACL, so nothing can be theirs alone",
+                    who.user()
+                ))
+                .into());
+            }
+        },
         (_, Some(a)) => remember_acl(&state.groups, who, Some(a))?,
         (_, None) => vec!["*".to_string()],
     };

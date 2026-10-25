@@ -197,8 +197,9 @@ const SHARE_NOTE_CHARS: usize = 400;
 /// read again by a model.
 static SHARE_SEEN: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 
-/// Share with everyone in `scope` what at least [`SHARED_AT`] people each said the same of in their own memory: a
-/// note for them alone (`acl` exactly their own `user:` entry, a session's trace aside). One model call groups
+/// Share with everyone in `scope` what at least [`SHARED_AT`] people each said the same of in their own memory:
+/// what the server kept from what they said, for them alone (`source` `keep`, `acl` exactly their own `user:`
+/// entry). One model call groups
 /// the newest notes, which it reads with each author as a number; a group counts only if the notes it names
 /// have [`SHARED_AT`] distinct authors, counted here. Each is written once, as one sentence that names no one,
 /// readable by everyone in the scope. Answers how many were shared.
@@ -224,7 +225,9 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
             .strip_prefix(&prefix)
             .and_then(|r| r.strip_prefix(author))
             .and_then(|r| r.strip_prefix(':'));
-        if own.is_some_and(|s| !s.starts_with("run:")) {
+        // What the server kept: one typed sentence each. Not an agent's notes or a session's, which can hold
+        // anything at any length.
+        if own == Some("keep") {
             notes.push((e.id.clone(), author.to_string()));
         }
     }
