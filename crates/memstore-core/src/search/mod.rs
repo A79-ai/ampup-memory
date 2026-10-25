@@ -502,7 +502,8 @@ pub fn check_config(c: &Coverage, now: &IndexConfig) -> Result<()> {
 /// A scope's index is two Lance datasets of fact rows, split by whether the row's validity
 /// window is still open, plus `files`, the list of data-file keys fully indexed. "Current"
 /// queries search only `open`, so a hub entity's hundreds of superseded versions (in `closed`)
-/// can neither crowd out its current fact nor force a full-table prefilter.
+/// can neither crowd out its current fact nor force a full-table prefilter. Beside them, an
+/// update in progress records how far it got (`staged`, see [`Progress`]); reads never look at it.
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
     Open,
@@ -708,6 +709,14 @@ impl OpenIndex {
         }
     }
 
+    /// Of the table's `current` files, those whose index rows a read uses: the ones `files` marks. Rows of
+    /// a file an update has written but not marked yet (it was interrupted, or is still running) aren't
+    /// served; the file is read directly, with the rest of the tail.
+    fn trusted(&self, mut current: HashSet<String>) -> HashSet<String> {
+        current.retain(|k| self.held.contains(k));
+        current
+    }
+
     /// Hashes of the keys (`ekey`) with more than one row in the index: of the keys it holds, the only ones
     /// a newer version can supersede. A key with one row and none unindexed has one version. Read once per
     /// index version; a hash collision only marks a key that has one row as having more.
@@ -885,6 +894,147 @@ pub fn in_list(keys: &[String]) -> String {
     format!("data_file IN ({list})")
 }
 
+/// An index setting from `MEMSTORE_INDEX_<name>`, else `default`.
+pub(crate) fn index_knob(name: &str, default: usize) -> usize {
+    std::env::var(format!("MEMSTORE_INDEX_{name}"))
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Whether an index write failed for a reason trying again can clear: a storage request that broke off or
+/// timed out. Neither Lance nor object_store retries an upload part whose connection fails with an error
+/// they can't classify (a TLS record error mid-PUT, `BadRecordMac`, is one), so one such part used to fail
+/// a whole update. A missing object or a refused one is not transient.
+fn transient(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{AlreadyExists, InvalidInput, NotFound, PermissionDenied};
+    let mut io = false;
+    for c in e.chain() {
+        if let Some(l) = c.downcast_ref::<lance::Error>() {
+            io |= matches!(l, lance::Error::IO { .. } | lance::Error::Timeout { .. });
+        }
+        if let Some(i) = c.downcast_ref::<std::io::Error>() {
+            if matches!(
+                i.kind(),
+                NotFound | PermissionDenied | AlreadyExists | InvalidInput
+            ) {
+                return false;
+            }
+            io = true;
+        }
+    }
+    io
+}
+
+/// Run an index write (`what`, for the log) again while it fails transiently ([`transient`]), up to
+/// `MEMSTORE_INDEX_RETRIES` (default 5) more times, waiting 2 s, then twice as long each time up to a minute.
+/// Each write it runs commits whole or not at all (a Lance commit), so running one again is safe.
+pub(crate) async fn retrying<T, F, Fut>(what: &str, mut write: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let retries = index_knob("RETRIES", 5);
+    let mut wait = std::time::Duration::from_secs(2);
+    let mut attempt = 0;
+    loop {
+        match write().await {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < retries && transient(&e) => {
+                attempt += 1;
+                eprintln!(
+                    "memstore: {what} failed ({}); trying again in {}s ({attempt} of {retries})",
+                    e.root_cause(),
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(std::time::Duration::from_secs(60));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Append `batches` to the Lance dataset at `uri`, creating it if there is none, trying again on a
+/// transient failure ([`retrying`]). An append whose commit landed though its reply was lost isn't made
+/// twice: a dataset that moved past the version the attempt started from took it.
+pub(crate) async fn append_rows(
+    uri: &str,
+    batches: Vec<RecordBatch>,
+    schema: Arc<Schema>,
+) -> Result<Option<Dataset>> {
+    let open = || async {
+        match Dataset::open(uri).await {
+            Ok(d) => Ok(Some(d)),
+            Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("open {uri}"))),
+        }
+    };
+    if batches.iter().all(|b| b.num_rows() == 0) {
+        return open().await;
+    }
+    // The version the first attempt started from.
+    let before = std::sync::Mutex::new(None::<Option<u64>>);
+    retrying(&format!("append to {uri}"), || {
+        let (batches, schema, before) = (batches.clone(), schema.clone(), &before);
+        async move {
+            let ds = open().await?;
+            let version = ds.as_ref().map(|d| d.version().version);
+            if *before.lock().unwrap().get_or_insert(version) != version {
+                return Ok(ds);
+            }
+            let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+            Ok(Some(match ds {
+                Some(mut d) => {
+                    d.append(reader, None).await?;
+                    d
+                }
+                None => {
+                    let params = WriteParams {
+                        mode: WriteMode::Create,
+                        ..Default::default()
+                    };
+                    Dataset::write(reader, uri, Some(params)).await?
+                }
+            }))
+        }
+    })
+    .await
+}
+
+/// Build (or rebuild) the index `name` on `cols` of `ds`, trying again on a transient failure; an index
+/// that already covers every fragment (built by an update that was interrupted after it) is kept.
+pub(crate) async fn build_index(
+    ds: &mut Dataset,
+    cols: &[&str],
+    index_type: IndexType,
+    name: &str,
+    params: &dyn lance_index::IndexParams,
+) -> Result<()> {
+    let built = ds.load_indices().await?.iter().any(|i| {
+        i.name == name
+            && i.fragment_bitmap.as_ref().is_some_and(|b| {
+                ds.fragments()
+                    .iter()
+                    .all(|f| u32::try_from(f.id).is_ok_and(|id| b.contains(id)))
+            })
+    });
+    if built {
+        return Ok(());
+    }
+    let uri = ds.uri().to_string();
+    retrying(&format!("index {name} of {uri}"), || {
+        let mut ds = ds.clone();
+        async move {
+            ds.create_index(cols, index_type, Some(name.into()), params, true)
+                .await?;
+            Ok(ds)
+        }
+    })
+    .await
+    .map(|d| *ds = d)
+}
+
 async fn append_part(
     base: &str,
     scope: &Scope,
@@ -892,27 +1042,215 @@ async fn append_part(
     batches: Vec<RecordBatch>,
     schema: Arc<Schema>,
 ) -> Result<Option<Dataset>> {
-    let mut ds = open_part(base, scope, part).await?;
-    if batches.iter().all(|b| b.num_rows() == 0) {
-        return Ok(ds);
+    append_rows(&part.uri(base, scope), batches, schema).await
+}
+
+/// How far an index update got (`staged.lance`, beside the index's parts): per data file not marked yet,
+/// how many of its rows are written (in the order the table reads them), and each part's version once they
+/// were. An update writes a chunk of rows at a time ([`chunk_rows`]), commits it, then records it here, so
+/// one that is interrupted (a failed upload, a killed process, a pod rolled out) is picked up by the next
+/// after its last recorded chunk instead of reading and embedding everything again; with every row written,
+/// the next goes straight to the indexes. Emptied once the update marks its files.
+pub(crate) struct Progress {
+    uri: String,
+    written: HashMap<String, usize>,
+    versions: BTreeMap<String, u64>,
+}
+
+fn progress_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("data_file", DataType::Utf8, false),
+        Field::new("rows", DataType::Int64, false),
+        // Each part's version after the chunk, as JSON.
+        Field::new("versions", DataType::Utf8, false),
+    ]))
+}
+
+/// Rows a chunk of an update writes: `MEMSTORE_INDEX_CHUNK_ROWS`, default 5,000.
+pub(crate) fn chunk_rows() -> usize {
+    index_knob("CHUNK_ROWS", 5_000).max(1)
+}
+
+impl Progress {
+    /// The progress recorded in the index directory `dir`; none without a `staged.lance`.
+    pub(crate) async fn load(dir: &str) -> Result<Progress> {
+        let mut p = Progress {
+            uri: format!("{dir}/staged.lance"),
+            written: HashMap::new(),
+            versions: BTreeMap::new(),
+        };
+        let ds = match Dataset::open(&p.uri).await {
+            Ok(d) => d,
+            Err(lance::Error::DatasetNotFound { .. }) => return Ok(p),
+            Err(e) => return Err(e).with_context(|| format!("open {}", p.uri)),
+        };
+        let batches: Vec<RecordBatch> = ds.scan().try_into_stream().await?.try_collect().await?;
+        for b in &batches {
+            let (files, versions) = (
+                crate::strings(b, "data_file"),
+                crate::strings(b, "versions"),
+            );
+            let rows = b
+                .column_by_name("rows")
+                .context("staged.lance has no rows column")?
+                .as_primitive::<arrow_array::types::Int64Type>();
+            for i in 0..b.num_rows() {
+                let n = p.written.entry(files[i].clone()).or_default();
+                *n = (*n).max(rows.value(i) as usize);
+                for (part, v) in serde_json::from_str::<BTreeMap<String, u64>>(&versions[i])? {
+                    let at = p.versions.entry(part).or_default();
+                    *at = (*at).max(v);
+                }
+            }
+        }
+        Ok(p)
     }
-    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    match &mut ds {
-        Some(d) => d.append(reader, None).await?,
-        None => {
-            let params = WriteParams {
-                mode: WriteMode::Create,
-                ..Default::default()
+
+    /// Rows of `file` written by recorded chunks.
+    pub(crate) fn written(&self, file: &str) -> usize {
+        self.written.get(file).copied().unwrap_or(0)
+    }
+
+    /// Files with rows written by recorded chunks.
+    pub(crate) fn files(&self) -> HashSet<String> {
+        self.written.keys().cloned().collect()
+    }
+
+    /// Undo a chunk that was committed to some of the parts (`(name, uri)`) but not recorded: each part that
+    /// gained fragments since the last recorded chunk goes back to the version recorded with it (made only
+    /// of whole chunks, so of each file's first `written` rows). Without a recorded chunk there is nothing to
+    /// undo: the update clears every file it is about to write.
+    pub(crate) async fn roll_back(&self, parts: &[(&str, String)]) -> Result<()> {
+        if self.written.is_empty() {
+            return Ok(());
+        }
+        let newest = |d: &Dataset| d.fragments().iter().map(|f| f.id).max();
+        for (name, uri) in parts {
+            let Ok(ds) = Dataset::open(uri).await else {
+                continue;
             };
-            ds = Some(Dataset::write(reader, part.uri(base, scope).as_str(), Some(params)).await?);
+            let at = match self.versions.get(*name) {
+                Some(v) => Some(ds.checkout_version(*v).await?),
+                None => None,
+            };
+            if newest(&ds) <= at.as_ref().and_then(newest) {
+                continue;
+            }
+            eprintln!("memstore: {uri}: undoing a chunk an interrupted update didn't record");
+            retrying(&format!("roll back {uri}"), || {
+                let (mut ds, at) = (ds.clone(), at.clone());
+                async move {
+                    match at {
+                        // Made by that chunk: nothing in it was recorded.
+                        None => {
+                            ds.delete("true").await?;
+                        }
+                        Some(mut at) => at.restore().await?,
+                    }
+                    Ok(())
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Record a committed chunk: `through` is how many rows of each of its files are written now, and
+    /// `parts` the parts it wrote, whose versions are recorded with it.
+    pub(crate) async fn record(
+        &mut self,
+        through: &[(String, usize)],
+        parts: &[(&str, String)],
+    ) -> Result<()> {
+        for (name, uri) in parts {
+            if let Ok(d) = Dataset::open(uri).await {
+                self.versions.insert(name.to_string(), d.version().version);
+            }
+        }
+        let versions = serde_json::to_string(&self.versions)?;
+        let row = RecordBatch::try_new(
+            progress_schema(),
+            vec![
+                Arc::new(StringArray::from_iter_values(through.iter().map(|t| &t.0))),
+                Arc::new(Int64Array::from_iter_values(
+                    through.iter().map(|t| t.1 as i64),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    through.iter().map(|_| &versions),
+                )),
+            ],
+        )?;
+        append_rows(&self.uri, vec![row], progress_schema()).await?;
+        for (file, n) in through {
+            self.written.insert(file.clone(), *n);
+        }
+        Ok(())
+    }
+
+    /// Empty it, once the update has marked its files. Left behind (the update stopped in between), it
+    /// names only marked files, which the next update ignores.
+    pub(crate) async fn clear(&self) -> Result<()> {
+        if let Ok(d) = Dataset::open(&self.uri).await {
+            retrying(&format!("clear {}", self.uri), || {
+                let mut d = d.clone();
+                async move { Ok(d.delete("true").await?) }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Split files' rows (`(file, batches)`, skipping each one's first `written(file)` rows) into chunks of at
+/// most `rows` rows, in order: each chunk a list of (file, some of its rows).
+pub(crate) fn chunks<'a>(
+    files: impl IntoIterator<Item = (&'a String, &'a [RecordBatch])>,
+    written: impl Fn(&str) -> usize,
+    rows: usize,
+) -> Vec<Vec<(String, RecordBatch)>> {
+    let (mut out, mut chunk, mut n) = (vec![], vec![], 0);
+    for (file, batches) in files {
+        let mut skip = written(file);
+        for b in batches {
+            let mut at = skip.min(b.num_rows());
+            skip -= at;
+            while at < b.num_rows() {
+                let take = (rows - n).min(b.num_rows() - at);
+                chunk.push((file.clone(), b.slice(at, take)));
+                (at, n) = (at + take, n + take);
+                if n == rows {
+                    out.push(std::mem::take(&mut chunk));
+                    n = 0;
+                }
+            }
         }
     }
-    Ok(ds)
+    if !chunk.is_empty() {
+        out.push(chunk);
+    }
+    out
+}
+
+/// How many rows of each file a chunk brings each file's count to, given the rows `written` before it.
+pub(crate) fn through(
+    chunk: &[(String, RecordBatch)],
+    written: impl Fn(&str) -> usize,
+) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = vec![];
+    for (file, b) in chunk {
+        match out.last_mut() {
+            Some((f, n)) if f == file => *n += b.num_rows(),
+            _ => out.push((file.clone(), written(file) + b.num_rows())),
+        }
+    }
+    out
 }
 
 /// Bring a scope's index up to date: drop rows of files no longer current, write the facts
-/// table's unindexed data files into `open`/`closed`, then mark them in `files` (the commit
-/// point of an index update), and rebuild the text and key indexes. Returns (rows, files).
+/// table's unindexed data files into `open`/`closed` a chunk at a time ([`Progress`]), rebuild the
+/// text and key indexes, then mark the files in `files` (the commit point of an index update).
+/// Reads trust rows only of files `files` marks, so rows of an update in progress, or of one that
+/// was interrupted, are never served. Returns (rows written, files marked).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     crate::workspace::check_index(store, scope).await?;
     // The heads before the files are read: every commit reachable from them has its rows in those files.
@@ -923,12 +1261,35 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         None => HashSet::new(),
     };
     let (current, files) = store.fact_files(scope, &held).await?;
+    let parts =
+        [("open", Part::Open), ("closed", Part::Closed)].map(|(n, p)| (n, p.uri(base, scope)));
+    let mut progress = Progress::load(&base_uri(base, scope)).await?;
+    progress.roll_back(&parts).await?;
+    let resumed: usize = files.iter().map(|(k, _)| progress.written(k)).sum();
+    if resumed > 0 {
+        eprintln!(
+            "memstore: index of {}: resuming an interrupted update, {resumed} rows already written",
+            scope.namespace()
+        );
+    }
     // Rows of files that are gone or gained deletes must leave the index. Rows of files about
-    // to be added are cleared too, so an update that crashed before marking them is redone
-    // without duplicates.
-    let mut clear: Vec<String> = held.difference(&current).cloned().collect();
+    // to be added are cleared too, unless a recorded chunk wrote them, so an update that was
+    // interrupted before it recorded any is redone without duplicates.
+    let mut clear: Vec<String> = held
+        .iter()
+        .chain(&progress.files())
+        .filter(|k| !current.contains(*k))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     let stale = clear.len();
-    clear.extend(files.iter().map(|(k, _)| k.clone()));
+    clear.extend(
+        files
+            .iter()
+            .filter(|(k, _)| progress.written(k) == 0)
+            .map(|(k, _)| k.clone()),
+    );
     // Vectors of the rows about to be cleared, by text: a rewritten or re-added file mostly
     // carries the same facts, and embedding is the slow part of an update.
     let mut known: HashMap<String, Vec<f32>> = HashMap::new();
@@ -960,8 +1321,13 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     }
     if !clear.is_empty() {
         for part in PARTS {
-            if let Some(mut d) = open_part(base, scope, part).await? {
-                d.delete(&in_list(&clear)).await?;
+            if let Some(d) = open_part(base, scope, part).await? {
+                retrying(&format!("clear {}", part.uri(base, scope)), || {
+                    let mut d = d.clone();
+                    let filter = in_list(&clear);
+                    async move { Ok(d.delete(&filter).await?) }
+                })
+                .await?;
             }
         }
     }
@@ -969,13 +1335,23 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         record_facts_coverage(store, scope, heads).await?;
         return Ok((0, 0));
     }
-    // Split on the stored `valid_to` alone. A closure (`fact_closures`) or a newer version ends a
-    // fact only for readers who can see that evidence, and current reads skip `closed`, so moving
-    // such a row there would hide it from everyone else too. Those rows stay in `open`, and reads
-    // apply closures and supersession per reader.
-    let (mut open_rows, mut closed_rows) = (vec![], vec![]);
-    for (file, rows) in &files {
-        for b in rows.iter() {
+    let total: usize = files
+        .iter()
+        .flat_map(|(_, b)| b.iter())
+        .map(|b| b.num_rows())
+        .sum();
+    let mut n_rows = 0;
+    for chunk in chunks(
+        files.iter().map(|(k, b)| (k, b.as_slice())),
+        |k| progress.written(k),
+        chunk_rows(),
+    ) {
+        // Split on the stored `valid_to` alone. A closure (`fact_closures`) or a newer version ends a
+        // fact only for readers who can see that evidence, and current reads skip `closed`, so moving
+        // such a row there would hide it from everyone else too. Those rows stay in `open`, and reads
+        // apply closures and supersession per reader.
+        let (mut open_rows, mut closed_rows) = (vec![], vec![]);
+        for (file, b) in &chunk {
             let l = to_lance(file, b, &known).await?;
             let is_open = arrow_array::BooleanArray::from_iter(
                 (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
@@ -983,26 +1359,31 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             let not_open = arrow_arith::boolean::not(&is_open)?;
             open_rows.push(arrow_select::filter::filter_record_batch(&l, &is_open)?);
             closed_rows.push(arrow_select::filter::filter_record_batch(&l, &not_open)?);
+            n_rows += b.num_rows();
         }
+        append_part(base, scope, Part::Open, open_rows, lance_schema()).await?;
+        append_part(base, scope, Part::Closed, closed_rows, lance_schema()).await?;
+        let through = through(&chunk, |k| progress.written(k));
+        progress.record(&through, &parts).await?;
+        eprintln!(
+            "memstore: index of {}: wrote {} of {total} rows",
+            scope.namespace(),
+            resumed + n_rows
+        );
     }
-    let n_rows: usize = open_rows
-        .iter()
-        .chain(&closed_rows)
-        .map(|b| b.num_rows())
-        .sum();
-    let open = append_part(base, scope, Part::Open, open_rows, lance_schema()).await?;
-    let closed = append_part(base, scope, Part::Closed, closed_rows, lance_schema()).await?;
+    let open = open_part(base, scope, Part::Open).await?;
+    let closed = open_part(base, scope, Part::Closed).await?;
     for (ds, time_cols) in [(open, false), (closed, true)] {
         let Some(mut ds) = ds else { continue };
         // ponytail: full index rebuild per update; switch to optimize_indices (merge new
         // fragments into the existing indexes) when rebuild time at 10M facts matters.
         for (col, _, _) in FTS_FIELDS {
-            ds.create_index(
+            build_index(
+                &mut ds,
                 &[col],
                 IndexType::Inverted,
-                Some(col.into()),
+                col,
                 &fts_params(matches!(col, "t_value" | "t_quote")),
-                true,
             )
             .await?;
         }
@@ -1011,15 +1392,15 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         // probed partitions; about sqrt(rows) partitions, all probed: see NPROBES).
         let rows = ds.count_rows(None).await?;
         if rows >= VEC_INDEX_ROWS {
-            ds.create_index(
+            build_index(
+                &mut ds,
                 &["vec"],
                 IndexType::Vector,
-                Some("vec".into()),
+                "vec",
                 &lance::index::vector::VectorIndexParams::ivf_flat(
                     (rows as f64).sqrt() as usize,
                     lance_linalg::distance::MetricType::L2,
                 ),
-                true,
             )
             .await?;
         }
@@ -1047,12 +1428,12 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 _ => IndexType::BTree,
             };
             for col in cols {
-                ds.create_index(
+                build_index(
+                    &mut ds,
                     &[col],
                     index_type,
-                    Some(col.into()),
+                    col,
                     &ScalarIndexParams::for_builtin(kind.clone()),
-                    true,
                 )
                 .await?;
             }
@@ -1065,6 +1446,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         ))],
     )?;
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
+    progress.clear().await?;
     OPEN.lock().unwrap().remove(&base_uri(base, scope));
     record_facts_coverage(store, scope, heads).await?;
     Ok((n_rows, files.len()))
@@ -1393,6 +1775,7 @@ pub async fn scan(
 ) -> Result<Vec<(String, Fact)>> {
     let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     let (current, tail) = store.fact_files(scope, &index.held).await?;
+    let current = index.trusted(current);
     let sql = filter.to_sql();
     let mut out = vec![];
     let parts = [Some(&index.open), history.then_some(&index.closed)];
@@ -1899,6 +2282,7 @@ async fn ranked(
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
     let (current, tail) = store.fact_files(scope, &index.held).await?;
+    let current = index.trusted(current);
     // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
     // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
     // be, so that part is skipped.
@@ -2334,6 +2718,7 @@ async fn ranked(
 pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Vec<(String, Fact)>> {
     let index = open_cached(store.index_base(), scope, store.max_staleness()).await?;
     let (current, tail) = store.fact_files(scope, &index.held).await?;
+    let current = index.trusted(current);
     let mut out = vec![];
     let literal = key.text().replace('\'', "''");
     for ds in [&index.open, &index.closed].into_iter().flatten() {
