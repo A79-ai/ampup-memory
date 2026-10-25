@@ -1503,6 +1503,8 @@ struct PendingCommit {
     capped: Option<workspace::CapReservation>,
     /// Its room under its workspace's caps, held until it settles.
     _workspace: Option<workspace::WsReservation>,
+    /// The committing store's fence ([`Store::fenced`]), checked again just before the batch is written.
+    fence: Option<Fence>,
 }
 
 #[derive(Default)]
@@ -1573,7 +1575,37 @@ pub struct Store {
     /// The directory as last folded, and its writes. Shared by the stores a server makes in turn
     /// ([`Store::sharing_directory`]), so a new store neither re-reads the log nor races its own server.
     dir: Arc<DirState>,
+    /// Whether this store may still write ([`Store::fenced`]): checked before each commit and each
+    /// write to a side table. None: always.
+    fence: Option<Fence>,
 }
+
+/// [`Store::system_storage`].
+#[derive(Clone)]
+pub struct SystemStorage {
+    /// The system tables' directory, e.g. `gs://bucket/warehouse/memory_system`.
+    pub system: String,
+    /// The ledger table's own directory, under it.
+    pub ledger: String,
+    /// The ledger's file IO properties: storage credentials and settings (`gcs.oauth2.token`,
+    /// `s3.access-key-id`, `adls.sas-token.<account>`, ...). Secrets: never logged.
+    pub props: HashMap<String, String>,
+}
+
+/// Whether a store may still write: a server's background work writes only while it holds the writer lease.
+pub type Fence = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A fenced store's write refused: the fence ([`Store::fenced`]) says it may no longer write.
+#[derive(Debug)]
+pub struct Fenced;
+
+impl std::fmt::Display for Fenced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not written: this server no longer holds the writer lease")
+    }
+}
+
+impl std::error::Error for Fenced {}
 
 /// A server's directory fold: when it was loaded, the directory table snapshot it was folded from (none:
 /// not known), and the fold.
@@ -1628,6 +1660,32 @@ impl Store {
             chunking: search::passages::default_chunking(),
             group: Arc::default(),
             dir: Arc::default(),
+            fence: None,
+        }
+    }
+
+    /// This store, writing only while `fence` says it may: each commit ([`Store::commit`] and the like) and
+    /// each side-table write ([`Store::write_target`]) checks it first, and a commit queued for a group commit
+    /// checks it again just before its batch is written. A write it refuses fails with [`Fenced`]. For a
+    /// server's background work, which only the writer lease's holder does.
+    pub fn fenced(mut self, fence: Fence) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
+    /// [`Fenced`] if this store may no longer write.
+    pub fn check_fence(&self) -> Result<()> {
+        match &self.fence {
+            Some(f) if !f() => Err(Fenced.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Wait until no group commit is in flight on this store's group (the caller bounds the wait): a server
+    /// stopping its background writing lets what is already being written land before it hands over.
+    pub async fn commits_settled(&self) {
+        while self.group.lock().unwrap().leading {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -2744,6 +2802,7 @@ impl Store {
         closures: &[Closure],
         adds: Option<&schema::Schema>,
     ) -> Result<String> {
+        self.check_fence()?;
         validate_write(episodes, facts)?;
         let capped = workspace::reserve(self, episodes.len()).await?;
         let _workspace = workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
@@ -2784,12 +2843,15 @@ impl Store {
                 done,
                 capped,
                 _workspace,
+                fence: self.fence.clone(),
             });
             !std::mem::replace(&mut g.leading, true)
         };
         if lead {
-            // In a task of its own: the commits it takes on must land even if this caller goes away.
-            let store = self.clone();
+            // In a task of its own: the commits it takes on must land even if this caller goes away. Unfenced:
+            // it writes other callers' commits too, each checked against its own fence.
+            let mut store = self.clone();
+            store.fence = None;
             tokio::spawn(async move { store.lead_commits().await });
         }
         wait.await
@@ -2814,6 +2876,17 @@ impl Store {
                 }
                 std::mem::take(&mut g.queue)
             };
+            // A commit whose store may no longer write (its server lost the writer lease while it waited
+            // its turn) is refused now, not written.
+            let (batch, refused): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .partition(|p| p.fence.as_ref().is_none_or(|f| f()));
+            for p in refused {
+                let _ = p.done.send(Err(Fenced.to_string()));
+            }
+            if batch.is_empty() {
+                continue;
+            }
             let ids: Vec<String> = batch
                 .iter()
                 .map(|_| uuid::Uuid::new_v4().to_string())
@@ -3282,6 +3355,7 @@ impl Store {
     /// Table metadata to append to: the cached copy when recent, else a fresh load. A stale
     /// base is fine, since the commit re-applies onto the catalog's current metadata.
     pub async fn write_target(&self, ns: &str, name: &str) -> Result<Table> {
+        self.check_fence()?;
         let cached = self
             .cache
             .entries
@@ -3750,9 +3824,23 @@ impl Store {
     /// segment, e.g. `gs://bucket/warehouse/memory_system`. Small objects the servers on this catalog share
     /// (the background writer's lease) live under it.
     pub async fn system_location(&self) -> Result<String> {
+        Ok(self.system_storage().await?.system)
+    }
+
+    /// Where the system tables are kept, and how the catalog reaches them: the ledger's own location and
+    /// its file IO's properties (the storage credentials the catalog vended for it, or was configured with),
+    /// as the ledger's latest load has them.
+    pub async fn system_storage(&self) -> Result<SystemStorage> {
         let t = self.table(SYSTEM_NS, LEDGER).await?;
-        let loc = t.metadata().location().trim_end_matches('/');
-        Ok(loc.rsplit_once('/').map_or(loc, |(p, _)| p).to_string())
+        let ledger = t.metadata().location().trim_end_matches('/').to_string();
+        Ok(SystemStorage {
+            system: ledger
+                .rsplit_once('/')
+                .map_or(&*ledger, |(p, _)| p)
+                .to_string(),
+            props: t.file_io().config().props().clone(),
+            ledger,
+        })
     }
 
     /// The directory's metrics (load latency, commit retries, the version gate).

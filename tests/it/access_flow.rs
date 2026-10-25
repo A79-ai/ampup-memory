@@ -66,15 +66,16 @@ async fn start_auth(auth: TokenAuth, disabled_file: Option<std::path::PathBuf>) 
         .unwrap();
     let store = Store::new(catalog.clone());
     store.ensure_scope(&Scope::Org).await.unwrap();
-    serve_on(store, auth, disabled_file, dir).await
+    serve_on(store, auth, disabled_file, None, dir).await
 }
 
 /// A server on `store`'s catalog: another server beside one already running there (as during a rolling
-/// deploy), when `store` is that one's.
+/// deploy), when `store` is that one's. `team_csv`: its own team csv (`MEMSTORE_TEAM_CSV`).
 async fn serve_on(
     store: Store,
     auth: TokenAuth,
     disabled_file: Option<std::path::PathBuf>,
+    team_csv: Option<std::path::PathBuf>,
     dir: tempfile::TempDir,
 ) -> Env {
     let catalog = store.catalog();
@@ -87,6 +88,7 @@ async fn serve_on(
             catalog: Some(catalog),
             token_auth: Some(auth),
             disabled_file,
+            team_csv,
             ..Default::default()
         },
     ));
@@ -128,6 +130,24 @@ fn jwt(user: &str, groups: &[&str], org: &str, valid_for: i64) -> String {
 }
 
 impl Env {
+    /// Once `/ready` says 200: the server has read the directory (and put its disabled-users file's users in it).
+    async fn ready(&self) {
+        let t = Instant::now();
+        loop {
+            let res = self
+                .http
+                .get(format!("http://127.0.0.1:{}/ready", self.port))
+                .send()
+                .await
+                .unwrap();
+            if res.status() == 200 {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "never ready");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// POST to the server; the status and JSON body.
     async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
         let mut req = self
@@ -806,6 +826,7 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
         env.store.clone(),
         token_auth(),
         None,
+        None,
         tempfile::tempdir().unwrap(),
     )
     .await;
@@ -881,6 +902,128 @@ async fn a_deprovisioned_user_is_refused_at_once_and_stays_refused_after_a_resta
     assert_eq!(disable(OPS_KEY, "amy@x.com", false).await.0, 200);
     assert!(env.can_read(&amy, &general.episode_id).await);
     assert!(env.can_read(&amy, &private.episode_id).await);
+
+    // A server started with a disabled-users file listing someone the directory has never heard of puts them
+    // in the directory: every other server on the catalog refuses them too, not only the one with the file.
+    let carl = jwt("carl@x.com", &[ORG], ORG, 3600);
+    assert_eq!(status_on(&other, &carl).await, 200);
+    let carl_file = file_dir.path().join("carl.json");
+    std::fs::write(&carl_file, r#"["Carl@X.com"]"#).unwrap();
+    let with_file = serve_on(
+        env.store.clone(),
+        token_auth(),
+        Some(carl_file),
+        None,
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    assert_eq!(status_on(&with_file, &carl).await, 401);
+    with_file.ready().await;
+    settles(&other, &carl, 401).await;
+    settles(&env, &carl, 401).await;
+    assert_eq!(status_on(&other, &ben).await, 200, "others carry on");
+
+    // A team csv in a server's config and one pushed to the directory: a leaver taken out of either loses
+    // the team's memory, on every server; clearing the push leaves the server's own csv.
+    let team_dir = tempfile::tempdir().unwrap();
+    let csv = |people: &[&str]| {
+        let mut s = "email,name,manager,role,team\n".to_string();
+        for p in people {
+            s.push_str(&format!("{p},{p},,ae,sales\n"));
+        }
+        s
+    };
+    let team_file = team_dir.path().join("team.csv");
+    std::fs::write(&team_file, csv(&["dan@x.com", "eve@x.com"])).unwrap();
+    let sales = env
+        .ingest(
+            "notes:sales:1",
+            "sales: the forecast is down",
+            &["group:team.sales".to_string()],
+        )
+        .await;
+    let (dan, eve) = (
+        jwt("dan@x.com", &[ORG], ORG, 3600),
+        jwt("eve@x.com", &[ORG], ORG, 3600),
+    );
+    let teamed = serve_on(
+        env.store.clone(),
+        token_auth(),
+        None,
+        Some(team_file.clone()),
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    teamed.ready().await;
+    teamed.eventually(&dan, &sales.episode_id, true).await;
+    assert!(
+        !other.can_read(&dan, &sales.episode_id).await,
+        "no csv there"
+    );
+    let push = async |e: &Env, body: Option<String>| {
+        let req = match &body {
+            Some(b) => e
+                .http
+                .post(format!("http://127.0.0.1:{}/team", e.port))
+                .body(b.clone()),
+            None => e.http.delete(format!("http://127.0.0.1:{}/team", e.port)),
+        };
+        let res = req
+            .header("authorization", format!("Bearer {OPS_KEY}"))
+            .send()
+            .await
+            .unwrap();
+        res.status().as_u16()
+    };
+    // Nobody but an admin key pushes a team.
+    let res = teamed
+        .http
+        .post(format!("http://127.0.0.1:{}/team", teamed.port))
+        .header("authorization", format!("Bearer {APP_KEY}"))
+        .body(csv(&["mallory@x.com"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 401);
+    // Pushed through another server, without Dan (he left): out on the server whose own csv still lists him.
+    assert_eq!(push(&other, Some(csv(&["eve@x.com"]))).await, 200);
+    teamed.eventually(&dan, &sales.episode_id, false).await;
+    assert!(teamed.can_read(&eve, &sales.episode_id).await);
+    other.eventually(&eve, &sales.episode_id, true).await;
+    assert!(!other.can_read(&dan, &sales.episode_id).await);
+    // Pushed back with Dan, while a restart's config no longer lists him: out on that server all the same.
+    assert_eq!(
+        push(&other, Some(csv(&["dan@x.com", "eve@x.com"]))).await,
+        200
+    );
+    other.eventually(&dan, &sales.episode_id, true).await;
+    std::fs::write(&team_file, csv(&["eve@x.com"])).unwrap();
+    let restarted = serve_on(
+        env.store.clone(),
+        token_auth(),
+        None,
+        Some(team_file.clone()),
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    restarted.ready().await;
+    assert!(!restarted.can_read(&dan, &sales.episode_id).await);
+    assert!(restarted.can_read(&eve, &sales.episode_id).await);
+    // Cleared: each server's own csv alone (none on `other`).
+    assert_eq!(push(&other, None).await, 200);
+    other.eventually(&eve, &sales.episode_id, false).await;
+    restarted.eventually(&eve, &sales.episode_id, true).await;
+    assert!(!restarted.can_read(&dan, &sales.episode_id).await);
+
+    // A change of a directory version newer than this engine reads (a newer engine wrote it, perhaps a
+    // disable it can't tell): this engine signs no one in, on every server, rather than guess.
+    let mut newer = memstore::people::directory::Event::new("svc:ops", "user.someday", "");
+    newer.version = memstore::people::directory::EVENT_VERSION + 1;
+    env.store.append_directory(&[newer]).await.unwrap();
+    settles(&env, &ben, 401).await;
+    settles(&other, &ben, 401).await;
+    assert_eq!(status_on(&other, APP_KEY).await, 401);
+    assert_eq!(disable_on(&other, false).await, 401, "nor any admin change");
 }
 
 /// A disabled-users file that can't be read stops the server starting: coming up without it would let

@@ -134,6 +134,41 @@ struct State {
     ready: std::sync::atomic::AtomicBool,
     /// Whether this server does the background writing (`writer`): one server per catalog at a time.
     writer: Arc<writer::Lease>,
+    /// The background work's tasks (extraction, summarising, compiling, advice, sessions, index updates):
+    /// stopped before the writer lease is released at shutdown.
+    background: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+    /// The stores background work writes through ([`State::writing_store`]) still in use: at shutdown, what
+    /// they are committing lands before the lease goes.
+    writing: std::sync::Mutex<Vec<std::sync::Weak<Store>>>,
+    /// Stopping (SIGTERM): `/ready` answers 503 so the server is taken out of rotation, while it goes on
+    /// answering for a few seconds (`MEMSTORE_SHUTDOWN_DRAIN_SECS`).
+    stopping: std::sync::atomic::AtomicBool,
+    /// Why the start's warm-up hasn't succeeded yet (the directory or the served scope failed to load), if
+    /// it failed: `/ready` says so.
+    warm_error: std::sync::Mutex<Option<String>>,
+    /// This server has its own team csv (`MEMSTORE_TEAM_CSV`).
+    team_file: bool,
+}
+
+impl State {
+    /// The store background work writes through: fenced by the writer lease, so a commit is refused once
+    /// this server no longer holds it, however far into a round it is.
+    fn writing_store(&self) -> Arc<Store> {
+        let store = self.store.read().unwrap().clone();
+        let store = Arc::new((*store).clone().fenced(self.writer.fence()));
+        let mut writing = self.writing.lock().unwrap();
+        writing.retain(|w| w.strong_count() > 0);
+        writing.push(Arc::downgrade(&store));
+        store
+    }
+
+    /// Run `work` as background writing: stopped at shutdown before the writer lease is released.
+    fn background(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        let task = tokio::spawn(work);
+        let mut tasks = self.background.lock().unwrap();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task.abort_handle());
+    }
 }
 
 /// A service key's last use, as one server saw it.
@@ -381,10 +416,11 @@ pub async fn serve_with(
             Default::default()
         }
     };
-    if let Some(path) = options
+    let team_path = options
         .team_csv
-        .or_else(|| std::env::var("MEMSTORE_TEAM_CSV").ok().map(Into::into))
-    {
+        .or_else(|| std::env::var("MEMSTORE_TEAM_CSV").ok().map(Into::into));
+    let team_file = team_path.is_some();
+    if let Some(path) = team_path {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("MEMSTORE_TEAM_CSV {}", path.display()))?;
         let team =
@@ -419,6 +455,8 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
+    metrics.register(Box::new(crate::metrics::WRITER_LEASE_HELD.clone()));
+    metrics.register(Box::new(crate::metrics::WRITER_LEASE_FAILING.clone()));
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
     let metrics_port = match options.metrics_port {
@@ -470,6 +508,11 @@ pub async fn serve_with(
         byok: byok_from_env()?,
         ready: Default::default(),
         writer: writer_lease(),
+        background: Default::default(),
+        writing: Default::default(),
+        stopping: Default::default(),
+        warm_error: Default::default(),
+        team_file,
     });
     let st = state.clone();
     tokio::spawn(
@@ -562,15 +605,19 @@ pub async fn serve_with(
             eprintln!("sessions aren't judged: {e:#}");
             None
         });
-        tokio::spawn(async move {
+        let bg = st.clone();
+        bg.background(async move {
             let mut walk = ScopeWalk::default();
             loop {
                 tokio::time::sleep(every).await;
                 if !st.writer.holds() {
                     continue;
                 }
-                let store = st.store.read().unwrap().clone();
+                let store = st.writing_store();
                 for scope in walk.next(&st, &store).await {
+                    if !st.writer.holds() {
+                        break;
+                    }
                     let signed = |asker: &str| format!("{REMEMBER_SOURCE}:{asker}:");
                     match crate::sessions::sweep(
                         &store,
@@ -648,7 +695,7 @@ pub async fn serve_with(
         // with `refresh` summarises one subject now.
         let ast = state.clone();
         let ready = settled.clone();
-        tokio::spawn(async move {
+        state.background(async move {
             let mut walk = ScopeWalk::default();
             let mut last: std::collections::HashMap<Scope, std::time::Instant> = Default::default();
             loop {
@@ -656,7 +703,8 @@ pub async fn serve_with(
                 if !ast.writer.holds() {
                     continue;
                 }
-                let store = ast.store.read().unwrap().clone();
+                let store = ast.writing_store();
+                let lease = &ast.writer;
                 let scopes: Vec<Scope> = {
                     let all = walk.next(&ast, &store).await;
                     let ready = ready.lock().unwrap();
@@ -674,6 +722,9 @@ pub async fn serve_with(
                 // several model calls long, holding a slot the other scopes need), and tried at the next tick.
                 let busy: Vec<Scope> = futures::stream::iter(scopes)
                     .map(|scope| async move {
+                        if !lease.holds() {
+                            return Some(scope);
+                        }
                         // What enough people each said in their own memory, shared with everyone in it.
                         if crate::keep::on()
                             && let Err(e) = crate::keep::share(store, &scope, agg).await
@@ -705,7 +756,8 @@ pub async fn serve_with(
                 }
             }
         });
-        tokio::spawn(async move {
+        let ext = state.clone();
+        ext.background(async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
             // each round, up to five minutes, rather than asking it about every episode every few seconds.
             let mut wait = every;
@@ -715,16 +767,19 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
-                let store = st.store.read().unwrap().clone();
+                let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
-                let (ex, store, dir, settled) = (&ex, &store, &dir, &settled);
+                let (ex, store, dir, settled, lease) = (&ex, &store, &dir, &settled, &st.writer);
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
                 use futures::StreamExt;
                 let done: Vec<(usize, usize, usize)> = futures::stream::iter(scopes)
                     .map(|scope| async move {
                         let (mut read, mut down, mut waiting) = (0, 0, 0);
+                        if !lease.holds() {
+                            return (read, down, waiting);
+                        }
                         // The org's (or team's) extraction model, where the operator chose one.
                         let ex = &match dir.as_ref().and_then(|d| d.model(&scope, |s| s.extract_model.as_ref())) {
                             Some(m) => ex.with_model(&m),
@@ -804,7 +859,8 @@ pub async fn serve_with(
                 ""
             }
         );
-        tokio::spawn(async move {
+        let cst = state.clone();
+        cst.background(async move {
             let mut wait = every;
             let mut walk = ScopeWalk::default();
             loop {
@@ -812,7 +868,7 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
-                let store = st.store.read().unwrap().clone();
+                let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 // Where a scope has compile sources, but where an org's or a team's admins turned compiling off
                 // (`set_settings`). A scope the directory doesn't hold (a `serve --local` server's own) takes
@@ -829,6 +885,9 @@ pub async fn serve_with(
                     .collect();
                 let (mut read, mut down) = (0, 0);
                 for (scope, sources) in scopes {
+                    if !st.writer.holds() {
+                        break;
+                    }
                     // The org's (or team's) models, where the operator chose them (`set_settings`).
                     let cx = scoped_models(&cx, dir.as_ref(), &scope);
                     match crate::compile::run(&store, &scope, crate::MAIN, &sources, &cx, 100).await
@@ -879,7 +938,8 @@ pub async fn serve_with(
                 String::new()
             }
         );
-        tokio::spawn(async move {
+        let lst = state.clone();
+        lst.background(async move {
             let mut wait = every;
             let mut walk = ScopeWalk::default();
             let mut tried: HashMap<Scope, std::collections::BTreeSet<String>> = HashMap::new();
@@ -888,7 +948,7 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
-                let store = st.store.read().unwrap().clone();
+                let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
                 let scopes = scopes.into_iter().filter(|s| {
@@ -897,6 +957,9 @@ pub async fn serve_with(
                 });
                 let (mut answered, mut down) = (false, false);
                 for scope in scopes {
+                    if !st.writer.holds() {
+                        break;
+                    }
                     // The admin op may be learning here already: this round leaves the scope to it.
                     let Some(_claim) = crate::advice_loop::claim(&scope) else {
                         continue;
@@ -966,16 +1029,24 @@ pub async fn serve_with(
     // scope's visibility reads (minutes to read cold where it holds thousands of files), the directory, and
     // the served scopes' tables and indexes. A reader arriving meanwhile waits for the same loads, not for
     // loads of its own. `/ready` answers 503 until it is done, so a rolling deploy keeps sending callers to
-    // the server before this one meanwhile. Bounded (`MEMSTORE_READY_TIMEOUT_SECS`): past it the server says
-    // it is ready anyway and the warm-up goes on, since a scope that won't warm (an index being rebuilt, an
-    // org with a broken table) must not keep a deploy, or a lone server's restart, from serving at all.
+    // the server before this one meanwhile. What a sign-in needs must have loaded, however long it takes: the
+    // directory (who is disabled, read and synced) and the served scope; a failure there is retried and keeps
+    // the server unready. The rest (every other scope's tables and indexes) is bounded by
+    // `MEMSTORE_READY_TIMEOUT_SECS`, which counts only slowness: past it the server says it is ready anyway
+    // (once the first part has loaded) and the warm-up goes on, since a scope that won't warm (an index being
+    // rebuilt, an org with a broken table) must not keep a deploy, or a lone server's restart, from serving.
     {
         let st = state.clone();
         tokio::spawn(async move {
             let started = Instant::now();
             let bound = ready_timeout();
-            let warming = tokio::spawn(warm_up(st.clone()));
-            match tokio::time::timeout(bound, warming).await {
+            let (needed_tx, needed) = tokio::sync::oneshot::channel();
+            let warming = tokio::spawn(warm_up(st.clone(), needed_tx));
+            // What a sign-in needs, unbounded: a server that can't read who is disabled isn't ready.
+            if needed.await.is_err() {
+                return; // warm-up stopped (the server is stopping)
+            }
+            match tokio::time::timeout(bound.saturating_sub(started.elapsed()), warming).await {
                 Ok(_) => eprintln!("ready: warmed up in {} ms", started.elapsed().as_millis()),
                 Err(_) => eprintln!(
                     "ready WITHOUT a full warm-up: still warming after {}s (MEMSTORE_READY_TIMEOUT_SECS); \
@@ -1056,12 +1127,55 @@ pub async fn serve_with(
             None => shutdown_signal().await,
         }
     };
+    let serving = listen(state.clone(), &bind, port, false, public);
+    tokio::pin!(serving);
     tokio::select! {
-        r = listen(state.clone(), &bind, port, false, public) => r?,
+        r = &mut serving => {
+            // The port stopped: no one is served here, so the next server takes the writing over.
+            let _ = tokio::time::timeout(Duration::from_secs(5), state.writer.release()).await;
+            return r;
+        }
         _ = stop => eprintln!("shutting down"),
     }
-    // The next server takes the background writing over now, not once the lease lapses.
-    let _ = tokio::time::timeout(Duration::from_secs(5), state.writer.release()).await;
+    // Out of rotation first (`/ready` answers 503), while still answering: until the load balancer has
+    // seen it, callers are still sent here, and a closed port would refuse them. Meanwhile the background
+    // work stops (no commit of it lands after this: the lease is stopped, so its fenced store refuses them),
+    // what was already being committed lands, and the lease goes to the next server at once.
+    state
+        .stopping
+        .store(true, std::sync::atomic::Ordering::Release);
+    let drain = shutdown_drain();
+    let handover = async {
+        state.writer.stop();
+        // Held before the work stops (dropping its stores): their group commits are what may be in flight.
+        let writing: Vec<Arc<Store>> = state
+            .writing
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for task in state.background.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        let settled = futures::future::join_all(writing.iter().map(|s| s.commits_settled()));
+        if tokio::time::timeout(Duration::from_secs(10), settled)
+            .await
+            .is_err()
+        {
+            eprintln!("shutting down: a commit still in flight after 10s");
+        }
+        // The next server takes the background writing over now, not once the lease lapses.
+        let _ = tokio::time::timeout(Duration::from_secs(5), state.writer.release()).await;
+    };
+    eprintln!(
+        "shutting down: still answering for {}s (MEMSTORE_SHUTDOWN_DRAIN_SECS) while out of rotation",
+        drain.as_secs()
+    );
+    tokio::select! {
+        r = &mut serving => r?,
+        _ = async { tokio::join!(handover, tokio::time::sleep(drain)) } => {}
+    }
     let store = state.store.read().unwrap().clone();
     // Bounded: a catalog that doesn't answer doesn't keep the process from stopping.
     match tokio::time::timeout(Duration::from_secs(10), state.audit.flush(&store)).await {
@@ -1070,6 +1184,18 @@ pub async fn serve_with(
         Err(_) => eprintln!("audit: buffered events lost at shutdown: the catalog took over 10s"),
     }
     Ok(())
+}
+
+/// How long a stopping server goes on answering while out of rotation (`/ready` 503):
+/// `MEMSTORE_SHUTDOWN_DRAIN_SECS`, default 5 (endpoint removal reaches kube-proxy and ingresses in a
+/// few seconds). A pod spec's `preStop` sleep gives the same, before SIGTERM.
+fn shutdown_drain() -> Duration {
+    Duration::from_secs(
+        std::env::var("MEMSTORE_SHUTDOWN_DRAIN_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5),
+    )
 }
 
 /// SIGTERM (how Cloud Run and Kubernetes stop a container) or Ctrl-C.
@@ -2721,15 +2847,69 @@ fn writer_lease() -> Arc<writer::Lease> {
     writer::Lease::kept()
 }
 
-/// Load what the first reads after a start would otherwise load in a caller's request: the directory (and
-/// with it who is disabled), the served scope with the ledger every scope's visibility reads, then every
-/// scope the directory holds memory in, a few at a time. A scope that fails to warm is logged and left to
-/// the reads, as before.
-async fn warm_up(st: Arc<State>) {
+/// What a sign-in needs, loaded: the directory, read and synced (who is disabled; this server's disabled-users
+/// file's users the directory has no word about are put in it first, so every server refuses them), and the
+/// served scope pinned with the ledger every scope's visibility reads. An error: not yet.
+async fn warm_needed(st: &State) -> Result<()> {
     let store = st.store.read().unwrap().clone();
-    if let Err(e) = sync_closures(&st).await {
-        eprintln!("warm-up: {e:#}");
+    if !st.fixed() {
+        let f = store
+            .directory()
+            .await
+            .context("the directory can't be read")?;
+        let undecided = st.closures.undecided_in_file(&f.dir);
+        if !undecided.is_empty() {
+            let events: Vec<Event> = undecided
+                .iter()
+                .map(|u| {
+                    let mut e = Event::new("memstore", "user.disable", "").user(u);
+                    e.version = crate::people::directory::USERS_VERSION;
+                    e
+                })
+                .collect();
+            store
+                .append_directory(&events)
+                .await
+                .context("put the disabled-users file's users in the directory")?;
+            eprintln!(
+                "disabled users: {} from MEMSTORE_DISABLED_FILE put in the directory, for every server",
+                events.len()
+            );
+        }
+        sync_closures(st).await?;
     }
+    store
+        .pin(&st.scope, crate::MAIN)
+        .await
+        .with_context(|| format!("load {}", st.scope))?;
+    Ok(())
+}
+
+/// Load what the first reads after a start would otherwise load in a caller's request: what a sign-in needs
+/// ([`warm_needed`], tried until it loads; `needed` hears when it has), then the served scope's indexes and
+/// every scope the directory holds memory in, a few at a time. A scope that fails to warm is logged and left
+/// to the reads, as before.
+async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match warm_needed(&st).await {
+            Ok(()) => break,
+            Err(e) => {
+                // Catalog and storage errors may name a signed URL: its query string stays out of the log.
+                let e = writer::redacted(&e);
+                eprintln!(
+                    "warm-up: not ready, trying again in {}s: {e}",
+                    wait.as_secs()
+                );
+                *st.warm_error.lock().unwrap() = Some(e);
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+    *st.warm_error.lock().unwrap() = None;
+    let _ = needed.send(());
+    let store = st.store.read().unwrap().clone();
     let t = Instant::now();
     match search::warm(&store, &st.scope).await {
         Ok(()) => eprintln!("warmed {} in {} ms", st.scope, t.elapsed().as_millis()),
@@ -2965,23 +3145,42 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
 /// `/closure` (public port, an admin API key): the customer's systems push a membership change (a
 /// Slack join or leave, a team move). It lands on that caller's next request: no token re-minting, no
 /// re-indexing. Body: `{"user": "...", "add": [...], "remove": [...]}`; both lists empty clears it.
-/// `/team` (admin API key): the pilot team csv, replacing the one loaded. Body: the csv text. Every
-/// person's closure follows on their next request. Answers `{"people": n}`; a csv that doesn't parse
-/// changes nothing and says why.
-async fn set_team(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
+/// `POST /team` (admin API key): the pilot team csv, replacing the one pushed before. Body: the csv text. Kept
+/// in the directory (`team.csv`), so every server on the catalog takes it; every person's closure follows on
+/// their next request. Where a server has its own csv too (`MEMSTORE_TEAM_CSV`), only the people both list hold
+/// team groups, the pushed csv's (`auth::acl::team_of`): taking a leaver out of either is enough. Answers
+/// `{"people": n}`; a csv that doesn't parse changes nothing and says why. `DELETE /team` clears the pushed
+/// csv (each server goes back to its own, if any).
+async fn set_team(state: &State, token: Option<&str>, body: &[u8], clear: bool) -> Result<Value> {
     let actor = require_admin(state, token).await?;
-    let text = std::str::from_utf8(body).map_err(|_| BadRequest("the csv must be utf-8".into()))?;
-    let team = team::Team::parse(text).map_err(|e| BadRequest(format!("{e:#}")))?;
-    let n = team.people().len();
-    // In the directory first, for every server.
-    let mut e = Event::new(&actor, "team.csv", "").detail(text);
+    let (e, n) = if clear {
+        (Event::new(&actor, "team.csv", ""), 0)
+    } else {
+        let text =
+            std::str::from_utf8(body).map_err(|_| BadRequest("the csv must be utf-8".into()))?;
+        let team = team::Team::parse(text).map_err(|e| BadRequest(format!("{e:#}")))?;
+        (
+            Event::new(&actor, "team.csv", "").detail(text),
+            team.people().len(),
+        )
+    };
+    let mut e = e;
     e.version = crate::people::directory::USERS_VERSION;
+    // In the directory first, for every server; in force here once this server has read it back.
     let store = state.store.read().unwrap().clone();
     store.append_directory(&[e]).await?;
-    state
-        .closures
-        .set_team(team.closures().into_iter().collect());
-    Ok(json!({"people": n}))
+    sync_closures(state).await?;
+    let mut v = if clear {
+        json!({"cleared": true})
+    } else {
+        json!({"people": n})
+    };
+    if state.team_file {
+        v["note"] = json!(
+            "this server has its own team csv (MEMSTORE_TEAM_CSV) too: only people both csvs list hold team groups"
+        );
+    }
+    Ok(v)
 }
 
 async fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<Value> {
@@ -3033,10 +3232,7 @@ async fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<
         events.push(e);
     }
     if edits {
-        let edit = crate::people::directory::ClosureEdit {
-            add: add.clone(),
-            remove: remove.clone(),
-        };
+        let edit = crate::people::directory::ClosureEdit { add, remove };
         let mut e = Event::new(&admin, "closure.set", "")
             .user(user)
             .detail(&serde_json::to_string(&edit)?);
@@ -3046,17 +3242,20 @@ async fn set_closure(state: &State, token: Option<&str>, body: &[u8]) -> Result<
     let store = state.store.read().unwrap().clone();
     store.append_directory(&events).await?;
     if let Some(disabled) = disabled {
+        // This server's own file too, if it keeps one.
         state.closures.set_disabled(user, disabled)?;
     }
-    if edits {
-        state.closures.set(user, add, remove);
-    }
+    // In force here once this server has read the directory back (as every other server does): the
+    // directory, not this server's memory, is what decides.
+    sync_closures(state).await?;
     Ok(json!({"ok": true}))
 }
 
 /// Take the deployment-wide access state (disabled users, closure edits, the team csv) from the directory as
 /// of now (at most `MEMSTORE_MAX_STALENESS_MS` behind other servers): before any sign-in decision, so a user
-/// disabled through another server is refused here too. Fails closed: an unreadable directory signs no one in.
+/// disabled through another server is refused here too. Fails closed: an unreadable directory signs no one in,
+/// and nor does one this engine stops folding short of, at a change of a newer version (a newer engine wrote
+/// it; it may disable someone, and this engine can't tell).
 async fn sync_closures(state: &State) -> Result<()> {
     if state.fixed() {
         return Ok(());
@@ -3066,7 +3265,13 @@ async fn sync_closures(state: &State) -> Result<()> {
         .directory()
         .await
         .context("the directory (who is disabled) can't be read")?;
-    state.closures.sync(&f.digest, &f.dir)
+    if let Some((version, _)) = f.blocked {
+        anyhow::bail!(
+            "the directory holds a change of version {version}, newer than this engine reads ({}): no one is signed in until a newer engine serves",
+            crate::people::directory::EVENT_VERSION
+        );
+    }
+    state.closures.sync(f.events, &f.digest, &f.dir)
 }
 
 async fn refresh(state: &State) -> Result<()> {
@@ -3139,10 +3344,16 @@ async fn refresh(state: &State) -> Result<()> {
         scopes.extend(state.served.lock().unwrap().iter().cloned());
         scopes.dedup();
         let (index_ok, metrics) = (state.index_ok.clone(), state.metrics.clone());
-        tokio::spawn(async move {
+        let store = state.writing_store();
+        let lease = state.writer.clone();
+        state.background(async move {
             let started = std::time::Instant::now();
             let mut all = true;
             for scope in scopes {
+                if !lease.holds() {
+                    all = false;
+                    break;
+                }
                 let r = async {
                     search::update(&store, &scope).await?;
                     crate::search::passages::update(&store, &scope).await
@@ -3190,17 +3401,27 @@ async fn handle(
     // as soon as the port is bound.)
     if !internal && path == "/ready" {
         let ready = state.ready.load(std::sync::atomic::Ordering::Acquire);
-        return Ok(if ready {
-            reply(
-                StatusCode::OK,
-                json!({"ready": true, "writer": state.writer.holds()}),
-            )
+        let stopping = state.stopping.load(std::sync::atomic::Ordering::Acquire);
+        let unplaceable = state.writer.unplaceable();
+        let mut v = state.writer.status();
+        v["ready"] = json!(ready && !stopping && unplaceable.is_none());
+        if stopping {
+            v["stopping"] = json!(true);
+        } else if !ready {
+            v["warming_secs"] = json!(state.started.elapsed().as_secs());
+            // The details are in the log: this probe answers without credentials.
+            if state.warm_error.lock().unwrap().is_some() {
+                v["error"] = json!(
+                    "the directory or the served scope failed to load: retrying (the log says why)"
+                );
+            }
+        }
+        let code = if v["ready"] == true {
+            StatusCode::OK
         } else {
-            reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"ready": false, "warming_secs": state.started.elapsed().as_secs()}),
-            )
-        });
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return Ok(reply(code, v));
     }
     let req_query = req.uri().query().unwrap_or_default().to_string();
     let base = public_url(&req);
@@ -3404,6 +3625,7 @@ async fn handle(
     let doctor = !internal && path == "/doctor";
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
+    let team_clear = team_csv && req.method() == hyper::Method::DELETE;
     let installations = !internal && path == "/installations";
     let ingest = !internal && path == "/ingest";
     let remember_route = !internal && path == "/remember";
@@ -3665,7 +3887,7 @@ async fn handle(
     }
     if team_csv {
         return Ok(
-            match set_team(&state, caller_token.as_deref(), &body).await {
+            match set_team(&state, caller_token.as_deref(), &body, team_clear).await {
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => match e.downcast_ref::<BadRequest>() {
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
@@ -5686,12 +5908,22 @@ async fn directory_change(
         let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
             return Err(Refused("this server has no model to learn advice with".into()).into());
         };
+        // Learning writes advice, which only the writer lease's holder does: two servers learning at once would
+        // each pay for it and commit it twice.
+        if !state.writer.holds() {
+            return Err(Refused(
+                "this server isn't the one doing the background writing on this catalog (another holds the writer lease, or it is starting or stopping): try again"
+                    .into(),
+            )
+            .into());
+        }
         // One learn at a time in a scope: the server's own timer (`crate::advice_loop`) may be learning there.
         let Some(claim) = crate::advice_loop::claim(&scope) else {
             return Ok(json!({"org": org, "team": req["team"], "learning": true, "already": true}));
         };
         let s = scope.clone();
-        tokio::spawn(async move {
+        let store = state.writing_store();
+        state.background(async move {
             let _claim = claim;
             match crate::advice::learn(&store, &s, &cx, &acl, min_wrong).await {
                 Ok(done) => eprintln!("advice {s:?}: {}", json!(done)),
