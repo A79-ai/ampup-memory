@@ -39,7 +39,7 @@ This plugin connects Claude Code to memstore. Each session starts with what the 
   the repo into your own memory, which only you read. A file is sent again only when it changed. The server turns
   them into facts even where nothing else is extracted, so the team's first sessions already recall something.
 - **Commands.** `/memstore:outcome good|bad [why]` rates the session, `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:brief <name> [refresh]` says where something stands from its summary, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` (`memstore doctor` in a terminal) says whether the memory works here: where it is and whether it's up, who you're calling as and until when, the org, what the memory runs there (extraction, advice learning and its evidence bar), and how the last hook went, with any warning it had.
-- **Tools.** The memstore MCP server's tools are available to Claude: by default `start_session`, `get_advice`, `end_session`, `search_memory`, `get_episode` and `remember_memory`, plus `get_brief` and `list_briefs` where the schema summarises its subjects, and the rest with `MEMSTORE_MCP_TOOLS=all` on the server.
+- **Tools.** The memstore MCP server's tools are available to Claude: by default `start_session`, `get_advice`, `end_session`, `search_memory`, `get_episode`, `remember_memory` and `forget_memory`, plus `get_brief` and `list_briefs` where the schema summarises its subjects, and the rest with `MEMSTORE_MCP_TOOLS=all` on the server.
 
 Words that look like secrets are redacted from everything the hooks send: notes, session traces, prompts and outcomes. That covers known key prefixes, JWTs, long random-looking strings, and the value of `password=`, `token:` and the like, including inside JSON and YAML.
 
@@ -113,7 +113,7 @@ kept nothing in any run.
 
 ## Notes
 
-- **Who can read what.** A session's trace is readable by the person whose session it was alone, never by teammates. Advice learning reads every rewarded session and run in the scope, and only an org's admins start it or turn it on. A remembered session note is readable by everyone who reads the scope, as with `remember_memory`. On `serve --local` that is just you.
+- **Who can read what.** A session's trace is readable by the person whose session it was alone, never by teammates. Advice learning reads every rewarded session and run in the scope, and only an org's admins start it or turn it on. A remembered session note is yours alone too: it holds what you said, which reaches teammates only once at least three people have said the same (the server's keep and share, in the root README). On `serve --local` that is just you.
 - **A session is a person's.** With token auth, sessions are kept under your own token. A service key can't keep sessions, so with one the server refuses them and the hook says so on stderr. The session is still remembered if the key may write.
 - **Finding the session to rate.** `/memstore:outcome` gets the session id from Claude Code. Run by hand in a terminal (`memstore hook outcome good "why"`), it rates the session the hooks opened last. The hooks keep each session's memstore id in an owner-only directory under your temp directory.
 - **The transcript format can change.** The session's trace and its note come from Claude Code's transcript file, whose format is internal and can change between releases. Lines the hook can't read are skipped, so a change loses detail rather than breaking the session.

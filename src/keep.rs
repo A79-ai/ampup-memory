@@ -197,8 +197,9 @@ const SHARE_NOTE_CHARS: usize = 400;
 /// read again by a model.
 static SHARE_SEEN: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 
-/// Share with everyone in `scope` what at least [`SHARED_AT`] people each said the same of in their own memory: a
-/// note for them alone (`acl` exactly their own `user:` entry, a session's trace aside). One model call groups
+/// Share with everyone in `scope` what at least [`SHARED_AT`] people each said the same of in their own memory:
+/// what the server kept from what they said, for them alone (`source` `keep`, `acl` exactly their own `user:`
+/// entry). One model call groups
 /// the newest notes, which it reads with each author as a number; a group counts only if the notes it names
 /// have [`SHARED_AT`] distinct authors, counted here. Each is written once, as one sentence that names no one,
 /// readable by everyone in the scope. Answers how many were shared.
@@ -224,7 +225,9 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
             .strip_prefix(&prefix)
             .and_then(|r| r.strip_prefix(author))
             .and_then(|r| r.strip_prefix(':'));
-        if own.is_some_and(|s| !s.starts_with("run:")) {
+        // What the server kept: one typed sentence each. Not an agent's notes or a session's, which can hold
+        // anything at any length.
+        if own == Some("keep") {
             notes.push((e.id.clone(), author.to_string()));
         }
     }
@@ -386,6 +389,172 @@ fn stems(text: &str) -> HashSet<String> {
         .collect()
 }
 
+/// How many of each a session is handed: the newest.
+const HANDED: usize = 20;
+/// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
+const HANDED_CHARS: usize = 600;
+
+/// What `who` asked to be remembered and what their team shares, newest first, to hand them at a session's start:
+/// their own notes (by them, readable by them alone, or on a server with one caller by everyone), sessions' notes
+/// and traces aside, and what [`share`] shared. Read from the episode rows the store keeps in memory, then the
+/// bodies of the newest [`HANDED`] of each.
+pub async fn for_session(
+    session: &crate::Session,
+    store: &crate::Store,
+    who: &crate::Principal,
+    one_caller: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let prefix = format!("{}:", crate::REMEMBER_SOURCE);
+    let own = format!("{prefix}{}:", who.user());
+    let shared_source = format!("{prefix}{SHARER}:shared");
+    let alone = [format!("user:{}", who.user())];
+    let vis = session.vis();
+    let snap = store
+        .rows(&session.scope().namespace(), crate::EPISODES)
+        .await?;
+    let (mut mine, mut team): (HashMap<String, i64>, HashMap<String, i64>) = Default::default();
+    for b in snap.rows.iter() {
+        let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
+        let (commits, at) = (
+            crate::strings(b, "commit_id"),
+            crate::timestamps(b, "occurred_at"),
+        );
+        for i in 0..ids.len() {
+            let (id, source) = (&ids[i], &sources[i]);
+            // What the share pass wrote: under its own author, which no caller is ([`SHARER`]), for everyone.
+            let to = if *source == shared_source {
+                if vis.acls.get(id).map(Vec::as_slice) != Some(&["*".to_string()][..]) {
+                    continue;
+                }
+                &mut team
+            } else if source
+                .strip_prefix(&own)
+                .is_some_and(|s| !s.starts_with("run:") && !session_note(s))
+            {
+                // Theirs alone.
+                let acl = vis.acls.get(id).map(Vec::as_slice).unwrap_or_default();
+                if acl != alone.as_slice() && !(one_caller && acl == ["*"]) {
+                    continue;
+                }
+                &mut mine
+            } else {
+                continue;
+            };
+            if vis.committed.contains(&commits[i]) && vis.can_see_episode(id, who) {
+                to.insert(id.clone(), at[i].unwrap_or_default());
+            }
+        }
+    }
+    let newest = |m: HashMap<String, i64>| {
+        let mut v: Vec<(String, i64)> = m.into_iter().collect();
+        v.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        v.into_iter()
+            .take(HANDED)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    let (mine, team) = (newest(mine), newest(team));
+    let bodies = store
+        .episode_bodies(session.scope(), mine.iter().chain(&team).cloned().collect())
+        .await?;
+    let texts = |ids: &[String]| {
+        ids.iter()
+            .filter_map(|id| bodies.get(id))
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .filter(|t| !t.is_empty() && t.chars().count() <= HANDED_CHARS)
+            .collect::<Vec<_>>()
+    };
+    Ok((texts(&mine), texts(&team)))
+}
+
+/// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace aside) that hold
+/// every word of `matching`, newest first, at most 10: each episode id with the start of its text. What
+/// `forget_memory` answers when given words rather than an id, so the user can say which to forget.
+pub async fn own_matching(
+    session: &crate::Session,
+    store: &crate::Store,
+    who: &crate::Principal,
+    matching: &str,
+) -> Result<Vec<(String, String)>> {
+    let own = format!("{}:{}:", crate::REMEMBER_SOURCE, who.user());
+    let vis = session.vis();
+    let snap = store
+        .rows(&session.scope().namespace(), crate::EPISODES)
+        .await?;
+    let mut found: HashMap<String, i64> = HashMap::new();
+    for b in snap.rows.iter() {
+        let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
+        let (commits, at) = (
+            crate::strings(b, "commit_id"),
+            crate::timestamps(b, "occurred_at"),
+        );
+        for i in 0..ids.len() {
+            let theirs = sources[i]
+                .strip_prefix(&own)
+                .is_some_and(|s| !s.starts_with("run:"));
+            if theirs && vis.committed.contains(&commits[i]) && vis.can_see_episode(&ids[i], who) {
+                found.insert(ids[i].clone(), at[i].unwrap_or_default());
+            }
+        }
+    }
+    let mut ids: Vec<(String, i64)> = found.into_iter().collect();
+    ids.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    let words: Vec<String> = matching.split_whitespace().map(str::to_lowercase).collect();
+    let mut out = vec![];
+    // Newest first, a page of bodies at a time, until ten match.
+    for page in ids.chunks(64) {
+        let bodies = store
+            .episode_bodies(
+                session.scope(),
+                page.iter().map(|(id, _)| id.clone()).collect(),
+            )
+            .await?;
+        for (id, _) in page {
+            let Some(text) = bodies
+                .get(id)
+                .map(|b| String::from_utf8_lossy(b).to_string())
+            else {
+                continue;
+            };
+            let lower = text.to_lowercase();
+            if words.iter().all(|w| lower.contains(w.as_str())) {
+                let start: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                out.push((id.clone(), start.chars().take(200).collect()));
+                if out.len() == 10 {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a note's own source (what follows its author) is a coding agent's session note, which the hooks file
+/// as `<harness>:<repo>:<session id>`, a UUID.
+fn session_note(source: &str) -> bool {
+    let last = source.rsplit(':').next().unwrap_or_default();
+    last.len() == 36 && last.chars().filter(|c| *c == '-').count() == 4
+}
+
+/// `out` (`start_session`'s answer) with what the user and their team asked to be remembered.
+pub fn with_remembered(out: String, (mine, team): (Vec<String>, Vec<String>)) -> String {
+    if mine.is_empty() && team.is_empty() {
+        return out;
+    }
+    match serde_json::from_str::<Value>(&out) {
+        Ok(Value::Object(mut o)) => {
+            if !mine.is_empty() {
+                o.insert("remembered_for_you".into(), serde_json::json!(mine));
+            }
+            if !team.is_empty() {
+                o.insert("team_shared".into(), serde_json::json!(team));
+            }
+            Value::Object(o).to_string()
+        }
+        _ => out,
+    }
+}
+
 /// The groups a share reply names: each sentence, with the note numbers that say it.
 fn groups(reply: &str) -> Vec<(String, Vec<usize>)> {
     let Some(v) = reply
@@ -408,32 +577,4 @@ fn groups(reply: &str) -> Vec<(String, Vec<usize>)> {
         })
         .take(10)
         .collect()
-}
-
-/// `out` (a session tool's answer) with what the server kept: a `remembered` field where it is a JSON object,
-/// else a closing paragraph. The agent reads that it was remembered, so it doesn't remember it again.
-pub fn with_kept(out: String, kept: &[(Kept, String)]) -> String {
-    if kept.is_empty() {
-        return out;
-    }
-    let lines: Vec<String> = kept
-        .iter()
-        .map(|(k, readers)| format!("{} (visible to {readers})", k.text))
-        .collect();
-    match serde_json::from_str::<Value>(&out) {
-        Ok(Value::Object(mut o)) => {
-            o.insert("remembered".into(), serde_json::json!(lines));
-            o.insert(
-                "remembered_note".into(),
-                serde_json::json!(
-                    "memstore kept these from what the user said; don't remember them again"
-                ),
-            );
-            Value::Object(o).to_string()
-        }
-        _ => format!(
-            "{out}\n\nmemstore kept from what the user said (don't remember these again):\n- {}",
-            lines.join("\n- ")
-        ),
-    }
 }

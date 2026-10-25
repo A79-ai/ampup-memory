@@ -1637,7 +1637,8 @@ async fn remember_session(
     client
         .post(
             "/remember",
-            &json!({"source": format!("{}:{repo}:{session}", harness.name()), "body": body}),
+            // The caller's alone: it holds what they said, which reaches the team only as memstore shares it.
+            &json!({"source": format!("{}:{repo}:{session}", harness.name()), "body": body, "mine": true}),
         )
         .await?;
     if let Some(m) = marker {
