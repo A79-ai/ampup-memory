@@ -66,11 +66,19 @@ enum Replaced {
 
 /// What a rewrite's commit replaced, written next to the table's metadata before the commit and named by
 /// [`SWEEP_PROP`]: the snapshots to expire and their manifest lists (the catalog may prune old metadata files).
+///
+/// The manifests and data files it replaced are listed too, not only found through the manifest lists: a trim of
+/// the table's history ([`crate::expire_history`], on any later commit) may expire the replaced snapshots and delete
+/// their manifest lists before a sweep stopped by a kill runs again.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SweepFile {
     format: u8,
     snapshots: Vec<i64>,
     lists: Vec<String>,
+    #[serde(default)]
+    manifests: Vec<String>,
+    #[serde(default)]
+    data: Vec<String>,
 }
 
 /// Where the rewrite pass `id` of `table` writes its data files.
@@ -484,6 +492,11 @@ impl Store {
             "read {files_before} data files, {snapshots_before} snapshots"
         ));
         let (rows, removed) = filter_files(files.values(), keep)?;
+        // The files read (a key is a data file's path, then its delete files', `|`-separated).
+        let read_data: Vec<String> = files
+            .keys()
+            .flat_map(|k| k.split('|').map(str::to_string))
+            .collect();
         drop(files);
         if removed == 0 && !compact {
             return Ok(None);
@@ -531,6 +544,12 @@ impl Store {
             "wrote {kept} in {} files; committing",
             written.len()
         ));
+        if !self.props_of(ident).await?.contains_key(&pending) {
+            anyhow::bail!(
+                "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its files may be \
+                 gone: nothing was committed"
+            );
+        }
         let mut now = table;
         // Whether a try's answer was lost (it may land later): then this pass's files are never deleted here.
         let mut unsure = false;
@@ -540,8 +559,19 @@ impl Store {
         for attempt in 0u32.. {
             // Another rewrite committed and isn't swept yet: its sweep first (its mark names what it replaced).
             if now.metadata().properties().contains_key(SWEEP_PROP) {
-                self.sweep_rewrite(ident).await?;
-                now = self.load_fresh(ident).await?;
+                self.sweep_rewrite_but(ident, Some(&rewrite_id)).await?;
+            }
+            // Refreshed before each try (a pass not refreshed for an hour is taken for one that died), and checked:
+            // if a sweep took it for dead, its files may be gone, so nothing is committed.
+            let at = chrono::Utc::now().timestamp_millis().to_string();
+            self.update_props(ident, &[(pending.clone(), at.clone())], &[])
+                .await?;
+            now = self.load_fresh(ident).await?;
+            if now.metadata().properties().get(&pending) != Some(&at) {
+                return Err(anyhow::anyhow!(
+                    "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its files may \
+                     be gone: nothing was committed"
+                ));
             }
             let current = now
                 .metadata()
@@ -592,6 +622,17 @@ impl Store {
                 late.len() as u64,
                 late.iter().map(|f| f.file_size_in_bytes()).sum::<u64>(),
             );
+            let replaced = (
+                read.iter()
+                    .chain(carried.iter().map(|m| &m.manifest_path))
+                    .cloned()
+                    .collect::<Vec<String>>(),
+                read_data
+                    .iter()
+                    .cloned()
+                    .chain(late.iter().map(|f| f.file_path().to_string()))
+                    .collect::<Vec<String>>(),
+            );
             let outcome = self
                 .replace_files(
                     &now,
@@ -601,6 +642,7 @@ impl Store {
                     removed,
                     &rewrite_id,
                     attempt,
+                    replaced,
                 )
                 .await;
             let fresh = match outcome {
@@ -718,6 +760,7 @@ impl Store {
         removed: usize,
         rewrite_id: &str,
         attempt: u32,
+        (manifests, data): (Vec<String>, Vec<String>),
     ) -> Result<Replaced> {
         let io = table.file_io();
         let loc = table
@@ -742,6 +785,8 @@ impl Store {
                 .snapshots()
                 .map(|s| s.manifest_list().to_string())
                 .collect(),
+            manifests,
+            data,
         };
         io.new_output(&sweep)?
             .write(serde_json::to_vec(&replaced)?.into())
@@ -807,6 +852,15 @@ impl Store {
             .delete(format!("{loc}/metadata/{commit_uuid}-m0.avro"))
             .await;
         Ok(Replaced::Refused(now))
+    }
+
+    async fn props_of(&self, ident: &TableIdent) -> Result<HashMap<String, String>> {
+        Ok(self
+            .load_fresh(ident)
+            .await?
+            .metadata()
+            .properties()
+            .clone())
     }
 
     /// Set and remove properties of `ident` (a commit with no requirement on the snapshot), retried on conflicts.
@@ -885,6 +939,11 @@ impl Store {
     /// clear the mark. And delete the files of every pass that never landed, named on the table for longer than
     /// [`PENDING_STALE_MS`] (a pass still running is younger). Returns how many files were deleted.
     pub(crate) async fn sweep_rewrite(&self, ident: &TableIdent) -> Result<usize> {
+        self.sweep_rewrite_but(ident, None).await
+    }
+
+    /// [`Store::sweep_rewrite`], leaving the pass `own` (the caller's, still running) alone.
+    async fn sweep_rewrite_but(&self, ident: &TableIdent, own: Option<&str>) -> Result<usize> {
         let table = self.load_fresh(ident).await?;
         let io = table.file_io().clone();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -893,19 +952,23 @@ impl Store {
             .properties()
             .iter()
             .filter(|(k, v)| {
+                // A value that doesn't parse is never taken for stale: only a pass's files are at stake.
                 k.starts_with(PENDING_PREFIX)
+                    && Some(&k[PENDING_PREFIX.len()..]) != own
                     && v.parse::<i64>()
-                        .map_or(true, |at| now_ms - at > PENDING_STALE_MS)
+                        .is_ok_and(|at| now_ms - at > PENDING_STALE_MS)
             })
             .map(|(k, _)| k.clone())
             .collect();
+        // The name goes first, then the files: a pass checks its name before each commit try, so one that was only
+        // slow (not refreshed for an hour) stops instead of committing files deleted under it.
+        self.update_props(ident, &[], &stale).await?;
         for k in &stale {
             let id = &k[PENDING_PREFIX.len()..];
             io.delete_prefix(format!("{}/", rewrite_dir(&table, id)))
                 .await
                 .with_context(|| format!("delete the files of the rewrite {id} of {ident}"))?;
         }
-        self.update_props(ident, &[], &stale).await?;
         let Some(sweep) = table.metadata().properties().get(SWEEP_PROP).cloned() else {
             return Ok(0);
         };
@@ -914,8 +977,28 @@ impl Store {
             .read()
             .await
             .with_context(|| format!("read {sweep}, what a rewrite of {ident} replaced"))?;
-        let old: SweepFile = serde_json::from_slice(&bytes)
-            .with_context(|| format!("read {sweep}, what a rewrite of {ident} replaced"))?;
+        let old: SweepFile = match serde_json::from_slice(&bytes) {
+            Ok(f) => f,
+            // A mark of the first version of this: the table metadata the rewrite replaced.
+            Err(_) => {
+                let m = iceberg::spec::TableMetadata::read_from(&io, &sweep)
+                    .await
+                    .with_context(|| format!("read {sweep}, what a rewrite of {ident} replaced"))?;
+                SweepFile {
+                    format: match m.format_version() {
+                        iceberg::spec::FormatVersion::V1 => 1,
+                        _ => 2,
+                    },
+                    snapshots: m.snapshots().map(|s| s.snapshot_id()).collect(),
+                    lists: m
+                        .snapshots()
+                        .map(|s| s.manifest_list().to_string())
+                        .collect(),
+                    manifests: vec![],
+                    data: vec![],
+                }
+            }
+        };
         let replaced: HashSet<i64> = old.snapshots.iter().copied().collect();
         for attempt in 0u32.. {
             let table = self.load_fresh(ident).await?;
@@ -959,7 +1042,9 @@ impl Store {
             1 => iceberg::spec::FormatVersion::V1,
             _ => iceberg::spec::FormatVersion::V2,
         };
-        let gone = referenced(&io, old.lists, old_fv, true).await?;
+        let mut gone = referenced(&io, old.lists, old_fv, true).await?;
+        gone.manifests.extend(old.manifests);
+        gone.data.extend(old.data);
         let mut n = 0;
         for (was, is) in [
             (&gone.data, &live.data),
