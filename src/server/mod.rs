@@ -6864,7 +6864,7 @@ async fn mcp(
             if writes == Writes::Scope {
                 instructions = format!(
                     "{}\n\n{instructions}",
-                    lifecycle_instructions(offers_advice(&listed), &own_entry(who))
+                    lifecycle_instructions(offers_advice(&listed))
                 );
             }
             // What this org told `memstore org init` it wants from memory.
@@ -6901,7 +6901,7 @@ async fn mcp(
                 tools
                     .as_array_mut()
                     .unwrap()
-                    .push(remember_tool(writes, scope, &own_entry(who)));
+                    .push(remember_tool(writes, scope));
             }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, and those learned
             // from runs (`crate::advice`: a note is `advice/<category>/<situation>`).
@@ -6970,6 +6970,9 @@ async fn mcp(
             tools.retain(|t| listed.offers(t["name"].as_str().unwrap_or_default()));
             if listed == Listed::Default {
                 tools.sort_by_key(|t| DEFAULT_TOOLS.iter().position(|n| t["name"] == *n));
+                for t in tools.iter_mut().filter(|t| t["name"] == "search_memory") {
+                    *t = lean_search();
+                }
             }
             ok(json!({"tools": tools}))
         }
@@ -7200,17 +7203,21 @@ async fn mcp(
                 ))
                 .into()),
                 "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
-                "remember_memory" if writes == Writes::Scope => {
-                    // What the server just kept from what the user said isn't written again.
-                    let key = format!("{}\u{0}{scope}", who.user());
-                    let body = args["body"].as_str().unwrap_or_default();
-                    match crate::keep::written(&key, false, body) {
-                        Some(kept) => Ok(format!("already {kept}: memstore kept it from what the user said")),
-                        None => remember_here(state, &store, scope, who, args).await.inspect(|answer| {
-                            crate::keep::wrote(&key, false, body, answer);
-                        }),
+                "remember_memory" if writes == Writes::Scope => match remember_for(state, who, args) {
+                    Err(e) => Err(e),
+                    Ok(args) => {
+                        // What the server just kept for the user, from what they said, isn't written for them again.
+                        let key = format!("{}\u{0}{scope}", who.user());
+                        let body = args["body"].as_str().unwrap_or_default();
+                        let mine = args["mine"].as_bool() == Some(true);
+                        match crate::keep::written(&key, false, body).filter(|_| mine) {
+                            Some(kept) => Ok(format!("already {kept}: memstore kept it from what the user said")),
+                            None => remember_here(state, &store, scope, who, &args).await.inspect(|answer| {
+                                crate::keep::wrote(&key, false, body, answer);
+                            }),
+                        }
                     }
-                }
+                },
                 "forget_memory" if !may_write => Err(ToolError(format!(
                     "{} only reads: it is a reader key",
                     who.user()
@@ -7263,16 +7270,22 @@ async fn mcp(
                 "start_session" if writes == Writes::Scope => {
                     // What the user opened with is checked for what to keep while the session opens.
                     let said = args["context"].as_str().unwrap_or_default();
-                    let (started, kept) = tokio::join!(
+                    // And what the user and their team asked to be remembered is handed back with it.
+                    let (started, kept, remembered) = tokio::join!(
                         Box::pin(start_session(state, session, &store, who, via, args)),
                         Box::pin(keep_said(state, &store, scope, who, via, writes, said, &[])),
+                        Box::pin(crate::keep::for_session(session, &store, who, state.fixed())),
                     );
+                    let remembered = remembered.unwrap_or_else(|e| {
+                        eprintln!("start_session: reading what {} asked to be remembered failed: {e:#}", who.user());
+                        Default::default()
+                    });
                     started
                         .map(|(l, served)| {
                             crate::keep::note(&l.answer_id, &kept_texts(&kept));
                             let out =
                                 session_started(&l, &served, session.vis().episode_type_counts(who));
-                            crate::keep::with_kept(out, &kept)
+                            crate::keep::with_remembered(crate::keep::with_kept(out, &kept), remembered)
                         })
                         .map_err(runs_error)
                 }
@@ -7517,16 +7530,38 @@ fn article(word: &str) -> &'static str {
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
 /// Where the schema summarises its subjects, `get_brief` and `list_briefs` too: a deal's standing in one read.
-const DEFAULT_TOOLS: [&str; 8] = [
+const DEFAULT_TOOLS: [&str; 9] = [
     "start_session",
     "get_advice",
     "end_session",
     "search_memory",
     "get_episode",
     "remember_memory",
+    "forget_memory",
     "get_brief",
     "list_briefs",
 ];
+
+/// `search_memory` as the default surface lists it: the query, how many, a period and the next page. Its other
+/// arguments (`as_of`, `format`, `predicates`, `episode_type` and the rest) still work by name, and
+/// `MEMSTORE_MCP_TOOLS=all` lists them; few agents need them, and every turn pays for what is listed.
+fn lean_search() -> Value {
+    json!({
+        "name": "search_memory",
+        "description": "Search the team memory: facts extracted from the organization's conversations, documents \
+            and systems, with their source text. One numbered result per entity: its id and name, when, the \
+            facts about it, and pointers such as [e1 t192] (episode e1, its turn 192; get_episode reads it). \
+            For what was said or happened in a period, pass start_date and end_date. When the query names \
+            something nothing in memory mentions, the answer says so. A cursor at the end reads the next page.",
+        "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Words to search for"},
+            "k": {"type": "integer", "description": "How many results (default 10, at most 50)"},
+            "start_date": {"type": "string", "description": "A date or time: only facts first stated on or after it"},
+            "end_date": {"type": "string", "description": "A date (the whole day) or time: only facts first stated on or before it"},
+            "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page"},
+        }, "required": ["query"]},
+    })
+}
 
 /// Which tools `tools/list` offers, as `MEMSTORE_MCP_TOOLS` says.
 #[derive(PartialEq)]
@@ -7977,17 +8012,18 @@ fn own_entry(who: &Principal) -> String {
         .unwrap_or_else(|| "user:<their email>".into())
 }
 
-fn lifecycle_instructions(advised: bool, own: &str) -> String {
+fn lifecycle_instructions(advised: bool) -> String {
     // Where no hook records the conversation (ChatGPT, Claude Desktop, an IDE without memstore's hooks), what
     // should outlast it is kept only if the agent remembers it, in the turn it is said.
     format!(
         "Every conversation is a session, even one short question: call start_session first, before answering, \
          with the user's message in their words (memstore keeps from it what should outlast the conversation); \
-         it answers with a session_id{}. {}When the conversation is over, call end_session with the \
-         session_id, a condensed transcript and the outcome.\n\nIn any turn where the user states a preference, \
-         corrects you, or settles a decision or a procedure, call remember_memory in that turn, before you \
-         answer, without being asked, for them alone (acl [\"{own}\"]), a decision too: memstore shares it \
-         with the team once at least {} people have said the same. Never remember small talk, secrets or raw \
+         it answers with a session_id, what this user and their team asked to be remembered (follow it unless \
+         the user says otherwise){}. {}When the conversation is over, call end_session with the session_id, a \
+         transcript of what was asked and done in at most 300 words, and the outcome.\n\nIn any turn where the \
+         user states a preference, corrects you, or settles a decision or a procedure, call remember_memory in \
+         that turn, before you answer, without being asked. It is theirs alone, a decision too: memstore shares \
+         it with the team once at least {} people have said the same. Never remember small talk, secrets or raw \
          tool output.",
         if advised {
             " and any advice for that kind of task"
@@ -8009,9 +8045,11 @@ fn session_tools() -> Vec<Value> {
         json!({
             "name": "start_session",
             "description": "Call first in every conversation, before you answer, with what the user asked. It \
-                opens this conversation's session and answers with its session_id and any advice learned from \
-                this organization's past sessions for that kind of task (follow it unless the data contradicts \
-                it). Pass the session_id to get_advice and end_session.",
+                opens this conversation's session and answers with its session_id, what this user asked to be \
+                remembered and what their team shares (`remembered_for_you`, `team_shared`: follow them unless \
+                the user says otherwise), and any advice learned from this organization's past sessions for that \
+                kind of task (follow it unless the data contradicts it). Pass the session_id to get_advice and \
+                end_session.",
             "inputSchema": {"type": "object", "properties": {
                 "context": {"type": "string", "description": "What the user asked, with what came with it"},
                 "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
@@ -8021,12 +8059,12 @@ fn session_tools() -> Vec<Value> {
         json!({
             "name": "end_session",
             "description": "Call last, once the conversation is over (the user is done, or the task finished or \
-                was abandoned), with the session_id, a condensed transcript of what happened and the outcome. \
+                was abandoned), with the session_id, a short transcript of what happened and the outcome. \
                 The advice served in the session is then judged by how it went. A session left open is ended \
                 by the server after a while.",
             "inputSchema": {"type": "object", "properties": {
                 "session_id": {"type": "string"},
-                "transcript": {"type": "string", "description": "What was asked and done, condensed"},
+                "transcript": {"type": "string", "description": "What the user asked and said, and what was done: at most 300 words"},
                 "outcome": {"type": "string", "description": "How it turned out"},
                 "reward": {"type": "number", "minimum": -1, "maximum": 1, "description": "If known: -1 it went wrong, 1 it worked"},
                 "reason": {"type": "string", "description": "Why the reward"},
@@ -8738,15 +8776,15 @@ async fn document_text(
 }
 
 /// The `remember_memory` tool, as offered where it writes.
-fn remember_tool(writes: Writes, scope: &Scope, own: &str) -> Value {
+fn remember_tool(writes: Writes, scope: &Scope) -> Value {
     let description = match writes {
         Writes::Scope => format!(
-            "Add text to this memory ({scope}) as a source episode: get_episode and passage search read it. \
-             Call it without being asked when the user states a preference, corrects you, or settles a decision \
-             or procedure, in that turn, and when they ask you to remember something. What the user tells you \
-             is for them alone (acl [\"{own}\"]): memstore shares it with everyone in {scope} once at least \
-             {SHARED_AT} people have said the same. Without `acl` everyone who reads {scope} sees it, for \
-             documents and notes that aren't anyone's feedback. Never small talk, secrets or raw tool output.",
+            "Add text to this memory ({scope}) as a source episode: get_episode reads it, and start_session \
+             hands the user's own back in later conversations. Call it without being asked when the user states \
+             a preference, corrects you, or settles a decision or procedure, in that turn, and when they ask you \
+             to remember something. It is theirs alone (`for` \"me\", the default): memstore shares it with \
+             everyone in {scope} once at least {SHARED_AT} people have said the same. `for` \"team\" is for a \
+             document or note that isn't anyone's feedback. Never small talk, secrets or raw tool output.",
             SHARED_AT = crate::keep::SHARED_AT
         ),
         _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
@@ -8755,15 +8793,48 @@ fn remember_tool(writes: Writes, scope: &Scope, own: &str) -> Value {
               \"group:<a group you're in>\"."
             .to_string(),
     };
+    // Who reads it, where it is written now: whose it is (`for`), named by the server from who signed in, not an
+    // ACL the agent spells out (`acl` still works by name). A queued write keeps its ACL.
+    let whose = match writes {
+        Writes::Scope => json!({"type": "string", "enum": ["me", "team"],
+            "description": "Whose it is: \"me\" (default), the user alone; \"team\", everyone who reads this memory"}),
+        _ => json!({"type": "array", "items": {"type": "string"}, "description": "Who may see it"}),
+    };
+    let key = if writes == Writes::Scope {
+        "for"
+    } else {
+        "acl"
+    };
     json!({
         "name": "remember_memory",
         "description": description,
         "inputSchema": {"type": "object", "properties": {
             "source": {"type": "string", "description": "Where it came from, e.g. slack:#eng or call:2026-10-11"},
             "body": {"type": "string", "description": "The text to remember"},
-            "acl": {"type": "array", "items": {"type": "string"}, "description": "Who may see it"},
+            key: whose,
         }, "required": ["source", "body"]},
     })
+}
+
+/// `remember_memory`'s arguments with `for` turned into who reads it: "me" the caller alone (`mine`, which the
+/// server names), "team" everyone who reads the scope. An `acl` given is kept as it is. With neither, the caller's
+/// alone where they have an entry of their own (or a server with one caller); else (a service key) everyone's,
+/// since no one person's it can be.
+fn remember_for(state: &State, who: &Principal, args: &Value) -> Result<Value> {
+    let mut args = args.clone();
+    if args["acl"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Ok(args);
+    }
+    match args["for"].as_str() {
+        Some("team") => {}
+        Some("me") => args["mine"] = json!(true),
+        None if !own_entry(who).contains('<') || state.fixed() => args["mine"] = json!(true),
+        None => {}
+        Some(other) => {
+            return Err(ToolError(format!("for is \"me\" or \"team\", not {other:?}")).into());
+        }
+    }
+    Ok(args)
 }
 
 /// The source an agent's write is recorded under: the tool, its author (an email, or `key:<org>/<name>`

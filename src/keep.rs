@@ -389,6 +389,106 @@ fn stems(text: &str) -> HashSet<String> {
         .collect()
 }
 
+/// How many of each a session is handed: the newest.
+const HANDED: usize = 20;
+/// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
+const HANDED_CHARS: usize = 600;
+
+/// What `who` asked to be remembered and what their team shares, newest first, to hand them at a session's start:
+/// their own notes (by them, readable by them alone, or on a server with one caller by everyone), sessions' notes
+/// and traces aside, and what [`share`] shared. Read from the episode rows the store keeps in memory, then the
+/// bodies of the newest [`HANDED`] of each.
+pub async fn for_session(
+    session: &crate::Session,
+    store: &crate::Store,
+    who: &crate::Principal,
+    one_caller: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let prefix = format!("{}:", crate::REMEMBER_SOURCE);
+    let own = format!("{prefix}{}:", who.user());
+    let shared_source = format!("{prefix}{SHARER}:shared");
+    let alone = [format!("user:{}", who.user())];
+    let vis = session.vis();
+    let snap = store
+        .rows(&session.scope().namespace(), crate::EPISODES)
+        .await?;
+    let (mut mine, mut team): (HashMap<String, i64>, HashMap<String, i64>) = Default::default();
+    for b in snap.rows.iter() {
+        let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
+        let (commits, at) = (
+            crate::strings(b, "commit_id"),
+            crate::timestamps(b, "occurred_at"),
+        );
+        for i in 0..ids.len() {
+            let (id, source) = (&ids[i], &sources[i]);
+            let to = if *source == shared_source {
+                &mut team
+            } else if source
+                .strip_prefix(&own)
+                .is_some_and(|s| !s.starts_with("run:") && !session_note(s))
+            {
+                // Theirs alone.
+                let acl = vis.acls.get(id).map(Vec::as_slice).unwrap_or_default();
+                if acl != alone.as_slice() && !(one_caller && acl == ["*"]) {
+                    continue;
+                }
+                &mut mine
+            } else {
+                continue;
+            };
+            if vis.committed.contains(&commits[i]) && vis.can_see_episode(id, who) {
+                to.insert(id.clone(), at[i].unwrap_or_default());
+            }
+        }
+    }
+    let newest = |m: HashMap<String, i64>| {
+        let mut v: Vec<(String, i64)> = m.into_iter().collect();
+        v.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        v.into_iter()
+            .take(HANDED)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    let (mine, team) = (newest(mine), newest(team));
+    let bodies = store
+        .episode_bodies(session.scope(), mine.iter().chain(&team).cloned().collect())
+        .await?;
+    let texts = |ids: &[String]| {
+        ids.iter()
+            .filter_map(|id| bodies.get(id))
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .filter(|t| !t.is_empty() && t.chars().count() <= HANDED_CHARS)
+            .collect::<Vec<_>>()
+    };
+    Ok((texts(&mine), texts(&team)))
+}
+
+/// Whether a note's own source (what follows its author) is a coding agent's session note, which the hooks file
+/// as `<harness>:<repo>:<session id>`, a UUID.
+fn session_note(source: &str) -> bool {
+    let last = source.rsplit(':').next().unwrap_or_default();
+    last.len() == 36 && last.chars().filter(|c| *c == '-').count() == 4
+}
+
+/// `out` (`start_session`'s answer) with what the user and their team asked to be remembered.
+pub fn with_remembered(out: String, (mine, team): (Vec<String>, Vec<String>)) -> String {
+    if mine.is_empty() && team.is_empty() {
+        return out;
+    }
+    match serde_json::from_str::<Value>(&out) {
+        Ok(Value::Object(mut o)) => {
+            if !mine.is_empty() {
+                o.insert("remembered_for_you".into(), serde_json::json!(mine));
+            }
+            if !team.is_empty() {
+                o.insert("team_shared".into(), serde_json::json!(team));
+            }
+            Value::Object(o).to_string()
+        }
+        _ => out,
+    }
+}
+
 /// The groups a share reply names: each sentence, with the note numbers that say it.
 fn groups(reply: &str) -> Vec<(String, Vec<usize>)> {
     let Some(v) = reply

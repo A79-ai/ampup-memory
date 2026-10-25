@@ -5,9 +5,10 @@ description: Write what lasts to the team memory (memstore) and forget it again.
 
 # Remember in memstore
 
-`remember_memory` adds text to the memory as an episode of its own: search and `get_episode` find it, and the
-server may extract facts from it. It is signed with who wrote it. **By default everyone who reads the memory's
-scope reads it** (usually the whole team); `acl` narrows it. So decide who it is for before you write.
+`remember_memory` adds text to the memory as an episode of its own, signed with who wrote it. **By default it is
+the user's alone** (`for` "me"): `start_session` hands it back to them in later conversations, and memstore shares
+it with the whole team once at least three people have said the same. `for` "team" is for a document or note
+that isn't anyone's feedback, which everyone who reads the memory then reads.
 
 Where memstore's hooks run (Claude Code, Cursor, Codex), each session is already recorded when it compacts or
 ends. Don't remember the session itself. Remember what should outlast it.
@@ -16,13 +17,14 @@ ends. Don't remember the session itself. Remember what should outlast it.
 
 | What | Write it? | Who reads it |
 |---|---|---|
-| A preference or correction the user gives you ("always use pnpm here", "no, the staging DB is the other one") | Yes, in that turn, before you answer, without being asked | The user alone: `acl` with their own `user:` entry, which the memstore server's instructions name |
-| A decision, procedure or fix the user states as settled | Yes, in that turn, before you answer, without being asked | The user alone, as above. memstore shares it with the team once at least three people have said the same |
-| Anything the user asks you to remember | Yes | The user alone, as above |
+| A preference or correction the user gives you ("always use pnpm here", "no, the staging DB is the other one") | Yes, in that turn, before you answer, without being asked | The user alone (leave `for` out) |
+| A decision, procedure or fix the user states as settled | Yes, in that turn, before you answer, without being asked | The user alone. memstore shares it with the team once at least three people have said the same |
+| Anything the user asks you to remember | Yes | The user alone |
+| A document or reference note that isn't anyone's feedback (a runbook, a spec the user asks to file) | When asked | The team: `for` "team" |
 | Ephemeral chat, one-off events, work in progress, your own guesses | No | |
 | Secrets, credentials, personal data, raw transcripts or tool output | Never | |
 
-Where no hook records the conversation (ChatGPT, Claude Desktop, an IDE without memstore's hooks), this is the only way what the user tells you outlasts it, so don't leave it for later in the conversation. If you don't know the user's own entry for a personal `acl`, ask once rather than write it for the whole team.
+Where no hook records the conversation (ChatGPT, Claude Desktop, an IDE without memstore's hooks), this is the only way what the user tells you outlasts it, so don't leave it for later in the conversation. The server knows who signed in, so you never name the user.
 
 ## How to write it
 

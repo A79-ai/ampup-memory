@@ -28,6 +28,9 @@ use memstore::{Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
+/// The tag of a note one person remembered for themselves: no one else may read it.
+const PRIVATE: &str = "xmineprivate";
+
 pub(crate) const CLIENT_ID: &str = "memstore-cli";
 pub(crate) const ADMIN_KEY: &str = "msk_platform_admin_for_isolation";
 
@@ -427,7 +430,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (a_ingest.as_str(), "", "xfeedalpha", "org:acme"),
         (b_writer.as_str(), "", "xwritebeta", "org:globex"),
     ] {
-        let note = json!({"source": "test", "body": format!("{tag} owner remembered")});
+        let note =
+            json!({"source": "test", "body": format!("{tag} owner remembered"), "for": "team"});
         let (_, raw) = mcp_call(s, sel, bearer, "remember_memory", note).await;
         let (text, failed) = tool_text(&raw);
         assert!(
@@ -447,6 +451,15 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         tags.episode_only.push(tag.into());
         tags.episodes.push((id, scope.to_string(), tag.to_string()));
     }
+    // What a person tells their agent is theirs alone by default (`for` "me", the server naming their entry):
+    // no one else, in their team or not, reads it on any path.
+    let note = json!({"source": "test", "body": format!("{PRIVATE} carol's own preference")});
+    let (_, raw) = mcp_call(s, "?org=acme&team=a1", &carol, "remember_memory", note).await;
+    let (text, failed) = tool_text(&raw);
+    assert!(
+        !failed && text.contains("visible to user:carol@acme.com"),
+        "{raw}"
+    );
     let person = |email: &str| id_token(&issuer, email);
     let callers = [
         Caller {
@@ -569,6 +582,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .iter()
         .flat_map(|c| selections.iter().map(move |&sel| (c, sel)));
     let (tags, entity_ids, all_ids) = (&tags, &entity_ids, &all_ids);
+    let carol = carol.as_str();
     let mut checked: usize = futures::stream::iter(runs)
         .map(|(c, (org, team))| async move {
             let mut checked = 0;
@@ -587,7 +601,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             };
             let scope = entitled(&c.kind, org, team).ok();
             let reads = scope.as_ref().filter(|_| !ingest);
-            let foreign = tags.foreign(reads);
+            let mut foreign = tags.foreign(reads);
+            if c.bearer != carol {
+                foreign.push(PRIVATE.to_string());
+            }
             let mine: Vec<String> = reads.map(|s| tags.of(s)).unwrap_or_default();
             let mine_facts: Vec<String> = mine
                 .iter()
