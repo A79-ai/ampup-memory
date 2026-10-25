@@ -786,6 +786,14 @@ pub async fn end(
         (None, _) => None,
     };
     s.ended_at = Some(now_micros());
+    // A session opened before anything was asked (a harness's start hook) takes the task its end names (the
+    // first prompt), so its transcript says what it was for.
+    if l.question.trim().is_empty()
+        && let Some(t) = text(args, "task")
+    {
+        l.question = crate::hook::redact(&head(t, MAX_CONTEXT));
+    }
+    let s = l.session.as_mut().expect("a session");
     // The sweep ends a session with no arguments; an agent (or its hook) with its own.
     s.ended_by = Some(if args.is_null() { "idle" } else { "agent" }.into());
     if let Some(t) = &transcript {

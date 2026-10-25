@@ -119,7 +119,10 @@ pub struct Client {
     scope: Option<String>,
     /// Where `url` came from, for `status`: MEMSTORE_URL, or which context in which config directory.
     from: String,
-    http: reqwest::Client,
+    /// Built on the first request: building one loads the system's root certificates (about 90 ms on macOS),
+    /// which a hook with nothing to send (most tool calls, most Stops) never pays.
+    http: std::sync::OnceLock<reqwest::Client>,
+    timeout: Duration,
 }
 
 impl Client {
@@ -180,11 +183,18 @@ impl Client {
             team,
             scope: var("MEMSTORE_SCOPE"),
             from,
-            http: reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .expect("http client"),
+            http: std::sync::OnceLock::new(),
+            timeout,
         }
+    }
+
+    fn http(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(self.timeout)
+                .build()
+                .expect("http client")
+        })
     }
 
     /// Who this client calls as, for `status`: the signed-in user, a given token, or nobody.
@@ -244,11 +254,11 @@ impl Client {
         };
         let mut req = match body {
             Some(b) => self
-                .http
+                .http()
                 .post(url)
                 .header("content-type", "application/json")
                 .body(b.to_string()),
-            None => self.http.get(url),
+            None => self.http().get(url),
         };
         if let Some(t) = self.bearer().await? {
             req = req.bearer_auth(t);
@@ -497,20 +507,37 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     } else {
         event
     };
-    // The end of a session runs on in a copy of this process, past the harness's budget.
+    // What only writes runs on in a copy of this process, so no one waits for it: the end of a session (past the
+    // harness's budget, too), and a Stop's or a compaction's note and kept conversation, whose commits take
+    // seconds. The person at the keyboard should never notice the memory.
     let detached = std::env::var_os(DETACHED).is_some();
-    if event == "end" && !detached && detach(&raw, event, harness).is_ok() {
+    if ["end", "stop", "session-end"].contains(&event)
+        && !detached
+        && detach(&raw, event, harness).is_ok()
+    {
         return Ok(());
     }
-    // A Stop due to keep the session's conversation (`keep_due`) hands it, and the note, to a copy of this
-    // process as well: a commit takes seconds, which the turn's end shouldn't wait for.
-    if event == "stop" && !detached && keep_due(&input) && detach(&raw, event, harness).is_ok() {
-        return Ok(());
+    // A session's start waits for recall alone (it goes into the context): opening the session (a write, seconds
+    // on a remote catalog) and the starter import run on in a copy. The first prompt finds the session once it
+    // is open.
+    if event == "session-start"
+        && !detached
+        && let Some(m) = marker("opening", session_of(&input))
+    {
+        let _ = std::fs::write(m, "");
     }
+    let opened_apart =
+        event == "session-start" && !detached && detach(&raw, event, harness).is_ok();
+    // What the person waits on is cut short: a slow memory adds nothing to the context rather than holding it up.
     let timeout = match (ending || event == "end", detached) {
         (_, true) => Duration::from_secs(30),
         (true, false) => Duration::from_millis(900),
-        (false, false) => Duration::from_secs(10),
+        (false, false) => match event {
+            "session-start" => Duration::from_millis(2_500),
+            "prompt" => Duration::from_secs(4),
+            "pre-tool" | "post-tool" => Duration::from_secs(3),
+            _ => Duration::from_secs(10),
+        },
     };
     let client = Client::from_env(timeout);
     match event {
@@ -527,23 +554,49 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         "session-end" => remember_session(&client, &input, 0, harness).await,
         "stop" if detached => {
-            let (remembered, kept) = tokio::join!(
-                remember_session(&client, &input, EVERY, harness),
-                keep_session(&client, &input, harness)
-            );
+            let keep = keep_due(&input);
+            let (remembered, kept) =
+                tokio::join!(remember_session(&client, &input, EVERY, harness), async {
+                    match keep {
+                        true => keep_session(&client, &input, harness).await,
+                        false => Ok(()),
+                    }
+                });
             if let Err(e) = kept {
                 warn(format!("the session's conversation wasn't kept: {e:#}"));
             }
             remembered
         }
         "stop" => remember_session(&client, &input, EVERY, harness).await,
+        // The copy a start hands the session's opening and its starter import to.
+        "session-start" if detached => {
+            let (opened, imported) = tokio::join!(
+                continue_or_open(&client, &input, harness),
+                import_starter(&client, &input)
+            );
+            if let Err(e) = imported {
+                warn(format!("starter memory wasn't imported: {e:#}"));
+            }
+            opened.map(|_| ())
+        }
         "session-start" => {
             let repo = repo_name(&input);
             let about = format!("about {repo}");
             let (opened, recalled, imported) = tokio::join!(
-                continue_or_open(&client, &input, harness),
+                async {
+                    match opened_apart {
+                        // A resumed or compacted conversation's session is known at once; a new one isn't yet.
+                        true => Ok(continued(&input)),
+                        false => continue_or_open(&client, &input, harness).await,
+                    }
+                },
                 recall(&client, &repo, &about),
-                import_starter(&client, &input)
+                async {
+                    match opened_apart {
+                        true => Ok(()),
+                        false => import_starter(&client, &input).await,
+                    }
+                }
             );
             if let Err(e) = imported {
                 warn(format!("starter memory wasn't imported: {e:#}"));
@@ -559,13 +612,17 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let session = session_of(&input);
             // The first prompt of a session by default; every prompt with MEMSTORE_RECALL=every.
             let every = std::env::var("MEMSTORE_RECALL").is_ok_and(|v| v == "every");
-            if prompt.trim().is_empty() || !(every || first_prompt(session)) {
+            if prompt.trim().is_empty() {
                 return Ok(());
             }
-            let (advised, recalled) = tokio::join!(
-                advise(&client, &input, harness, prompt),
-                recall(&client, prompt, "that may bear on this")
-            );
+            let recall_now = every || first("recalled", session);
+            let (advised, recalled) =
+                tokio::join!(advise(&client, &input, harness, prompt), async {
+                    match recall_now {
+                        true => recall(&client, prompt, "that may bear on this").await,
+                        false => Ok(None),
+                    }
+                });
             let advised = advised.unwrap_or_else(|e| {
                 warn(format!("no advice: {e:#}"));
                 None
@@ -1070,9 +1127,9 @@ fn marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
     m.is_dir().then(|| dir.join(format!("{kind}-{session}")))
 }
 
-/// Whether this is the session's first prompt: a marker file per session.
-fn first_prompt(session: &str) -> bool {
-    let Some(marker) = marker("recalled", session) else {
+/// Whether this is the first time the session does `kind` (recall, asking for advice): a marker file per session.
+fn first(kind: &str, session: &str) -> bool {
+    let Some(marker) = marker(kind, session) else {
         return false;
     };
     std::fs::OpenOptions::new()
@@ -1127,6 +1184,12 @@ async fn open_session(
     let Some(m) = marker("session", session_of(input)) else {
         bail!("no session id in the hook input");
     };
+    // Where in the harness's transcript this session starts, taken before the start call (seconds, on a remote
+    // catalog, while the conversation goes on): a resumed conversation's earlier turns were another session's,
+    // and its trace leaves them out.
+    if let Some(f) = marker("from", session_of(input)) {
+        let _ = std::fs::write(f, transcript_entries(input, harness).len().to_string());
+    }
     let text = client
         .tool(
             "start_session",
@@ -1138,11 +1201,6 @@ async fn open_session(
         .as_str()
         .context("start_session answered no session_id")?;
     std::fs::write(m, id)?;
-    // Where in the harness's transcript this session starts: a resumed conversation's earlier turns were another
-    // session's, and its trace leaves them out.
-    if let Some(f) = marker("from", session_of(input)) {
-        let _ = std::fs::write(f, transcript_entries(input, harness).len().to_string());
-    }
     // The agent asks for advice again, when the task changes, in this session (the `memstore-advice` skill).
     let mut context = format!(
         "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it)"
@@ -1188,8 +1246,8 @@ fn was_advised(input: &Value) -> bool {
     marker("advised", session_of(input)).is_some_and(|m| m.exists())
 }
 
-/// The advice for `prompt` in this session's memstore session (opening it now if the start hook didn't), as
-/// context; none when there is none, or it was given earlier in the session.
+/// The advice for `prompt` in this session's memstore session, as context: asked once, by the first prompt that
+/// finds the session open (one sent while it is still opening goes on without); none when there is none.
 async fn advise(
     client: &Client,
     input: &Value,
@@ -1197,19 +1255,41 @@ async fn advise(
     prompt: &str,
 ) -> Result<Option<String>> {
     let Some(id) = session_id(input) else {
-        return open_session(client, input, harness, prompt).await;
+        // Not open yet: its start hook is still opening it, or there was none (memstore installed mid-session),
+        // and then a copy opens it now. Either way this prompt goes on without advice rather than wait.
+        // An opening that failed (the memory was down) is tried again a minute on.
+        let stale = |m: &std::path::PathBuf| {
+            std::fs::metadata(m)
+                .and_then(|md| md.modified())
+                .map_or(true, |t| {
+                    t.elapsed().is_ok_and(|e| e > Duration::from_secs(60))
+                })
+        };
+        if let Some(m) = marker("opening", session_of(input)).filter(stale) {
+            let _ = std::fs::write(m, "");
+            let mut raw = input.clone();
+            raw["source"] = json!("startup");
+            let _ = detach(&raw.to_string(), "session-start", harness);
+        }
+        return Ok(None);
     };
+    if !first("asked", session_of(input)) {
+        return Ok(None);
+    }
     let text = client
         .tool(
             "get_advice",
             json!({"session_id": id, "question": prompt, "max_chars": MAX_ADVICE}),
         )
         .await?;
+    let line = format!(
+        "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it)"
+    );
     if !text.starts_with("Situation: ") {
-        return Ok(None);
+        return Ok(Some(line));
     }
     mark_advised(input);
-    Ok(Some(format!("{ADVICE_LEAD}:\n{}", capped(&text))))
+    Ok(Some(format!("{line}\n{ADVICE_LEAD}:\n{}", capped(&text))))
 }
 
 /// Advice as added to the context: the server fits it to [`MAX_ADVICE`] (`max_chars`), leaving out what an agent
@@ -1224,8 +1304,6 @@ fn capped(text: &str) -> String {
     cut
 }
 
-/// Ends this harness session's memstore session (`end_session`) with the condensed transcript (none with
-/// `MEMSTORE_CAPTURE=off`).
 /// The harness transcript's entries (none when there is no transcript yet).
 fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
     transcript_of(input)
@@ -1252,14 +1330,23 @@ async fn continue_or_open(
     input: &Value,
     harness: Harness,
 ) -> Result<Option<String>> {
-    let source = field(input, &["source"]).unwrap_or_default();
-    match session_id(input) {
-        Some(id) if ["resume", "compact"].contains(&source) => Ok(Some(format!(
-            "memstore session: {id} (continued; pass it as session_id to get_advice when the task changes; the \
-             hooks end it)"
-        ))),
-        _ => open_session(client, input, harness, "").await,
+    match continued(input) {
+        Some(line) => Ok(Some(line)),
+        None => open_session(client, input, harness, "").await,
     }
+}
+
+/// The open session a resumed or compacted conversation continues, as context; none for any other start.
+fn continued(input: &Value) -> Option<String> {
+    let source = field(input, &["source"]).unwrap_or_default();
+    session_id(input)
+        .filter(|_| ["resume", "compact"].contains(&source))
+        .map(|id| {
+            format!(
+                "memstore session: {id} (continued; pass it as session_id to get_advice when the task changes; \
+                 the hooks end it)"
+            )
+        })
 }
 
 /// How often at most a Stop sends the session's conversation so far: well inside the server's idle time (30
@@ -1307,6 +1394,8 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     Ok(())
 }
 
+/// Ends this harness session's memstore session (`end_session`) with the condensed transcript (none with
+/// `MEMSTORE_CAPTURE=off`) and its first prompt as its task.
 async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result<()> {
     let Some(id) = session_id(input) else {
         return Ok(());
@@ -1321,11 +1410,14 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
         if let Some(o) = seg.outcome {
             args["outcome"] = json!(o);
         }
+        if let Some(t) = seg.prompts.first() {
+            args["task"] = json!(t);
+        }
     }
     let ended = client.tool("end_session", args).await;
     // Gone whether or not the end landed: a session the server refuses to end (ended already) is no longer this
     // harness session's, and a stale marker would hold up the next one's.
-    for kind in ["session", "advised", "from", "kept"] {
+    for kind in ["session", "advised", "asked", "from", "kept", "opening"] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);
         }
