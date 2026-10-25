@@ -7987,15 +7987,20 @@ async fn advice(
 fn advice_tool() -> Value {
     json!({
         "name": "get_advice",
-        "description": "Where every task starts. Call it once, before you start, with the task (and any policy or \
-            instructions that came with it). It returns the skill the organization has for this kind of task: the \
-            lessons learned from its past runs (the steps that got the right outcome and the pitfalls of the runs \
-            that didn't), or, until runs teach one, the procedure compiled from its documents. Follow it unless the \
-            data contradicts it. It may say it has none: then carry on as usual. Its reply starts with \
+        "description": "The organization's lessons for this kind of task: the steps that got the right outcome in \
+            its past runs and the pitfalls of the runs that didn't, or, until runs teach one, the procedure \
+            compiled from its documents. Call it before substantive work: once you've oriented (found the files, \
+            read what's there) and before you write, edit or answer. With session_id, call it again only at these \
+            moments, naming the moment: `fork` when choosing between approaches or about to change something \
+            shared or hard to undo; `stuck` when the same error recurs or an approach isn't converging; `done` \
+            when about to declare the task finished, after saving the result. Not after every step. Follow it \
+            unless the data contradicts it. It may say it has none: then carry on as usual. Its reply starts with \
             `Situation: <key>` and names the skill; when you finish, pass that key as `advice` to record_run.",
         "inputSchema": {"type": "object", "required": ["question"], "properties": {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
             "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
+            "moment": {"type": "string", "enum": ["start", "fork", "stuck", "done"], "description": "Where you \
+                are in the task (default start). A later moment re-reads the advice already given for it."},
             "conversation_so_far": {"type": "string", "description": "A condensed account of the conversation so far"},
             "event": {"type": "object", "description": "Mid-task, with session_id: a tool about to be called \
                 (kind pre_tool, with tool and args), a tool's result or error (post_tool, with tool and result \
@@ -8041,7 +8046,8 @@ fn lifecycle_instructions(advised: bool) -> String {
             ""
         },
         if advised {
-            "When a new task starts, call get_advice with the session_id and the task. "
+            "When a new task starts, call get_advice with the session_id and the task, once you've oriented and \
+             before substantive work; call it again with moment fork, stuck or done at those moments. "
         } else {
             ""
         },
@@ -8179,6 +8185,42 @@ async fn session_advice(
     crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
 }
 
+/// A later moment of session `id` (`crate::sessions::revisit`): the note served earlier, cut to the moment, with no
+/// model call. None when the session was served no note and the moment may be a new kind of task (a fork, being
+/// stuck), so the caller routes it as an advice step; being done with no note is answered here, as nothing learned
+/// applies.
+async fn session_moment(
+    session: &Session,
+    store: &Store,
+    (who, via): (&Principal, &SignIn),
+    id: &str,
+    moment: crate::sessions::Moment,
+    conversation: Option<&str>,
+) -> Result<Option<String>> {
+    if !via.may_write() {
+        return Err(
+            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
+        );
+    }
+    let l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
+    let signed = provenance(who, "");
+    let cut = Box::pin(crate::sessions::revisit(
+        store,
+        session.scope(),
+        who,
+        &signed,
+        l,
+        moment,
+        conversation,
+    ))
+    .await?;
+    Ok(match cut {
+        Some((situation, text)) => Some(format!("Situation: `{situation}`\n{text}")),
+        None if moment == crate::sessions::Moment::Done => Some(NO_NEW_ADVICE.into()),
+        None => None,
+    })
+}
+
 /// The `get_advice` tool: an event's op in a session, a session's advice step, a session opened for an
 /// agent that skipped start_session, or advice outside sessions. Its own function, boxed by its caller: the
 /// handler's future would otherwise carry every one of these for every request.
@@ -8202,7 +8244,10 @@ async fn get_advice_tool(
     // A harness may ask for a note's procedures too, or not (not offered to agents).
     let procedures = advice_procedures(args);
     let event = crate::sessions::Event::parse(&args["event"]).map_err(runs_error);
+    let moment = crate::sessions::Moment::parse(&args["moment"]).map_err(runs_error);
     if let Err(e) = event {
+        Err(e)
+    } else if let Err(e) = moment {
         Err(e)
     } else if let (Ok(Some(event)), Some(id)) = (&event, id) {
         // An event in a session's run: an op from the note it was served, never a new one.
@@ -8221,6 +8266,16 @@ async fn get_advice_tool(
         Err(ToolError("question is required".into()).into())
     } else if procedures.is_err() {
         Err(ToolError("procedures is true or false".into()).into())
+    } else if let (Some(id), Ok(m)) = (id, moment)
+        && m != crate::sessions::Moment::Start
+        && writes == Writes::Scope
+        // Boxed, as session_fire's is: inline, its future would grow the handler's for every request.
+        && let Some(text) =
+            Box::pin(session_moment(session, store, (who, via), id, m, conversation))
+                .await
+                .map_err(runs_error)?
+    {
+        Ok(text)
     } else if let Some(id) = id {
         if writes == Writes::Scope {
             session_advice(
