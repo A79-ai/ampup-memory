@@ -515,9 +515,10 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     }
     assert!(!body.contains("xqoldslack"), "{body}");
 
-    // A purge stopped right after a table's rewrite committed, before the files it replaced were deleted (as if
-    // the process were killed there): the old note's facts are out of the table but still in its old data files.
-    // The next purge deletes them. Notes age out now too.
+    // A purge stopped right after its last rewrite (the episodes table's) committed, before the files it replaced
+    // were deleted (as if the process were killed there): the old note's episode row is out of the table but still
+    // in its old data files. The next purge, which finds nothing left to remove, still deletes them. Notes age out
+    // now too.
     let (status, body) = admin_as(
         s,
         &alice,
@@ -526,19 +527,24 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    unsafe { std::env::set_var("MEMSTORE_STOP_AFTER_REWRITE", "facts") };
+    unsafe { std::env::set_var("MEMSTORE_STOP_AFTER_REWRITE", "episodes") };
     let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
     unsafe { std::env::remove_var("MEMSTORE_STOP_AFTER_REWRITE") };
     assert!(!ok, "the purge should have stopped: {out}{err}");
-    let left = in_files("xqoldnote");
+    let episode_files = |id: &str| -> Vec<PathBuf> {
+        in_files(id)
+            .into_iter()
+            .filter(|f| f.to_string_lossy().contains("/episodes/"))
+            .collect()
+    };
+    assert_eq!(in_files("xqoldnote"), Vec::<PathBuf>::new(), "{out}{err}");
     assert!(
-        left.iter()
-            .any(|f| f.to_string_lossy().contains("/facts/data/")),
-        "no replaced facts file left to recover: {left:?} {out}{err}"
+        !episode_files(&note).is_empty(),
+        "no replaced episodes file left to recover: {out}{err}"
     );
     let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
     assert!(ok, "{out}{err}");
-    assert_eq!(in_files("xqoldnote"), Vec::<PathBuf>::new());
+    assert_eq!(episode_files(&note), Vec::<PathBuf>::new());
     for t in ["xqyoungslack", "xqlegalslack", "xqteamslack"] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }

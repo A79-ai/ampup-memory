@@ -6464,16 +6464,24 @@ pub async fn append(
         }
         false => table,
     };
-    let files = write_data_files(table, columns).await?;
-    let ours: HashSet<String> = files.iter().map(|f| f.file_path().to_string()).collect();
+    let files = write_data_files(table, columns, None).await?;
+    // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
+    // the table still has (not only the current one: a rewrite may have replaced it since).
+    let append_id = uuid::Uuid::new_v4().to_string();
     let mut table = table.clone();
     for attempt in 0u32.. {
+        // A manifest path of this try's own: refused for sure, it is deleted (its column bounds hold our values).
+        let commit_uuid = uuid::Uuid::now_v7();
         let tx = Transaction::new(&table);
-        // No duplicate scan: it reads every manifest of the table on every append, and our files are fresh
-        // UUIDs; a commit whose answer was lost is resolved below (`contains_files`).
+        // No duplicate scan: it reads every manifest of the table on every append, and our files are fresh UUIDs.
         let tx = tx
             .fast_append()
             .with_check_duplicate(false)
+            .set_commit_uuid(commit_uuid)
+            .set_snapshot_properties(HashMap::from([(
+                APPEND_ID_PROP.to_string(),
+                append_id.clone(),
+            )]))
             .add_data_files(files.clone())
             .apply(tx)?;
         let result = match on_conflict {
@@ -6503,32 +6511,37 @@ pub async fn append(
         tokio::time::sleep(Duration::from_millis(ms)).await;
         let fresh =
             with_retries(|| async { Ok(catalog.load_table(table.identifier()).await?) }).await?;
-        if !conflict && contains_files(&fresh, &ours).await? {
+        if tagged(&fresh, APPEND_ID_PROP, &append_id) {
             return Ok(());
+        }
+        // Refused for sure (a 409 with no retry inside the transaction: the table turns them off), so nothing of
+        // this try is referenced: its manifest goes.
+        let refused = e.chain().any(|c| {
+            c.downcast_ref::<iceberg::Error>()
+                .is_some_and(|ie| ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts)
+        }) && table
+            .metadata()
+            .properties()
+            .get(TableProperties::PROPERTY_COMMIT_NUM_RETRIES)
+            .is_some_and(|n| n == "0");
+        if refused {
+            let _ = table
+                .file_io()
+                .delete(format!(
+                    "{}/metadata/{commit_uuid}-m0.avro",
+                    table.metadata().location().trim_end_matches('/')
+                ))
+                .await;
         }
         match (conflict, on_conflict) {
             // The ledger's compare-and-set lost a race: the caller recomputes parents and writes new files. These
-            // go unless an earlier try's answer was lost (it may still land): a forget or an org delete can't reach
-            // a file no snapshot references.
+            // go when no try of this append can still land (the first, refused for sure): a forget or an org
+            // delete can't reach a file no snapshot references.
             (true, OnConflict::Fail) => {
-                // Whether one of our tries landed after all (an answer lost, a retry inside the transaction then
-                // refused): a snapshot added since the pinned one names our files. Then the write is done.
-                match added_since(&fresh, &table, &ours).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
-                        let refused = e.chain().any(|c| {
-                            c.downcast_ref::<iceberg::Error>().is_some_and(|ie| {
-                                ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                            })
-                        });
-                        if attempt == 0 && refused {
-                            for f in &ours {
-                                let _ = table.file_io().delete(f).await;
-                            }
-                        }
+                if attempt == 0 && refused {
+                    for f in &files {
+                        let _ = table.file_io().delete(f.file_path()).await;
                     }
-                    // Unknown: the files stay.
-                    Err(_) => {}
                 }
                 return Err(e);
             }
@@ -6541,36 +6554,37 @@ pub async fn append(
     unreachable!()
 }
 
-/// Whether a snapshot of `fresh` that `base` doesn't have added a manifest naming any of `paths` (cheap: only the
-/// snapshots committed since `base` are read, and only the manifests they added).
-async fn added_since(fresh: &Table, base: &Table, paths: &HashSet<String>) -> Result<bool> {
-    let known: HashSet<i64> = base
-        .metadata()
-        .snapshots()
-        .map(|s| s.snapshot_id())
-        .collect();
-    for s in fresh.metadata().snapshots() {
-        if known.contains(&s.snapshot_id()) {
-            continue;
-        }
-        let Some(list) = manifest_list(fresh, s).await? else {
-            anyhow::bail!("an encrypted manifest list");
-        };
-        for m in list.entries() {
-            if m.added_snapshot_id != s.snapshot_id() {
-                continue;
-            }
-            let manifest = m.load_manifest(fresh.file_io()).await?;
-            if manifest
-                .entries()
-                .iter()
-                .any(|e| paths.contains(e.data_file().file_path()))
-            {
-                return Ok(true);
-            }
+/// Where new data files go: the table's data location, or a directory of their own (a rewrite's).
+#[derive(Clone)]
+enum DataDir {
+    Default(DefaultLocationGenerator),
+    Under(String),
+}
+
+impl iceberg::writer::file_writer::location_generator::LocationGenerator for DataDir {
+    fn generate_location(
+        &self,
+        partition_key: Option<&iceberg::spec::PartitionKey>,
+        file_name: &str,
+    ) -> String {
+        match self {
+            DataDir::Default(g) => g.generate_location(partition_key, file_name),
+            DataDir::Under(d) => format!("{d}/{file_name}"),
         }
     }
-    Ok(false)
+}
+
+/// The snapshot summary property naming the append that made it ([`append`]).
+const APPEND_ID_PROP: &str = "memstore.append-id";
+
+/// Whether a snapshot `table` still has carries `key` = `id` in its summary.
+pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {
+    table.metadata().snapshots().any(|s| {
+        s.summary()
+            .additional_properties
+            .get(key)
+            .is_some_and(|v| v == id)
+    })
 }
 
 /// Write `columns` as new data files of `table` (matched to its current schema by name, as [`append`]
@@ -6578,6 +6592,7 @@ async fn added_since(fresh: &Table, base: &Table, paths: &HashSet<String>) -> Re
 pub(crate) async fn write_data_files(
     table: &Table,
     columns: Vec<(&str, ArrayRef)>,
+    dir: Option<&str>,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
     let rows = columns.first().map_or(0, |(_, c)| c.len());
@@ -6610,7 +6625,10 @@ pub(crate) async fn write_data_files(
                 table.metadata().current_schema().clone(),
             ),
             table.file_io().clone(),
-            DefaultLocationGenerator::new(table.metadata())?,
+            match dir {
+                Some(d) => DataDir::Under(d.trim_end_matches('/').to_string()),
+                None => DataDir::Default(DefaultLocationGenerator::new(table.metadata())?),
+            },
             DefaultFileNameGenerator::new(
                 uuid::Uuid::new_v4().to_string(),
                 None,
@@ -6628,22 +6646,6 @@ pub(crate) async fn write_data_files(
 pub(crate) fn commit_state_unknown(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}");
     text.contains("commit state is unknown") || text.contains("CommitStateUnknown")
-}
-
-/// Whether the table's current snapshot already references any of these data files.
-pub(crate) async fn contains_files(table: &Table, paths: &HashSet<String>) -> Result<bool> {
-    if table.metadata().current_snapshot().is_none() {
-        return Ok(false);
-    }
-    let tasks: Vec<FileScanTask> = table
-        .scan()
-        .select_all()
-        .build()?
-        .plan_files()
-        .await?
-        .try_collect()
-        .await?;
-    Ok(tasks.iter().any(|t| paths.contains(&t.data_file_path)))
 }
 
 /// How much of a table's Iceberg history is kept. Every commit adds a snapshot, and writes a new metadata file
