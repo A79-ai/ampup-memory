@@ -8737,7 +8737,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     "episode_id": {"type": "string", "description": "An episode's id, or a fact's subject (type:name) or id"},
                     "offset": {"type": "integer", "description": "With episode_id: the first unit to return (units are numbered from 0; a page's next_offset)"},
                     "limit": {"type": "integer", "description": "With episode_id: how many units (at most 200; default as many as fit in about 12 KB)"},
-                    "around": {"type": "string", "description": "With episode_id: the unit to centre on: its number (a fact's cite.turn or cite.paragraph, such as \"42\"; a JSON number works too) or a Slack message's ts"},
+                    "around": {"type": "string", "description": "With episode_id: the unit to centre on: its number (a fact's cite.turn or cite.paragraph, such as \"42\"; a JSON number works too), a Slack message's ts, or the pointer a search result shows after the episode (\"t192\", \"p3\", \"@656\")"},
                     "window": {"type": "integer", "description": "With around: units on each side (default 5)"},
                     "whole": {"type": "boolean", "description": "With episode_id: the whole body, however long"},
                     "document": {"type": "string", "description": "A document's key, instead of an episode id (a fact's subject or id works here too)"},

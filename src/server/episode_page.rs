@@ -184,7 +184,7 @@ async fn page(
             let i = locate(&units, at).ok_or_else(|| {
                 ToolError(format!(
                     "around: no unit {at} in this {kind} (its units are numbered 0 to {}; a message may also \
-                     be named by its ts)",
+                     be named by its ts, and a unit by the pointer search shows, such as t12, p3 or @656)",
                     n - 1
                 ))
             })?;
@@ -269,15 +269,45 @@ pub(super) fn flag_arg(args: &Value, key: &str) -> bool {
     }
 }
 
-/// The unit `at` names: its index (a number, or a number as text), else a message's ts.
+/// The unit `at` names: its index (a number, or a number as text), a message's ts, or the pointer search
+/// prints after a citation (`t192` a turn, `m<ts>` a message, `p3` a paragraph, `@656` an offset in running
+/// text). A number that is no unit's index is taken as an offset, as a caller that drops the `@` means it.
 fn locate(units: &[Unit], at: &Value) -> Option<usize> {
     let by_index = |i: u64| units.iter().position(|u| u.index as u64 == i);
-    match at {
-        Value::Number(n) => n.as_u64().and_then(by_index),
-        Value::String(s) => units
+    let by_offset = |o: usize| {
+        units.iter().position(
+            |u| matches!(&u.cite, Cite::Span { offset, len, .. } if (*offset..offset + len.max(&1)).contains(&o)),
+        )
+    };
+    let by_ts = |s: &str| {
+        units
             .iter()
             .position(|u| matches!(&u.cite, Cite::Message { ts, .. } if ts == s))
-            .or_else(|| s.trim().parse().ok().and_then(by_index)),
+    };
+    let num = |s: &str| s.parse::<usize>().ok();
+    match at {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|i| by_index(i).or_else(|| by_offset(i as usize))),
+        Value::String(s) => {
+            let s = s.trim();
+            by_ts(s)
+                .or_else(|| num(s).and_then(|i| by_index(i as u64).or_else(|| by_offset(i))))
+                .or_else(|| {
+                    let (tag, rest) = s.split_at(s.chars().next()?.len_utf8());
+                    match tag {
+                        "@" => by_offset(num(rest)?),
+                        "m" => by_ts(rest),
+                        "t" => units.iter().position(
+                            |u| matches!(&u.cite, Cite::Turn { turn, .. } if Some(*turn) == num(rest)),
+                        ),
+                        "p" => units.iter().position(
+                            |u| matches!(&u.cite, Cite::Email { paragraph, .. } if Some(*paragraph) == num(rest)),
+                        ),
+                        _ => None,
+                    }
+                })
+        }
         _ => None,
     }
 }
