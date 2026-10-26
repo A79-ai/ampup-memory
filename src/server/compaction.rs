@@ -19,6 +19,13 @@
 //!
 //! Each run logs one line (`ledger compaction: {...}`), counts only, and appends an audit row (kind
 //! `maintenance`, the operator's view).
+//!
+//! Each scope's summaries (`<namespace>.aggregates`) are compacted the same way, by the lease's holder of the
+//! cell that serves the scope: a summariser pass commits there, and every brief read plans and loads all of the
+//! table's files (ampup's grew to 4,800, and a cold `list_briefs` took 90 s). Past `MEMSTORE_AGGREGATES_COMPACT_FILES`
+//! (200) data files, or a day after the last compaction with files to merge, up to
+//! `MEMSTORE_AGGREGATES_COMPACT_MAX_FILES` (20,000); `MEMSTORE_AGGREGATES_COMPACT=off` turns it off. One scope at a
+//! time, in a task of its own, each logged (`aggregates compaction: {...}`, with the scope) and audited.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -45,7 +52,19 @@ pub struct Config {
 }
 
 impl Config {
+    /// The ledger's: `MEMSTORE_LEDGER_COMPACT*`.
     pub fn from_env() -> Result<Self> {
+        Self::read("MEMSTORE_LEDGER_COMPACT", 500, 2000)
+    }
+
+    /// Each scope's summaries': `MEMSTORE_AGGREGATES_COMPACT*`. Fewer files before a compaction than the
+    /// ledger's (a brief read loads them all, and the table is small), and a higher ceiling: ampup's had
+    /// 4,800 files and 1.2 GB, which one run on the timer merges in minutes.
+    pub fn aggregates_from_env() -> Result<Self> {
+        Self::read("MEMSTORE_AGGREGATES_COMPACT", 200, 20_000)
+    }
+
+    fn read(name: &str, files: u64, max_files: u64) -> Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let count = |k: &str, default: u64| -> Result<u64> {
             var(k).map_or(Ok(default), |v| {
@@ -54,27 +73,25 @@ impl Config {
                     .with_context(|| format!("{k} is a number of data files, got {v:?}"))
             })
         };
-        let on = match var("MEMSTORE_LEDGER_COMPACT").as_deref().map(str::trim) {
+        let on = match var(name).as_deref().map(str::trim) {
             None | Some("on") => true,
             Some("off") => false,
-            Some(v) => anyhow::bail!("MEMSTORE_LEDGER_COMPACT is on or off, got {v:?}"),
+            Some(v) => anyhow::bail!("{name} is on or off, got {v:?}"),
         };
-        let every = match var("MEMSTORE_LEDGER_COMPACT_EVERY") {
+        let every = match var(&format!("{name}_EVERY")) {
             None => Duration::from_secs(24 * 3600),
-            Some(v) => duration(&v).with_context(|| {
-                format!("MEMSTORE_LEDGER_COMPACT_EVERY is like 24h, 90m or 3600s, got {v:?}")
-            })?,
+            Some(v) => duration(&v)
+                .with_context(|| format!("{name}_EVERY is like 24h, 90m or 3600s, got {v:?}"))?,
         };
         let c = Config {
             on,
-            files: count("MEMSTORE_LEDGER_COMPACT_FILES", 500)?,
+            files: count(&format!("{name}_FILES"), files)?,
             every,
-            max_files: count("MEMSTORE_LEDGER_COMPACT_MAX_FILES", 2000)?,
+            max_files: count(&format!("{name}_MAX_FILES"), max_files)?,
         };
         anyhow::ensure!(
             c.max_files >= c.files,
-            "MEMSTORE_LEDGER_COMPACT_MAX_FILES ({}) is below MEMSTORE_LEDGER_COMPACT_FILES ({}): the timer would \
-             never compact",
+            "{name}_MAX_FILES ({}) is below {name}_FILES ({}): the timer would never compact",
             c.max_files,
             c.files
         );
@@ -280,6 +297,133 @@ async fn compact(store: &Store, trigger: &'static str, before: &LedgerStatus) {
     eprintln!("ledger compaction: {line}");
 }
 
+/// An aggregates compaction of this server's is running.
+static AGGREGATES_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// One maintenance round's look at the summaries of `scopes` (this cell's), on the lease's holder only: in a task
+/// of its own, each scope's table read, then swept or compacted as [`plan`] says, one scope at a time.
+pub(super) fn aggregates_round(st: &Arc<State>, c: &Config, scopes: Vec<crate::Scope>) {
+    if !c.on || scopes.is_empty() || !st.writer.holds() {
+        return;
+    }
+    if AGGREGATES_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            AGGREGATES_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    let done = Done;
+    let (store, c, st2) = (st.writing_store(), c.clone(), st.clone());
+    st.background(async move {
+        let _done = done;
+        for scope in scopes {
+            // The lease lost mid-round: the fenced store would refuse the commit anyway.
+            if !st2.writer.holds() {
+                return;
+            }
+            let status = match store.aggregates_status(&scope).await {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!(
+                        "aggregates compaction: {scope}'s summaries are unreadable: {}",
+                        super::writer::redacted(&e)
+                    );
+                    continue;
+                }
+            };
+            match plan(&c, &status, chrono::Utc::now().timestamp_millis()) {
+                Plan::Nothing => {}
+                Plan::TooBig => eprintln!(
+                    "aggregates compaction: {}",
+                    json!({"scope": scope.to_string(), "result": "needs_cli", "data_files": status.data_files,
+                           "max_files": c.max_files,
+                           "action": format!("run `memstore compact-ledger --aggregates {scope}` once")})
+                ),
+                Plan::Sweep => {
+                    let started = Instant::now();
+                    let result = store.sweep_aggregates(&scope).await;
+                    let ms = started.elapsed().as_millis() as u64;
+                    let (outcome, mut line) = match &result {
+                        Ok(n) => ("swept", json!({"result": "swept", "files_deleted": n, "duration_ms": ms})),
+                        Err(e) => (
+                            "sweep_failed",
+                            json!({"result": "sweep_failed", "duration_ms": ms,
+                                   "error": super::writer::redacted(e)}),
+                        ),
+                    };
+                    line["scope"] = json!(scope.to_string());
+                    let counts = [
+                        ("files_deleted", *result.as_ref().unwrap_or(&0) as u64),
+                        ("duration_ms", ms),
+                    ];
+                    audit_as(&store, "aggregates_compaction", outcome, &counts, &mut line).await;
+                    eprintln!("aggregates compaction: {line}");
+                }
+                Plan::Compact(trigger) => {
+                    compact_aggregates(&store, &scope, trigger, &status).await
+                }
+            }
+        }
+    });
+}
+
+async fn compact_aggregates(
+    store: &Store,
+    scope: &crate::Scope,
+    trigger: &'static str,
+    before: &LedgerStatus,
+) {
+    let started = Instant::now();
+    let result = store
+        .compact_aggregates(scope, &crate::offboard::quiet)
+        .await;
+    let took = started.elapsed();
+    let after = store.aggregates_status(scope).await.ok().flatten();
+    let mut line = json!({
+        "scope": scope.to_string(),
+        "trigger": trigger,
+        "data_files_before": before.data_files,
+        "bytes_before": before.bytes,
+        "duration_ms": took.as_millis() as u64,
+    });
+    let o = line.as_object_mut().unwrap();
+    if let Some(a) = &after {
+        o.insert("data_files_after".into(), json!(a.data_files));
+        o.insert("bytes_after".into(), json!(a.bytes));
+    }
+    let outcome = match &result {
+        Ok(Some(c)) => {
+            o.insert("rows".into(), json!(c.after.rows));
+            o.insert("rows_carried_over".into(), json!(c.late.rows));
+            o.insert("swap_tries".into(), json!(c.swap_tries));
+            o.insert("restarts".into(), json!(c.restarts));
+            "ok"
+        }
+        Ok(None) => "no_table",
+        Err(e) => {
+            o.insert("error".into(), json!(super::writer::redacted(e)));
+            "failed"
+        }
+    };
+    o.insert("result".into(), json!(outcome));
+    let n = |k: &str| line.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let counts = [
+        ("rows", n("rows")),
+        ("rows_carried_over", n("rows_carried_over")),
+        ("data_files_before", n("data_files_before")),
+        ("data_files_after", n("data_files_after")),
+        ("bytes_before", n("bytes_before")),
+        ("bytes_after", n("bytes_after")),
+        ("duration_ms", n("duration_ms")),
+    ];
+    audit_as(store, "aggregates_compaction", outcome, &counts, &mut line).await;
+    eprintln!("aggregates compaction: {line}");
+}
+
 /// The run's audit row (the operator's view), through the fenced store: a server that lost the lease writes none.
 async fn audit(
     store: &Store,
@@ -287,7 +431,17 @@ async fn audit(
     counts: &[(&'static str, u64)],
     line: &mut Value,
 ) {
-    let row = crate::audit::maintenance("ledger_compaction", outcome, counts);
+    audit_as(store, "ledger_compaction", outcome, counts, line).await
+}
+
+async fn audit_as(
+    store: &Store,
+    kind: &'static str,
+    outcome: &'static str,
+    counts: &[(&'static str, u64)],
+    line: &mut Value,
+) {
+    let row = crate::audit::maintenance(kind, outcome, counts);
     let written = match store.check_fence() {
         Ok(()) => store.append_audit(&[row]).await,
         Err(e) => Err(e),

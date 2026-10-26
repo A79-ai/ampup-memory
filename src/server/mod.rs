@@ -1061,9 +1061,11 @@ pub async fn serve_with(
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `MEMSTORE_MAINTAIN_SECS`
     // (default 600; 0: never), keeping the newest `MEMSTORE_MAINTAIN_KEEP` (default 10) of a table that
-    // holds twice that. Each round also looks at the ledger's data files, and the writer lease's holder
-    // compacts it when they pile up (`compaction`, `MEMSTORE_LEDGER_COMPACT*`).
+    // holds twice that. Each round also looks at the ledger's data files and each scope's summaries', and the
+    // writer lease's holder compacts them when they pile up (`compaction`, `MEMSTORE_LEDGER_COMPACT*`,
+    // `MEMSTORE_AGGREGATES_COMPACT*`).
     let compact = compaction::Config::from_env()?;
+    let compact_aggregates = compaction::Config::aggregates_from_env()?;
     let every = std::env::var("MEMSTORE_MAINTAIN_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1085,7 +1087,8 @@ pub async fn serve_with(
                 // The system tables are the catalog's: once a round, by the default cell (as the ledger's
                 // compaction), not again with every scope.
                 let mut system = cell::is_default();
-                for scope in walk.next(&st, &store).await {
+                let scopes = walk.next(&st, &store).await;
+                for scope in scopes.clone() {
                     let with_system = std::mem::take(&mut system);
                     let maintained = store.maintain_over(&scope, keep, 2 * keep, with_system);
                     match crate::log_org::with(scope.org_name(), maintained).await {
@@ -1100,6 +1103,7 @@ pub async fn serve_with(
                     }
                 }
                 compaction::round(&st, &compact).await;
+                compaction::aggregates_round(&st, &compact_aggregates, scopes);
             }
         });
     }

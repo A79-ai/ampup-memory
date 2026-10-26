@@ -431,6 +431,22 @@ impl Store {
         self.table_status(&scope.namespace(), AGGREGATES).await
     }
 
+    /// [`Store::sweep_ledger`] for a scope's summaries. Returns how many files were deleted; 0 if the scope has
+    /// none.
+    pub async fn sweep_aggregates(&self, scope: &Scope) -> Result<usize> {
+        let ns = scope.namespace();
+        let nsi = NamespaceIdent::new(ns.clone());
+        let ident = TableIdent::new(nsi.clone(), AGGREGATES.into());
+        if !self.catalog().namespace_exists(&nsi).await?
+            || !self.catalog().table_exists(&ident).await?
+        {
+            return Ok(0);
+        }
+        let n = self.sweep_rewrite(&ident).await?;
+        self.forget_cached(&ns, AGGREGATES);
+        Ok(n)
+    }
+
     /// `ns.name`'s files as its current snapshot lists them, from its metadata and manifest list alone (no data
     /// file is read): what a compaction would merge, and whether a rewrite of it was interrupted. None if there
     /// is no such table.
