@@ -713,12 +713,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             if !pre {
                 ev["result"] = json!(redact(&head_of(response, 2_000)));
             }
-            let text = client
-                .tool(
-                    "get_advice",
-                    json!({"session_id": id, "question": "-", "event": ev}),
-                )
-                .await?;
+            let text = in_session(
+                &client,
+                &input,
+                json!({"session_id": id, "question": "-", "event": ev}),
+            )
+            .await?;
             let fired: Value =
                 serde_json::from_str(&text).context("get_advice's answer isn't JSON")?;
             let said = fired["text"].as_str().unwrap_or_default().trim();
@@ -1584,14 +1584,19 @@ async fn advise(
     let line = format!(
         "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it){remembered}"
     );
-    let asked = client
-        .tool(
-            "get_advice",
-            json!({"session_id": id, "question": prompt, "max_chars": MAX_ADVICE}),
-        )
-        .await;
+    let asked = in_session(
+        client,
+        input,
+        json!({"session_id": id, "question": prompt, "max_chars": MAX_ADVICE}),
+    )
+    .await;
     let text = match asked {
         Ok(t) => t,
+        // Gone (ended, or not this caller's): its line would name a dead session; the next prompt opens one.
+        Err(e) if session_gone(&e) => {
+            warn(format!("no advice: {e:#}"));
+            return Ok(None);
+        }
         // The session's line and the remembered notes go on without the advice: the agent needs its session id.
         // A call that never got its answer (the memory slow or down) asked nothing: the next prompt asks again.
         // A server's refusal stands.
@@ -1706,13 +1711,30 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     }
     let n = trace.chars().count();
     let tail: String = trace.chars().skip(n.saturating_sub(KEEP_CHARS)).collect();
-    client
-        .tool(
-            "get_advice",
-            json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": tail}),
-        )
-        .await?;
+    in_session(
+        client,
+        input,
+        json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": tail}),
+    )
+    .await?;
     Ok(())
+}
+
+/// `get_advice` in the session this harness opened. A session the server says has ended, or isn't
+/// this caller's, is dropped: its markers go, so the next hook opens a new one instead of asking a dead id.
+async fn in_session(client: &Client, input: &Value, args: Value) -> Result<String> {
+    let answered = client.tool("get_advice", args).await;
+    if let Err(e) = &answered
+        && session_gone(e)
+    {
+        forget_session(input);
+    }
+    answered
+}
+
+fn session_gone(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}");
+    (m.contains("session ") && m.contains(" has ended")) || m.contains("that you started")
 }
 
 /// Ends this harness session's memstore session (`end_session`) with the condensed transcript (none with
@@ -1738,6 +1760,12 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     let ended = client.tool("end_session", args).await;
     // Gone whether or not the end landed: a session the server refuses to end (ended already) is no longer this
     // harness session's, and a stale marker would hold up the next one's.
+    forget_session(input);
+    ended.map(|_| ())
+}
+
+/// Drops this harness session's memstore session markers: the next hook opens a new one.
+fn forget_session(input: &Value) {
     for kind in [
         "session", "advised", "asked", "from", "kept", "opening", "handed", "lined",
     ] {
@@ -1745,7 +1773,6 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
             let _ = std::fs::remove_file(m);
         }
     }
-    ended.map(|_| ())
 }
 
 /// Hands a session-end hook to a copy of this process that outlives it, and returns at once: the copy gets the

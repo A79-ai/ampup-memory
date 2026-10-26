@@ -35,7 +35,10 @@ fn fake_memory(delay: Duration) -> u16 {
                 std::thread::sleep(delay);
                 let call: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let args = &call["params"]["arguments"];
+                // Session `gone` ended server-side: every call in it is refused.
+                let gone = args["session_id"] == "gone";
                 let text = match call["params"]["name"].as_str() {
+                    _ if gone => "session gone has ended".into(),
                     Some("start_session") => json!({"session_id": "s-1"}).to_string(),
                     Some("get_advice") if !args["event"].is_null() => {
                         json!({"op": "inform", "text": "Check the migration ran first."})
@@ -49,7 +52,7 @@ fn fake_memory(delay: Duration) -> u16 {
                     _ => "[]".into(),
                 };
                 let answer = json!({"jsonrpc": "2.0", "id": 1,
-                                    "result": {"content": [{"type": "text", "text": text}]}})
+                                    "result": {"isError": gone, "content": [{"type": "text", "text": text}]}})
                 .to_string();
                 let mut s = stream;
                 let _ = write!(
@@ -289,6 +292,33 @@ fn a_prompt_hands_on_the_open_session_at_once() {
         !said.contains("memstore session: s-1 (pass"),
         "the line handed on twice: {said}"
     );
+}
+
+#[test]
+fn a_session_the_memory_ended_is_dropped_and_reopened() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let port = fake_memory(Duration::from_millis(10));
+    let (sid, cwd) = ("dead-1", home.path());
+    let tool = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
+    // The markers directory, made as the hooks make it; then a session the server has since ended.
+    hook(port, cwd, "pre-tool", input(sid, cwd, tool.clone()));
+    let session = markers(cwd).join(format!("session-{sid}"));
+    std::fs::write(&session, "gone").unwrap();
+    std::fs::write(markers(cwd).join(format!("advised-{sid}")), "").unwrap();
+    // A tool call asks in it, is refused, and drops it.
+    hook(port, cwd, "pre-tool", input(sid, cwd, tool));
+    until("the dead session dropped", || !session.exists());
+    // The next prompt opens a new one.
+    hook(
+        port,
+        cwd,
+        "prompt",
+        input(sid, cwd, json!({"prompt": "deploy the api"})),
+    );
+    until("a new session opened", || {
+        std::fs::read_to_string(&session).is_ok_and(|s| s.trim() == "s-1")
+    });
 }
 
 #[test]
