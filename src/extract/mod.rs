@@ -65,6 +65,7 @@ mod batch;
 pub mod cache;
 pub mod goals;
 mod statements;
+pub mod train_log;
 
 use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
 
@@ -833,6 +834,8 @@ impl Extractor {
                 Ok(v) if self.finished(&v) => match self.text(&url, &v) {
                     Ok(t) if usable(&t) => {
                         self.count(&v, true);
+                        self.log(prompt, &body, max_tokens, &v, &t, true, 0, true)
+                            .await;
                         return Ok(t);
                     }
                     _ => replace = true,
@@ -845,22 +848,77 @@ impl Extractor {
             // A token-fetch failure is the API being unreachable for now, not the episode's fault.
             Auth::Google => Some(google_token().await?),
         };
+        let asked = std::time::Instant::now();
         let (v, raw) = if self.batch {
-            let v = batch::ask(&self.url, key.as_deref(), &self.model, body).await?;
+            let v = batch::ask(&self.url, key.as_deref(), &self.model, body.clone()).await?;
             let raw = v.to_string();
             (v, raw)
         } else {
             self.send(&url, &body, key.as_deref()).await?
         };
+        let latency = asked.elapsed().as_millis() as u64;
         self.count(&v, false);
         let text = self.text(&url, &v)?;
+        let kept = self.finished(&v) && usable(&text);
         if let Some(k) = &cached
-            && self.finished(&v)
-            && usable(&text)
+            && kept
         {
             cache::put(k, &raw, replace).await;
         }
+        self.log(prompt, &body, max_tokens, &v, &text, kept, latency, false)
+            .await;
         Ok(text)
+    }
+
+    /// Logs a call that got a reply to the training log ([`train_log`]), when there is one.
+    #[allow(clippy::too_many_arguments)]
+    async fn log(
+        &self,
+        prompt: &str,
+        body: &Value,
+        max_tokens: u32,
+        v: &Value,
+        text: &str,
+        usable: bool,
+        latency_ms: u64,
+        cached: bool,
+    ) {
+        if !train_log::enabled() {
+            return;
+        }
+        let stop = match self.api {
+            Api::OpenAi => &v["choices"][0]["finish_reason"],
+            Api::Anthropic => &v["stop_reason"],
+            Api::Bedrock => &v["stopReason"],
+        };
+        train_log::record(train_log::Call {
+            backend: &self.backend,
+            model: &self.model,
+            body,
+            prompt,
+            max_tokens,
+            reply: text,
+            finish: stop.as_str(),
+            usable,
+            cached,
+            batch: self.batch,
+            tokens: self.tokens_of(v),
+            latency_ms,
+        })
+        .await;
+    }
+
+    /// The input and output tokens a reply reports.
+    fn tokens_of(&self, v: &Value) -> (u64, u64) {
+        let (read, wrote) = match self.api {
+            Api::OpenAi => (
+                &v["usage"]["prompt_tokens"],
+                &v["usage"]["completion_tokens"],
+            ),
+            Api::Anthropic => (&v["usage"]["input_tokens"], &v["usage"]["output_tokens"]),
+            Api::Bedrock => (&v["usage"]["inputTokens"], &v["usage"]["outputTokens"]),
+        };
+        (read.as_u64().unwrap_or(0), wrote.as_u64().unwrap_or(0))
     }
 
     /// Whether a reply is a whole answer the model-call cache may keep: no error in it, and the model stopped on
@@ -946,15 +1004,7 @@ impl Extractor {
     /// Counts what a reply cost, as the API counted it: what a model run costs, and later its credits. A reply
     /// from the model-call cache (`cached`) cost nothing now: its tokens are counted as saved, and nowhere else.
     fn count(&self, v: &Value, cached: bool) {
-        let (read, wrote) = match self.api {
-            Api::OpenAi => (
-                &v["usage"]["prompt_tokens"],
-                &v["usage"]["completion_tokens"],
-            ),
-            Api::Anthropic => (&v["usage"]["input_tokens"], &v["usage"]["output_tokens"]),
-            Api::Bedrock => (&v["usage"]["inputTokens"], &v["usage"]["outputTokens"]),
-        };
-        let (read, wrote) = (read.as_u64().unwrap_or(0), wrote.as_u64().unwrap_or(0));
+        let (read, wrote) = self.tokens_of(v);
         if cached {
             cache::CALLS.with_label_values(&["hit"]).inc();
             self.usage.add_cached(read, wrote);
@@ -1036,7 +1086,7 @@ struct Read {
 /// Readers standing in for an ACL, one per entry, each holding only that entry: a fact all of them may
 /// read, every reader of the episode may read. (A real reader holds more, so may read more: the
 /// stand-ins only ever under-count.)
-fn audience(acl: &[String]) -> Vec<Principal> {
+pub(crate) fn audience(acl: &[String]) -> Vec<Principal> {
     const NOBODY: &str = "\u{0}";
     acl.iter()
         .filter_map(|a| match a.split_once(':') {
@@ -1191,6 +1241,13 @@ impl Extractor {
         for (i, f) in existing.iter().enumerate() {
             facts.push_str(&format!("E{} | {}\n", i + 1, line(f)));
         }
+        // What the prompt shows of other episodes: if one of them is forgotten, so is this call.
+        // What the prompt shows of other episodes: if one of them is forgotten, so is this call.
+        train_log::also_read(
+            existing
+                .iter()
+                .flat_map(|f| f.source_episodes.iter().cloned()),
+        );
         let fence = fence(&[&facts]);
         let mut prompt = RECONCILE.replace("FENCE", &fence);
         prompt.push_str(&fence);
@@ -1692,7 +1749,19 @@ async fn run_with(
                 let offer = crate::episode_types::of(&ep)
                     .and_then(|k| offers.get(k.name()))
                     .map(|o| &**o);
-                let r = ex.found(schema, offer, listing, &ep).await;
+                let log = train_log::Ctx::episode(
+                    if offer.is_some() { "extract_goal" } else { "extract" },
+                    scope,
+                    &ep,
+                );
+                let r = log.run(ex.found(schema, offer, listing, &ep)).await;
+                log.verdict(match &r {
+                    Ok((facts, refused, why)) => {
+                        json!({"facts_kept": facts.len(), "facts_refused": refused, "why_refused": why})
+                    }
+                    Err(e) => json!({"error": format!("{e:#}").chars().take(300).collect::<String>()}),
+                })
+                .await;
                 (ep, r)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))
@@ -1786,7 +1855,18 @@ async fn run_with(
             let known = &engine;
             let results: Vec<(Episode, Result<Read>)> = futures::stream::iter(wave)
                 .map(|(ep, facts, refused)| async move {
-                    let r = ex.reconcile(store, scope, &ep, facts, refused, known).await;
+                    let log = train_log::Ctx::episode("reconcile", scope, &ep);
+                    let r = log
+                        .run(ex.reconcile(store, scope, &ep, facts, refused, known))
+                        .await;
+                    log.verdict(match &r {
+                        Ok(r) => json!({"facts_kept": r.facts.len(), "repeats": r.repeats,
+                                        "closures": r.closures.len()}),
+                        Err(e) => {
+                            json!({"error": format!("{e:#}").chars().take(300).collect::<String>()})
+                        }
+                    })
+                    .await;
                     (ep, r)
                 })
                 .buffer_unordered(ex.parallel(*PARALLEL))

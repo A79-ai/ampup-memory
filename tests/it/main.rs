@@ -20,6 +20,7 @@ mod org_retract;
 mod rest_catalog;
 mod retention;
 mod security_review;
+mod train_log;
 
 /// Whether the calling test goes on in this process. `cargo test` runs every test of this binary in one
 /// process, so a test that sets process-wide settings (environment variables the server reads, such as

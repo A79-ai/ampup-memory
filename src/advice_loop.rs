@@ -291,7 +291,15 @@ pub async fn judge(
         let f = fence(&[&run]);
         let prompt = JUDGE_PROMPT.replace("{fence}", &f).replace("{run}", &run);
         // The futures are made here, not in a stream's closure, so the server's spawned round stays `Send`.
-        calls.push(async move { (l.answer_id, cx.complete_with(&prompt, 1_000).await) });
+        let log = crate::extract::train_log::Ctx::new(
+            "advice_judge",
+            scope,
+            serde_json::json!({"answer_id": l.answer_id}),
+        );
+        calls.push(async move {
+            let r = log.run(cx.complete_with(&prompt, 1_000)).await;
+            (l.answer_id, r)
+        });
     }
     let answers: Vec<(String, Result<String>)> = futures::stream::iter(calls)
         .buffer_unordered(cx.parallel(PARALLEL))

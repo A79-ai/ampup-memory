@@ -620,6 +620,25 @@ pub async fn serve_with(
             alerts_every,
         ));
     }
+    // The training log, if there is one, is swept of what the memory forgot by paths that don't know of it
+    // (`crate::train_data`), every `MEMSTORE_TRAIN_LOG_SWEEP_SECS` (default 3600).
+    if crate::extract::train_log::enabled() {
+        let st = state.clone();
+        let every = std::env::var("MEMSTORE_TRAIN_LOG_SWEEP_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::from_secs(3600), Duration::from_secs);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if !st.writer.holds() {
+                    continue;
+                }
+                let store = st.store.read().unwrap().clone();
+                sweep_train_log(&store, None).await;
+            }
+        });
+    }
     // Sessions left open end once idle, and ended sessions that were routed advice are judged by the judge model
     // (`crate::sessions`; a small one, `MEMSTORE_JUDGE_MODEL`), every `MEMSTORE_SESSION_SWEEP_SECS` (default 60).
     {
@@ -6243,6 +6262,7 @@ async fn directory_change(
                 rules.as_deref(),
             )
             .await?;
+            sweep_train_log(&store, Some(org)).await;
             return Ok(done);
         }
         let done = if req["op"] == "purge_retracted" {
@@ -6254,6 +6274,7 @@ async fn directory_change(
         };
         // This server's own caches of what was rewritten go with a fresh store.
         renew_store(state);
+        sweep_train_log(&store, org).await;
         return Ok(done);
     }
     let deleting = match req["op"].as_str() {
@@ -6418,9 +6439,25 @@ async fn directory_change(
             .retain(|s| s.org_name() != Some(org.as_str()));
         state.key_uses.lock().unwrap().retain(|_, u| &u.org != org);
         renew_store(state);
+        if let Err(e) = crate::extract::train_log::purge_org(org).await {
+            eprintln!("training log: not purged of org {org}: {e:#}");
+        }
     }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     Ok(json!({"changes": changes, "dry_run": dry_run}))
+}
+
+/// Removes from the training log, if there is one, what the memory has just lost: the calls that read an episode or a
+/// run that is gone from `org` (every org with `None`). A failure is logged: the timer sweeps again.
+async fn sweep_train_log(store: &Store, org: Option<&str>) {
+    if !crate::extract::train_log::enabled() {
+        return;
+    }
+    match crate::train_data::sweep(store, org).await {
+        Ok(done) if done.purged > 0 => eprintln!("training log: purged {} calls", done.purged),
+        Ok(_) => {}
+        Err(e) => eprintln!("training log: sweep failed: {e:#}"),
+    }
 }
 
 /// Replace the server's store with a fresh one on the same catalog (sharing the directory): after memory
@@ -10084,6 +10121,10 @@ async fn forget(store: &Store, scope: &Scope, who: &Principal, episode_id: &str)
         })
         .await?
     {
+        // The calls the training log kept that read it go with it, not at the next sweep.
+        if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", episode_id).await {
+            eprintln!("training log: not purged of episode {episode_id}: {e:#}");
+        }
         Ok(format!("forgot episode {episode_id}"))
     } else {
         Err(ToolError(format!(

@@ -306,6 +306,10 @@ enum Cmd {
     /// Runs for advice to learn from: `runs load` records a file of them, scored or not, in one batch
     #[command(subcommand)]
     Runs(RunsCmd),
+    /// The training log (`MEMSTORE_TRAIN_LOG`): every model call kept whole, so a smaller model can be trained on
+    /// it. `sweep` removes what the memory has since forgotten; `export` writes training examples
+    #[command(subcommand)]
+    TrainLog(TrainLogCmd),
     /// The answer log: what agents asked this memory and the facts their answers cited (`log_answer`), newest
     /// first, as JSON lines
     QaLog {
@@ -651,6 +655,37 @@ enum RunsCmd {
         /// With --local and no --as: the groups `serve --local` was given (default `local`)
         #[arg(long, value_delimiter = ',')]
         groups: Vec<String>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum TrainLogCmd {
+    /// Remove from the log the calls that read an episode or a run the memory has since forgotten (offboarded,
+    /// retained out, retracted, its ACL narrowed to no one). A server does this on a timer; this is the same, now
+    Sweep {
+        /// Only this org's calls (every org's by default)
+        #[arg(long)]
+        org: Option<String>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
+    /// Write a scope's logged calls as JSON-lines training examples: the prompt and the reply to learn, what the
+    /// call read, its outcomes, what later came of it (a note's served runs' rewards), and a train/dev/test split
+    /// by what it read. Only calls whose reply was whole and parsed, whose work did not error and whose sources
+    /// are still there; and only episodes shared with `*`, unless --include-restricted
+    Export {
+        scope: String,
+        /// The file to write
+        #[arg(long)]
+        out: PathBuf,
+        /// Also calls that read what not every reader of the org may read (an episode with a narrower ACL, a
+        /// run's trace, a session): for a model only those readers will use
+        #[arg(long)]
+        include_restricted: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -1075,6 +1110,34 @@ async fn maintain(store: &Store, scope: &str, keep: usize) -> Result<()> {
     Ok(())
 }
 
+async fn train_log(store: &Store, cmd: TrainLogCmd) -> Result<()> {
+    match cmd {
+        TrainLogCmd::Sweep { org, .. } => {
+            let done = memstore::train_data::sweep(store, org.as_deref()).await?;
+            println!("{}", serde_json::to_string(&done)?);
+        }
+        TrainLogCmd::Export {
+            scope,
+            out,
+            include_restricted,
+            ..
+        } => {
+            let file = std::fs::File::create(&out)?;
+            let mut file = std::io::BufWriter::new(file);
+            let done = memstore::train_data::export(
+                store,
+                &Scope::parse(&scope)?,
+                include_restricted,
+                &mut file,
+            )
+            .await?;
+            std::io::Write::flush(&mut file)?;
+            println!("{}", serde_json::to_string(&done)?);
+        }
+    }
+    Ok(())
+}
+
 async fn qa_log(store: &Store, scope: &str) -> Result<()> {
     for l in memstore::qa_log::list(store, &Scope::parse(scope)?, None).await? {
         println!("{}", serde_json::to_string(&l)?);
@@ -1495,6 +1558,17 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         ) => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return runs(&store, r.clone()).await;
+        }
+        Cmd::TrainLog(
+            c @ (TrainLogCmd::Sweep {
+                local: Some(dir), ..
+            }
+            | TrainLogCmd::Export {
+                local: Some(dir), ..
+            }),
+        ) => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return train_log(&store, c.clone()).await;
         }
         Cmd::QaLog {
             scope,
@@ -1940,6 +2014,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::QaLog { scope, .. } => qa_log(&store, &scope).await?,
         Cmd::Runs(r) => runs(&store, r).await?,
+        Cmd::TrainLog(c) => train_log(&store, c).await?,
         Cmd::Compile {
             scope,
             sources,

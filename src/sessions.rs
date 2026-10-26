@@ -1266,7 +1266,12 @@ pub async fn judge(
             .replace("{fence}", &f)
             .replace("{notes}", &notes)
             .replace("{transcript}", &transcript);
-        match cx.complete(&prompt).await {
+        let log = crate::extract::train_log::Ctx::new(
+            "session_judge",
+            scope,
+            json!({"answer_id": l.answer_id}),
+        );
+        match log.run(cx.complete(&prompt)).await {
             Ok(reply) => match json_object(&reply) {
                 Some(v) => verdicts(&v, &s.served),
                 None => json!({"unscored": "the judge's reply has no JSON"}),

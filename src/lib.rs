@@ -59,3 +59,4 @@ pub mod runs;
 pub mod server;
 pub mod sessions;
 pub mod telemetry;
+pub mod train_data;
