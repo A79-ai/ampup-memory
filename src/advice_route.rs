@@ -37,8 +37,9 @@ use serde::Serialize;
 /// then shown.
 pub const SHORTLIST: usize = 60;
 /// How long a routing call waits for the lines' vectors before ranking by keyword alone. The embedding goes on
-/// without it, so the next call finds them in the cache.
-pub const EMBED_WAIT: Duration = Duration::from_secs(10);
+/// without it, so the next call finds them in the cache: a library's first call after a start (about 4 s for 400
+/// lines) costs its ranking, not the agent's wait.
+pub const EMBED_WAIT: Duration = Duration::from_secs(2);
 /// After the embedder fails, routing ranks by keyword alone this long before asking it again.
 pub const EMBED_REST: Duration = Duration::from_secs(60);
 /// BM25's parameters, as the full-text index has them.
@@ -51,6 +52,10 @@ static EMBED_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
 static STEMS: LazyLock<Mutex<HashMap<String, Arc<HashSet<String>>>>> =
     LazyLock::new(Default::default);
 const STEMS_MAX: usize = 50_000;
+/// Each line's vector, by its text: its own cache, so searches (whose tail cache they once shared, and cleared)
+/// never make a routing call embed its library again. Cleared when it passes STEMS_MAX lines.
+static LINE_VECTORS: LazyLock<Mutex<HashMap<String, Arc<Vec<f32>>>>> =
+    LazyLock::new(Default::default);
 
 /// `MEMSTORE_ADVICE_ROUTE_SHORTLIST`: shortlist above this many lines, to this many (default [`SHORTLIST`]); `0`
 /// never shortlists.
@@ -89,6 +94,16 @@ pub async fn shortlist(question: &str, texts: &[String], k: usize) -> (Vec<usize
     if n <= k {
         return kept((0..n).collect(), "none");
     }
+    let (mut order, by) = ranked(question, texts).await;
+    order.truncate(k);
+    order.sort_unstable();
+    kept(order, by)
+}
+
+/// Every line (by its `texts`) as indexes, best for `question` first, and what ranked them (`"keyword+embedding"`,
+/// or `"keyword"` with no vectors).
+pub async fn ranked(question: &str, texts: &[String]) -> (Vec<usize>, &'static str) {
+    let n = texts.len();
     // Keyword: BM25 over the question's informative words, as the full-text index holds them. In order, so the sums
     // (and the ranking) come out the same every time.
     let words: Vec<String> = crate::search::terms(question)
@@ -142,14 +157,92 @@ pub async fn shortlist(question: &str, texts: &[String], k: usize) -> (Vec<usize
             .then(bm25[b].total_cmp(&bm25[a]))
             .then(a.cmp(&b))
     });
-    order.truncate(k);
-    order.sort_unstable();
     let by = if vectors.is_some() {
         "keyword+embedding"
     } else {
         "keyword"
     };
-    kept(order, by)
+    (order, by)
+}
+
+/// Lines a decisions model is asked about: the best ranked.
+pub const DECIDE_LINES: usize = 20;
+/// Longest a routing call waits for the decisions model.
+const DECIDE_WAIT: Duration = Duration::from_secs(5);
+
+/// `MEMSTORE_ADVICE_ROUTE_MIN`: how likely the decisions model must find the best line for it to be served (default
+/// 0.6).
+pub fn decide_min() -> f64 {
+    std::env::var("MEMSTORE_ADVICE_ROUTE_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.6)
+}
+
+/// Which of the lines (by their `texts`) `question` is, as a decisions model judges it ([`crate::decide`]): of the
+/// best [`DECIDE_LINES`] ranked, the one it finds likeliest, if at least [`decide_min`]. One request, a few
+/// hundred milliseconds, where a chat model reads every line and writes a key. The question is the request's
+/// state (data); the instructions are the lines.
+pub async fn decide(
+    d: &crate::decide::Decider,
+    question: &str,
+    texts: &[String],
+) -> anyhow::Result<Option<usize>> {
+    let top: Vec<usize> = if texts.len() <= DECIDE_LINES {
+        (0..texts.len()).collect()
+    } else {
+        let (mut order, _) = ranked(question, texts).await;
+        order.truncate(DECIDE_LINES);
+        order
+    };
+    let questions = top
+        .iter()
+        .map(|&i| {
+            (
+                format!("line{i}"),
+                crate::decide::Question::Likely(format!(
+                    "The state is what a user asked an AI agent to do. How likely is it that doing it is this kind \
+                     of task, so that advice for this kind of task applies: {}",
+                    texts[i].replace('\n', " ")
+                )),
+            )
+        })
+        .collect();
+    // An agent waits on this: a slow decisions model gives way to the chat router rather than stall the turn.
+    let answers = tokio::time::timeout(
+        DECIDE_WAIT,
+        d.decide(&serde_json::json!(question), questions),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("no answer within {DECIDE_WAIT:?}"))??;
+    // The likeliest, the better ranked on a tie.
+    let best = top
+        .iter()
+        .filter_map(|&i| Some((i, answers.get(&format!("line{i}"))?.likely())))
+        .fold(None::<(usize, f64)>, |b, (i, p)| match b {
+            Some((_, bp)) if bp >= p => b,
+            _ => Some((i, p)),
+        });
+    let min = decide_min();
+    match best {
+        Some((i, p)) if p >= min => {
+            eprintln!(
+                "advice: the decisions model ({}) found line {i} of {} likeliest ({p:.2})",
+                d.model(),
+                texts.len()
+            );
+            Ok(Some(i))
+        }
+        b => {
+            eprintln!(
+                "advice: no line of {} likely enough for the decisions model ({}): best {:.2}, at least {min} needed",
+                top.len(),
+                d.model(),
+                b.map_or(0.0, |(_, p)| p)
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// `text`'s words as the full-text index holds them, from the cache when they are there.
@@ -180,7 +273,7 @@ async fn vectors(question: &str, texts: &[String]) -> Option<(Vec<f32>, Vec<Vec<
     let job = tokio::spawn(async move {
         let got = async {
             let q = crate::search::embed_text(&q).await?;
-            let vs = crate::search::embed_tail(&texts).await?;
+            let vs = line_vectors(&texts).await?;
             anyhow::Ok((q, vs))
         }
         .await;
@@ -204,6 +297,33 @@ async fn vectors(question: &str, texts: &[String]) -> Option<(Vec<f32>, Vec<Vec<
             None
         }
     }
+}
+
+/// Each of `texts`' vectors, from [`LINE_VECTORS`] where they are, the rest embedded and kept there.
+async fn line_vectors(texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+    let missing: Vec<String> = {
+        let cache = LINE_VECTORS.lock().unwrap();
+        let set: BTreeSet<&String> = texts.iter().filter(|t| !cache.contains_key(*t)).collect();
+        set.into_iter().cloned().collect()
+    };
+    if !missing.is_empty() {
+        let fresh = crate::search::embed(missing.clone()).await?;
+        let mut cache = LINE_VECTORS.lock().unwrap();
+        if cache.len() + missing.len() > STEMS_MAX {
+            cache.clear();
+        }
+        cache.extend(missing.into_iter().zip(fresh.into_iter().map(Arc::new)));
+    }
+    let cache = LINE_VECTORS.lock().unwrap();
+    texts
+        .iter()
+        .map(|t| {
+            cache
+                .get(t)
+                .map(|v| v.as_ref().clone())
+                .ok_or_else(|| anyhow::anyhow!("a line's vector went from the cache"))
+        })
+        .collect()
 }
 
 /// Which of `lines` the routing model's `reply` names, if one. Each line is its key and the readable names the

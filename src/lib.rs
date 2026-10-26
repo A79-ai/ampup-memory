@@ -42,6 +42,7 @@ pub mod brief;
 pub mod browse;
 pub mod compile;
 pub mod cosign;
+pub mod decide;
 pub mod deployment;
 pub mod extract;
 pub mod feedback;
