@@ -550,6 +550,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             if let Err(e) = ended {
                 warn(format!("the session wasn't ended: {e:#}"));
             }
+            // The rest of its markers: they outlive a compaction, not the harness session.
+            for kind in ["recalled", "remembered"] {
+                if let Some(m) = marker(kind, session_of(&input)) {
+                    let _ = std::fs::remove_file(m);
+                }
+            }
             remembered
         }
         "session-end" => remember_session(&client, &input, 0, harness).await,
@@ -570,6 +576,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         "stop" => remember_session(&client, &input, EVERY, harness).await,
         // The copy a start hands the session's opening and its starter import to.
         "session-start" if detached => {
+            prune_markers();
             let (opened, imported) = tokio::join!(
                 continue_or_open(&client, &input, harness),
                 import_starter(&client, &input)
@@ -580,8 +587,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             opened.map(|_| ())
         }
         "session-start" => {
-            let repo = repo_name(&input);
-            let about = format!("about {repo}");
+            // What the memory holds about the repo; outside one, a directory's name finds nothing it's about.
+            let repo = git_repo(&input);
+            let about = format!("about {}", repo.as_deref().unwrap_or_default());
             let (opened, recalled, imported) = tokio::join!(
                 async {
                     match opened_apart {
@@ -590,7 +598,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                         false => continue_or_open(&client, &input, harness).await,
                     }
                 },
-                recall(&client, &repo, &about),
+                async {
+                    match &repo {
+                        Some(r) => recall(&client, r, &about).await,
+                        None => Ok(None),
+                    }
+                },
                 async {
                     match opened_apart {
                         true => Ok(()),
@@ -887,11 +900,47 @@ async fn report(client: &Client) -> Result<()> {
     Ok(())
 }
 
-/// The repo the session runs in: the git top level's name, else the working directory's.
+/// The repo the session runs in: [`git_repo`], else the working directory's name.
 fn repo_name(input: &Value) -> String {
-    repo_root(input)
-        .file_name()
-        .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
+    git_repo(input).unwrap_or_else(|| {
+        repo_root(input)
+            .file_name()
+            .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
+    })
+}
+
+/// The name of the git repository the session runs in, the same from every clone and worktree of it: its
+/// origin's (`github.com/acme/app.git` is `app`), else its main checkout's directory. None
+/// outside a git checkout.
+fn git_repo(input: &Value) -> Option<String> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-C", cwd_of(input)])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let last = |p: &str| {
+        p.trim_end_matches('/')
+            .rsplit(['/', ':'])
+            .next()
+            .map(|n| n.trim_end_matches(".git").to_string())
+            .filter(|n| !n.is_empty())
+    };
+    if let Some(n) = git(&["config", "--get", "remote.origin.url"]).and_then(|u| last(&u)) {
+        return Some(n);
+    }
+    // A worktree's common git dir is its main checkout's `.git`.
+    let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = Path::new(&common);
+    let main = match common.file_name().is_some_and(|n| n == ".git") {
+        true => common.parent()?,
+        false => common,
+    };
+    last(&main.to_string_lossy())
 }
 
 /// The repository the session works in: the top level of its directory's checkout, else the directory.
@@ -1127,6 +1176,41 @@ fn marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
     m.is_dir().then(|| dir.join(format!("{kind}-{session}")))
 }
 
+/// Removes per-session markers a week old: those of harness sessions that never reached their end (killed, or a
+/// harness with no end hook), which would otherwise pile up.
+fn prune_markers() {
+    const KINDS: [&str; 8] = [
+        "session",
+        "advised",
+        "asked",
+        "from",
+        "kept",
+        "opening",
+        "recalled",
+        "remembered",
+    ];
+    let Some(dir) = marker("prune", "x").and_then(|m| m.parent().map(Path::to_path_buf)) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|n| n.split_once('-'))
+            .is_some_and(|(kind, _)| KINDS.contains(&kind));
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
+            t.elapsed()
+                .is_ok_and(|a| a > Duration::from_secs(7 * 86_400))
+        });
+        if ours && old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Whether this is the first time the session does `kind` (recall, asking for advice): a marker file per session.
 fn first(kind: &str, session: &str) -> bool {
     let Some(marker) = marker(kind, session) else {
@@ -1276,12 +1360,22 @@ async fn advise(
     if !first("asked", session_of(input)) {
         return Ok(None);
     }
-    let text = client
+    let asked = client
         .tool(
             "get_advice",
             json!({"session_id": id, "question": prompt, "max_chars": MAX_ADVICE}),
         )
-        .await?;
+        .await;
+    // A call that never got its answer (the memory slow or down) asked nothing: the next prompt asks again. A
+    // server's refusal stands.
+    let text = asked.inspect_err(|e| {
+        let unanswered = e
+            .chain()
+            .any(|c| c.downcast_ref::<reqwest::Error>().is_some());
+        if let Some(m) = marker("asked", session_of(input)).filter(|_| unanswered) {
+            let _ = std::fs::remove_file(m);
+        }
+    })?;
     let line = format!(
         "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it)"
     );

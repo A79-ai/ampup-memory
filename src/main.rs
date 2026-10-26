@@ -789,11 +789,15 @@ enum CheckCmd {
 
 /// jemalloc, not glibc's malloc: glibc keeps freed memory in its per-thread arenas (staging's server held
 /// 0.7 to 1 GB "free but held" with `malloc_trim` every 5 minutes), where jemalloc returns it as it decays.
+/// Not in a dylib build: the dependencies' dylib allocates with the system allocator, and memory one allocator
+/// hands out and the other frees aborts the process at startup.
+#[cfg(not(feature = "dylib"))]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// jemalloc's counters for the memory log: what is allocated, what its pages hold resident, and the
 /// difference, the freed memory it hasn't returned yet.
+#[cfg(not(feature = "dylib"))]
 fn jemalloc_stats() -> String {
     use tikv_jemalloc_ctl::{epoch, stats};
     let _ = epoch::advance();
@@ -814,6 +818,7 @@ fn jemalloc_stats() -> String {
 }
 
 fn main() -> Result<()> {
+    #[cfg(not(feature = "dylib"))]
     let _ = memstore::metrics::ALLOCATOR_STATS.set(jemalloc_stats);
     let cli = Cli::parse();
     if let Some(c) = &cli.context {
