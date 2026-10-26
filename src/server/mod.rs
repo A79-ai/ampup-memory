@@ -8434,6 +8434,7 @@ const DEFAULT_TOOLS: [&str; 9] = [
 fn lean_search() -> Value {
     json!({
         "name": "search_memory",
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
         "description": "Search the team memory: facts extracted from the organization's conversations, documents \
             and systems, with their source text. One numbered result per entity: its id and name, when, the \
             facts about it, and pointers such as [e1 t192] (episode e1, its turn 192; get_episode reads it). \
@@ -8527,6 +8528,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     let mut tools = vec![
         json!({
                 "name": "query_memory",
+                "annotations": {"readOnlyHint": true, "openWorldHint": false},
                 "description": format!("{}{types}", query_guide(schema)),
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "object", "description": "The query (see above)"},
@@ -8534,6 +8536,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }),
         json!({
                 "name": "get_entity",
+                "annotations": {"readOnlyHint": true, "openWorldHint": false},
                 "description": "Everything the memory holds about one entity, by id (<type>:<key>, as query results give it, \
                     or the key with its type): its current values, each with the source episodes and quote it came from. \
                     Use query_memory to find ids by filters or by name.",
@@ -8546,6 +8549,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }),
         json!({
                 "name": "search_memory",
+                "annotations": {"readOnlyHint": true, "openWorldHint": false},
                 "description": "Search the team memory: facts extracted from the organization's conversations, \
                     documents and systems, and their source text. The answer is compact text with one numbered \
                     result per entity (an item a conversation opens, such as a commitment, shows on one line \
@@ -8588,6 +8592,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
         }),
         json!({
                 "name": "get_episode",
+                "annotations": {"readOnlyHint": true, "openWorldHint": false},
                 "description": "The source text of an episode (a Slack thread, PR, call, doc) by \
                     its id (search_memory's Sources list, or a fact's source_episodes). A short one comes \
                     back whole. A long one \
@@ -9730,6 +9735,7 @@ fn brief_tool(kind: &str) -> Value {
 fn list_briefs_tool(kind: &str) -> Value {
     json!({
         "name": "list_briefs",
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
         "description": format!("The {kind}s with a summary you may read, newest summary first: each one's id (for \
             get_brief), when it was summarised, over how many episodes, and how many elements and items it scores. \
             Find one by name with query; page with offset."),

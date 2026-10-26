@@ -65,12 +65,15 @@ fn now_secs() -> u64 {
 /// plugin's `.mcp.json`, Cursor, Codex). Each JSON-RPC message read is sent to `/mcp` as [`Client::from_env`]
 /// would send it, signed in as the CLI is, and the answer written back on its own line; a notification's
 /// empty answer writes nothing. A request that fails is answered with a JSON-RPC error, so the client sees
-/// why instead of hanging.
+/// why instead of hanging. Tool calls run at once, each answered when it is done (JSON-RPC matches answers by
+/// id): a quick `get_episode` never waits behind a slow search. Everything else is answered in order.
 pub async fn bridge() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let client = Client::from_env(Duration::from_secs(120));
+    let client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)));
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
+    // One answer written at a time, each whole on its line.
+    let out = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let mut calls = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -90,17 +93,37 @@ pub async fn bridge() -> Result<()> {
             m => has_id(m),
         };
         let id = msg.get("id").filter(|id| !id.is_null()).cloned();
-        let answer = match client.send("/mcp", &msg).await {
-            Ok(a) => a.filter(|_| asks),
-            Err(e) => id.map(|id| {
-                json!({"jsonrpc": "2.0", "id": id,
-                       "error": {"code": -32603, "message": format!("{e:#}")}})
-            }),
+        let tool_call = msg["method"] == "tools/call";
+        let (client, out) = (client.clone(), out.clone());
+        let answer = async move {
+            let answer = match client.send("/mcp", &msg).await {
+                Ok(a) => a.filter(|_| asks),
+                Err(e) => id.map(|id| {
+                    json!({"jsonrpc": "2.0", "id": id,
+                           "error": {"code": -32603, "message": format!("{e:#}")}})
+                }),
+            };
+            if let Some(a) = answer {
+                let mut out = out.lock().await;
+                out.write_all(format!("{a}\n").as_bytes()).await?;
+                out.flush().await?;
+            }
+            anyhow::Ok(())
         };
-        if let Some(a) = answer {
-            out.write_all(format!("{a}\n").as_bytes()).await?;
-            out.flush().await?;
+        match tool_call {
+            true => {
+                calls.spawn(answer);
+            }
+            false => answer.await?,
         }
+        // Finished calls' results, so a failed write (the client gone) ends the bridge.
+        while let Some(done) = calls.try_join_next() {
+            done??;
+        }
+    }
+    // Input closed: the calls still running are answered before the bridge exits.
+    while let Some(done) = calls.join_next().await {
+        done??;
     }
     Ok(())
 }
