@@ -1078,8 +1078,12 @@ pub async fn search(
     // (bm25, distance) per (episode, chunk), and the passage.
     let mut hits: HashMap<(String, i32), Ranked> = HashMap::new();
     let mut fetch = k * search::FETCH_MULTIPLE;
+    // Per round, for the slow search's line: how many it asked for, each query's own time and row count,
+    // the rows' fetch, and how many of those rows the caller may see.
+    let mut rounds: Vec<String> = vec![];
     if let Some(ds) = index.passages.as_ref().filter(|_| !nothing) {
         loop {
+            let round_t = std::time::Instant::now();
             let mut saturated = false;
             // The keyword and the vector query run at once; their rows are taken in this order after.
             let mut queries = vec![];
@@ -1101,6 +1105,7 @@ pub async fn search(
                 // Row ids only: the rows come from the row cache (see `search::rows`).
                 let (q_vec, sql) = (&q_vec, &sql);
                 queries.push(async move {
+                    let q_t = std::time::Instant::now();
                     // Without a vector index, the embeddings held in memory are searched.
                     let flat = match by_vector {
                         true => {
@@ -1113,10 +1118,17 @@ pub async fn search(
                         Some(ids) => ids,
                         None => search::rows::ids(scan).await?,
                     };
-                    anyhow::Ok((by_vector, ids))
+                    anyhow::Ok((by_vector, ids, q_t.elapsed().as_millis()))
                 });
             }
             let lists = futures::future::try_join_all(queries).await?;
+            let queried = round_t.elapsed().as_millis();
+            let mut round = format!("fetch {fetch}:");
+            for (by_vector, l, ms) in &lists {
+                let what = if *by_vector { "vector" } else { "keyword" };
+                round.push_str(&format!(" {what} {ms} ms {} rows,", l.len()));
+            }
+            let lists: Vec<_> = lists.into_iter().map(|(v, l, _)| (v, l)).collect();
             let ids: Vec<u64> = lists
                 .iter()
                 .flat_map(|(_, l)| l.iter().map(|(id, _)| *id))
@@ -1126,6 +1138,8 @@ pub async fn search(
                 .copied()
                 .zip(ROWS.get(ds, &ids, COLUMNS, |b| Ok(decode(b))).await?)
                 .collect();
+            let fetched = round_t.elapsed().as_millis() - queried;
+            let mut seen = 0;
             for (by_vector, list) in lists {
                 saturated |= list.len() >= fetch;
                 for (id, x) in list {
@@ -1133,6 +1147,7 @@ pub async fn search(
                     if !held(file) || !visible(p) {
                         continue;
                     }
+                    seen += 1;
                     let x = x.unwrap_or(0.0);
                     let e = hits.entry((p.episode_id.clone(), p.chunk)).or_insert((
                         p.clone(),
@@ -1146,6 +1161,10 @@ pub async fn search(
                     }
                 }
             }
+            rounds.push(format!(
+                "{round} rows fetched in {fetched} ms, {seen} of {} visible",
+                ids.len()
+            ));
             mark!("scan");
             let episodes = hits.keys().map(|(e, _)| e).collect::<HashSet<_>>().len();
             if episodes >= k || !saturated || fetch >= search::MAX_FETCH {
@@ -1190,11 +1209,12 @@ pub async fn search(
     if t0.elapsed() >= SLOW_SEARCH {
         let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
         eprintln!(
-            "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids)",
+            "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids; rounds: {})",
             t0.elapsed().as_millis(),
             phases.join(", "),
             tail_len,
             narrow_len,
+            rounds.join(" | "),
         );
     }
     Ok(out)

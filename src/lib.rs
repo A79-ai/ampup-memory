@@ -3,6 +3,10 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+// The request handler's future holds DataFusion plans, and proving it Send/Sync went past the default limit
+// (128) on CI once two changes each grew it a little (E0275 on the hyper service in server/mod.rs).
+#![recursion_limit = "256"]
+
 // The store, its storage and its read paths are memstore-core (crates/memstore-core); this crate is what runs on
 // them: the server, the agent loop, extraction and the CLI's commands. Every core item is here at the same path.
 pub use memstore_core::*;
