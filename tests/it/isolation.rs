@@ -483,6 +483,17 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .as_str()
         .unwrap()
         .to_string();
+    // A session its owner names (a harness's own session id) is opened by its first step, and is as much theirs.
+    let named = "carol-named-session-01";
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "get_advice",
+        json!({"session_id": named, "question": format!("{SESSION} next"), "moment": "done"}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
     for other in ["alice@acme.com", "bob@acme.com", "erin@globex.com"] {
         for (tool, args) in [
             ("get_advice", json!({"session_id": sid, "question": "next"})),
@@ -506,6 +517,16 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             );
             assert!(!text.contains(SESSION), "{other} {tool}: {raw}");
         }
+        // Naming carol's name for a session reaches a session of their own, never hers.
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &person(other),
+            "end_session",
+            json!({"session_id": named, "transcript": "User: planted", "outcome": "planted"}),
+        )
+        .await;
+        assert!(!raw.contains(SESSION), "{other} ending carol's name: {raw}");
     }
     let transcript = format!("User: {SESSION} plan the launch\nClaude: {SESSION} launch planned");
     let (_, raw) = mcp_call(
@@ -517,10 +538,24 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     )
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
-    let session_episode = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
+    // Session rows are held and committed in batches: what the log holds once they are.
+    memstore::sessions::flush().await.unwrap();
+    let logged = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
         .await
-        .unwrap()
-        .into_iter()
+        .unwrap();
+    let hers: Vec<_> = logged
+        .iter()
+        .filter(|l| l.answer_id.starts_with(&format!("{named}.")) && l.asker == "carol@acme.com")
+        .collect();
+    assert_eq!(hers.len(), 1, "carol's named session: {logged:?}");
+    let part = hers[0].session.as_ref().unwrap();
+    assert!(
+        part.ended_at.is_none() && part.conversation.is_none() && hers[0].answer.is_none(),
+        "carol's named session untouched by the others naming it: {:?}",
+        hers[0]
+    );
+    let session_episode = logged
+        .iter()
         .find(|l| l.answer_id == sid)
         .and_then(|l| l.episodes.first().cloned())
         .expect("the session's transcript");

@@ -686,6 +686,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
 
+    // Carol is in a session as she is forgotten: its row is held for the next flush (`memstore::sessions`), not
+    // committed yet.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "start_session", "arguments": {"context": "xqcarolsession plan the launch"}}});
+    let (_, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
+    assert!(raw.contains("session_id"), "{raw}");
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -750,8 +756,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         },
     )
     .await;
-    // And from every file: tables, old snapshots, bodies, the search index.
-    for t in carol_tags {
+    // And from every file: tables, old snapshots, bodies, the search index. Her held session row too: the flush
+    // after the forget doesn't bring it back.
+    memstore::sessions::flush().await.unwrap();
+    for t in carol_tags.iter().chain(&["xqcarolsession"]) {
         assert!(
             in_files(t).is_empty(),
             "{t} still stored: {:?}",

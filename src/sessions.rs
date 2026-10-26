@@ -126,33 +126,43 @@ fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args[key].as_str().map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// Opens a session for `who`, its transcript to be kept to `acl`. Returns its entry, not yet written: the caller
-/// writes it with [`opened`], or drops it with [`abandon`].
+/// Opens a session for `who`, its transcript to be kept to `acl`, with the id `named` if the caller named one
+/// (else a new one). Its row is held in [`BUFFER`] at once, so its steps find it; the caller records its advice
+/// with [`opened`], or drops it with [`abandon`].
 pub async fn start(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     acl: &[String],
     args: &Value,
+    named: Option<&str>,
 ) -> Result<Logged> {
     crate::qa_log::daily_cap(store, scope, who)
         .await
         .map_err(relay)?;
     crate::phases::mark("daily cap");
     let since = now_micros() - 86_400_000_000;
-    let today = crate::qa_log::list(store, scope, None)
-        .await?
+    let all = crate::qa_log::list(store, scope, None).await?;
+    // A named id is new: one the log has (anyone's, of any kind) is never taken over.
+    if let Some(n) = named
+        && all.iter().any(|l| l.answer_id == n)
+    {
+        return Err(refuse(format!("no session {n} that you started")));
+    }
+    let logged: std::collections::HashSet<String> = all
         .into_iter()
         .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
-        .count();
+        .map(|l| l.answer_id)
+        .collect();
     crate::phases::mark("sessions today");
     let harness = text(args, "harness").map(|h| head(h, 40));
     // The log is the catalog owner's to read: secret-looking words never reach it.
     let context = text(args, "context")
         .map_or_else(String::new, |c| crate::hook::redact(&head(c, MAX_CONTEXT)));
-    // A uniform draw from the id's random bits.
-    let id = uuid::Uuid::new_v4();
-    let draw = u32::from_be_bytes(id.as_bytes()[..4].try_into().unwrap()) as f64 / u32::MAX as f64;
+    // A uniform draw from the server's random bits, never the id's: a caller naming its session can't pick its arm.
+    let random = uuid::Uuid::new_v4();
+    let draw =
+        u32::from_be_bytes(random.as_bytes()[..4].try_into().unwrap()) as f64 / u32::MAX as f64;
     let arm = if draw < holdout_share() {
         "holdout"
     } else if draw < holdout_share() + trial_share() {
@@ -161,7 +171,7 @@ pub async fn start(
         "advice"
     };
     let l = Logged {
-        answer_id: id.to_string(),
+        answer_id: named.map_or_else(|| random.to_string(), String::from),
         asker: who.user().to_string(),
         question: context,
         asked_at: now_micros(),
@@ -174,13 +184,20 @@ pub async fn start(
         }),
         ..Default::default()
     };
-    // Counted with the ones still being written, and registered under the same lock, so a burst of starts can't
-    // pass the cap while their rows are in flight.
-    let mut unwritten = UNWRITTEN.lock().unwrap();
-    let today = today
-        + unwritten
+    // Counted with the ones not committed yet, and held under the same lock, so a burst of starts can't pass the
+    // cap while their rows wait for the flush.
+    let ns = scope.namespace();
+    let mut buffer = BUFFER.lock().unwrap();
+    let today = logged.len()
+        + buffer
             .iter()
-            .filter(|((ns, _), (asker, _))| *ns == scope.namespace() && asker == who.user())
+            .filter(|((n, id), h)| {
+                *n == ns
+                    && h.l.asker == who.user()
+                    && h.l.kind.as_deref() == Some(KIND)
+                    && h.l.asked_at >= since
+                    && !logged.contains(id)
+            })
             .count();
     if today >= max_per_day() {
         return Err(refuse(format!(
@@ -188,34 +205,28 @@ pub async fn start(
             who.user()
         )));
     }
-    let (done, _) = tokio::sync::watch::channel(false);
-    unwritten.insert(
-        (scope.namespace(), l.answer_id.clone()),
-        (l.asker.clone(), done),
-    );
+    if buffer.len() >= MAX_HELD {
+        return Err(refuse(format!(
+            "sessions can't be kept right now: {} steps wait to be written",
+            buffer.len()
+        )));
+    }
+    if named.is_some() && buffer.contains_key(&(ns, l.answer_id.clone())) {
+        return Err(refuse(format!("session {} is open already", l.answer_id)));
+    }
+    hold(&mut buffer, store, scope, who.user(), l.clone());
     Ok(l)
 }
 
-/// Drops session `l` that [`start`] opened but that is never to be written (its opening failed).
+/// Drops session `l` that [`start`] opened but whose opening failed: it is never written.
 pub fn abandon(scope: &Scope, l: &Logged) {
-    let key = (scope.namespace(), l.answer_id.clone());
-    if let Some((_, done)) = UNWRITTEN.lock().unwrap().remove(&key) {
-        done.send_replace(true);
-    }
+    BUFFER
+        .lock()
+        .unwrap()
+        .remove(&(scope.namespace(), l.answer_id.clone()));
 }
 
-/// Sessions opened whose first row is still being written, by namespace and id, each with its asker and the
-/// signal its write sends once done: opening a session never waits on that commit (an Iceberg commit on GCS takes
-/// seconds), and a step of the session waits for it in [`find`], so the step's own row is the newer one. Kept in
-/// this process: a cell's sessions are served by one.
-type Unwritten =
-    std::collections::HashMap<(String, String), (String, tokio::sync::watch::Sender<bool>)>;
-static UNWRITTEN: std::sync::LazyLock<std::sync::Mutex<Unwritten>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// Records the advice `found` in session `l` that [`start`] just opened, and writes its first row in the
-/// background. A server that stops before the row lands loses the session (its owner's next step is refused, and
-/// the hooks open another).
+/// Records the advice `found` in session `l` that [`start`] just opened. Its row is committed with the next flush.
 pub async fn opened(
     store: &Store,
     scope: &Scope,
@@ -229,52 +240,279 @@ pub async fn opened(
             return Err(e);
         }
     };
-    let key = (scope.namespace(), l.answer_id.clone());
-    let (store, scope) = (store.clone(), scope.clone());
-    tokio::spawn(async move {
-        for wait in [2, 8, 0] {
-            let wrote = tokio::time::timeout(WRITE_WITHIN, store.write_qa(&scope, &l.asker, &l))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("no commit in {WRITE_WITHIN:?}")));
-            match wrote {
-                Ok(()) => break,
-                Err(e) if wait > 0 => {
-                    eprintln!(
-                        "memstore: session {} not written yet, again in {wait} s: {e:#}",
-                        key.1
-                    );
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
-                }
-                Err(e) => eprintln!("memstore: session {} lost, never written: {e:#}", key.1),
-            }
-        }
-        abandon(&scope, &l);
-    });
+    let asker = l.asker.clone();
+    put(store, scope, &asker, l);
     Ok(served)
 }
 
-/// Longest a session's first row may take to commit, each try.
-const WRITE_WITHIN: Duration = Duration::from_secs(30);
-/// Longest a step waits for its session's first row before it is refused: a turn never stalls on it for long.
-const OPENING_WAIT: Duration = Duration::from_secs(20);
+/// The session `id` stands for, for `who`: itself if a session has that id (one start_session opened), else the
+/// session `who` named `id` (a harness's own session id, say), opened now if it isn't yet. A name is its caller's
+/// own: kept as the name and a hash of who named it, so no one else naming it reaches or takes it. A session someone
+/// else opened is left alone, and [`find`] refuses the caller.
+pub async fn open_named(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    acl: &[String],
+    id: &str,
+    context: &str,
+) -> Result<String> {
+    let sessions = list(store, scope).await?;
+    if sessions.iter().any(|l| l.answer_id == id) {
+        return Ok(id.to_string());
+    }
+    let named = (8..=MAX_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !named {
+        return Err(refuse(format!("no session {id} that you started")));
+    }
+    let own = {
+        use sha2::Digest as _;
+        let h = sha2::Sha256::digest(crate::people::directory::user_id(who.user()).as_bytes());
+        let hash: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{id}.{hash}")
+    };
+    if sessions.iter().any(|l| l.answer_id == own) {
+        return Ok(own);
+    }
+    let opening = json!({"harness": "named", "context": context});
+    let l = start(store, scope, who, acl, &opening, Some(&own)).await?;
+    opened(store, scope, l, None).await?;
+    Ok(own)
+}
 
-/// Session `id`, as it stands, if `who` started it. Waits for its first row if that is still being written.
-pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
-    let waiting = UNWRITTEN
+/// Longest session id a caller may name.
+const MAX_ID: usize = 64;
+
+/// A session row not committed yet: the session as it stands, the store and actor it is written with, and its
+/// version (a row changed during a flush stays for the next one).
+#[derive(Clone)]
+struct Held {
+    l: Logged,
+    store: Store,
+    scope: Scope,
+    actor: String,
+    version: u64,
+}
+
+type Buffer = std::collections::HashMap<(String, String), Held>;
+
+/// Session rows not committed yet, by namespace and id: one per session, its newest. Every session step holds its
+/// row here, and [`flush`] commits them together every `MEMSTORE_SESSION_FLUSH_SECS` (one Iceberg commit per
+/// scope a minute, not one per step, each of which takes seconds on GCS), so no step waits on a commit. Reads
+/// ([`list`], [`find`]) see them over the log. Held in this process: a cell's sessions are served by one, a server
+/// stopping flushes first, and one that dies loses at most the last interval's steps.
+static BUFFER: std::sync::LazyLock<std::sync::Mutex<Buffer>> =
+    std::sync::LazyLock::new(Default::default);
+static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Rows held that make [`flush_every`] flush before its interval is up.
+const FLUSH_ROWS: usize = 500;
+/// Rows held past which no session is opened (the catalog has been refusing the flush).
+const MAX_HELD: usize = 20_000;
+/// Held while [`list`] reads the log and the held rows, and by [`flush`] while it drops rows it committed: a read
+/// never misses a row that left the buffer for the log between its two reads.
+static SETTLING: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(Default::default);
+static FLUSH_NOW: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(Default::default);
+/// One flush at a time.
+static FLUSHING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: Logged) {
+    l.updated_at = now_micros();
+    let version = VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    buffer.insert(
+        (scope.namespace(), l.answer_id.clone()),
+        Held {
+            l,
+            store: store.clone(),
+            scope: scope.clone(),
+            actor: actor.to_string(),
+            version,
+        },
+    );
+    if buffer.len() >= FLUSH_ROWS {
+        FLUSH_NOW.notify_one();
+    }
+}
+
+/// Holds session row `l` (written by `actor`) for the next flush.
+fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
+    hold(&mut BUFFER.lock().unwrap(), store, scope, actor, l);
+}
+
+/// How often held session rows are committed: `MEMSTORE_SESSION_FLUSH_SECS`, default 60.
+pub fn flush_interval() -> Duration {
+    Duration::from_secs(
+        std::env::var("MEMSTORE_SESSION_FLUSH_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(60),
+    )
+}
+
+/// What one flush commits: per namespace and actor, the store, scope, rows, and their keys and versions.
+type Groups = BTreeMap<(String, String), (Store, Scope, Vec<Logged>, Vec<((String, String), u64)>)>;
+
+/// Commits the held session rows, one commit per scope and actor; returns how many. A row whose asker was removed
+/// from its org (forgotten, offboarded) or disabled since, or whose org was deleted, is dropped, never written: it
+/// would bring back what the forget deleted. Rows that fail stay for the next flush.
+pub async fn flush() -> Result<usize> {
+    let _one = FLUSHING.lock().await;
+    let held: Vec<((String, String), Held)> = BUFFER
         .lock()
         .unwrap()
-        .get(&(scope.namespace(), id.to_string()))
-        .map(|(_, done)| done.subscribe());
-    if let Some(mut w) = waiting
-        && tokio::time::timeout(OPENING_WAIT, w.wait_for(|done| *done))
-            .await
-            .is_err()
-    {
-        return Err(refuse(format!(
-            "session {id} is still being opened: try again shortly"
-        )));
+        .iter()
+        .map(|(k, h)| (k.clone(), h.clone()))
+        .collect();
+    let Some(any) = held.first().map(|(_, h)| h.store.clone()) else {
+        return Ok(0);
+    };
+    let dir = Directory::fresh(&any).await?;
+    let mut groups = Groups::new();
+    let mut dropped = vec![];
+    for (key, h) in held {
+        if !still_theirs(&dir, &h.scope, &h.l) {
+            dropped.push((key, h.version));
+            continue;
+        }
+        let g = groups
+            .entry((key.0.clone(), h.actor))
+            .or_insert_with(|| (h.store, h.scope, vec![], vec![]));
+        g.2.push(h.l);
+        g.3.push((key, h.version));
     }
-    crate::qa_log::list(store, scope, None)
+    if !dropped.is_empty() {
+        eprintln!(
+            "memstore: {} session rows dropped, not written: their askers left their orgs",
+            dropped.len()
+        );
+        settle(&dropped).await;
+    }
+    let (mut written, mut failed) = (0, None);
+    for ((ns, actor), (store, scope, rows, keys)) in groups {
+        match store.write_qa_rows(&scope, &actor, &rows).await {
+            Ok(()) => {
+                written += rows.len();
+                settle(&keys).await;
+                // A forget that ran while these were committed found none of them: it runs again for the askers it
+                // removed, so what they wrote doesn't outlive it.
+                let now = Directory::fresh(&store).await?;
+                let left: std::collections::BTreeSet<&str> = rows
+                    .iter()
+                    .filter(|l| !still_theirs(&now, &scope, l))
+                    .map(|l| l.asker.as_str())
+                    .collect();
+                for asker in left {
+                    eprintln!("memstore: session rows in {ns} forgotten again: their asker left");
+                    store.forget_in(&ns, asker).await?;
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "memstore: {} session rows in {ns} not written yet (kept): {e:#}",
+                    rows.len()
+                );
+                failed = Some(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) if written == 0 => Err(e),
+        _ => Ok(written),
+    }
+}
+
+/// Drops the rows `done` from the buffer, each unless it changed since it was read for the flush.
+async fn settle(done: &[((String, String), u64)]) {
+    let _settling = SETTLING.write().await;
+    let mut buffer = BUFFER.lock().unwrap();
+    for (k, v) in done {
+        if buffer.get(k).is_some_and(|h| h.version == *v) {
+            buffer.remove(k);
+        }
+    }
+}
+
+/// Whether row `l`'s asker may still have it in `scope`: not disabled, not removed from its org, and the org neither
+/// deleted nor made again since the session opened (a new org of the same name is another tenant).
+fn still_theirs(dir: &Directory, scope: &Scope, l: &Logged) -> bool {
+    let id = crate::people::directory::user_id(&l.asker);
+    if dir.disabled.get(&id) == Some(&true) {
+        return false;
+    }
+    let Some(org) = scope.org_name() else {
+        return true;
+    };
+    if dir.purging.contains(org) || dir.purged.contains(org) {
+        return false;
+    }
+    dir.orgs
+        .get(org)
+        .is_some_and(|o| !o.removed(&id) && l.asked_at >= o.created_at)
+}
+
+/// Flushes the held session rows every [`flush_interval`], or sooner when many are held.
+pub async fn flush_every() {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(flush_interval()) => {}
+            _ = FLUSH_NOW.notified() => {}
+        }
+        if let Err(e) = flush().await {
+            eprintln!("memstore: session rows not written yet (kept): {e:#}");
+            // A catalog refusing isn't asked again at once, however many rows wait.
+            tokio::time::sleep(flush_interval()).await;
+        }
+    }
+}
+
+/// The scope's sessions as they stand: the log's, with the rows held for the next flush over them (an end its
+/// agent made is final, as in the log).
+pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
+    let settling = SETTLING.read().await;
+    let mut all = crate::qa_log::list(store, scope, None).await?;
+    let ns = scope.namespace();
+    let held: Vec<Logged> = BUFFER
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|((n, _), _)| *n == ns)
+        .map(|(_, h)| h.l.clone())
+        .collect();
+    drop(settling);
+    if held.is_empty() {
+        return Ok(all);
+    }
+    // As the log's own rows are read: one citing an episode erased or retracted since is gone with it.
+    let vis = store.visibility(scope, MAIN).await?;
+    let held: Vec<Logged> = held
+        .into_iter()
+        .filter(|l| !l.episodes.iter().any(|e| vis.is_gone(e)))
+        .collect();
+    let agent_ended = |l: &Logged| {
+        l.session
+            .as_ref()
+            .is_some_and(|s| s.ended_at.is_some() && s.ended_by.as_deref() == Some("agent"))
+    };
+    for h in held {
+        match all.iter_mut().find(|l| l.answer_id == h.answer_id) {
+            Some(l) if agent_ended(l) && !agent_ended(&h) => {}
+            Some(l) => *l = h,
+            None => all.push(h),
+        }
+    }
+    all.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
+    Ok(all)
+}
+
+/// Session `id`, as it stands, if `who` started it.
+pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
+    list(store, scope)
         .await?
         .into_iter()
         .find(|l| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND))
@@ -330,7 +568,7 @@ pub async fn advise(
         crate::qa_log::daily_cap(store, scope, who)
             .await
             .map_err(relay)?;
-        store.write_qa(scope, who.user(), &l).await?;
+        put(store, scope, who.user(), l);
     }
     Ok(served)
 }
@@ -431,7 +669,8 @@ async fn write_conversation(
         return Err(refuse(format!("session {id} has ended")));
     }
     fs.conversation = kept;
-    store.write_qa(scope, who.user(), &fresh).await
+    put(store, scope, who.user(), fresh);
+    Ok(())
 }
 
 /// Reopens session `l` if the server ended it idle: its owner is back in it (a turn's conversation, or its end
@@ -806,7 +1045,7 @@ pub async fn fire(
         return Err(refuse(format!("session {id} has ended")));
     }
     fs.fires.push(fire);
-    store.write_qa(scope, who.user(), &fresh).await?;
+    put(store, scope, who.user(), fresh);
     Ok(fired)
 }
 
@@ -917,7 +1156,7 @@ pub async fn end(
         l.reward = reward;
         l.reward_reason = text(args, "reason").map(|r| head(r, 500));
     }
-    store.write_qa(scope, asker, &l).await?;
+    put(store, scope, asker, l.clone());
     Ok(l)
 }
 
@@ -999,7 +1238,7 @@ pub async fn judge(
         return Ok(fresh);
     }
     fs.verdicts = Some(verdicts.to_string());
-    store.write_qa(scope, &fresh.asker.clone(), &fresh).await?;
+    put(store, scope, &fresh.asker.clone(), fresh.clone());
     Ok(fresh)
 }
 
@@ -1053,7 +1292,7 @@ pub async fn sweep(
 ) -> Result<Swept> {
     let mut done = Swept::default();
     let before = now_micros() - idle.as_micros() as i64;
-    let sessions: Vec<Logged> = crate::qa_log::list(store, scope, None)
+    let sessions: Vec<Logged> = list(store, scope)
         .await?
         .into_iter()
         .filter(|l| l.kind.as_deref() == Some(KIND))
@@ -1209,7 +1448,7 @@ pub struct Outcomes {
 /// The scope's sessions as [`Outcomes`].
 pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
     let mut o = Outcomes::default();
-    for l in crate::qa_log::list(store, scope, None).await? {
+    for l in list(store, scope).await? {
         let Some(s) = l.session.as_ref() else {
             continue;
         };
@@ -1301,7 +1540,7 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
     let mut out: BTreeMap<String, Tally> = BTreeMap::new();
     let mut counted: std::collections::BTreeSet<(String, String)> = Default::default();
     // Newest first.
-    for l in crate::qa_log::list(store, scope, None).await? {
+    for l in list(store, scope).await? {
         let Some(s) = l.session.as_ref() else {
             continue;
         };

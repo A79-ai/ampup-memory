@@ -362,6 +362,13 @@ pub struct Org {
     pub created_at: i64,
 }
 
+impl Org {
+    /// Whether an admin removed `user` (a [`user_id`]) and no invite brought them back.
+    pub fn removed(&self, user: &str) -> bool {
+        self.removed.contains(user)
+    }
+}
+
 /// What a service key may do in its scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1309,6 +1316,15 @@ impl Directory {
     /// after it (see [`Store::directory`]), at most `MEMSTORE_MAX_STALENESS_MS` behind other servers.
     pub async fn load(store: &Store) -> Result<Self> {
         Ok(store.directory().await?.dir.clone())
+    }
+
+    /// The directory read from the catalog now, never a fold from before this call.
+    pub async fn fresh(store: &Store) -> Result<Self> {
+        Ok(store
+            .directory_loaded_after(Some(std::time::Instant::now()))
+            .await?
+            .dir
+            .clone())
     }
 
     /// The whole state, as a snapshot keeps it: everything the log folds to, hashes and all (unlike the

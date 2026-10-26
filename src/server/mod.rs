@@ -556,6 +556,8 @@ pub async fn serve_with(
         }
     }
     tokio::spawn(flush_key_uses(state.clone()));
+    // Session rows are committed in batches, never per step (`crate::sessions::flush`).
+    tokio::spawn(crate::sessions::flush_every());
     if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
         // The last limits answered hold until the control plane answers again.
         if let Some(l) = outbox.saved_limits() {
@@ -1243,6 +1245,11 @@ pub async fn serve_with(
         Ok(Ok(n)) => eprintln!("audit: wrote {n} buffered events"),
         Ok(Err(e)) => eprintln!("audit: buffered events lost at shutdown: {e:#}"),
         Err(_) => eprintln!("audit: buffered events lost at shutdown: the catalog took over 10s"),
+    }
+    match tokio::time::timeout(Duration::from_secs(20), crate::sessions::flush()).await {
+        Ok(Ok(n)) => eprintln!("sessions: wrote {n} held rows"),
+        Ok(Err(e)) => eprintln!("sessions: held rows lost at shutdown: {e:#}"),
+        Err(_) => eprintln!("sessions: held rows lost at shutdown: the catalog took over 20s"),
     }
     Ok(())
 }
@@ -4830,7 +4837,7 @@ async fn handle(
         let store = state.store.read().unwrap().clone();
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let done = match path.as_str() {
-            "/sessions/end" => end_session(&store, &scope, &who, &args).await,
+            "/sessions/end" => end_session(&state, &store, &scope, &who, &via, &args).await,
             _ => start_session(&state, &session, &store, &who, &via, &args)
                 .await
                 .map(|(l, served)| {
@@ -7967,7 +7974,7 @@ async fn mcp(
                     let id = args["session_id"].as_str().unwrap_or_default().trim();
                     let said = args["transcript"].as_str().unwrap_or_default();
                     keep_later(state, &store, scope, who, via, said, id);
-                    end_session(&store, scope, who, args)
+                    end_session(state, &store, scope, who, via, args)
                         .await
                         .map(|v| v.to_string())
                         .map_err(runs_error)
@@ -8886,7 +8893,7 @@ async fn start_session(
     }
     let acl = own_acl(state, who, via, "session")?;
     // Its row is written once the advice is found, in the background (`crate::sessions::opened`).
-    let l = crate::sessions::start(store, session.scope(), who, &acl, args).await?;
+    let l = crate::sessions::start(store, session.scope(), who, &acl, args, None).await?;
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
     let found = if context.is_empty() {
@@ -9002,6 +9009,16 @@ async fn get_advice_tool(
     let procedures = advice_procedures(args);
     let event = crate::sessions::Event::parse(&args["event"]).map_err(runs_error);
     let moment = crate::sessions::Moment::parse(&args["moment"]).map_err(runs_error);
+    // The session the id stands for: a name the caller gave is its own, opened on first use.
+    let resolved = match id {
+        Some(i) if writes == Writes::Scope && event.is_ok() && moment.is_ok() => Some(
+            open_named(state, store, scope, who, via, i, question)
+                .await
+                .map_err(runs_error)?,
+        ),
+        _ => None,
+    };
+    let id = resolved.as_deref().or(id);
     if let Err(e) = event {
         Err(e)
     } else if let Err(e) = moment {
@@ -9137,16 +9154,47 @@ async fn session_fire(
     crate::sessions::fire(store, session.scope(), who, &router, l, event).await
 }
 
-/// Ends session `args.session_id` of the caller (`crate::sessions::end`).
-async fn end_session(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<Value> {
+/// Ends session `args.session_id` of the caller (`crate::sessions::end`), opening it first if the caller named
+/// it and nothing opened it yet ([`open_named`]).
+async fn end_session(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    args: &Value,
+) -> Result<Value> {
     let id = args["session_id"].as_str().unwrap_or_default().trim();
     if id.is_empty() {
         return Err(crate::runs::Refused("session_id is required".into()).into());
     }
-    let l = crate::sessions::find(store, scope, who, id).await?;
+    let task = args["task"].as_str().unwrap_or_default();
+    let resolved = open_named(state, store, scope, who, via, id, task).await?;
+    let l = crate::sessions::find(store, scope, who, &resolved).await?;
     let l = crate::sessions::end(store, scope, who.user(), &provenance(who, ""), l, args).await?;
     let served = l.session.map(|s| s.served).unwrap_or_default();
     Ok(json!({"session_id": id, "ended": true, "served": served}))
+}
+
+/// The session `id` stands for, for `who` (`crate::sessions::open_named`): a session's own id, or a name the caller
+/// gave it, opened on its first step or its end, so a harness can use its own session id and skip start_session. A
+/// caller whose sessions can't be kept to it (a key) opens nothing, and is refused by the step as before.
+async fn open_named(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    id: &str,
+    context: &str,
+) -> Result<String> {
+    if !via.may_write() {
+        return Ok(id.to_string());
+    }
+    let Ok(acl) = own_acl(state, who, via, "session") else {
+        return Ok(id.to_string());
+    };
+    crate::sessions::open_named(store, scope, who, &acl, id, context).await
 }
 
 /// `start_session`'s answer: the session id, and the advice for the opening context.
