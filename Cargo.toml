@@ -56,6 +56,8 @@ rand = "0.8"
 parking_lot = "0.12"
 # statvfs, for the disk_usage alert (src/alerts.rs).
 libc = "0.2"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+tikv-jemallocator = "0.6"
 prometheus = { version = "0.14", default-features = false }
 schemars = { version = "1", features = ["chrono04"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
@@ -129,6 +131,8 @@ jsonwebtoken.workspace = true
 rand.workspace = true
 parking_lot.workspace = true
 libc.workspace = true
+tikv-jemalloc-ctl.workspace = true
+tikv-jemallocator.workspace = true
 prometheus.workspace = true
 schemars.workspace = true
 ed25519-dalek.workspace = true

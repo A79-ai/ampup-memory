@@ -426,9 +426,15 @@ pub fn process_memory() -> String {
         mb(field("VmRSS:")),
         mb(field("VmHWM:")),
         field("Threads:"),
-        malloc_held()
+        ALLOCATOR_STATS
+            .get()
+            .map_or_else(malloc_held, |stats| stats())
     )
 }
+
+/// What the binary's global allocator holds, for [`process_memory`], when it isn't glibc's malloc (the server
+/// sets it for jemalloc). Unset, the log reads glibc's counters.
+pub static ALLOCATOR_STATS: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn malloc_held() -> String {

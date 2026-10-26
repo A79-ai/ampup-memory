@@ -787,7 +787,34 @@ enum CheckCmd {
     },
 }
 
+/// jemalloc, not glibc's malloc: glibc keeps freed memory in its per-thread arenas (staging's server held
+/// 0.7 to 1 GB "free but held" with `malloc_trim` every 5 minutes), where jemalloc returns it as it decays.
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// jemalloc's counters for the memory log: what is allocated, what its pages hold resident, and the
+/// difference, the freed memory it hasn't returned yet.
+fn jemalloc_stats() -> String {
+    use tikv_jemalloc_ctl::{epoch, stats};
+    let _ = epoch::advance();
+    let (Ok(allocated), Ok(resident), Ok(retained)) = (
+        stats::allocated::read(),
+        stats::resident::read(),
+        stats::retained::read(),
+    ) else {
+        return ", jemalloc stats unreadable".into();
+    };
+    format!(
+        ", jemalloc allocated {} MB, resident {} MB, free but held {} MB, retained (unmapped) {} MB",
+        allocated >> 20,
+        resident >> 20,
+        resident.saturating_sub(allocated) >> 20,
+        retained >> 20
+    )
+}
+
 fn main() -> Result<()> {
+    let _ = memstore::metrics::ALLOCATOR_STATS.set(jemalloc_stats);
     let cli = Cli::parse();
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);
