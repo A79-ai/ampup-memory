@@ -73,8 +73,8 @@ fn fake_memory(delay: Duration) -> u16 {
     port
 }
 
-/// A memory that answers 503 to everything while `down`, and otherwise records each request (its path, its
-/// `x-memstore-org` and its JSON) in `seen` and answers as one that took it.
+/// A memory that records each request (its path, its `x-memstore-org` and its JSON) in `seen`: while `down` it
+/// answers 503 and marks the path "503 ", otherwise it answers as one that took it.
 fn flaky_memory(
     down: std::sync::Arc<std::sync::atomic::AtomicBool>,
     seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>,
@@ -106,14 +106,18 @@ fn flaky_memory(
                 let mut body = vec![0; len];
                 let _ = r.read_exact(&mut body);
                 let mut s = stream;
+                let call: Value = serde_json::from_slice(&body).unwrap_or_default();
                 if down.load(Ordering::SeqCst) {
+                    // Refused, and kept as such: its path marked "503 ".
+                    seen.lock()
+                        .unwrap()
+                        .push((format!("503 {path}"), org, call));
                     let _ = write!(
                         s,
                         "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     );
                     return;
                 }
-                let call: Value = serde_json::from_slice(&body).unwrap_or_default();
                 seen.lock().unwrap().push((path, org, call.clone()));
                 let text = match call["params"]["name"].as_str() {
                     Some("start_session") => json!({"session_id": "s-2"}).to_string(),
@@ -487,7 +491,7 @@ fn an_end_the_memory_couldnt_take_is_sent_again_where_it_was_going() {
         seen.lock()
             .unwrap()
             .iter()
-            .find(|(_, _, c)| c["params"]["name"] == "end_session")
+            .find(|(p, _, c)| !p.starts_with("503") && c["params"]["name"] == "end_session")
             .cloned()
     };
     until("the end sent again", || ended().is_some());
@@ -502,6 +506,97 @@ fn an_end_the_memory_couldnt_take_is_sent_again_where_it_was_going() {
         "{args}"
     );
     until("the outbox emptied", || !waiting.exists());
+}
+
+#[test]
+fn a_prompt_the_memory_couldnt_answer_is_asked_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let down = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(down.clone(), seen.clone());
+    let (sid, cwd) = ("retry-1", home.path());
+    let tool = json!({"tool_name": "Bash", "tool_input": {}});
+    hook(port, cwd, "pre-tool", input(sid, cwd, tool));
+    std::fs::write(markers(cwd).join(format!("session-{sid}")), "s-1").unwrap();
+    // The first prompt's question never reaches the memory.
+    hook(
+        port,
+        cwd,
+        "prompt",
+        input(sid, cwd, json!({"prompt": "deploy the api"})),
+    );
+    until("the first prompt's ask refused", || {
+        seen.lock().unwrap().iter().any(|(p, _, c)| {
+            p.starts_with("503") && c["params"]["arguments"]["question"] == "deploy the api"
+        })
+    });
+    // Its copy lets go of the ask a moment after the refusal.
+    std::thread::sleep(Duration::from_millis(500));
+    // The memory is back: the next prompt asks.
+    down.store(false, Ordering::SeqCst);
+    hook(
+        port,
+        cwd,
+        "prompt",
+        input(sid, cwd, json!({"prompt": "and the worker"})),
+    );
+    until("the next prompt asked", || {
+        seen.lock().unwrap().iter().any(|(p, _, c)| {
+            !p.starts_with("503") && c["params"]["arguments"]["question"] == "and the worker"
+        })
+    });
+}
+
+#[test]
+fn a_session_is_remembered_whole_with_what_it_wrote() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(Arc::new(AtomicBool::new(false)), seen.clone());
+    let (sid, cwd) = ("whole-1", home.path());
+    // A long answer (past the 60,000 characters a session body was cut to) and a document written whole.
+    let answer = format!(
+        "ANSWER-START {} ANSWER-MIDDLE {} ANSWER-END",
+        "a ".repeat(40_000),
+        "b ".repeat(40_000)
+    );
+    let lines = [
+        json!({"type": "user", "message": {"role": "user", "content": "write the design doc"}}),
+        json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Write", "input": {"file_path": "/repo/docs/design.md",
+             "content": format!("# Design\n\nDOC-START {} DOC-END", "c ".repeat(5_000))}},
+            {"type": "text", "text": answer}]}}),
+    ];
+    let transcript: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(cwd.join("t.jsonl"), transcript).unwrap();
+    hook(port, cwd, "end", input(sid, cwd, json!({"reason": "exit"})));
+    let remembered = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|(path, _, _)| path.starts_with("/remember"))
+            .map(|(_, _, b)| b["body"].as_str().unwrap_or_default().to_string())
+    };
+    until("the session remembered", || remembered().is_some());
+    let body = remembered().unwrap();
+    for part in [
+        "ANSWER-START",
+        "ANSWER-MIDDLE",
+        "ANSWER-END",
+        "wrote /repo/docs/design.md",
+        "DOC-START",
+        "DOC-END",
+    ] {
+        assert!(
+            body.contains(part),
+            "{part} missing from the remembered session"
+        );
+    }
 }
 
 #[test]

@@ -37,8 +37,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-/// Longest session body sent: its start (the ask) and its end (where it got to).
-const MAX_BODY: usize = 60_000;
+/// Longest session body sent, under the server's `/remember` limit: the whole conversation, all but the longest
+/// (one in a hundred ran past 600,000 characters over three days of one person's sessions); past it, its start
+/// (the ask) and its end (where it got to).
+const MAX_BODY: usize = 1_500_000;
 const HEAD: usize = 10_000;
 /// Results added to a session's context, and the most characters they take.
 const RECALL: usize = 8;
@@ -1845,16 +1847,19 @@ async fn advise(
     }
     // What the session's opening kept for this prompt to hand on ([`open_session`]), once: a prompt that asks
     // again (below) doesn't hand it on twice.
-    let remembered = claim_or_read("handed", session_of(input), true).unwrap_or_default();
-    let line = format!(
-        "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it){remembered}"
-    );
     let asked = in_session(
         client,
         input,
         json!({"session_id": id, "question": prompt, "max_chars": MAX_ADVICE}),
     )
     .await;
+    // The session's line, unless the prompt handed it on itself ([`opened_line`]) while this asked.
+    let line = first("lined", session_of(input)).then(|| {
+        let remembered = claim_or_read("handed", session_of(input), true).unwrap_or_default();
+        format!(
+            "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it){remembered}"
+        )
+    });
     let text = match asked {
         Ok(t) => t,
         // Gone (ended, or not this caller's): its line would name a dead session; the next prompt opens one.
@@ -1866,21 +1871,22 @@ async fn advise(
         // A call that never got its answer (the memory slow or down) asked nothing: the next prompt asks again.
         // A server's refusal stands.
         Err(e) => {
-            let unanswered = e
-                .chain()
-                .any(|c| c.downcast_ref::<reqwest::Error>().is_some());
-            if let Some(m) = marker("asked", session_of(input)).filter(|_| unanswered) {
+            if let Some(m) = marker("asked", session_of(input)).filter(|_| worth_retrying(&e)) {
                 let _ = std::fs::remove_file(m);
             }
             warn(format!("no advice: {e:#}"));
-            return Ok(Some(line));
+            return Ok(line);
         }
     };
     if !text.starts_with("Situation: ") {
-        return Ok(Some(line));
+        return Ok(line);
     }
     mark_advised(input);
-    Ok(Some(format!("{line}\n{ADVICE_LEAD}:\n{}", capped(&text))))
+    let advice = format!("{ADVICE_LEAD}:\n{}", capped(&text));
+    Ok(Some(match line {
+        Some(l) => format!("{l}\n{advice}"),
+        None => advice,
+    }))
 }
 
 /// Advice as added to the context: the server fits it to [`MAX_ADVICE`] (`max_chars`), leaving out what an agent
@@ -2696,11 +2702,32 @@ pub fn condense_in(
                         }
                         Some("tool_use") => {
                             let edits = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+                            let i = &b["input"];
                             if edits.contains(&b["name"].as_str().unwrap_or_default())
-                                && let Some(p) = b["input"]["file_path"]
-                                    .as_str()
-                                    .or(b["input"]["notebook_path"].as_str())
+                                && let Some(p) =
+                                    i["file_path"].as_str().or(i["notebook_path"].as_str())
                             {
+                                // What it wrote, whole: a document written in the session is part of it.
+                                let wrote: Vec<&str> =
+                                    [&i["content"], &i["new_string"], &i["new_source"]]
+                                        .into_iter()
+                                        .chain(
+                                            i["edits"]
+                                                .as_array()
+                                                .into_iter()
+                                                .flatten()
+                                                .map(|e| &e["new_string"]),
+                                        )
+                                        .filter_map(Value::as_str)
+                                        .collect();
+                                if !wrote.is_empty() {
+                                    let who = match harness {
+                                        Harness::ClaudeCode => "Claude",
+                                        h => h.label(),
+                                    };
+                                    turns
+                                        .push(format!("{who} wrote {p}:\n{}", wrote.join("\n…\n")));
+                                }
                                 let p = p.to_string();
                                 if !files.contains(&p) {
                                     files.push(p);

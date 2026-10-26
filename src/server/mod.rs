@@ -3995,7 +3995,8 @@ async fn handle(
         .unwrap_or("-")
         .to_string();
     let (source, caller_token, via_iap) = state.pick(req.headers());
-    let max_body = if ingest {
+    // `/remember` carries a hook's whole session.
+    let max_body = if ingest || remember_route {
         MAX_INGEST_BODY
     } else if runs_route {
         MAX_RUNS_BODY
@@ -10437,7 +10438,8 @@ fn remember_args(args: &Value) -> Result<(&str, &str)> {
     if source.is_empty() || body.trim().is_empty() {
         return Err(ToolError("source and body are required".into()).into());
     }
-    if body.len() > MAX_BODY / 2 {
+    // A hook's whole session (up to 1,500,000 characters) fits, with room for its request around it.
+    if body.len() > MAX_INGEST_BODY * 7 / 8 {
         return Err(ToolError("body is too long".into()).into());
     }
     Ok((source, body))

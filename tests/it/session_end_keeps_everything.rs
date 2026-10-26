@@ -28,7 +28,34 @@ async fn tool(port: u16, name: &str, args: Value) -> (String, bool) {
 }
 
 #[tokio::test]
-async fn a_long_outcome_ends_the_session_and_is_kept_whole() {
+async fn a_whole_session_is_remembered() {
+    let (_dir, store, port) = serve().await;
+    // A hook's session body as large as it sends (1,500,000 characters).
+    let body = format!(
+        "Claude Code session s in repo.\n\n{} SESSION-END",
+        "x".repeat(1_499_000)
+    );
+    let res = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/remember"))
+        .json(&json!({"source": "claude-code:repo:s", "body": body, "mine": true}))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status();
+    let answer: Value = res.json().await.unwrap_or_default();
+    assert!(status.is_success(), "{status}: {answer}");
+    let id = answer["episode_id"].as_str().unwrap().to_string();
+    let kept = store
+        .episode_bodies(&Scope::Org, vec![id.clone()])
+        .await
+        .unwrap()
+        .remove(&id)
+        .expect("the session's episode");
+    assert_eq!(kept.len(), body.len(), "the session wasn't kept whole");
+}
+
+/// A server on a local catalog of its own, as its owner: the catalog's directory, its store and its port.
+async fn serve() -> (tempfile::TempDir, Store, u16) {
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
         .await
@@ -61,6 +88,12 @@ async fn a_long_outcome_ends_the_session_and_is_kept_whole() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    (dir, store, port)
+}
+
+#[tokio::test]
+async fn a_long_outcome_ends_the_session_and_is_kept_whole() {
+    let (_dir, store, port) = serve().await;
     // A harness's session, opened by its first step.
     let sid = "long-outcome-session-01";
     let (said, failed) = tool(
