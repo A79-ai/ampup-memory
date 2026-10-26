@@ -1295,11 +1295,13 @@ pub async fn judge(
             _ => None,
         };
         if reward.is_some() {
-            let why = verdicts["reason"]
-                .as_str()
-                .unwrap_or("the judge's reading of the transcript");
+            // A fixed reason: the judge's own sentence (in `verdicts`) is written from a transcript, which
+            // may hold instructions, and the reason is read by the model that learns advice.
             fresh.reward = reward;
-            fresh.reward_reason = Some(format!("{}{why}", crate::qa_log::JUDGED));
+            fresh.reward_reason = Some(format!(
+                "{}the judge's reading of the session's transcript",
+                crate::qa_log::JUDGED
+            ));
         }
     }
     put(store, scope, &fresh.asker.clone(), fresh.clone());
@@ -1346,11 +1348,13 @@ pub struct Swept {
 }
 
 /// Ends the scope's sessions idle for longer than `idle`, signing each transcript with `signed(asker)`, then
-/// judges the ended sessions that were routed advice and aren't judged yet (with `cx`, when there is one).
+/// judges the ended sessions that aren't judged yet (with `cx`, when there is one): all of them where the scope
+/// `learning` advice, else only those that were routed advice.
 pub async fn sweep(
     store: &Store,
     scope: &Scope,
     cx: Option<&Extractor>,
+    learning: bool,
     idle: Duration,
     signed: impl Fn(&str) -> String,
 ) -> Result<Swept> {
@@ -1394,8 +1398,10 @@ pub async fn sweep(
             l
         };
         let s = l.session.as_ref().expect("a session");
-        // Every ended session is judged, not only those served advice: how it turned out is what advice learns from.
-        if s.verdicts.is_some() {
+        // Where advice learns, every ended session is judged: how it turned out is what advice learns from. Where
+        // an admin turned learning off, only the sessions that were routed advice are (the evidence for that
+        // advice), so a transcript goes to no model for a team that opted out.
+        if s.verdicts.is_some() || (!learning && s.served.is_empty() && s.withheld.is_empty()) {
             continue;
         }
         if let Some(cx) = cx {

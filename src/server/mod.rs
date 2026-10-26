@@ -684,15 +684,20 @@ pub async fn serve_with(
                     continue;
                 }
                 let store = st.writing_store();
+                let dir = crate::people::directory::Directory::load(&store).await.ok();
                 for scope in walk.next(&st, &store).await {
                     if !st.writer.holds() {
                         break;
                     }
+                    let learning = crate::advice_loop::judging()
+                        && ((st.fixed() && scope == st.scope)
+                            || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
                     let signed = |asker: &str| format!("{REMEMBER_SOURCE}:{asker}:");
                     match crate::sessions::sweep(
                         &store,
                         &scope,
                         judge.as_ref(),
+                        learning,
                         crate::sessions::idle(),
                         signed,
                     )

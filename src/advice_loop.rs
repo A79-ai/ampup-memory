@@ -101,7 +101,7 @@ fn off(var: &str) -> bool {
 }
 
 /// Whether unrewarded runs are judged: unless `MEMSTORE_ADVICE_JUDGE=off` (see the module's doc).
-fn judging() -> bool {
+pub(crate) fn judging() -> bool {
     !off("MEMSTORE_ADVICE_JUDGE")
 }
 
