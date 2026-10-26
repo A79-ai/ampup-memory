@@ -725,8 +725,8 @@ pub struct Settings {
     /// list unsets it, back to the org's (or the server's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_sources: Option<Vec<String>>,
-    /// Whether the engine learns advice from the scope's rewarded runs on its own, and judges runs nobody
-    /// rewarded (`crate::advice_loop`): model calls over every recorder's traces, so an admin opts in.
+    /// Whether the engine learns advice from the scope's rewarded runs and sessions on its own, and judges those
+    /// nobody rewarded (`crate::advice_loop`): model calls over every recorder's traces. On unless set false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice: Option<bool>,
     /// Whether advice serves a situation's note with the procedures linked to it (`crate::advice`), as it did
@@ -741,8 +741,8 @@ pub struct Settings {
     pub advice_evidence: Option<usize>,
     /// Whether the engine reads every episode of the scope no goal extracts for facts, goal-blind
     /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no schema naming it
-    /// set up. A model call per episode, so an admin opts in; `MEMSTORE_EXTRACT_GOAL_BLIND=1` turns it on
-    /// everywhere.
+    /// set up, which `search_memory` then finds with the episode cited. A model call per episode. On unless set
+    /// false; `MEMSTORE_EXTRACT_GOAL_BLIND=1` turns it on everywhere, whatever the settings say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<bool>,
     /// The model the scope's episodes are extracted with, on the server's extraction backend, instead of the
@@ -1643,9 +1643,16 @@ impl Directory {
     }
 
     /// Whether the engine extracts `scope`'s episodes no goal reads, goal-blind (`crate::extract`): its team's
-    /// `extract` setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    /// `extract` setting, else its org's; on where neither sets it (what an org's people say to the memory is
+    /// found by `search_memory`, with no one setting it up; `extract: false` turns it off), and off in a scope the
+    /// directory doesn't hold.
     pub fn extracts_unclaimed(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.extract, false)
+        self.setting(scope, |s| s.extract, self.holds(scope))
+    }
+
+    /// Whether the directory holds `scope`'s org.
+    fn holds(&self, scope: &crate::Scope) -> bool {
+        scope.org_name().is_some_and(|o| self.orgs.contains_key(o))
     }
 
     /// Whether the engine extracts `scope`'s starter documents (`crate::extract::STARTER`) where it extracts
@@ -1656,10 +1663,11 @@ impl Directory {
     }
 
     /// Whether the engine learns advice in `scope` on its own and judges its unrewarded runs
-    /// (`crate::advice_loop`): its team's `advice` setting, else its org's; off where neither sets it, and in
-    /// a scope the directory doesn't hold.
+    /// (`crate::advice_loop`): its team's `advice` setting, else its org's; on where neither sets it (the
+    /// sessions its people end teach advice, which is served beyond their own only once others ratify it;
+    /// `advice: false` turns it off), and off in a scope the directory doesn't hold.
     pub fn learns_advice(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.advice, false)
+        self.setting(scope, |s| s.advice, self.holds(scope))
     }
 
     /// Whether advice in `scope` serves a situation's note with its linked procedures (`crate::advice`): its

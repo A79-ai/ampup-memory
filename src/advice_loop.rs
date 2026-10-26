@@ -10,9 +10,10 @@
 //!    log as a row of the run's recorder, its reason starting `judged: ` ([`crate::qa_log::judged`]); a 0 is a
 //!    reason with no reward, so nothing learns from it and the run isn't judged again. A recorder's own
 //!    `reward_run` later replaces any of them. At most `MEMSTORE_ADVICE_JUDGE_MAX` (default 50) runs a round.
-//!    Judging is off unless `MEMSTORE_ADVICE_JUDGE=on`: until a judge's rewards are checked against outcomes
-//!    known otherwise (a benchmark's verifier), they are a model's opinion, and learning takes explicit rewards
-//!    only, as sessions' verdicts are kept as candidate evidence (`crate::sessions`).
+//!    Judging is on unless `MEMSTORE_ADVICE_JUDGE=off`. A judge's reward is a model's opinion (it has not been
+//!    checked against outcomes known otherwise, a benchmark's verifier), so what is learned from it is a candidate:
+//!    a note is served beyond the people whose sessions taught it only once others' judged sessions ratify it
+//!    (`crate::sessions`). Ended sessions are judged the same way, as they end (`crate::sessions::judge`).
 //! 2. **Learn.** Once at least `MEMSTORE_ADVICE_MIN_NEW` (default 10) rewarded runs aren't in the advice map
 //!    yet, [`crate::advice::learn`] runs, for the audience the map was last learned for (everyone, `*`, at
 //!    first): an admin's narrower audience is never widened by the timer.
@@ -99,10 +100,9 @@ fn off(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
 }
 
-/// Whether unrewarded runs are judged: only with `MEMSTORE_ADVICE_JUDGE=on` (see the module's doc).
+/// Whether unrewarded runs are judged: unless `MEMSTORE_ADVICE_JUDGE=off` (see the module's doc).
 fn judging() -> bool {
-    std::env::var("MEMSTORE_ADVICE_JUDGE")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true"))
+    !off("MEMSTORE_ADVICE_JUDGE")
 }
 
 /// Whether the server learns advice on its own at all: `MEMSTORE_ADVICE_LEARN=off` turns the timer off
