@@ -569,7 +569,8 @@ pub struct Kubernetes {
     deployment: String,
     container: String,
     /// Deployments that run the same engine (a cell's, `crate::server::cell`): each version and flag change
-    /// goes to them too, after the engine's own. Snapshots, rollouts and health are the engine's alone.
+    /// goes to them too, after the engine's own, and a rollout is done only once theirs is (`rollout`).
+    /// Snapshots and health are the engine's alone.
     also: Vec<String>,
 }
 
@@ -797,23 +798,26 @@ impl Target for Kubernetes {
         Ok(())
     }
 
+    /// The engine's rollout, and each cell's: the first not done is the answer (a cell's surge pod left Pending
+    /// with its old pod still serving the old version was once called healthy, 10-26), stalled if any is. A
+    /// cell whose template runs another image than the engine's isn't done either.
     async fn rollout(&self) -> Result<Rollout> {
-        let d = self.get().await?;
-        let n = |v: &Value| v.as_i64().unwrap_or(0);
-        let stalled = d["status"]["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|c| c["type"] == "Progressing" && c["reason"] == "ProgressDeadlineExceeded");
-        Ok(Rollout {
-            generation: n(&d["metadata"]["generation"]),
-            observed: n(&d["status"]["observedGeneration"]),
-            wanted: d["spec"]["replicas"].as_i64().unwrap_or(1),
-            replicas: n(&d["status"]["replicas"]),
-            updated: n(&d["status"]["updatedReplicas"]),
-            available: n(&d["status"]["availableReplicas"]),
-            stalled,
-        })
+        let engine = self.get().await?;
+        let image = self.snapshot_of(&engine)?.image;
+        let mut r = rollout_of(&engine);
+        for name in &self.also {
+            let d = self.get_of(name).await?;
+            let mut cell = rollout_of(&d);
+            if self.snapshot_of(&d)?.image != image {
+                cell.updated = 0;
+            }
+            let stalled = r.stalled || cell.stalled;
+            if r.complete() && !cell.complete() {
+                r = cell;
+            }
+            r.stalled = stalled;
+        }
+        Ok(r)
     }
 
     async fn env(&self) -> Result<Vec<(String, Option<String>)>> {
@@ -841,6 +845,25 @@ impl Target for Kubernetes {
             "kubectl.kubernetes.io/restartedAt": Utc::now().to_rfc3339(),
         }}}}});
         self.patch(&self.deployment, &patch).await
+    }
+}
+
+/// A Deployment's rollout, as its status says.
+fn rollout_of(d: &Value) -> Rollout {
+    let n = |v: &Value| v.as_i64().unwrap_or(0);
+    let stalled = d["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["type"] == "Progressing" && c["reason"] == "ProgressDeadlineExceeded");
+    Rollout {
+        generation: n(&d["metadata"]["generation"]),
+        observed: n(&d["status"]["observedGeneration"]),
+        wanted: d["spec"]["replicas"].as_i64().unwrap_or(1),
+        replicas: n(&d["status"]["replicas"]),
+        updated: n(&d["status"]["updatedReplicas"]),
+        available: n(&d["status"]["availableReplicas"]),
+        stalled,
     }
 }
 
