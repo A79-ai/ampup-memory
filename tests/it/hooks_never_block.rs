@@ -10,6 +10,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The characters of the last `end_session` outcome any fake memory was sent.
+static OUTCOME_CHARS: AtomicUsize = AtomicUsize::new(0);
 
 /// A memory at `127.0.0.1:<port>` that answers every MCP tool call after `delay`: a session, advice for a question,
 /// an inform for a tool event, and nothing for the rest.
@@ -37,6 +41,9 @@ fn fake_memory(delay: Duration) -> u16 {
                 let args = &call["params"]["arguments"];
                 // Session `gone` ended server-side: every call in it is refused.
                 let gone = args["session_id"] == "gone";
+                if let Some(o) = args["outcome"].as_str() {
+                    OUTCOME_CHARS.store(o.chars().count(), Ordering::SeqCst);
+                }
                 let text = match call["params"]["name"].as_str() {
                     _ if gone => "session gone has ended".into(),
                     Some("start_session") => json!({"session_id": "s-1"}).to_string(),
@@ -319,6 +326,34 @@ fn a_session_the_memory_ended_is_dropped_and_reopened() {
     until("a new session opened", || {
         std::fs::read_to_string(&session).is_ok_and(|s| s.trim() == "s-1")
     });
+}
+
+#[test]
+fn a_long_last_answer_ends_within_the_servers_outcome_cap() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let port = fake_memory(Duration::from_millis(10));
+    let (sid, cwd) = ("long-1", home.path());
+    let tool = json!({"tool_name": "Bash", "tool_input": {}});
+    hook(port, cwd, "pre-tool", input(sid, cwd, tool));
+    std::fs::write(markers(cwd).join(format!("session-{sid}")), "s-1").unwrap();
+    let said = |t: &str, text: &str| {
+        json!({"type": t, "message": {"role": t, "content": [{"type": "text", "text": text}]}})
+            .to_string()
+    };
+    let transcript = [
+        said("user", "write it up"),
+        said("assistant", &"word ".repeat(1_000)),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(cwd.join("t.jsonl"), transcript).unwrap();
+    hook(port, cwd, "end", input(sid, cwd, json!({"reason": "exit"})));
+    until("the session ended", || {
+        OUTCOME_CHARS.load(Ordering::SeqCst) > 0
+    });
+    let n = OUTCOME_CHARS.load(Ordering::SeqCst);
+    assert!((1_000..=2_000).contains(&n), "outcome of {n} characters");
 }
 
 #[test]

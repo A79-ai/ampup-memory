@@ -2092,7 +2092,9 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         }
     }
     seg.trace = shorten_to(&redact(&lines.join("\n")), MAX_TRACE, TRACE_HEAD);
-    seg.outcome = seg.outcome.map(|o| redact(&clip(&o, 2_000)));
+    // The server refuses an end whose outcome passes 2,000 characters: clipped after redacting (which can
+    // lengthen it), to 1,999 and the ellipsis.
+    seg.outcome = seg.outcome.map(|o| clip(&redact(&o), 1_999));
     seg
 }
 
