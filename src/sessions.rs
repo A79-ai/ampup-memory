@@ -126,7 +126,8 @@ fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args[key].as_str().map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// Opens a session for `who`, its transcript to be kept to `acl`. Returns its entry.
+/// Opens a session for `who`, its transcript to be kept to `acl`. Returns its entry, not yet written: the caller
+/// writes it with [`opened`], or drops it with [`abandon`].
 pub async fn start(
     store: &Store,
     scope: &Scope,
@@ -145,12 +146,6 @@ pub async fn start(
         .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
         .count();
     crate::phases::mark("sessions today");
-    if today >= max_per_day() {
-        return Err(refuse(format!(
-            "{} has started {today} sessions in {scope} today, the most a day",
-            who.user()
-        )));
-    }
     let harness = text(args, "harness").map(|h| head(h, 40));
     // The log is the catalog owner's to read: secret-looking words never reach it.
     let context = text(args, "context")
@@ -179,12 +174,106 @@ pub async fn start(
         }),
         ..Default::default()
     };
-    store.write_qa(scope, who.user(), &l).await?;
+    // Counted with the ones still being written, and registered under the same lock, so a burst of starts can't
+    // pass the cap while their rows are in flight.
+    let mut unwritten = UNWRITTEN.lock().unwrap();
+    let today = today
+        + unwritten
+            .iter()
+            .filter(|((ns, _), (asker, _))| *ns == scope.namespace() && asker == who.user())
+            .count();
+    if today >= max_per_day() {
+        return Err(refuse(format!(
+            "{} has started {today} sessions in {scope} today, the most a day",
+            who.user()
+        )));
+    }
+    let (done, _) = tokio::sync::watch::channel(false);
+    unwritten.insert(
+        (scope.namespace(), l.answer_id.clone()),
+        (l.asker.clone(), done),
+    );
     Ok(l)
 }
 
-/// Session `id`, as it stands, if `who` started it.
+/// Drops session `l` that [`start`] opened but that is never to be written (its opening failed).
+pub fn abandon(scope: &Scope, l: &Logged) {
+    let key = (scope.namespace(), l.answer_id.clone());
+    if let Some((_, done)) = UNWRITTEN.lock().unwrap().remove(&key) {
+        done.send_replace(true);
+    }
+}
+
+/// Sessions opened whose first row is still being written, by namespace and id, each with its asker and the
+/// signal its write sends once done: opening a session never waits on that commit (an Iceberg commit on GCS takes
+/// seconds), and a step of the session waits for it in [`find`], so the step's own row is the newer one. Kept in
+/// this process: a cell's sessions are served by one.
+type Unwritten =
+    std::collections::HashMap<(String, String), (String, tokio::sync::watch::Sender<bool>)>;
+static UNWRITTEN: std::sync::LazyLock<std::sync::Mutex<Unwritten>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Records the advice `found` in session `l` that [`start`] just opened, and writes its first row in the
+/// background. A server that stops before the row lands loses the session (its owner's next step is refused, and
+/// the hooks open another).
+pub async fn opened(
+    store: &Store,
+    scope: &Scope,
+    mut l: Logged,
+    found: Option<crate::advice::Advised>,
+) -> Result<Served> {
+    let served = match serve(store, scope, l.session.as_mut().expect("a session"), found).await {
+        Ok((served, _)) => served,
+        Err(e) => {
+            abandon(scope, &l);
+            return Err(e);
+        }
+    };
+    let key = (scope.namespace(), l.answer_id.clone());
+    let (store, scope) = (store.clone(), scope.clone());
+    tokio::spawn(async move {
+        for wait in [2, 8, 0] {
+            let wrote = tokio::time::timeout(WRITE_WITHIN, store.write_qa(&scope, &l.asker, &l))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("no commit in {WRITE_WITHIN:?}")));
+            match wrote {
+                Ok(()) => break,
+                Err(e) if wait > 0 => {
+                    eprintln!(
+                        "memstore: session {} not written yet, again in {wait} s: {e:#}",
+                        key.1
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                Err(e) => eprintln!("memstore: session {} lost, never written: {e:#}", key.1),
+            }
+        }
+        abandon(&scope, &l);
+    });
+    Ok(served)
+}
+
+/// Longest a session's first row may take to commit, each try.
+const WRITE_WITHIN: Duration = Duration::from_secs(30);
+/// Longest a step waits for its session's first row before it is refused: a turn never stalls on it for long.
+const OPENING_WAIT: Duration = Duration::from_secs(20);
+
+/// Session `id`, as it stands, if `who` started it. Waits for its first row if that is still being written.
 pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
+    let waiting = UNWRITTEN
+        .lock()
+        .unwrap()
+        .get(&(scope.namespace(), id.to_string()))
+        .map(|(_, done)| done.subscribe());
+    if let Some(mut w) = waiting
+        && tokio::time::timeout(OPENING_WAIT, w.wait_for(|done| *done))
+            .await
+            .is_err()
+    {
+        return Err(refuse(format!(
+            "session {id} is still being opened: try again shortly"
+        )));
+    }
     crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
@@ -235,7 +324,25 @@ pub async fn advise(
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
-    let mut changed = keep_conversation(store, scope, who, signed, &id, s, conversation).await?;
+    let kept = keep_conversation(store, scope, who, signed, &id, s, conversation).await?;
+    let (served, changed) = serve(store, scope, s, found).await?;
+    if kept || changed {
+        crate::qa_log::daily_cap(store, scope, who)
+            .await
+            .map_err(relay)?;
+        store.write_qa(scope, who.user(), &l).await?;
+    }
+    Ok(served)
+}
+
+/// What session `s` is served of the advice `found`, recorded in it; whether that changed it.
+async fn serve(
+    store: &Store,
+    scope: &Scope,
+    s: &mut SessionPart,
+    found: Option<crate::advice::Advised>,
+) -> Result<(Served, bool)> {
+    let mut changed = false;
     let served = match found {
         None => Served::None,
         Some(a) if s.arm == "holdout" => {
@@ -269,13 +376,7 @@ pub async fn advise(
             }
         }
     };
-    if changed {
-        crate::qa_log::daily_cap(store, scope, who)
-            .await
-            .map_err(relay)?;
-        store.write_qa(scope, who.user(), &l).await?;
-    }
-    Ok(served)
+    Ok((served, changed))
 }
 
 /// Keeps `conversation` (redacted, its tail) as session `s`'s conversation so far, an episode of the asker's own

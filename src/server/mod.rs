@@ -8610,12 +8610,14 @@ async fn advice(
     } else {
         Some(Default::default())
     };
+    crate::phases::mark("notes");
     let procedures = match procedures {
         Some(p) => p,
         None => crate::people::directory::Directory::load(store)
             .await
             .is_ok_and(|d| d.advises_procedures(session.scope())),
     };
+    crate::phases::mark("directory");
     let serving = crate::advice::Serving {
         format,
         max_chars,
@@ -8883,6 +8885,7 @@ async fn start_session(
         );
     }
     let acl = own_acl(state, who, via, "session")?;
+    // Its row is written once the advice is found, in the background (`crate::sessions::opened`).
     let l = crate::sessions::start(store, session.scope(), who, &acl, args).await?;
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
@@ -8904,14 +8907,15 @@ async fn start_session(
         .await
         {
             Err(e) if e.downcast_ref::<ToolError>().is_some() => None,
-            found => found?,
+            Err(e) => {
+                crate::sessions::abandon(session.scope(), &l);
+                return Err(e);
+            }
+            Ok(found) => found,
         }
     };
     crate::phases::mark("advice found");
-    let signed = provenance(who, "");
-    let served =
-        crate::sessions::advise(store, session.scope(), who, &signed, l.clone(), found, None)
-            .await?;
+    let served = crate::sessions::opened(store, session.scope(), l.clone(), found).await?;
     crate::phases::mark("advice recorded");
     Ok((l, served))
 }
