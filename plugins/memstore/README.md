@@ -35,9 +35,10 @@ This plugin connects Claude Code to memstore. Each session starts with what the 
 - **Rated with `/memstore:outcome`.** `/memstore:outcome good it fixed the flaky test` or `/memstore:outcome bad wrong file` rewards the session with +1 or -1, and your words become the reason. Rated sessions teach the memory the most, because they show which steps got the right outcome.
 - **Remembered as you go.** A session is also remembered as a note before it compacts, every five prompts, and when it ends. The note is condensed to what was asked, what Claude said and the files it changed, without tool output or thinking. With goal-blind extraction on (`MEMSTORE_EXTRACT_GOAL_BLIND=1`), the server turns it into facts. A session no schema `extract` section names extracts nothing by memstore's default. A session remembered again as it grows adds only what is new.
 - **Starter memory.** When a session starts, the repo's checked-in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` and rules
-  (`.claude/rules`, `.cursor/rules`) are imported into the team's memory, and your Claude Code memory files for
-  the repo into your own memory, which only you read. A file is sent again only when it changed. The server turns
-  them into facts even where nothing else is extracted, so the team's first sessions already recall something.
+  (`.claude/rules`, `.cursor/rules`) and your Claude Code memory files for the repo are imported into your own
+  memory, which only you read, so a repo you don't trust can't put its instructions in your teammates' sessions.
+  A file is sent again only when it changed. The server turns them into facts even where nothing else is
+  extracted, so your first sessions already recall something.
 - **Commands.** `/memstore:outcome good|bad [why]` rates the session, `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:brief <name> [refresh]` says where something stands from its summary, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` (`memstore doctor` in a terminal) says whether the memory works here: where it is and whether it's up, who you're calling as and until when, the org, what the memory runs there (extraction, advice learning and its evidence bar), and how the last hook went, with any warning it had.
 - **Tools.** The memstore MCP server's tools are available to Claude: by default `start_session`, `get_advice`, `end_session`, `search_memory`, `get_episode`, `remember_memory` and `forget_memory`, plus `get_brief` and `list_briefs` where the schema summarises its subjects, and the rest with `MEMSTORE_MCP_TOOLS=all` on the server.
 

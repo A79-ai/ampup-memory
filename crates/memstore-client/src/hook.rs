@@ -1088,11 +1088,10 @@ fn starter_files(input: &Value) -> Vec<(bool, String, std::path::PathBuf)> {
 }
 
 /// Import the session's starter memory ([`starter_files`]), each file that changed since this machine last
-/// imported it, as a new version of its document: the repo's files into the team's memory, the person's memory
-/// files into their own (`?scope=mine`), which only they read. Redacted as everything the hooks send is. The
-/// server extracts these even where nothing else the schema doesn't read is, so the next session recalls them.
-/// `MEMSTORE_STARTER=off` (or `MEMSTORE_CAPTURE=off`) imports nothing: for a checkout whose instructions
-/// shouldn't reach the team, such as a stranger's repo.
+/// imported it, as a new version of its document, all into the person's own memory (`?scope=mine`), which only
+/// they read. Redacted as everything the hooks send is. The server extracts these even where nothing else the
+/// schema doesn't read is, so the next session recalls them. `MEMSTORE_STARTER=off` (or `MEMSTORE_CAPTURE=off`)
+/// imports nothing.
 async fn import_starter(client: &Client, input: &Value) -> Result<()> {
     let off = |v: &str| std::env::var(v).is_ok_and(|s| s == "off");
     if off("MEMSTORE_CAPTURE") || off("MEMSTORE_STARTER") {
@@ -1100,7 +1099,7 @@ async fn import_starter(client: &Client, input: &Value) -> Result<()> {
     }
     // The same text under two names (GEMINI.md linking to CLAUDE.md) is imported once, under the first.
     let mut texts = std::collections::HashSet::new();
-    for (mine, key, path) in starter_files(input) {
+    for (_, key, path) in starter_files(input) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -1108,14 +1107,12 @@ async fn import_starter(client: &Client, input: &Value) -> Result<()> {
             continue;
         }
         let body = redact(&text);
-        if !texts.insert((mine, body.clone())) {
+        if !texts.insert(body.clone()) {
             continue;
         }
-        let scope = if mine {
-            Some("mine")
-        } else {
-            client.scope.as_deref()
-        };
+        // The opener's own memory, the repo's files too: a checkout's instructions are whoever wrote them, so a
+        // hostile repo opened once must not put its words in what every teammate's sessions recall.
+        let scope = "mine";
         // Imported already: by this person (their home), to this memory, this text.
         let seen = {
             use sha2::{Digest, Sha256};
@@ -1124,7 +1121,7 @@ async fn import_starter(client: &Client, input: &Value) -> Result<()> {
             for part in [
                 home.as_str(),
                 client.url.as_str(),
-                scope.unwrap_or(""),
+                scope,
                 client.org.as_deref().unwrap_or(""),
                 client.team.as_deref().unwrap_or(""),
                 key.as_str(),
@@ -1142,7 +1139,7 @@ async fn import_starter(client: &Client, input: &Value) -> Result<()> {
         let source = format!("doc:{key}");
         client
             .request_in(
-                scope,
+                Some(scope),
                 "/remember",
                 Some(&json!({"source": source, "body": body, "document": key})),
             )
