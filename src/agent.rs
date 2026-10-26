@@ -553,6 +553,11 @@ pub trait Target: Send + Sync {
     async fn env(&self) -> Result<Vec<(String, Option<String>)>> {
         anyhow::bail!("this target doesn't read the engine's variables")
     }
+    /// Bring any other Deployments running the same engine (cells) to the engine's version and flags,
+    /// where they differ: one created later, or left behind by an agent that didn't know of it.
+    async fn sync_also(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A Kubernetes Deployment's one container, through the API server with the agent's service account.
@@ -678,41 +683,41 @@ impl Kubernetes {
     }
 
     async fn get(&self) -> Result<Value> {
+        self.get_of(&self.deployment).await
+    }
+
+    async fn get_of(&self, deployment: &str) -> Result<Value> {
         let resp = self
-            .request(reqwest::Method::GET, &self.deployment)?
+            .request(reqwest::Method::GET, deployment)?
             .send()
             .await?;
         let status = resp.status();
         anyhow::ensure!(
             status.is_success(),
-            "GET Deployment {}/{}: {status}",
-            self.namespace,
-            self.deployment
+            "GET Deployment {}/{deployment}: {status}",
+            self.namespace
         );
         Ok(resp.json().await?)
     }
 
-    async fn patch(&self, deployment: &str, patch: &Value) -> Result<()> {
-        let resp = self
-            .request(reqwest::Method::PATCH, deployment)?
-            .header("content-type", "application/strategic-merge-patch+json")
-            .body(patch.to_string())
-            .send()
-            .await?;
-        let status = resp.status();
-        anyhow::ensure!(
-            status.is_success(),
-            "PATCH Deployment {}/{deployment}: {status}",
-            self.namespace
-        );
-        Ok(())
+    /// A strategic merge patch: containers merge by name, and env by name, so only this container's
+    /// image and these variables change (each set to its value, or removed).
+    fn image_patch(&self, image: &str, env: &BTreeMap<String, Option<String>>) -> Value {
+        let mut c = json!({"name": self.container, "image": image});
+        if !env.is_empty() {
+            c["env"] = env
+                .iter()
+                .map(|(n, v)| match v {
+                    Some(v) => json!({"name": n, "value": v}),
+                    None => json!({"name": n, "$patch": "delete"}),
+                })
+                .collect();
+        }
+        json!({"spec": {"template": {"spec": {"containers": [c]}}}})
     }
-}
 
-#[async_trait::async_trait]
-impl Target for Kubernetes {
-    async fn snapshot(&self) -> Result<Snapshot> {
-        let d = self.get().await?;
+    /// `d`'s engine container: its image and the variables the agent sets.
+    fn snapshot_of(&self, d: &Value) -> Result<Snapshot> {
         let c = d["spec"]["template"]["spec"]["containers"]
             .as_array()
             .into_iter()
@@ -735,20 +740,56 @@ impl Target for Kubernetes {
         })
     }
 
-    async fn set(&self, image: &str, env: &BTreeMap<String, Option<String>>) -> Result<()> {
-        // A strategic merge patch: containers merge by name, and env by name, so only this container's
-        // image and these variables change.
-        let mut c = json!({"name": self.container, "image": image});
-        if !env.is_empty() {
-            c["env"] = env
-                .iter()
-                .map(|(n, v)| match v {
-                    Some(v) => json!({"name": n, "value": v}),
-                    None => json!({"name": n, "$patch": "delete"}),
-                })
-                .collect();
+    async fn patch(&self, deployment: &str, patch: &Value) -> Result<()> {
+        let resp = self
+            .request(reqwest::Method::PATCH, deployment)?
+            .header("content-type", "application/strategic-merge-patch+json")
+            .body(patch.to_string())
+            .send()
+            .await?;
+        let status = resp.status();
+        anyhow::ensure!(
+            status.is_success(),
+            "PATCH Deployment {}/{deployment}: {status}",
+            self.namespace
+        );
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Target for Kubernetes {
+    async fn snapshot(&self) -> Result<Snapshot> {
+        self.snapshot_of(&self.get().await?)
+    }
+
+    async fn sync_also(&self) -> Result<()> {
+        if self.also.is_empty() {
+            return Ok(());
         }
-        let patch = json!({"spec": {"template": {"spec": {"containers": [c]}}}});
+        let engine = self.snapshot().await?;
+        for d in &self.also {
+            let cell = self.snapshot_of(&self.get_of(d).await?)?;
+            if cell.image == engine.image && cell.flags == engine.flags {
+                continue;
+            }
+            let mut env: BTreeMap<String, Option<String>> =
+                cell.flags.keys().map(|k| (k.clone(), None)).collect();
+            for (k, v) in &engine.flags {
+                env.insert(k.clone(), Some(v.clone()));
+            }
+            self.patch(d, &self.image_patch(&engine.image, &env))
+                .await?;
+            eprintln!(
+                "agent: {d} brought to the engine's version: {} -> {}",
+                cell.image, engine.image
+            );
+        }
+        Ok(())
+    }
+
+    async fn set(&self, image: &str, env: &BTreeMap<String, Option<String>>) -> Result<()> {
+        let patch = self.image_patch(image, env);
         self.patch(&self.deployment, &patch).await?;
         for d in &self.also {
             self.patch(d, &patch).await?;
@@ -1102,6 +1143,12 @@ impl Agent {
         }
         if let Err(e) = self.desired(&cred).await {
             eprintln!("agent: desired state: {e:#}");
+        }
+        // Not while a change is in flight: its rollback would be undone here.
+        if self.state.in_flight.is_none()
+            && let Err(e) = self.target.sync_also().await
+        {
+            eprintln!("agent: cells: {e:#}");
         }
         if self.actions_enabled
             && let Err(e) = self.actions(&cred).await
