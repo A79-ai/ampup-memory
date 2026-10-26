@@ -1042,8 +1042,11 @@ pub fn memory_report() -> String {
     )
 }
 
-/// Open the index dataset at `uri` in the shared [`session`].
+/// Open the index dataset at `uri` in the shared [`session`]. Every index read and write opens through here
+/// (a write first, to append or find there is none), so another cell's index is refused here
+/// ([`crate::cell::check_uri`]) and never read or written.
 pub(crate) async fn open_ds(uri: &str) -> lance::Result<Dataset> {
+    crate::cell::check_uri(uri).map_err(|e| lance::Error::invalid_input_source(Box::new(e)))?;
     lance::dataset::builder::DatasetBuilder::from_uri(uri)
         .with_session(session())
         .load()

@@ -228,6 +228,14 @@ async fn another_cells_org_is_never_opened_here_and_its_delete_and_forget_are_it
         .await
         .unwrap_err();
     assert!(memstore::cell::is_other_cell(&e), "{e:#}");
+    // Nor its search index: every index open (a read, or a write's) refuses it.
+    let e = memstore::search::coverage(&format!(
+        "{}/index/memory_org_acme/v10",
+        dir.path().display()
+    ))
+    .await
+    .unwrap_err();
+    assert!(memstore::cell::is_other_cell(&e), "{e:#}");
 
     let keys = json!([{"id": "platform", "user": "svc:platform", "admin": true,
                        "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes()))}]);

@@ -310,7 +310,6 @@ fn schema() -> Arc<Schema> {
 }
 
 async fn open(uri: &str) -> Result<Option<Dataset>> {
-    crate::cell::check_uri(uri)?;
     match crate::search::open_ds(uri).await {
         Ok(d) => Ok(Some(d)),
         Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
