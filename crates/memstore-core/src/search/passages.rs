@@ -691,6 +691,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             )
             .await?;
         }
+        search::tidy(&mut ds).await?;
     }
     let marks = RecordBatch::try_new(
         search::files_schema(),
@@ -706,6 +707,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         open.remove(&p_uri);
     }
     record_coverage(store, scope, heads).await?;
+    for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
+        if let Some(ds) = open(part).await? {
+            search::drop_old_versions(&ds, &dir_uri(store, scope), name).await;
+        }
+    }
     Ok((n_out, fresh.len(), n_missing))
 }
 

@@ -1173,7 +1173,7 @@ pub(crate) async fn build_index(
     if !mine.is_empty() {
         // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
         // for staging's ampup passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
-        // ponytail: deltas accumulate, one per update; merge or retrain them offline when search slows.
+        // Deltas accumulate, one per update, until `tidy` merges them.
         return retrying(&format!("index {name} of {uri} (new rows)"), || {
             let mut ds = ds.clone();
             async move {
@@ -1198,6 +1198,115 @@ pub(crate) async fn build_index(
     })
     .await
     .map(|d| *ds = d)
+}
+
+/// Keeps an index part quick to search as updates add to it. Every update appends a few small files and a
+/// delta to each of its indexes, and a search reads all of them (staging's ampup passages: 20 deltas over 247
+/// files, 15 s a search). Past `MEMSTORE_INDEX_MAX_FRAGMENTS` files (32) they are compacted into few, and an
+/// index past `MEMSTORE_INDEX_MAX_DELTAS` deltas (4) is merged into one. A merge keeps the vector index's
+/// partitions (no training, unlike a rebuild) and compaction runs one task at a time, so neither needs the
+/// memory a rebuild does.
+pub(crate) async fn tidy(ds: &mut Dataset) -> Result<()> {
+    let uri = ds.uri().to_string();
+    let fragments = ds.fragments().len();
+    if fragments > index_knob("MAX_FRAGMENTS", 32) {
+        let t0 = std::time::Instant::now();
+        retrying(&format!("compact {uri}"), || {
+            let mut ds = ds.clone();
+            async move {
+                let options = lance::dataset::optimize::CompactionOptions {
+                    num_threads: Some(1),
+                    ..Default::default()
+                };
+                lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
+                Ok(ds)
+            }
+        })
+        .await
+        .map(|d| *ds = d)?;
+        eprintln!(
+            "memstore: compacted {uri}: {fragments} files to {} in {} ms",
+            ds.fragments().len(),
+            t0.elapsed().as_millis()
+        );
+    }
+    let indices = ds.load_indices().await?;
+    let mut deltas: BTreeMap<String, usize> = BTreeMap::new();
+    for i in indices.iter() {
+        *deltas.entry(i.name.clone()).or_default() += 1;
+    }
+    let most = index_knob("MAX_DELTAS", 4);
+    for (name, n) in deltas.into_iter().filter(|(_, n)| *n > most) {
+        let t0 = std::time::Instant::now();
+        retrying(&format!("merge index {name} of {uri}"), || {
+            let mut ds = ds.clone();
+            let name = name.clone();
+            async move {
+                ds.optimize_indices(
+                    &lance_index::optimize::OptimizeOptions::merge(n).index_names(vec![name]),
+                )
+                .await?;
+                Ok(ds)
+            }
+        })
+        .await
+        .map(|d| *ds = d)?;
+        eprintln!(
+            "memstore: merged index {name} of {uri}: {n} deltas in {} ms",
+            t0.elapsed().as_millis()
+        );
+    }
+    Ok(())
+}
+
+/// Deletes the versions of an index part that stopped being current more than
+/// `MEMSTORE_INDEX_KEEP_VERSIONS_SECS` ago (an hour), and the files only they used: every update leaves one
+/// behind, with the index files a compaction or merge replaced (staging's ampup facts index: 942 versions, 94
+/// GB of index files over 2 GB of rows). A reader is pinned to the version of `part` its index manifest (in
+/// `dir`) names, and reopens as the manifest moves on: every version a record of the last hour names, or the
+/// one before them did, is kept, with every version made since the oldest of them. A snapshot's versions are
+/// tagged (`tag_versions`) and kept whatever their age.
+pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
+    let keep = chrono::Duration::seconds(index_knob("KEEP_VERSIONS_SECS", 3_600) as i64);
+    let cutoff = (chrono::Utc::now() - keep).timestamp_micros();
+    let records = match coverage(dir).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("memstore: old versions of {} kept: {e:#}", ds.uri());
+            return;
+        }
+    };
+    // The records readers may still be pinned to: those of the last hour, and the one current before them.
+    let then = records
+        .iter()
+        .filter(|r| r.at < cutoff)
+        .max_by_key(|r| r.at)
+        .map(|r| r.at);
+    let Some(oldest_read) = records
+        .iter()
+        .filter(|r| r.at >= cutoff || Some(r.at) == then)
+        .filter_map(|r| r.versions.get(part).copied())
+        .min()
+    else {
+        return;
+    };
+    let policy = lance::dataset::cleanup::CleanupPolicy {
+        before_version: Some(oldest_read),
+        // Tagged (a snapshot's) versions are kept and the rest go, rather than the whole cleanup refused.
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+    match ds.cleanup_with_policy(policy).await {
+        Ok(s) if s.old_versions > 0 => eprintln!(
+            "memstore: dropped {} old versions of {} ({} MB)",
+            s.old_versions,
+            ds.uri(),
+            s.bytes_removed >> 20
+        ),
+        Ok(_) => {}
+        // Left for the next update: what failed to go is still unused.
+        Err(e) => eprintln!("memstore: old versions of {} not dropped: {e:#}", ds.uri()),
+    }
 }
 
 async fn append_part(
@@ -1622,6 +1731,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 .await?;
             }
         }
+        tidy(&mut ds).await?;
     }
     let marks = RecordBatch::try_new(
         files_schema(),
@@ -1634,6 +1744,15 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let dir = base_uri(base, scope);
     drop_open(|k| k == dir);
     record_facts_coverage(store, scope, heads).await?;
+    for (part, name) in [
+        (Part::Open, "open"),
+        (Part::Closed, "closed"),
+        (Part::Files, "files"),
+    ] {
+        if let Some(ds) = open_part(base, scope, part).await? {
+            drop_old_versions(&ds, &dir, name).await;
+        }
+    }
     Ok((n_rows, files.len()))
 }
 
