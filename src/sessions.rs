@@ -1146,12 +1146,8 @@ pub async fn end(
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
+    // A long outcome never costs the session its end: the episode keeps it whole, the entry its start.
     let outcome = text(args, "outcome");
-    if outcome.is_some_and(|o| o.chars().count() > MAX_OUTCOME) {
-        return Err(refuse(format!(
-            "outcome is at most {MAX_OUTCOME} characters"
-        )));
-    }
     let reward = match &args["reward"] {
         Value::Null => None,
         v => match v.as_f64() {
@@ -1198,7 +1194,7 @@ pub async fn end(
             .await?;
         l.episodes.push(ep.episode_id);
     }
-    l.answer = outcome.map(String::from);
+    l.answer = outcome.map(|o| head(o, MAX_OUTCOME));
     if reward.is_some() {
         l.reward = reward;
         l.reward_reason = text(args, "reason").map(|r| head(r, 500));

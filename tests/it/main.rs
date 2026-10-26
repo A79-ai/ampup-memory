@@ -22,6 +22,7 @@ mod org_retract;
 mod rest_catalog;
 mod retention;
 mod security_review;
+mod session_end_keeps_everything;
 mod train_log;
 
 /// Whether the calling test goes on in this process. `cargo test` runs every test of this binary in one

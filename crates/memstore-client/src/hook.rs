@@ -311,9 +311,21 @@ impl Client {
         let res = req
             .send()
             .await
-            .with_context(|| format!("no memstore at {}", self.url))?;
+            .map_err(|e| Unreached(format!("no memstore at {}: {e:#}", self.url)))?;
         let status = res.status();
-        let text = res.text().await?;
+        let text = res
+            .text()
+            .await
+            .map_err(|e| Unreached(format!("{}{path}: the answer broke off: {e:#}", self.url)))?;
+        // Down, busy, or signed out for now: worth sending again later.
+        if status.is_server_error() || [401, 408, 429].contains(&status.as_u16()) {
+            return Err(Unreached(format!(
+                "{}{path}: {status}: {}",
+                self.url,
+                text.chars().take(300).collect::<String>()
+            ))
+            .into());
+        }
         if !status.is_success() {
             bail!(
                 "{}{path}: {status}: {}",
@@ -337,20 +349,243 @@ impl Client {
 
     /// An MCP tool's text answer.
     async fn tool(&self, name: &str, args: Value) -> Result<String> {
-        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                          "params": {"name": name, "arguments": args}});
-        let v = self.post("/mcp", &call).await?;
-        if let Some(e) = v.get("error") {
-            bail!("{name}: {e}");
+        let v = self.post("/mcp", &tool_call(name, &args)).await?;
+        tool_answer(name, &v)
+    }
+
+    /// A client for where an outbox item was going (its server, org, team and scope), signed in with that
+    /// server and org's sign-in, whatever the CLI's context is now. `MEMSTORE_TOKEN` signs in only with the
+    /// `MEMSTORE_URL` it was given with.
+    fn pinned(item: &Value, timeout: Duration) -> Self {
+        let field = |k: &str| item[k].as_str().map(str::to_string);
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let url = field("url").unwrap_or_default();
+        let org = field("org");
+        let auth = match (var("MEMSTORE_URL"), var("MEMSTORE_TOKEN")) {
+            (Some(u), Some(t)) if u.trim_end_matches('/') == url => Auth::Fixed(Some(t)),
+            _ => match crate::client::Credentials::load_for(&url, org.as_deref()) {
+                Ok(Some(c)) => Auth::SignedIn(Box::new(tokio::sync::Mutex::new(c))),
+                _ => Auth::Fixed(None),
+            },
+        };
+        Client {
+            url,
+            auth,
+            org,
+            team: field("team"),
+            scope: field("scope"),
+            from: "the outbox".into(),
+            http: std::sync::OnceLock::new(),
+            timeout,
         }
-        let text = v["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        if v["result"]["isError"].as_bool() == Some(true) {
-            bail!("{name}: {text}");
+    }
+
+    /// Keeps a write the memory couldn't take now in the outbox, as `kind` of harness session `session`, with
+    /// where it was going: the newest of a kind and session replaces the last (each carries the whole
+    /// conversation so far). Read and written by its owner alone.
+    fn queue(&self, kind: &str, session: &str, path: &str, body: Value, tool: Option<&str>) {
+        let dir = outbox_dir();
+        let item = json!({"kind": kind, "session": session, "url": self.url, "org": self.org,
+                          "team": self.team, "scope": self.scope, "path": path, "body": body,
+                          "tool": tool, "at": unix_now()});
+        let key: String = session
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let file = dir.join(format!("{kind}-{key}.json"));
+        if let Err(e) = write_private(&dir, &file, &item.to_string()) {
+            warn(format!("{kind} wasn't kept to send again: {e:#}"));
         }
-        Ok(text)
+    }
+}
+
+/// A failure worth sending again: the memory unreachable, slow, down, busy or the sign-in stale. A refusal
+/// (bad arguments, a session that isn't the caller's) never is.
+#[derive(Debug)]
+struct Unreached(String);
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreached {}
+
+fn worth_retrying(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Unreached>().is_some())
+        // The server's session buffer full for now.
+        || format!("{e:#}").contains("can't be kept right now")
+}
+
+fn tool_call(name: &str, args: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": name, "arguments": args}})
+}
+
+/// An MCP tool call's text answer, or its error.
+fn tool_answer(name: &str, v: &Value) -> Result<String> {
+    if let Some(e) = v.get("error") {
+        bail!("{name}: {e}");
+    }
+    let text = v["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if v["result"]["isError"].as_bool() == Some(true) {
+        bail!("{name}: {text}");
+    }
+    Ok(text)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// How long an outbox item waits for the memory before it is dropped.
+const OUTBOX_DAYS: u64 = 7;
+
+/// Where writes the memory couldn't take wait: the config directory's `outbox/`.
+fn outbox_dir() -> std::path::PathBuf {
+    crate::client::config_dir().join("outbox")
+}
+
+/// `text` as `file` in `dir` (made if missing), whole or not at all, readable by its owner alone.
+fn write_private(dir: &Path, file: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let tmp = dir.join(format!(".tmp-{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    std::fs::rename(tmp, file)?;
+    Ok(())
+}
+
+/// `r`, keeping its write in the outbox when the memory couldn't take it now.
+fn queue_if_unreached<T>(
+    client: &Client,
+    kind: &str,
+    input: &Value,
+    path: &str,
+    body: Value,
+    tool: Option<&str>,
+    r: Result<T>,
+) -> Result<T> {
+    match r {
+        Err(e) if worth_retrying(&e) => {
+            client.queue(kind, session_of(input), path, body, tool);
+            Err(e.context("kept in the outbox to send again"))
+        }
+        r => r,
+    }
+}
+
+/// Sends what the outbox holds, oldest first, each to where it was going: until the memory fails to take one
+/// (it is down, and the rest would wait out the same timeout) or `budget` is spent. What the memory refuses is
+/// dropped, as is what waited past [`OUTBOX_DAYS`]; a session's waiting keep goes once its end waits too.
+async fn send_outbox(budget: Duration) {
+    let dir = outbox_dir();
+    let Ok(listed) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let pid = std::process::id();
+    let mut items = vec![];
+    for e in listed.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let age = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or_default();
+        // One a copy claimed and never finished (killed mid-send) goes back.
+        if let Some((base, _)) = name.split_once(".json.sending.") {
+            if age > Duration::from_secs(600) {
+                let back = dir.join(format!("{base}.json"));
+                let _ = match back.exists() {
+                    true => std::fs::remove_file(&p),
+                    false => std::fs::rename(&p, back),
+                };
+            }
+            continue;
+        }
+        let Some(base) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if let Some(s) = base.strip_prefix("keep-")
+            && dir.join(format!("end-{s}.json")).exists()
+        {
+            let _ = std::fs::remove_file(&p);
+            continue;
+        }
+        items.push((age, p));
+    }
+    items.sort_by_key(|(age, _)| std::cmp::Reverse(*age));
+    for (_, p) in items {
+        if started.elapsed() > budget {
+            break;
+        }
+        let claimed = p.with_extension(format!("json.sending.{pid}"));
+        if std::fs::rename(&p, &claimed).is_err() {
+            continue; // another copy has it
+        }
+        let Some(item) = std::fs::read_to_string(&claimed)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            let _ = std::fs::remove_file(&claimed);
+            continue;
+        };
+        let what = format!(
+            "{} of session {}",
+            item["kind"].as_str().unwrap_or("a write"),
+            item["session"].as_str().unwrap_or("?")
+        );
+        if unix_now().saturating_sub(item["at"].as_u64().unwrap_or(0)) > OUTBOX_DAYS * 86_400 {
+            warn(format!("outbox: {what} waited {OUTBOX_DAYS} days, dropped"));
+            let _ = std::fs::remove_file(&claimed);
+            continue;
+        }
+        let client = Client::pinned(&item, Duration::from_secs(20));
+        let path = item["path"].as_str().unwrap_or("/mcp");
+        let sent = match client.post(path, &item["body"]).await {
+            Ok(v) => match item["tool"].as_str() {
+                Some(name) => tool_answer(name, &v).map(|_| ()),
+                None => Ok(()),
+            },
+            Err(e) => Err(e),
+        };
+        match sent {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&claimed);
+            }
+            Err(e) if worth_retrying(&e) => {
+                // A newer one of the same kind and session waits already: it carries more.
+                let _ = match p.exists() {
+                    true => std::fs::remove_file(&claimed),
+                    false => std::fs::rename(&claimed, &p),
+                };
+                warn(format!("outbox: {what} waits: {e:#}"));
+                break;
+            }
+            Err(e) => {
+                warn(format!("outbox: {what} refused, dropped: {e:#}"));
+                let _ = std::fs::remove_file(&claimed);
+            }
+        }
     }
 }
 
@@ -529,6 +764,13 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     let r = run_event(event, harness).await;
     // An end detached into a copy of this process is recorded again by the copy, as it went.
     record(event, harness, &r);
+    // What the memory couldn't take before goes again, after this copy's own work: only from the copies that
+    // write anyway (a start, a Stop, an end), never the person's own hook.
+    if std::env::var_os(DETACHED).is_some()
+        && matches!(event, "session-start" | "stop" | "end" | "session-end")
+    {
+        send_outbox(Duration::from_secs(5)).await;
+    }
     r
 }
 
@@ -1734,12 +1976,18 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     }
     let n = trace.chars().count();
     let tail: String = trace.chars().skip(n.saturating_sub(KEEP_CHARS)).collect();
-    in_session(
+    let args = json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": tail});
+    let call = tool_call("get_advice", &args);
+    let kept = in_session(client, input, args).await;
+    queue_if_unreached(
         client,
+        "keep",
         input,
-        json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": tail}),
-    )
-    .await?;
+        "/mcp",
+        call,
+        Some("get_advice"),
+        kept,
+    )?;
     Ok(())
 }
 
@@ -1780,7 +2028,17 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
             args["task"] = json!(t);
         }
     }
+    let call = tool_call("end_session", &args);
     let ended = client.tool("end_session", args).await;
+    let ended = queue_if_unreached(
+        client,
+        "end",
+        input,
+        "/mcp",
+        call,
+        Some("end_session"),
+        ended,
+    );
     // Gone whether or not the end landed: a session the server refuses to end (ended already) is no longer this
     // harness session's, and a stale marker would hold up the next one's.
     forget_session(input);
@@ -2221,13 +2479,10 @@ async fn remember_session(
     if prompts < before + new.max(1) {
         return Ok(()); // nothing new enough since the last time
     }
-    client
-        .post(
-            "/remember",
-            // The caller's alone: it holds what they said, which reaches the team only as memstore shares it.
-            &json!({"source": format!("{}:{repo}:{session}", harness.name()), "body": body, "mine": true}),
-        )
-        .await?;
+    // The caller's alone: it holds what they said, which reaches the team only as memstore shares it.
+    let note = json!({"source": format!("{}:{repo}:{session}", harness.name()), "body": body, "mine": true});
+    let sent = client.post("/remember", &note).await;
+    queue_if_unreached(client, "remember", input, "/remember", note, None, sent)?;
     if let Some(m) = marker {
         let _ = std::fs::write(m, prompts.to_string());
     }

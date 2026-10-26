@@ -73,19 +73,94 @@ fn fake_memory(delay: Duration) -> u16 {
     port
 }
 
+/// A memory that answers 503 to everything while `down`, and otherwise records each request (its path, its
+/// `x-memstore-org` and its JSON) in `seen` and answers as one that took it.
+fn flaky_memory(
+    down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>,
+) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (down, seen) = (down.clone(), seen.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let (mut len, mut org, mut path) = (0, String::new(), String::new());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if path.is_empty() {
+                        path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if let Some(v) = lower.strip_prefix("x-memstore-org:") {
+                        org = v.trim().to_string();
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let mut s = stream;
+                if down.load(Ordering::SeqCst) {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    return;
+                }
+                let call: Value = serde_json::from_slice(&body).unwrap_or_default();
+                seen.lock().unwrap().push((path, org, call.clone()));
+                let text = match call["params"]["name"].as_str() {
+                    Some("start_session") => json!({"session_id": "s-2"}).to_string(),
+                    _ => "{}".into(),
+                };
+                let answer = json!({"jsonrpc": "2.0", "id": 1,
+                                    "result": {"content": [{"type": "text", "text": text}]}})
+                .to_string();
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            });
+        }
+    });
+    port
+}
+
 /// Runs hook `event` with `input`, as the harness would: its output and how long it took.
 fn hook(port: u16, home: &Path, event: &str, input: Value) -> (String, Duration) {
+    hook_in(port, home, event, input, None)
+}
+
+/// [`hook`], with `MEMSTORE_ORG` naming `org`.
+fn hook_in(
+    port: u16,
+    home: &Path,
+    event: &str,
+    input: Value,
+    org: Option<&str>,
+) -> (String, Duration) {
     warm_up();
     let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_memstore"))
-        .args(["hook", event])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_memstore"));
+    cmd.args(["hook", event])
         .env("MEMSTORE_URL", format!("http://127.0.0.1:{port}"))
         .env("MEMSTORE_TOKEN", "test")
         .env("MEMSTORE_CONFIG_DIR", home.join("config"))
         .env("TMPDIR", home.join("tmp"))
         .env_remove("MEMSTORE_HOOK_DETACHED")
         .env_remove("MEMSTORE_ORG")
-        .env_remove("MEMSTORE_SCOPE")
+        .env_remove("MEMSTORE_SCOPE");
+    if let Some(o) = org {
+        cmd.env("MEMSTORE_ORG", o);
+    }
+    let mut child = cmd
         .current_dir(home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -354,6 +429,74 @@ fn a_long_last_answer_ends_within_the_servers_outcome_cap() {
     });
     let n = OUTCOME_CHARS.load(Ordering::SeqCst);
     assert!((1_000..=2_000).contains(&n), "outcome of {n} characters");
+}
+
+#[test]
+fn an_end_the_memory_couldnt_take_is_sent_again_where_it_was_going() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let down = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(down.clone(), seen.clone());
+    let (sid, cwd) = ("down-1", home.path());
+    let tool = json!({"tool_name": "Bash", "tool_input": {}});
+    hook(port, cwd, "pre-tool", input(sid, cwd, tool));
+    std::fs::write(markers(cwd).join(format!("session-{sid}")), "s-1").unwrap();
+    let said = |t: &str, text: &str| {
+        json!({"type": t, "message": {"role": t, "content": [{"type": "text", "text": text}]}})
+            .to_string()
+    };
+    let transcript = [
+        said("user", "draft the launch plan"),
+        said("assistant", "the launch plan, drafted"),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(cwd.join("t.jsonl"), transcript).unwrap();
+    // The session ends in org acme while the memory is down: its end waits in the outbox.
+    hook_in(
+        port,
+        cwd,
+        "end",
+        input(sid, cwd, json!({"reason": "exit"})),
+        Some("acme"),
+    );
+    let waiting = home
+        .path()
+        .join("config/outbox")
+        .join(format!("end-{sid}.json"));
+    until("the end kept to send again", || waiting.exists());
+    // The memory is back, and the person has moved to org globex: the next session's start sends the end
+    // to acme, as it was going.
+    down.store(false, Ordering::SeqCst);
+    hook_in(
+        port,
+        cwd,
+        "session-start",
+        input("next-1", cwd, json!({"source": "startup"})),
+        Some("globex"),
+    );
+    let ended = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|(_, _, c)| c["params"]["name"] == "end_session")
+            .cloned()
+    };
+    until("the end sent again", || ended().is_some());
+    let (_, org, call) = ended().unwrap();
+    assert_eq!(org, "acme");
+    let args = &call["params"]["arguments"];
+    assert_eq!(args["session_id"], "s-1");
+    assert!(
+        args["transcript"]
+            .as_str()
+            .is_some_and(|t| t.contains("draft the launch plan")),
+        "{args}"
+    );
+    until("the outbox emptied", || !waiting.exists());
 }
 
 #[test]
