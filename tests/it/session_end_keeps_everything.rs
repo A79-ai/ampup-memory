@@ -141,3 +141,29 @@ async fn a_long_outcome_ends_the_session_and_is_kept_whole() {
         "the episode lost the outcome's end"
     );
 }
+
+#[tokio::test]
+async fn an_agent_asking_in_an_ended_session_hears_it_has_ended() {
+    let (_dir, _store, port) = serve().await;
+    let sid = "ended-session-01";
+    let (said, failed) = tool(
+        port,
+        "end_session",
+        json!({"session_id": sid, "transcript": "User: ship it\nClaude: shipped"}),
+    )
+    .await;
+    assert!(!failed, "{said}");
+    // The agent asks on in it: it is told the session has ended, not that its tool failed.
+    let (said, failed) = tool(
+        port,
+        "get_advice",
+        json!({"session_id": sid, "question": "what next"}),
+    )
+    .await;
+    assert!(
+        failed && said.contains(sid) && said.contains("has ended"),
+        "{said}"
+    );
+    // Its rows written while its catalog is still here: the flush is every server's in this process.
+    memstore::sessions::flush().await.unwrap();
+}

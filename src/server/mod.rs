@@ -9366,6 +9366,11 @@ async fn session_advice(
         );
     }
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
+    // An ended session is refused before any routing, as its step would be: an agent hears why at once, never
+    // "still being looked up" and a failure later.
+    if l.session.as_ref().is_some_and(|s| s.ended_at.is_some()) {
+        return Err(crate::runs::Refused(format!("session {} has ended", l.answer_id)).into());
+    }
     let signed = provenance(who, "");
     if !agent {
         let arm = l.session.as_ref().map(|s| s.arm.as_str());
