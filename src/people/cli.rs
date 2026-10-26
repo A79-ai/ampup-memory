@@ -1735,47 +1735,7 @@ async fn invite(to: &Target<'_>, a: &InviteArgs) -> Result<()> {
 }
 
 async fn join(server: &str, org: Option<&str>, team: Option<&str>, no_browser: bool) -> Result<()> {
-    let server = server.trim_end_matches('/');
-    let opts = client::LoginOptions {
-        no_browser,
-        org: org.map(String::from),
-        ..Default::default()
-    };
-    let creds = client::login(Some(server), &opts).await?;
-    println!("Signed in as {}", creds.user);
-    let mut ctx = Context::default();
-    ctx.set("server", Some(server))?;
-    // With no org named, the one org the server says you're in.
-    let org = match org {
-        Some(o) => o.to_string(),
-        None => {
-            let me = client::call_on(server, None, None, "GET", "/me", None).await?;
-            let orgs: Vec<&String> = me["memberships"]
-                .as_object()
-                .map(|m| m.keys().collect())
-                .unwrap_or_default();
-            match orgs.as_slice() {
-                [one] => one.to_string(),
-                [] => anyhow::bail!("{} isn't a member of any org on {server} yet", creds.user),
-                many => anyhow::bail!(
-                    "{} is in several orgs ({}): pass --org",
-                    creds.user,
-                    many.iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            }
-        }
-    };
-    ctx.set("org", Some(&org))?;
-    ctx.set("team", team)?;
-    let name = ctx.default_name();
-    let mut config = Config::load()?;
-    config.put_context(&name, ctx);
-    config.save()?;
-    println!("Switched to context {name}");
-    Ok(())
+    client::join(server, org, team, no_browser).await
 }
 
 /// `memstore setup`: sign in unless already signed in to `org` on `server`, install memstore in each coding agent

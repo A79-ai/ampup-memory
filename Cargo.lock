@@ -4821,6 +4821,7 @@ dependencies = [
  "lance-linalg",
  "lance-tokenizer",
  "libc",
+ "memstore-client",
  "memstore-core",
  "memstore-deps",
  "opendal 0.57.0",
@@ -4845,6 +4846,21 @@ dependencies = [
  "toml_edit",
  "typetag",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "memstore-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio",
  "uuid",
 ]
 
@@ -4880,6 +4896,7 @@ dependencies = [
  "lance-linalg",
  "lance-tokenizer",
  "libc",
+ "memstore-client",
  "opendal 0.57.0",
  "p256",
  "parking_lot",

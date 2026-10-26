@@ -1,0 +1,86 @@
+//! `memstore-client`: what a person's machine runs to reach a team's memory, without the store and server that
+//! make memstore hundreds of MB. Its commands are memstore's own, at the same names: `join` to sign in, `hook` for
+//! a coding agent's hooks, `mcp` for the server's MCP endpoint over stdio, `doctor` to check it all.
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use memstore_client::{client, hook};
+
+#[derive(Parser)]
+#[command(
+    name = "memstore-client",
+    version,
+    about = "Reach a team's memstore from this machine"
+)]
+struct Cli {
+    /// Use this context for one command (also MEMSTORE_CONTEXT)
+    #[arg(long, global = true)]
+    context: Option<String>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Sign in to a server and add a context for an org (and team) there
+    Join {
+        server: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        team: Option<String>,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// A coding agent's hook: session-start, prompt, stop, session-end or status, reading the hook's JSON on stdin;
+    /// `outcome good|bad [why]` rates the session's run. Never fails the session: errors go to stderr and it exits 0
+    Hook {
+        event: String,
+        /// outcome: good or bad, then why
+        args: Vec<String>,
+        /// The agent it runs in: claude-code, codex, gemini, cursor or copilot
+        #[arg(long, default_value = "claude-code")]
+        harness: String,
+        /// outcome: the session to rate (else CLAUDE_CODE_SESSION_ID, else the one last active in this repo)
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// The server's MCP endpoint over stdio, signed in as `join` left you. MEMSTORE_URL and MEMSTORE_TOKEN override
+    Mcp,
+    /// Whether this machine's memory works: the server, who is signed in, the org and how the last hook went
+    Doctor,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Some(c) = &cli.context {
+        client::override_context(c);
+    }
+    match cli.command {
+        Cmd::Join {
+            server,
+            org,
+            team,
+            no_browser,
+        } => client::join(&server, org.as_deref(), team.as_deref(), no_browser).await,
+        Cmd::Hook {
+            event,
+            args,
+            harness,
+            session,
+        } => {
+            let r = match hook::Harness::parse(&harness) {
+                Ok(_) if event == "outcome" => hook::outcome(session.as_deref(), &args).await,
+                Ok(h) => hook::run_in(&event, h).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = r {
+                eprintln!("memstore hook {event}: {e:#}");
+            }
+            Ok(())
+        }
+        Cmd::Mcp => hook::bridge().await,
+        Cmd::Doctor => hook::doctor().await,
+    }
+}

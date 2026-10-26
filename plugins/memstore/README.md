@@ -6,7 +6,7 @@ skills in [`skills/`](skills):
 | | Claude Code | Cursor | Codex | ChatGPT |
 |---|---|---|---|---|
 | Manifest | `.claude-plugin/plugin.json` | `.cursor-plugin/plugin.json` | `plugin.json` (Agent Plugins 1.0) | `plugin.json` (the same) |
-| MCP server | `memstore mcp` (stdio, signed in as the CLI is) | the same | the team's server over HTTPS, OAuth sign-in | the same |
+| MCP server | `memstore-client mcp` (stdio, signed in as the CLI is; `memstore mcp` where only memstore is installed) | `memstore mcp` | the team's server over HTTPS, OAuth sign-in | the same |
 | Hooks | every session event, below | session start, stop, compaction, end | through `memstore hooks install --harness codex` | none |
 | Commands | `/memstore:outcome`, `remember`, `search`, `brief`, `forget`, `status` | `memstore-search`, `memstore-remember`, `memstore-brief` | none | none |
 
@@ -45,13 +45,15 @@ Words that look like secrets are redacted from everything the hooks send: notes,
 
 ## Install
 
-You need the `memstore` binary on your `PATH`: the hooks run `memstore hook <event>`, and the plugin's MCP server is `memstore mcp` (stdio). Install it from the releases (macOS or Linux, arm64 or x86_64; the repository is private, so through the GitHub CLI signed in as someone who can read it), sign in to your team's server once, then install the plugin:
+You need the `memstore-client` binary on your `PATH`: the hooks run `memstore-client hook <event>`, and the plugin's MCP server is `memstore-client mcp` (stdio). Where only `memstore` is installed, they run `memstore` instead. It is a few MB: the sign-in, the hooks and the MCP bridge, without the store and server that make `memstore` hundreds. Install it from the releases (macOS or Linux, arm64 or x86_64; the repository is private, so through the GitHub CLI signed in as someone who can read it), sign in to your team's server once, then install the plugin:
 
 ```bash
-gh api -H 'Accept: application/vnd.github.raw' repos/A79-ai/ampup-memory/contents/install.sh | sh   # to ~/.local/bin
-memstore join https://memstore.example.com --org acme    # a browser sign-in; the CLI keeps and renews it
-memstore doctor                                          # checks it all
+gh api -H 'Accept: application/vnd.github.raw' repos/A79-ai/ampup-memory/contents/install.sh | MEMSTORE_INSTALL=client sh   # to ~/.local/bin
+memstore-client join https://memstore.example.com --org acme    # a browser sign-in; it keeps and renews it
+memstore-client doctor                                          # checks it all
 ```
+
+The full install (no `MEMSTORE_INSTALL`) puts `memstore-client` next to `memstore`, and both read the same sign-in.
 
 ```text
 /plugin marketplace add A79-ai/ampup-memory
@@ -115,7 +117,7 @@ kept nothing in any run.
 
 - **Who can read what.** A session's trace is readable by the person whose session it was alone, never by teammates. Advice learning reads every rewarded session and run in the scope, and only an org's admins start it or turn it on. A remembered session note is yours alone too: it holds what you said, which reaches teammates only once at least three people have said the same (the server's keep and share, in the root README). On `serve --local` that is just you.
 - **A session is a person's.** With token auth, sessions are kept under your own token. A service key can't keep sessions, so with one the server refuses them and the hook says so on stderr. The session is still remembered if the key may write.
-- **Finding the session to rate.** `/memstore:outcome` gets the session id from Claude Code. Run by hand in a terminal (`memstore hook outcome good "why"`), it rates the session the hooks opened last. The hooks keep each session's memstore id in an owner-only directory under your temp directory.
+- **Finding the session to rate.** `/memstore:outcome` gets the session id from Claude Code. Run by hand in a terminal (`memstore-client hook outcome good "why"`), it rates the session the hooks opened last. The hooks keep each session's memstore id in an owner-only directory under your temp directory.
 - **The transcript format can change.** The session's trace and its note come from Claude Code's transcript file, whose format is internal and can change between releases. Lines the hook can't read are skipped, so a change loses detail rather than breaking the session.
 - **Hosts without hooks.** Other MCP clients (Claude Desktop, Cursor and others) can use the same server without the hooks: run `memstore mcp` (signed in as the CLI is) where the host starts a command, or point it at `<server>/mcp`. The [`memstore-advice`](skills/memstore-advice/SKILL.md) skill describes the loop for them: `start_session` first, `get_advice` when a task starts, `end_session` with a condensed transcript and the outcome at the end. Add it as a skill where the host takes skills, or put it in the agent's instructions.
 - **Codex, Gemini CLI, Cursor and Copilot.** `memstore hooks install --harness <name>` registers the same hooks. Codex and Gemini get the advice at the first prompt; Cursor and Copilot can't add context at a prompt, so they get no advice. All four end their session with its trace when it ends. Their traces hold what was said, without tool calls, because those transcripts are read for text only. You can rate the last session from a terminal with `memstore hook outcome good|bad [why]`.

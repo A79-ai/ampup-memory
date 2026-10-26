@@ -447,7 +447,11 @@ pub async fn for_session(
                 &mut team
             } else if source
                 .strip_prefix(&own)
-                .is_some_and(|s| !s.starts_with("run:") && !session_note(s))
+                // Not a run's trace, a session's (`session:<id>`) or the conversation a Stop kept of one
+                // (`session:<id>:conversation`), nor a hook's session note: what was said, not what to honour.
+                .is_some_and(|s| {
+                    !s.starts_with("run:") && !s.starts_with("session:") && !session_note(s)
+                })
             {
                 // Theirs alone.
                 let acl = vis.acls.get(id).map(Vec::as_slice).unwrap_or_default();

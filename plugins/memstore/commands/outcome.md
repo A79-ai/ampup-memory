@@ -1,11 +1,11 @@
 ---
 description: Say how this session's task turned out, so the team memory (memstore) learns from it
 argument-hint: "good|bad [why]"
-allowed-tools: Bash(memstore hook outcome:*)
+allowed-tools: Bash(memstore-client hook outcome:*)
 disable-model-invocation: true
 ---
 ```!
-memstore hook outcome --session=${CLAUDE_SESSION_ID} 2>&1 <<'MEMSTORE_OUTCOME'
+memstore-client hook outcome --session=${CLAUDE_SESSION_ID} 2>&1 <<'MEMSTORE_OUTCOME'
 $ARGUMENTS
 MEMSTORE_OUTCOME
 ```

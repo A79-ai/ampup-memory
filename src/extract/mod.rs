@@ -1443,10 +1443,7 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     false
 }
 
-/// Where starter documents live: what the hooks import from a repo (`starter/<repo>/<path>`) and from a person's
-/// agent memory files (`starter/<repo>/memory/<file>`, in their own memory). Extracted even where nothing else
-/// no goal reads is.
-pub const STARTER: &str = "starter/";
+pub use memstore_client::STARTER;
 
 /// The most starter documents a scope's extraction reads where nothing else no goal reads is: a scope's repos'
 /// instructions and its people's memory files, not a corpus.

@@ -310,9 +310,9 @@ impl Credentials {
     /// Sign in to `server` with an API key; the server tells who it belongs to.
     pub async fn api_key(server: &str, key: &str) -> Result<Self> {
         anyhow::ensure!(
-            key.starts_with(crate::auth::KEY_PREFIX),
+            key.starts_with(crate::KEY_PREFIX),
             "API keys start with {}",
-            crate::auth::KEY_PREFIX
+            crate::KEY_PREFIX
         );
         let server = server.trim_end_matches('/').to_string();
         let r = http()
@@ -601,7 +601,7 @@ impl Credentials {
             let refresh = self
                 .refresh_token
                 .clone()
-                .context("signed-in token expired: run `memstore auth login`")?;
+                .with_context(|| format!("signed-in token expired: run {}", sign_in_hint()))?;
             let mut form = vec![
                 ("grant_type", "refresh_token".to_string()),
                 ("refresh_token", refresh),
@@ -612,7 +612,7 @@ impl Credentials {
             }
             let t = token_request(&self.token_endpoint, &form)
                 .await
-                .context("renewing the sign-in failed: run `memstore auth login`")?;
+                .with_context(|| format!("renewing the sign-in failed: run {}", sign_in_hint()))?;
             self.take(&t)?;
             self.save()?;
         }
@@ -724,7 +724,7 @@ pub async fn call_on(
     body: Option<Value>,
 ) -> Result<Value> {
     let mut creds = Credentials::load_for(server, org)?
-        .with_context(|| format!("not signed in to {server}: run `memstore auth login`"))?;
+        .with_context(|| format!("not signed in to {server}: run {}", sign_in_hint()))?;
     let bearer = creds.bearer().await?;
     let url = format!("{server}{path}");
     let mut req = match method {
@@ -750,4 +750,69 @@ pub async fn call_on(
         v["error"].as_str().unwrap_or("no reason given")
     );
     Ok(v)
+}
+
+/// `memstore join` (and `memstore-client join`): sign in to `server` and add a context for `org` (with no org
+/// named, the one org the server says you're in) and `team` there, then switch to it.
+pub async fn join(
+    server: &str,
+    org: Option<&str>,
+    team: Option<&str>,
+    no_browser: bool,
+) -> Result<()> {
+    let server = server.trim_end_matches('/');
+    let opts = LoginOptions {
+        no_browser,
+        org: org.map(String::from),
+        ..Default::default()
+    };
+    let creds = login(Some(server), &opts).await?;
+    println!("Signed in as {}", creds.user);
+    let mut ctx = Context::default();
+    ctx.set("server", Some(server))?;
+    let org = match org {
+        Some(o) => o.to_string(),
+        None => {
+            let me = call_on(server, None, None, "GET", "/me", None).await?;
+            let orgs: Vec<&String> = me["memberships"]
+                .as_object()
+                .map(|m| m.keys().collect())
+                .unwrap_or_default();
+            match orgs.as_slice() {
+                [one] => one.to_string(),
+                [] => anyhow::bail!("{} isn't a member of any org on {server} yet", creds.user),
+                many => anyhow::bail!(
+                    "{} is in several orgs ({}): pass --org",
+                    creds.user,
+                    many.iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        }
+    };
+    ctx.set("org", Some(&org))?;
+    ctx.set("team", team)?;
+    let name = ctx.default_name();
+    let mut config = Config::load()?;
+    config.put_context(&name, ctx);
+    config.save()?;
+    println!("Switched to context {name}");
+    Ok(())
+}
+
+/// How to sign in, with the command this machine has: memstore-client installed alone has no `auth login`.
+pub fn sign_in_hint() -> &'static str {
+    let me = std::env::current_exe().ok();
+    match me
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        Some(n) if n.starts_with("memstore-client") => {
+            "`memstore-client join <server> --org <org>`"
+        }
+        _ => "`memstore auth login`",
+    }
 }

@@ -202,24 +202,7 @@ impl std::fmt::Display for Scope {
     }
 }
 
-/// Org and team names become part of a namespace, which every catalog (BigQuery datasets, Snowflake
-/// schemas) must accept: lower-case letters, digits and single underscores, at most 48 characters.
-/// `__` is the separator between an org and its team, so no name holds one.
-pub fn check_name(kind: &str, name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 48
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        && !name.starts_with('_')
-        && !name.ends_with('_')
-        && !name.contains("__");
-    anyhow::ensure!(
-        ok,
-        "invalid {kind} name {name:?}: use lower-case letters, digits and single underscores (at most 48)"
-    );
-    Ok(())
-}
+pub use memstore_client::check_name;
 
 /// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none. They are the
 /// caller's closure: every team, role, account and channel they hold, already flattened.

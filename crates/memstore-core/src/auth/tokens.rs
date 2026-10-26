@@ -641,8 +641,7 @@ pub struct TokenAuth {
     local_issuers: bool,
 }
 
-/// API keys start with this, so a bearer is told from a JWT without trying both.
-pub const KEY_PREFIX: &str = "msk_";
+pub use memstore_client::KEY_PREFIX;
 
 impl TokenAuth {
     pub fn new(keys_json: Option<&str>, jwt: Option<JwtConfig>) -> Result<Self> {

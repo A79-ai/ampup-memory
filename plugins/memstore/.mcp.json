@@ -2,8 +2,8 @@
   "mcpServers": {
     "memstore": {
       "type": "stdio",
-      "command": "memstore",
-      "args": ["mcp"]
+      "command": "sh",
+      "args": ["-c", "if command -v memstore-client >/dev/null 2>&1; then exec memstore-client mcp; else exec memstore mcp; fi"]
     }
   }
 }
