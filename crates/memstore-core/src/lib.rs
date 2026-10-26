@@ -3618,26 +3618,31 @@ impl Store {
         scope: &Scope,
         keep: usize,
     ) -> Result<Vec<(String, usize, usize)>> {
-        self.maintain_over(scope, keep, keep).await
+        self.maintain_over(scope, keep, keep, true).await
     }
 
     /// [`Store::maintain`], touching only a table that holds more than `over` snapshots: `serve`'s timer
-    /// waits for twice `keep`, so a quiet table isn't committed to on every round.
+    /// waits for twice `keep`, so a quiet table isn't committed to on every round. The system tables only
+    /// with `system`: they are the catalog's, not the scope's, so a round over many scopes does them once.
     pub async fn maintain_over(
         &self,
         scope: &Scope,
         keep: usize,
         over: usize,
+        system: bool,
     ) -> Result<Vec<(String, usize, usize)>> {
         let ns = scope.namespace();
         let mut out = vec![];
-        for (tns, name) in [
+        let system_tables = [
             (SYSTEM_NS, LEDGER),
             (SYSTEM_NS, DIRECTORY),
             (SYSTEM_NS, DIRECTORY_SNAPSHOT),
             (SYSTEM_NS, INSTALLATIONS),
             (SYSTEM_NS, KEY_USAGE),
             (SYSTEM_NS, crate::audit::AUDIT),
+        ];
+        let system_tables = if system { &system_tables[..] } else { &[] };
+        for &(tns, name) in system_tables.iter().chain(&[
             (ns.as_str(), EPISODES),
             (ns.as_str(), FACTS),
             (ns.as_str(), QUOTES),
@@ -3650,7 +3655,7 @@ impl Store {
             (ns.as_str(), AGG_REQUESTS),
             (ns.as_str(), QA_LOG),
             (ns.as_str(), FEEDBACK),
-        ] {
+        ]) {
             let ident = TableIdent::new(NamespaceIdent::new(tns.into()), name.into());
             if !self.has_table(&ident).await? {
                 continue;
@@ -3817,8 +3822,11 @@ impl Store {
     /// Whether a table exists: not when its namespace doesn't (a fresh catalog has none of the
     /// system tables, nor their namespace, and some catalogs answer that with an error).
     pub async fn has_table(&self, ident: &TableIdent) -> Result<bool> {
-        Ok(self.catalog().namespace_exists(ident.namespace()).await?
-            && self.catalog().table_exists(ident).await?)
+        with_retries(|| async {
+            Ok(self.catalog().namespace_exists(ident.namespace()).await?
+                && self.catalog().table_exists(ident).await?)
+        })
+        .await
     }
 
     /// Whether `scope` holds memory: its episodes table exists (an org nobody has written to has none).
@@ -7422,6 +7430,9 @@ pub(crate) fn is_transient(e: &anyhow::Error) -> bool {
         "status: 502",
         "status: 503",
         "status: 504",
+        // Rate limited (BigLake's catalog API answers a burst of calls with it): backed off and tried again.
+        "status: 429",
+        "Too Many Requests",
         "InternalError",
         "SlowDown",
         "ServiceUnavailable",

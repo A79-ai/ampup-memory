@@ -138,6 +138,9 @@ struct State {
     writer: Arc<writer::Lease>,
     /// What this server does (`MEMSTORE_ROLE`), read once as it starts.
     role: Role,
+    /// Scopes from the directory whose tables the background loops' walks ([`ScopeWalk`]) have completed
+    /// (`ensure_scope`: a scope written by an older engine may lack a table added since), shared by them.
+    walked: tokio::sync::Mutex<std::collections::BTreeSet<Scope>>,
     /// The background work's tasks (extraction, summarising, compiling, advice, sessions, index updates):
     /// stopped before the writer lease is released at shutdown.
     background: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
@@ -527,6 +530,7 @@ pub async fn serve_with(
         ready: Default::default(),
         writer: writer_lease(role),
         role,
+        walked: Default::default(),
         background: Default::default(),
         writing: Default::default(),
         stopping: Default::default(),
@@ -1033,8 +1037,15 @@ pub async fn serve_with(
                 tokio::time::sleep(wait).await;
                 wait = Duration::from_secs(every);
                 let store = st.store.read().unwrap().clone();
+                // The system tables are the catalog's: once a round, by the default cell (as the ledger's
+                // compaction), not again with every scope.
+                let mut system = cell::is_default();
                 for scope in walk.next(&st, &store).await {
-                    match store.maintain_over(&scope, keep, 2 * keep).await {
+                    let with_system = std::mem::take(&mut system);
+                    match store
+                        .maintain_over(&scope, keep, 2 * keep, with_system)
+                        .await
+                    {
                         Ok(tables) => {
                             for (table, before, after) in tables {
                                 if before != after {
@@ -3119,9 +3130,6 @@ async fn written_since(store: &Store, scope: &Scope, since: i64) -> bool {
 /// `--workspaces`. Each round starts one scope further along, so no org is always last.
 #[derive(Default)]
 struct ScopeWalk {
-    /// Scopes from the directory whose tables this walk has completed (`ensure_scope`): a scope written by
-    /// an older engine may lack a table added since.
-    ready: std::collections::BTreeSet<Scope>,
     round: usize,
 }
 
@@ -3134,6 +3142,10 @@ impl ScopeWalk {
                 Ok(dir) => {
                     let now = crate::now_micros();
                     let mut live = std::collections::BTreeSet::new();
+                    // Held for the whole check: the loops start together, and the others then find what the
+                    // first one completed instead of each asking the catalog about every scope (on BigLake that
+                    // burst was answered 429).
+                    let mut ready = state.walked.lock().await;
                     for (name, org) in &dir.orgs {
                         let ws = crate::workspace::spec_of(&dir, name);
                         if dir.purging.contains(name)
@@ -3152,7 +3164,7 @@ impl ScopeWalk {
                             if !cell::mine(&scope) {
                                 continue;
                             }
-                            if self.ready.contains(&scope) || scopes.contains(&scope) {
+                            if ready.contains(&scope) || scopes.contains(&scope) {
                                 scopes.insert(scope);
                                 continue;
                             }
@@ -3162,7 +3174,7 @@ impl ScopeWalk {
                                 // anything (purging is the org delete's alone).
                                 Ok(true) => match store.ensure_scope(&scope).await {
                                     Ok(()) => {
-                                        self.ready.insert(scope.clone());
+                                        ready.insert(scope.clone());
                                         scopes.insert(scope);
                                     }
                                     Err(e) => eprintln!("background: {scope} skipped: {e:#}"),
@@ -3174,7 +3186,8 @@ impl ScopeWalk {
                     }
                     // A scope whose org went (deleted, expired) is forgotten: a new org of the name starts over.
                     // So is a served one: selected before its org was deleted or its workspace expired.
-                    self.ready.retain(|s| live.contains(s));
+                    ready.retain(|s| live.contains(s));
+                    drop(ready);
                     scopes.retain(|s| {
                         s.org_name().is_none_or(|o| o == crate::DEFAULT_ORG) || live.contains(s)
                     });
