@@ -83,7 +83,8 @@ pub const KEY_REFUSAL_WINDOW: TimeDelta = TimeDelta::minutes(10);
 
 /// What the rules read, at one evaluation. Counters are totals since the server started; the rules take
 /// what they gained over their window.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Readings {
     /// Requests answered.
     pub requests: u64,
@@ -91,6 +92,7 @@ pub struct Readings {
     pub requests_5xx: u64,
     /// The request-duration histogram over every route but [`UNTIMED_ROUTES`]: (upper bound in seconds,
     /// requests at or under it), bounds ascending, the last one infinite.
+    #[serde(with = "bounds")]
     pub latency: Vec<(f64, u64)>,
     /// The fullest disk the server writes, as the share used (0 to 1); none when none could be read.
     pub disk_used: Option<f64>,
@@ -104,6 +106,87 @@ pub struct Readings {
     pub expired_key_refusals: u64,
     /// API keys used within [`KEY_USED_WITHIN`] that expire within [`KEY_EXPIRES_WITHIN`] ([`keys_expiring`]).
     pub keys_expiring: u64,
+}
+
+/// A histogram as JSON holds it: JSON has no infinity, so the last bound is written as `f64::MAX`.
+mod bounds {
+    pub fn serialize<S: serde::Serializer>(v: &[(f64, u64)], s: S) -> Result<S::Ok, S::Error> {
+        use serde::Serialize;
+        let finite = |le: f64| if le.is_finite() { le } else { f64::MAX };
+        v.iter()
+            .map(|&(le, n)| (finite(le), n))
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<(f64, u64)>, D::Error> {
+        use serde::Deserialize;
+        let le = |le: f64| if le == f64::MAX { f64::INFINITY } else { le };
+        Ok(Vec::<(f64, u64)>::deserialize(d)?
+            .into_iter()
+            .map(|(b, n)| (le(b), n))
+            .collect())
+    }
+}
+
+/// The deployment's readings, from each of its processes' own (`crate::server` reports: a server, a worker,
+/// a cell, each counting what it did). A counter grows by what each process gained since it was last
+/// seen; a process seen for the first time adds nothing, so neither a restarted sender nor a process just
+/// heard from passes off a lifetime's totals as the last few minutes'. The disk is the fullest, the
+/// directory blocked if any process finds it so, the backlog every cell's.
+#[derive(Default)]
+pub struct Combined {
+    total: Readings,
+    seen: BTreeMap<String, Readings>,
+}
+
+impl Combined {
+    /// The readings now, from the processes reporting now (by name); one missing is forgotten.
+    pub fn step<'a>(&mut self, now: impl IntoIterator<Item = (&'a str, &'a Readings)>) -> Readings {
+        let t = &mut self.total;
+        let mut seen = BTreeMap::new();
+        let (mut disk, mut blocked, mut backlog, mut keys) = (None::<f64>, false, 0, 0);
+        for (who, r) in now {
+            if let Some(was) = self.seen.get(who) {
+                t.requests += r.requests.saturating_sub(was.requests);
+                t.requests_5xx += r.requests_5xx.saturating_sub(was.requests_5xx);
+                t.commit_failures += r.commit_failures.saturating_sub(was.commit_failures);
+                t.expired_key_refusals += r
+                    .expired_key_refusals
+                    .saturating_sub(was.expired_key_refusals);
+                if t.latency.is_empty() {
+                    t.latency = r.latency.iter().map(|&(le, _)| (le, 0)).collect();
+                }
+                let bounds = |h: &[(f64, u64)]| h.iter().map(|b| b.0).collect::<Vec<_>>();
+                // Only histograms with the same bounds add up (an engine of another version may differ).
+                if bounds(&t.latency) == bounds(&r.latency)
+                    && bounds(&was.latency) == bounds(&r.latency)
+                {
+                    for (i, b) in t.latency.iter_mut().enumerate() {
+                        b.1 += r.latency[i].1.saturating_sub(was.latency[i].1);
+                    }
+                }
+            }
+            disk = match (disk, r.disk_used) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            blocked |= r.directory_blocked;
+            backlog += r.extraction_backlog;
+            keys = keys.max(r.keys_expiring);
+            seen.insert(who.to_string(), r.clone());
+        }
+        self.seen = seen;
+        Readings {
+            disk_used: disk,
+            directory_blocked: blocked,
+            extraction_backlog: backlog,
+            keys_expiring: keys,
+            ..t.clone()
+        }
+    }
 }
 
 impl Readings {

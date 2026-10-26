@@ -5,15 +5,15 @@
 //! by model family, and the distinct callers of all of these. The inventory count sets two gauges (facts
 //! stored, bytes stored). Counters go in an hourly bucket, the hour named by its start (UTC).
 //!
-//! With telemetry on, the server sends the current hour's counters on the `usage` channel as they grow,
-//! and each closed hour once more after it ends; the control plane replaces an hour's counters with each
-//! send, so a resent hour is never billed twice. A closed hour is kept until the control plane takes it
-//! (and for at most [`KEEP_DAYS`]). The book is written to the catalog (`memory_system.usage_hours`) every
-//! few minutes and read back when the server starts, so a restart neither loses an hour's counts nor
-//! sends them from zero.
+//! Every process (a server, a worker, a cell) counts what it served, and writes its book beside the system
+//! tables every minute. The process sending telemetry adds every process's book up ([`merge`]), a stopped
+//! one's too, and sends each hour on the `usage` channel when it changed; the control plane replaces an
+//! hour's counters with each send, so a resent hour is never billed twice. Hours are kept for
+//! [`KEEP_DAYS`]. An older engine kept the sender's book in the catalog (`memory_system.usage_hours`); its
+//! hours the control plane didn't take are added in too.
 //!
-//! What a bucket keeps beside its counters is hashes of caller names (to count distinct callers across a
-//! restart); they stay in the catalog, in the customer's account. Only the counts leave.
+//! What a bucket keeps beside its counters is hashes of caller names (to count distinct callers across
+//! processes); they stay in the customer's account. Only the counts leave.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex};
@@ -56,7 +56,8 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    fn usage(&self, hour: DateTime<Utc>) -> Usage {
+    /// The hour's usage as sent: its counters, `active_seats` its distinct callers.
+    pub fn usage(&self, hour: DateTime<Utc>) -> Usage {
         let mut counters = self.counters.clone();
         counters.active_seats = self.callers.len() as u64;
         Usage { hour, counters }
@@ -66,15 +67,12 @@ impl Bucket {
 #[derive(Default)]
 struct Book {
     hours: BTreeMap<DateTime<Utc>, Bucket>,
-    /// Hours changed since the book was last written.
-    dirty: BTreeSet<DateTime<Utc>>,
     /// The last facts and bytes measured: a new hour starts from them.
     gauges: Option<(u64, u64)>,
 }
 
 impl Book {
     fn bucket(&mut self, hour: DateTime<Utc>) -> &mut Bucket {
-        self.dirty.insert(hour);
         let gauges = self.gauges;
         self.hours.entry(hour).or_insert_with(|| {
             let mut b = Bucket::default();
@@ -198,85 +196,38 @@ impl Meter {
         book.bucket(hour).usage(hour)
     }
 
-    /// What to send now, oldest first: every closed hour the control plane hasn't taken, then the current
-    /// one. Hours older than [`KEEP_DAYS`] are dropped, and so are taken hours once written to the catalog.
-    pub fn due(&self, now: DateTime<Utc>) -> Vec<Usage> {
+    /// Every hour this process counted in the last [`KEEP_DAYS`] (older ones dropped), as it stands now:
+    /// what it reports for the process sending telemetry to add up ([`merge`]).
+    pub fn book(&self, now: DateTime<Utc>) -> Vec<(DateTime<Utc>, Bucket)> {
         let mut book = self.book.lock().unwrap();
-        let hour = hour_of(now);
-        let oldest = hour - TimeDelta::days(KEEP_DAYS);
-        let Book { hours, dirty, .. } = &mut *book;
-        hours.retain(|h, b| *h >= oldest && !(b.acked && !dirty.contains(h)));
-        dirty.retain(|h| *h >= oldest);
-        book.bucket(hour);
-        book.hours
-            .iter()
-            .filter(|(h, b)| **h == hour || !b.acked)
-            .map(|(h, b)| b.usage(*h))
-            .collect()
-    }
-
-    /// The control plane took `sent`, built at `built`. A closed hour sent after it closed, and unchanged
-    /// since, is done: it isn't sent again.
-    pub fn delivered(&self, sent: &[Usage], built: DateTime<Utc>) {
-        let mut book = self.book.lock().unwrap();
-        for u in sent {
-            if u.hour + TimeDelta::hours(1) > built {
-                continue;
-            }
-            if let Some(b) = book.hours.get_mut(&u.hour)
-                && !b.acked
-                && b.usage(u.hour) == *u
-            {
-                b.acked = true;
-                book.dirty.insert(u.hour);
-            }
-        }
-    }
-
-    /// The hours changed since the book was last written, to write now. Handing them out marks them
-    /// written: [`Meter::unwritten`] puts them back if the write fails.
-    pub fn to_write(&self) -> Vec<(DateTime<Utc>, Bucket)> {
-        let mut book = self.book.lock().unwrap();
-        let dirty = std::mem::take(&mut book.dirty);
-        dirty
-            .into_iter()
-            .filter_map(|h| book.hours.get(&h).map(|b| (h, b.clone())))
-            .collect()
-    }
-
-    /// Writing these hours failed: they are written next time.
-    pub fn unwritten(&self, hours: &[(DateTime<Utc>, Bucket)]) {
-        let mut book = self.book.lock().unwrap();
-        book.dirty.extend(hours.iter().map(|(h, _)| *h));
-    }
-
-    /// The book as the catalog kept it, merged into this one: an hour counted here since the server started
-    /// adds to what was kept, its callers joined, and is sent again.
-    pub fn restore(&self, kept: Vec<(DateTime<Utc>, Bucket)>, now: DateTime<Utc>) {
-        let mut book = self.book.lock().unwrap();
-        let book = &mut *book;
         let oldest = hour_of(now) - TimeDelta::days(KEEP_DAYS);
-        for (hour, k) in kept {
-            if hour < oldest || !Usage::on_the_hour(hour) {
+        book.hours.retain(|h, _| *h >= oldest);
+        book.hours.iter().map(|(h, b)| (*h, b.clone())).collect()
+    }
+}
+
+/// The deployment's hours from several processes' books (each counts only what it served): counters added,
+/// callers joined, and the gauges (facts and bytes stored, measured by one process) the largest reported.
+/// Hours older than [`KEEP_DAYS`] before `now` are left out.
+pub fn merge<'a>(
+    books: impl IntoIterator<Item = &'a [(DateTime<Utc>, Bucket)]>,
+    now: DateTime<Utc>,
+) -> BTreeMap<DateTime<Utc>, Bucket> {
+    let oldest = hour_of(now) - TimeDelta::days(KEEP_DAYS);
+    let mut out: BTreeMap<DateTime<Utc>, Bucket> = BTreeMap::new();
+    for book in books {
+        for (hour, b) in book {
+            if *hour < oldest || !Usage::on_the_hour(*hour) {
                 continue;
             }
-            match book.hours.get_mut(&hour) {
-                None => {
-                    book.hours.insert(hour, k);
-                }
-                Some(b) => {
-                    add(&mut b.counters, &k.counters);
-                    if book.gauges.is_none() {
-                        b.counters.facts_stored = k.counters.facts_stored;
-                        b.counters.storage_bytes = k.counters.storage_bytes;
-                    }
-                    b.callers.extend(k.callers);
-                    b.acked = false;
-                    book.dirty.insert(hour);
-                }
-            }
+            let m = out.entry(*hour).or_default();
+            add(&mut m.counters, &b.counters);
+            m.counters.facts_stored = m.counters.facts_stored.max(b.counters.facts_stored);
+            m.counters.storage_bytes = m.counters.storage_bytes.max(b.counters.storage_bytes);
+            m.callers.extend(b.callers.iter().cloned());
         }
     }
+    out
 }
 
 /// Counts keyed by a closed set: a key outside it fails to read, and the schema says so.

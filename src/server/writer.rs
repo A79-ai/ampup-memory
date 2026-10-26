@@ -240,13 +240,16 @@ impl Lease {
                 return;
             }
             // Bounded: a catalog or store that hangs is a failure to say (and retry), not a silent wait.
-            let located = match tokio::time::timeout(3 * BEAT, locate(&store())).await {
-                Ok(r) => r,
-                Err(_) => Err(anyhow::anyhow!(
-                    "finding it took over {}s",
-                    (3 * BEAT).as_secs()
-                )),
-            };
+            let located =
+                match tokio::time::timeout(3 * BEAT, locate(&store(), &super::cell::lease_dir()))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "finding it took over {}s",
+                        (3 * BEAT).as_secs()
+                    )),
+                };
             match located {
                 Ok(Located::At(place)) => {
                     eprintln!("writer lease: kept at {}", place.dir);
@@ -330,13 +333,14 @@ impl Lease {
     /// holds at the old place and moves, so it never holds one apart from its peers for long. A failure keeps
     /// the place and credentials it had.
     async fn relocate(&self, store: &Store) {
-        let found = match tokio::time::timeout(3 * BEAT, locate(store)).await {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!(
-                "finding it took over {}s",
-                (3 * BEAT).as_secs()
-            )),
-        };
+        let found =
+            match tokio::time::timeout(3 * BEAT, locate(store, &super::cell::lease_dir())).await {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!(
+                    "finding it took over {}s",
+                    (3 * BEAT).as_secs()
+                )),
+            };
         let place = match found {
             Ok(Located::At(p)) => p,
             Ok(Located::Never(why)) => {
@@ -561,22 +565,26 @@ enum Located {
     Never(String),
 }
 
-/// Where the lease lives on `store`'s catalog: `<memory_system>/_writer`, or inside the ledger's own
+/// Where `leaf` (a directory kept beside the lease's) lives on `store`'s catalog, and how it is reached
+/// now: where the lease would be found, with `leaf` in place of the lease's own directory. An error: not
+/// known yet (try again); none: it can't be kept on this catalog.
+pub(super) async fn beside(store: &Store, leaf: &str) -> Result<Option<opendal::Operator>> {
+    Ok(match locate(store, leaf).await? {
+        Located::At(p) => Some(p.op),
+        Located::Never(_) => None,
+    })
+}
+
+/// Where the lease lives on `store`'s catalog: `<memory_system>/<leaf>`, or inside the ledger's own
 /// directory where the catalog's credentials reach only that. An error: not known yet (try again).
-async fn locate(store: &Store) -> Result<Located> {
+async fn locate(store: &Store, leaf: &str) -> Result<Located> {
     let s = store.system_storage().await?;
     let scheme = s
         .system
         .split_once("://")
         .map_or("file", |(scheme, _)| scheme)
         .to_ascii_lowercase();
-    let at = |location: &str| {
-        format!(
-            "{}/{}",
-            location.trim_end_matches('/'),
-            super::cell::lease_dir()
-        )
-    };
+    let at = |location: &str| format!("{}/{leaf}", location.trim_end_matches('/'));
     let place = |dir: String, op| Place {
         dir,
         op,

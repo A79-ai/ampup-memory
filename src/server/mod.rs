@@ -29,6 +29,7 @@ pub mod cell;
 pub mod compaction;
 mod episode_page;
 pub mod ratelimit;
+mod reports;
 pub mod writer;
 
 /// Rebuild the catalog this often (`MEMSTORE_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
@@ -562,6 +563,16 @@ pub async fn serve_with(
     tokio::spawn(flush_key_uses(state.clone()));
     // Session rows are committed in batches, never per step (`crate::sessions::flush`).
     tokio::spawn(crate::sessions::flush_every());
+    // What this process counts (usage, alert readings), written for whichever process sends telemetry.
+    let usage_persist = match std::env::var("MEMSTORE_USAGE_PERSIST_SECS") {
+        Ok(v) => Duration::from_secs(
+            v.parse::<u64>()
+                .context("MEMSTORE_USAGE_PERSIST_SECS")?
+                .max(5),
+        ),
+        Err(_) => Duration::from_secs(60),
+    };
+    tokio::spawn(reports::run(state.clone(), usage_persist));
     if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
         // The last limits answered hold until the control plane answers again.
         if let Some(l) = outbox.saved_limits() {
@@ -570,14 +581,6 @@ pub async fn serve_with(
             }
             *state.limits.write().unwrap() = l;
         }
-        let usage_persist = match std::env::var("MEMSTORE_USAGE_PERSIST_SECS") {
-            Ok(v) => Duration::from_secs(
-                v.parse::<u64>()
-                    .context("MEMSTORE_USAGE_PERSIST_SECS")?
-                    .max(5),
-            ),
-            Err(_) => Duration::from_secs(600),
-        };
         let every = match std::env::var("MEMSTORE_TELEMETRY_INTERVAL_SECS") {
             Ok(v) => Duration::from_secs(
                 v.parse::<u64>()
@@ -615,7 +618,6 @@ pub async fn serve_with(
             every,
             inventory_every,
             alerts_every,
-            usage_persist,
         ));
     }
     // Sessions left open end once idle, and ended sessions that were routed advice are judged by the judge model
@@ -6412,17 +6414,18 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
 /// backs off to once a minute until it answers again. An inventory is counted in a task of its own, so
 /// a slow count never holds up a heartbeat.
 ///
-/// Usage (`crate::usage`) goes every `every` too: the current hour's counters and every closed hour not yet
-/// taken, straight from the book rather than the spool (an hour's latest counters are all that matter).
-/// The book is read back from the catalog first, and written to it every `usage_persist`. Each answer may
-/// carry the control plane's limits, which hold from then on.
+/// Usage (`crate::usage`) goes every `every` too, the deployment's: this process's book added to every
+/// other process's report (`reports`) and the book an older engine kept in the catalog
+/// (`memory_system.usage_hours`), each hour sent when it changed since the control plane last took it,
+/// straight rather than through the spool (an hour's latest counters are all that matter). The alerts read
+/// every process's readings the same way. Each answer may carry the control plane's limits, which hold from
+/// then on.
 async fn export_telemetry(
     state: Arc<State>,
     outbox: crate::telemetry::Outbox,
     every: Duration,
     inventory_every: Duration,
     alerts_every: Duration,
-    usage_persist: Duration,
 ) {
     use crate::telemetry::Payload;
     let tick = Duration::from_secs(5).min(every);
@@ -6443,21 +6446,38 @@ async fn export_telemetry(
     let mut inventory_at = std::time::Instant::now() + tick;
     type Counted = (crate::telemetry::Envelope, crate::telemetry::Envelope);
     let mut counting: Option<tokio::task::JoinHandle<Result<Counted>>> = None;
-    let meter = &crate::usage::METER;
-    let mut restored = false;
+    let mut combined = crate::alerts::Combined::default();
+    // The hours an older engine kept in the catalog and the control plane didn't take, read again every
+    // 10 minutes (an older engine may still be stopping); and what the control plane took, from the reports'
+    // place. Usage is sent once both are read.
+    let mut kept: Option<Vec<(chrono::DateTime<chrono::Utc>, crate::usage::Bucket)>> = None;
+    let mut kept_at = std::time::Instant::now();
+    let mut delivered = None;
     let mut usage_at = std::time::Instant::now();
-    let mut persist_at = std::time::Instant::now() + usage_persist;
     loop {
-        // The book as the catalog kept it, before anything is sent or written: a row written first would
-        // be the hour's newest, and hide what was kept.
-        if !restored {
+        if std::time::Instant::now() >= kept_at {
             let store = state.store.read().unwrap().clone();
             match store.usage_hours().await {
-                Ok(kept) => {
-                    meter.restore(kept, chrono::Utc::now());
-                    restored = true;
+                Ok(rows) => {
+                    kept = Some(rows.into_iter().filter(|(_, b)| !b.acked).collect());
+                    kept_at = std::time::Instant::now() + Duration::from_secs(600);
                 }
-                Err(err) => eprintln!("usage: the kept book doesn't read (retrying): {err:#}"),
+                Err(err) => {
+                    eprintln!("usage: the kept book doesn't read (retrying): {err:#}");
+                    kept_at = std::time::Instant::now() + Duration::from_secs(60);
+                }
+            }
+        }
+        if delivered.is_none() {
+            match reports::delivered(&state).await {
+                Ok(d) => delivered = Some(d),
+                Err(err) => {
+                    eprintln!(
+                        "usage: what the control plane took doesn't read (retrying): {}",
+                        writer::redacted(&err)
+                    );
+                    reports::forget().await;
+                }
             }
         }
         if counting.is_none() && std::time::Instant::now() >= inventory_at {
@@ -6517,8 +6537,18 @@ async fn export_telemetry(
                     }
                 }
             }
-            let mut readings = alert_readings(&state, &dirs);
-            readings.keys_expiring = keys_expiring;
+            let mut mine = alert_readings(&state, &dirs);
+            mine.keys_expiring = keys_expiring;
+            let others = others_reports(&state).await;
+            let now = chrono::Utc::now();
+            let readings = combined.step(
+                std::iter::once((reports::holder(), &mine)).chain(
+                    others
+                        .iter()
+                        .filter(|r| r.fresh(now))
+                        .map(|r| (r.holder.as_str(), &r.readings)),
+                ),
+            );
             let events = evaluator.step(chrono::Utc::now(), &readings);
             evaluator.export(&firing);
             for e in &events {
@@ -6557,13 +6587,22 @@ async fn export_telemetry(
                 retry_at = std::time::Instant::now();
             }
         }
-        if restored
+        if let (Some(kept), Some(took)) = (&kept, &mut delivered)
             && std::time::Instant::now() >= usage_at
             && std::time::Instant::now() >= retry_at
         {
             usage_at = std::time::Instant::now() + every;
             let built = chrono::Utc::now();
-            let hours = meter.due(built);
+            let mine = crate::usage::METER.book(built);
+            let others = others_reports(&state).await;
+            let books = [mine.as_slice(), kept.as_slice()]
+                .into_iter()
+                .chain(others.iter().map(|r| r.usage.as_slice()));
+            let hours: Vec<crate::usage::Usage> = crate::usage::merge(books, built)
+                .into_iter()
+                .map(|(h, b)| b.usage(h))
+                .filter(|u| took.get(&u.hour) != Some(u))
+                .collect();
             let sent = match crate::telemetry::DeploymentId::from_env() {
                 Ok(deployment) => {
                     let batch: Vec<crate::telemetry::Envelope> = hours
@@ -6581,7 +6620,20 @@ async fn export_telemetry(
             };
             match sent {
                 Ok(_) => {
-                    meter.delivered(&hours, built);
+                    if !hours.is_empty() {
+                        let oldest = crate::usage::hour_of(built)
+                            - chrono::TimeDelta::days(crate::usage::KEEP_DAYS);
+                        took.retain(|h, _| *h >= oldest);
+                        took.extend(hours.into_iter().map(|u| (u.hour, u)));
+                        // Kept for a restart: lost, every hour is sent once more (each send replaces).
+                        if let Err(err) = reports::keep_delivered(&state, took).await {
+                            eprintln!(
+                                "usage: what the control plane took not kept: {}",
+                                writer::redacted(&err)
+                            );
+                            reports::forget().await;
+                        }
+                    }
                     if failing {
                         eprintln!("telemetry: the control plane answers again; usage sent");
                     }
@@ -6595,17 +6647,6 @@ async fn export_telemetry(
                     }
                     failing = true;
                     retry_at = std::time::Instant::now() + Duration::from_secs(60);
-                }
-            }
-        }
-        if restored && std::time::Instant::now() >= persist_at {
-            persist_at = std::time::Instant::now() + usage_persist;
-            let rows = meter.to_write();
-            if !rows.is_empty() {
-                let store = state.store.read().unwrap().clone();
-                if let Err(err) = store.append_usage_hours(&rows).await {
-                    eprintln!("usage: the book not written (retrying): {err:#}");
-                    meter.unwritten(&rows);
                 }
             }
         }
@@ -6678,6 +6719,21 @@ fn stopped_why(state: &State, what: &str) -> Option<String> {
             _ => "Asking",
         })
     })
+}
+
+/// Every other process's report (`reports`); none, and said, when they don't read now.
+async fn others_reports(state: &State) -> Vec<Arc<reports::Report>> {
+    match reports::others(state).await {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!(
+                "reports: other processes' counts unread, left out this time: {}",
+                writer::redacted(&err)
+            );
+            reports::forget().await;
+            vec![]
+        }
+    }
 }
 
 /// What the alert rules read (`crate::alerts`): this server's request metrics, the disks under `dirs`,
