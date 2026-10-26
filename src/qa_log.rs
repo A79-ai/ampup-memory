@@ -604,7 +604,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
             let rank = (
                 kind[i].as_deref() == Some("session")
                     && ended[i].is_some()
-                    && ended_by[i].as_deref() == Some("agent"),
+                    && matches!(ended_by[i].as_deref(), Some("agent" | "discarded")),
                 at,
             );
             if newest.get(&id[i]).is_some_and(|(r, _)| *r >= rank) {

@@ -2034,6 +2034,11 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
             args["task"] = json!(t);
         }
     }
+    // A run whose transcript never existed (`--no-session-persistence`, such as a summarizer's) had no
+    // conversation to keep: its session ends discarded, out of the day's count.
+    if transcript_of(input).is_some_and(|p| !Path::new(p).exists()) {
+        args["discard"] = json!(true);
+    }
     let call = tool_call("end_session", &args);
     let ended = client.tool("end_session", args).await;
     let ended = queue_if_unreached(
@@ -2471,6 +2476,10 @@ async fn remember_session(
     }
     let session = session_of(input);
     let path = transcript_of(input).context("no transcript path in the hook input")?;
+    // A run that keeps no transcript has nothing to remember.
+    if !Path::new(path).exists() {
+        return Ok(());
+    }
     let transcript = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     let repo = repo_name(input);
     let Some((body, prompts)) = condense_in(&transcript, &repo, session, harness) else {

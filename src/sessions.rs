@@ -149,9 +149,15 @@ pub async fn start(
     {
         return Err(refuse(format!("no session {n} that you started")));
     }
-    let logged: std::collections::HashSet<String> = all
+    // A run that kept no transcript (a summarizer's) ends its session discarded: it never counts toward the cap.
+    let mut logged: std::collections::HashSet<String> = all
         .into_iter()
-        .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
+        .filter(|l| {
+            l.kind.as_deref() == Some(KIND)
+                && l.asker == who.user()
+                && l.asked_at >= since
+                && !discarded(l)
+        })
         .map(|l| l.answer_id)
         .collect();
     crate::phases::mark("sessions today");
@@ -188,6 +194,11 @@ pub async fn start(
     // cap while their rows wait for the flush.
     let ns = scope.namespace();
     let mut buffer = BUFFER.lock().unwrap();
+    logged.retain(|id| {
+        !buffer
+            .get(&(ns.clone(), id.clone()))
+            .is_some_and(|h| discarded(&h.l))
+    });
     let today = logged.len()
         + buffer
             .iter()
@@ -196,6 +207,7 @@ pub async fn start(
                     && h.l.asker == who.user()
                     && h.l.kind.as_deref() == Some(KIND)
                     && h.l.asked_at >= since
+                    && !discarded(&h.l)
                     && !logged.contains(id)
             })
             .count();
@@ -539,9 +551,9 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
         .filter(|l| !l.episodes.iter().any(|e| vis.is_gone(e)))
         .collect();
     let agent_ended = |l: &Logged| {
-        l.session
-            .as_ref()
-            .is_some_and(|s| s.ended_at.is_some() && s.ended_by.as_deref() == Some("agent"))
+        l.session.as_ref().is_some_and(|s| {
+            s.ended_at.is_some() && matches!(s.ended_by.as_deref(), Some("agent" | "discarded"))
+        })
     };
     for h in held {
         match all.iter_mut().find(|l| l.answer_id == h.answer_id) {
@@ -1125,6 +1137,13 @@ fn one_line(s: &str) -> String {
     head(&s.split_whitespace().collect::<Vec<_>>().join(" "), 120)
 }
 
+/// Whether session `l` was ended discarded: its run kept no transcript, so it isn't one of the day's sessions.
+fn discarded(l: &Logged) -> bool {
+    l.session
+        .as_ref()
+        .is_some_and(|s| s.ended_by.as_deref() == Some("discarded"))
+}
+
 /// Ends open session `l` of `asker`: its transcript (given, else the conversation so far) kept as an episode
 /// signed `signed` (`mcp:remember_memory:<asker>:`), its outcome and an explicit reward if given. Returns the
 /// entry as ended.
@@ -1155,8 +1174,11 @@ pub async fn end(
             _ => return Err(refuse("reward is a number from -1 to 1".into())),
         },
     };
+    // A run whose harness kept no transcript (`discard`) ends with nothing to keep, and out of the daily count.
+    let discard = args["discard"].as_bool() == Some(true);
     // The transcript given, else the last conversation the session was sent (its episode).
     let transcript = match (text(args, "transcript"), s.conversation.take()) {
+        _ if discard => None,
         (Some(t), _) => Some(crate::hook::redact(&tail(t, MAX_TRANSCRIPT))),
         // Only ever an episode id (64 hex digits) the session wrote: anything else is no conversation.
         (None, Some(e))
@@ -1180,7 +1202,16 @@ pub async fn end(
     }
     let s = l.session.as_mut().expect("a session");
     // The sweep ends a session with no arguments; an agent (or its hook) with its own.
-    s.ended_by = Some(if args.is_null() { "idle" } else { "agent" }.into());
+    s.ended_by = Some(
+        if args.is_null() {
+            "idle"
+        } else if discard {
+            "discarded"
+        } else {
+            "agent"
+        }
+        .into(),
+    );
     if let Some(t) = &transcript {
         // As a run's trace is kept (`crate::runs::record`), so advice can learn from a rewarded session.
         let mut body = format!("Session {id}\n\nTask: {}\n\nTrace:\n{t}\n", l.question);

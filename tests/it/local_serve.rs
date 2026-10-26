@@ -31,7 +31,7 @@ fn home_of(dir: &std::path::Path) -> std::path::PathBuf {
     dir.with_extension("home")
 }
 
-async fn serve_local(dir: &std::path::Path, port: u16) -> Server {
+async fn serve_local(dir: &std::path::Path, port: u16, env: &[(&str, &str)]) -> Server {
     let models = format!("{}/.cache/memstore/models", std::env::var("HOME").unwrap());
     let child = Command::new(env!("CARGO_BIN_EXE_memstore"))
         .env("HOME", home_of(dir))
@@ -45,6 +45,7 @@ async fn serve_local(dir: &std::path::Path, port: u16) -> Server {
         .env_remove("MEMSTORE_CALLER_IDENTITY")
         .env_remove("MEMSTORE_SERVE_BIND")
         .env_remove("MEMSTORE_PLATFORM")
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
@@ -126,7 +127,7 @@ async fn a_web_page_that_rebinds_its_domain_to_this_machine_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     remember(dir.path(), "billing export", "priya").await;
     let port = free_port();
-    let _server = serve_local(dir.path(), port).await;
+    let _server = serve_local(dir.path(), port, &[]).await;
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                       "params": {"name": "search_memory", "arguments": {"query": "billing export"}}});
     let http = reqwest::Client::new();
@@ -151,4 +152,57 @@ async fn a_web_page_that_rebinds_its_domain_to_this_machine_is_refused() {
     }
     // The same call addressed to this machine is answered.
     assert!(search(port, "billing export owner").await.contains("priya"));
+}
+
+/// An MCP tool call: its text and whether it failed.
+async fn tool(port: u16, name: &str, args: Value) -> (String, bool) {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}});
+    let v: Value = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&call)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text = v["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    (text, v["result"]["isError"] == json!(true))
+}
+
+#[tokio::test]
+async fn a_session_whose_run_kept_no_transcript_is_not_one_of_the_days_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _server = serve_local(dir.path(), port, &[("MEMSTORE_SESSIONS_PER_DAY", "2")]).await;
+    // A harness's session, opened by its end (as by its first step).
+    let end = |sid: &'static str, discard: bool| async move {
+        tool(
+            port,
+            "end_session",
+            json!({"session_id": sid, "task": "summarize this", "discard": discard,
+                   "transcript": "User: summarize this\nClaude: summarized"}),
+        )
+        .await
+    };
+    // Two summarizer runs (`--no-session-persistence`): their end hooks discard their sessions.
+    for sid in ["no-transcript-run-1", "no-transcript-run-2"] {
+        let (said, failed) = end(sid, true).await;
+        assert!(!failed, "{said}");
+    }
+    // The day's two sessions are still to come; a third is past the cap.
+    for sid in ["kept-session-1", "kept-session-2"] {
+        let (said, failed) = end(sid, false).await;
+        assert!(
+            !failed,
+            "a discarded session counted toward the cap: {said}"
+        );
+    }
+    let (said, failed) = end("kept-session-3", false).await;
+    assert!(failed && said.contains("the most a day"), "{said}");
 }

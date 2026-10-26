@@ -506,7 +506,44 @@ fn an_end_the_memory_couldnt_take_is_sent_again_where_it_was_going() {
             .is_some_and(|t| t.contains("draft the launch plan")),
         "{args}"
     );
+    assert!(
+        args["discard"].is_null(),
+        "a kept session discarded: {args}"
+    );
     until("the outbox emptied", || !waiting.exists());
+}
+
+#[test]
+fn a_run_that_kept_no_transcript_ends_its_session_discarded() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(Arc::new(AtomicBool::new(false)), seen.clone());
+    // A `--no-session-persistence` run (a summarizer's): its hooks name a transcript that is never written.
+    let (sid, cwd) = ("no-transcript-1", home.path());
+    let tool = json!({"tool_name": "Bash", "tool_input": {}});
+    hook(port, cwd, "pre-tool", input(sid, cwd, tool));
+    std::fs::write(markers(cwd).join(format!("session-{sid}")), "s-1").unwrap();
+    hook(
+        port,
+        cwd,
+        "end",
+        input(sid, cwd, json!({"reason": "other"})),
+    );
+    let ended = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|(_, _, c)| c["params"]["name"] == "end_session")
+            .cloned()
+    };
+    until("the session ended", || ended().is_some());
+    let (_, _, call) = ended().unwrap();
+    let args = &call["params"]["arguments"];
+    assert_eq!(args["session_id"], "s-1");
+    assert_eq!(args["discard"], true, "{args}");
 }
 
 #[test]
