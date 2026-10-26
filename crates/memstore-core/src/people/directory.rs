@@ -47,7 +47,8 @@ pub struct Event {
     /// `org.create`, `org.delete`, `org.purged` (its memory is gone), `workspace.set` (the org is a workspace:
     /// [`crate::workspace`]), `team.create`, `team.delete`,
     /// `member.add` (or a role change), `member.remove`, `member.forget` (a tombstone: the person's
-    /// memories were deleted), `team.add` (a member joins a team), `team.remove`, `org.profile`,
+    /// memories were deleted), `member.request` (the person asked to join; an invite answers it),
+    /// `member.decline` (an admin turned them away), `team.add` (a member joins a team), `team.remove`, `org.profile`,
     /// `auth.provider`, `org.auth0` (the org's Auth0 Organization), `domain.add`, `domain.remove`,
     /// `group.map`, `group.unmap`, `key.create`, `key.revoke`. Deployment-wide, with no org (`""`):
     /// `user.disable` and `user.enable` (every request as `user` refused, or let back in), `closure.set` (the
@@ -69,6 +70,11 @@ pub struct Event {
     /// [`EVENT_VERSION`] is never folded: see [`Folded::apply`].
     pub version: i64,
 }
+
+/// How long after a decline a person may ask to join again (µs): a day.
+pub const ASK_AGAIN_AFTER: i64 = 86_400 * 1_000_000;
+/// How many people may wait to join one org at once: past it, asking is refused until an admin answers some.
+pub const MAX_PENDING: usize = 100;
 
 /// The newest directory change format this engine understands, and the one it writes. Bump it when a
 /// change's meaning changes in a way an older engine would get wrong (a new field it would ignore, a
@@ -154,6 +160,8 @@ impl Event {
             "team.delete" => format!("delete team {org}/{team}"),
             "member.add" => format!("{user} is {role} of {org}"),
             "member.remove" => format!("remove {user} from {org}"),
+            "member.request" => format!("{user} asked to join {org}"),
+            "member.decline" => format!("turn {user} away from {org}"),
             "team.add" => format!("add {user} to {org}/{team}"),
             "team.remove" => format!("remove {user} from {org}/{team}"),
             "org.profile" => format!("set the memory profile of {org}"),
@@ -355,6 +363,15 @@ pub struct Org {
     /// People an admin removed: a domain or a group doesn't bring them back (an invite does).
     #[serde(skip)]
     removed: BTreeSet<String>,
+    /// People who asked to join (`request_join`, what `memstore join` sends when the directory doesn't hold
+    /// them) and wait for an admin, each with when they asked (µs). An invite or `add_member` lets them in;
+    /// `decline` turns them away. Nothing until then: a request grants no access.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending: BTreeMap<String, i64>,
+    /// People an admin turned away, with when (µs): they ask again after [`ASK_AGAIN_AFTER`], not before, so
+    /// a decline isn't answered with another mail to every admin at once. An invite clears it.
+    #[serde(skip)]
+    declined: BTreeMap<String, i64>,
     /// Which org of this name it is: the time (µs) the directory's log stamped on its `org.create` (0: the
     /// default org, or one created before the log). A name taken again after a delete is another org, with
     /// another incarnation; audit rows carry the one they were recorded for ([`crate::audit`]).
@@ -669,6 +686,23 @@ pub struct Access {
     pub teams: BTreeSet<String>,
 }
 
+/// Whether `u` is an email address of letters, digits and `. _ + -` at a domain of letters, digits, `.` and `-`:
+/// one safe to quote in a command or a page as it is.
+pub fn plain_email(u: &str) -> bool {
+    let Some((local, domain)) = u.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+}
+
 /// The domain of an email address.
 fn domain_of(user: &str) -> Option<&str> {
     user.rsplit_once('@')
@@ -844,6 +878,10 @@ struct SnapOrg {
     groups: BTreeMap<String, BTreeSet<String>>,
     keys: BTreeMap<String, SnapKey>,
     removed: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    declined: BTreeMap<String, i64>,
     created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<crate::workspace::Spec>,
@@ -936,7 +974,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 7;
+pub const SNAPSHOT_FORMAT: i64 = 8;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -1196,10 +1234,22 @@ impl Directory {
                 ("member.add", _, Some(u)) => {
                     let role = e.role.as_deref().and_then(|r| Role::parse(r).ok());
                     org.removed.remove(&u);
+                    org.pending.remove(&u);
+                    org.declined.remove(&u);
                     org.members.insert(u, role.unwrap_or_default());
+                }
+                ("member.request", _, Some(u)) => {
+                    if !org.members.contains_key(&u) {
+                        org.pending.entry(u).or_insert(e.at);
+                    }
+                }
+                ("member.decline", _, Some(u)) => {
+                    org.pending.remove(&u);
+                    org.declined.insert(u, e.at);
                 }
                 ("member.remove", _, Some(u)) => {
                     org.members.remove(&u);
+                    org.pending.remove(&u);
                     org.removed.insert(u.clone());
                     for m in org.teams.values_mut() {
                         m.remove(&u);
@@ -1370,6 +1420,8 @@ impl Directory {
                     groups: o.groups.clone(),
                     keys,
                     removed: o.removed.clone(),
+                    pending: o.pending.clone(),
+                    declined: o.declined.clone(),
                     created_at: o.created_at,
                     workspace: o.workspace.clone(),
                     settings: o.settings.clone(),
@@ -1434,6 +1486,8 @@ impl Directory {
                     groups: o.groups,
                     keys,
                     removed: o.removed,
+                    pending: o.pending,
+                    declined: o.declined,
                     created_at: o.created_at,
                     workspace: o.workspace,
                     settings: o.settings,
@@ -1717,6 +1771,16 @@ impl Directory {
             .collect()
     }
 
+    /// The orgs `user` asked to join and no admin has answered yet.
+    pub fn pending_of(&self, user: &str) -> Vec<String> {
+        let user = user_id(user);
+        self.orgs
+            .iter()
+            .filter(|(_, o)| o.pending.contains_key(&user))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
     /// Whether `user` is a member the directory itself holds in `org`, and in `team` when one is given: one an
     /// invite, a sync or `add_member` made, never one only an email domain or a provider's group admits (that
     /// takes a sign-in proving the email or the group). Whom a recorder key may act for (`x-memstore-as`): it
@@ -1898,6 +1962,17 @@ pub enum Change {
         org: String,
         members: Vec<SyncMember>,
     },
+    /// Ask to join the org, as the person making the change (`memstore join`, when the directory doesn't hold
+    /// them there): the org's admins are told, and an invite (or `add_member`) lets the person in. Nobody asks
+    /// for someone else, and a request grants nothing until an admin answers it.
+    RequestJoin {
+        org: String,
+    },
+    /// Turn away someone who asked to join: an admin's answer (an invite is the other).
+    Decline {
+        org: String,
+        user: String,
+    },
     /// Set what the org wants from memory (`memstore org init`).
     SetProfile {
         org: String,
@@ -2038,7 +2113,8 @@ impl Change {
             | Change::SetAuth0Org { .. }
             | Change::AddMember { .. }
             | Change::RemoveMember { .. }
-            | Change::Invite { .. } => true,
+            | Change::Invite { .. }
+            | Change::Decline { .. } => true,
             // An org's models, and nothing else of its settings.
             Change::SetSettings { settings, .. } => {
                 (settings.sets_models() || settings.train_log.is_some())
@@ -2070,6 +2146,8 @@ impl Change {
             | Change::AddToTeam { org, .. }
             | Change::RemoveFromTeam { org, .. }
             | Change::Invite { org, .. }
+            | Change::RequestJoin { org }
+            | Change::Decline { org, .. }
             | Change::SetProfile { org, .. }
             | Change::SetSettings { org, .. }
             | Change::Sync { org, .. }
@@ -2299,10 +2377,16 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             | Change::SetAuth0Org { .. }
     );
     let imports = matches!(change, Change::ImportKeys { .. });
+    // Asking to join is the asker's own: checked below, where the org is known.
+    let asks = matches!(change, Change::RequestJoin { .. });
     if let Some(k) = actor.via.directory_key() {
         // A directory key (a SCIM bridge's) manages its own org's people, never an admin, and nothing else.
         directory_key_may(dir, me, k, change)?;
-    } else if !superuser && !imports && (owner_only || !dir.is_admin(me, &actor.via, org_name)) {
+    } else if !superuser
+        && !imports
+        && !asks
+        && (owner_only || !dir.is_admin(me, &actor.via, org_name))
+    {
         refuse!(
             "{me} may not change org {org_name}{}",
             if owner_only {
@@ -2379,6 +2463,12 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             return Ok(vec![]);
         }
     }
+    // Anyone signed in may ask to join. An org that isn't there and one nobody joins (a workspace) get one
+    // answer: that a name is taken is told (as `/.well-known/oauth-protected-resource?org=` tells it), what
+    // kind of org holds it is not.
+    if asks && !dir.org(org_name).is_ok_and(|o| o.workspace.is_none()) {
+        refuse!("can't ask to join {org_name}: no such org, or one nobody joins");
+    }
     let Ok(org) = dir.org(org_name) else {
         refuse!("no org {org_name}");
     };
@@ -2450,6 +2540,66 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 .iter()
                 .map(|u| ev("team.remove").team(team).user(&user_id(u)))
                 .collect()
+        }
+        Change::RequestJoin { .. } => {
+            // A person an identity provider knows, by a verified email: what an invite then names. A key or
+            // an app's token asks for nobody, and the operator joins as an admin would add them.
+            if !actor.via.person || actor.via.key.is_some() || actor.via.file_key.is_some() {
+                refuse!(
+                    "{me} is not a person signed in through an identity provider: only a person asks to join an org"
+                );
+            }
+            if !actor.via.verified_email {
+                refuse!(
+                    "{me}'s email isn't verified by their identity provider: verify it, then ask again"
+                );
+            }
+            // Through the server's own provider or the platform's Auth0 tenant only: an org's own provider is
+            // its admins', and asserts whatever email it likes (as `AddDomain` and `scope=mine` hold too).
+            if !(actor.via.orgs.is_none() || actor.via.auth0) {
+                refuse!(
+                    "{me} signed in through an org's own identity provider, which vouches for them in that org only: ask to join through the server's sign-in"
+                );
+            }
+            let u = user_id(me);
+            // A plain address: it is quoted to admins as a command to run, and shown on the approval page.
+            if !plain_email(&u) {
+                refuse!("{u:?} is not a plain email address (letters, digits, . _ + - @)");
+            }
+            if org.members.contains_key(&u) {
+                refuse!("{u} is a member of {org_name} already");
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as i64)
+                .unwrap_or(0);
+            if org
+                .declined
+                .get(&u)
+                .is_some_and(|at| now - at < ASK_AGAIN_AFTER)
+            {
+                refuse!(
+                    "an admin of {org_name} turned {u}'s request down today: ask again tomorrow"
+                );
+            }
+            if !org.pending.contains_key(&u) && org.pending.len() >= MAX_PENDING {
+                refuse!(
+                    "{MAX_PENDING} people are waiting to join {org_name} already: ask again once its admins have answered them"
+                );
+            }
+            // Asked already: nothing more to write (the admins were told).
+            if org.pending.contains_key(&u) {
+                vec![]
+            } else {
+                vec![ev("member.request").user(&u)]
+            }
+        }
+        Change::Decline { user, .. } => {
+            let u = user_id(user);
+            if !org.pending.contains_key(&u) {
+                refuse!("{u} hasn't asked to join {org_name}");
+            }
+            vec![ev("member.decline").user(&u)]
         }
         Change::Invite { members, .. } => {
             let mut out = vec![];

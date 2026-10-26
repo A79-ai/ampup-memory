@@ -50,6 +50,7 @@ pub mod harness;
 pub use memstore_client::hook;
 pub mod hook_install;
 pub mod keep;
+pub mod mail;
 pub mod people;
 pub mod phases;
 pub mod provision;

@@ -48,7 +48,21 @@ pub enum PeopleCmd {
     },
     /// Give people access: they become members of the org (and the team), and sign in with that email
     Invite(InviteArgs),
-    /// Sign in to a server and add a context for an org (and team) there: what an invited person runs
+    /// Who asked to join the org (`memstore join` as someone the org doesn't hold yet) and waits for an admin:
+    /// `memstore invite --email <email>` lets them in, `memstore decline` turns them away
+    Requests {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Turn away someone who asked to join the org
+    Decline {
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Sign in to a server and add a context for an org (and team) there: what an invited person runs. Not a
+    /// member of the org yet: asks to join it, and its admins are emailed to approve
     Join {
         server: String,
         #[arg(long)]
@@ -743,6 +757,8 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
         PeopleCmd::CreateOrg { .. }
             | PeopleCmd::CreateTeam { .. }
             | PeopleCmd::Invite(_)
+            | PeopleCmd::Requests { .. }
+            | PeopleCmd::Decline { .. }
             | PeopleCmd::Org(_)
             | PeopleCmd::Team(
                 TeamCmd::Create { .. }
@@ -810,6 +826,37 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             );
         }
         PeopleCmd::Invite(a) => invite(&to, a).await?,
+        PeopleCmd::Requests { org } => {
+            let org = org_of(org)?;
+            let view = to.view(Some(&org)).await?;
+            let pending = view["pending"].as_object().cloned().unwrap_or_default();
+            if pending.is_empty() {
+                println!("nobody is waiting to join {org}");
+            } else {
+                for (user, at) in &pending {
+                    let when = at
+                        .as_i64()
+                        .and_then(chrono::DateTime::from_timestamp_micros)
+                        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+                        .unwrap_or_default();
+                    println!("{user}  asked {when}");
+                }
+                println!(
+                    "\nmemstore invite --org {org} --email <email> lets them in; memstore decline --org {org} --email <email> turns them away"
+                );
+            }
+        }
+        PeopleCmd::Decline { email, org } => {
+            let org = org_of(org)?;
+            to.change(
+                Change::Decline {
+                    org,
+                    user: email.clone(),
+                },
+                false,
+            )
+            .await?;
+        }
         PeopleCmd::Join {
             server,
             org,

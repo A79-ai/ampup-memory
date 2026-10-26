@@ -18,7 +18,7 @@ const VERSION: &str = match option_env!("MEMSTORE_RELEASE") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-/// People and orgs: `create-org`, `org init`, `create-team`, `invite`, `join`, `use`. Signed in to a
+/// People and orgs: `create-org`, `org init`, `create-team`, `invite`, `requests`, `decline`, `join`, `use`. Signed in to a
 /// server they go to it as you; otherwise (or with --direct) they reach the catalog as its owner.
 /// Contexts (server, org, team) live in ~/.memstore, like kubectl's.
 #[derive(Parser)]

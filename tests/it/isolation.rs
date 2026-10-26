@@ -976,3 +976,196 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     eprintln!("checked {checked} responses");
 }
+
+/// Asking to join an org (`memstore join` as someone the org doesn't hold) is recorded and grants nothing:
+/// the person reads nothing of the org until an admin lets them in. Only the org's admins answer (a member
+/// can't invite or decline), and the approval link is the server's sealed token, which a request can't forge.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_to_join_grants_nothing_until_an_admin_approves() {
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    admin(
+        s,
+        json!({"op": "create_org", "org": "acme", "admin": "ann@acme.com"}),
+    )
+    .await;
+    admin(
+        s,
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}]}),
+    )
+    .await;
+    seed(&store, &Scope::org("acme").unwrap(), "xacmeonly").await;
+    let (ann, bob, sam) = (
+        id_token(&issuer, "ann@acme.com"),
+        id_token(&issuer, "bob@acme.com"),
+        id_token(&issuer, "sam@x.com"),
+    );
+    let me = async |t: &str| -> Value {
+        let (status, body) = get(&format!("{s}/me"), t).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let reads_acme = async |t: &str| -> bool {
+        let (status, body) = mcp_call(
+            s,
+            "?org=acme",
+            t,
+            "search_memory",
+            json!({"query": "xacmeonly"}),
+        )
+        .await;
+        assert!(status == 200 || status == 403, "{status}: {body}");
+        status == 200
+    };
+    let changes = async |t: &str, c: Value| -> (u16, Value) {
+        let (status, body) = post(&format!("{s}/admin"), t, &c).await;
+        (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    };
+    let request = json!({"op": "request_join", "org": "acme"});
+
+    // Sam asks. Recorded once; asking again writes nothing more; still not a member, reading nothing.
+    assert!(!reads_acme(&sam).await, "a stranger read acme");
+    let (status, b) = changes(&sam, request.clone()).await;
+    assert_eq!(status, 200, "{b}");
+    assert_eq!(b["changes"], json!(["sam@x.com asked to join acme"]));
+    let (status, b) = changes(&sam, request.clone()).await;
+    assert_eq!(status, 200, "{b}");
+    assert_eq!(b["changes"], json!([]), "asked twice: nothing more");
+    let v = me(&sam).await;
+    assert_eq!(
+        v["memberships"],
+        json!({}),
+        "a request is no membership: {v}"
+    );
+    assert_eq!(v["pending"], json!(["acme"]), "{v}");
+    assert!(
+        !reads_acme(&sam).await,
+        "asking to join let the stranger read acme"
+    );
+    let (status, b) = changes(&sam, json!({"op": "show", "org": "acme"})).await;
+    assert_eq!(status, 403, "the stranger sees the org: {b}");
+    // A service key asks for nobody; a member asks for nothing (they're in).
+    let (status, b) = changes(ADMIN_KEY, request.clone()).await;
+    assert_eq!(status, 403, "{b}");
+    let (status, b) = changes(&bob, request.clone()).await;
+    assert_eq!(status, 403, "{b}");
+
+    // The admin sees who waits; a member can't answer; the stranger can't answer for themselves.
+    let (status, b) = changes(&ann, json!({"op": "show", "org": "acme"})).await;
+    assert_eq!(status, 200, "{b}");
+    assert!(b["view"]["pending"]["sam@x.com"].is_number(), "{b}");
+    let decline = json!({"op": "decline", "org": "acme", "user": "sam@x.com"});
+    let invite = json!({"op": "invite", "org": "acme", "members": [{"user": "sam@x.com"}]});
+    for (who, what) in [
+        (&bob, &decline),
+        (&bob, &invite),
+        (&sam, &invite),
+        (&sam, &decline),
+    ] {
+        let (status, b) = changes(who, what.clone()).await;
+        assert_eq!(status, 403, "{what} by a non-admin: {b}");
+    }
+    assert!(!reads_acme(&sam).await);
+
+    // The approval link is the server's own sealed token: a made-up one, or none, approves nothing, and a
+    // GET changes nothing (this server has no secret key, so it made no links; one with a key opens only
+    // tokens it sealed).
+    for t in ["", "?t=", "?t=not-a-token", "?t=c2VhbGVkOnh4eHh4"] {
+        let r = CLIENT
+            .get(format!("{s}/join/approve{t}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "GET {t:?}");
+        let r = CLIENT
+            .post(format!("{s}/join/approve"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(t.trim_start_matches('?').to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "POST {t:?}");
+    }
+    assert_eq!(
+        me(&sam).await["memberships"],
+        json!({}),
+        "still no membership"
+    );
+    assert!(!reads_acme(&sam).await);
+
+    // The admin declines: the request is gone, Sam is still out, and asking again the same day is refused
+    // (a decline doesn't mail every admin again at once). The admin invites them anyway: in, and reading
+    // as a member.
+    let (status, b) = changes(&ann, decline.clone()).await;
+    assert_eq!(status, 200, "{b}");
+    let v = me(&sam).await;
+    assert_eq!(v["pending"], json!([]), "{v}");
+    assert_eq!(v["memberships"], json!({}), "{v}");
+    assert!(!reads_acme(&sam).await);
+    let (status, b) = changes(&sam, request.clone()).await;
+    assert_eq!(status, 403, "asked again right after a decline: {b}");
+    // Asking to join an org that isn't there, or a workspace, gets one answer: no name is confirmed.
+    let (s1, b1) = changes(&sam, json!({"op": "request_join", "org": "nosuchorg"})).await;
+    admin(s, json!({"op": "create_workspace", "org": "wsx"})).await;
+    let (s2, b2) = changes(&sam, json!({"op": "request_join", "org": "wsx"})).await;
+    assert_eq!((s1, s2), (403, 403), "{b1} {b2}");
+    let same = |b: &Value, o: &str| b["error"].as_str().unwrap_or("").replace(o, "<org>");
+    assert_eq!(
+        same(&b1, "nosuchorg"),
+        same(&b2, "wsx"),
+        "a missing org and a workspace answer alike"
+    );
+    let (status, b) = changes(&ann, invite.clone()).await;
+    assert_eq!(status, 200, "{b}");
+    let v = me(&sam).await;
+    assert_eq!(v["pending"], json!([]), "{v}");
+    assert_eq!(v["memberships"]["acme"]["role"], json!("member"), "{v}");
+    let t = Instant::now();
+    while !reads_acme(&sam).await {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "approved, still refused"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

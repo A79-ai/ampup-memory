@@ -28,6 +28,7 @@ mod cards;
 pub mod cell;
 pub mod compaction;
 mod episode_page;
+mod join;
 pub mod ratelimit;
 mod reports;
 mod routing;
@@ -1423,6 +1424,19 @@ async fn listen(
                         let (r, phases) = crate::phases::timed(Box::pin(async {
                             match req {
                                 Ok(r) => Ok(r),
+                                // An approval link from a join-request mail (`join`): the page that asks,
+                                // and the POST that approves. The sealed token is the credential (an admin's
+                                // mail client has no bearer token). Dispatched here, not in `handle`, whose
+                                // frame is at the size a debug build's test thread can take.
+                                Err(req)
+                                    if !internal
+                                        && req.uri().path() == join::APPROVE_PATH
+                                        && (!state.loopback_only
+                                            || addressed_to_this_machine(req.headers())) =>
+                                {
+                                    let query = req.uri().query().unwrap_or_default().to_string();
+                                    Ok(join::route(state.clone(), req, query).await)
+                                }
                                 Err(req) => handle(state.clone(), req, internal).await,
                             }
                         }))
@@ -4394,6 +4408,13 @@ async fn handle(
             .ok()
             .filter(|_| reads)
             .map_or(json!({}), |d| d.memberships(who.user(), &via));
+        // The orgs this person asked to join and no admin has answered yet (`request_join`).
+        let pending: Vec<String> = dir
+            .as_ref()
+            .ok()
+            .filter(|_| via.person)
+            .map(|d| d.pending_of(who.user()))
+            .unwrap_or_default();
         // A sign-in through the Auth0 tenant for no Organization: where the person belongs, to sign in to.
         let auth0_orgs: Vec<Value> = dir
             .as_ref()
@@ -4420,7 +4441,7 @@ async fn handle(
             json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator, "scope": scope,
                    "refused": refused, "memberships": memberships, "profile": profile,
                    "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key,
-                   "auth0_orgs": auth0_orgs}),
+                   "auth0_orgs": auth0_orgs, "pending": pending}),
         ));
     }
     if let Ok(s) = &scope {
@@ -6030,7 +6051,7 @@ fn misdirected(org: &str) -> Reply {
 /// the cell its memory is in (here, or sent to that cell as a forget in that org). Every org is tried; one that
 /// isn't done is named in a 502, with what was, and running it again finishes it (a forget is idempotent).
 async fn forget_everywhere(
-    state: &State,
+    state: &Arc<State>,
     who: &Principal,
     via: &SignIn,
     req: &Value,
@@ -6102,7 +6123,7 @@ async fn forget_everywhere(
 /// `/admin`: a directory change (`directory::Change` as JSON, plus `"dry_run": true` to only see what
 /// it would do). An admin API key may do anything; a person may change the orgs they are an admin of.
 async fn directory_change(
-    state: &State,
+    state: &Arc<State>,
     who: &Principal,
     via: &SignIn,
     superuser: bool,
@@ -6572,6 +6593,13 @@ async fn directory_change(
     };
     if !dry_run {
         *state.providers.lock().unwrap() = None;
+        // A new request: the org's admins are told, after this reply (mail is slow, and may be off).
+        if let Change::RequestJoin { org } = &change
+            && !events.is_empty()
+        {
+            let (st, org, user) = (Arc::clone(state), org.clone(), who.user().to_string());
+            state.background(join::notify(st, org, user));
+        }
         if matches!(
             change,
             Change::SetSettings { .. } | Change::DeleteOrg { .. }

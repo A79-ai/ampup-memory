@@ -753,7 +753,8 @@ pub async fn call_on(
 }
 
 /// `memstore join` (and `memstore-client join`): sign in to `server` and add a context for `org` (with no org
-/// named, the one org the server says you're in) and `team` there, then switch to it.
+/// named, the one org the server says you're in) and `team` there, then switch to it. Not a member of `org`:
+/// asks to join it (the org's admins are emailed to approve), and says so; run again once approved.
 pub async fn join(
     server: &str,
     org: Option<&str>,
@@ -770,17 +771,22 @@ pub async fn join(
     println!("Signed in as {}", creds.user);
     let mut ctx = Context::default();
     ctx.set("server", Some(server))?;
+    let me = call_on(server, None, None, "GET", "/me", None).await?;
+    let member_of = |o: &str| me["memberships"].get(o).is_some();
     let org = match org {
-        Some(o) => o.to_string(),
+        Some(o) if member_of(o) => o.to_string(),
+        Some(o) => return request_join(server, o, &creds.user, &me).await,
         None => {
-            let me = call_on(server, None, None, "GET", "/me", None).await?;
             let orgs: Vec<&String> = me["memberships"]
                 .as_object()
                 .map(|m| m.keys().collect())
                 .unwrap_or_default();
             match orgs.as_slice() {
                 [one] => one.to_string(),
-                [] => anyhow::bail!("{} isn't a member of any org on {server} yet", creds.user),
+                [] => anyhow::bail!(
+                    "{} isn't a member of any org on {server} yet: memstore join {server} --org <org> asks to join one",
+                    creds.user
+                ),
                 many => anyhow::bail!(
                     "{} is in several orgs ({}): pass --org",
                     creds.user,
@@ -799,6 +805,30 @@ pub async fn join(
     config.put_context(&name, ctx);
     config.save()?;
     println!("Switched to context {name}");
+    Ok(())
+}
+
+/// Ask to join `org` on `server` as the signed-in person (the directory doesn't hold them there): the org's
+/// admins are emailed to approve. Asked already: says so. Once approved, the next `join` gets in.
+async fn request_join(server: &str, org: &str, user: &str, me: &Value) -> Result<()> {
+    let waiting = me["pending"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|o| o == org));
+    if waiting {
+        println!(
+            "{user} asked to join {org} on {server} already, and an admin hasn't approved it yet. Once they do, run this again."
+        );
+        return Ok(());
+    }
+    let body = json!({"op": "request_join", "org": org});
+    match call_on(server, None, None, "POST", "/admin", Some(body)).await {
+        Ok(_) => println!(
+            "{user} isn't a member of {org} on {server} yet: asked to join it. The org's admins have been emailed to approve; once they do, run this again."
+        ),
+        Err(e) => anyhow::bail!(
+            "{user} isn't a member of {org} on {server}, and couldn't ask to join: {e:#}"
+        ),
+    }
     Ok(())
 }
 

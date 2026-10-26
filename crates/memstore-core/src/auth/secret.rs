@@ -76,6 +76,15 @@ impl SecretKey {
         )
     }
 
+    /// What [`Self::seal`] made (with its `sealed:` prefix), opened under the same `context`: a token this
+    /// server issued, as it issued it (AES-GCM refuses one changed by a bit), or an error.
+    pub fn unseal(&self, context: &str, token: &str) -> Result<String> {
+        let sealed = token
+            .strip_prefix(SEALED)
+            .ok_or_else(|| anyhow::anyhow!("not a sealed token"))?;
+        self.open(context, sealed)
+    }
+
     fn open(&self, context: &str, sealed: &str) -> Result<String> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(sealed)
