@@ -164,37 +164,31 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
     };
     let server = std::env::var("MEMSTORE_PUBLIC_URL").unwrap_or_else(|_| "memstore".into());
     let subject = format!("{user} asked to join {org} on memstore");
+    // The terminal way, one command a step, each on its own so it copies whole: sign in as an admin, then
+    // invite (or decline).
+    let sign_in = format!("memstore join {server} --org {org}");
+    let invite = format!("memstore invite --org {org} --email {user}");
+    let decline = format!("memstore decline --org {org} --email {user}");
     for admin in admins {
         let link = approve_link(&state, &org, &user, at, &admin);
         let text = match &link {
             Some(l) => format!(
-                "{user} asked to join {org} on memstore ({server}).\n\nApprove (they become a member, and sign in with /memstore:login or memstore join):\n{l}\n\nOr from a terminal, signed in as an admin of {org}:\n  {how}\n\nThe link works for {APPROVE_DAYS} days, for this request only, and only for you. Approve people you know."
+                "{user} asked to join {org} on memstore ({server}).\n\nApproving makes them a member: they read and write {org}'s memory as its members do. Approve people you know.\n\nApprove, as {admin}:\n{l}\n\nOr from a terminal:\n\n1. Sign in as an admin of {org}:\n   {sign_in}\n\n2. Let them in:\n   {invite}\n\nOr turn them away (they can ask again tomorrow):\n   {decline}\n\nThe link works for {APPROVE_DAYS} days, for this request only, and only for you."
             ),
             None => format!(
-                "{user} asked to join {org} on memstore ({server}).\n\nFrom a terminal, signed in as an admin of {org}:\n  {how}\n\nApprove people you know."
+                "{user} asked to join {org} on memstore ({server}).\n\nApproving makes them a member: they read and write {org}'s memory as its members do. Approve people you know.\n\nFrom a terminal:\n\n1. Sign in as an admin of {org}:\n   {sign_in}\n\n2. Let them in:\n   {invite}\n\nOr turn them away (they can ask again tomorrow):\n   {decline}"
             ),
         };
-        let html = match &link {
-            Some(l) => format!(
-                "<p><b>{}</b> asked to join <b>{}</b> on memstore ({}).</p><p><a href=\"{}\">Approve: let {} join {}</a></p><p>Or from a terminal, signed in as an admin of {}:</p><pre>{}</pre><p>The link works for {APPROVE_DAYS} days, for this request only, and only for you. Approve people you know.</p>",
-                mail::esc(&user),
-                mail::esc(&org),
-                mail::esc(&server),
-                mail::esc(l),
-                mail::esc(&user),
-                mail::esc(&org),
-                mail::esc(&org),
-                mail::esc(&how)
-            ),
-            None => format!(
-                "<p><b>{}</b> asked to join <b>{}</b> on memstore ({}).</p><p>From a terminal, signed in as an admin of {}:</p><pre>{}</pre><p>Approve people you know.</p>",
-                mail::esc(&user),
-                mail::esc(&org),
-                mail::esc(&server),
-                mail::esc(&org),
-                mail::esc(&how)
-            ),
-        };
+        let html = mail_html(MailParts {
+            user: &user,
+            org: &org,
+            server: &server,
+            admin: &admin,
+            link: link.as_deref(),
+            sign_in: &sign_in,
+            invite: &invite,
+            decline: &decline,
+        });
         match mailer.send(&admin, &subject, &text, &html).await {
             Ok(()) => eprintln!(
                 "join request: {user} asked to join {org}; told {admin} by {}",
@@ -205,6 +199,64 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
             ),
         }
     }
+}
+
+struct MailParts<'a> {
+    user: &'a str,
+    org: &'a str,
+    server: &'a str,
+    admin: &'a str,
+    link: Option<&'a str>,
+    sign_in: &'a str,
+    invite: &'a str,
+    decline: &'a str,
+}
+
+/// The mail's HTML: what mail clients render (a table, inline styles, no script), the approve button first,
+/// then the terminal way with each command in a block of its own, so a triple-click selects one whole.
+fn mail_html(p: MailParts<'_>) -> String {
+    let e = mail::esc;
+    let code = |c: &str| {
+        format!(
+            "<pre style=\"margin:6px 0 14px;padding:10px 12px;background:#f4f4f5;border:1px solid #e4e4e7;border-radius:6px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all\">{}</pre>",
+            e(c)
+        )
+    };
+    let p_style = "margin:0 0 14px;font:15px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#18181b";
+    let muted = "margin:0 0 14px;font:13px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#71717a";
+    let mut body = String::new();
+    body.push_str(&format!(
+        "<h2 style=\"margin:0 0 14px;font:600 20px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#18181b\">{} asked to join {}</h2>",
+        e(p.user),
+        e(p.org)
+    ));
+    body.push_str(&format!(
+        "<p style=\"{p_style}\">They signed in to memstore at <a href=\"{0}\" style=\"color:#2563eb\">{0}</a> for <b>{1}</b>, which doesn't hold them. Approving makes them a member: they read and write {1}'s memory as its members do. Approve people you know.</p>",
+        e(p.server),
+        e(p.org)
+    ));
+    if let Some(l) = p.link {
+        body.push_str(&format!(
+            "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin:0 0 8px\"><tr><td style=\"background:#18181b;border-radius:6px\"><a href=\"{}\" style=\"display:inline-block;padding:11px 20px;font:600 15px -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#ffffff;text-decoration:none\">Approve {}</a></td></tr></table>",
+            e(l),
+            e(p.user)
+        ));
+        body.push_str(&format!(
+            "<p style=\"{muted}\">The button works for {APPROVE_DAYS} days, for this request only, and only for you ({}). If it doesn't open, paste this:</p>",
+            e(p.admin)
+        ));
+        body.push_str(&code(l));
+    }
+    body.push_str(&format!(
+        "<h3 style=\"margin:22px 0 10px;font:600 16px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#18181b\">Or from a terminal</h3>         <p style=\"{p_style}\"><b>1.</b> Sign in as an admin of {}:</p>{}         <p style=\"{p_style}\"><b>2.</b> Let them in:</p>{}         <p style=\"{p_style}\">Or turn them away (they can ask again tomorrow):</p>{}",
+        e(p.org),
+        code(p.sign_in),
+        code(p.invite),
+        code(p.decline)
+    ));
+    format!(
+        "<!doctype html><html><body style=\"margin:0;padding:24px;background:#ffffff\"><div style=\"max-width:640px\">{body}</div></body></html>"
+    )
 }
 
 /// `GET` or `POST /join/approve`: the page that asks, or the approval.
