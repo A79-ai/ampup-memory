@@ -363,6 +363,7 @@ type Groups = BTreeMap<(String, String), (Store, Scope, Vec<Logged>, Vec<((Strin
 /// would bring back what the forget deleted. Rows that fail stay for the next flush.
 pub async fn flush() -> Result<usize> {
     let _one = FLUSHING.lock().await;
+    recheck().await;
     let held: Vec<((String, String), Held)> = BUFFER
         .lock()
         .unwrap()
@@ -398,19 +399,13 @@ pub async fn flush() -> Result<usize> {
         match store.write_qa_rows(&scope, &actor, &rows).await {
             Ok(()) => {
                 written += rows.len();
+                // Checked before the rows leave the buffer's care: a forget that ran while they were committed
+                // found none of them, and runs again ([`recheck`]) until it has.
+                RECHECK
+                    .lock()
+                    .unwrap()
+                    .push((store.clone(), scope.clone(), rows));
                 settle(&keys).await;
-                // A forget that ran while these were committed found none of them: it runs again for the askers it
-                // removed, so what they wrote doesn't outlive it.
-                let now = Directory::fresh(&store).await?;
-                let left: std::collections::BTreeSet<&str> = rows
-                    .iter()
-                    .filter(|l| !still_theirs(&now, &scope, l))
-                    .map(|l| l.asker.as_str())
-                    .collect();
-                for asker in left {
-                    eprintln!("memstore: session rows in {ns} forgotten again: their asker left");
-                    store.forget_in(&ns, asker).await?;
-                }
             }
             Err(e) => {
                 eprintln!(
@@ -421,10 +416,59 @@ pub async fn flush() -> Result<usize> {
             }
         }
     }
+    recheck().await;
     match failed {
         Some(e) if written == 0 => Err(e),
         _ => Ok(written),
     }
+}
+
+/// Session rows committed whose askers aren't known yet to still be in their orgs: see [`recheck`].
+type Committed = Vec<(Store, Scope, Vec<Logged>)>;
+static RECHECK: std::sync::LazyLock<std::sync::Mutex<Committed>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// For the rows each flush committed, reads the directory again and, for each asker who left meanwhile (a forget
+/// that ran during the commit, and found none of them), forgets them in that scope again. What fails (the directory
+/// or a forget) stays for the next flush, and the rest go on: what a forgotten person wrote never outlives it.
+async fn recheck() {
+    let pending = std::mem::take(&mut *RECHECK.lock().unwrap());
+    let mut again: Committed = vec![];
+    for (store, scope, rows) in pending {
+        let now = match Directory::fresh(&store).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!(
+                    "memstore: session rows in {scope} not checked yet against the directory: {e:#}"
+                );
+                again.push((store, scope, rows));
+                continue;
+            }
+        };
+        let left: std::collections::BTreeSet<String> = rows
+            .iter()
+            .filter(|l| !still_theirs(&now, &scope, l))
+            .map(|l| l.asker.clone())
+            .collect();
+        let mut failed = vec![];
+        for asker in left {
+            eprintln!("memstore: session rows in {scope} forgotten again: their asker left");
+            if let Err(e) = store.forget_in(&scope.namespace(), &asker).await {
+                eprintln!(
+                    "memstore: forgetting a departed asker's session rows in {scope} again failed: {e:#}"
+                );
+                failed.push(asker);
+            }
+        }
+        if !failed.is_empty() {
+            let rows = rows
+                .into_iter()
+                .filter(|l| failed.contains(&l.asker))
+                .collect();
+            again.push((store, scope, rows));
+        }
+    }
+    RECHECK.lock().unwrap().extend(again);
 }
 
 /// Drops the rows `done` from the buffer, each unless it changed since it was read for the flush.
