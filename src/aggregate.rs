@@ -974,6 +974,8 @@ async fn summarise_scope(
     if goals.is_empty() {
         return Ok(done);
     }
+    // Runs summarised and not yet written: see [`RUNS_PER_COMMIT`].
+    let mut pending: Vec<Vec<Row>> = vec![];
     let view = store.aggregation_view(scope).await?;
     let requests = store.aggregate_requests(scope).await?;
     let vis = store.visibility(scope, MAIN).await?;
@@ -1099,8 +1101,10 @@ async fn summarise_scope(
                                             "audience": audience, "episodes": eps.len(),
                                             "facts": facts.len(), "rows": rows}));
                         } else if !rows.is_empty() {
-                            let actor = rows[0].aggregator.clone();
-                            store.write_aggregates(scope, &actor, &rows).await?;
+                            pending.push(rows.clone());
+                            if pending.len() >= RUNS_PER_COMMIT {
+                                write_runs(store, scope, &mut pending).await?;
+                            }
                         }
                         done.subjects += 1;
                         done.rows += rows.len();
@@ -1116,5 +1120,27 @@ async fn summarise_scope(
             }
         }
     }
+    write_runs(store, scope, &mut pending).await?;
     Ok(done)
+}
+
+/// Runs a pass writes in one commit, at most: each commit is a data file and a manifest of the aggregates
+/// table, which every read of it plans and loads (a commit per run had grown ampup's to 4,800 files, and a cold
+/// `list_briefs` to 90 s). A pass that fails partway loses its unwritten runs, which the next pass does again.
+const RUNS_PER_COMMIT: usize = 50;
+
+/// Writes the runs `pending` holds, a commit per aggregator (each commit is signed by one), and empties it. A
+/// run's rows keep their subject and audience, so the newest run of each is found per (goal, subject, audience)
+/// as before, whatever else its commit holds.
+async fn write_runs(store: &Store, scope: &Scope, pending: &mut Vec<Vec<Row>>) -> Result<()> {
+    let mut by: std::collections::BTreeMap<String, Vec<Row>> = Default::default();
+    for rows in pending.drain(..) {
+        if let Some(r) = rows.first() {
+            by.entry(r.aggregator.clone()).or_default().extend(rows);
+        }
+    }
+    for (actor, rows) in by {
+        store.write_aggregates(scope, &actor, &rows).await?;
+    }
+    Ok(())
 }
