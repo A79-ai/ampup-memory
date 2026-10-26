@@ -326,7 +326,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
         .await
         .unwrap();
-    let store = Store::new(catalog.clone());
+    // Its own index, not the default location every other test (and test run) on this machine shares.
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
     store.ensure_scope(&Scope::Org).await.unwrap();
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
                        "user": "svc:platform", "admin": true}]);
@@ -351,6 +353,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         Options {
             listener: Some(listener),
             catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
             token_auth: Some(auth),
             ..Default::default()
         },

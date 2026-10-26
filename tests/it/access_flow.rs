@@ -64,7 +64,9 @@ async fn start_auth(auth: TokenAuth, disabled_file: Option<std::path::PathBuf>) 
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
         .await
         .unwrap();
-    let store = Store::new(catalog.clone());
+    // Its own index, not the default location every other test (and test run) on this machine shares.
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
     store.ensure_scope(&Scope::Org).await.unwrap();
     serve_on(store, auth, disabled_file, None, dir).await
 }
@@ -86,6 +88,7 @@ async fn serve_on(
         vec![],
         Options {
             catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
             token_auth: Some(auth),
             disabled_file,
             team_csv,
