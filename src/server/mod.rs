@@ -4387,17 +4387,32 @@ async fn handle(
         }
     };
     // Another cell's org that the request didn't name (the caller's key or membership chose it): answered by
-    // that cell, never loaded here. Said once per caller and route, so the caller can be made to name it.
+    // that cell, never loaded here. Said once an hour per caller and route, so the caller can be made to name it
+    // and its silence after a fix shows the fix took.
     if let Some((method, uri, headers)) = head
         && sel_org.is_none()
         && named_scope(&req_query).is_none()
         && let Some(org) = scope.org_name()
         && let Some(url) = cell::forward_to(org)
     {
-        static SAID: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        static SAID: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
             std::sync::LazyLock::new(Default::default);
         let caller = who.as_ref().map_or("-", |w| w.user()).to_string();
-        if SAID.lock().unwrap().insert(format!("{caller} {route}")) {
+        let now = std::time::Instant::now();
+        let due = match SAID.lock().unwrap().entry(format!("{caller} {route}")) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let due = now.duration_since(*e.get()) >= Duration::from_secs(3600);
+                if due {
+                    e.insert(now);
+                }
+                due
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(now);
+                true
+            }
+        };
+        if due {
             eprintln!(
                 "{route} by {caller} named no org (x-memstore-org or ?org=): it is {org}'s, sent to its cell"
             );
