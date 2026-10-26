@@ -31,6 +31,9 @@ use sha2::Digest;
 /// The tag of a note one person remembered for themselves: no one else may read it.
 const PRIVATE: &str = "xmineprivate";
 
+/// The tag of a session's transcript (`start_session` … `end_session`): its owner's alone.
+const SESSION: &str = "xsessionprivate";
+
 pub(crate) const CLIENT_ID: &str = "memstore-cli";
 pub(crate) const ADMIN_KEY: &str = "msk_platform_admin_for_isolation";
 
@@ -461,6 +464,63 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         "{raw}"
     );
     let person = |email: &str| id_token(&issuer, email);
+    // A session is its owner's alone, though it lives in the org's memory: its transcript reaches no one else on
+    // any path (by id included), and no one else, in the org or not, can advise in it, keep in it or end it.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "start_session",
+        json!({"question": format!("{SESSION} plan the launch")}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(!failed, "{raw}");
+    let sid = serde_json::from_str::<Value>(&text).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for other in ["alice@acme.com", "bob@acme.com", "erin@globex.com"] {
+        for (tool, args) in [
+            ("get_advice", json!({"session_id": sid, "question": "next"})),
+            (
+                "get_advice",
+                json!({"session_id": sid, "question": "-", "event": {"kind": "stop"},
+                       "conversation_so_far": "User: planted"}),
+            ),
+            (
+                "end_session",
+                json!({"session_id": sid, "transcript": "User: planted"}),
+            ),
+        ] {
+            let (_, raw) = mcp_call(s, "?org=acme", &person(other), tool, args).await;
+            // Refused as a session that isn't theirs (or, outside the org, before it), not for any other reason.
+            let (text, failed) = tool_text(&raw);
+            assert!(
+                (failed && text.contains("that you started"))
+                    || raw.contains(&format!("{other} is not a member of org acme")),
+                "{other} {tool} in carol's session: {raw}"
+            );
+            assert!(!text.contains(SESSION), "{other} {tool}: {raw}");
+        }
+    }
+    let transcript = format!("User: {SESSION} plan the launch\nClaude: {SESSION} launch planned");
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "end_session",
+        json!({"session_id": sid, "transcript": transcript, "outcome": format!("{SESSION} planned")}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let session_episode = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|l| l.answer_id == sid)
+        .and_then(|l| l.episodes.first().cloned())
+        .expect("the session's transcript");
     let callers = [
         Caller {
             name: "acme admin",
@@ -583,6 +643,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .flat_map(|c| selections.iter().map(move |&sel| (c, sel)));
     let (tags, entity_ids, all_ids) = (&tags, &entity_ids, &all_ids);
     let carol = carol.as_str();
+    let session_episode = session_episode.as_str();
     let mut checked: usize = futures::stream::iter(runs)
         .map(|(c, (org, team))| async move {
             let mut checked = 0;
@@ -604,6 +665,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             let mut foreign = tags.foreign(reads);
             if c.bearer != carol {
                 foreign.push(PRIVATE.to_string());
+                foreign.push(SESSION.to_string());
             }
             let mine: Vec<String> = reads.map(|s| tags.of(s)).unwrap_or_default();
             let mine_facts: Vec<String> = mine
@@ -774,6 +836,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 let want = if own { vec![tag.clone()] } else { vec![] };
                 tools.push(("get_episode", json!({"episode_id": id}), want));
             }
+            // The session's transcript by its id: its owner reads it in the org's memory, no one else anywhere.
+            let own = c.bearer == carol && reads.is_some_and(|s| s.to_string() == "org:acme");
+            let want = if own { vec![SESSION.to_string()] } else { vec![] };
+            tools.push(("get_episode", json!({"episode_id": session_episode}), want));
             for (tool, args, want) in tools {
                 let (status, raw) = mcp_call(s, &sel, &c.bearer, tool, args.clone()).await;
                 let w = what(&format!("/mcp {tool}"));
