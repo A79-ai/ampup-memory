@@ -575,6 +575,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     }
     if fresh.is_empty() && stale == 0 {
         record_coverage(store, scope, heads).await?;
+        for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
+            if let Some(ds) = open(part).await? {
+                search::drop_old_versions_idle(&ds, &dir_uri(store, scope), name).await;
+            }
+        }
         return Ok((0, 0, 0));
     }
     let total: usize = fresh

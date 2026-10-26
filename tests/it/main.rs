@@ -11,6 +11,7 @@ mod agent_cells;
 mod cache_budget;
 mod cells;
 mod index_known_cap;
+mod index_old_versions;
 mod isolation;
 mod local_serve;
 mod merge_subjects;

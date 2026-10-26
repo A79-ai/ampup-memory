@@ -1317,6 +1317,24 @@ pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
     }
 }
 
+/// [`drop_old_versions`] after an update that had nothing to write, at most once an hour per part: an index
+/// no longer updated would otherwise keep what it left behind before old versions were dropped (staging's
+/// ampup facts index: 942 versions, 94 GB), and listing a part's files every round costs as much as an idle
+/// update.
+pub(crate) async fn drop_old_versions_idle(ds: &Dataset, dir: &str, part: &str) {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::LazyLock::new(Default::default);
+    let every = std::time::Duration::from_secs(index_knob("KEEP_VERSIONS_SECS", 3_600) as u64);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.get(ds.uri()).is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
+        last.insert(ds.uri().to_string(), std::time::Instant::now());
+    }
+    drop_old_versions(ds, dir, part).await;
+}
+
 async fn append_part(
     base: &str,
     scope: &Scope,
@@ -1632,6 +1650,16 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     }
     if files.is_empty() && stale == 0 {
         record_facts_coverage(store, scope, heads).await?;
+        let dir = base_uri(base, scope);
+        for (part, name) in [
+            (Part::Open, "open"),
+            (Part::Closed, "closed"),
+            (Part::Files, "files"),
+        ] {
+            if let Some(ds) = open_part(base, scope, part).await? {
+                drop_old_versions_idle(&ds, &dir, name).await;
+            }
+        }
         return Ok((0, 0));
     }
     let total: usize = files
