@@ -692,6 +692,12 @@ impl Extractor {
         &self.model
     }
 
+    /// The backend as configured (`openrouter`, `anthropic`, ...): with the model and the request, what a reply is
+    /// kept under.
+    pub(crate) fn backend(&self) -> &str {
+        &self.backend
+    }
+
     /// The same, with AIP graphs on `model` (an org's `aip_model`) instead of `MEMSTORE_AIP_MODEL`.
     pub fn with_aip_model(&self, model: &str) -> Self {
         Extractor {
@@ -760,6 +766,25 @@ impl Extractor {
         max_tokens: u32,
         usable: fn(&str) -> bool,
     ) -> Result<String> {
+        Ok(self.complete_whole_if(prompt, max_tokens, usable).await?.0)
+    }
+
+    /// [`Extractor::complete_with`], and whether the reply is whole: the model stopped on its own, not at the token
+    /// cap, a refusal or a content filter (a reply the model-call cache answers always is).
+    pub(crate) async fn complete_whole(
+        &self,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> Result<(String, bool)> {
+        self.complete_whole_if(prompt, max_tokens, |_| true).await
+    }
+
+    async fn complete_whole_if(
+        &self,
+        prompt: &str,
+        max_tokens: u32,
+        usable: fn(&str) -> bool,
+    ) -> Result<(String, bool)> {
         let temperature = takes_temperature(&self.model);
         match self
             .complete_once(prompt, max_tokens, temperature, usable)
@@ -787,7 +812,7 @@ impl Extractor {
         max_tokens: u32,
         temperature: bool,
         usable: fn(&str) -> bool,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let (url, body) = match self.api {
             Api::OpenAi => {
                 let mut body = json!({"model": self.model,
@@ -836,7 +861,7 @@ impl Extractor {
                         self.count(&v, true);
                         self.log(prompt, &body, max_tokens, &v, &t, true, 0, true)
                             .await;
-                        return Ok(t);
+                        return Ok((t, true));
                     }
                     _ => replace = true,
                 },
@@ -859,7 +884,8 @@ impl Extractor {
         let latency = asked.elapsed().as_millis() as u64;
         self.count(&v, false);
         let text = self.text(&url, &v)?;
-        let kept = self.finished(&v) && usable(&text);
+        let whole = self.finished(&v);
+        let kept = whole && usable(&text);
         if let Some(k) = &cached
             && kept
         {
@@ -867,7 +893,7 @@ impl Extractor {
         }
         self.log(prompt, &body, max_tokens, &v, &text, kept, latency, false)
             .await;
-        Ok(text)
+        Ok((text, whole))
     }
 
     /// Logs a call that got a reply to the training log ([`train_log`]), when there is one.
