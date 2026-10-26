@@ -1749,7 +1749,14 @@ impl Store {
             })
             .await?;
         let prefix = format!("{}:{}:", crate::REMEMBER_SOURCE, user_id(user));
-        let authored = |source: &str| source.to_lowercase().starts_with(&prefix);
+        // Their own learned advice is theirs too: its source names them (`advice:mine:<id>`).
+        // The id as the ACL names them (`norm_id`), compared exactly: ids that differ in case are two people.
+        let mine = format!(
+            "{}{}",
+            crate::PERSONAL_ADVICE_SOURCE,
+            crate::auth::acl::norm_id(user.trim())
+        );
+        let authored = |source: &str| source.to_lowercase().starts_with(&prefix) || source == mine;
         let episodes = self.table(ns, EPISODES).await?;
         let rows = read_files(&episodes, HashMap::new()).await?;
         let (mut theirs, mut others) = (HashSet::new(), HashSet::new());

@@ -2946,11 +2946,12 @@ const RESERVED_SOURCES: [&str; 4] = ["mcp:", "goal:", "compile:", "advice:"];
 /// Document keys the server writes itself: goals (`goals/`, from before they were retired), compiled skills and their AIP graphs
 /// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]), and learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own.
-const RESERVED_DOCUMENTS: [&str; 4] = [
+const RESERVED_DOCUMENTS: [&str; 5] = [
     "goals/",
     crate::compile::SKILLS,
     crate::compile::AIP,
     crate::advice::PREFIX,
+    crate::advice::MINE,
 ];
 
 /// The largest version of a starter document a note may write (the hooks send files of up to this).
@@ -8995,6 +8996,7 @@ async fn advice(
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
     };
+    let own_notes = notes;
     let notes = if notes {
         crate::sessions::notes_for(store, session.scope(), arm).await?
     } else {
@@ -9013,6 +9015,17 @@ async fn advice(
         max_chars,
         procedures,
     };
+    // The caller's own learned advice first, with no evidence bar: it was learned from their own sessions and
+    // is readable by them alone. Only when `notes` is on, and only where they have a map of their own.
+    if own_notes {
+        let mine = crate::advice::Space::mine(who.user());
+        if let Some(a) =
+            crate::advice::get_in(session, store, who, &router, question, serving, None, &mine)
+                .await?
+        {
+            return Ok(Some(a));
+        }
+    }
     crate::advice::get(
         session,
         store,

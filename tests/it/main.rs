@@ -19,6 +19,7 @@ mod local_serve;
 mod merge_subjects;
 mod offboarding;
 mod org_retract;
+mod personal_advice;
 mod rest_catalog;
 mod retention;
 mod security_review;

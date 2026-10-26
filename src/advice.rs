@@ -91,10 +91,83 @@ use crate::{Episode, Principal, Scope, Session, Store};
 pub const PREFIX: &str = "advice/";
 /// The routing index.
 pub const INDEX: &str = "advice/index";
-/// The map, which run went where, the links, and what each note was written from.
-const MAP: &str = "advice/map";
-/// The source of every advice document.
+/// The source of every team advice document.
 const SOURCE: &str = "advice:learn";
+/// Where one person's own advice lives, under a hash of their id (`advice-mine/<hash>/`): outside [`PREFIX`], so
+/// no listing of the team's advice names it.
+pub const MINE: &str = "advice-mine/";
+/// What marks a personal advice situation's key (`mine:<category>/<situation>`) in a session's served list and
+/// its evidence, apart from a team situation of the same name.
+pub const MINE_KEY: &str = "mine:";
+
+/// Where a map of advice and its notes are kept: the team's (`advice/`), learned from every run in the scope
+/// and served once enough people's sessions show a note helped, or one person's own (`advice-mine/<hash>/`),
+/// learned from the runs and sessions that person asked, written for them alone, and served to them at once.
+#[derive(Clone, Debug)]
+pub struct Space {
+    prefix: String,
+    source: String,
+    /// The person it belongs to ([`user_id`](crate::people::directory::user_id)); none for the team's.
+    owner: Option<String>,
+}
+
+impl Space {
+    pub fn team() -> Self {
+        Self {
+            prefix: PREFIX.into(),
+            source: SOURCE.into(),
+            owner: None,
+        }
+    }
+
+    /// `user`'s own space. Its source names them (`advice:mine:<id>`), so offboarding them deletes it.
+    pub fn mine(user: &str) -> Self {
+        // As an ACL entry names them (`norm_id`): emails fold case, every other id stays exact, so two people whose
+        // ids differ only in case are two spaces, never one.
+        let id = crate::auth::acl::norm_id(user.trim());
+        let hash: String = Sha256::digest(id.as_bytes())
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Self {
+            prefix: format!("{MINE}{hash}/"),
+            source: format!("{}{id}", crate::PERSONAL_ADVICE_SOURCE),
+            owner: Some(id),
+        }
+    }
+
+    /// The document key of situation `key`'s note.
+    pub fn note(&self, key: &str) -> String {
+        format!("{}{key}", self.prefix)
+    }
+
+    pub fn map(&self) -> String {
+        format!("{}map", self.prefix)
+    }
+
+    fn index(&self) -> String {
+        format!("{}index", self.prefix)
+    }
+
+    /// What a situation's key in a session starts with here.
+    fn tag(&self) -> &'static str {
+        if self.owner.is_some() { MINE_KEY } else { "" }
+    }
+
+    /// The audience a space is written for, when it is one person's.
+    pub fn audience(&self) -> Option<String> {
+        self.owner.as_ref().map(|u| format!("user:{u}"))
+    }
+
+    /// The document that holds the note a session was served as `key` (`mine:` names one of `user`'s own).
+    pub fn served(user: &str, key: &str) -> String {
+        match key.strip_prefix(MINE_KEY) {
+            Some(k) => Space::mine(user).note(k),
+            None => Space::team().note(key),
+        }
+    }
+}
 /// Tasks sorted per model call.
 const SORT_BATCH: usize = 60;
 /// Longest task shown when sorting, in characters.
@@ -298,7 +371,7 @@ pub(crate) struct RunOutcome {
 
 /// The scope's rewarded runs, as [`RunOutcome`]s.
 pub(crate) async fn run_outcomes(store: &Store, scope: &Scope) -> Result<Vec<RunOutcome>> {
-    Ok(runs(store, scope)
+    Ok(runs(store, scope, None)
         .await?
         .into_iter()
         .map(|r| RunOutcome {
@@ -558,11 +631,12 @@ fn short_hash(parts: &[&str]) -> String {
 }
 
 /// The scope's rewarded runs (and rated answers), oldest first, with the ends of their traces.
-async fn runs(store: &Store, scope: &Scope) -> Result<Vec<Run>> {
+async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Run>> {
     let mut logged: Vec<_> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
         .filter(|l| l.reward.is_some() || l.rating.is_some())
+        .filter(|l| only.is_none_or(|u| crate::auth::acl::norm_id(l.asker.trim()) == u))
         .collect();
     logged.reverse();
     // A run's trace is its last episode, after those of the facts it used (`crate::qa_log::log_run`); a session's
@@ -624,9 +698,14 @@ async fn runs(store: &Store, scope: &Scope) -> Result<Vec<Run>> {
 }
 
 /// The map as `who` may read it, if any.
-async fn read_map(session: &Session, store: &Store, who: &Principal) -> Result<Option<Map>> {
+async fn read_map(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    space: &Space,
+) -> Result<Option<Map>> {
     Ok(session
-        .document(store, who, MAP, None)
+        .document(store, who, &space.map(), None)
         .await?
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
@@ -1041,10 +1120,27 @@ pub async fn learn(
     acl: &[String],
     min_wrong: usize,
 ) -> Result<Learned> {
-    let runs = runs(store, scope).await?;
+    learn_in(store, scope, cx, acl, min_wrong, &Space::team()).await
+}
+
+/// [`learn`] in `space`: one person's own (their runs only, for them alone), or the team's.
+pub async fn learn_in(
+    store: &Store,
+    scope: &Scope,
+    cx: &Extractor,
+    acl: &[String],
+    min_wrong: usize,
+    space: &Space,
+) -> Result<Learned> {
+    // A personal space is written for its owner, whatever audience the caller passed.
+    let own: Vec<String> = space.audience().into_iter().collect();
+    let acl = if own.is_empty() { acl } else { &own };
+    let runs = runs(store, scope, space.owner.as_deref()).await?;
     let session = store.pin(scope, crate::MAIN).await?;
     let who = reader(acl);
-    let mut map = read_map(&session, store, &who).await?.unwrap_or_default();
+    let mut map = read_map(&session, store, &who, space)
+        .await?
+        .unwrap_or_default();
     let mut audience = acl.to_vec();
     audience.sort();
     if map.acl != audience {
@@ -1156,8 +1252,8 @@ pub async fn learn(
         match n {
             Ok(Some(text)) => {
                 docs.push(
-                    Episode::sourced(SOURCE, text.as_bytes(), &entries)
-                        .version_of(&format!("{PREFIX}{k}")),
+                    Episode::sourced(&space.source, text.as_bytes(), &entries)
+                        .version_of(&space.note(&k)),
                 );
                 done.written.push(Wrote {
                     key: k.clone(),
@@ -1182,10 +1278,12 @@ pub async fn learn(
     // Notes of situations the map no longer has are left out of the index (their documents stay, unread).
     let with_note: BTreeSet<String> = map.notes.keys().cloned().collect();
     docs.push(
-        Episode::sourced(SOURCE, index(&map, &with_note).as_bytes(), &entries).version_of(INDEX),
+        Episode::sourced(&space.source, index(&map, &with_note).as_bytes(), &entries)
+            .version_of(&space.index()),
     );
     docs.push(
-        Episode::sourced(SOURCE, &serde_json::to_vec_pretty(&map)?, &entries).version_of(MAP),
+        Episode::sourced(&space.source, &serde_json::to_vec_pretty(&map)?, &entries)
+            .version_of(&space.map()),
     );
     store.commit(scope, "advice:learn", &docs, &[]).await?;
     Ok(done)
@@ -1233,14 +1331,45 @@ pub async fn get(
     serving: Serving,
     notes: Option<&BTreeSet<String>>,
 ) -> Result<Option<Advised>> {
+    get_in(
+        session,
+        store,
+        who,
+        router,
+        question,
+        serving,
+        notes,
+        &Space::team(),
+    )
+    .await
+}
+
+/// [`get`] from `space`. A personal space offers its situations' notes alone (the team's skills are offered by
+/// the team's `get`), and its key is marked [`MINE_KEY`].
+#[allow(clippy::too_many_arguments)]
+pub async fn get_in(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    router: &Extractor,
+    question: &str,
+    serving: Serving,
+    notes: Option<&BTreeSet<String>>,
+    space: &Space,
+) -> Result<Option<Advised>> {
     let Serving {
         format,
         max_chars,
         procedures: with_procedures,
     } = serving;
-    let map = read_map(session, store, who).await?;
+    let mine = space.owner.is_some();
+    let map = read_map(session, store, who, space).await?;
     crate::phases::mark("situations");
-    let catalog = skills(session, store, who).await?;
+    let catalog = if mine {
+        vec![]
+    } else {
+        skills(session, store, who).await?
+    };
     crate::phases::mark("skills");
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();
     let mut candidates = vec![];
@@ -1403,17 +1532,18 @@ pub async fn get(
         } => {
             let note = if *note {
                 session
-                    .document(store, who, &format!("{PREFIX}{key}"), None)
+                    .document(store, who, &space.note(key), None)
                     .await?
                     .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
             } else {
                 None
             };
             if note.is_some()
-                && let Some(s) = map
+                && let Some(mut s) = map
                     .as_ref()
-                    .and_then(|m| learned_skill(session, who, m, key))
+                    .and_then(|m| learned_skill(session, who, m, key, space))
             {
+                s.key = format!("{}{}", space.tag(), s.key);
                 served.push(s);
             }
             // The note alone, unless its procedures were asked for too: on ORCA-bench they cost the note 13 to
@@ -1456,7 +1586,7 @@ pub async fn get(
     // A procedure left out to fit is named in the text, not served.
     served.truncate(served.len().saturating_sub(dropped));
     Ok(Some(Advised {
-        key: lines[i].0.clone(),
+        key: format!("{}{}", space.tag(), lines[i].0),
         note: noted,
         text,
         skills: served,
@@ -1483,8 +1613,14 @@ async fn decide_logged(
 }
 
 /// Situation `key`'s note as a skill, as `who` sees it: where it came from (`map`) and its version.
-fn learned_skill(session: &Session, who: &Principal, map: &Map, key: &str) -> Option<Skill> {
-    let (version, at) = session.version_number(who, &format!("{PREFIX}{key}"), None)?;
+fn learned_skill(
+    session: &Session,
+    who: &Principal,
+    map: &Map,
+    key: &str,
+    space: &Space,
+) -> Option<Skill> {
+    let (version, at) = session.version_number(who, &space.note(key), None)?;
     let w = map.written.get(key);
     Some(Skill {
         key: key.to_string(),
@@ -1505,7 +1641,8 @@ pub async fn learned(
     store: &Store,
     who: &Principal,
 ) -> Result<Vec<(Skill, String)>> {
-    let Some(map) = read_map(session, store, who).await? else {
+    let space = Space::team();
+    let Some(map) = read_map(session, store, who, &space).await? else {
         return Ok(vec![]);
     };
     let mut out = vec![];
@@ -1515,13 +1652,11 @@ pub async fn learned(
             if !map.notes.contains_key(&k) {
                 continue;
             }
-            let Some((_, _, body)) = session
-                .document(store, who, &format!("{PREFIX}{k}"), None)
-                .await?
+            let Some((_, _, body)) = session.document(store, who, &space.note(&k), None).await?
             else {
                 continue;
             };
-            let Some(skill) = learned_skill(session, who, &map, &k) else {
+            let Some(skill) = learned_skill(session, who, &map, &k, &space) else {
                 continue;
             };
             let when = section(&String::from_utf8_lossy(&body), "## When");
@@ -1543,19 +1678,17 @@ pub async fn learned_one(
     who: &Principal,
     key: &str,
 ) -> Result<Option<(Skill, String)>> {
-    let Some(map) = read_map(session, store, who).await? else {
+    let space = Space::team();
+    let Some(map) = read_map(session, store, who, &space).await? else {
         return Ok(None);
     };
     if !map.notes.contains_key(key) {
         return Ok(None);
     }
-    let Some((_, _, body)) = session
-        .document(store, who, &format!("{PREFIX}{key}"), None)
-        .await?
-    else {
+    let Some((_, _, body)) = session.document(store, who, &space.note(key), None).await? else {
         return Ok(None);
     };
-    Ok(learned_skill(session, who, &map, key)
+    Ok(learned_skill(session, who, &map, key, &space)
         .map(|s| (s, String::from_utf8_lossy(&body).into_owned())))
 }
 

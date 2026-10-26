@@ -32,6 +32,9 @@ pub mod workspace;
 
 /// The tool every `remember_memory` episode's source starts with.
 pub const REMEMBER_SOURCE: &str = "mcp:remember_memory";
+/// The source family of one person's own learned advice, `advice:mine:<user id>`: forgetting the person deletes
+/// it, as it does what they wrote ([`REMEMBER_SOURCE`]).
+pub const PERSONAL_ADVICE_SOURCE: &str = "advice:mine:";
 
 use people::directory;
 use query::schema;

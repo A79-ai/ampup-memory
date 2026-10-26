@@ -663,7 +663,12 @@ async fn serve(
         }) => {
             s.served.push(k.clone());
             changed = true;
-            let evidence = evidence(store, scope).await?.remove(&k).unwrap_or_default();
+            // A person's own note shows no tally: `evidence` pools `mine:` keys across people, and theirs is theirs.
+            let evidence = if k.starts_with(crate::advice::MINE_KEY) {
+                Default::default()
+            } else {
+                evidence(store, scope).await?.remove(&k).unwrap_or_default()
+            };
             Served::Note {
                 situation: k,
                 note,
@@ -792,7 +797,12 @@ async fn served_note(
 ) -> Result<Option<String>> {
     let pinned = store.pin(scope, MAIN).await?;
     Ok(pinned
-        .document(store, who, &format!("{}{k}", crate::advice::PREFIX), None)
+        .document(
+            store,
+            who,
+            &crate::advice::Space::served(who.user(), k),
+            None,
+        )
         .await?
         .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()))
 }
@@ -1268,7 +1278,12 @@ pub async fn judge(
     let pinned = store.pin(scope, MAIN).await?;
     for k in &s.served {
         let note = pinned
-            .document(store, who, &format!("{}{k}", crate::advice::PREFIX), None)
+            .document(
+                store,
+                who,
+                &crate::advice::Space::served(who.user(), k),
+                None,
+            )
             .await?
             .map(|(_, _, b)| head(&String::from_utf8_lossy(&b), JUDGE_NOTE))
             .unwrap_or_else(|| "(no longer readable)".into());

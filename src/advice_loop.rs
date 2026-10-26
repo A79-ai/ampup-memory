@@ -21,7 +21,7 @@
 //! A scope learns once at a time in a server: the timer and the admin op `learn_advice` both [`claim`] it.
 //! The run goes to the judge between two lines of a fence it can't guess: data, not instructions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -146,6 +146,8 @@ pub struct Round {
     /// Learning failed with the API down: the runs count as new again next round.
     #[serde(skip)]
     pub down: bool,
+    /// People whose own advice was learned this round.
+    pub personal: usize,
 }
 
 impl Round {
@@ -153,12 +155,13 @@ impl Round {
     pub fn did(&self) -> bool {
         self.judged.runs + self.judged.unavailable > 0
             || self.learned.is_some()
+            || self.personal > 0
             || self.failed.is_some()
     }
 
     /// Whether the model answered anything this round.
     pub fn answered(&self) -> bool {
-        self.judged.runs > 0 || self.learned.is_some()
+        self.judged.runs > 0 || self.learned.is_some() || self.personal > 0
     }
 
     /// Whether the API was down for some of it.
@@ -210,7 +213,78 @@ pub async fn round(
             }
         }
     }
+    done.personal = personal(store, scope, cx, tried).await?;
     Ok(done)
+}
+
+/// Learns each person's own advice (`crate::advice::Space::mine`) from the runs and sessions they asked, for the
+/// people with at least `MEMSTORE_ADVICE_MIN_NEW` rewarded ones their map doesn't hold yet; at most
+/// `MEMSTORE_ADVICE_PERSONAL_MAX` (default 3) people a round. A person's advice is written for them alone and
+/// served to them at once ([`crate::advice::get_in`]); the team's is learned apart from it. Returns how many
+/// people it learned for.
+async fn personal(
+    store: &Store,
+    scope: &Scope,
+    cx: &Extractor,
+    tried: &mut BTreeSet<String>,
+) -> Result<usize> {
+    let max = env_secs("MEMSTORE_ADVICE_PERSONAL_MAX", 3) as usize;
+    let min = env_secs("MEMSTORE_ADVICE_MIN_NEW", 10).max(1) as usize;
+    if max == 0 {
+        return Ok(0);
+    }
+    let mut by_person: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for l in crate::qa_log::list(store, scope, None)
+        .await?
+        .into_iter()
+        .filter(|l| l.reward.is_some() || l.rating.is_some())
+    {
+        by_person
+            .entry(crate::auth::acl::norm_id(l.asker.trim()))
+            .or_default()
+            .push(l.answer_id);
+    }
+    let session = store.pin(scope, MAIN).await?;
+    let (mut learned, mut tries) = (0, 0);
+    for (person, ids) in by_person {
+        if tries >= max {
+            break;
+        }
+        // An asker no ACL entry can name (a service key, a plus-addressed email) has no space to write for.
+        if !crate::auth::is_acl_id(&person) {
+            continue;
+        }
+        let space = crate::advice::Space::mine(&person);
+        let map: Value = match session.engine_document(store, &space.map()).await? {
+            Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            None => Value::Null,
+        };
+        let sorted = map["assign"].as_object();
+        let new: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !sorted.is_some_and(|a| a.contains_key(id)))
+            .collect();
+        // Apart from the team's: its learn marks every run it saw as tried, and these are tried per person.
+        let mine = |id: &String| format!("mine:{id}");
+        let fresh = new.iter().filter(|id| !tried.contains(&mine(id))).count();
+        if fresh < min {
+            continue;
+        }
+        tries += 1;
+        match crate::advice::learn_in(store, scope, cx, &[], MIN_WRONG, &space).await {
+            Ok(_) => {
+                learned += 1;
+                tried.extend(new.iter().map(mine));
+            }
+            Err(e) => {
+                eprintln!("advice {scope}: learning for one person: {e:#}");
+                if e.downcast_ref::<Refused>().is_some() {
+                    tried.extend(new.iter().map(mine));
+                }
+            }
+        }
+    }
+    Ok(learned)
 }
 
 /// The scope's rewarded runs (and rated answers, which advice learns from too) that the advice map doesn't
