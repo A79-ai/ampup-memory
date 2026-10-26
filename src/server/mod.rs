@@ -7027,7 +7027,7 @@ async fn keys_expiring_now(state: &State) -> Result<u64> {
         .orgs
         .values()
         .flat_map(|o| o.keys.values())
-        .map(|k| (k.expires_at, usage.get(&k.sha256).copied()));
+        .map(|k| (k.created_at, k.expires_at, usage.get(&k.sha256).copied()));
     Ok(crate::alerts::keys_expiring(keys, chrono::Utc::now()))
 }
 

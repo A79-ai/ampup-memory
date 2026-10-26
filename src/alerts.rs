@@ -14,7 +14,7 @@
 //! | `directory_blocked` | the directory log holds a change newer than this engine reads | | while it holds |
 //! | `extraction_backlog` | episodes the extraction round finds waiting, above 100 for 15 min | while it holds | |
 //! | `store_commit_failures` | store commits that failed over the last 10 min | 1 or more | more than 5 |
-//! | `key_expiry` | an API key used in the last 7 days expires within 3 days; requests refused for an expired API key over the last 10 min | a key expiring | a key refused |
+//! | `key_expiry` | an API key used in the last 7 days expires within 3 days (one issued for 3 days or less is left out: it lapses as it was made to); requests refused for an expired API key over the last 10 min | a key expiring | a key refused |
 //!
 //! An alert fires once its condition held on [`FIRE_AFTER`] evaluations in a row, and resolves once it was
 //! clear on [`RESOLVE_AFTER`] in a row. It is sent when it fires, on each change of severity, every
@@ -75,8 +75,10 @@ pub const EXTRACTION_BACKLOG_FOR: TimeDelta = TimeDelta::minutes(15);
 pub const COMMIT_WINDOW: TimeDelta = TimeDelta::minutes(10);
 pub const COMMIT_FAILURES_CRITICAL: u64 = 5;
 /// `key_expiry`: a key used within [`KEY_USED_WITHIN`] that expires within [`KEY_EXPIRES_WITHIN`] is a
-/// warning (a key nobody uses can lapse quietly); a request refused for an expired key within
-/// [`KEY_REFUSAL_WINDOW`] is critical (a service still sending it fails every call).
+/// warning (a key nobody uses can lapse quietly), unless it was issued for [`KEY_EXPIRES_WITHIN`] or less:
+/// such a key is inside the window from its first use, so the warning would hold its whole life and say
+/// nothing its maker didn't choose. A request refused for an expired key within [`KEY_REFUSAL_WINDOW`] is
+/// critical (a service still sending it fails every call), short-lived or not.
 pub const KEY_USED_WITHIN: TimeDelta = TimeDelta::days(7);
 pub const KEY_EXPIRES_WITHIN: TimeDelta = TimeDelta::days(3);
 pub const KEY_REFUSAL_WINDOW: TimeDelta = TimeDelta::minutes(10);
@@ -234,18 +236,22 @@ impl Readings {
     }
 }
 
-/// How many keys, each (expires_at in seconds since the epoch, last used in µs since the epoch), were used
-/// within [`KEY_USED_WITHIN`] of `now` and expire within [`KEY_EXPIRES_WITHIN`] of it, not yet expired.
+/// How many keys, each (created in µs since the epoch, expires_at in seconds since the epoch, last used in
+/// µs since the epoch), were used within [`KEY_USED_WITHIN`] of `now` and expire within
+/// [`KEY_EXPIRES_WITHIN`] of it, not yet expired, and were issued for longer than [`KEY_EXPIRES_WITHIN`].
 pub fn keys_expiring(
-    keys: impl IntoIterator<Item = (Option<i64>, Option<i64>)>,
+    keys: impl IntoIterator<Item = (i64, Option<i64>, Option<i64>)>,
     now: DateTime<Utc>,
 ) -> u64 {
     let soon = (now + KEY_EXPIRES_WITHIN).timestamp();
     let used_since = (now - KEY_USED_WITHIN).timestamp_micros();
     keys.into_iter()
-        .filter(|(expires, used)| {
-            expires.is_some_and(|t| t > now.timestamp() && t <= soon)
-                && used.is_some_and(|u| u >= used_since)
+        .filter(|(created, expires, used)| {
+            expires.is_some_and(|t| {
+                t > now.timestamp()
+                    && t <= soon
+                    && t - created / 1_000_000 > KEY_EXPIRES_WITHIN.num_seconds()
+            }) && used.is_some_and(|u| u >= used_since)
         })
         .count() as u64
 }
