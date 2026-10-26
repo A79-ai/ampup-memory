@@ -17,8 +17,8 @@
 //! Everything else in those files is kept: the installer adds its own entries (every hook command it writes runs
 //! `memstore hook … --harness <name>`, which is how it finds them again) and backs a file up before its first
 //! change (`<file>.memstore-backup`). Installing twice changes nothing. The hooks read `MEMSTORE_URL`,
-//! `MEMSTORE_TOKEN` and `MEMSTORE_SCOPE` when they run; `--url` writes the URL into the commands and the MCP entry
-//! instead. A token is never written into a file the agent's config already references by env var; where a
+//! `MEMSTORE_TOKEN`, `MEMSTORE_ORG`, `MEMSTORE_TEAM` and `MEMSTORE_SCOPE` when they run; `--url` writes the URL
+//! into the commands and the MCP entry instead, with the org, team and scope set when installing. A token is never written into a file the agent's config already references by env var; where a
 //! harness can't read one from the environment (Gemini, Copilot), the MCP entry carries it, and the installer says so.
 
 use std::path::{Path, PathBuf};
@@ -334,19 +334,26 @@ fn prune(doc: &mut Value, key: &str) {
     }
 }
 
-/// The server's MCP endpoint.
+/// The server's MCP endpoint, naming the org and team (`MEMSTORE_ORG`, `MEMSTORE_TEAM`) and scope
+/// (`MEMSTORE_SCOPE`) when set, so the org's own servers answer it.
 fn mcp_url(url: Option<&str>) -> String {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let base = url
         .map(String::from)
-        .or_else(|| std::env::var("MEMSTORE_URL").ok().filter(|u| !u.is_empty()))
+        .or_else(|| var("MEMSTORE_URL"))
         .unwrap_or_else(|| "http://127.0.0.1:8080".into());
     let base = base.trim_end_matches('/');
-    match std::env::var("MEMSTORE_SCOPE")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
-        Some(s) => format!("{base}/mcp?scope={s}"),
-        None => format!("{base}/mcp"),
+    let query: Vec<String> = [
+        ("org", "MEMSTORE_ORG"),
+        ("team", "MEMSTORE_TEAM"),
+        ("scope", "MEMSTORE_SCOPE"),
+    ]
+    .into_iter()
+    .filter_map(|(param, k)| var(k).map(|v| format!("{param}={v}")))
+    .collect();
+    match query.is_empty() {
+        true => format!("{base}/mcp"),
+        false => format!("{base}/mcp?{}", query.join("&")),
     }
 }
 

@@ -22,9 +22,10 @@
 //!
 //! A hook never gets in the session's way: whatever fails is said on stderr and the hook exits 0 with no
 //! output. Where the memory is and who calls it come from the CLI's context and sign-in (`memstore join`),
-//! renewed as needed; `MEMSTORE_URL` and `MEMSTORE_TOKEN` (a bearer token, such as a CI key) override them, and
-//! with neither the memory is `http://127.0.0.1:8080`. `MEMSTORE_SCOPE=mine` keeps sessions in the caller's own
-//! memory rather than their team's; `MEMSTORE_CAPTURE=off` stops sessions being remembered.
+//! renewed as needed; `MEMSTORE_URL` and `MEMSTORE_TOKEN` (a bearer token, such as a CI key) override them
+//! (`MEMSTORE_ORG` and `MEMSTORE_TEAM` name the org and team there), and with neither the memory is
+//! `http://127.0.0.1:8080`. `MEMSTORE_SCOPE=mine` keeps sessions in the caller's own memory rather than their
+//! team's; `MEMSTORE_CAPTURE=off` stops sessions being remembered.
 
 use std::io::Read;
 use std::path::Path;
@@ -142,10 +143,15 @@ impl Client {
             .unwrap_or_else(|| "http://127.0.0.1:8080".into())
             .trim_end_matches('/')
             .to_string();
-        // The context's org and team select only on the context's own server.
-        let (org, team) = match ctx_server.as_deref() == Some(url.as_str()) {
-            true => (ctx_get("org"), ctx_get("team")),
-            false => (None, None),
+        // `MEMSTORE_ORG` (and `MEMSTORE_TEAM`) name them with `MEMSTORE_URL`; the context's select only on the
+        // context's own server. Named, a request goes straight to the org's own servers.
+        let (org, team) = match (
+            var("MEMSTORE_ORG"),
+            ctx_server.as_deref() == Some(url.as_str()),
+        ) {
+            (Some(org), _) => (Some(org), var("MEMSTORE_TEAM")),
+            (None, true) => (ctx_get("org"), ctx_get("team")),
+            (None, false) => (None, None),
         };
         let from = match var("MEMSTORE_URL") {
             Some(_) => "MEMSTORE_URL".to_string(),
