@@ -545,6 +545,11 @@ impl Ledger {
         seen
     }
 
+    /// Every branch with a commit.
+    fn branches(&self) -> BTreeSet<&str> {
+        self.rows.iter().map(|r| r.branch.as_str()).collect()
+    }
+
     fn visible(&self, branch: &str) -> HashSet<String> {
         self.reachable(&self.heads(branch))
     }

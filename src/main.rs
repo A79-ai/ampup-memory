@@ -1247,11 +1247,15 @@ async fn compact_ledger(store: &Store, dry_run: bool, aggregates: Option<&str>) 
     );
     println!("committed meanwhile: {}", c.late);
     println!("after:  {} in {} data files", c.after, c.files_after);
+    if c.removed > 0 {
+        println!("dropped: {} rows no reader is served", c.removed);
+    }
     println!(
         "{}",
         serde_json::json!({
             "result": "ok",
             "rows": c.after.rows,
+            "rows_dropped": c.removed,
             "rows_carried_over": c.late.rows,
             "data_files_before": before.data_files,
             "data_files_after": after.data_files,

@@ -398,6 +398,7 @@ async fn compact_aggregates(
     let outcome = match &result {
         Ok(Some(c)) => {
             o.insert("rows".into(), json!(c.after.rows));
+            o.insert("rows_dropped".into(), json!(c.removed));
             o.insert("rows_carried_over".into(), json!(c.late.rows));
             o.insert("swap_tries".into(), json!(c.swap_tries));
             o.insert("restarts".into(), json!(c.restarts));
@@ -413,6 +414,7 @@ async fn compact_aggregates(
     let n = |k: &str| line.get(k).and_then(Value::as_u64).unwrap_or(0);
     let counts = [
         ("rows", n("rows")),
+        ("rows_dropped", n("rows_dropped")),
         ("rows_carried_over", n("rows_carried_over")),
         ("data_files_before", n("data_files_before")),
         ("data_files_after", n("data_files_after")),

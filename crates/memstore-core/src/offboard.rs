@@ -179,6 +179,8 @@ struct Rewritten {
 /// and in the new one (`after`: always `before` plus `late`).
 #[derive(Debug)]
 pub struct Compacted {
+    /// Rows left out (a summaries' compaction drops the runs no reader is served).
+    pub removed: usize,
     pub files_before: usize,
     pub snapshots_before: usize,
     pub files_after: usize,
@@ -408,15 +410,119 @@ impl Store {
 
     /// Compact a scope's summaries ([`Store::compact_table`]), as [`Store::compact_ledger`] does the ledger: a
     /// summariser pass commits its runs to `aggregates` as it goes, and every read of a brief plans and loads all
-    /// of the table's files (ampup's had 4,800, and a cold `list_briefs` took 90 s). Every row is kept. None if
-    /// the scope has no summaries.
+    /// of the table's files (ampup's had 4,800, and a cold `list_briefs` took 90 s). The older runs no reader
+    /// can be served go on the way ([`Store::aggregates_keep`]). None if the scope has no summaries.
     pub async fn compact_aggregates(
         &self,
         scope: &Scope,
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
-        self.compact_table(&scope.namespace(), AGGREGATES, progress)
+        let mut keep = self.aggregates_keep(scope).await?;
+        self.compact_table_keeping(&scope.namespace(), AGGREGATES, &mut keep, progress)
             .await
+    }
+
+    /// Which rows of a scope's summaries a reader may still be served, as a `keep` for [`Store::rewrite`]. A
+    /// summary run (its rows share a commit) is read only while it is the newest run of its (goal, subject,
+    /// audience) that a reader sees, so a run is kept when it is that for some reader: on any branch now; at any
+    /// of the workspace's snapshots; or on a page a cursor will still fetch, which, as the index keeps its
+    /// versions (`MEMSTORE_INDEX_KEEP_VERSIONS_SECS`), is honoured for `MEMSTORE_AGGREGATES_KEEP_SECS` (an hour):
+    /// every run recorded since, and the newest before. A row of no commit yet (a pass still writing) is kept.
+    /// The rest are older versions no read reaches.
+    async fn aggregates_keep(
+        &self,
+        scope: &Scope,
+    ) -> Result<impl FnMut(&RecordBatch) -> Result<BooleanArray> + Send + use<>> {
+        // A run's (goal, subject, audience).
+        type Run = (String, String, Option<String>);
+        let ns = scope.namespace();
+        let (ledger, rows) = tokio::try_join!(
+            self.rows(SYSTEM_NS, LEDGER),
+            self.side_rows(&ns, AGGREGATES)
+        )?;
+        let ledger = Ledger::from_batches(&ledger.rows, &ns);
+        let mut views: Vec<HashSet<String>> = ledger
+            .branches()
+            .into_iter()
+            .map(|b| ledger.visible(b))
+            .collect();
+        if let Some(ws) = scope.org_name() {
+            for snap in self.snapshots(ws).await? {
+                for heads in snap
+                    .heads
+                    .get(&scope.to_string())
+                    .into_iter()
+                    .flat_map(|b| b.values())
+                {
+                    views.push(ledger.reachable(heads));
+                }
+            }
+        }
+        let secs = std::env::var("MEMSTORE_AGGREGATES_KEEP_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3_600i64);
+        let cutoff = crate::now_micros() - secs * 1_000_000;
+        let committed: HashSet<String> = views.iter().flatten().cloned().collect();
+        let mut kept: HashSet<(String, Run)> = HashSet::new();
+        for view in &views {
+            // Per (goal, subject, audience): the newest run, and the newest before the cutoff.
+            let mut newest: HashMap<Run, (i64, String)> = HashMap::new();
+            let mut before: HashMap<Run, (i64, String)> = HashMap::new();
+            for b in rows.iter() {
+                let (commit, goal, subject) = (
+                    strings(b, "commit_id"),
+                    strings(b, "goal"),
+                    strings(b, "subject"),
+                );
+                let (audience, at) = (
+                    optional_strings(b, "audience"),
+                    timestamps(b, "recorded_at"),
+                );
+                for i in 0..b.num_rows() {
+                    if !view.contains(&commit[i]) {
+                        continue;
+                    }
+                    let run = (goal[i].clone(), subject[i].clone(), audience[i].clone());
+                    let this = (at[i].unwrap_or_default(), commit[i].clone());
+                    let newer = |m: &mut HashMap<Run, (i64, String)>| {
+                        let e = m.entry(run.clone()).or_insert_with(|| this.clone());
+                        if this > *e {
+                            *e = this.clone();
+                        }
+                    };
+                    newer(&mut newest);
+                    if this.0 < cutoff {
+                        newer(&mut before);
+                    }
+                }
+            }
+            for (run, (_, c)) in newest.into_iter().chain(before) {
+                kept.insert((c, run));
+            }
+        }
+        Ok(move |b: &RecordBatch| {
+            let (commit, goal, subject) = (
+                strings(b, "commit_id"),
+                strings(b, "goal"),
+                strings(b, "subject"),
+            );
+            let (audience, at) = (
+                optional_strings(b, "audience"),
+                timestamps(b, "recorded_at"),
+            );
+            Ok((0..b.num_rows())
+                .map(|i| {
+                    at[i].unwrap_or_default() >= cutoff
+                        || !committed.contains(&commit[i])
+                        || kept.contains(&(
+                            commit[i].clone(),
+                            (goal[i].clone(), subject[i].clone(), audience[i].clone()),
+                        ))
+                })
+                .map(Some)
+                .collect())
+        })
     }
 
     /// The system ledger's files as its current snapshot lists them ([`Store::table_status`]). None if there is
@@ -574,13 +680,23 @@ impl Store {
         name: &str,
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
-        let Some(r) = self
-            .rewrite(ns, name, &mut keep_all, true, progress)
-            .await?
-        else {
+        self.compact_table_keeping(ns, name, &mut keep_all, progress)
+            .await
+    }
+
+    /// [`Store::compact_table`], leaving out the rows `keep` drops.
+    async fn compact_table_keeping(
+        &self,
+        ns: &str,
+        name: &str,
+        keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
+        let Some(r) = self.rewrite(ns, name, keep, true, progress).await? else {
             return Ok(None);
         };
         Ok(Some(Compacted {
+            removed: r.removed,
             files_before: r.files_before,
             snapshots_before: r.snapshots_before,
             files_after: r.files_after,
