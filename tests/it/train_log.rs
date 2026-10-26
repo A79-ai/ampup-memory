@@ -569,6 +569,84 @@ async fn an_acl_narrowed_since_closes_the_export() {
     );
 }
 
+/// A server logs only the orgs whose settings say `train_log`, and only the operator says it: an org admin is refused,
+/// and the org beside the one that was turned on has nothing logged.
+#[tokio::test]
+async fn only_an_org_the_operator_turned_on_is_logged() {
+    use memstore::people::directory::{self, Actor, Change, Directory, Settings};
+    if !crate::own_process("train_log::only_an_org_the_operator_turned_on_is_logged") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = model().await;
+    unsafe {
+        std::env::set_var("MEMSTORE_TRAIN_LOG", dir.path().join("log"));
+        std::env::set_var("MEMSTORE_MODEL_CACHE", "off");
+        std::env::set_var("MEMSTORE_EXTRACT", "openai");
+        std::env::set_var("MEMSTORE_EXTRACT_URL", &url);
+        std::env::set_var("MEMSTORE_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("MEMSTORE_EXTRACT_GOAL_BLIND", "1");
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let operator = Actor {
+        user: "ops".into(),
+        superuser: true,
+        ..Actor::default()
+    };
+    for org in ["acme", "other"] {
+        let create = Change::CreateOrg {
+            org: org.into(),
+            admin: Some("alice".into()),
+            auth0_org: None,
+        };
+        directory::apply(&store, &operator, &create).await.unwrap();
+    }
+    let on = Change::SetSettings {
+        org: "acme".into(),
+        team: None,
+        settings: Settings {
+            train_log: Some(true),
+            ..Settings::default()
+        },
+    };
+    // The org's own admin is refused; the operator is not.
+    let admin = Actor {
+        user: "alice".into(),
+        ..Actor::default()
+    };
+    let refused = directory::apply(&store, &admin, &on).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("training log"),
+        "{refused:#}"
+    );
+    assert!(
+        !Directory::load(&store)
+            .await
+            .unwrap()
+            .trains(&Scope::parse("org:acme").unwrap())
+    );
+    directory::apply(&store, &operator, &on).await.unwrap();
+    train_log::follow(Directory::load(&store).await.unwrap());
+
+    for org in ["acme", "other"] {
+        let scope = Scope::parse(&format!("org:{org}")).unwrap();
+        store.ensure_scope(&scope).await.unwrap();
+        let ep = Episode::new(
+            "doc:a",
+            b"Billing export moved to Postgres after the review.",
+            &["*"],
+        );
+        store.commit(&scope, "alice", &[ep], &[]).await.unwrap();
+        extract::run(&store, &scope, &ex, 100).await.unwrap();
+    }
+    assert_eq!(logged(&Scope::parse("org:acme").unwrap()).await.len(), 1);
+    assert!(
+        logged(&Scope::parse("org:other").unwrap()).await.is_empty(),
+        "no setting, no log"
+    );
+}
+
 /// A call whose markers can't be written isn't logged: a record that could never be found to be forgotten isn't
 /// kept. Extraction goes on as if there were no log.
 #[tokio::test]

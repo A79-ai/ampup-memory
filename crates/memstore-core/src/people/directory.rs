@@ -722,6 +722,11 @@ pub struct Settings {
     /// The model each skill's AIP graph is compiled with, on the compile backend (`MEMSTORE_AIP_MODEL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aip_model: Option<String>,
+    /// Whether the server's training log (`MEMSTORE_TRAIN_LOG`) keeps the scope's model calls whole, prompts and
+    /// replies, to train the org's own models from. The text of the org's memory, so the operator's to set, and off
+    /// unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_log: Option<bool>,
 }
 
 impl Settings {
@@ -732,6 +737,7 @@ impl Settings {
             && self.advice_procedures.is_none()
             && self.advice_evidence.is_none()
             && self.extract.is_none()
+            && self.train_log.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -757,6 +763,9 @@ impl Settings {
         }
         if other.extract.is_some() {
             self.extract = other.extract;
+        }
+        if other.train_log.is_some() {
+            self.train_log = other.train_log;
         }
         for (mine, theirs) in [
             (&mut self.extract_model, other.extract_model),
@@ -1639,6 +1648,12 @@ impl Directory {
             .or_else(|| named(&org.settings))
     }
 
+    /// Whether the training log keeps `scope`'s model calls (`Settings::train_log`): its team's setting, else its
+    /// org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn trains(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.train_log, false)
+    }
+
     /// A setting in `scope`: its team's, else its org's, else `default`, which a scope the directory doesn't hold
     /// also gets.
     fn setting(
@@ -2026,7 +2041,7 @@ impl Change {
             | Change::Invite { .. } => true,
             // An org's models, and nothing else of its settings.
             Change::SetSettings { settings, .. } => {
-                settings.sets_models()
+                (settings.sets_models() || settings.train_log.is_some())
                     && settings.compile.is_none()
                     && settings.advice.is_none()
                     && settings.advice_procedures.is_none()
@@ -2470,7 +2485,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"extract_model\" | \"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -2489,6 +2504,12 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             if settings.sets_models() && !superuser {
                 refuse!(
                     "{me} may not set org {org_name}'s models: they spend the platform's model budget, so only the operator (an admin key or an operator sign-in) may"
+                );
+            }
+            // The log keeps the text of the org's memory whole, to train on: the operator's to turn on.
+            if settings.train_log.is_some() && !superuser {
+                refuse!(
+                    "{me} may not set org {org_name}'s training log: it keeps the org's model calls whole, so only the operator (an admin key or an operator sign-in) may"
                 );
             }
             for m in [

@@ -623,6 +623,23 @@ pub async fn serve_with(
     // The training log, if there is one, is swept of what the memory forgot by paths that don't know of it
     // (`crate::train_data`), every `MEMSTORE_TRAIN_LOG_SWEEP_SECS` (default 3600).
     if crate::extract::train_log::enabled() {
+        // Only the orgs whose settings say `train_log` are logged: the directory is read before the first request
+        // (an unreadable one logs nobody) and again every `MEMSTORE_TRAIN_LOG_FOLLOW_SECS` (default 30), so a
+        // setting reaches every server soon.
+        let store = state.store.read().unwrap().clone();
+        follow_train_log(&store).await;
+        let st = state.clone();
+        let follow = std::env::var("MEMSTORE_TRAIN_LOG_FOLLOW_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::from_secs(30), Duration::from_secs);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(follow).await;
+                let store = st.store.read().unwrap().clone();
+                follow_train_log(&store).await;
+            }
+        });
         let st = state.clone();
         let every = std::env::var("MEMSTORE_TRAIN_LOG_SWEEP_SECS")
             .ok()
@@ -6425,6 +6442,13 @@ async fn directory_change(
     };
     if !dry_run {
         *state.providers.lock().unwrap() = None;
+        if matches!(
+            change,
+            Change::SetSettings { .. } | Change::DeleteOrg { .. }
+        ) && crate::extract::train_log::enabled()
+        {
+            follow_train_log(&store).await;
+        }
         // Someone removed from the org (or a team) holds nothing here from their next request: membership
         // is read from the directory on every request anyway; this also drops what a gateway told this
         // server about them (their cached principal), so it is asked again.
@@ -6472,6 +6496,20 @@ async fn sweep_train_log(store: &Store, org: Option<&str>) {
         Ok(done) if done.purged > 0 => eprintln!("training log: purged {} calls", done.purged),
         Ok(_) => {}
         Err(e) => eprintln!("training log: sweep failed: {e:#}"),
+    }
+}
+
+/// Has the training log keep the calls of the orgs whose settings say so (`Settings::train_log`), as the directory
+/// stands now. A directory that can't be read leaves what was followed: before the first read, nobody's.
+async fn follow_train_log(store: &Store) {
+    match crate::people::directory::Directory::load(store).await {
+        Ok(dir) => crate::extract::train_log::follow(dir),
+        Err(e) => {
+            eprintln!(
+                "training log: can't read the directory ({e:#}); logging what it said before"
+            );
+            crate::extract::train_log::follow_none();
+        }
     }
 }
 

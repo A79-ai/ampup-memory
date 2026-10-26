@@ -107,6 +107,33 @@ pub fn enabled() -> bool {
     SINK.is_some()
 }
 
+/// The directory a server logs by: an org's calls are kept only where its settings say `train_log`
+/// (`Directory::trains`). Unset (`memstore train-log`, tests, a store with no server), every org's are.
+static FOLLOW: std::sync::RwLock<Option<Arc<crate::people::directory::Directory>>> =
+    std::sync::RwLock::new(None);
+
+/// Log by `dir` from now on: what it says of each org, and for an org it doesn't hold, nothing.
+pub fn follow(dir: crate::people::directory::Directory) {
+    *FOLLOW.write().unwrap() = Some(Arc::new(dir));
+}
+
+/// A directory that can't be read: what was followed stays, and before any, nobody's calls are kept.
+pub fn follow_none() {
+    let mut f = FOLLOW.write().unwrap();
+    if f.is_none() {
+        *f = Some(Arc::new(crate::people::directory::Directory::empty()));
+    }
+}
+
+/// Whether `scope`'s calls are kept: its org turned the log on, or no server is following a directory.
+fn keeps(scope: &Scope) -> bool {
+    FOLLOW
+        .read()
+        .unwrap()
+        .as_ref()
+        .is_none_or(|dir| dir.trains(scope))
+}
+
 tokio::task_local! {
     /// What the model calls made inside it are for.
     static CTX: Ctx;
@@ -151,7 +178,7 @@ impl Ctx {
         Ctx(Arc::new(Inner {
             role,
             scope: scope.to_string(),
-            org: org_of(scope),
+            org: org_of(scope).filter(|_| keeps(scope)),
             refs,
             calls: Mutex::new(vec![]),
             also: Mutex::new(vec![]),

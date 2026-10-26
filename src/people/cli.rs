@@ -240,6 +240,10 @@ pub enum OrgCmd {
         /// The model each skill's AIP graph is compiled with (e.g. anthropic/claude-haiku-5.5)
         #[arg(long)]
         aip_model: Option<String>,
+        /// Keep the scope's model calls whole in the server's training log (MEMSTORE_TRAIN_LOG), to train the org's
+        /// own models from (the operator only; default false)
+        #[arg(long)]
+        train_log: Option<bool>,
     },
     /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
     /// tenant counts in the org only from that Organization (for an AmpUp org, its webapp org id)
@@ -968,6 +972,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             extract_model,
             compile_model,
             aip_model,
+            train_log,
         }) => {
             let settings = directory::Settings {
                 compile: *compile,
@@ -981,6 +986,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 extract_model: extract_model.clone(),
                 compile_model: compile_model.clone(),
                 aip_model: aip_model.clone(),
+                train_log: *train_log,
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;
