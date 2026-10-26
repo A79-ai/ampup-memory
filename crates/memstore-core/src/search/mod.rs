@@ -2606,6 +2606,45 @@ pub async fn search_with(
     }
 }
 
+/// A fact search taking this many ms logs its phases, as a passage search does (`MEMSTORE_RANK_SLOW_MS`).
+const SLOW_FACT_MS: f32 = 1_000.0;
+
+/// A fact search's phases, logged when it ends slow however it ends: each phase's end in ms since the start, and
+/// each ranked list's own time (the vector list reads its index's partitions, from object storage when cold).
+struct SlowLog {
+    scope: String,
+    t0: std::time::Instant,
+    took: Vec<(&'static str, f64)>,
+    lists: std::sync::Mutex<Vec<String>>,
+}
+
+impl SlowLog {
+    fn mark(&mut self, what: &'static str) {
+        self.took
+            .push((what, self.t0.elapsed().as_secs_f64() * 1000.0));
+    }
+}
+
+impl Drop for SlowLog {
+    fn drop(&mut self) {
+        if (self.t0.elapsed().as_millis() as f32) < knob("SLOW_MS", SLOW_FACT_MS) {
+            return;
+        }
+        let phases: Vec<String> = self
+            .took
+            .iter()
+            .map(|(w, ms)| format!("{w} {ms:.0}"))
+            .collect();
+        eprintln!(
+            "slow fact search in {}: {} ms (ms since start: {}; lists: {})",
+            self.scope,
+            self.t0.elapsed().as_millis(),
+            phases.join(", "),
+            self.lists.lock().map(|l| l.join(", ")).unwrap_or_default(),
+        );
+    }
+}
+
 /// The hits a pool of `pool` index rows per ranked list finds, best first, folded, at most `k`; and whether a
 /// ranked list was cut at `pool` rows (a deeper pool may find more). The first `n` hits are the same at every
 /// `k` ≥ `n`.
@@ -2628,6 +2667,12 @@ async fn ranked(
     if query.trim().is_empty() {
         return Ok((vec![], false));
     }
+    let mut slow = SlowLog {
+        scope: scope.to_string(),
+        t0: std::time::Instant::now(),
+        took: vec![],
+        lists: Default::default(),
+    };
     // The time the query names, its relative words ("last year") read as of the day it was asked, else the
     // search's date (`as_of`), else today. `MEMSTORE_RANK_TIME=0` ignores it.
     let today = asked_on
@@ -2662,6 +2707,7 @@ async fn ranked(
     let q_stems: HashSet<String> = stems(&ordered.join(" "));
     let keyword = keyword_queries(&ordered)?;
     let q_vec = Float32Array::from(embed_text(query).await?);
+    slow.mark("embed");
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
     let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
     // A fact the principal may see, found by a keyword ranking (with its score there, and which one) or by
@@ -2716,10 +2762,12 @@ async fn ranked(
     };
 
     let index = index_for(store, scope, pin).await?;
+    slow.mark("index");
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let current = index.trusted(current);
+    slow.mark("files");
     // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
     // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
     // be, so that part is skipped.
@@ -2857,21 +2905,36 @@ async fn ranked(
                 }
             }
             let q_vec = &q_vec;
+            let log = &slow.lists;
             queries.push(async move {
+                let t = std::time::Instant::now();
                 // A part with no vector index is searched by its embeddings held in memory.
                 let flat = match signal {
                     None => rows::nearest_flat(ds, "vec", q_vec, fetch, filter.as_deref()).await?,
                     Some(_) => None,
                 };
+                let how = match (signal, flat.is_some()) {
+                    (Some(s), _) => format!("keyword {s}"),
+                    (None, true) => "flat".to_string(),
+                    (None, false) => "vector".to_string(),
+                };
                 let ids = match flat {
                     Some(ids) => ids,
                     None => rows::ids(scan).await?,
                 };
+                if let Ok(mut l) = log.lock() {
+                    l.push(format!(
+                        "part {part} {how} {} ms {} rows",
+                        t.elapsed().as_millis(),
+                        ids.len()
+                    ));
+                }
                 anyhow::Ok((part, signal, ids))
             });
         }
     }
     let lists = futures::future::try_join_all(queries).await?;
+    slow.mark("lists");
     let fetched = futures::future::try_join_all(parts.iter().enumerate().map(|(part, (ds, _))| {
         let ids: Vec<u64> = lists
             .iter()
@@ -2881,6 +2944,7 @@ async fn ranked(
         fact_rows(ds, ids)
     }))
     .await?;
+    slow.mark("rows");
     for (part, signal, ids) in &lists {
         saturated |= ids.len() >= fetch;
         let rows = &fetched[*part];
@@ -2920,6 +2984,7 @@ async fn ranked(
             take(rows, Some(0));
         }
     }
+    slow.mark("rescored");
 
     // The unindexed tail: newer, rewritten or newly-deleted-from data files, scanned directly.
     // Its facts are embedded here too, unless there are more than TAIL_EMBED_MAX of them (after a
@@ -2948,7 +3013,9 @@ async fn ranked(
         });
         consider(fact, &commit, Some((0, 0.0)), d, true);
     }
+    slow.mark("tail");
     settle(&mut newest, &mut looked_up).await?;
+    slow.mark("settled");
 
     // Keyword ranking is by BM25 (IDF-weighted: a rare word counts for more than a common one).
     // Rows from the unindexed tail have no BM25 yet; they get the share of the query's
@@ -3116,6 +3183,7 @@ async fn ranked(
                 .push(vis.annotate(f, who));
         }
     }
+    slow.mark("grouped");
     let rank_of: HashMap<String, usize> = kept
         .iter()
         .enumerate()
