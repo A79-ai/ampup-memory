@@ -1341,10 +1341,14 @@ async fn listen(
                         }
                         None => Err(req),
                     };
-                    let r = match req {
-                        Ok(r) => Ok(r),
-                        Err(req) => handle(state.clone(), req, internal).await,
-                    };
+                    // Boxed: the request's future is large, and held in the timer's it would be on the stack.
+                    let (r, phases) = crate::phases::timed(Box::pin(async {
+                        match req {
+                            Ok(r) => Ok(r),
+                            Err(req) => handle(state.clone(), req, internal).await,
+                        }
+                    }))
+                    .await;
                     let took = started.elapsed();
                     state
                         .metrics
@@ -1359,7 +1363,7 @@ async fn listen(
                             .inc();
                         if took >= slow {
                             eprintln!(
-                                "slow request: {route} {} in {} ms",
+                                "slow request: {route} {} in {} ms (ms since start: {phases})",
                                 r.status().as_u16(),
                                 took.as_millis()
                             );
@@ -4072,6 +4076,7 @@ async fn handle(
         Some(a) => (Some(a.who), a.via, a.admin),
         None => (None, SignIn::default(), false),
     };
+    crate::phases::mark("signed in");
     // Each key and each person has a bucket, keyed by what authenticated them (a key's hash, the
     // verified identity), never by anything the request merely says.
     if let Some(w) = &who
@@ -4180,6 +4185,7 @@ async fn handle(
             select_scope(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await
         }
     };
+    crate::phases::mark("scope");
     // The directory resolved the scope from the caller's membership, so they read what is shared with their
     // whole org (`group:<org>.all`, `auth::acl::org_wide`): a person, an org's key and anyone the org admits by
     // domain or provider group alike. The scope still bounds what they read, and a key's role what it may do.
@@ -7592,6 +7598,7 @@ async fn mcp(
                 return ok(text(why, true));
             }
             let started = Instant::now();
+            crate::phases::mark("tool");
             let result = match name {
                 "search_memory" => {
                     let json_format = match args["format"].as_str() {
@@ -7953,6 +7960,7 @@ async fn mcp(
                 _ => return err(-32602, "unknown tool"),
             };
             // Every tool is one route (`/mcp`): which one was slow is only here.
+            crate::phases::mark("tool done");
             let took = started.elapsed();
             if took >= slow_after() {
                 eprintln!("slow mcp tool: {name} in {} ms", took.as_millis());
@@ -8822,6 +8830,7 @@ async fn start_session(
     }
     let acl = own_acl(state, who, via, "session")?;
     let l = crate::sessions::start(store, session.scope(), who, &acl, args).await?;
+    crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
     let found = if context.is_empty() {
         None
@@ -8844,10 +8853,12 @@ async fn start_session(
             found => found?,
         }
     };
+    crate::phases::mark("advice found");
     let signed = provenance(who, "");
     let served =
         crate::sessions::advise(store, session.scope(), who, &signed, l.clone(), found, None)
             .await?;
+    crate::phases::mark("advice recorded");
     Ok((l, served))
 }
 

@@ -34,6 +34,7 @@ pub mod hook;
 pub mod hook_install;
 pub mod keep;
 pub mod people;
+pub mod phases;
 pub mod provision;
 pub mod qa_log;
 pub mod report;

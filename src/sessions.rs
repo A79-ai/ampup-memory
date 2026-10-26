@@ -137,12 +137,14 @@ pub async fn start(
     crate::qa_log::daily_cap(store, scope, who)
         .await
         .map_err(relay)?;
+    crate::phases::mark("daily cap");
     let since = now_micros() - 86_400_000_000;
     let today = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
         .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
         .count();
+    crate::phases::mark("sessions today");
     if today >= max_per_day() {
         return Err(refuse(format!(
             "{} has started {today} sessions in {scope} today, the most a day",
