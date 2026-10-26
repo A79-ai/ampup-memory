@@ -84,7 +84,8 @@ pub type Progress<'a> = &'a (dyn Fn(&str) + Send + Sync);
 /// A [`Progress`] that drops every step.
 pub fn quiet(_: &str) {}
 
-/// The system ledger as its current snapshot lists it ([`Store::ledger_status`]): counts only.
+/// A table (the system ledger, a scope's summaries) as its current snapshot lists it
+/// ([`Store::ledger_status`], [`Store::aggregates_status`]): counts only.
 #[derive(Clone, Debug, Default)]
 pub struct LedgerStatus {
     /// Live data files: what a cold read reads, one per ledger commit since the last compaction.
@@ -403,12 +404,40 @@ impl Store {
         self.compact_table(SYSTEM_NS, LEDGER, progress).await
     }
 
-    /// The system ledger's files as its current snapshot lists them, from its metadata and manifest list alone
-    /// (no data file is read): what a compaction would merge ([`Store::compact_ledger`]), and whether a rewrite
-    /// of it was interrupted. None if there is no ledger.
+    /// Compact a scope's summaries ([`Store::compact_table`]), as [`Store::compact_ledger`] does the ledger: a
+    /// summariser pass commits its runs to `aggregates` as it goes, and every read of a brief plans and loads all
+    /// of the table's files (ampup's had 4,800, and a cold `list_briefs` took 90 s). Every row is kept. None if
+    /// the scope has no summaries.
+    pub async fn compact_aggregates(
+        &self,
+        scope: &Scope,
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
+        self.compact_table(&scope.namespace(), AGGREGATES, progress)
+            .await
+    }
+
+    /// The system ledger's files as its current snapshot lists them ([`Store::table_status`]). None if there is
+    /// no ledger.
     pub async fn ledger_status(&self) -> Result<Option<LedgerStatus>> {
-        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), LEDGER.into());
-        if !self.catalog().table_exists(&ident).await? {
+        self.table_status(SYSTEM_NS, LEDGER).await
+    }
+
+    /// A scope's summaries' files as their current snapshot lists them ([`Store::table_status`]). None if the
+    /// scope has no summaries.
+    pub async fn aggregates_status(&self, scope: &Scope) -> Result<Option<LedgerStatus>> {
+        self.table_status(&scope.namespace(), AGGREGATES).await
+    }
+
+    /// `ns.name`'s files as its current snapshot lists them, from its metadata and manifest list alone (no data
+    /// file is read): what a compaction would merge, and whether a rewrite of it was interrupted. None if there
+    /// is no such table.
+    async fn table_status(&self, ns: &str, name: &str) -> Result<Option<LedgerStatus>> {
+        let nsi = NamespaceIdent::new(ns.into());
+        let ident = TableIdent::new(nsi.clone(), name.into());
+        if !self.catalog().namespace_exists(&nsi).await?
+            || !self.catalog().table_exists(&ident).await?
+        {
             return Ok(None);
         }
         let table = self.load_fresh(&ident).await?;
@@ -452,7 +481,7 @@ impl Store {
         };
         let list = crate::manifest_list(&table, current)
             .await?
-            .context("the ledger is encrypted")?;
+            .with_context(|| format!("{ident} is encrypted"))?;
         for m in list.entries() {
             status.manifests += 1;
             if m.content == iceberg::spec::ManifestContentType::Data {

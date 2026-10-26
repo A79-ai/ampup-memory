@@ -188,6 +188,9 @@ enum Cmd {
         /// Report the ledger's files now and what a compaction would leave, writing nothing
         #[arg(long)]
         dry_run: bool,
+        /// Compact this scope's summaries (its `aggregates` table: a commit per summariser pass) instead
+        #[arg(long, value_name = "SCOPE")]
+        aggregates: Option<String>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -1166,11 +1169,26 @@ fn extract_price() -> Result<Option<(f64, f64)>> {
 
 /// `memstore compact-ledger`: each step on stderr as it goes; the rows and their checksum before and after, and the
 /// summary `serve`'s timer logs (counts only), on stdout. `--dry-run`: the ledger's files now and what a compaction
-/// would leave, nothing written.
-async fn compact_ledger(store: &Store, dry_run: bool) -> Result<()> {
+/// would leave, nothing written. `--aggregates <scope>`: the same for that scope's summaries.
+async fn compact_ledger(store: &Store, dry_run: bool, aggregates: Option<&str>) -> Result<()> {
     let started = std::time::Instant::now();
-    let Some(before) = store.ledger_status().await? else {
-        println!("no ledger to compact");
+    let scope = aggregates.map(Scope::parse).transpose()?;
+    let (table, nothing) = match &scope {
+        Some(s) => (
+            format!("{}.{}", s.namespace(), memstore::AGGREGATES),
+            format!("no summaries in {s} to compact"),
+        ),
+        None => (
+            "memory_system.ledger".to_string(),
+            "no ledger to compact".to_string(),
+        ),
+    };
+    let status = async || match &scope {
+        Some(s) => store.aggregates_status(s).await,
+        None => store.ledger_status().await,
+    };
+    let Some(before) = status().await? else {
+        println!("{nothing}");
         return Ok(());
     };
     let interrupted = if before.unswept {
@@ -1212,15 +1230,17 @@ async fn compact_ledger(store: &Store, dry_run: bool) -> Result<()> {
     if interrupted != "none" {
         eprintln!("interrupted run: {interrupted}");
     }
-    let Some(c) = store
-        .compact_ledger(&|step: &str| eprintln!("{step}"))
-        .await?
-    else {
-        println!("no ledger to compact");
+    let progress = |step: &str| eprintln!("{step}");
+    let compacted = match &scope {
+        Some(s) => store.compact_aggregates(s, &progress).await?,
+        None => store.compact_ledger(&progress).await?,
+    };
+    let Some(c) = compacted else {
+        println!("{nothing}");
         return Ok(());
     };
     let took = started.elapsed();
-    let after = store.ledger_status().await?.unwrap_or_default();
+    let after = status().await?.unwrap_or_default();
     println!(
         "before: {} in {} data files, {} snapshots",
         c.before, c.files_before, c.snapshots_before
@@ -1244,10 +1264,7 @@ async fn compact_ledger(store: &Store, dry_run: bool) -> Result<()> {
             "restarts": c.restarts,
         })
     );
-    println!(
-        "compacted memory_system.ledger in {:.1}s",
-        took.as_secs_f64()
-    );
+    println!("compacted {table} in {:.1}s", took.as_secs_f64());
     Ok(())
 }
 
@@ -1892,10 +1909,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::CompactLedger {
             dry_run,
+            aggregates,
             local: Some(dir),
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return compact_ledger(&store, *dry_run).await;
+            return compact_ledger(&store, *dry_run, aggregates.as_deref()).await;
         }
         Cmd::MergeSubjects {
             scope,
@@ -1996,7 +2014,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             gap_ms,
         } => bench(&store, &Scope::parse(&scope)?, reads, gap_ms).await?,
         Cmd::Maintain { scope, keep, .. } => maintain(&store, &scope, keep).await?,
-        Cmd::CompactLedger { dry_run, .. } => compact_ledger(&store, dry_run).await?,
+        Cmd::CompactLedger {
+            dry_run,
+            aggregates,
+            ..
+        } => compact_ledger(&store, dry_run, aggregates.as_deref()).await?,
         Cmd::Schema(SchemaCmd::Get { scope, branch, .. }) => {
             schema_get(&store, &scope, &branch).await?
         }
