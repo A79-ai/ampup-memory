@@ -364,15 +364,20 @@ fn a_prompt_hands_on_the_open_session_at_once() {
         input(sid, cwd, json!({"prompt": "deploy the api"})),
     );
     assert!(said.contains("memstore session: s-1"), "{said}");
+    // The prompt's copy asks for advice and posts it, with the session's line, to the inbox: the next prompt hands
+    // that on. Waited for, so the next prompt always finds it and never races it.
+    until("the advice reaching the inbox", || inbox_has_mail(cwd, sid));
     let (said, _) = hook(
         port,
         cwd,
         "prompt",
         input(sid, cwd, json!({"prompt": "and the worker"})),
     );
-    assert!(
-        !said.contains("memstore session: s-1 (pass"),
-        "the line handed on twice: {said}"
+    // The line comes once, with the advice; the line the first prompt handed on from the marker is not handed again.
+    assert_eq!(
+        said.matches("memstore session: s-1 (pass").count(),
+        1,
+        "the line handed on twice, or not with the advice: {said}"
     );
 }
 
