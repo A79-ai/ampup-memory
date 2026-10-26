@@ -557,7 +557,13 @@ async fn locate(store: &Store) -> Result<Located> {
         .split_once("://")
         .map_or("file", |(scheme, _)| scheme)
         .to_ascii_lowercase();
-    let at = |location: &str| format!("{}/_writer", location.trim_end_matches('/'));
+    let at = |location: &str| {
+        format!(
+            "{}/{}",
+            location.trim_end_matches('/'),
+            super::cell::lease_dir()
+        )
+    };
     let place = |dir: String, op| Place {
         dir,
         op,

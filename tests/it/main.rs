@@ -8,6 +8,7 @@
 mod access_flow;
 mod advice_files;
 mod cache_budget;
+mod cells;
 mod index_known_cap;
 mod isolation;
 mod local_serve;

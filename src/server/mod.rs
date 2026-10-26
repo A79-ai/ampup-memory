@@ -25,6 +25,7 @@ use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, se
 use crate::{audit, auth, metrics};
 
 mod cards;
+pub mod cell;
 pub mod compaction;
 mod episode_page;
 pub mod ratelimit;
@@ -385,6 +386,7 @@ pub async fn serve_with(
     groups: Vec<String>,
     options: Options,
 ) -> Result<()> {
+    cell::check();
     let catalog = options.catalog;
     let public = options.listener;
     let secret_key = match options.secret_key {
@@ -1328,7 +1330,21 @@ async fn listen(
                     // Counted and timed by route template and status: never the caller's own path.
                     let route = audit::route(req.uri().path());
                     let started = Instant::now();
-                    let r = handle(state.clone(), req, internal).await;
+                    // A request for another cell's org, answered by that cell.
+                    let to = (!internal)
+                        .then(|| selection(&req).0)
+                        .flatten()
+                        .and_then(|org| cell::forward_to(&org));
+                    let req = match to {
+                        Some(url) => {
+                            cell::forward(url, req, MAX_RUNS_BODY.max(MAX_INGEST_BODY)).await
+                        }
+                        None => Err(req),
+                    };
+                    let r = match req {
+                        Ok(r) => Ok(r),
+                        Err(req) => handle(state.clone(), req, internal).await,
+                    };
                     let took = started.elapsed();
                     state
                         .metrics
@@ -2962,9 +2978,11 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     let _ = needed.send(());
     let store = st.store.read().unwrap().clone();
     let t = Instant::now();
-    match search::warm(&store, &st.scope).await {
-        Ok(()) => eprintln!("warmed {} in {} ms", st.scope, t.elapsed().as_millis()),
-        Err(e) => eprintln!("warming {} failed (reads load it): {e:#}", st.scope),
+    if cell::mine(&st.scope) {
+        match search::warm(&store, &st.scope).await {
+            Ok(()) => eprintln!("warmed {} in {} ms", st.scope, t.elapsed().as_millis()),
+            Err(e) => eprintln!("warming {} failed (reads load it): {e:#}", st.scope),
+        }
     }
     if st.fixed() && !st.workspaces {
         return;
@@ -2989,7 +3007,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
         scopes.extend(Scope::org(name));
         scopes.extend(org.teams.keys().filter_map(|t| Scope::team(name, t).ok()));
     }
-    scopes.retain(|s| *s != st.scope);
+    scopes.retain(|s| *s != st.scope && cell::mine(s));
     use futures::StreamExt;
     let store = &store;
     let since = chrono::Utc::now().timestamp_millis() - warm_days() * 86_400_000;
@@ -3075,6 +3093,10 @@ impl ScopeWalk {
                         }
                         for scope in own {
                             live.insert(scope.clone());
+                            // Another cell's: never even looked at here.
+                            if !cell::mine(&scope) {
+                                continue;
+                            }
                             if self.ready.contains(&scope) || scopes.contains(&scope) {
                                 scopes.insert(scope);
                                 continue;
@@ -3110,7 +3132,8 @@ impl ScopeWalk {
                 }
             }
         }
-        let mut scopes: Vec<Scope> = scopes.into_iter().collect();
+        // Another cell's orgs are that cell's servers' to work on.
+        let mut scopes: Vec<Scope> = scopes.into_iter().filter(cell::mine).collect();
         if !scopes.is_empty() {
             let n = self.round % scopes.len();
             scopes.rotate_left(n);
@@ -3425,6 +3448,7 @@ async fn refresh(state: &State) -> Result<()> {
         let mut scopes = vec![state.scope.clone()];
         scopes.extend(state.served.lock().unwrap().iter().cloned());
         scopes.dedup();
+        scopes.retain(cell::mine);
         let (index_ok, metrics) = (state.index_ok.clone(), state.metrics.clone());
         let store = state.writing_store();
         let lease = state.writer.clone();
@@ -6012,6 +6036,13 @@ async fn directory_change(
         };
         // Learning writes advice, which only the writer lease's holder does: two servers learning at once would
         // each pay for it and commit it twice.
+        // The org's cell's lease: selecting the org (`?org=`) sends this to that cell.
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to learn its advice"
+            ))
+            .into());
+        }
         if !state.writer.holds() {
             return Err(Refused(
                 "this server isn't the one doing the background writing on this catalog (another holds the writer lease, or it is starting or stopping): try again"

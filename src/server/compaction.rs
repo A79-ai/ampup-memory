@@ -159,7 +159,7 @@ pub(super) async fn round(st: &Arc<State>, c: &Config) {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let plan = plan(c, &status, now_ms);
     crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.set(i64::from(plan == Plan::TooBig));
-    if !c.on || plan == Plan::Nothing || !st.writer.holds() {
+    if !c.on || plan == Plan::Nothing || !st.writer.holds() || !super::cell::is_default() {
         return;
     }
     if plan == Plan::TooBig {
