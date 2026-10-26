@@ -30,6 +30,7 @@ pub mod compaction;
 mod episode_page;
 pub mod ratelimit;
 mod reports;
+mod routing;
 pub mod writer;
 
 /// Rebuild the catalog this often (`MEMSTORE_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
@@ -4959,7 +4960,7 @@ async fn handle(
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let done = match path.as_str() {
             "/sessions/end" => end_session(&state, &store, &scope, &who, &via, &args).await,
-            _ => start_session(&state, &session, &store, &who, &via, &args)
+            _ => start_session(&state, &session, &store, &who, &via, &args, false)
                 .await
                 .map(|(l, served)| {
                     let mut v = served_json(&served);
@@ -5151,6 +5152,7 @@ async fn handle(
                     &question,
                     conversation,
                     (format, max_chars, procedures),
+                    false,
                 )
                 .await
                 {
@@ -8161,7 +8163,7 @@ async fn mcp(
                 "start_session" if writes == Writes::Scope => {
                     // What the user and their team asked to be remembered is handed back with it.
                     let (started, remembered) = tokio::join!(
-                        Box::pin(start_session(state, session, &store, who, via, args)),
+                        Box::pin(start_session(state, session, &store, who, via, args, args["max_chars"].is_null())),
                         Box::pin(crate::keep::for_session(session, &store, who, state.fixed())),
                     );
                     let remembered = remembered.unwrap_or_else(|e| {
@@ -9100,7 +9102,11 @@ async fn start_session(
     who: &Principal,
     via: &SignIn,
     args: &Value,
-) -> Result<(crate::qa_log::Logged, crate::sessions::Served)> {
+    agent: bool,
+) -> Result<(
+    crate::qa_log::Logged,
+    std::sync::Arc<crate::sessions::Served>,
+)> {
     // A session's steps are writes (a log row, the conversation's episode): never a reader key's.
     if !via.may_write() {
         return Err(
@@ -9112,6 +9118,38 @@ async fn start_session(
     let l = crate::sessions::start(store, session.scope(), who, &acl, args, None).await?;
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
+    // An `agent`'s own call gets its session at once: the advice is routed on its own, and the session's next
+    // get_advice hands it on. A hook (which waits in a copy no one waits on) and a program over REST wait for it.
+    if !context.is_empty() && agent {
+        let (session, store, who) = (session.clone(), store.clone(), who.clone());
+        let context = context.to_string();
+        let procedures = advice_procedures(args).unwrap_or_default();
+        let (opening, key) = (
+            l.clone(),
+            (session.scope().namespace(), l.answer_id.clone()),
+        );
+        let job = async move {
+            let arm = opening.session.as_ref().map(|s| s.arm.clone());
+            let asked = (crate::advice::Format::from_env(), None, procedures);
+            let routed = Box::pin(advice(
+                &session,
+                &store,
+                &who,
+                &context,
+                asked,
+                arm.as_deref(),
+                true,
+            ));
+            let found = routed.await.unwrap_or_else(|e| {
+                eprintln!("advice: a session's opening routed nothing: {e:#}");
+                None
+            });
+            crate::sessions::opened(&store, session.scope(), opening, found).await
+        };
+        let served = routing::within(key, job).await?;
+        crate::phases::mark("advice found");
+        return Ok((l, served));
+    }
     let found = if context.is_empty() {
         None
     } else {
@@ -9140,10 +9178,11 @@ async fn start_session(
     crate::phases::mark("advice found");
     let served = crate::sessions::opened(store, session.scope(), l.clone(), found).await?;
     crate::phases::mark("advice recorded");
-    Ok((l, served))
+    Ok((l, std::sync::Arc::new(served)))
 }
 
 /// An advice step of session `id`: the note `question` routes to, recorded in it.
+#[allow(clippy::too_many_arguments)]
 async fn session_advice(
     session: &Session,
     store: &Store,
@@ -9152,17 +9191,60 @@ async fn session_advice(
     question: &str,
     conversation: Option<&str>,
     asked: Asked,
-) -> Result<crate::sessions::Served> {
+    agent: bool,
+) -> Result<std::sync::Arc<crate::sessions::Served>> {
+    use crate::sessions::Served;
     if !via.may_write() {
         return Err(
             crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
         );
     }
     let l = crate::sessions::find(store, session.scope(), who, id).await?;
-    let arm = l.session.as_ref().map(|s| s.arm.as_str());
-    let found = advice(session, store, who, question, asked, arm, true).await?;
     let signed = provenance(who, "");
-    crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation).await
+    if !agent {
+        let arm = l.session.as_ref().map(|s| s.arm.as_str());
+        let found = advice(session, store, who, question, asked, arm, true).await?;
+        let served =
+            crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation)
+                .await?;
+        return Ok(std::sync::Arc::new(served));
+    }
+    // An agent's own call never waits on routing (`routing`). What the session's last step routed after its caller
+    // went on is handed on first, whatever this question; one that served nothing gives way to this question.
+    let key = (session.scope().namespace(), l.answer_id.clone());
+    if let Some(taken) = routing::take(&key).await {
+        let taken = taken?;
+        if !matches!(*taken, Served::None | Served::Withheld) {
+            return Ok(taken);
+        }
+    }
+    let (session, store, who) = (session.clone(), store.clone(), who.clone());
+    let (question, conversation) = (question.to_string(), conversation.map(String::from));
+    let job = async move {
+        let arm = l.session.as_ref().map(|s| s.arm.clone());
+        let routed = Box::pin(advice(
+            &session,
+            &store,
+            &who,
+            &question,
+            asked,
+            arm.as_deref(),
+            true,
+        ));
+        let found = routed.await?;
+        let scope = session.scope();
+        crate::sessions::advise(
+            &store,
+            scope,
+            &who,
+            &signed,
+            l,
+            found,
+            conversation.as_deref(),
+        )
+        .await
+    };
+    routing::within(key, job).await
 }
 
 /// A later moment of session `id` (`crate::sessions::revisit`): the note served earlier, cut to the moment, with no
@@ -9288,6 +9370,7 @@ async fn get_advice_tool(
                     args["max_chars"].as_u64().map(|n| n.max(500) as usize),
                     procedures.unwrap_or_default(),
                 ),
+                args["max_chars"].is_null(),
             )
             .await
             .map(|served| served_text(&served))
@@ -9302,17 +9385,25 @@ async fn get_advice_tool(
         if let Ok(Some(p)) = procedures {
             opening["procedures"] = json!(p);
         }
-        start_session(state, session, store, who, via, &opening)
-            .await
-            .map(|(l, served)| {
-                format!(
-                    "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
+        start_session(
+            state,
+            session,
+            store,
+            who,
+            via,
+            &opening,
+            args["max_chars"].is_null(),
+        )
+        .await
+        .map(|(l, served)| {
+            format!(
+                "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
                      and end_session from now on)",
-                    served_text(&served),
-                    l.answer_id
-                )
-            })
-            .map_err(runs_error)
+                served_text(&served),
+                l.answer_id
+            )
+        })
+        .map_err(runs_error)
     } else {
         let asked = (
             crate::advice::Format::from_env(),
@@ -9456,8 +9547,13 @@ fn served_text(served: &crate::sessions::Served) -> String {
             crate::advice::named(skills)
         ),
         Served::Again { .. } | Served::Withheld | Served::None => NO_NEW_ADVICE.into(),
+        Served::Pending => ADVICE_PENDING.into(),
     }
 }
+
+/// An advice step still routing when its caller stopped waiting (`routing`).
+const ADVICE_PENDING: &str = "The advice for this task is still being looked up. Carry on; call get_advice with \
+    this session_id again in a little while (any question) and it hands the advice on.";
 
 /// A session's advice step with nothing new to serve.
 const NO_NEW_ADVICE: &str =
@@ -9482,6 +9578,9 @@ fn served_json(served: &crate::sessions::Served) -> Value {
         } => json!({"situation": situation, "advice": text, "skills": skills}),
         Served::Again { .. } | Served::Withheld | Served::None => {
             json!({"situation": null, "advice": null})
+        }
+        Served::Pending => {
+            json!({"situation": null, "advice": null, "advice_pending": ADVICE_PENDING})
         }
     }
 }

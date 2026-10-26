@@ -587,6 +587,9 @@ pub enum Served {
     Withheld,
     /// No situation fits.
     None,
+    /// Still being routed when its caller stopped waiting (`crate::server::routing`): the session's next advice
+    /// call hands it on.
+    Pending,
 }
 
 /// Records an advice step of open session `l`: the routed note `found` (served, or withheld in the holdout
