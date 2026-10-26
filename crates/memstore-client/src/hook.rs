@@ -21,7 +21,10 @@
 //! - `status`: where the memory is and whether it answers.
 //!
 //! A hook never gets in the session's way: whatever fails is said on stderr and the hook exits 0 with no
-//! output. Where the memory is and who calls it come from the CLI's context and sign-in (`memstore join`),
+//! output. Nor does it wait on the memory: `session-start`, `prompt`, `pre-tool` and `post-tool` answer at once
+//! from what is on the machine and hand their calls to a copy of themselves, whose answer (the recall, the
+//! advice) reaches the agent with the session's next hook. Where the memory is and who calls it come from the
+//! CLI's context and sign-in (`memstore join`),
 //! renewed as needed; `MEMSTORE_URL` and `MEMSTORE_TOKEN` (a bearer token, such as a CI key) override them
 //! (`MEMSTORE_ORG` and `MEMSTORE_TEAM` name the org and team there), and with neither the memory is
 //! `http://127.0.0.1:8080`. `MEMSTORE_SCOPE=mine` keeps sessions in the caller's own memory rather than their
@@ -530,17 +533,43 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     {
         return Ok(());
     }
-    // A session's start waits for recall alone (it goes into the context): opening the session (a write, seconds
-    // on a remote catalog) and the starter import run on in a copy. The first prompt finds the session once it
-    // is open.
-    if event == "session-start"
-        && !detached
-        && let Some(m) = marker("opening", session_of(&input))
-    {
-        let _ = std::fs::write(m, "");
+    // A hook the person waits on (a session's start, a prompt, a tool call) never waits on the memory: it answers at
+    // once with what copies of it fetched since (the inbox), and its own calls run on in a copy, whose answer the
+    // next hook hands on. A slow or down memory costs the person nothing; what a call finds reaches the agent one
+    // hook later.
+    if !detached && matches!(event, "session-start" | "prompt" | "pre-tool" | "post-tool") {
+        // Nobody signed in to a team's server: every call would be refused, so the start says how to sign in.
+        if event == "session-start" {
+            let client = Client::from_env(Duration::from_secs(1));
+            if client.unsigned_remote() {
+                let hint = sign_in_hint(&client);
+                return say(harness, &input, harness.event(true), &[Some(hint)]);
+            }
+        }
+        let session = session_of(&input);
+        // The first prompt finds the session once the copy has opened it.
+        if event == "session-start"
+            && let Some(m) = marker("opening", session)
+        {
+            let _ = std::fs::write(m, "");
+        }
+        if !has_work(event, &input) || detach(&raw, event, harness).is_ok() {
+            // What is on this machine already: a continued session's line and what the memory held about the repo
+            // when last asked (a harness with no later hook gets nothing else), the open session's line and what its
+            // user asked to be remembered, then the inbox, as much as the context takes.
+            let mut parts = vec![];
+            if event == "session-start" {
+                parts.push(continued(&input));
+                parts.push(git_repo(&input).and_then(|r| claim_or_read("recall", &r, false)));
+            }
+            if event == "prompt" {
+                parts.push(opened_line(&input));
+            }
+            let used: usize = parts.iter().flatten().map(|p| p.chars().count()).sum();
+            parts.push(take_inbox(session, CONTEXT_CHARS.saturating_sub(used)));
+            return say(harness, &input, hook_event(harness, event), &parts);
+        }
     }
-    let opened_apart =
-        event == "session-start" && !detached && detach(&raw, event, harness).is_ok();
     // What the person waits on is cut short: a slow memory adds nothing to the context rather than holding it up.
     let timeout = match (ending || event == "end", detached) {
         (_, true) => Duration::from_secs(30),
@@ -588,59 +617,55 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         "stop" => remember_session(&client, &input, EVERY, harness).await,
         // The copy a start hands the session's opening and its starter import to.
-        "session-start" if detached => {
-            prune_markers();
-            let (opened, imported) = tokio::join!(
-                continue_or_open(&client, &input, harness),
-                import_starter(&client, &input)
-            );
-            if let Err(e) = imported {
-                warn(format!("starter memory wasn't imported: {e:#}"));
-            }
-            opened.map(|_| ())
-        }
-        "session-start" if client.unsigned_remote() => {
-            let hint = format!(
-                "memstore (the team memory) is off here: nobody is signed in to {} on this machine. Tell the user \
-                 once, briefly, to run /memstore:login (or {} in a terminal), then carry on with their request.",
-                client.url,
-                crate::client::sign_in_hint()
-            );
-            say(harness, true, &[Some(hint)])
-        }
+        "session-start" if client.unsigned_remote() => say(
+            harness,
+            &input,
+            harness.event(true),
+            &[Some(sign_in_hint(&client))],
+        ),
         "session-start" => {
+            if detached {
+                prune_markers();
+            }
             // What the memory holds about the repo; outside one, a directory's name finds nothing it's about.
             let repo = git_repo(&input);
             let about = format!("about {}", repo.as_deref().unwrap_or_default());
             let (opened, recalled, imported) = tokio::join!(
-                async {
-                    match opened_apart {
-                        // A resumed or compacted conversation's session is known at once; a new one isn't yet.
-                        true => Ok(continued(&input)),
-                        false => continue_or_open(&client, &input, harness).await,
-                    }
-                },
+                continue_or_open(&client, &input, harness),
                 async {
                     match &repo {
                         Some(r) => recall(&client, r, &about).await,
                         None => Ok(None),
                     }
                 },
-                async {
-                    match opened_apart {
-                        true => Ok(()),
-                        false => import_starter(&client, &input).await,
-                    }
-                }
+                import_starter(&client, &input)
             );
             if let Err(e) = imported {
                 warn(format!("starter memory wasn't imported: {e:#}"));
             }
+            // Kept for the repo's next session's start, which hands it on at once. This session's start had the
+            // last one, if there was one: then this one is the next session's alone.
+            let cache = repo.as_deref().and_then(|r| marker("recall", r));
+            let served = cache.as_ref().is_some_and(|c| c.exists());
+            if let (Some(c), Ok(found)) = (&cache, &recalled) {
+                let _ = match found {
+                    Some(text) => write_whole(c, text),
+                    None => std::fs::remove_file(c).map_err(Into::into),
+                };
+            }
+            let recalled = recalled.map(|r| r.filter(|_| !(detached && served)));
             let opened = opened.unwrap_or_else(|e| {
                 warn(format!("no session: {e:#}"));
                 None
             });
-            say(harness, true, &[opened, recalled_or_none(recalled)])
+            // A copy's session line is the first prompt's to hand on ([`advise`]), with the advice.
+            let opened = opened.filter(|_| !detached);
+            say(
+                harness,
+                &input,
+                harness.event(true),
+                &[opened, recalled_or_none(recalled)],
+            )
         }
         "prompt" => {
             let prompt = prompt_of(&input);
@@ -662,25 +687,25 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 warn(format!("no advice: {e:#}"));
                 None
             });
-            say(harness, false, &[advised, recalled_or_none(recalled)])
+            say(
+                harness,
+                &input,
+                harness.event(false),
+                &[advised, recalled_or_none(recalled)],
+            )
         }
         "pre-tool" | "post-tool" => {
-            // Only a session served a note has anything to fire: no call to the memory otherwise.
-            if !was_advised(&input) {
+            if !has_work(event, &input) {
                 return Ok(());
             }
-            let Some(id) = session_id(&input) else {
-                return Ok(());
-            };
-            let Some(tool) = field(&input, &["tool_name", "toolName"]) else {
+            let (Some(id), Some(tool)) = (
+                session_id(&input),
+                field(&input, &["tool_name", "toolName"]),
+            ) else {
                 return Ok(());
             };
             let pre = event == "pre-tool";
             let response = &input["tool_response"];
-            // A healthy result is nothing to advise on: only a result that reads as an error goes to the memory.
-            if !pre && !looks_failed(response) {
-                return Ok(());
-            }
             // Cut and redacted here, before they leave the machine (the server redacts again), as the
             // end hook's trace is.
             let mut ev = json!({"kind": if pre { "pre_tool" } else { "post_tool" }, "tool": tool,
@@ -688,7 +713,6 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             if !pre {
                 ev["result"] = json!(redact(&head_of(response, 2_000)));
             }
-            let client = Client::from_env(Duration::from_secs(5));
             let text = client
                 .tool(
                     "get_advice",
@@ -703,17 +727,18 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             let hook_event = if pre { "PreToolUse" } else { "PostToolUse" };
             let said = format!("{ADVICE_LEAD}: {said}");
-            match (fired["op"].as_str(), pre, harness) {
-                (Some("block"), true, Harness::ClaudeCode) => {
+            // From a copy, the call it was about has gone ahead: a block is handed on as what to bear in mind.
+            match (fired["op"].as_str(), pre, harness, detached) {
+                (Some("block"), true, Harness::ClaudeCode, false) => {
                     println!(
                         "{}",
                         json!({"hookSpecificOutput": {"hookEventName": hook_event,
                                "permissionDecision": "deny", "permissionDecisionReason": said}})
                     );
+                    Ok(())
                 }
-                _ => println!("{}", harness.context(hook_event, &said)),
+                _ => say(harness, &input, hook_event, &[Some(said)]),
             }
-            Ok(())
         }
         other => {
             bail!(
@@ -1201,7 +1226,7 @@ fn marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
 /// Removes per-session markers a week old: those of harness sessions that never reached their end (killed, or a
 /// harness with no end hook), which would otherwise pile up.
 fn prune_markers() {
-    const KINDS: [&str; 9] = [
+    const KINDS: [&str; 14] = [
         "session",
         "advised",
         "asked",
@@ -1211,6 +1236,11 @@ fn prune_markers() {
         "recalled",
         "remembered",
         "handed",
+        "inbox",
+        "inboxtmp",
+        "taken",
+        "lined",
+        "recall",
     ];
     let Some(dir) = marker("prune", "x").and_then(|m| m.parent().map(Path::to_path_buf)) else {
         return;
@@ -1255,16 +1285,138 @@ fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
     })
 }
 
-/// Adds `parts` to the session's context, as the harness takes a hook's output; nothing when all are empty.
-fn say(harness: Harness, start: bool, parts: &[Option<String>]) -> Result<()> {
+/// What a session's start says when nobody is signed in to the team's server ([`Client::unsigned_remote`]).
+fn sign_in_hint(client: &Client) -> String {
+    format!(
+        "memstore (the team memory) is off here: nobody is signed in to {} on this machine. Tell the user \
+         once, briefly, to run /memstore:login (or {} in a terminal), then carry on with their request.",
+        client.url,
+        crate::client::sign_in_hint()
+    )
+}
+
+/// Adds `parts` to the session's context, as the harness takes hook `event`'s output; nothing when all are empty.
+/// A copy's output goes to no one: it goes to the inbox, which the session's next hook hands on.
+fn say(harness: Harness, input: &Value, event: &str, parts: &[Option<String>]) -> Result<()> {
     let parts: Vec<&str> = parts.iter().flatten().map(String::as_str).collect();
-    if !parts.is_empty() {
-        println!(
-            "{}",
-            harness.context(harness.event(start), &parts.join("\n"))
-        );
+    if parts.is_empty() {
+        return Ok(());
     }
+    let text = parts.join("\n");
+    if std::env::var_os(DETACHED).is_some() {
+        return post_inbox(session_of(input), &text);
+    }
+    println!("{}", harness.context(event, &text));
     Ok(())
+}
+
+/// The hook event a hook's output answers to.
+fn hook_event(harness: Harness, event: &str) -> &'static str {
+    match event {
+        "session-start" => harness.event(true),
+        "pre-tool" => "PreToolUse",
+        "post-tool" => "PostToolUse",
+        _ => harness.event(false),
+    }
+}
+
+/// Whether hook `event` has anything to ask the memory: a session's start and a prompt do; a tool call only in a
+/// session served a note (its triggers), before the call or after a result that reads as an error.
+fn has_work(event: &str, input: &Value) -> bool {
+    match event {
+        "prompt" => !prompt_of(input).trim().is_empty(),
+        "pre-tool" | "post-tool" => {
+            was_advised(input)
+                && session_id(input).is_some()
+                && field(input, &["tool_name", "toolName"]).is_some()
+                && (event == "pre-tool" || looks_failed(&input["tool_response"]))
+        }
+        _ => true,
+    }
+}
+
+/// The most a hook adds to the context: Claude Code takes at most 10,000 characters of it.
+const CONTEXT_CHARS: usize = 9_500;
+
+/// Writes `text` to `path` whole: under another name first, so a hook never reads half of it.
+fn write_whole(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_file_name(format!(
+        "inboxtmp-{}.{}",
+        std::process::id(),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+    ));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Marker `kind` of `key`'s text: read, or with `claim` taken out (renamed first, so one hook alone takes it when
+/// several run at once). None when there is none.
+fn claim_or_read(kind: &str, key: &str, claim: bool) -> Option<String> {
+    let m = marker(kind, key)?;
+    if !claim {
+        return std::fs::read_to_string(m).ok().filter(|t| !t.is_empty());
+    }
+    let taken = m.with_file_name(format!("taken-{}", m.file_name()?.to_str()?));
+    std::fs::rename(&m, &taken).ok()?;
+    let text = std::fs::read_to_string(&taken).ok();
+    let _ = std::fs::remove_file(taken);
+    text.filter(|t| !t.is_empty())
+}
+
+/// The open session's line and what its user asked to be remembered ([`open_session`] kept them), at the session's
+/// first prompt that finds it open; none before it is open, and none after.
+fn opened_line(input: &Value) -> Option<String> {
+    let id = session_id(input)?;
+    if !first("lined", session_of(input)) {
+        return None;
+    }
+    let remembered = claim_or_read("handed", session_of(input), true).unwrap_or_default();
+    Some(format!(
+        "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it){remembered}"
+    ))
+}
+
+/// Keeps `text` for the session's next hook to hand on: one file per answer, oldest first by name.
+fn post_inbox(session: &str, text: &str) -> Result<()> {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = format!("{session}.{n:024}.{}", std::process::id());
+    let Some(to) = marker("inbox", &name) else {
+        bail!("no inbox for session {session:?}");
+    };
+    write_whole(&to, text)
+}
+
+/// What the session's inbox holds, oldest first, taken out of it, up to `budget` characters (an answer larger
+/// than the whole context goes alone): the rest waits for the next hook. Each answer is taken by one hook alone
+/// (the harness runs the hooks of parallel tool calls at once).
+fn take_inbox(session: &str, budget: usize) -> Option<String> {
+    let first = marker("inbox", &format!("{session}."))?;
+    let (dir, prefix) = (first.parent()?, first.file_name()?.to_str()?.to_string());
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    names.sort();
+    let (mut texts, mut used) = (vec![], 0);
+    for name in names {
+        let size = std::fs::metadata(dir.join(&name)).map_or(0, |m| m.len() as usize);
+        if used + size > budget && !(texts.is_empty() && budget == CONTEXT_CHARS) {
+            break;
+        }
+        let key = name.strip_prefix("inbox-").unwrap_or(&name);
+        if let Some(t) = claim_or_read("inbox", key, true) {
+            used += t.chars().count();
+            texts.push(t);
+        }
+    }
+    (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
 /// How served advice begins.
@@ -1341,7 +1493,7 @@ async fn open_session(
         && !remembered.is_empty()
         && let Some(r) = marker("handed", session_of(input))
     {
-        let _ = std::fs::write(r, &remembered);
+        let _ = write_whole(&r, &remembered);
     }
     std::fs::write(m, id)?;
     // The agent asks for advice again, when the task changes, in this session (the `memstore-advice` skill).
@@ -1374,12 +1526,18 @@ fn was_advised(input: &Value) -> bool {
     marker("advised", session_of(input)).is_some_and(|m| m.exists())
 }
 
-/// How long a session's first prompt waits for its start to finish opening it: inside the prompt hook's own
-/// timeout (4 s), with time left for the advice.
-const OPENING_WAIT: Duration = Duration::from_millis(2_000);
+/// How long a session's first prompt waits for its start to finish opening it: in a copy no one waits on, as long
+/// as an opening takes on a cold server; in the hook itself (where it can't be handed to a copy), inside the
+/// prompt hook's own timeout (4 s), with time left for the advice.
+fn opening_wait() -> Duration {
+    match std::env::var_os(DETACHED) {
+        Some(_) => Duration::from_secs(20),
+        None => Duration::from_millis(2_000),
+    }
+}
 
 /// The advice for `prompt` in this session's memstore session, as context: asked once, by the first prompt that
-/// finds the session open (one sent while it is still opening is held up to [`OPENING_WAIT`], then goes on
+/// finds the session open (one sent while it is still opening is held up to [`opening_wait`], then goes on
 /// without); none when there is none.
 async fn advise(
     client: &Client,
@@ -1394,7 +1552,7 @@ async fn advise(
         .is_some_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(60)));
     let mut found = session_id(input);
     let waited = std::time::Instant::now();
-    while found.is_none() && opening && waited.elapsed() < OPENING_WAIT {
+    while found.is_none() && opening && waited.elapsed() < opening_wait() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         found = session_id(input);
     }
@@ -1422,13 +1580,7 @@ async fn advise(
     }
     // What the session's opening kept for this prompt to hand on ([`open_session`]), once: a prompt that asks
     // again (below) doesn't hand it on twice.
-    let remembered = marker("handed", session_of(input))
-        .and_then(|m| {
-            let r = std::fs::read_to_string(&m).ok();
-            let _ = std::fs::remove_file(m);
-            r
-        })
-        .unwrap_or_default();
+    let remembered = claim_or_read("handed", session_of(input), true).unwrap_or_default();
     let line = format!(
         "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it){remembered}"
     );
@@ -1587,7 +1739,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     // Gone whether or not the end landed: a session the server refuses to end (ended already) is no longer this
     // harness session's, and a stale marker would hold up the next one's.
     for kind in [
-        "session", "advised", "asked", "from", "kept", "opening", "handed",
+        "session", "advised", "asked", "from", "kept", "opening", "handed", "lined",
     ] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);

@@ -10,6 +10,7 @@ mod advice_files;
 mod agent_cells;
 mod cache_budget;
 mod cells;
+mod hooks_never_block;
 mod index_known_cap;
 mod index_old_versions;
 mod isolation;
