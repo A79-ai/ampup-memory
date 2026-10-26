@@ -1301,7 +1301,8 @@ pub async fn get(
     let decided = match crate::decide::Decider::from_env() {
         Ok(Some(d)) => {
             let texts: Vec<String> = lines.iter().map(|(_, t, _)| t.clone()).collect();
-            match Box::pin(crate::advice_route::decide(&d, question, &texts)).await {
+            let keys: Vec<&str> = lines.iter().map(|(k, _, _)| k.as_str()).collect();
+            match Box::pin(decide_logged(&d, session.scope(), question, &texts, &keys)).await {
                 Ok(pick) => Some(pick),
                 Err(e) => {
                     eprintln!("advice: the decisions model failed, the chat router routes: {e:#}");
@@ -1461,6 +1462,24 @@ pub async fn get(
         skills: served,
         shortlist,
     }))
+}
+
+/// [`crate::advice_route::decide`] as logged work (role `advice_decide`): the request and reply kept whole, and the
+/// line it picked (by `keys`, the lines' keys) as the verdict. A function of its own: `get`'s future is large already.
+async fn decide_logged(
+    d: &crate::decide::Decider,
+    scope: &Scope,
+    question: &str,
+    texts: &[String],
+    keys: &[&str],
+) -> Result<Option<usize>> {
+    let log = train_log::Ctx::new("advice_decide", scope, json!({"lines": texts.len()}));
+    let picked = log
+        .run(crate::advice_route::decide(d, question, texts))
+        .await?;
+    log.verdict(json!({"picked": picked.map(|i| keys[i])}))
+        .await;
+    Ok(picked)
 }
 
 /// Situation `key`'s note as a skill, as `who` sees it: where it came from (`map`) and its version.

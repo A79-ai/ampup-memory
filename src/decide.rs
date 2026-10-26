@@ -127,7 +127,10 @@ impl Decider {
         while questions.peek().is_some() {
             let batch: Vec<(String, Question)> =
                 questions.by_ref().take(QUESTIONS_PER_REQUEST).collect();
-            let v = self.send(&self.request(state, batch)).await?;
+            let body = self.request(state, batch);
+            let started = std::time::Instant::now();
+            let v = self.send(&body).await?;
+            let latency_ms = started.elapsed().as_millis() as u64;
             // OpenRouter answers by name; OpenAI in a list, each naming its question.
             let answers: Vec<(String, &Value)> = match &v["answers"] {
                 Value::Object(m) => m.iter().map(|(k, a)| (k.clone(), a)).collect(),
@@ -137,6 +140,27 @@ impl Decider {
                     .collect(),
                 _ => vec![],
             };
+            let answered = answers.len();
+            // Kept whole when made for work that is logged (`crate::extract::train_log`): the request as sent
+            // and the reply as it came, the way a chat call is.
+            crate::extract::train_log::record(crate::extract::train_log::Call {
+                backend: "decisions",
+                model: &self.model,
+                body: &body,
+                prompt: &body.to_string(),
+                max_tokens: 0,
+                reply: &v.to_string(),
+                finish: Some("stop"),
+                usable: answered > 0,
+                cached: false,
+                batch: false,
+                tokens: (
+                    v["usage"]["prompt_tokens"].as_u64().unwrap_or_default(),
+                    v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
+                ),
+                latency_ms,
+            })
+            .await;
             for (name, a) in answers {
                 // A refusal, or a type this doesn't know, is no answer.
                 let answer = match a["type"].as_str() {
