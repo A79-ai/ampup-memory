@@ -2019,25 +2019,34 @@ impl Store {
     }
 
     /// Create the system ledger and the scope's tables if missing.
+    ///
+    /// The side tables are checked all at once, each retried on a throttled or failed catalog call: a server's
+    /// first request for a scope waited on a dozen of them in turn (7 s on BigLake), and every pod restarting at
+    /// once spent the catalog's per-minute read quota on them. Facts stays last.
     pub async fn ensure_scope(&self, scope: &Scope) -> Result<()> {
         let ns = scope.namespace();
-        self.ensure_system().await?;
-        self.ensure_table(&ns, EPISODES, episodes_schema()?).await?;
-        self.ensure_table(&ns, QUOTES, quotes_schema()?).await?;
-        self.ensure_table(&ns, SCHEMAS, schemas_schema()?).await?;
-        self.ensure_table(&ns, CLOSURES, closures_schema()?).await?;
-        self.ensure_table(&ns, EXTRACTIONS, extractions_schema()?)
-            .await?;
-        self.ensure_table(&ns, RETRACTIONS, retractions_schema()?)
-            .await?;
-        self.ensure_table(&ns, RETENTION, retention_schema()?)
-            .await?;
-        self.ensure_table(&ns, AGGREGATES, aggregates_schema()?)
-            .await?;
-        self.ensure_table(&ns, AGG_REQUESTS, agg_requests_schema()?)
-            .await?;
-        self.ensure_table(&ns, QA_LOG, qa_log_schema()?).await?;
-        self.ensure_table(&ns, FEEDBACK, feedback_schema()?).await?;
+        with_retries(|| self.ensure_system()).await?;
+        let tables = [
+            (EPISODES, episodes_schema()?),
+            (QUOTES, quotes_schema()?),
+            (SCHEMAS, schemas_schema()?),
+            (CLOSURES, closures_schema()?),
+            (EXTRACTIONS, extractions_schema()?),
+            (RETRACTIONS, retractions_schema()?),
+            (RETENTION, retention_schema()?),
+            (AGGREGATES, aggregates_schema()?),
+            (AGG_REQUESTS, agg_requests_schema()?),
+            (QA_LOG, qa_log_schema()?),
+            (FEEDBACK, feedback_schema()?),
+        ];
+        // Each boxed: a dozen table checks held inline overflowed a debug build's stack.
+        futures::future::try_join_all(tables.iter().map(|(name, schema)| {
+            let ns = &ns;
+            Box::pin(with_retries(move || {
+                Box::pin(self.ensure_table(ns, name, schema.clone()))
+            }))
+        }))
+        .await?;
         {
             let mut absent = self.no_side_table.lock().unwrap();
             absent.remove(&format!("{ns}.{SCHEMAS}"));
@@ -2050,7 +2059,8 @@ impl Store {
             absent.remove(&format!("{ns}.{QA_LOG}"));
             absent.remove(&format!("{ns}.{FEEDBACK}"));
         }
-        self.ensure_table(&ns, FACTS, facts_schema()?).await
+        let facts = facts_schema()?;
+        with_retries(|| Box::pin(self.ensure_table(&ns, FACTS, facts.clone()))).await
     }
 
     /// Commit `schema` as the scope's schema on `branch` (main, or a branch to try it on). Facts
@@ -2401,6 +2411,28 @@ impl Store {
 
     async fn ensure_table(&self, ns: &str, name: &str, schema: Schema) -> Result<()> {
         let ns_ident = NamespaceIdent::new(ns.into());
+        // A table that exists with every column (all but a scope's first request ever, or a new engine's): one
+        // catalog call. Anything else goes the long way below, which creates, waits out a rewrite, and evolves.
+        let ident = TableIdent::new(ns_ident.clone(), name.into());
+        match Box::pin(self.catalog().load_table(&ident)).await {
+            Ok(t) => {
+                let current = t.metadata().current_schema();
+                if schema
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .all(|f| current.field_by_name(&f.name).is_some())
+                {
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                if is_transient(&e) {
+                    return Err(e).with_context(|| format!("load {ns}.{name}"));
+                }
+            }
+        }
         // Two processes starting at once both see "missing" and both create: losing that race is
         // fine as long as the object exists afterwards.
         if !self.catalog().namespace_exists(&ns_ident).await?
@@ -2412,7 +2444,6 @@ impl Store {
         {
             return Err(e).with_context(|| format!("create namespace {ns}"));
         }
-        let ident = TableIdent::new(ns_ident.clone(), name.into());
         // A table renamed aside by a rewrite (`offboard`) is missing for a moment: wait for the rewritten
         // one rather than make an empty table in its place.
         let waited = Instant::now();
@@ -7456,7 +7487,12 @@ where
     for attempt in 0.. {
         match op().await {
             Err(e) if attempt < 6 && is_transient(&e) => {
-                tokio::time::sleep(delay).await;
+                // Jittered (half to all of the step): callers throttled together, a scope's tables or pods
+                // restarting at once, don't all come back in the same instant.
+                let step = delay.as_millis() as u64;
+                let ms =
+                    step / 2 + (uuid::Uuid::new_v4().as_u128() % (step / 2 + 1) as u128) as u64;
+                tokio::time::sleep(Duration::from_millis(ms)).await;
                 delay *= 2;
             }
             r => return r,

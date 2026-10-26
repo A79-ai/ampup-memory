@@ -4423,6 +4423,18 @@ async fn handle(
     }
     let scope = match scope {
         Ok(s) => s,
+        // The catalog or the object store failed (BigLake throttles a burst of reads, as when every pod restarts
+        // at once): not a refusal, which a client takes for "not a member", but a moment to wait.
+        Err(e) if upstream_failure(&e) => {
+            eprintln!("scope unavailable for {path} ({user}): {e:#}");
+            let mut r = reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "memory is unavailable for a moment, try again"}),
+            );
+            r.headers_mut()
+                .insert(hyper::header::RETRY_AFTER, "5".parse().unwrap());
+            return Ok(r);
+        }
         Err(e) => {
             eprintln!("refused {path} for {user}: {e:#}");
             let why = if e.to_string().contains("own identity provider") {
