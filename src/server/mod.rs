@@ -4393,6 +4393,19 @@ async fn handle(
             return Ok(r);
         }
     }
+    // Served here after all (its cell didn't answer, or this server forwards nowhere): its tables are made now.
+    if !cell::mine(&scope) && !state.served.lock().unwrap().contains(&scope) {
+        let store = state.store.read().unwrap().clone();
+        if let Err(e) = store.ensure_scope(&scope).await {
+            eprintln!("{route}: {scope} can't be opened here: {e:#}");
+            crate::report::failure("scope open", &e);
+            return Ok(reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "this org's memory can't be reached"}),
+            ));
+        }
+        state.served.lock().unwrap().insert(scope.clone());
+    }
     // `x-memstore-as`, from a recorder key (or the one caller of a server that identifies no one, as is): from
     // here on the request is the member's, read and written as theirs, and counted as theirs.
     let (who, via, acting) = match (&acting_as, who) {
@@ -5637,8 +5650,9 @@ async fn select_scope(
             scope.org_name().unwrap_or_default()
         );
     }
+    // Another cell's scope is opened only if that cell doesn't answer (`handle`, after `cell::forward_read`).
     let new = !state.served.lock().unwrap().contains(&scope);
-    if new {
+    if new && cell::mine(&scope) {
         store.ensure_scope(&scope).await?;
         state.served.lock().unwrap().insert(scope.clone());
     }
