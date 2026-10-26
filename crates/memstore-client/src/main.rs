@@ -6,10 +6,17 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use memstore_client::{client, hook};
 
+/// The release this was built as (`v0.1.0-rc.7`, from the release workflow), else the crate's version: the
+/// plugin compares it with the latest release to keep the client current.
+const VERSION: &str = match option_env!("MEMSTORE_RELEASE") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
 #[command(
     name = "memstore-client",
-    version,
+    version = VERSION,
     about = "Reach a team's memstore from this machine"
 )]
 struct Cli {

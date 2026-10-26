@@ -105,6 +105,7 @@ MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
 | `MEMSTORE_CAPTURE` | on | Set it to `off` to stop sessions being remembered, and to end them without their trace. Advice and recall still work. |
 | `MEMSTORE_RECALL` | first prompt | `every` recalls facts on every prompt. Advice comes on the first prompt only. |
 | `MEMSTORE_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `memstore-client` and installs it. |
+| `MEMSTORE_CLIENT_UPDATE` | on | Once a day a session's start checks, in the background, whether a newer `memstore-client` was released and installs it. `off` keeps the one installed; a set `MEMSTORE_VERSION` pins it. |
 
 ## In Cursor
 

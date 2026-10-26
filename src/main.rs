@@ -12,11 +12,17 @@ use memstore::{Episode, Fact, Principal, Scope, Store, platform, smoke};
 /// README). A scope is `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`. A reader
 /// is `user` or `user:group,...`.
 ///
+/// The release this was built as (`v0.1.0-rc.7`, from the release workflow), else the crate's version.
+const VERSION: &str = match option_env!("MEMSTORE_RELEASE") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// People and orgs: `create-org`, `org init`, `create-team`, `invite`, `join`, `use`. Signed in to a
 /// server they go to it as you; otherwise (or with --direct) they reach the catalog as its owner.
 /// Contexts (server, org, team) live in ~/.memstore, like kubectl's.
 #[derive(Parser)]
-#[command(name = "memstore", version, propagate_version = true)]
+#[command(name = "memstore", version = VERSION, propagate_version = true)]
 struct Cli {
     /// Directory commands go to the catalog (as its owner) even when signed in to a server
     #[arg(long, global = true)]
