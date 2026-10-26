@@ -69,15 +69,24 @@ pub fn mine(scope: &Scope) -> bool {
     scope.org_name().map_or(DEFAULT, of_org) == me()
 }
 
-/// Where the default cell forwards a request selecting `org`: None to serve it here.
-pub fn forward_to(org: &str) -> Option<&'static str> {
-    if !is_default() {
-        return None;
-    }
-    let cell = of_org(org);
-    (cell != DEFAULT)
-        .then(|| CELLS.urls.get(cell).map(|u| u.trim_end_matches('/')))
-        .flatten()
+/// Whether `org` is another cell's, here on the default cell: never served or loaded here, only sent to that
+/// cell ([`forward`], [`forward_read`]) or refused ([`unavailable`]).
+pub fn elsewhere(org: &str) -> bool {
+    is_default() && of_org(org) != DEFAULT
+}
+
+/// Where the default cell sends a request for another cell's `org`: None when that cell has no URL.
+fn url_of(org: &str) -> Option<&'static str> {
+    CELLS.urls.get(of_org(org)).map(|u| u.trim_end_matches('/'))
+}
+
+/// The answer for another cell's `org` when that cell can't take the request (no ready server, or no URL):
+/// asked again later, never served here, so its memory is never loaded beside the default cell's.
+pub fn unavailable(org: &str) -> Response<Full<Bytes>> {
+    reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &format!("{org}'s servers aren't taking requests just now: try again"),
+    )
 }
 
 /// The writer lease's directory name: one lease per cell.
@@ -97,7 +106,7 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 
 /// Whether `url`'s cell takes connections, known for a few seconds at a time: a cell with no ready
-/// server (its Service refuses connections) is served here instead.
+/// server (its Service refuses connections) is answered [`unavailable`].
 async fn reachable(url: &str) -> bool {
     static SEEN: LazyLock<std::sync::Mutex<HashMap<String, (Instant, bool)>>> =
         LazyLock::new(Default::default);
@@ -117,7 +126,7 @@ async fn reachable(url: &str) -> bool {
         None => false,
     };
     if !up {
-        eprintln!("cell at {url} unreachable: serving its orgs here");
+        eprintln!("cell at {url} unreachable: its orgs' requests are answered 503");
     }
     SEEN.lock()
         .unwrap()
@@ -125,15 +134,13 @@ async fn reachable(url: &str) -> bool {
     up
 }
 
-/// `req` answered by the cell at `url`, or given back when that cell can't be reached.
-#[allow(clippy::result_large_err)] // given back once, to be served here
-pub async fn forward(
-    url: &str,
-    req: Request<Incoming>,
-    max_body: usize,
-) -> Result<Response<Full<Bytes>>, Request<Incoming>> {
+/// `req`, for another cell's `org`, answered by that cell, or [`unavailable`] when it can't be reached.
+pub async fn forward(org: &str, req: Request<Incoming>, max_body: usize) -> Response<Full<Bytes>> {
+    let Some(url) = url_of(org) else {
+        return unavailable(org);
+    };
     if !reachable(url).await {
-        return Err(req);
+        return unavailable(org);
     }
     let (parts, body) = req.into_parts();
     // No more than the largest body any route takes: the cell checks its own route's limit.
@@ -150,37 +157,41 @@ pub async fn forward(
             .map_err(|_| ()),
     };
     let Ok(body) = body else {
-        return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large"));
+        return reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
     };
-    Ok(send(
+    send(
         url,
         &parts.method,
         &parts.uri,
         parts.headers,
         body.to_bytes(),
     )
-    .await)
+    .await
 }
 
 /// A request already read here (`body`) that turned out to be for `org` (and its `team`, where the scope is
-/// a team's), of the cell at `url`, though it didn't name the org: answered by that cell, the org and team
-/// named for it as they were resolved here. None when that cell can't be reached, to be served here.
+/// a team's), another cell's, though it didn't name the org: answered by that cell, the org and team named for
+/// it as they were resolved here; [`unavailable`] when that cell can't be reached.
 pub async fn forward_read(
-    url: &str,
     (org, team): (&str, Option<&str>),
     method: &hyper::Method,
     uri: &hyper::Uri,
     mut headers: hyper::HeaderMap,
     body: Bytes,
-) -> Option<Response<Full<Bytes>>> {
+) -> Response<Full<Bytes>> {
+    let Some(url) = url_of(org) else {
+        return unavailable(org);
+    };
     if !reachable(url).await {
-        return None;
+        return unavailable(org);
     }
-    headers.insert("x-memstore-org", org.parse().ok()?);
-    if let Some(team) = team {
-        headers.insert("x-memstore-team", team.parse().ok()?);
+    // Names that resolved to a scope are valid header values.
+    for (h, v) in [("x-memstore-org", Some(org)), ("x-memstore-team", team)] {
+        if let Some(v) = v.and_then(|v| v.parse().ok()) {
+            headers.insert(h, v);
+        }
     }
-    Some(send(url, method, uri, headers, body).await)
+    send(url, method, uri, headers, body).await
 }
 
 const HOP: [&str; 5] = [
@@ -251,7 +262,7 @@ async fn send(
     r
 }
 
-/// Whether this server forwards to other cells at all (the default cell, with cells to forward to).
+/// Whether this server forwards to other cells at all (the default cell, with orgs mapped to other cells).
 pub fn forwards() -> bool {
-    is_default() && !CELLS.urls.is_empty()
+    is_default() && !CELLS.map.is_empty()
 }

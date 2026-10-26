@@ -1398,14 +1398,15 @@ async fn listen(
                     // Its lines name the org it selected, then the one its scope is in (`log_org`).
                     let selected = selection(&req).0;
                     crate::log_org::with(selected.clone().as_deref(), async move {
-                        // A request for another cell's org, answered by that cell.
+                        // A request for another cell's org, answered by that cell (or 503), never here.
                         let to = (!internal)
                             .then_some(selected)
                             .flatten()
-                            .and_then(|org| cell::forward_to(&org));
+                            .filter(|org| cell::elsewhere(org));
                         let req = match to {
-                            Some(url) => {
-                                cell::forward(url, req, MAX_RUNS_BODY.max(MAX_INGEST_BODY)).await
+                            Some(org) => {
+                                Ok(cell::forward(&org, req, MAX_RUNS_BODY.max(MAX_INGEST_BODY))
+                                    .await)
                             }
                             None => Err(req),
                         };
@@ -4411,7 +4412,7 @@ async fn handle(
         && sel_org.is_none()
         && named_scope(&req_query).is_none()
         && let Some(org) = scope.org_name()
-        && let Some(url) = cell::forward_to(org)
+        && cell::elsewhere(org)
     {
         static SAID: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
             std::sync::LazyLock::new(Default::default);
@@ -4440,23 +4441,12 @@ async fn handle(
             Scope::Team(id) => id.split_once('/').map(|(_, team)| team),
             _ => None,
         };
-        let to = cell::forward_read(url, (org, team), &method, &uri, headers, body.clone());
-        if let Some(r) = to.await {
-            return Ok(r);
-        }
+        return Ok(cell::forward_read((org, team), &method, &uri, headers, body.clone()).await);
     }
-    // Served here after all (its cell didn't answer, or this server forwards nowhere): its tables are made now.
-    if !cell::mine(&scope) && !state.served.lock().unwrap().contains(&scope) {
-        let store = state.store.read().unwrap().clone();
-        if let Err(e) = store.ensure_scope(&scope).await {
-            eprintln!("{route}: {scope} can't be opened here: {e:#}");
-            crate::report::failure("scope open", &e);
-            return Ok(reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": "this org's memory can't be reached"}),
-            ));
-        }
-        state.served.lock().unwrap().insert(scope.clone());
+    // Another cell's org is never served here, whatever brought it (the internal port, `?scope=`): its memory
+    // stays out of this server.
+    if let Some(org) = scope.org_name().filter(|o| cell::elsewhere(o)) {
+        return Ok(cell::unavailable(org));
     }
     // `x-memstore-as`, from a recorder key (or the one caller of a server that identifies no one, as is): from
     // here on the request is the member's, read and written as theirs, and counted as theirs.
@@ -5703,7 +5693,7 @@ async fn select_scope(
             scope.org_name().unwrap_or_default()
         );
     }
-    // Another cell's scope is opened only if that cell doesn't answer (`handle`, after `cell::forward_read`).
+    // Another cell's scope is never opened here: `handle` sends its request to that cell (`cell::forward_read`).
     let new = !state.served.lock().unwrap().contains(&scope);
     if new && cell::mine(&scope) {
         store.ensure_scope(&scope).await?;
@@ -6034,6 +6024,18 @@ async fn directory_change(
         return Err(Refused(msg).into());
     }
     let store = state.store.read().unwrap().clone();
+    // An op on one org's memory is that org's cell's: selecting the org (`?org=`) sends it there, and here it
+    // would load that memory beside this cell's.
+    if matches!(
+        req["op"].as_str(),
+        Some("set_schema" | "export_org" | "retention" | "purge_retracted")
+    ) && let Some(org) = req["org"].as_str().filter(|o| cell::elsewhere(o))
+    {
+        return Err(Refused(format!(
+            "{org} is served by its own cell: select it (?org={org} or x-memstore-org) for this"
+        ))
+        .into());
+    }
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
         let org = req["org"].as_str().unwrap_or_default();

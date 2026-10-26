@@ -83,7 +83,7 @@ async fn fake_cell() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
 }
 
 #[tokio::test]
-async fn the_default_cell_forwards_another_cells_org_and_serves_it_when_that_cell_is_down() {
+async fn the_default_cell_forwards_another_cells_org_and_never_serves_it_when_that_cell_is_down() {
     let dir = tempfile::tempdir().unwrap();
     let (cell, mut got) = fake_cell().await;
     let port = free_port();
@@ -138,16 +138,22 @@ async fn the_default_cell_forwards_another_cells_org_and_serves_it_when_that_cel
         Some("acme")
     );
 
-    // The default cell's own org, and an org whose cell can't be reached: served here.
-    for org in ["other", "gone"] {
-        let res = http
-            .get(format!("http://127.0.0.1:{port}/v1/facts?org={org}"))
-            .send()
-            .await
-            .unwrap();
-        assert!(res.headers().get("x-cell").is_none(), "{org} was forwarded");
-        assert_ne!(res.status().as_u16(), 502, "{org}");
-    }
+    // The default cell's own org: served here.
+    let res = http
+        .get(format!("http://127.0.0.1:{port}/v1/facts?org=other"))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.headers().get("x-cell").is_none(), "other was forwarded");
+    assert_ne!(res.status().as_u16(), 503);
+
+    // An org whose cell can't be reached: asked again later, never served (or loaded) here.
+    let res = http
+        .get(format!("http://127.0.0.1:{port}/v1/facts?org=gone"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 503);
 }
 
 #[tokio::test]
