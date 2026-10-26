@@ -132,25 +132,10 @@ pub async fn forward(
     req: Request<Incoming>,
     max_body: usize,
 ) -> Result<Response<Full<Bytes>>, Request<Incoming>> {
-    static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap()
-    });
     if !reachable(url).await {
         return Err(req);
     }
-    let reply = |code: StatusCode, msg: &str| {
-        let mut r = Response::new(Full::new(Bytes::from(
-            serde_json::json!({ "error": msg }).to_string(),
-        )));
-        *r.status_mut() = code;
-        r
-    };
     let (parts, body) = req.into_parts();
-    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     // No more than the largest body any route takes: the cell checks its own route's limit.
     let too_large = parts
         .headers
@@ -167,15 +152,70 @@ pub async fn forward(
     let Ok(body) = body else {
         return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large"));
     };
-    let hop = [
-        "host",
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "content-length",
-    ];
-    let mut headers = parts.headers.clone();
-    for h in hop {
+    Ok(send(
+        url,
+        &parts.method,
+        &parts.uri,
+        parts.headers,
+        body.to_bytes(),
+    )
+    .await)
+}
+
+/// A request already read here (`body`) that turned out to be for `org` (and its `team`, where the scope is
+/// a team's), of the cell at `url`, though it didn't name the org: answered by that cell, the org and team
+/// named for it as they were resolved here. None when that cell can't be reached, to be served here.
+pub async fn forward_read(
+    url: &str,
+    (org, team): (&str, Option<&str>),
+    method: &hyper::Method,
+    uri: &hyper::Uri,
+    mut headers: hyper::HeaderMap,
+    body: Bytes,
+) -> Option<Response<Full<Bytes>>> {
+    if !reachable(url).await {
+        return None;
+    }
+    headers.insert("x-memstore-org", org.parse().ok()?);
+    if let Some(team) = team {
+        headers.insert("x-memstore-team", team.parse().ok()?);
+    }
+    Some(send(url, method, uri, headers, body).await)
+}
+
+const HOP: [&str; 5] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "content-length",
+];
+
+fn reply(code: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(Bytes::from(
+        serde_json::json!({ "error": msg }).to_string(),
+    )));
+    *r.status_mut() = code;
+    r
+}
+
+/// The request answered by the cell at `url`.
+async fn send(
+    url: &str,
+    method: &hyper::Method,
+    uri: &hyper::Uri,
+    mut headers: hyper::HeaderMap,
+    body: Bytes,
+) -> Response<Full<Bytes>> {
+    static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    });
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    for h in HOP {
         headers.remove(h);
     }
     // Taken by then, a failure here may have reached the cell: never served a second time here.
@@ -186,27 +226,32 @@ pub async fn forward(
         )
     };
     let res = match HTTP
-        .request(parts.method, format!("{url}{path}"))
+        .request(method.clone(), format!("{url}{path}"))
         .headers(headers)
-        .body(body.to_bytes())
+        .body(body)
         .send()
         .await
     {
         Ok(r) => r,
         Err(e) => {
             eprintln!("forwarding to the cell at {url} failed: {e}");
-            return Ok(gone());
+            return gone();
         }
     };
     let (status, mut headers) = (res.status(), res.headers().clone());
     let Ok(body) = res.bytes().await else {
-        return Ok(gone());
+        return gone();
     };
-    for h in hop {
+    for h in HOP {
         headers.remove(h);
     }
     let mut r = Response::new(Full::new(body));
     *r.status_mut() = status;
     *r.headers_mut() = headers;
-    Ok(r)
+    r
+}
+
+/// Whether this server forwards to other cells at all (the default cell, with cells to forward to).
+pub fn forwards() -> bool {
+    is_default() && !CELLS.urls.is_empty()
 }

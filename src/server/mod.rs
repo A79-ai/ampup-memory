@@ -3963,6 +3963,15 @@ async fn handle(
             json!({"error": "request too large"}),
         ));
     }
+    // Kept where this server forwards to other cells: a request that turns out to be another cell's org though
+    // it didn't name it is sent there once its scope is known (`cell::forward_read`).
+    let head = (!internal && cell::forwards()).then(|| {
+        (
+            req.method().clone(),
+            req.uri().clone(),
+            req.headers().clone(),
+        )
+    });
     let body = http_body_util::Limited::new(req.into_body(), max_body)
         .collect()
         .await;
@@ -4358,6 +4367,32 @@ async fn handle(
             ));
         }
     };
+    // Another cell's org that the request didn't name (the caller's key or membership chose it): answered by
+    // that cell, never loaded here. Said once per caller and route, so the caller can be made to name it.
+    if let Some((method, uri, headers)) = head
+        && sel_org.is_none()
+        && named_scope(&req_query).is_none()
+        && let Some(org) = scope.org_name()
+        && let Some(url) = cell::forward_to(org)
+    {
+        static SAID: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+            std::sync::LazyLock::new(Default::default);
+        let caller = who.as_ref().map_or("-", |w| w.user()).to_string();
+        if SAID.lock().unwrap().insert(format!("{caller} {route}")) {
+            eprintln!(
+                "{route} by {caller} named no org (x-memstore-org or ?org=): it is {org}'s, sent to its cell"
+            );
+        }
+        // A team key's scope is its team's: named too, or that cell would read the org named alone.
+        let team = match &scope {
+            Scope::Team(id) => id.split_once('/').map(|(_, team)| team),
+            _ => None,
+        };
+        let to = cell::forward_read(url, (org, team), &method, &uri, headers, body.clone());
+        if let Some(r) = to.await {
+            return Ok(r);
+        }
+    }
     // `x-memstore-as`, from a recorder key (or the one caller of a server that identifies no one, as is): from
     // here on the request is the member's, read and written as theirs, and counted as theirs.
     let (who, via, acting) = match (&acting_as, who) {
