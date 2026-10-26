@@ -695,6 +695,7 @@ async fn to_lance(
 }
 
 async fn open_part(base: &str, scope: &Scope, part: Part) -> Result<Option<Dataset>> {
+    crate::cell::check_namespace(&scope.namespace())?;
     match crate::search::open_ds(&part.uri(base, scope)).await {
         Ok(d) => Ok(Some(d)),
         Err(lance::Error::DatasetNotFound { .. }) => Ok(None),

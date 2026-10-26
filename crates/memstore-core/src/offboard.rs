@@ -318,6 +318,8 @@ impl Store {
     /// of deleted teams too, whose memory stayed behind).
     pub async fn org_namespaces(&self, org: &str) -> Result<Vec<String>> {
         crate::check_name("org", org)?;
+        // Another cell's org: refused, never listed as having nothing (a forget or a purge would find none).
+        crate::cell::check_org(org)?;
         let (own, teams) = match org {
             DEFAULT_ORG => ("memory_org".to_string(), "memory_team_".to_string()),
             _ => (
@@ -2182,6 +2184,8 @@ pub async fn forget_user(
             return Err(refused(format!("invalid org name {o:?}")));
         }
         may_manage(&dir, actor, o, &format!("forget {user}"))?;
+        // Another cell's org: refused before anything changes in any org, never forgotten halfway.
+        crate::cell::check_org(o)?;
         if !dir.orgs.contains_key(o) {
             return Err(refused(format!("no org {o}")));
         }
@@ -2237,6 +2241,7 @@ pub async fn forget_user(
 /// table rewrite per table holding such rows, so it runs in batches rather than once per delete. Can be run
 /// again. Returns the counts.
 pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<Value> {
+    crate::cell::check_org(org)?;
     if crate::check_name("org", org).is_err() {
         return Err(refused(format!("invalid org name {org:?}")));
     }
@@ -2280,6 +2285,7 @@ pub async fn retention(
     team: Option<&str>,
     rules: Option<&[String]>,
 ) -> Result<Value> {
+    crate::cell::check_org(org)?;
     if crate::check_name("org", org).is_err() {
         return Err(refused(format!("invalid org name {org:?}")));
     }
@@ -2342,6 +2348,7 @@ pub async fn export_org(
     reader: Option<&crate::Principal>,
     org: &str,
 ) -> Result<Vec<ExportFile>> {
+    crate::cell::check_org(org)?;
     if crate::check_name("org", org).is_err() {
         return Err(refused(format!("invalid org name {org:?}")));
     }

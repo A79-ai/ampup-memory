@@ -390,7 +390,7 @@ fn create_key(org: &str, name: &str, key: &str) -> Value {
 /// `remember_memory` over MCP as `bearer` into the selection `sel`: the new episode's id.
 async fn remember(s: &str, sel: &str, bearer: &str, text: &str) -> String {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "remember_memory", "arguments": {"source": "notes", "body": text}}});
+        "params": {"name": "remember_memory", "arguments": {"source": "notes", "body": text, "for": "team"}}});
     let (_, raw) = post(&format!("{s}/mcp{sel}"), bearer, &call).await;
     let v: Value = serde_json::from_str(&raw).unwrap();
     let t = v["result"]["content"][0]["text"]

@@ -7,64 +7,35 @@
 //! - `MEMSTORE_CELL_MAP`: JSON, org to cell (`{"ampup": "ampup"}`); an org not named is the default cell's.
 //! - `MEMSTORE_CELL_URLS`: JSON, cell to the URL the default cell forwards to (`{"ampup": "http://memstore-ampup"}`).
 //!
-//! A user's own scope and the catalog-wide work (the ledger's compaction) are the default cell's. Only the
-//! default cell forwards, so a request never goes round in a loop; where the other cell can't be reached
-//! the default cell serves it itself, as it would without cells.
+//! A user's own scope's background work and the catalog-wide work (the ledger's compaction) are the default
+//! cell's. Only the default cell forwards, so a request never goes round in a loop. Another cell's org is never
+//! served or loaded here: its store refuses it (`memstore_core::cell`), and where its cell can't be reached
+//! the request is answered 503.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::Scope;
+pub use memstore_core::cell::{DEFAULT, is_default, me, of_org};
 
-pub const DEFAULT: &str = "default";
-
-struct Cells {
-    me: String,
-    map: HashMap<String, String>,
-    urls: HashMap<String, String>,
-}
-
-static CELLS: LazyLock<Cells> = LazyLock::new(|| {
-    let json = |var: &str| -> HashMap<String, String> {
-        match std::env::var(var) {
-            Ok(v) if !v.trim().is_empty() => serde_json::from_str(&v)
-                .unwrap_or_else(|e| panic!("{var} is a JSON object of strings: {e}")),
-            _ => HashMap::new(),
-        }
-    };
-    let me = std::env::var("MEMSTORE_CELL")
-        .ok()
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| DEFAULT.into());
-    Cells {
-        me,
-        map: json("MEMSTORE_CELL_MAP"),
-        urls: json("MEMSTORE_CELL_URLS"),
-    }
-});
+/// Cell to the URL the default cell forwards to.
+static URLS: LazyLock<HashMap<String, String>> =
+    LazyLock::new(|| match std::env::var("MEMSTORE_CELL_URLS") {
+        Ok(v) if !v.trim().is_empty() => serde_json::from_str(&v)
+            .unwrap_or_else(|e| panic!("MEMSTORE_CELL_URLS is a JSON object of strings: {e}")),
+        _ => HashMap::new(),
+    });
 
 /// Read the settings now, so a malformed one stops the start rather than the first request.
 pub fn check() {
-    let c = &*CELLS;
-    if c.me != DEFAULT || !c.map.is_empty() {
-        eprintln!("cell {}: orgs mapped to cells {:?}", c.me, c.map);
+    let map = memstore_core::cell::map();
+    LazyLock::force(&URLS);
+    if me() != DEFAULT || !map.is_empty() {
+        eprintln!("cell {}: orgs mapped to cells {map:?}", me());
     }
 }
 
-pub fn me() -> &'static str {
-    &CELLS.me
-}
-
-pub fn is_default() -> bool {
-    me() == DEFAULT
-}
-
-pub fn of_org(org: &str) -> &'static str {
-    CELLS.map.get(org).map_or(DEFAULT, String::as_str)
-}
-
-/// This server's cell does `scope`'s warm-up and background work.
+/// This server's cell does `scope`'s warm-up and background work (a person's own scope's: the default cell).
 pub fn mine(scope: &Scope) -> bool {
     scope.org_name().map_or(DEFAULT, of_org) == me()
 }
@@ -77,7 +48,7 @@ pub fn elsewhere(org: &str) -> bool {
 
 /// Where the default cell sends a request for another cell's `org`: None when that cell has no URL.
 fn url_of(org: &str) -> Option<&'static str> {
-    CELLS.urls.get(of_org(org)).map(|u| u.trim_end_matches('/'))
+    URLS.get(of_org(org)).map(|u| u.trim_end_matches('/'))
 }
 
 /// The answer for another cell's `org` when that cell can't take the request (no ready server, or no URL):
@@ -264,5 +235,5 @@ async fn send(
 
 /// Whether this server forwards to other cells at all (the default cell, with orgs mapped to other cells).
 pub fn forwards() -> bool {
-    is_default() && !CELLS.map.is_empty()
+    is_default() && !memstore_core::cell::map().is_empty()
 }

@@ -2930,6 +2930,14 @@ pub fn secure_issuer(issuer: &str) -> bool {
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it
 /// creates. Returns what changed (empty: nothing to do).
 pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<Event>> {
+    // A change that makes, purges or deletes an org's memory is that org's cell's: refused elsewhere before
+    // anything is written, never left halfway (the directory changed, the memory not).
+    if let Change::CreateOrg { org, .. }
+    | Change::CreateWorkspace { org, .. }
+    | Change::DeleteOrg { org, .. } = change
+    {
+        crate::cell::check_org(org)?;
+    }
     // A purged org's name taken again: whatever a lagging server wrote to the old org after its purge
     // goes first, so the new org starts with nothing of the old one's. Only the operator creates orgs.
     if let Change::CreateOrg { org, .. } | Change::CreateWorkspace { org, .. } = change

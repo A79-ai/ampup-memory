@@ -17,6 +17,7 @@ macro_rules! eprintln {
 
 pub mod audit;
 pub mod auth;
+pub mod cell;
 pub mod episode_types;
 pub mod log_org;
 pub mod metrics;
@@ -1663,6 +1664,8 @@ impl Store {
     /// block on the catalog rather than serve rows older than `MEMSTORE_HARD_STALENESS_MS`
     /// (default 60000); this store's own writes are always visible to its next read.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
+        // Only this cell's memory, whatever the call path (`cell`).
+        let catalog = cell::CellCatalog::wrap(catalog);
         Store {
             catalog: Arc::new(std::sync::RwLock::new(catalog)),
             cache: Arc::default(),
@@ -2008,12 +2011,17 @@ impl Store {
         }
     }
 
+    /// Create the system ledger if missing: every cell's, whatever scopes it holds.
+    pub async fn ensure_system(&self) -> Result<()> {
+        self.ensure_table(SYSTEM_NS, LEDGER, ledger_schema()?)
+            .await?;
+        self.ensure_ledger_cas().await
+    }
+
     /// Create the system ledger and the scope's tables if missing.
     pub async fn ensure_scope(&self, scope: &Scope) -> Result<()> {
         let ns = scope.namespace();
-        self.ensure_table(SYSTEM_NS, LEDGER, ledger_schema()?)
-            .await?;
-        self.ensure_ledger_cas().await?;
+        self.ensure_system().await?;
         self.ensure_table(&ns, EPISODES, episodes_schema()?).await?;
         self.ensure_table(&ns, QUOTES, quotes_schema()?).await?;
         self.ensure_table(&ns, SCHEMAS, schemas_schema()?).await?;

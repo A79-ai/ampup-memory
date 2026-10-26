@@ -413,7 +413,12 @@ pub async fn serve_with(
     if let Some(base) = &options.index_base {
         store = store.with_index_base(base.clone());
     }
-    store.ensure_scope(&scope).await?; // a fresh install has no tables yet
+    // A fresh install has no tables yet. A cell other than the served scope's (`serve org` on the ampup cell)
+    // never opens it: that memory is the default cell's.
+    match memstore_core::cell::holds(&scope) {
+        true => store.ensure_scope(&scope).await?,
+        false => store.ensure_system().await?,
+    }
     let spec = options
         .identity
         .or_else(|| std::env::var("MEMSTORE_CALLER_IDENTITY").ok());
@@ -3050,10 +3055,13 @@ async fn warm_needed(st: &State) -> Result<()> {
         }
         sync_closures(st).await?;
     }
-    store
-        .pin(&st.scope, crate::MAIN)
-        .await
-        .with_context(|| format!("load {}", st.scope))?;
+    // The served scope, where it is this cell's (on the ampup cell `serve org`'s is the default cell's).
+    if memstore_core::cell::holds(&st.scope) {
+        store
+            .pin(&st.scope, crate::MAIN)
+            .await
+            .with_context(|| format!("load {}", st.scope))?;
+    }
     Ok(())
 }
 
@@ -4249,6 +4257,26 @@ async fn handle(
         let req = serde_json::from_slice::<Value>(&body).unwrap_or_default();
         let named = req["org"].as_str().map(String::from);
         let org = named.as_deref().or(sel_org.as_deref());
+        // An op on another cell's org is that cell's to do, where the org's memory is: sent there whatever the op
+        // (a delete, a forget, a schema, a new org's tables). A forget in every org is each cell's in its own.
+        if let Some((method, uri, headers)) = &head {
+            if let Some(o) = named.as_deref().filter(|o| cell::elsewhere(o)) {
+                let to = cell::forward_read((o, None), method, uri, headers.clone(), body.clone());
+                return Ok(to.await);
+            }
+            if req["op"] == "forget_user" && named.is_none() && superuser {
+                let head = (method, uri, headers);
+                return Ok(forget_everywhere(&state, &who, &via, &req, head).await);
+            }
+        }
+        // Named here but not this cell's (a request sent to the wrong cell, or naming one org in its header and
+        // another in its body): refused before anything changes.
+        if let Some(o) = named
+            .as_deref()
+            .filter(|o| !memstore_core::cell::holds_org(o))
+        {
+            return Ok(misdirected(o));
+        }
         return Ok(
             match directory_change(&state, &who, &via, superuser, &body).await {
                 Ok(v) => {
@@ -4280,6 +4308,12 @@ async fn handle(
                             refused(mine, who.user(), 403, why);
                             reply(StatusCode::FORBIDDEN, json!({"error": r.0}))
                         }
+                        // An org of another cell's, found only once the change was under way (a forget's
+                        // orgs): refused before that org was touched, and answered as its cell's.
+                        None if memstore_core::cell::is_other_cell(&e) => json_reply(
+                            StatusCode::MISDIRECTED_REQUEST,
+                            json!({"error": format!("{e:#}")}),
+                        ),
                         None => reply(
                             StatusCode::BAD_REQUEST,
                             json!({"error": "bad request or change failed"}),
@@ -4443,10 +4477,16 @@ async fn handle(
         };
         return Ok(cell::forward_read((org, team), &method, &uri, headers, body.clone()).await);
     }
-    // Another cell's org is never served here, whatever brought it (the internal port, `?scope=`): its memory
-    // stays out of this server.
-    if let Some(org) = scope.org_name().filter(|o| cell::elsewhere(o)) {
-        return Ok(cell::unavailable(org));
+    // Another cell's org is never served here, whatever brought it (the internal port, `?scope=`, a request
+    // sent to the wrong cell): its memory stays out of this server, as its store would refuse it anyway.
+    if let Some(org) = scope
+        .org_name()
+        .filter(|o| !memstore_core::cell::holds_org(o))
+    {
+        return Ok(match cell::is_default() {
+            true => cell::unavailable(org),
+            false => misdirected(org),
+        });
     }
     // `x-memstore-as`, from a recorder key (or the one caller of a server that identifies no one, as is): from
     // here on the request is the member's, read and written as theirs, and counted as theirs.
@@ -5961,6 +6001,87 @@ const DIRECTORY_KEY_OPS: [&str; 7] = [
     "delete_team",
 ];
 
+/// 421 for a request about `org`, which isn't this cell's: its own cell's servers answer it.
+fn misdirected(org: &str) -> Reply {
+    json_reply(
+        StatusCode::MISDIRECTED_REQUEST,
+        json!({"error": format!("{org} is cell {}'s, not cell {}'s", cell::of_org(org), cell::me())}),
+    )
+}
+
+/// The operator's `forget_user` with no org named: the person forgotten in every org, each org's part done by
+/// the cell its memory is in (here, or sent to that cell as a forget in that org). Every org is tried; one that
+/// isn't done is named in a 502, with what was, and running it again finishes it (a forget is idempotent).
+async fn forget_everywhere(
+    state: &State,
+    who: &Principal,
+    via: &SignIn,
+    req: &Value,
+    (method, uri, headers): (&hyper::Method, &hyper::Uri, &hyper::HeaderMap),
+) -> Reply {
+    let store = state.store.read().unwrap().clone();
+    let dir = match crate::people::directory::Directory::fresh(&store).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("forget in every org: directory unreadable: {e:#}");
+            return json_reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "the directory can't be read: try again"}),
+            );
+        }
+    };
+    let (mut changes, mut forgotten, mut failed) = (vec![], serde_json::Map::new(), vec![]);
+    for org in dir.orgs.keys() {
+        let mut one = req.clone();
+        one["org"] = json!(org);
+        let body = Bytes::from(one.to_string());
+        let done: Result<Value, String> = match cell::elsewhere(org) {
+            true => {
+                let r = cell::forward_read((org, None), method, uri, headers.clone(), body).await;
+                let ok = r.status().is_success();
+                let bytes = r.into_body().collect().await.map(|b| b.to_bytes());
+                let v: Value = bytes
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                match ok {
+                    true => Ok(v),
+                    false => Err(v["error"]
+                        .as_str()
+                        .unwrap_or("its cell refused")
+                        .to_string()),
+                }
+            }
+            false => directory_change(state, who, via, true, &body)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        };
+        match done {
+            Ok(v) => {
+                changes.extend(v["changes"].as_array().cloned().unwrap_or_default());
+                if let Some(f) = v["forgotten"].as_object() {
+                    forgotten.extend(f.clone());
+                }
+            }
+            Err(e) => {
+                eprintln!("forget in every org: not done in {org}: {e}");
+                failed.push(json!({"org": org, "error": e}));
+            }
+        }
+    }
+    match failed.is_empty() {
+        true => json_reply(
+            StatusCode::OK,
+            json!({"changes": changes, "forgotten": forgotten}),
+        ),
+        false => json_reply(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "not forgotten in every org: run it again", "failed": failed,
+                   "changes": changes, "forgotten": forgotten}),
+        ),
+    }
+}
+
 /// `/admin`: a directory change (`directory::Change` as JSON, plus `"dry_run": true` to only see what
 /// it would do). An admin API key may do anything; a person may change the orgs they are an admin of.
 async fn directory_change(
@@ -6024,18 +6145,6 @@ async fn directory_change(
         return Err(Refused(msg).into());
     }
     let store = state.store.read().unwrap().clone();
-    // An op on one org's memory is that org's cell's: selecting the org (`?org=`) sends it there, and here it
-    // would load that memory beside this cell's.
-    if matches!(
-        req["op"].as_str(),
-        Some("set_schema" | "export_org" | "retention" | "purge_retracted")
-    ) && let Some(org) = req["org"].as_str().filter(|o| cell::elsewhere(o))
-    {
-        return Err(Refused(format!(
-            "{org} is served by its own cell: select it (?org={org} or x-memstore-org) for this"
-        ))
-        .into());
-    }
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
         let org = req["org"].as_str().unwrap_or_default();
