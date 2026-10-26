@@ -813,7 +813,8 @@ pub async fn serve_with(
                             None => ex.clone(),
                         };
                         settled.lock().unwrap().remove(&scope);
-                        let round = crate::extract::run(store, &scope, ex, 200).await;
+                        let round = crate::extract::run(store, &scope, ex, 200);
+                        let round = crate::log_org::with(scope.org_name(), round).await;
                         if !round.as_ref().is_ok_and(|r| r.episodes > 0) {
                             settled.lock().unwrap().insert(scope.clone());
                         }
@@ -1044,10 +1045,8 @@ pub async fn serve_with(
                 let mut system = cell::is_default();
                 for scope in walk.next(&st, &store).await {
                     let with_system = std::mem::take(&mut system);
-                    match store
-                        .maintain_over(&scope, keep, 2 * keep, with_system)
-                        .await
-                    {
+                    let maintained = store.maintain_over(&scope, keep, 2 * keep, with_system);
+                    match crate::log_org::with(scope.org_name(), maintained).await {
                         Ok(tables) => {
                             for (table, before, after) in tables {
                                 if before != after {
@@ -1359,46 +1358,51 @@ async fn listen(
                     // Counted and timed by route template and status: never the caller's own path.
                     let route = audit::route(req.uri().path());
                     let started = Instant::now();
-                    // A request for another cell's org, answered by that cell.
-                    let to = (!internal)
-                        .then(|| selection(&req).0)
-                        .flatten()
-                        .and_then(|org| cell::forward_to(&org));
-                    let req = match to {
-                        Some(url) => {
-                            cell::forward(url, req, MAX_RUNS_BODY.max(MAX_INGEST_BODY)).await
-                        }
-                        None => Err(req),
-                    };
-                    // Boxed: the request's future is large, and held in the timer's it would be on the stack.
-                    let (r, phases) = crate::phases::timed(Box::pin(async {
-                        match req {
-                            Ok(r) => Ok(r),
-                            Err(req) => handle(state.clone(), req, internal).await,
-                        }
-                    }))
-                    .await;
-                    let took = started.elapsed();
-                    state
-                        .metrics
-                        .request_seconds
-                        .with_label_values(&[route])
-                        .observe(took.as_secs_f64());
-                    if let Ok(r) = &r {
+                    // Its lines name the org it selected, then the one its scope is in (`log_org`).
+                    let selected = selection(&req).0;
+                    crate::log_org::with(selected.clone().as_deref(), async move {
+                        // A request for another cell's org, answered by that cell.
+                        let to = (!internal)
+                            .then_some(selected)
+                            .flatten()
+                            .and_then(|org| cell::forward_to(&org));
+                        let req = match to {
+                            Some(url) => {
+                                cell::forward(url, req, MAX_RUNS_BODY.max(MAX_INGEST_BODY)).await
+                            }
+                            None => Err(req),
+                        };
+                        // Boxed: the request's future is large, and held in the timer's it would be on the stack.
+                        let (r, phases) = crate::phases::timed(Box::pin(async {
+                            match req {
+                                Ok(r) => Ok(r),
+                                Err(req) => handle(state.clone(), req, internal).await,
+                            }
+                        }))
+                        .await;
+                        let took = started.elapsed();
                         state
                             .metrics
-                            .requests
-                            .with_label_values(&[route, r.status().as_str()])
-                            .inc();
-                        if took >= slow {
-                            eprintln!(
-                                "slow request: {route} {} in {} ms (ms since start: {phases})",
-                                r.status().as_u16(),
-                                took.as_millis()
-                            );
+                            .request_seconds
+                            .with_label_values(&[route])
+                            .observe(took.as_secs_f64());
+                        if let Ok(r) = &r {
+                            state
+                                .metrics
+                                .requests
+                                .with_label_values(&[route, r.status().as_str()])
+                                .inc();
+                            if took >= slow {
+                                eprintln!(
+                                    "slow request: {route} {} in {} ms (ms since start: {phases})",
+                                    r.status().as_u16(),
+                                    took.as_millis()
+                                );
+                            }
                         }
-                    }
-                    r
+                        r
+                    })
+                    .await
                 }
             });
             let _ = hyper::server::conn::http1::Builder::new()
@@ -3540,10 +3544,10 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
                     all = false;
                     break;
                 }
-                let r = async {
+                let r = crate::log_org::with(scope.org_name(), async {
                     search::update(&store, &scope).await?;
                     crate::search::passages::update(&store, &scope).await
-                }
+                })
                 .await;
                 if let Err(e) = r {
                     all = false;
@@ -4332,6 +4336,9 @@ async fn handle(
                    "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key,
                    "auth0_orgs": auth0_orgs}),
         ));
+    }
+    if let Ok(s) = &scope {
+        crate::log_org::set(s.org_name());
     }
     let scope = match scope {
         Ok(s) => s,

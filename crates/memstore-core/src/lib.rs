@@ -3,9 +3,22 @@
 //! A row is visible only once the ledger row for its commit has landed, and a fact is
 //! visible to a principal only if they can see every episode it was derived from.
 
+/// A log line, naming the org it is about when one is known (`log_org`): `org=<org> ` first. Defined before
+/// the modules, so it is every module's `eprintln!`.
+macro_rules! eprintln {
+    () => { ::std::eprintln!() };
+    ($($t:tt)+) => {
+        match $crate::log_org::current() {
+            Some(org) => ::std::eprintln!("org={org} {}", ::std::format_args!($($t)+)),
+            None => ::std::eprintln!($($t)+),
+        }
+    };
+}
+
 pub mod audit;
 pub mod auth;
 pub mod episode_types;
+pub mod log_org;
 pub mod metrics;
 pub mod offboard;
 pub mod people;

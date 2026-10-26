@@ -15,6 +15,18 @@ compile_error!(
     "the dylib feature is for dev builds: a release binary built with it needs target/'s dylib to run"
 );
 
+/// A log line, naming the org it is about when one is known (`log_org`): `org=<org> ` first. Defined before
+/// the modules, so it is every module's `eprintln!`.
+macro_rules! eprintln {
+    () => { ::std::eprintln!() };
+    ($($t:tt)+) => {
+        match $crate::log_org::current() {
+            Some(org) => ::std::eprintln!("org={org} {}", ::std::format_args!($($t)+)),
+            None => ::std::eprintln!($($t)+),
+        }
+    };
+}
+
 pub mod advice;
 pub mod advice_files;
 pub mod advice_loop;
