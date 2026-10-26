@@ -563,6 +563,9 @@ pub struct Kubernetes {
     namespace: String,
     deployment: String,
     container: String,
+    /// Deployments that run the same engine (a cell's, `crate::server::cell`): each version and flag change
+    /// goes to them too, after the engine's own. Snapshots, rollouts and health are the engine's alone.
+    also: Vec<String>,
 }
 
 const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -641,18 +644,32 @@ impl Kubernetes {
             namespace,
             deployment,
             container,
+            also: vec![],
         })
     }
 
-    fn url(&self) -> String {
+    /// Also patch these Deployments, the same way.
+    pub fn with_also(mut self, also: Vec<String>) -> Result<Self> {
+        for d in &also {
+            check_name("Deployment", d)?;
+        }
+        self.also = also;
+        Ok(self)
+    }
+
+    fn url(&self, deployment: &str) -> String {
         format!(
-            "{}/apis/apps/v1/namespaces/{}/deployments/{}",
-            self.api, self.namespace, self.deployment
+            "{}/apis/apps/v1/namespaces/{}/deployments/{deployment}",
+            self.api, self.namespace
         )
     }
 
-    fn request(&self, method: reqwest::Method) -> Result<reqwest::RequestBuilder> {
-        let mut r = self.client.request(method, self.url());
+    fn request(
+        &self,
+        method: reqwest::Method,
+        deployment: &str,
+    ) -> Result<reqwest::RequestBuilder> {
+        let mut r = self.client.request(method, self.url(deployment));
         if let Some(f) = &self.token_file {
             let t = std::fs::read_to_string(f).context("the service account token")?;
             r = r.bearer_auth(t.trim());
@@ -661,7 +678,10 @@ impl Kubernetes {
     }
 
     async fn get(&self) -> Result<Value> {
-        let resp = self.request(reqwest::Method::GET)?.send().await?;
+        let resp = self
+            .request(reqwest::Method::GET, &self.deployment)?
+            .send()
+            .await?;
         let status = resp.status();
         anyhow::ensure!(
             status.is_success(),
@@ -672,9 +692,9 @@ impl Kubernetes {
         Ok(resp.json().await?)
     }
 
-    async fn patch(&self, patch: Value) -> Result<()> {
+    async fn patch(&self, deployment: &str, patch: &Value) -> Result<()> {
         let resp = self
-            .request(reqwest::Method::PATCH)?
+            .request(reqwest::Method::PATCH, deployment)?
             .header("content-type", "application/strategic-merge-patch+json")
             .body(patch.to_string())
             .send()
@@ -682,9 +702,8 @@ impl Kubernetes {
         let status = resp.status();
         anyhow::ensure!(
             status.is_success(),
-            "PATCH Deployment {}/{}: {status}",
-            self.namespace,
-            self.deployment
+            "PATCH Deployment {}/{deployment}: {status}",
+            self.namespace
         );
         Ok(())
     }
@@ -729,8 +748,12 @@ impl Target for Kubernetes {
                 })
                 .collect();
         }
-        self.patch(json!({"spec": {"template": {"spec": {"containers": [c]}}}}))
-            .await
+        let patch = json!({"spec": {"template": {"spec": {"containers": [c]}}}});
+        self.patch(&self.deployment, &patch).await?;
+        for d in &self.also {
+            self.patch(d, &patch).await?;
+        }
+        Ok(())
     }
 
     async fn rollout(&self) -> Result<Rollout> {
@@ -773,10 +796,10 @@ impl Target for Kubernetes {
 
     async fn restart(&self) -> Result<()> {
         // What `kubectl rollout restart` does.
-        self.patch(json!({"spec": {"template": {"metadata": {"annotations": {
+        let patch = json!({"spec": {"template": {"metadata": {"annotations": {
             "kubectl.kubernetes.io/restartedAt": Utc::now().to_rfc3339(),
-        }}}}}))
-        .await
+        }}}}});
+        self.patch(&self.deployment, &patch).await
     }
 }
 

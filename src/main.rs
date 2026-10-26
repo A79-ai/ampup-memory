@@ -514,6 +514,9 @@ struct AgentArgs {
     /// The engine's container in it
     #[arg(long, env = "MEMSTORE_AGENT_CONTAINER", default_value = "memstore")]
     container: String,
+    /// More Deployments running the same engine (cells), given the same version and flags (comma-separated)
+    #[arg(long, env = "MEMSTORE_AGENT_ALSO_DEPLOYMENTS", value_delimiter = ',')]
+    also_deployments: Vec<String>,
     /// The Kubernetes API, instead of the in-cluster one (https, or http to this machine only)
     #[arg(long, env = "MEMSTORE_AGENT_KUBE_API", hide = true)]
     kube_api: Option<String>,
@@ -1683,21 +1686,24 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 .clone()
                 .unwrap_or_else(memstore::deployment::Credential::default_path);
             let target: Box<dyn Target> = match a.target.as_str() {
-                "kubernetes" => Box::new(match &a.kube_api {
-                    Some(api) => agent::Kubernetes::at(
-                        api,
-                        None,
-                        None,
-                        a.namespace.clone().unwrap_or_else(|| "default".into()),
-                        a.deployment.clone(),
-                        a.container.clone(),
-                    )?,
-                    None => agent::Kubernetes::in_cluster(
-                        a.namespace.clone(),
-                        a.deployment.clone(),
-                        a.container.clone(),
-                    )?,
-                }),
+                "kubernetes" => Box::new(
+                    match &a.kube_api {
+                        Some(api) => agent::Kubernetes::at(
+                            api,
+                            None,
+                            None,
+                            a.namespace.clone().unwrap_or_else(|| "default".into()),
+                            a.deployment.clone(),
+                            a.container.clone(),
+                        )?,
+                        None => agent::Kubernetes::in_cluster(
+                            a.namespace.clone(),
+                            a.deployment.clone(),
+                            a.container.clone(),
+                        )?,
+                    }
+                    .with_also(a.also_deployments.clone())?,
+                ),
                 "cloud-run" => Box::new(agent::CloudRun),
                 "snowflake" => Box::new(agent::Snowflake),
                 t => anyhow::bail!("--target is kubernetes, cloud-run or snowflake, not {t}"),

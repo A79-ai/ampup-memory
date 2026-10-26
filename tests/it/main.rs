@@ -7,6 +7,7 @@
 
 mod access_flow;
 mod advice_files;
+mod agent_cells;
 mod cache_budget;
 mod cells;
 mod index_known_cap;
