@@ -88,6 +88,13 @@ fn same(a: &str, b: &str) -> bool {
     (n.is_subset(&on) || on.is_subset(&n)) && shared * 10 >= w.len().min(ow.len()).max(1) * 6
 }
 
+/// Whether `newer` says all `older` does: at least 90% of its words and every one of its numbers. Stricter than
+/// [`same`], since the older note isn't handed: "use pnpm in repo bar" doesn't hide "use pnpm in repo foo".
+fn repeats(newer: &str, older: &str) -> bool {
+    let ((w, n), (ow, on)) = (words(newer), words(older));
+    on.is_subset(&n) && ow.intersection(&w).count() * 10 >= ow.len().max(1) * 9
+}
+
 /// Notes that `key` wrote `text` by this path, answered `answer`.
 pub fn wrote(key: &str, by_server: bool, text: &str, answer: &str) {
     RECENT
@@ -467,24 +474,48 @@ pub async fn for_session(
             }
         }
     }
+    // A few more than are handed, so the ones a newer note repeats leave room for others.
     let newest = |m: HashMap<String, i64>| {
         let mut v: Vec<(String, i64)> = m.into_iter().collect();
         v.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
-        v.into_iter()
-            .take(HANDED)
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>()
+        v.truncate(HANDED * 2);
+        v
     };
     let (mine, team) = (newest(mine), newest(team));
     let bodies = store
-        .episode_bodies(session.scope(), mine.iter().chain(&team).cloned().collect())
+        .episode_bodies(
+            session.scope(),
+            mine.iter().chain(&team).map(|(id, _)| id.clone()).collect(),
+        )
         .await?;
-    let texts = |ids: &[String]| {
-        ids.iter()
-            .filter_map(|id| bodies.get(id))
-            .map(|b| String::from_utf8_lossy(b).trim().to_string())
-            .filter(|t| !t.is_empty() && t.chars().count() <= HANDED_CHARS)
-            .collect::<Vec<_>>()
+    // Newest first, each with the day it was said: where two disagree (a prefix changed), the agent can tell which
+    // stands. One a newer note says the same as is left out, so a preference said in many sessions is one line.
+    let texts = |ids: &[(String, i64)]| {
+        let mut kept: Vec<String> = vec![];
+        let mut out = vec![];
+        for (id, at) in ids {
+            let Some(t) = bodies
+                .get(id)
+                .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            else {
+                continue;
+            };
+            if t.is_empty()
+                || t.chars().count() > HANDED_CHARS
+                || kept.iter().any(|k| repeats(k, &t))
+            {
+                continue;
+            }
+            let day = chrono::DateTime::from_timestamp_micros(*at)
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            out.push(format!("({day}) {t}"));
+            kept.push(t);
+            if out.len() == HANDED {
+                break;
+            }
+        }
+        out
     };
     Ok((texts(&mine), texts(&team)))
 }
