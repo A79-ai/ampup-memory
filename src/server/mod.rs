@@ -1077,7 +1077,8 @@ pub async fn serve_with(
     let gib = |n: usize| format!("{:.2} GiB", n as f64 / (1u64 << 30) as f64);
     let (index_cache, index_metadata) = search::session_budget();
     eprintln!(
-        "memory budgets ({}): table cache {}, index cache {} and metadata {}, an index update's known vectors {}",
+        "memory budgets ({}): table cache {}, index cache {} and metadata {}, an index update's known vectors {}, \
+         unindexed parts' embeddings {}",
         crate::metrics::memory_limit().map_or("no memory limit".into(), |l| format!(
             "memory limit {}",
             gib(l as usize)
@@ -1086,6 +1087,7 @@ pub async fn serve_with(
         gib(index_cache),
         gib(index_metadata),
         gib(search::known_budget()),
+        gib(search::flat_budget()),
     );
     if memory_every > 0 {
         let st = state.clone();
@@ -2935,8 +2937,9 @@ async fn warm_needed(st: &State) -> Result<()> {
 
 /// Load what the first reads after a start would otherwise load in a caller's request: what a sign-in needs
 /// ([`warm_needed`], tried until it loads; `needed` hears when it has), then the served scope's indexes and
-/// every scope the directory holds memory in, a few at a time. A scope that fails to warm is logged and left
-/// to the reads, as before.
+/// every scope in the directory whose memory was written in the last [`warm_days`], a few at a time (an
+/// idle one is loaded by its first read instead). A scope that fails to warm is logged and left to the
+/// reads, as before.
 async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     let mut wait = Duration::from_secs(1);
     loop {
@@ -2989,10 +2992,12 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     scopes.retain(|s| *s != st.scope);
     use futures::StreamExt;
     let store = &store;
+    let since = chrono::Utc::now().timestamp_millis() - warm_days() * 86_400_000;
     futures::stream::iter(scopes)
         .for_each_concurrent(4, |scope| async move {
-            // Only a scope that holds memory: warming never makes tables.
-            if !store.has_episodes(&scope).await.unwrap_or(false) {
+            // Only a scope that holds memory written lately: warming never makes tables, and an idle
+            // org's indexes would hold memory no one reads (its first read loads them).
+            if !written_since(store, &scope, since).await {
                 return;
             }
             let t = Instant::now();
@@ -3006,6 +3011,31 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
         })
         .await;
+}
+
+/// How recently a scope's episodes must have changed for the start to warm it: `MEMSTORE_WARM_DAYS`,
+/// default 7. The served scope is warmed whatever its age.
+fn warm_days() -> i64 {
+    std::env::var("MEMSTORE_WARM_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7)
+}
+
+/// Whether `scope`'s episodes table exists and was last committed at or after `since` (ms): read from the
+/// table's metadata, not its rows.
+async fn written_since(store: &Store, scope: &Scope, since: i64) -> bool {
+    let ident = iceberg::TableIdent::new(
+        iceberg::NamespaceIdent::new(scope.namespace()),
+        crate::EPISODES.into(),
+    );
+    if !store.has_table(&ident).await.unwrap_or(false) {
+        return false;
+    }
+    match store.catalog().load_table(&ident).await {
+        Ok(t) => t.metadata().last_updated_ms() >= since,
+        Err(_) => false,
+    }
 }
 
 /// The scopes a background loop (extraction, compiling) goes over each round. Not only those requests

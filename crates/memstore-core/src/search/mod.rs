@@ -1000,6 +1000,14 @@ pub fn known_budget() -> usize {
     index_knob("KNOWN_BYTES", crate::metrics::sized(1 << 30, 0.1))
 }
 
+/// The most bytes of embeddings searched without a vector index that reads keep (`MEMSTORE_INDEX_FLAT_BYTES`,
+/// see `rows::nearest_flat`): 1 GiB, or a tenth of the container's memory if that is less.
+pub fn flat_budget() -> usize {
+    static BUDGET: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| index_knob("FLAT_BYTES", crate::metrics::sized(1 << 30, 0.1)));
+    *BUDGET
+}
+
 /// `params` with the memory a full keyword-index build may use bounded to a tenth of the container's memory.
 /// Lance otherwise lets each build worker hold 2 GiB before it writes a partition. A build-time setting only:
 /// the index's stored settings, and with them its directory, don't change.

@@ -159,13 +159,21 @@ pub async fn ids(mut scan: Scanner) -> Result<Vec<(u64, Option<f32>)>> {
 /// (none: it has one, and Lance searches it).
 type Flat = Option<Arc<(arrow_array::UInt64Array, arrow_array::FixedSizeListArray)>>;
 
-/// Parts held in [`FLAT`] at most: each is under `VEC_INDEX_ROWS` rows (a part past that gets a vector index),
-/// so some tens of MB.
-const FLAT_MAX: usize = 64;
+/// One part's entry in [`FLAT`]: its embeddings, what they take in memory, and when a search last read them.
+struct FlatEntry {
+    flat: Flat,
+    bytes: usize,
+    used: u64,
+}
 
+/// The embeddings of parts without a vector index, by (uri, version, manifest time), within
+/// [`super::flat_budget`] bytes. A part is under `VEC_INDEX_ROWS` rows, but at 1536 dimensions that is still
+/// up to 120 MB, and every scope has a few such parts: a count of parts doesn't bound the memory. Past the
+/// budget the parts least recently searched go first, and are read again when next searched.
 #[allow(clippy::type_complexity)]
-static FLAT: std::sync::LazyLock<Mutex<HashMap<(String, u64, u128), Flat>>> =
+static FLAT: std::sync::LazyLock<Mutex<HashMap<(String, u64, u128), FlatEntry>>> =
     std::sync::LazyLock::new(Default::default);
+static FLAT_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The `k` rows of `ds` nearest `q` in `column` (of those `filter` keeps), with their distances, when the part
 /// has no vector index; none when it has one. Exactly Lance's flat search over the same vectors: squared L2 by
@@ -185,9 +193,13 @@ pub async fn nearest_flat(
         ds.manifest().timestamp_nanos,
     );
     let (cached, cleared) = {
-        let held = FLAT.lock().unwrap();
+        let mut held = FLAT.lock().unwrap();
+        let tick = FLAT_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (
-            held.get(&key).cloned(),
+            held.get_mut(&key).map(|e| {
+                e.used = tick;
+                e.flat.clone()
+            }),
             FLAT_CLEARED.load(std::sync::atomic::Ordering::SeqCst),
         )
     };
@@ -234,13 +246,37 @@ pub async fn nearest_flat(
                     Some(Arc::new((ids, vecs)))
                 }
             };
+            let bytes = f.as_ref().map_or(0, |f| {
+                f.0.get_array_memory_size() + f.1.get_array_memory_size()
+            });
+            let budget = super::flat_budget();
             let mut held = FLAT.lock().unwrap();
-            // Cleared meanwhile (an index was deleted): these embeddings answer this search only.
-            if FLAT_CLEARED.load(std::sync::atomic::Ordering::SeqCst) == cleared {
-                if held.len() >= FLAT_MAX {
-                    held.clear();
+            // Cleared meanwhile (an index was deleted): these embeddings answer this search only. So does a
+            // part bigger than the whole budget.
+            if FLAT_CLEARED.load(std::sync::atomic::Ordering::SeqCst) == cleared && bytes <= budget
+            {
+                // A newer version of a part supersedes the older ones' embeddings.
+                held.retain(|k, _| k.0 != key.0);
+                let mut total: usize = held.values().map(|e| e.bytes).sum();
+                while total + bytes > budget {
+                    let Some(oldest) = held
+                        .iter()
+                        .min_by_key(|(_, e)| e.used)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    total -= held.remove(&oldest).map_or(0, |e| e.bytes);
                 }
-                held.insert(key, f.clone());
+                let used = FLAT_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                held.insert(
+                    key,
+                    FlatEntry {
+                        flat: f.clone(),
+                        bytes,
+                        used,
+                    },
+                );
             }
             f
         }
@@ -270,14 +306,13 @@ pub async fn nearest_flat(
     ))
 }
 
-/// Forget every part's embeddings (an index is deleted).
 /// Parts and the distinct bytes of their embeddings held in [`FLAT`] (for the memory log).
 pub fn flat_held() -> (usize, usize) {
     let held = FLAT.lock().unwrap();
     let mut seen = std::collections::HashSet::new();
     let batches: Vec<arrow_array::RecordBatch> = held
         .values()
-        .flatten()
+        .filter_map(|e| e.flat.as_ref())
         .filter_map(|f| {
             arrow_array::RecordBatch::try_from_iter([
                 ("id", Arc::new(f.0.clone()) as arrow_array::ArrayRef),
@@ -289,6 +324,7 @@ pub fn flat_held() -> (usize, usize) {
     (held.len(), crate::distinct_bytes(batches.iter(), &mut seen))
 }
 
+/// Forget every part's embeddings (an index is deleted).
 pub fn clear_flat() {
     let mut held = FLAT.lock().unwrap();
     FLAT_CLEARED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
