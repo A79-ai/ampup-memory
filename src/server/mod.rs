@@ -136,6 +136,8 @@ struct State {
     ready: std::sync::atomic::AtomicBool,
     /// Whether this server does the background writing (`writer`): one server per catalog at a time.
     writer: Arc<writer::Lease>,
+    /// What this server does (`MEMSTORE_ROLE`), read once as it starts.
+    role: Role,
     /// The background work's tasks (extraction, summarising, compiling, advice, sessions, index updates):
     /// stopped before the writer lease is released at shutdown.
     background: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
@@ -387,6 +389,12 @@ pub async fn serve_with(
     options: Options,
 ) -> Result<()> {
     cell::check();
+    let role = role().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        !(role == Role::Serve && std::env::var("MEMSTORE_WRITER_LEASE").is_ok_and(|v| v == "off")),
+        "MEMSTORE_ROLE=serve with MEMSTORE_WRITER_LEASE=off: a server that never writes in the background can't \
+         be its catalog's only writer"
+    );
     let catalog = options.catalog;
     let public = options.listener;
     let secret_key = match options.secret_key {
@@ -517,7 +525,8 @@ pub async fn serve_with(
         limits: Default::default(),
         byok: byok_from_env()?,
         ready: Default::default(),
-        writer: writer_lease(),
+        writer: writer_lease(role),
+        role,
         background: Default::default(),
         writing: Default::default(),
         stopping: Default::default(),
@@ -2905,9 +2914,40 @@ fn ready_timeout() -> Duration {
     )
 }
 
+/// What this server does (`MEMSTORE_ROLE`), so index builds and the rest of the background writing can run
+/// apart from the servers answering reads: their memory spikes then never land beside a query.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// Everything (the default): serves, and does the background writing when it holds the writer lease.
+    All,
+    /// Serves reads and request writes; never takes the writer lease, so builds no index and writes nothing in
+    /// the background. Reads use the indexes as the worker last committed them, and the rows written since.
+    Serve,
+    /// Takes the writer lease and does the background writing, indexing every scope in the directory that
+    /// holds memory (not only those requests selected here: a worker is sent none). Warms no search index.
+    Worker,
+}
+
+fn role() -> Result<Role, String> {
+    match std::env::var("MEMSTORE_ROLE").as_deref() {
+        Err(_) | Ok("all") => Ok(Role::All),
+        Ok("serve") => Ok(Role::Serve),
+        Ok("worker") => Ok(Role::Worker),
+        Ok(other) => Err(format!(
+            "MEMSTORE_ROLE is {other:?}: it is all (the default), serve or worker"
+        )),
+    }
+}
+
 /// The writer lease for this server's catalog (`writer`), or none (this server writes alone) with
 /// `MEMSTORE_WRITER_LEASE=off`: for a catalog no other server shares.
-fn writer_lease() -> Arc<writer::Lease> {
+fn writer_lease(role: Role) -> Arc<writer::Lease> {
+    if role == Role::Serve {
+        eprintln!(
+            "MEMSTORE_ROLE=serve: this server never takes the writer lease; a worker does the background writing and index builds"
+        );
+        return writer::Lease::reader();
+    }
     if std::env::var("MEMSTORE_WRITER_LEASE").is_ok_and(|v| v == "off") {
         eprintln!(
             "MEMSTORE_WRITER_LEASE=off: this server does the background writing as the only server on its catalog"
@@ -2980,6 +3020,10 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     }
     *st.warm_error.lock().unwrap() = None;
     let _ = needed.send(());
+    // A worker answers no reads: its search indexes would only hold memory.
+    if st.role == Role::Worker {
+        return;
+    }
     let store = st.store.read().unwrap().clone();
     let t = Instant::now();
     if cell::mine(&st.scope) {
@@ -3383,7 +3427,7 @@ async fn sync_closures(state: &State) -> Result<()> {
     state.closures.sync(f.events, &f.digest, &f.dir)
 }
 
-async fn refresh(state: &State) -> Result<()> {
+async fn refresh(state: &Arc<State>) -> Result<()> {
     if state.google().is_some() {
         let (ok, urls) = platform::cloud_run_verifies_callers()
             .await
@@ -3446,6 +3490,10 @@ async fn refresh(state: &State) -> Result<()> {
     let rewarm = store.clone();
     tokio::spawn(async move { rewarm.rewarm().await });
     static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // A worker's walk over the directory, kept across rounds (it remembers the scopes whose tables it has
+    // completed).
+    static WALK: std::sync::LazyLock<tokio::sync::Mutex<ScopeWalk>> =
+        std::sync::LazyLock::new(Default::default);
     // Only the server that holds the writer lease updates the index: two updating it at once undo each
     // other's work (`writer`). The others read what it writes.
     if state.writer.holds() && !INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -3456,7 +3504,13 @@ async fn refresh(state: &State) -> Result<()> {
         let (index_ok, metrics) = (state.index_ok.clone(), state.metrics.clone());
         let store = state.writing_store();
         let lease = state.writer.clone();
+        let st = state.clone();
         state.background(async move {
+            // Requests select the scopes a serving server indexes; a worker is sent none, so it indexes every
+            // scope in the directory that holds memory.
+            if st.role == Role::Worker {
+                scopes = WALK.lock().await.next(&st, &store).await;
+            }
             let started = std::time::Instant::now();
             let mut all = true;
             for scope in scopes {

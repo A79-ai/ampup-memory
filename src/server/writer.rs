@@ -80,6 +80,9 @@ struct Place {
 pub struct Lease {
     /// No lease kept: this server writes alone (`MEMSTORE_WRITER_LEASE=off`).
     alone: bool,
+    /// Never taken: this server only serves (`MEMSTORE_ROLE=serve`), and the background writing, the index
+    /// builds among it, is a worker's.
+    reader: bool,
     held: AtomicBool,
     /// When this server's last heartbeat as holder was taken (µs on this process's monotonic clock, [`mono`]),
     /// once it landed: it holds the lease only while that is under [`FENCE`] old.
@@ -138,11 +141,12 @@ fn mono() -> i64 {
 }
 
 impl Lease {
-    fn new(alone: bool) -> Arc<Lease> {
+    fn new(alone: bool, reader: bool) -> Arc<Lease> {
         let host = std::env::var("HOSTNAME").unwrap_or_default();
         mono();
         Arc::new(Lease {
             alone,
+            reader,
             held: AtomicBool::new(false),
             beat_ok: AtomicI64::new(i64::MIN / 2),
             stopped: AtomicBool::new(false),
@@ -161,18 +165,25 @@ impl Lease {
 
     /// No lease: this server is the only writer on its catalog.
     pub fn alone() -> Arc<Lease> {
-        Lease::new(true)
+        Lease::new(true, false)
     }
 
     /// A lease to be kept beside the catalog's system tables by [`Lease::run`]; not held until then.
     pub fn kept() -> Arc<Lease> {
-        Lease::new(false)
+        Lease::new(false, false)
+    }
+
+    /// No lease, ever: this server serves reads and request writes, and leaves the background writing to the
+    /// server that holds the lease.
+    pub fn reader() -> Arc<Lease> {
+        Lease::new(false, true)
     }
 
     /// Whether this server does the background writing now. Checked before every round of it, every scope
     /// in a round, and (through a fenced store, [`Lease::fence`]) every commit.
     pub fn holds(&self) -> bool {
-        !self.stopped.load(Ordering::Acquire)
+        !self.reader
+            && !self.stopped.load(Ordering::Acquire)
             && (self.alone
                 || (self.held.load(Ordering::Acquire)
                     && mono() - self.beat_ok.load(Ordering::Acquire) < FENCE.as_micros() as i64))
@@ -195,6 +206,8 @@ impl Lease {
     pub fn status(&self) -> Value {
         let lease = if self.alone {
             "off"
+        } else if self.reader {
+            "reader"
         } else if self.unplaceable.lock().unwrap().is_some() {
             "unplaceable"
         } else if self.place.lock().unwrap().is_none() {
@@ -217,7 +230,7 @@ impl Lease {
     /// Keep the lease for as long as the server runs: find where it lives, then take it when it's free and
     /// beat while holding it.
     pub async fn run(self: Arc<Self>, store: impl Fn() -> Store + Send + 'static) {
-        if self.alone {
+        if self.alone || self.reader {
             self.report();
             return;
         }
