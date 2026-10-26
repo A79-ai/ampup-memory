@@ -27,13 +27,22 @@
 //! Reading every pull request's files is one body read per pull request episode: the first answer in a process
 //! reads them all, at most [`READS`] at once, and later answers only the new ones (episode ids name their content,
 //! so a body read once is kept by id, and served only to a caller the session lets see that id).
+//!
+//! The condensing call is nearly all of an answer's time (on staging, 6 to 15 s of a 7 to 16 s answer: Claude Haiku
+//! 5.5 thinks before it writes, about two thirds of the tokens it returns). A process keeps the last [`KEPT`]
+//! condensing replies by the request that asked for them (the routing model and the whole prompt: the change's
+//! title, number and files, and each skill's slug, sources and text at the version the caller sees), so the same
+//! change asked again with the library unchanged (a re-run, a push that touched no other file) is answered
+//! byte for byte as before, without a model call. A reply the model cut short is never kept. The linked issues are
+//! read while the checks are made.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::Result;
 use futures::StreamExt;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::extract::Extractor;
 use crate::{Principal, Session, Store};
@@ -50,6 +59,8 @@ const SHARED_SHOWN: usize = 6;
 const READS: usize = 32;
 /// Most tokens a condensing reply may take.
 const REPLY_TOKENS: u32 = 3_000;
+/// Condensing replies a process keeps ([`condense`]); at about 2 KB each, a few MB.
+const KEPT: usize = 1_024;
 
 /// What a caller asks: the change's files, its title, its pull request (left out of the sources), its repository
 /// (`owner/repo`: only its pull requests count; none, every repository's), the issue keys it links, and how many
@@ -109,6 +120,48 @@ struct SkillDoc {
 /// Bodies read once, by episode id (an id names its content).
 static PRS: LazyLock<Mutex<HashMap<String, Arc<Pr>>>> = LazyLock::new(Default::default);
 static SKILLS: LazyLock<Mutex<HashMap<String, Arc<SkillDoc>>>> = LazyLock::new(Default::default);
+
+/// Condensing replies by the request that asked for them, the oldest dropped first past [`KEPT`].
+#[derive(Default)]
+struct Replies {
+    by: HashMap<[u8; 32], Arc<str>>,
+    order: VecDeque<[u8; 32]>,
+}
+static REPLIES: LazyLock<Mutex<Replies>> = LazyLock::new(Default::default);
+
+/// `cx`'s condensing reply to `prompt`: the one this process kept for the same request (backend, model, token cap
+/// and prompt), else the model's, kept when whole. Two asks at once both call the model; the first reply kept is
+/// the one every later ask gets.
+async fn condense(cx: &Extractor, prompt: &str) -> Result<String> {
+    let key: [u8; 32] = Sha256::new()
+        .chain_update(cx.backend())
+        .chain_update([0])
+        .chain_update(cx.model())
+        .chain_update([0])
+        .chain_update(REPLY_TOKENS.to_le_bytes())
+        .chain_update(prompt)
+        .finalize()
+        .into();
+    if let Some(r) = REPLIES.lock().unwrap().by.get(&key) {
+        return Ok(r.to_string());
+    }
+    let (reply, whole) = cx.complete_whole(prompt, REPLY_TOKENS).await?;
+    if !whole {
+        return Ok(reply);
+    }
+    let mut kept = REPLIES.lock().unwrap();
+    if let Some(r) = kept.by.get(&key) {
+        return Ok(r.to_string());
+    }
+    if kept.order.len() >= KEPT
+        && let Some(old) = kept.order.pop_front()
+    {
+        kept.by.remove(&old);
+    }
+    kept.order.push_back(key);
+    kept.by.insert(key, reply.as_str().into());
+    Ok(reply)
+}
 
 /// `github:<owner>/<repo>#<n>[/thread/…]` as (`owner/repo`, n, whether a review thread); none for another source.
 fn pr_of(name: &str) -> Option<(&str, u64, bool)> {
@@ -278,7 +331,8 @@ async fn newest_by_source(
     Ok(out)
 }
 
-/// The checks for the change `asked` describes, from what `who` may read; `cx` condenses them.
+/// The checks for the change `asked` describes, from what `who` may read; `cx` condenses them. The linked issues
+/// are read meanwhile.
 pub async fn checks(
     session: &Session,
     store: &Store,
@@ -286,7 +340,25 @@ pub async fn checks(
     cx: &Extractor,
     asked: Asked<'_>,
 ) -> Result<Checks> {
-    let issues = issues(session, store, who, asked.issues).await?;
+    let ((checks, skills), issues) = futures::try_join!(
+        condensed(session, store, who, cx, &asked),
+        issues(session, store, who, asked.issues),
+    )?;
+    Ok(Checks {
+        checks,
+        skills,
+        issues,
+    })
+}
+
+/// The bullets and the skills they were condensed from.
+async fn condensed(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    cx: &Extractor,
+    asked: &Asked<'_>,
+) -> Result<(Vec<String>, Vec<Found>)> {
     let in_repo = |r: &str| asked.repo.is_none_or(|want| want.eq_ignore_ascii_case(r));
 
     // Every pull request the caller may read, in the repository, with its files.
@@ -407,11 +479,7 @@ pub async fn checks(
     });
     found.truncate(asked.top);
     if found.is_empty() {
-        return Ok(Checks {
-            checks: vec![],
-            skills: vec![],
-            issues,
-        });
+        return Ok((vec![], vec![]));
     }
 
     let name = |(r, n): &(String, u64)| match asked.repo {
@@ -467,10 +535,10 @@ pub async fn checks(
         found.len(),
         blocks.join("\n\n")
     );
-    let reply = cx.complete_with(&prompt, REPLY_TOKENS).await?;
-    Ok(Checks {
-        checks: bullets(&reply),
-        skills: found
+    let reply = condense(cx, &prompt).await?;
+    Ok((
+        bullets(&reply),
+        found
             .into_iter()
             .map(|c| Found {
                 key: format!("{}{}", crate::advice::SKILL, c.slug),
@@ -479,8 +547,7 @@ pub async fn checks(
                 sources: c.sources.iter().map(|(r, n)| format!("{r}#{n}")).collect(),
             })
             .collect(),
-        issues,
-    })
+    ))
 }
 
 /// The newest version of each issue `keys` names (`linear:<workspace>/<KEY>`) that `who` may read, in the order
@@ -511,24 +578,32 @@ async fn issues(
             newest.insert(k, (source, id, *at));
         }
     }
-    let mut out = vec![];
     let mut seen = BTreeSet::new();
-    for k in keys {
-        let k = k.to_ascii_uppercase();
-        let Some((source, id, at)) = newest.get(&k) else {
-            continue;
-        };
-        if !seen.insert(k) {
-            continue;
-        }
-        if let Some(body) = session.episode_body(store, who, id).await? {
-            out.push(Issue {
+    let wanted: Vec<_> = keys
+        .iter()
+        .filter_map(|k| {
+            let k = k.to_ascii_uppercase();
+            let found = newest.get(&k)?;
+            seen.insert(k).then_some(found)
+        })
+        .collect();
+    // The bodies at once, in the order asked.
+    let bodies = futures::future::try_join_all(
+        wanted
+            .iter()
+            .map(|(_, id, _)| session.episode_body(store, who, id)),
+    )
+    .await?;
+    Ok(wanted
+        .into_iter()
+        .zip(bodies)
+        .filter_map(|((source, _, at), body)| {
+            Some(Issue {
                 key: source.rsplit_once('/').map_or("", |(_, k)| k).to_string(),
                 source: source.to_string(),
                 occurred_at: crate::audit::rfc3339(*at),
-                text: String::from_utf8_lossy(&body).into_owned(),
-            });
-        }
-    }
-    Ok(out)
+                text: String::from_utf8_lossy(&body?).into_owned(),
+            })
+        })
+        .collect())
 }

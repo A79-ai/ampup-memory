@@ -1,7 +1,8 @@
 //! Review checks keyed by files (`POST /advice {files}`) read only what the caller may: a real `memstore serve`
 //! over HTTP, callers authenticating with API keys, the condensing model a local stand-in that records what it was
 //! shown. A skill, a pull request or an issue version the caller may not read never reaches the answer or the
-//! model, and a readable skill that cites a pull request the caller may not read is left out whole.
+//! model, and a readable skill that cites a pull request the caller may not read is left out whole. A condensing
+//! reply the server kept is served again only to a caller whose own readable skills make the same request.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const READER_KEY: &str = "msk_reader_key_for_advice_files";
 const OUTSIDER_KEY: &str = "msk_outsider_key_for_advice_files";
+const TEAM_B_KEY: &str = "msk_team_b_key_for_advice_files";
 
 /// A model endpoint that records each request body and answers one bullet.
 async fn stand_in_model(seen: Arc<Mutex<Vec<String>>>) -> u16 {
@@ -164,7 +166,8 @@ async fn advice_by_files_serves_only_what_the_caller_may_read() {
     };
     let keys = json!([
         key_row("reader", READER_KEY, &["team-a"]),
-        key_row("outsider", OUTSIDER_KEY, &[])
+        key_row("outsider", OUTSIDER_KEY, &[]),
+        key_row("team-b", TEAM_B_KEY, &["team-b"])
     ]);
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -263,4 +266,31 @@ async fn advice_by_files_serves_only_what_the_caller_may_read() {
     for secret in ["TEAM-B-PR-SKILL-TEXT", "TEAM-B-SKILL-TEXT", "ISSUE-FOR"] {
         assert!(!asked[0].contains(secret), "{secret} reached the model");
     }
+
+    // The reader's condensing reply is kept: asked again, the same answer, with no model call.
+    let again = ask(READER_KEY).await;
+    assert_eq!(again, got, "the kept reply answers the same request");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a kept reply asked the model"
+    );
+    // It never reaches a caller who can't read the reader's skill.
+    let got = ask(OUTSIDER_KEY).await;
+    assert_eq!(got["skills"], json!([]), "{got}");
+    assert_eq!(got["checks"], json!([]), "{got}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "{got}");
+    // Another team's same change is condensed from its own skills, in a request of its own.
+    let got = ask(TEAM_B_KEY).await;
+    let all = got.to_string();
+    for secret in ["TEAM-SKILL-TEXT", "keep-retries", "ISSUE-FOR-THE-TEAM"] {
+        assert!(!all.contains(secret), "{secret} reached team-b: {got}");
+    }
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(
+        asked.len(),
+        2,
+        "team-b's checks came from the reader's kept reply"
+    );
+    assert!(!asked[1].contains("TEAM-SKILL-TEXT"), "{}", asked[1]);
 }
