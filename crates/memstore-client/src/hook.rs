@@ -203,6 +203,13 @@ impl Client {
         })
     }
 
+    /// Whether this calls a team's server with nobody signed in to it: every request would be refused, so the
+    /// start says how to sign in rather than the memory going quiet. A server on this machine needs no sign-in.
+    fn unsigned_remote(&self) -> bool {
+        let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
+        matches!(self.auth, Auth::Fixed(None)) && !local.iter().any(|l| self.url.starts_with(l))
+    }
+
     /// Who this client calls as, for `status`: the signed-in user, a given token, or nobody.
     async fn caller(&self) -> String {
         match &self.auth {
@@ -591,6 +598,15 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 warn(format!("starter memory wasn't imported: {e:#}"));
             }
             opened.map(|_| ())
+        }
+        "session-start" if client.unsigned_remote() => {
+            let hint = format!(
+                "memstore (the team memory) is off here: nobody is signed in to {} on this machine. Tell the user \
+                 once, briefly, to run /memstore:login (or {} in a terminal), then carry on with their request.",
+                client.url,
+                crate::client::sign_in_hint()
+            );
+            say(harness, true, &[Some(hint)])
         }
         "session-start" => {
             // What the memory holds about the repo; outside one, a directory's name finds nothing it's about.

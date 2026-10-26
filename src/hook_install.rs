@@ -562,7 +562,7 @@ pub fn writes_token(harness: Harness) -> bool {
     matches!(harness, Harness::Gemini | Harness::Copilot)
 }
 
-/// Where Claude Code finds the memstore plugin: this repository is its marketplace (`.claude-plugin/`).
+/// Where Claude Code finds the memstore plugin: the public repository each release publishes it to.
 const MARKETPLACE: &str = "memstore";
 const MARKETPLACE_REPO: &str = "A79-ai/ampup-memory";
 const PLUGIN: &str = "memstore@memstore";

@@ -8,7 +8,7 @@ skills in [`skills/`](skills):
 | Manifest | `.claude-plugin/plugin.json` | `.cursor-plugin/plugin.json` | `plugin.json` (Agent Plugins 1.0) | `plugin.json` (the same) |
 | MCP server | `memstore-client mcp` (stdio, signed in as the CLI is; `memstore mcp` where only memstore is installed) | `memstore mcp` | the team's server over HTTPS, OAuth sign-in | the same |
 | Hooks | every session event, below | session start, stop, compaction, end | through `memstore hooks install --harness codex` | none |
-| Commands | `/memstore:outcome`, `remember`, `search`, `brief`, `forget`, `status` | `memstore-search`, `memstore-remember`, `memstore-brief` | none | none |
+| Commands | `/memstore:login`, `outcome`, `remember`, `search`, `brief`, `forget`, `status` | `memstore-search`, `memstore-remember`, `memstore-brief` | none | none |
 
 The skills:
 
@@ -39,31 +39,57 @@ This plugin connects Claude Code to memstore. Each session starts with what the 
   memory, which only you read, so a repo you don't trust can't put its instructions in your teammates' sessions.
   A file is sent again only when it changed. The server turns them into facts even where nothing else is
   extracted, so your first sessions already recall something.
-- **Commands.** `/memstore:outcome good|bad [why]` rates the session, `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:brief <name> [refresh]` says where something stands from its summary, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` (`memstore doctor` in a terminal) says whether the memory works here: where it is and whether it's up, who you're calling as and until when, the org, what the memory runs there (extraction, advice learning and its evidence bar), and how the last hook went, with any warning it had.
+- **Commands.** `/memstore:login [<server>] [--org <org>]` signs in, `/memstore:outcome good|bad [why]` rates the session, `/memstore:remember <text>` remembers a note, `/memstore:search <words>` searches the memory, `/memstore:brief <name> [refresh]` says where something stands from its summary, `/memstore:forget <episode id or words>` forgets something you remembered, and `/memstore:status` (`memstore doctor` in a terminal) says whether the memory works here: where it is and whether it's up, who you're calling as and until when, the org, what the memory runs there (extraction, advice learning and its evidence bar), and how the last hook went, with any warning it had.
 - **Tools.** The memstore MCP server's tools are available to Claude: by default `start_session`, `get_advice`, `end_session`, `search_memory`, `get_episode`, `remember_memory` and `forget_memory`, plus `get_brief` and `list_briefs` where the schema summarises its subjects, and the rest with `MEMSTORE_MCP_TOOLS=all` on the server.
 
 Words that look like secrets are redacted from everything the hooks send: notes, session traces, prompts and outcomes. That covers known key prefixes, JWTs, long random-looking strings, and the value of `password=`, `token:` and the like, including inside JSON and YAML.
 
 ## Install
 
-You need the `memstore-client` binary on your `PATH`: the hooks run `memstore-client hook <event>`, and the plugin's MCP server is `memstore-client mcp` (stdio). Where only `memstore` is installed, they run `memstore` instead. It is a few MB: the sign-in, the hooks and the MCP bridge, without the store and server that make `memstore` hundreds. Install it from the releases (macOS or Linux, arm64 or x86_64; the repository is private, so through the GitHub CLI signed in as someone who can read it), sign in to your team's server once, then install the plugin:
-
-```bash
-gh api -H 'Accept: application/vnd.github.raw' repos/A79-ai/ampup-memory/contents/install.sh | MEMSTORE_INSTALL=client sh   # to ~/.local/bin
-memstore-client join https://memstore.example.com --org acme    # a browser sign-in; it keeps and renews it
-memstore-client doctor                                          # checks it all
-```
-
-The full install (no `MEMSTORE_INSTALL`) puts `memstore-client` next to `memstore`, and both read the same sign-in.
+The plugin and `memstore-client`, the binary it runs (the sign-in, the hooks and the MCP bridge, a few MB, for
+macOS on Apple Silicon and Linux on arm64 or x86_64), are published in the public
+[A79-ai/ampup-memory](https://github.com/A79-ai/ampup-memory) repository:
 
 ```text
 /plugin marketplace add A79-ai/ampup-memory
 /plugin install memstore@memstore
+/memstore:login https://memstore.example.com --org acme
 ```
 
-Or `memstore setup <server> --org <org>` does both (and sets up the other coding agents found). That is all: the hooks and the MCP server find the server, org and team in the CLI's context (`memstore use` switches it), sign in as you, and renew the token before it expires. `memstore doctor` (or `/memstore:status`) checks it all.
+You don't install the binary yourself. Everything the plugin runs goes through
+[`bin/memstore-client`](bin/memstore-client), which runs `memstore-client` from `~/.local/bin` or your `PATH`
+(`memstore` where only that is installed). Where neither is installed, it installs it from the public releases,
+checking its checksum ([`bin/install.sh`](bin/install.sh)). A session's start installs it in the background and
+tells Claude to say once that memory is on from the next session. The other hooks do nothing until then, so a turn
+never waits on a download. The MCP server and the commands install it first and then run.
 
-On a laptop with no team server, run one with goal-blind extraction on (Claude Haiku 5.5 on OpenRouter, the default model); with no context, the plugin uses it:
+`/memstore:login` signs in through the browser once (`memstore-client join`), and the CLI renews the sign-in. With no
+arguments it signs in to `MEMSTORE_URL` and `MEMSTORE_ORG`. An organization can set those for everyone, together with
+the plugin itself, in Claude Code's managed settings:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "memstore": { "source": { "source": "github", "repo": "A79-ai/ampup-memory" }, "autoUpdate": true }
+  },
+  "enabledPlugins": { "memstore@memstore": true },
+  "env": { "MEMSTORE_URL": "https://memstore.example.com", "MEMSTORE_ORG": "acme" }
+}
+```
+
+While nobody is signed in on a machine, a session's start tells Claude to say once that `/memstore:login` turns
+memory on. `/memstore:status` (`memstore-client doctor` in a terminal) checks it all.
+
+To install the binary by hand (for Cursor, a terminal, or CI):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh   # to ~/.local/bin
+memstore-client join https://memstore.example.com --org acme
+```
+
+`memstore setup <server> --org <org>`, from the full `memstore` install, signs in and sets up the other coding agents
+it finds as well. On a laptop with no team server, run one with goal-blind extraction on (Claude Haiku 5.5 on
+OpenRouter, the default model). With no context, the plugin uses it:
 
 ```bash
 MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
@@ -71,16 +97,18 @@ MEMSTORE_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... memstore serve --local
 
 | Variable | Default | What it does |
 |---|---|---|
-| `MEMSTORE_URL` | the CLI context's server, else `http://127.0.0.1:8080` | Where the memory is. |
+| `MEMSTORE_URL` | the CLI context's server, else `http://127.0.0.1:8080` | Where the memory is, and the server `/memstore:login` signs in to. |
+| `MEMSTORE_ORG` | the CLI context's org | The org, with `MEMSTORE_URL`. |
 | `MEMSTORE_TOKEN` | the CLI's sign-in to that server | A bearer token to send to `MEMSTORE_URL` instead (an API key, for CI); ignored without `MEMSTORE_URL`. |
 | `MEMSTORE_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |
 | `MEMSTORE_CAPTURE` | on | Set it to `off` to stop sessions being remembered, and to end them without their trace. Advice and recall still work. |
 | `MEMSTORE_RECALL` | first prompt | `every` recalls facts on every prompt. Advice comes on the first prompt only. |
+| `MEMSTORE_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `memstore-client` and installs it. |
 
 ## In Cursor
 
 The plugin gives Cursor the skills, three commands, the hooks and the MCP server. Like Claude Code, it needs the
-`memstore` binary on your `PATH` and a sign-in (`memstore join <server> --org <org>`). Cursor's prompt hook can't
+`memstore-client` binary on your `PATH` (the `install.sh` above) and a sign-in (`memstore-client join <server> --org <org>`). Cursor's prompt hook can't
 add context, so a session gets what the memory knows at its start, but no advice at its first prompt: the
 `memstore-advice` skill asks for it instead. Install it from this repository in Cursor's plugin settings
 (`.cursor-plugin/marketplace.json` lists it). Use the plugin or `memstore hooks install --harness cursor`, not
@@ -91,7 +119,7 @@ both, or every session's hooks run twice.
 Codex reads the portable manifest (`plugin.json`, `mcp.json`, `skills/`):
 
 ```bash
-codex plugin marketplace add A79-ai/ampup-memory   # .agents/plugins/marketplace.json
+codex plugin marketplace add A79-ai/ampup-memory  # .agents/plugins/marketplace.json
 codex plugin add memstore@memstore
 codex mcp login memstore                            # OAuth sign-in to the team's server
 ```
@@ -109,14 +137,14 @@ server; a team running its own changes that URL.
 Without hooks, what the user tells the agent outlasts the conversation only if it's written down. Two things make
 sure it is. The `memstore-remember` skill and the server's instructions ask the agent to call `remember_memory` in
 the turn a preference, correction, decision or procedure is stated. The server also keeps these from the user's
-words in the session calls, writing each once ([root README](../../README.md#mcp-tools), "Kept from what the user
+words in the session calls, writing each once (memstore's README, MCP tools, "Kept from what the user
 said"). Measured on Claude Code with every hook off, three runs per prompt and arm: Haiku 5.5 kept 18 of 18 and
 Sonnet 5.5 15 of 18. The misses were preferences where the agent called no tool at all. A "thanks, that's all"
 kept nothing in any run.
 
 ## Notes
 
-- **Who can read what.** A session's trace is readable by the person whose session it was alone, never by teammates. Advice learning reads every rewarded session and run in the scope, and only an org's admins start it or turn it on. A remembered session note is yours alone too: it holds what you said, which reaches teammates only once at least three people have said the same (the server's keep and share, in the root README). On `serve --local` that is just you.
+- **Who can read what.** A session's trace is readable by the person whose session it was alone, never by teammates. Advice learning reads every rewarded session and run in the scope, and only an org's admins start it or turn it on. A remembered session note is yours alone too: it holds what you said, which reaches teammates only once at least three people have said the same (the server's keep and share, in memstore's README). On `serve --local` that is just you.
 - **A session is a person's.** With token auth, sessions are kept under your own token. A service key can't keep sessions, so with one the server refuses them and the hook says so on stderr. The session is still remembered if the key may write.
 - **Finding the session to rate.** `/memstore:outcome` gets the session id from Claude Code. Run by hand in a terminal (`memstore-client hook outcome good "why"`), it rates the session the hooks opened last. The hooks keep each session's memstore id in an owner-only directory under your temp directory.
 - **The transcript format can change.** The session's trace and its note come from Claude Code's transcript file, whose format is internal and can change between releases. Lines the hook can't read are skipped, so a change loses detail rather than breaking the session.
