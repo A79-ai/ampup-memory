@@ -761,6 +761,13 @@ pub struct Settings {
     /// unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub train_log: Option<bool>,
+    /// Whether fact search in the scope ranks as it did before the current ranking (`search::Rank::classic`):
+    /// keyword (BM25 over a fact's subject, predicate and value alike) and meaning fused by reciprocal rank,
+    /// each scaled by recency as of the search's date, with no groups, no near-duplicate folding and no time
+    /// window. For a reader whose evidence was measured on that ranking (the review bot's EX11 memory). Off
+    /// unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classic_ranking: Option<bool>,
 }
 
 impl Settings {
@@ -772,6 +779,7 @@ impl Settings {
             && self.advice_evidence.is_none()
             && self.extract.is_none()
             && self.train_log.is_none()
+            && self.classic_ranking.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -800,6 +808,9 @@ impl Settings {
         }
         if other.train_log.is_some() {
             self.train_log = other.train_log;
+        }
+        if other.classic_ranking.is_some() {
+            self.classic_ranking = other.classic_ranking;
         }
         for (mine, theirs) in [
             (&mut self.extract_model, other.extract_model),
@@ -1716,6 +1727,12 @@ impl Directory {
         self.setting(scope, |s| s.train_log, false)
     }
 
+    /// Whether fact search in `scope` ranks the classic way (`Settings::classic_ranking`): its team's setting, else
+    /// its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn ranks_classic(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.classic_ranking, false)
+    }
+
     /// A setting in `scope`: its team's, else its org's, else `default`, which a scope the directory doesn't hold
     /// also gets.
     fn setting(
@@ -2131,6 +2148,7 @@ impl Change {
                     && settings.advice_procedures.is_none()
                     && settings.advice_evidence.is_none()
                     && settings.extract.is_none()
+                    && settings.classic_ranking.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2643,7 +2661,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

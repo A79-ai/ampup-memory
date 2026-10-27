@@ -7446,6 +7446,7 @@ async fn passage_pool(
         as_of: Some(when.1.unwrap_or_else(|| session.now())),
         diverse: true,
         group: 0,
+        classic: false,
     };
     let filter = search::passages::PassageFilter {
         occurred_from: when.0,
@@ -7569,6 +7570,7 @@ async fn unmentioned(
             as_of: None,
             diverse: false,
             group: 0,
+            classic: false,
         };
         let facts = session.search(store, who, &name, 5, None, rank).await?;
         if facts.iter().any(|h| {
@@ -7745,6 +7747,11 @@ async fn facts(
         None => session.clone(),
     };
     let now = session.now();
+    // The scope's admins may have asked for the ranking from before #273 (`Settings::classic_ranking`).
+    let classic = store
+        .directory()
+        .await
+        .is_ok_and(|d| d.dir.ranks_classic(session.scope()));
     // Newer facts rank a little higher, as of `rank_at`, else `valid_at` when it is a time, else as of the
     // session's time.
     let rank = search::Rank {
@@ -7754,8 +7761,13 @@ async fn facts(
                 .unwrap_or(now),
         ),
         diverse: false,
-        // Each hit brings its entity's other facts from its source episodes, as `facts` (one slot of `k`).
-        group: search::knob("GROUP", search::GROUP as f32) as usize,
+        // Each hit brings its entity's other facts from its source episodes, as `facts` (one slot of `k`),
+        // unless the scope ranks the classic way.
+        group: match classic {
+            true => 0,
+            false => search::knob("GROUP", search::GROUP as f32) as usize,
+        },
+        classic,
     };
     // Only facts carrying every tag asked for, and matching `filter`, before ranking.
     let mut only: Vec<search::Filter> = tags

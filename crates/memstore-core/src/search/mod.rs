@@ -78,6 +78,12 @@ pub struct Rank {
     /// episodes (and the other items of its list, the same entity and predicate) as [`Hit::group`], and a
     /// group is one of the `k` hits. 0 doesn't group. Passages ignore it.
     pub group: usize,
+    /// Rank facts as before #273, for a scope whose admins asked (`Settings::classic_ranking`): one keyword
+    /// ranking (BM25 over a fact's subject, predicate and value alike, any of the terms) and the nearest ones,
+    /// fused by reciprocal rank, each scaled by recency as of `as_of`; a pool of `FETCH_MULTIPLE` rows per hit
+    /// asked for; no keyword rescoring of vector-only candidates, no time window, no near-duplicate folding and
+    /// no groups. Passages ignore it.
+    pub classic: bool,
 }
 
 impl Rank {
@@ -87,6 +93,7 @@ impl Rank {
             as_of: Some(crate::now_micros()),
             diverse: false,
             group: 0,
+            classic: false,
         }
     }
     /// Match alone.
@@ -95,6 +102,7 @@ impl Rank {
             as_of: None,
             diverse: false,
             group: 0,
+            classic: false,
         }
     }
 }
@@ -2428,9 +2436,11 @@ const MAX_TERMS: usize = 256;
 /// The keyword queries a fact search runs, each its own ranked list, and how much it weighs in a fact's
 /// keyword score: BM25F over the fields ([`FTS_FIELDS`]) with any of the terms, the same with all of them
 /// (`MEMSTORE_RANK_AND`), and neighbouring terms as phrases (one word between allowed) in the value or quote
-/// (`MEMSTORE_RANK_PHRASE`).
+/// (`MEMSTORE_RANK_PHRASE`). A [`Rank::classic`] search runs the one any-terms query, over the subject, predicate
+/// and value alike, as BM25 over their text together did before #273.
 fn keyword_queries(
     terms: &[String],
+    classic: bool,
 ) -> Result<Vec<(lance_index::scalar::inverted::query::FtsQuery, f32)>> {
     use lance_index::scalar::inverted::query::{
         BooleanQuery, CombinedFieldsQuery, FtsQuery, Occur, Operator, PhraseQuery,
@@ -2448,7 +2458,10 @@ fn keyword_queries(
     }
     let fields: Vec<(&str, f32)> = FTS_FIELDS
         .iter()
-        .map(|(col, name, w)| (*col, knob(&format!("W_{name}"), *w)))
+        .map(|(col, name, w)| match classic {
+            true => (*col, f32::from(["VALUE", "SUBJECT", "PRED"].contains(name))),
+            false => (*col, knob(&format!("W_{name}"), *w)),
+        })
         .filter(|(_, w)| *w > 0.0)
         .collect();
     let least = fields.iter().map(|f| f.1).fold(f32::INFINITY, f32::min);
@@ -2462,6 +2475,9 @@ fn keyword_queries(
         Ok(FtsQuery::CombinedFields(q))
     };
     let mut out = vec![(combined(Operator::Or)?, 1.0)];
+    if classic {
+        return Ok(out);
+    }
     let and = knob("AND", 2.0);
     if distinct.len() > 1 && and > 0.0 {
         out.push((combined(Operator::And)?, and));
@@ -2514,6 +2530,7 @@ pub async fn search(
         ),
         diverse: false,
         group: 0,
+        classic: false,
     };
     session.search(store, who, query, k, valid_at, rank).await
 }
@@ -2527,7 +2544,7 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
     let q = Float32Array::from(embed_text(query).await?);
     let index = open_cached(store, scope).await?;
     store.fact_files(scope, &index.held).await?;
-    let keyword = keyword_queries(&fact_terms(query))?;
+    let keyword = keyword_queries(&fact_terms(query), false)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
         for (k, _) in &keyword {
             let mut scan = ds.scan();
@@ -2583,7 +2600,12 @@ pub async fn search_with(
     filter: Option<&Filter>,
     rank: Rank,
 ) -> Result<Vec<Hit>> {
-    let mut pool = (knob("POOL", FACT_POOL as f32) as usize).max(1);
+    // A classic ranking's pool grows with `k`, as its lists did before #273.
+    let mut pool = match rank.classic {
+        true => k * FETCH_MULTIPLE,
+        false => knob("POOL", FACT_POOL as f32) as usize,
+    }
+    .max(1);
     let mut out: Vec<Hit> = vec![];
     let mut shown: HashSet<String> = HashSet::new();
     loop {
@@ -2687,7 +2709,7 @@ async fn ranked(
                 .map(|d| d.date_naive())
         })
         .unwrap_or_else(|| chrono::Utc::now().date_naive());
-    let window = when::window(query, today).filter(|_| knob("TIME", 1.0) > 0.0);
+    let window = when::window(query, today).filter(|_| !rank.classic && knob("TIME", 1.0) > 0.0);
     let mut ordered = fact_terms(query);
     // The years of the time the query names are the time term's to rank by: as words they match every fact of
     // any date that writes the same digits. (`TIME_WORDS=2` drops a month's day numbers too; no better.)
@@ -2709,7 +2731,7 @@ async fn ranked(
     // The query's words as the full-text index holds them (stemmed, stop words out), to tell which facts the
     // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
     let q_stems: HashSet<String> = stems(&ordered.join(" "));
-    let keyword = keyword_queries(&ordered)?;
+    let keyword = keyword_queries(&ordered, rank.classic)?;
     let q_vec = Float32Array::from(embed_text(query).await?);
     slow.mark("embed");
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
@@ -2966,7 +2988,7 @@ async fn ranked(
         .filter(|h| h.signals[0] == 0.0 && h.terms_matched > 0 && !h.from_tail)
         .map(|h| Lit::Str(h.fact.fact_id.clone()))
         .collect();
-    if !unscored.is_empty() && !keyword.is_empty() {
+    if !unscored.is_empty() && !keyword.is_empty() && !rank.classic {
         let only = Filter::In(Col::FactId, unscored.clone()).to_sql();
         let scored = futures::future::try_join_all(parts.iter().map(|(ds, _)| {
             let (only, n, any_terms) = (&only, unscored.len(), &keyword[0].0);
@@ -3047,7 +3069,7 @@ async fn ranked(
     // Fuse the keyword and vector signals. Each is a fact's keyword score (BM25F, see `keyword_queries`) and
     // its cosine similarity (1 - d/2 for unit vectors at squared L2 distance d), optionally scaled by recency
     // (`MEMSTORE_RANK_RECENCY`, off by default: the time a query names is the time term, below).
-    let recency = knob("RECENCY", 0.0) > 0.0;
+    let recency = rank.classic || knob("RECENCY", 0.0) > 0.0;
     for h in out.iter_mut() {
         h.recency = match recency {
             true => recency_bias(h.fact.valid_from, rank.as_of),
@@ -3067,7 +3089,7 @@ async fn ranked(
     // a fact lacks counts 0); with fewer than 3 hits in a list its scores say little, and reciprocal-rank
     // fusion (k = 60) ranks instead.
     let alpha = knob("ALPHA", 0.4);
-    if n_kw >= 3 && n_sem >= 3 && knob("RRF", 0.0) == 0.0 {
+    if n_kw >= 3 && n_sem >= 3 && !rank.classic && knob("RRF", 0.0) == 0.0 {
         let span = |v: &mut dyn Iterator<Item = f32>| {
             v.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| {
                 (lo.min(x), hi.max(x))
@@ -3137,7 +3159,7 @@ async fn ranked(
             .collect()
     };
     let mut kept: Vec<Hit> = Vec::with_capacity(out.len());
-    if knob("DEDUP", 1.0) > 0.0 {
+    if !rank.classic && knob("DEDUP", 1.0) > 0.0 {
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         for h in out {
             match seen.entry((h.fact.entity.clone(), same(&h.fact.value))) {

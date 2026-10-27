@@ -253,6 +253,7 @@ pub(super) async fn search(
         diverse: false,
         // Results are grouped per entity below.
         group: 0,
+        classic: false,
     };
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.
     let record_at = ask.valid_at.or(ask.rank_at).or(Some(i64::MAX));
