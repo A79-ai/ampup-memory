@@ -775,6 +775,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"calls": [[{"id": entity_ids, "include": ["evidence"]}]]}),
                     &mine_facts,
                 ),
+                // A count's citations: each group's members and the facts that put them there.
+                (
+                    "/query",
+                    json!({"calls": [[{"find": "count", "group_by": "owner", "include": ["evidence"], "limit": 500}]]}),
+                    &mine_facts,
+                ),
                 (
                     "/query",
                     json!({"calls": [[{"find": "passages", "text": "owner", "limit": 100}]]}),
@@ -880,6 +886,11 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 (
                     "query_memory",
                     json!({"query": {"find": "facts", "time": "all", "limit": 500}}),
+                    mine_facts.clone(),
+                ),
+                (
+                    "query_memory",
+                    json!({"query": {"find": "count", "group_by": "owner", "include": ["evidence"], "limit": 500}}),
                     mine_facts.clone(),
                 ),
                 (

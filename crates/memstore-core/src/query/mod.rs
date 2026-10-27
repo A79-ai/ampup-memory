@@ -13,7 +13,8 @@
 //! ```
 //!
 //! `find`: `entities` (cards: each entity's values), `facts`, `count` (with `group_by` and
-//! `metrics`), `changes` (what started or ended in a window, or ever), `passages` (snippets of
+//! `metrics`; `include: ["evidence"]` cites, per group, up to `limit` of the entities it counted with
+//! the facts that put each there), `changes` (what started or ended in a window, or ever), `passages` (snippets of
 //! source text with ids; the same ids read the whole text) or `schema`. `where`
 //! clauses all hold; each is `{"attr", <op>: value}` (`eq ne in gt gte lt lte between exists
 //! missing contains older_than within`), `{"rel": attr, "to": query}` (follow a reference),
@@ -772,7 +773,7 @@ fn cursor_pin(v: &Value) -> Result<Option<crate::PagePin>> {
 }
 
 /// `{"metric": name, ...}`: the schema's stored count, plus the caller's extra `where` clauses
-/// and its `time`, `group_by` and `limit`. Anything else is passed through unchanged.
+/// and its `time`, `group_by`, `limit` and `include`. Anything else is passed through unchanged.
 fn expand_metric(v: &Value, schema: Option<&Schema>) -> Result<Value> {
     let Some(name) = v.get("metric") else {
         return Ok(v.clone());
@@ -806,12 +807,12 @@ fn expand_metric(v: &Value, schema: Option<&Schema>) -> Result<Value> {
                     None => return bad(format!("metric {name}: stored where is not a list")),
                 }
             }
-            "time" | "group_by" | "limit" => {
+            "time" | "group_by" | "limit" | "include" => {
                 q[k.as_str()] = extra.clone();
             }
             other => {
                 return bad(format!(
-                    "a metric query takes where, time, group_by and limit, not {other:?}"
+                    "a metric query takes where, time, group_by, limit and include, not {other:?}"
                 ));
             }
         }
@@ -2558,8 +2559,111 @@ impl Exec<'_> {
                 Value::Object(g)
             })
             .collect();
+        if q.evidence {
+            let cited = self.count_citations(q, &buckets, &numeric).await?;
+            for (g, c) in groups.iter_mut().zip(cited) {
+                g["members"] = c;
+            }
+        }
         groups.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
         Ok(json!({"find": "count", "total": total, "groups": groups}))
+    }
+
+    /// Per group (in `buckets`' order), the first `limit` entities it counted, each with the facts that
+    /// put it there: its `where` and `group_by` attributes and the numbers summed, each with its source
+    /// episodes and quote. A `group_by` path (`owner.name`) cites the reference and the target's value.
+    async fn count_citations(
+        &self,
+        q: &Query,
+        buckets: &BTreeMap<Vec<&str>, Vec<&String>>,
+        numeric: &BTreeSet<String>,
+    ) -> Result<Vec<Value>> {
+        let mut preds: BTreeSet<String> = numeric.clone();
+        for c in &q.clauses {
+            if let Clause::Attr { attr, .. } | Clause::Rel { attr, .. } = c {
+                preds.insert(attr.clone());
+            }
+        }
+        // (head on the counted entity, tail on its target) per group_by; tail None when not a path.
+        let paths: Vec<(String, Option<String>)> = q
+            .group_by
+            .iter()
+            .map(|g| match g.split_once('.') {
+                None => (alias_name(g), None),
+                Some((h, t)) => (h.to_string(), Some(alias_name(t))),
+            })
+            .collect();
+        preds.extend(paths.iter().map(|(h, _)| h.clone()));
+        let cited: BTreeSet<String> = buckets
+            .values()
+            .flat_map(|m| m.iter().take(q.limit).map(|e| (*e).clone()))
+            .collect();
+        let preds: Vec<String> = preds.into_iter().collect();
+        let mut facts_of: HashMap<String, Vec<Fact>> = HashMap::new();
+        for f in self.facts_of(&cited, Some(&preds), q.time).await? {
+            facts_of.entry(f.entity.clone()).or_default().push(f);
+        }
+        let tails: BTreeSet<String> = paths.iter().filter_map(|(_, t)| t.clone()).collect();
+        let mut target_facts: HashMap<String, Vec<Fact>> = HashMap::new();
+        if !tails.is_empty() {
+            let heads: BTreeSet<&str> = paths
+                .iter()
+                .filter(|(_, t)| t.is_some())
+                .map(|(h, _)| h.as_str())
+                .collect();
+            let targets: BTreeSet<String> = facts_of
+                .values()
+                .flatten()
+                .filter(|f| heads.contains(f.predicate.as_str()))
+                .map(|f| f.value_ref.clone().unwrap_or_else(|| f.value.clone()))
+                .collect();
+            let tails: Vec<String> = tails.into_iter().collect();
+            for f in self.facts_of(&targets, Some(&tails), q.time).await? {
+                target_facts.entry(f.entity.clone()).or_default().push(f);
+            }
+        }
+        let cite = |f: &Fact| {
+            let mut v = self.json_value(f, true);
+            v["entity"] = json!(f.entity);
+            v["predicate"] = json!(f.predicate);
+            v
+        };
+        Ok(buckets
+            .iter()
+            .map(|(key, members)| {
+                let out: Vec<Value> = members
+                    .iter()
+                    .take(q.limit)
+                    .map(|e| {
+                        let mut facts = vec![];
+                        for f in facts_of.get(*e).into_iter().flatten() {
+                            // A many-valued group_by attribute: only the value this group is for.
+                            let other_group = paths.iter().zip(key).any(|((h, t), k)| {
+                                t.is_none() && *h == f.predicate && f.value != *k
+                            });
+                            if other_group {
+                                continue;
+                            }
+                            facts.push(cite(f));
+                            let target = f.value_ref.as_ref().unwrap_or(&f.value);
+                            for ((h, t), k) in paths.iter().zip(key) {
+                                let Some(t) = t else { continue };
+                                if *h != f.predicate {
+                                    continue;
+                                }
+                                for tf in target_facts.get(target).into_iter().flatten() {
+                                    if tf.predicate == *t && tf.value == *k {
+                                        facts.push(cite(tf));
+                                    }
+                                }
+                            }
+                        }
+                        json!({"id": e, "facts": facts})
+                    })
+                    .collect();
+                json!(out)
+            })
+            .collect())
     }
 
     async fn changes(&self, q: &Query) -> Result<Value> {

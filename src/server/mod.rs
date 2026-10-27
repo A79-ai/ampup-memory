@@ -8758,8 +8758,9 @@ reference; {\"rel_from\": a, \"from\": query} finds what another entity points a
 text (rank by keyword and meaning), select (attributes; \"@PATH@\" follows a reference), \
 group_by (an attribute, a dotted path like \"@PATH@\", or a list of them) and metrics \
 ([\"count\", {\"sum\": attr}]) for find count. Prefer a named metric listed below when one fits: {\"metric\": name}, \
-optionally with extra where clauses, time, group_by or limit. order (\"relevance\", \"time\", \
-\"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes), \
+optionally with extra where clauses, time, group_by, limit or include. order (\"relevance\", \"time\", \
+\"id\" or [{\"by\": attr, \"dir\": \"desc\"}]), include ([\"evidence\"]: source episodes and quotes; on a count, \
+each group's members, up to limit, with the facts that put them there), \
 limit (at most 500; a result with more returns a cursor: send the same query with \"cursor\" for the next page). find passages searches source text (messages, notes, documents, transcripts): text ranks by keyword and \
 meaning; about (an id, ids, or a query) keeps sources about those entities or their parts, up to two \
 hops@PARTS@; evidence filters by source and time ({\"source\": [\"email\"], \"occurred\": \

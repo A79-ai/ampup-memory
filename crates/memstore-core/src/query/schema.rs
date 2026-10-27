@@ -188,8 +188,14 @@ mod outcomes_tests {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MetricDef {
+    /// What a page shows over the number ("Open pipeline by stage"); the name when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// The sections a page groups its metrics under (`pipeline`, `objections`), lower_snake_case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// A `find: count` query. A caller may add `where` clauses and set `time`, `group_by` and
     /// `limit`; the rest stays as written.
     pub query: serde_json::Value,
@@ -478,6 +484,12 @@ impl Schema {
                 is_ident(m),
                 "metric name {m:?} must be lower_snake_case and not start with _"
             );
+            for t in &def.tags {
+                ensure!(
+                    is_ident(t),
+                    "metric {m}: tag {t:?} must be lower_snake_case and not start with _"
+                );
+            }
             let q = def.query.as_object();
             ensure!(
                 q.and_then(|q| q.get("find")).and_then(|f| f.as_str()) == Some("count"),
@@ -831,6 +843,9 @@ impl Schema {
         }
         for (m, def) in &self.metrics {
             out.push_str(&format!("\n- metric {m}: {}", def.description));
+            if !def.tags.is_empty() {
+                out.push_str(&format!(" [{}]", def.tags.join(", ")));
+            }
         }
         for g in &self.guidance {
             out.push_str(&format!("\n{g}"));
