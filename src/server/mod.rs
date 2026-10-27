@@ -6274,6 +6274,25 @@ async fn directory_change(
             }
         });
     }
+    if req["op"] == "get_schema" {
+        // The schema an org's memory is typed with, on `branch` (main unless named), and with `history` every
+        // version committed there, oldest first. Members read it as they read the org's memory: it holds no
+        // memory, only the types and what the `extract` section names.
+        let org = req["org"].as_str().unwrap_or_default();
+        let dir = Directory::load(&store).await?;
+        if !superuser && !via.operator && !dir.access(who.user(), via).contains_key(org) {
+            return Err(Refused(format!("{} is not a member of org {org}", who.user())).into());
+        }
+        let scope = Scope::org(org).map_err(|e| Refused(e.to_string()))?;
+        let branch = req["branch"].as_str().unwrap_or(MAIN);
+        let schema = store.schema(&scope, branch).await?;
+        let mut out = json!({"schema": schema.as_deref()});
+        if req["history"] == true {
+            let history = store.schema_history(&scope, branch).await?;
+            out["history"] = json!(history.iter().map(|s| &**s).collect::<Vec<_>>());
+        }
+        return Ok(out);
+    }
     // A key's hash is computed here from the key, never taken from the client (see `Change::CreateKey`).
     if req["op"] == "create_key" && req.get("sha256").is_some() {
         let msg = "a new key's hash is computed by the server: send the key itself (`memstore apikey create`)";

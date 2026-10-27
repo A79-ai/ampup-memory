@@ -4,6 +4,7 @@ import { signIn, signOut, useSession } from "next-auth/react";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { browse, me as loadMe, namespaces as loadNamespaces } from "./api";
 import { Inspector } from "./inspector";
+import { Schema } from "./schema";
 import { Tools } from "./tools";
 import { Tree } from "./tree";
 import type { Branch, Focus, Me, Namespace, Selection } from "./types";
@@ -13,6 +14,7 @@ import type { Branch, Focus, Me, Namespace, Selection } from "./types";
 //   #/x/<episode id>        an episode    #/q/<text>             a search
 //   #/s/skills/<slug>       a compiled skill (or the index)
 //   #/t/<tool>              the Tools tab, a tool picked
+//   #/c                     the Schema tab
 // Each segment is URI-encoded, so one may hold `/`. `?ns=` picks the memstore (a `memstore-*` namespace on
 // GKE), `?org=&team=` (or `?scope=`) the memory within it and `?branch=` the branch read (main by default).
 function toHash(f: Focus | null): string {
@@ -31,11 +33,13 @@ function toHash(f: Focus | null): string {
       return `#/q/${encodeURIComponent(f.query)}`;
     case "tools":
       return `#/t/${encodeURIComponent(f.tool ?? "")}`;
+    case "schema":
+      return "#/c/";
   }
 }
 
 function fromHash(h: string): Focus | null {
-  const m = /^#\/([fesxqt])\/(.*)$/.exec(h);
+  const m = /^#\/([fesxqtc])\/(.*)$/.exec(h);
   if (!m) return null;
   const segs = m[2] ? m[2].split("/").map(decodeURIComponent) : [];
   switch (m[1]) {
@@ -49,6 +53,8 @@ function fromHash(h: string): Focus | null {
       return { kind: "episode", id: decodeURIComponent(m[2]) };
     case "t":
       return { kind: "tools", tool: decodeURIComponent(m[2]) || undefined };
+    case "c":
+      return { kind: "schema" };
     default:
       return { kind: "search", query: decodeURIComponent(m[2]) };
   }
@@ -282,10 +288,13 @@ export function Browser() {
         )}
         <nav className="tabs" aria-label="View">
           <button
-            className={focus?.kind !== "tools" ? "tab tab-on" : "tab"}
+            className={focus?.kind !== "tools" && focus?.kind !== "schema" ? "tab tab-on" : "tab"}
             onClick={() => go({ kind: "folder", path: [] })}
           >
             Browse
+          </button>
+          <button className={focus?.kind === "schema" ? "tab tab-on" : "tab"} onClick={() => go({ kind: "schema" })}>
+            Schema
           </button>
           <button className={focus?.kind === "tools" ? "tab tab-on" : "tab"} onClick={() => go({ kind: "tools" })}>
             Tools
@@ -337,6 +346,8 @@ export function Browser() {
         <SignIn loading={signedIn === "loading"} />
       ) : !sel.ns ? (
         <Namespaces list={nss?.list} onPick={(ns) => choose({ ns })} />
+      ) : focus?.kind === "schema" ? (
+        <Schema key={search} sel={sel} />
       ) : focus?.kind === "tools" ? (
         <main className="split">
           <Tools key={search} sel={sel} tool={focus.tool} onFocus={go} />

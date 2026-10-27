@@ -14,6 +14,9 @@ A browser for the GKE dev loop's memstores (`deploy/gke`): one per `memstore-*` 
   with none the page says which have them. A memstore whose `/browse` predates `skills/` (an experiment's
   namespace pinned to an older build) shows them from its MCP `skills` tool instead; it can't list its
   branches, so the branch is typed.
+- **Schema**: the memory's schema as cards: the source prefixes its `extract` section reads, the versions
+  committed on the branch (with the prefixes each added or dropped), every type with its predicates, the guidance,
+  and the raw JSON. It reads `/browse`'s `schema` op.
 - **Tools**: call the memory's MCP tools (`search_memory`, `query_memory`, `get_entity`, `get_episode`, and
   any others the server offers) with JSON arguments, and see what an agent would get.
 
@@ -42,7 +45,7 @@ scope in its catalog (`MEMSTORE_SERVE_ANY_SCOPE`), which the scope picker lists.
 
 Links: `?ns=<namespace>&scope=<scope>&branch=<branch>`, then `#/f/<path>` a folder, `#/e/entities/<type>/<key>`
 an entity, `#/s/skills/<slug>` a compiled skill (`…/index` the routing index), `#/x/<episode id>`
-an episode, `#/q/<text>` a search, `#/t/<tool>` the Tools tab.
+an episode, `#/q/<text>` a search, `#/t/<tool>` the Tools tab, `#/c` the Schema tab.
 
 ## Vercel
 

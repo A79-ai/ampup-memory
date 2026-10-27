@@ -181,6 +181,15 @@ pub enum OrgCmd {
     List,
     /// An org's teams, members and memory profile
     Show { org: Option<String> },
+    /// The schema an org's memory is typed with (its `extract` section included), through the server; with
+    /// --history every version committed on the branch, oldest first
+    Schema {
+        org: Option<String>,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long)]
+        history: bool,
+    },
     /// Delete an org and all its memory, for good (the operator only): its keys and identity provider
     /// stop working, its members lose it, and its and its teams' tables, episode bodies and search
     /// indexes are deleted from storage. Run it again to finish a delete that stopped halfway
@@ -1007,6 +1016,11 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         }
         PeopleCmd::Org(OrgCmd::List) => print_json(&to.view(None).await?)?,
         PeopleCmd::Org(OrgCmd::Show { org }) => print_json(&to.view(Some(&org_of(org)?)).await?)?,
+        PeopleCmd::Org(OrgCmd::Schema {
+            org,
+            branch,
+            history,
+        }) => print_json(&to.schema_of(&org_of(org)?, branch, *history).await?)?,
         PeopleCmd::Org(OrgCmd::Settings {
             org,
             team,
@@ -1680,6 +1694,33 @@ impl Target<'_> {
                     client::call("POST", "/admin", Some(json!({"op": "show", "org": org}))).await?;
                 Ok(v["view"].clone())
             }
+        }
+    }
+
+    /// An org's schema on `branch` (null when untyped), and with `history` every version there.
+    async fn schema_of(&self, org: &str, branch: &str, history: bool) -> Result<Value> {
+        match self.store {
+            Some(store) => {
+                let scope = crate::Scope::org(org)?;
+                let mut out = json!({"schema": store.schema(&scope, branch).await?.as_deref()});
+                if history {
+                    out["history"] = json!(
+                        store
+                            .schema_history(&scope, branch)
+                            .await?
+                            .iter()
+                            .map(|s| &**s)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                Ok(out)
+            }
+            None => client::call(
+                "POST",
+                "/admin",
+                Some(json!({"op": "get_schema", "org": org, "branch": branch, "history": history})),
+            )
+            .await,
         }
     }
 

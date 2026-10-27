@@ -13,7 +13,8 @@
 //! Requests: `{"op": "ls", "path": [...], "limit"?, "after"?}` lists a folder (children sorted by name,
 //! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts;
 //! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
-//! the scope's branches, each with how many compiled skills the caller may read there.
+//! the scope's branches, each with how many compiled skills the caller may read there; `{"op": "schema"}` reads
+//! the scope's schema on the branch read, with every version committed there.
 
 use std::collections::BTreeMap;
 
@@ -97,7 +98,16 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
             episode(store, session, who, id).await
         }
         "branches" => branches(store, session.scope(), who).await,
-        op => Err(bad(format!("unknown op {op:?}: ls, episode or branches"))),
+        // The schema the memory is typed with on the branch read, and every version committed there (oldest
+        // first): it holds no memory, only the types and what its `extract` section names.
+        "schema" => {
+            let history: Vec<&crate::query::schema::Schema> =
+                session.vis().schemas.iter().map(|s| &**s).collect();
+            Ok(json!({"schema": session.schema().as_deref(), "history": history}))
+        }
+        op => Err(bad(format!(
+            "unknown op {op:?}: ls, episode, branches or schema"
+        ))),
     }
 }
 
