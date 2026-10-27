@@ -950,6 +950,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     listed,
                     "{w} {url}: {raw}"
                 );
+                // query_memory (the page's raw-episode search) is listed on the same surface and no other.
+                assert_eq!(
+                    status == 200 && raw.contains("\"name\":\"query_memory\""),
+                    listed,
+                    "{w} {url} query_memory: {raw}"
+                );
                 checked += 1;
             }
             checked

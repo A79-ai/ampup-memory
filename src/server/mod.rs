@@ -8054,7 +8054,11 @@ async fn mcp(
             // What the caller may call, narrowed to the surface the server lists; the default one in its own
             // order, the entry point first.
             let tools = tools.as_array_mut().unwrap();
-            tools.retain(|t| listed.offers(t["name"].as_str().unwrap_or_default()));
+            // The browser surface also lists query_memory, whose `passages` search the page's raw-episode arm uses.
+            tools.retain(|t| {
+                let name = t["name"].as_str().unwrap_or_default();
+                listed.offers(name) || (browser && name == "query_memory")
+            });
             // The memory browser page's connector (`?surface=browser`) lists its two read tools, so a page can
             // name them; the agents' connector never does.
             if browser && may_read {
