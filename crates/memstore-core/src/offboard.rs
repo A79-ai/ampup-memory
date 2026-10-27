@@ -57,6 +57,9 @@ const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
 /// A table rewritten in place carries this property: when its last rewrite committed (ms since the epoch). Set by
 /// the commit that swaps the files, so `serve`'s ledger compaction knows how long ago the last one was.
 pub const COMPACTED_AT_PROP: &str = "memstore.compacted-at";
+/// A scope's episodes table carries this property: when `serve`'s nightly maintenance window last finished with
+/// the scope (ms since the epoch), so the next night takes the scopes least recently maintained first.
+pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// How often a pass is started again from a fresh read after another rewrite of the table landed first (a forget
 /// racing a compaction): each try either lands or gives up with nothing of it committed.
 const MEANWHILE_TRIES: u32 = 5;
@@ -1363,10 +1366,11 @@ impl Store {
     /// Finish every rewrite of a table of `ns` that stopped after its commit, and delete the files of passes that
     /// never landed ([`Store::sweep_rewrite`]): run before anything else of a forget or a purge, which may find
     /// nothing left to remove in that table and so never rewrite it again.
-    pub(crate) async fn sweep_rewrites(&self, ns: &str) -> Result<()> {
+    pub(crate) async fn sweep_rewrites(&self, ns: &str) -> Result<usize> {
         let nsi = NamespaceIdent::new(ns.into());
+        let mut n = 0;
         if !self.catalog().namespace_exists(&nsi).await? {
-            return Ok(());
+            return Ok(n);
         }
         for t in self.catalog().list_tables(&nsi).await? {
             let marked = match self.catalog().load_table(&t).await {
@@ -1379,11 +1383,56 @@ impl Store {
                 Err(e) => return Err(e).with_context(|| format!("load {t}")),
             };
             if marked {
-                self.sweep_rewrite(&t).await?;
+                n += self.sweep_rewrite(&t).await?;
                 self.forget_cached(ns, t.name());
             }
         }
-        Ok(())
+        Ok(n)
+    }
+
+    /// [`Store::sweep_rewrites`] for a scope's tables: what a rewrite that stopped after its commit left (the
+    /// replaced snapshots and the files only they referenced) and the files of passes that never landed and are an
+    /// hour old. Returns how many files were deleted.
+    pub async fn sweep_scope_rewrites(&self, scope: &Scope) -> Result<usize> {
+        self.sweep_rewrites(&scope.namespace()).await
+    }
+
+    /// When the nightly maintenance window last finished with `scope` (ms since the epoch), as the scope's
+    /// episodes table records it ([`MAINTAINED_AT_PROP`]), so the window takes the least recently maintained
+    /// scopes first across restarts. None if never, or if the scope has no episodes table.
+    pub async fn maintained_at(&self, scope: &Scope) -> Result<Option<i64>> {
+        let nsi = NamespaceIdent::new(scope.namespace());
+        let ident = TableIdent::new(nsi.clone(), EPISODES.into());
+        if !self.catalog().namespace_exists(&nsi).await?
+            || !self.catalog().table_exists(&ident).await?
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .load_fresh(&ident)
+            .await?
+            .metadata()
+            .properties()
+            .get(MAINTAINED_AT_PROP)
+            .and_then(|v| v.parse().ok()))
+    }
+
+    /// Record that the nightly maintenance window finished with `scope` at `at_ms` ([`Store::maintained_at`]): a
+    /// property of its episodes table, no rows. Nothing if it has none.
+    pub async fn set_maintained_at(&self, scope: &Scope, at_ms: i64) -> Result<()> {
+        let nsi = NamespaceIdent::new(scope.namespace());
+        let ident = TableIdent::new(nsi.clone(), EPISODES.into());
+        if !self.catalog().namespace_exists(&nsi).await?
+            || !self.catalog().table_exists(&ident).await?
+        {
+            return Ok(());
+        }
+        self.update_props(
+            &ident,
+            &[(MAINTAINED_AT_PROP.to_string(), at_ms.to_string())],
+            &[],
+        )
+        .await
     }
 
     /// Finish a rewrite of `ident` that has committed ([`SWEEP_PROP`] names its sweep file, which lists the

@@ -3676,8 +3676,37 @@ impl Store {
         system: bool,
     ) -> Result<Vec<(String, usize, usize)>> {
         let ns = scope.namespace();
-        let mut out = vec![];
-        let system_tables = [
+        let mut out = match system {
+            true => self.maintain_system(keep, over).await?,
+            false => vec![],
+        };
+        let tables = [
+            EPISODES,
+            FACTS,
+            QUOTES,
+            SCHEMAS,
+            CLOSURES,
+            EXTRACTIONS,
+            RETRACTIONS,
+            RETENTION,
+            AGGREGATES,
+            AGG_REQUESTS,
+            QA_LOG,
+            FEEDBACK,
+        ]
+        .map(|name| (ns.as_str(), name));
+        out.extend(self.maintain_tables(&tables, keep, over).await?);
+        Ok(out)
+    }
+
+    /// [`Store::maintain_over`] of the system tables alone (the ledger, the directory and its snapshots,
+    /// installations, key usage, the audit log): they are the catalog's, not a scope's.
+    pub async fn maintain_system(
+        &self,
+        keep: usize,
+        over: usize,
+    ) -> Result<Vec<(String, usize, usize)>> {
+        let tables = [
             (SYSTEM_NS, LEDGER),
             (SYSTEM_NS, DIRECTORY),
             (SYSTEM_NS, DIRECTORY_SNAPSHOT),
@@ -3685,21 +3714,17 @@ impl Store {
             (SYSTEM_NS, KEY_USAGE),
             (SYSTEM_NS, crate::audit::AUDIT),
         ];
-        let system_tables = if system { &system_tables[..] } else { &[] };
-        for &(tns, name) in system_tables.iter().chain(&[
-            (ns.as_str(), EPISODES),
-            (ns.as_str(), FACTS),
-            (ns.as_str(), QUOTES),
-            (ns.as_str(), SCHEMAS),
-            (ns.as_str(), CLOSURES),
-            (ns.as_str(), EXTRACTIONS),
-            (ns.as_str(), RETRACTIONS),
-            (ns.as_str(), RETENTION),
-            (ns.as_str(), AGGREGATES),
-            (ns.as_str(), AGG_REQUESTS),
-            (ns.as_str(), QA_LOG),
-            (ns.as_str(), FEEDBACK),
-        ]) {
+        self.maintain_tables(&tables, keep, over).await
+    }
+
+    async fn maintain_tables(
+        &self,
+        tables: &[(&str, &str)],
+        keep: usize,
+        over: usize,
+    ) -> Result<Vec<(String, usize, usize)>> {
+        let mut out = vec![];
+        for &(tns, name) in tables {
             let ident = TableIdent::new(NamespaceIdent::new(tns.into()), name.into());
             if !self.has_table(&ident).await? {
                 continue;
@@ -7467,7 +7492,7 @@ async fn read_task(table: &Table, task: FileScanTask) -> Result<Vec<RecordBatch>
 
 /// Object stores and catalogs answer some requests with transient 5xx / throttling errors and
 /// expect a retry. Anything else (not found, denied, a commit conflict) is returned at once.
-pub(crate) fn is_transient(e: &anyhow::Error) -> bool {
+pub fn is_transient(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}");
     [
         "status: 500",

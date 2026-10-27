@@ -31,6 +31,7 @@ pub mod cell;
 pub mod compaction;
 mod episode_page;
 mod join;
+pub mod maintenance;
 pub mod ratelimit;
 mod reads;
 mod reports;
@@ -1074,11 +1075,11 @@ pub async fn serve_with(
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `MEMSTORE_MAINTAIN_SECS`
     // (default 600; 0: never), keeping the newest `MEMSTORE_MAINTAIN_KEEP` (default 10) of a table that
-    // holds twice that. Each round also looks at the ledger's data files and each scope's summaries', and the
-    // writer lease's holder compacts them when they pile up (`compaction`, `MEMSTORE_LEDGER_COMPACT*`,
-    // `MEMSTORE_AGGREGATES_COMPACT*`).
+    // holds twice that. Each round also reads the ledger's status for its metrics. Nothing is rewritten here: the
+    // ledger's and each scope's summaries' compaction run in the nightly maintenance window (`maintenance`,
+    // `MEMSTORE_MAINTAIN_WINDOW`), which this timer's rounds open.
     let compact = compaction::Config::from_env()?;
-    let compact_aggregates = compaction::Config::aggregates_from_env()?;
+    let window = maintenance::Config::from_env()?;
     let every = std::env::var("MEMSTORE_MAINTAIN_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1101,7 +1102,7 @@ pub async fn serve_with(
                 // compaction), not again with every scope.
                 let mut system = cell::is_default();
                 let scopes = walk.next(&st, &store).await;
-                for scope in scopes.clone() {
+                for scope in scopes {
                     let with_system = std::mem::take(&mut system);
                     let maintained = store.maintain_over(&scope, keep, 2 * keep, with_system);
                     match crate::log_org::with(scope.org_name(), maintained).await {
@@ -1115,10 +1116,11 @@ pub async fn serve_with(
                         Err(e) => eprintln!("maintaining {scope} failed: {e:#}"),
                     }
                 }
-                compaction::round(&st, &compact).await;
-                compaction::aggregates_round(&st, &compact_aggregates, scopes);
+                compaction::observe(&st, &compact).await;
             }
         });
+        // The window is looked at as often as the rounds run, at least every minute.
+        maintenance::start(&state, window, Duration::from_secs(every.min(60)));
     }
     // What the first reads after a start need, loaded now rather than in a caller's request: the ledger every
     // scope's visibility reads (minutes to read cold where it holds thousands of files), the directory, and

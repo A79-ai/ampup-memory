@@ -182,8 +182,8 @@ enum Cmd {
     /// per commit. Servers keep running and never wait: ledger commits landing meanwhile are carried over. Prints
     /// the rows and a checksum as read, as carried over and as committed, and commits nothing unless the new files
     /// hold exactly the rows read. Run again after an interrupted run: it finishes that one's deletes first.
-    /// Logs each step (read, write, catch-up, swap, sweep) with its time to stderr. `serve` does this on its
-    /// maintenance timer up to MEMSTORE_LEDGER_COMPACT_MAX_FILES data files; past that, run this once
+    /// Logs each step (read, write, catch-up, swap, sweep) with its time to stderr. `serve` does this in its
+    /// nightly maintenance window up to MEMSTORE_LEDGER_COMPACT_MAX_FILES data files; past that, run this once
     CompactLedger {
         /// Report the ledger's files now and what a compaction would leave, writing nothing
         #[arg(long)]

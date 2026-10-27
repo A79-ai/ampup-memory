@@ -1,34 +1,33 @@
-//! The system ledger's compaction on `serve`'s maintenance timer.
+//! The system ledger's and each scope's summaries' compaction, in `serve`'s nightly maintenance window
+//! (`maintenance`).
 //!
 //! Every ledger commit appends a data file and a manifest to `memory_system.ledger`, and a cold read (each
 //! server's first, at start) reads them all: thousands of files make a start take minutes. `memstore
 //! compact-ledger` merges them ([`crate::Store::compact_ledger`]: one compare-and-set swap, writers' commits
-//! landing meanwhile carried over, then the replaced snapshots expired and their files deleted). Here the server
-//! does the same on its maintenance timer, so the count never grows that far again:
+//! landing meanwhile carried over, then the replaced snapshots expired and their files deleted). The server does
+//! the same in its nightly window, so the count never grows that far again:
 //!
 //! - only the writer lease's holder, through its fenced store, so two servers never compact at once and one that
-//!   lost the lease commits nothing;
+//!   lost the lease commits nothing; once a night, by the default cell, before the scopes;
 //! - when the ledger holds more than `MEMSTORE_LEDGER_COMPACT_FILES` (500) data files, or its last compaction is
-//!   older than `MEMSTORE_LEDGER_COMPACT_EVERY` (24h) and there are files to merge;
+//!   older than `MEMSTORE_LEDGER_COMPACT_EVERY` (24h, read as of the window's close) and there are files to merge;
 //! - never more than `MEMSTORE_LEDGER_COMPACT_MAX_FILES` (2000) files in one run: past that it logs (and
 //!   `memstore_ledger_compaction_cli_needed` says) that `memstore compact-ledger` is to be run once;
-//! - in a task of its own, one at a time, so the rest of the maintenance round never waits on it;
-//! - a run interrupted (the server killed, the lease lost) after its swap is finished by the next round's sweep,
+//! - a run interrupted (the server killed, the lease lost) after its swap is finished by the next night's sweep,
 //!   and one killed before it committed nothing (its files go with a sweep an hour later);
-//! - `MEMSTORE_LEDGER_COMPACT=off` turns it off (the metrics are still kept).
+//! - `MEMSTORE_LEDGER_COMPACT=off` turns it off (the metrics are still kept, every maintenance round).
 //!
 //! Each run logs one line (`ledger compaction: {...}`), counts only, and appends an audit row (kind
 //! `maintenance`, the operator's view).
 //!
-//! Each scope's summaries (`<namespace>.aggregates`) are compacted the same way, by the lease's holder of the
-//! cell that serves the scope: a summariser pass commits there, and every brief read plans and loads all of the
-//! table's files (ampup's grew to 4,800, and a cold `list_briefs` took 90 s). Past `MEMSTORE_AGGREGATES_COMPACT_FILES`
-//! (200) data files, or a day after the last compaction with files to merge, up to
-//! `MEMSTORE_AGGREGATES_COMPACT_MAX_FILES` (20,000); `MEMSTORE_AGGREGATES_COMPACT=off` turns it off. One scope at a
-//! time, in a task of its own, each logged (`aggregates compaction: {...}`, with the scope) and audited.
+//! Each scope's summaries (`<namespace>.aggregates`) are compacted the same way, in the window's turn for the
+//! scope, by the lease's holder of the cell that serves the scope: a summariser pass commits there, and every brief
+//! read plans and loads all of the table's files (ampup's grew to 4,800, and a cold `list_briefs` took 90 s). Past
+//! `MEMSTORE_AGGREGATES_COMPACT_FILES` (200) data files, or a day after the last compaction with files to merge, up
+//! to `MEMSTORE_AGGREGATES_COMPACT_MAX_FILES` (20,000); `MEMSTORE_AGGREGATES_COMPACT=off` turns it off. Each run
+//! logged (`aggregates compaction: {...}`, with the scope) and audited.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -100,7 +99,7 @@ impl Config {
 }
 
 /// `24h`, `90m`, `45s`, `2d`, or a number of seconds.
-fn duration(s: &str) -> Result<Duration> {
+pub(super) fn duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     let (n, per) = match s.char_indices().last() {
         Some((i, 'd')) => (&s[..i], 86_400),
@@ -148,15 +147,9 @@ pub fn plan(c: &Config, s: &LedgerStatus, now_ms: i64) -> Plan {
     Plan::Compact(if by_files { "files" } else { "age" })
 }
 
-/// A compaction (or sweep) of this server's is running.
-static RUNNING: AtomicBool = AtomicBool::new(false);
-/// When this server last logged that the ledger is too big for the timer (ms), so it says so hourly, not every
-/// round.
-static TOO_BIG_LOGGED: AtomicI64 = AtomicI64::new(0);
-
-/// One maintenance round's look at the ledger: the metrics on every server; a compaction or sweep, in a task of
-/// its own, on the lease's holder only.
-pub(super) async fn round(st: &Arc<State>, c: &Config) {
+/// One maintenance round's look at the ledger, on every server: its status read for the metrics, nothing
+/// written. A compaction runs only in the nightly window ([`ledger`]).
+pub(super) async fn observe(st: &Arc<State>, c: &Config) {
     let store = st.store.read().unwrap().clone();
     let status = match store.ledger_status().await {
         Ok(Some(s)) => s,
@@ -173,46 +166,37 @@ pub(super) async fn round(st: &Arc<State>, c: &Config) {
     if let Some(at) = status.compacted_at_ms {
         crate::metrics::LEDGER_COMPACTED_AT.set(at / 1000);
     }
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let plan = plan(c, &status, now_ms);
+    let plan = plan(c, &status, chrono::Utc::now().timestamp_millis());
     crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.set(i64::from(plan == Plan::TooBig));
-    if !c.on || plan == Plan::Nothing || !st.writer.holds() || !super::cell::is_default() {
-        return;
-    }
-    if plan == Plan::TooBig {
-        if now_ms - TOO_BIG_LOGGED.load(Ordering::Relaxed) >= 3_600_000 {
-            TOO_BIG_LOGGED.store(now_ms, Ordering::Relaxed);
-            eprintln!(
-                "ledger compaction: {}",
-                json!({"result": "needs_cli", "data_files": status.data_files, "max_files": c.max_files,
-                       "action": "run `memstore compact-ledger` once; the timer keeps it small from then on"})
-            );
-        }
-        return;
-    }
-    if RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    // Taken off however the run ends, an abort at shutdown included (even before the task first runs).
-    struct Done;
-    impl Drop for Done {
-        fn drop(&mut self) {
-            RUNNING.store(false, Ordering::Release);
-        }
-    }
-    let done = Done;
-    let store = st.writing_store();
-    st.background(async move {
-        let _done = done;
-        match plan {
-            Plan::Sweep => sweep(&store, &status).await,
-            Plan::Compact(trigger) => compact(&store, trigger, &status).await,
-            Plan::Nothing | Plan::TooBig => {}
-        }
-    });
 }
 
-async fn sweep(store: &Store, before: &LedgerStatus) {
+/// The nightly window's look at the system ledger (`maintenance`): swept or compacted as [`plan`] says, with the
+/// age trigger read as of `as_of_ms` (the window's close, so a table compacted at this hour last night is due
+/// again tonight). Each run logs its own line and audit row; this returns what the window's line says of it. An
+/// error is a status that couldn't be read or a run that failed.
+pub(super) async fn ledger(store: &Store, c: &Config, as_of_ms: i64) -> Result<Value> {
+    let Some(status) = store.ledger_status().await? else {
+        return Ok(json!({"result": "no_table"}));
+    };
+    let plan = plan(c, &status, as_of_ms);
+    crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.set(i64::from(plan == Plan::TooBig));
+    if !c.on {
+        return Ok(json!({"result": "off", "data_files": status.data_files}));
+    }
+    match plan {
+        Plan::Nothing => Ok(json!({"result": "not_due", "data_files": status.data_files})),
+        Plan::TooBig => {
+            let line = json!({"result": "needs_cli", "data_files": status.data_files, "max_files": c.max_files,
+                              "action": "run `memstore compact-ledger` once; the window keeps it small from then on"});
+            eprintln!("ledger compaction: {line}");
+            Ok(line)
+        }
+        Plan::Sweep => sweep(store, &status).await,
+        Plan::Compact(trigger) => compact(store, trigger, &status).await,
+    }
+}
+
+async fn sweep(store: &Store, before: &LedgerStatus) -> Result<Value> {
     let started = Instant::now();
     let result = store.sweep_ledger().await;
     let ms = started.elapsed().as_millis() as u64;
@@ -236,9 +220,10 @@ async fn sweep(store: &Store, before: &LedgerStatus) {
     ];
     audit(store, outcome, &counts, &mut line).await;
     eprintln!("ledger compaction: {line}");
+    result.map(|_| line)
 }
 
-async fn compact(store: &Store, trigger: &'static str, before: &LedgerStatus) {
+async fn compact(store: &Store, trigger: &'static str, before: &LedgerStatus) -> Result<Value> {
     let started = Instant::now();
     crate::take_ledger_wait();
     let result = store.compact_ledger(&crate::offboard::quiet).await;
@@ -295,80 +280,59 @@ async fn compact(store: &Store, trigger: &'static str, before: &LedgerStatus) {
     ];
     audit(store, outcome, &counts, &mut line).await;
     eprintln!("ledger compaction: {line}");
+    result.map(|_| line)
 }
 
-/// An aggregates compaction of this server's is running.
-static AGGREGATES_RUNNING: AtomicBool = AtomicBool::new(false);
-
-/// One maintenance round's look at the summaries of `scopes` (this cell's), on the lease's holder only: in a task
-/// of its own, each scope's table read, then swept or compacted as [`plan`] says, one scope at a time.
-pub(super) fn aggregates_round(st: &Arc<State>, c: &Config, scopes: Vec<crate::Scope>) {
-    if !c.on || scopes.is_empty() || !st.writer.holds() {
-        return;
+/// The nightly window's look at a scope's summaries (`maintenance`): swept or compacted as [`plan`] says, as of
+/// `as_of_ms`, as [`ledger`] does the ledger. Each run logs its own line (`aggregates compaction: {...}`, with the
+/// scope) and audit row; this returns what the window's line says of it.
+pub(super) async fn aggregates(
+    store: &Store,
+    scope: &crate::Scope,
+    c: &Config,
+    as_of_ms: i64,
+) -> Result<Value> {
+    let Some(status) = store.aggregates_status(scope).await? else {
+        return Ok(json!({"result": "no_table"}));
+    };
+    if !c.on {
+        return Ok(json!({"result": "off", "data_files": status.data_files}));
     }
-    if AGGREGATES_RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    struct Done;
-    impl Drop for Done {
-        fn drop(&mut self) {
-            AGGREGATES_RUNNING.store(false, Ordering::Release);
+    match plan(c, &status, as_of_ms) {
+        Plan::Nothing => Ok(json!({"result": "not_due", "data_files": status.data_files})),
+        Plan::TooBig => {
+            let line = json!({"scope": scope.to_string(), "result": "needs_cli", "data_files": status.data_files,
+                              "max_files": c.max_files,
+                              "action": format!("run `memstore compact-ledger --aggregates {scope}` once")});
+            eprintln!("aggregates compaction: {line}");
+            Ok(line)
         }
-    }
-    let done = Done;
-    let (store, c, st2) = (st.writing_store(), c.clone(), st.clone());
-    st.background(async move {
-        let _done = done;
-        for scope in scopes {
-            // The lease lost mid-round: the fenced store would refuse the commit anyway.
-            if !st2.writer.holds() {
-                return;
-            }
-            let status = match store.aggregates_status(&scope).await {
-                Ok(Some(s)) => s,
-                Ok(None) => continue,
-                Err(e) => {
-                    eprintln!(
-                        "aggregates compaction: {scope}'s summaries are unreadable: {}",
-                        super::writer::redacted(&e)
-                    );
-                    continue;
-                }
-            };
-            match plan(&c, &status, chrono::Utc::now().timestamp_millis()) {
-                Plan::Nothing => {}
-                Plan::TooBig => eprintln!(
-                    "aggregates compaction: {}",
-                    json!({"scope": scope.to_string(), "result": "needs_cli", "data_files": status.data_files,
-                           "max_files": c.max_files,
-                           "action": format!("run `memstore compact-ledger --aggregates {scope}` once")})
+        Plan::Sweep => {
+            let started = Instant::now();
+            let result = store.sweep_aggregates(scope).await;
+            let ms = started.elapsed().as_millis() as u64;
+            let (outcome, mut line) = match &result {
+                Ok(n) => (
+                    "swept",
+                    json!({"result": "swept", "files_deleted": n, "duration_ms": ms}),
                 ),
-                Plan::Sweep => {
-                    let started = Instant::now();
-                    let result = store.sweep_aggregates(&scope).await;
-                    let ms = started.elapsed().as_millis() as u64;
-                    let (outcome, mut line) = match &result {
-                        Ok(n) => ("swept", json!({"result": "swept", "files_deleted": n, "duration_ms": ms})),
-                        Err(e) => (
-                            "sweep_failed",
-                            json!({"result": "sweep_failed", "duration_ms": ms,
-                                   "error": super::writer::redacted(e)}),
-                        ),
-                    };
-                    line["scope"] = json!(scope.to_string());
-                    let counts = [
-                        ("files_deleted", *result.as_ref().unwrap_or(&0) as u64),
-                        ("duration_ms", ms),
-                    ];
-                    audit_as(&store, "aggregates_compaction", outcome, &counts, &mut line).await;
-                    eprintln!("aggregates compaction: {line}");
-                }
-                Plan::Compact(trigger) => {
-                    compact_aggregates(&store, &scope, trigger, &status).await
-                }
-            }
+                Err(e) => (
+                    "sweep_failed",
+                    json!({"result": "sweep_failed", "duration_ms": ms,
+                           "error": super::writer::redacted(e)}),
+                ),
+            };
+            line["scope"] = json!(scope.to_string());
+            let counts = [
+                ("files_deleted", *result.as_ref().unwrap_or(&0) as u64),
+                ("duration_ms", ms),
+            ];
+            audit_as(store, "aggregates_compaction", outcome, &counts, &mut line).await;
+            eprintln!("aggregates compaction: {line}");
+            result.map(|_| line)
         }
-    });
+        Plan::Compact(trigger) => compact_aggregates(store, scope, trigger, &status).await,
+    }
 }
 
 async fn compact_aggregates(
@@ -376,7 +340,7 @@ async fn compact_aggregates(
     scope: &crate::Scope,
     trigger: &'static str,
     before: &LedgerStatus,
-) {
+) -> Result<Value> {
     let started = Instant::now();
     let result = store
         .compact_aggregates(scope, &crate::offboard::quiet)
@@ -424,6 +388,7 @@ async fn compact_aggregates(
     ];
     audit_as(store, "aggregates_compaction", outcome, &counts, &mut line).await;
     eprintln!("aggregates compaction: {line}");
+    result.map(|_| line)
 }
 
 /// The run's audit row (the operator's view), through the fenced store: a server that lost the lease writes none.

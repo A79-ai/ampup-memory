@@ -12,7 +12,7 @@
 //!   `org delete` is run again, which finishes it;
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
 //!   tags are in no file under the warehouse or the index, its rows are gone from the audit and key usage
-//!   tables, and globex is untouched; all along the server's maintenance timer compacts the ledger, and
+//!   tables, and globex is untouched; all along the server's maintenance window compacts the ledger, and
 //!   a compaction after the delete leaves no ledger file naming acme's scopes;
 //! - on a catalog that can't rename a table, put a second table at one location, or delete a purged table's
 //!   files (as some REST catalogs can't), a forget and a delete are refused before anything changes.
@@ -290,9 +290,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("MEMSTORE_INDEX_URI", &index_dir) };
-    // The server's maintenance timer compacts the ledger whenever it holds more than two data files, every
-    // second: the forget and the delete below race those compactions, as they would a production server's.
+    // The server's maintenance window, held open, compacts the ledger whenever it holds more than two data files,
+    // every second: the forget and the delete below race those compactions, as they would a production server's
+    // in the night.
     unsafe { std::env::set_var("MEMSTORE_MAINTAIN_SECS", "1") };
+    unsafe { std::env::set_var("MEMSTORE_MAINTAIN_WINDOW", "always") };
+    unsafe { std::env::set_var("MEMSTORE_MAINTAIN_PACE", "0") };
     unsafe { std::env::set_var("MEMSTORE_LEDGER_COMPACT_FILES", "2") };
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -937,7 +940,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in globex_tags {
         assert!(!in_files(t).is_empty(), "{t} lost deleting acme");
     }
-    // The timer compacts the ledger again after the delete (globex's commits since give it files to merge), and
+    // The window compacts the ledger again after the delete (globex's commits since give it files to merge), and
     // brings none of acme's rows back: no ledger file, live or left over, names its scopes.
     let deleted_at = chrono::Utc::now().timestamp_micros();
     for t in ["xqafterdel1", "xqafterdel2", "xqafterdel3"] {
