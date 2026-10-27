@@ -7452,7 +7452,7 @@ async fn passage_pool(
         occurred_to: when.1,
         ..Default::default()
     };
-    search::passages::search(
+    let found = search::passages::search(
         store,
         session.scope(),
         session.vis(),
@@ -7464,7 +7464,9 @@ async fn passage_pool(
         PASSAGES * 4,
         rank,
     )
-    .await
+    .await;
+    crate::phases::mark("passage search");
+    found
 }
 
 /// [`passage_pool`]'s passages from episodes none of `hits` cites (of `kinds`, when given), one per episode,
@@ -7774,6 +7776,7 @@ async fn facts(
                 .await?
         }
     };
+    crate::phases::mark("fact search");
     let more = found.len() > offset + k;
     let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
     let next = match (more, pin) {
@@ -8205,7 +8208,9 @@ async fn mcp(
                                 .map_or(cards::DEFAULT_CHARS, |n| n as usize)
                                 .clamp(cards::MIN_CHARS, cards::MAX_CHARS),
                         };
-                        cards::search(session, &store, who, &ask).await
+                        let cards = cards::search(session, &store, who, &ask).await;
+                        crate::phases::mark("cards search");
+                        cards
                     } else {
                     // The first page's source text is searched while the facts are.
                     let first = matches!(page, Value::Null);
@@ -8249,6 +8254,7 @@ async fn mcp(
                                 },
                                 None => Ok((vec![], vec![])),
                             };
+                            crate::phases::mark("unmentioned + uncited");
                             found.map(|(missing, passages)| {
                             let v = match (first, missing.is_empty() && passages.is_empty()) {
                                 (true, true) => json!(hits),
