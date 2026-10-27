@@ -717,6 +717,64 @@ async fn read_map(
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
 
+/// One situation of a space's map, as a listing shows it.
+pub(crate) struct Listed {
+    /// As a session is served it: `<category>/<situation>`, `mine:`-prefixed in a person's own space.
+    pub key: String,
+    pub category: String,
+    pub situation: String,
+    pub when: String,
+    /// The compiled skills linked to it.
+    pub skills: Vec<String>,
+    /// Its note, if one was written and `who` may read it: (document id, written at (µs), text).
+    pub note: Option<(String, i64, String)>,
+    /// What the note was last written from: its runs and its wrong runs.
+    pub runs: usize,
+    pub wrong: usize,
+}
+
+/// Every situation `space`'s map holds that `who` may read the map of, each with its note when `who` may read
+/// that too. A situation with neither a note nor linked skills is a bare entry the router doesn't serve: left out.
+pub(crate) async fn listed(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    space: &Space,
+) -> Result<Vec<Listed>> {
+    let Some(map) = read_map(session, store, who, space).await? else {
+        return Ok(vec![]);
+    };
+    let mut out = vec![];
+    for (c, cat) in &map.categories {
+        for (s, sit) in &cat.situations {
+            let k = key(c, s);
+            let note = if map.notes.contains_key(&k) {
+                session
+                    .document(store, who, &space.note(&k), None)
+                    .await?
+                    .map(|(id, at, body)| (id, at, String::from_utf8_lossy(&body).into_owned()))
+            } else {
+                None
+            };
+            if note.is_none() && sit.skills.is_empty() {
+                continue;
+            }
+            let written = map.written.get(&k).cloned().unwrap_or_default();
+            out.push(Listed {
+                key: format!("{}{k}", space.tag()),
+                category: c.clone(),
+                situation: s.clone(),
+                when: sit.when.clone(),
+                skills: sit.skills.clone(),
+                note,
+                runs: written.runs,
+                wrong: written.wrong,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// One reader holding exactly an ACL's entries: it sees what that audience sees.
 fn reader(acl: &[String]) -> Principal {
     let mut user = "\u{0}".to_string();

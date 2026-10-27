@@ -52,14 +52,14 @@ impl std::fmt::Display for NotFound {
 }
 impl std::error::Error for NotFound {}
 
-fn bad(msg: impl Into<String>) -> anyhow::Error {
+pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error {
     BadRequest(msg.into()).into()
 }
 
 /// One visible episode, without its text.
-struct Ep {
-    id: String,
-    source: String,
+pub(crate) struct Ep {
+    pub(crate) id: String,
+    pub(crate) source: String,
     occurred_at: i64,
     about: Vec<String>,
 }
@@ -71,8 +71,17 @@ impl Ep {
 }
 
 /// Answers one `/browse` request as `who`.
-pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value) -> Result<Value> {
+pub async fn run(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    req: &Value,
+    admin: bool,
+) -> Result<Value> {
     match req["op"].as_str().unwrap_or("ls") {
+        // The filterable lists (`crate::listing`): `/facts/list` and `/advice/list` are these ops.
+        "facts" => crate::listing::facts(store, session, who, req).await,
+        "advice" => crate::listing::advice(store, session, who, req, admin).await,
         "ls" => {
             let path: Vec<String> = match &req["path"] {
                 Value::Null => vec![],
@@ -106,7 +115,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
             Ok(json!({"schema": session.schema().as_deref(), "history": history}))
         }
         op => Err(bad(format!(
-            "unknown op {op:?}: ls, episode, branches or schema"
+            "unknown op {op:?}: ls, episode, branches, schema, facts or advice"
         ))),
     }
 }
@@ -391,7 +400,7 @@ async fn skills(
     }
 }
 
-fn fact_json(f: &Fact) -> Value {
+pub(crate) fn fact_json(f: &Fact) -> Value {
     let mut v = json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value,
            "valid_from": f.valid_from, "valid_to": f.valid_to, "source_episodes": f.source_episodes,
            "quote": f.quote});
@@ -427,14 +436,14 @@ async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<
 }
 
 /// Each fact once, by id.
-fn once_each(mut facts: Vec<Fact>) -> Vec<Fact> {
+pub(crate) fn once_each(mut facts: Vec<Fact>) -> Vec<Fact> {
     let mut seen = std::collections::HashSet::new();
     facts.retain(|f| seen.insert(f.fact_id.clone()));
     facts
 }
 
 /// Every committed episode the session sees that the caller may read, once each.
-async fn episodes(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Ep>> {
+pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Ep>> {
     let vis = session.vis();
     let mut out: BTreeMap<String, Ep> = BTreeMap::new();
     for bs in store.episode_files(session.scope()).await?.values() {

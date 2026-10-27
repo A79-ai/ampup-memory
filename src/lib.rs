@@ -47,6 +47,7 @@ pub mod deployment;
 pub mod extract;
 pub mod feedback;
 pub mod harness;
+pub mod listing;
 pub use memstore_client::hook;
 pub mod hook_install;
 pub mod keep;

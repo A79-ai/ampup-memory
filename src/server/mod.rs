@@ -3897,11 +3897,17 @@ async fn handle(
     let installations = !internal && path == "/installations";
     let ingest = !internal && path == "/ingest";
     let remember_route = !internal && path == "/remember";
-    let browse = !internal && path == "/browse";
+    // The filterable lists are `/browse` ops with a path of their own: its scope selection, ACLs and metering.
+    let list_op = match path.as_str() {
+        "/facts/list" => Some("facts"),
+        "/advice/list" => Some("advice"),
+        _ => None,
+    };
+    let browse = !internal && (path == "/browse" || list_op.is_some());
     if browse && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {op, path} to /browse"}),
+            json!({"error": "POST {op, path} to /browse, or {filters} to /facts/list or /advice/list"}),
         ));
     }
     let retract_route = !internal && path == "/retract";
@@ -5320,7 +5326,7 @@ async fn handle(
     if browse {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
-        let req = match serde_json::from_slice::<Value>(&body) {
+        let mut req = match serde_json::from_slice::<Value>(&body) {
             Ok(v @ Value::Object(_)) => v,
             _ => {
                 return Ok(reply(
@@ -5329,6 +5335,19 @@ async fn handle(
                 ));
             }
         };
+        if let Some(op) = list_op {
+            req["op"] = json!(op);
+        }
+        // An org's admin also lists the team's candidate advice: a person, not a key, who administers the org.
+        let admin = list_op == Some("advice")
+            && via.key.is_none()
+            && via.file_key.is_none()
+            && match scope.org_name() {
+                Some(org) => crate::people::directory::Directory::load(&store)
+                    .await
+                    .is_ok_and(|d| d.is_admin(who.user(), &via, org)),
+                None => false,
+            };
         // Which scopes there are to browse: every one in the catalog on the dev loop's server, else this one.
         if req["op"] == "scopes" {
             let scopes = if state.any_scope {
@@ -5353,7 +5372,7 @@ async fn handle(
         }
         // Boxed: browse's future is large, and inline it would grow the handler's for every request.
         return Ok(
-            match Box::pin(crate::browse::run(&store, &session, &who, &req)).await {
+            match Box::pin(crate::browse::run(&store, &session, &who, &req, admin)).await {
                 Ok(v) => {
                     crate::usage::METER.op(crate::usage::Op::Read, who.user());
                     reply(StatusCode::OK, v)

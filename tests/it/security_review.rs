@@ -9,7 +9,9 @@
 //!   secret, which the server would then hand out as theirs;
 //! - an org's admin can't make the server fetch from internal hosts (loopback, the private network,
 //!   the cloud's metadata service) through their provider's issuer, its keys' URL or a redirect, and the
-//!   refusal reads the same whether or not the host is up.
+//!   refusal reads the same whether or not the host is up;
+//! - an org's schema is read by its members and set only by its admins (not a member, another org's admin
+//!   or a service key), over `/admin`, `/browse` and the CLI; a dry run sets nothing.
 
 use std::time::{Duration, Instant};
 
@@ -285,6 +287,160 @@ async fn an_org_admin_names_only_their_own_org_s_secret_variable() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(meta("acme").await.contains(ACME_SECRET));
+}
+
+/// An org's schema (what its memory is typed with, and which episodes it reads): its members read it, only its
+/// admins set it, and a dry run sets nothing. Through `/admin`, `/browse` and the CLI (`org schema`,
+/// `org set-schema`), with the caller who must be refused refused each way.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_s_schema_is_read_by_its_members_and_set_by_its_admins() {
+    let (s, issuer, dir) = start().await;
+    let [alice, bob, gary] =
+        ["alice@acme.com", "bob@acme.com", "gary@globex.com"].map(|u| id_token(&issuer, u));
+    let schema = |prefixes: &[&str]| {
+        json!({"name": "acme", "version": 1,
+               "types": {"topic": {"predicates": {"note": {"type": "string"}}}},
+               "extract": {"sources": {"prefixes": prefixes}}})
+    };
+    let set = |s: &Schema, dry: bool| json!({"op": "set_schema", "org": "acme", "schema": s, "dry_run": dry});
+    type Schema = Value;
+    let (v1, v2) = (
+        schema(&["doc:alpha:"]),
+        schema(&["doc:alpha:", "doc:beta:"]),
+    );
+    let get = json!({"op": "get_schema", "org": "acme", "history": true});
+
+    // Nobody but acme's admin sets its schema: not a member, not another org's admin, not a service key
+    // in the admin's name.
+    for (who, bearer) in [
+        ("a member", &bob),
+        ("another org's admin", &gary),
+        ("a service key", &ALICE_FILE_KEY.to_string()),
+    ] {
+        let (status, body) = post(&s, "/admin", bearer, &set(&v1, false)).await;
+        assert_eq!(status, 403, "{who} set acme's schema: {body}");
+    }
+    let (_, got) = post(&s, "/admin", &alice, &get).await;
+    assert!(got["schema"].is_null(), "a refused set changed it: {got}");
+
+    // The admin sets it. A dry run checks and commits nothing.
+    let (status, body) = post(&s, "/admin", &alice, &set(&v1, false)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&s, "/admin", &alice, &set(&v2, true)).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, got) = post(&s, "/admin", &alice, &get).await;
+    assert_eq!(
+        got["history"].as_array().unwrap().len(),
+        1,
+        "a dry run set it: {got}"
+    );
+    let (status, body) = post(&s, "/admin", &alice, &set(&v2, false)).await;
+    assert_eq!(status, 200, "{body}");
+
+    // Members read it, with every version oldest first; someone outside the org reads none of it.
+    for member in [&alice, &bob] {
+        let (status, got) = post(&s, "/admin", member, &get).await;
+        assert_eq!(status, 200, "{got}");
+        let prefixes = |v: &Value| v["extract"]["sources"]["prefixes"].clone();
+        assert_eq!(
+            prefixes(&got["schema"]),
+            json!(["doc:alpha:", "doc:beta:"]),
+            "{got}"
+        );
+        let history: Vec<Value> = got["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(prefixes)
+            .collect();
+        assert_eq!(
+            history,
+            [json!(["doc:alpha:"]), json!(["doc:alpha:", "doc:beta:"])],
+            "{got}"
+        );
+    }
+    let (status, body) = post(&s, "/admin", &gary, &get).await;
+    assert_eq!(
+        status, 403,
+        "another org's admin read acme's schema: {body}"
+    );
+    assert!(body.get("schema").is_none(), "{body}");
+
+    // `/browse` shows the same to a member, and is refused to the outsider selecting acme.
+    let browse = |bearer: String| {
+        let s = s.clone();
+        async move {
+            let r = reqwest::Client::new()
+                .post(format!("{s}/browse"))
+                .bearer_auth(bearer)
+                .header("x-memstore-org", "acme")
+                .body(json!({"op": "schema"}).to_string())
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (status, got) = browse(bob.clone()).await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["history"].as_array().unwrap().len(), 2, "{got}");
+    let (status, got) = browse(gary.clone()).await;
+    assert!(status == 403 || status == 404, "{status}: {got}");
+    assert!(got.get("schema").is_none(), "{got}");
+
+    // The CLI, signed in with a key (a person's browser sign-in can't be scripted): the operator's reads and
+    // sets; a file key in the org admin's name is a service key, refused.
+    let file = dir.path().join("schema.json");
+    let v3 = schema(&["doc:alpha:", "doc:beta:", "doc:gamma:"]);
+    std::fs::write(&file, v3.to_string()).unwrap();
+    let cli = |home: &str, args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_memstore"))
+            .args(args)
+            .env_remove("MEMSTORE_CALLER_IDENTITY")
+            .env("MEMSTORE_CONFIG_DIR", dir.path().join(home))
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let path = file.to_str().unwrap();
+    for (home, key) in [("operator", ADMIN_KEY), ("file-key", ALICE_FILE_KEY)] {
+        let (ok, _, err) = cli(home, &["auth", "login", "--server", &s, "--api-key", key]);
+        assert!(ok, "{home} login: {err}");
+    }
+    let (ok, _, _) = cli("file-key", &["org", "set-schema", "acme", path]);
+    assert!(!ok, "a service key set the schema");
+    let (_, got) = post(&s, "/admin", &alice, &get).await;
+    assert_eq!(got["history"].as_array().unwrap().len(), 2, "{got}");
+    let (ok, out, err) = cli("operator", &["org", "schema", "acme", "--history"]);
+    assert!(ok, "the operator reads the schema: {err}");
+    let read: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(read["history"].as_array().unwrap().len(), 2, "{out}");
+    let (ok, out, err) = cli(
+        "operator",
+        &["org", "set-schema", "acme", path, "--dry-run"],
+    );
+    assert!(ok && out.starts_with("would: "), "{out}{err}");
+    let (_, got) = post(&s, "/admin", &alice, &get).await;
+    assert_eq!(
+        got["history"].as_array().unwrap().len(),
+        2,
+        "the CLI's dry run set it: {got}"
+    );
+    let (ok, out, err) = cli("operator", &["org", "set-schema", "acme", path]);
+    assert!(ok, "{out}{err}");
+    let (_, got) = post(&s, "/admin", &alice, &get).await;
+    assert_eq!(got["history"].as_array().unwrap().len(), 3, "{got}");
+    assert_eq!(
+        got["schema"]["extract"]["sources"]["prefixes"],
+        json!(["doc:alpha:", "doc:beta:", "doc:gamma:"])
+    );
 }
 
 /// What a refused provider change says, with the issuer it names taken out: everything else must be the

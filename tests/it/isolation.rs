@@ -783,6 +783,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"op": "ls", "path": ["entities", "deal"]}),
                     &mine_facts,
                 ),
+                // The filterable lists: every fact the caller may read (each with the sources of the episodes
+                // it cites, which are the caller's to see too), and the advice (none is learned here).
+                ("/facts/list", json!({"limit": 500}), &mine_facts),
+                ("/advice/list", json!({}), &no_documents),
                 // Documents kept in versions: there are none here, so a reader lists nothing.
                 ("/document", json!({"calls": [[""]]}), &no_documents),
             ];

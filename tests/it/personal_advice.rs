@@ -11,7 +11,7 @@ use memstore::{Principal, Scope};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A model API (OpenAI-compatible) that sorts every task into one situation, writes one note, and routes to it.
-async fn model() -> String {
+pub(crate) async fn model() -> String {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
