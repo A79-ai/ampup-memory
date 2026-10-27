@@ -349,6 +349,8 @@ struct Situation {
 /// One rewarded run, as the advisor sees it.
 struct Run {
     id: String,
+    /// Who asked it, as an ACL entry names them (`norm_id`).
+    asker: String,
     task: String,
     outcome: Option<String>,
     right: bool,
@@ -416,6 +418,10 @@ pub struct Learned {
     pub written: Vec<Wrote>,
     /// Situations without enough wrong runs for a note.
     pub too_few: usize,
+    /// Situations whose runs come from fewer people than the scope's evidence bar: a team note is written only
+    /// from what at least that many people did, so no note holds one person's private traces. A note written
+    /// before is taken out of the map.
+    pub few_people: usize,
     /// Notes whose runs changed, but not yet enough to rewrite them (`MEMSTORE_ADVICE_NOTE_MIN_NEW`).
     pub waiting: usize,
     /// Notes the advisor model refused or answered without the sections.
@@ -684,6 +690,7 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
             });
             Run {
                 id: l.answer_id,
+                asker: crate::auth::acl::norm_id(l.asker.trim()),
                 task: l.question,
                 outcome: l.answer,
                 right: reward > 0.0,
@@ -1178,11 +1185,26 @@ pub async fn learn_in(
         .filter(|s| !s.skills.is_empty())
         .count();
     let mut jobs = vec![];
+    // The team's notes are written from what enough people did (the evidence bar, at least one); a person's own,
+    // from that person alone.
+    let min_people = if space.owner.is_some() {
+        1
+    } else {
+        crate::sessions::evidence_bar(store, scope).await?.max(1)
+    };
+    // The situations that may hold a note now: enough wrong runs, from enough people.
+    let mut eligible: BTreeSet<String> = BTreeSet::new();
     for ((c, s), rs) in &groups {
         if rs.iter().filter(|r| !r.right).count() < min_wrong.max(1) {
             done.too_few += 1;
             continue;
         }
+        let people: BTreeSet<&str> = rs.iter().map(|r| r.asker.as_str()).collect();
+        if people.len() < min_people {
+            done.few_people += 1;
+            continue;
+        }
+        eligible.insert(key(c, s));
         let sit = &map.categories[c].situations[s];
         // The procedures the audience is served with this situation's note, as the advisor sees them.
         let mut procedures = vec![];
@@ -1227,6 +1249,10 @@ pub async fn learn_in(
             rs.clone(),
         ));
     }
+    // A note kept only while its situation may hold one: a situation that lost its wrong runs or its people
+    // (forgotten, retracted), or has none left, is taken out of the map, so no note outlives what it was written from.
+    map.notes.retain(|k, _| eligible.contains(k));
+    map.written.retain(|k, _| eligible.contains(k));
     // The futures are made here, not in a stream's closure: a closure over borrowed runs would keep the
     // server's spawned learning from being `Send`. Each counts its own call's tokens, apart from the others'.
     let mut calls = vec![];

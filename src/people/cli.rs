@@ -232,7 +232,7 @@ pub enum OrgCmd {
         /// source ("" unsets them)
         #[arg(long)]
         compile_sources: Option<String>,
-        /// Learn advice from rewarded runs on its own (default false)
+        /// Learn advice from rewarded runs and judged sessions on its own (default true; false turns it off)
         #[arg(long)]
         advice: Option<bool>,
         /// Serve a situation's learned note with its linked procedures (default false: the note alone)
@@ -242,7 +242,7 @@ pub enum OrgCmd {
         /// server's MEMSTORE_ADVICE_EVIDENCE, else 3; 0 serves every note)
         #[arg(long)]
         advice_evidence: Option<usize>,
-        /// Extract episodes no goal reads, goal-blind (default false)
+        /// Extract episodes no goal reads, goal-blind, so conversations reach search (default true; false turns it off)
         #[arg(long)]
         extract: Option<bool>,
         /// The model facts are extracted with (e.g. anthropic/claude-haiku-5.5)

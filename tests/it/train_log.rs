@@ -281,6 +281,8 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
         std::env::set_var("MEMSTORE_EXTRACT", "openai");
         std::env::set_var("MEMSTORE_EXTRACT_URL", &url);
         std::env::set_var("MEMSTORE_EXTRACT_MODEL", "stand-in");
+        // One recorder's runs: a team note needs no more people than that here.
+        std::env::set_var("MEMSTORE_ADVICE_EVIDENCE", "0");
     }
     let store = crate::local_store(&dir.path().join("store")).await;
     let ex = extract::Extractor::from_env().unwrap().unwrap();

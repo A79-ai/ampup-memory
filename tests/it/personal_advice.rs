@@ -254,12 +254,19 @@ async fn a_round_learns_the_team_and_each_person_apart() {
     let done = memstore::advice_loop::round(&store, &scope, &ex, None, &mut tried)
         .await
         .unwrap();
-    assert!(
-        done.learned.is_some(),
-        "the team's advice is learned: {done:?}"
-    );
+    // All 12 runs are alice's: the team's map is learned, but no team note comes of one person's traces.
+    let team = done.learned.as_ref().expect("the team's map is learned");
+    assert_eq!(team.notes, 0, "{done:?}");
+    assert_eq!(team.few_people, 1, "{done:?}");
     assert_eq!(done.personal, 1, "and alice's own: {done:?}");
     let session = store.pin(&scope, memstore::MAIN).await.unwrap();
+    assert!(
+        session
+            .documents(&alice, memstore::advice::PREFIX, None)
+            .iter()
+            .all(|k| !k.contains("do-it")),
+        "a team note was written from one person's runs"
+    );
     assert!(
         !session
             .documents(&alice, memstore::advice::MINE, None)
@@ -269,5 +276,122 @@ async fn a_round_learns_the_team_and_each_person_apart() {
         session
             .documents(&Principal::new("bob", &[]), memstore::advice::MINE, None)
             .is_empty()
+    );
+}
+
+/// A team note is written only from the runs of at least `advice_evidence` (default 3) people, so none holds one
+/// person's private traces; and a note whose people have since been forgotten is taken out of the map.
+#[tokio::test]
+async fn a_team_note_needs_runs_from_enough_people() {
+    use memstore::advice::{Format, Serving};
+    if !crate::own_process("personal_advice::a_team_note_needs_runs_from_enough_people") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = model().await;
+    unsafe {
+        std::env::set_var("MEMSTORE_MODEL_CACHE", "off");
+        std::env::set_var("MEMSTORE_EXTRACT", "openai");
+        std::env::set_var("MEMSTORE_EXTRACT_URL", &url);
+        std::env::set_var("MEMSTORE_EXTRACT_MODEL", "stand-in");
+        std::env::remove_var("MEMSTORE_ADVICE_EVIDENCE");
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let people: Vec<Principal> = ["alice", "bob", "carol"]
+        .iter()
+        .map(|p| Principal::new(p, &[]))
+        .collect();
+    let record = |who: &Principal, from: usize| {
+        let runs: Vec<_> = (from..from + 5)
+            .map(|n| {
+                serde_json::json!({"task": format!("Rank the top accounts by churn risk for week {n}"),
+                    "trace": format!("step {n}: queried the table"), "outcome": "done",
+                    "reward": if n % 5 == 0 { 1 } else { -1 }, "reason": "checked"})
+            })
+            .collect();
+        let (store, scope, who) = (&store, &scope, who.clone());
+        async move {
+            memstore::runs::load(store, scope, Some(&who), &[], &runs)
+                .await
+                .unwrap();
+        }
+    };
+    let everyone = ["*".to_string()];
+    let serving = Serving {
+        format: Format::Notes,
+        max_chars: None,
+        procedures: false,
+    };
+    let dave = Principal::new("dave", &[]);
+    let asks = |dave: &Principal| {
+        let (store, ex, scope, dave) = (&store, &ex, &scope, dave.clone());
+        async move {
+            let session = store.pin(scope, memstore::MAIN).await.unwrap();
+            memstore::advice::get(
+                &session,
+                store,
+                &dave,
+                ex,
+                "rank accounts by churn",
+                serving,
+                None,
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // One person's runs: no team note.
+    record(&people[0], 0).await;
+    let done = memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
+        .await
+        .unwrap();
+    assert_eq!((done.notes, done.few_people), (0, 1), "{done:?}");
+    assert!(asks(&dave).await.is_none());
+
+    // Three people's: the note is written, and readable by the team.
+    record(&people[1], 100).await;
+    record(&people[2], 200).await;
+    let done = memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
+        .await
+        .unwrap();
+    assert_eq!((done.notes, done.few_people), (1, 0), "{done:?}");
+    let got = asks(&dave).await.expect("the team's note is served");
+    assert_eq!(got.key, "work/do-it");
+
+    // Two of them forgotten: the note is taken out of the map, whatever it was written from.
+    for gone in ["bob", "carol"] {
+        store.forget_in(&scope.namespace(), gone).await.unwrap();
+    }
+    let done = memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
+        .await
+        .unwrap();
+    assert_eq!((done.notes, done.few_people), (0, 1), "{done:?}");
+    assert!(
+        asks(&dave).await.is_none(),
+        "a note written from people since forgotten is still served"
+    );
+
+    // Written again from three people, then every one of them forgotten: no situation is left, and the note goes.
+    record(&people[1], 300).await;
+    record(&people[2], 400).await;
+    record(&people[0], 500).await;
+    let done = memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
+        .await
+        .unwrap();
+    assert_eq!(done.notes, 1, "{done:?}");
+    assert!(asks(&dave).await.is_some());
+    for gone in ["alice", "bob", "carol"] {
+        store.forget_in(&scope.namespace(), gone).await.unwrap();
+    }
+    memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
+        .await
+        .unwrap();
+    assert!(
+        asks(&dave).await.is_none(),
+        "a note whose every run was forgotten is still served"
     );
 }
