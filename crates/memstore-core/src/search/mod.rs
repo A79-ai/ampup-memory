@@ -2640,13 +2640,15 @@ const SLOW_FACT_MS: f32 = 1_000.0;
 struct SlowLog {
     scope: String,
     t0: std::time::Instant,
-    took: Vec<(&'static str, f64)>,
+    took: std::sync::Mutex<Vec<(&'static str, f64)>>,
     lists: std::sync::Mutex<Vec<String>>,
 }
 
 impl SlowLog {
-    fn mark(&mut self, what: &'static str) {
+    fn mark(&self, what: &'static str) {
         self.took
+            .lock()
+            .unwrap()
             .push((what, self.t0.elapsed().as_secs_f64() * 1000.0));
     }
 }
@@ -2658,6 +2660,8 @@ impl Drop for SlowLog {
         }
         let phases: Vec<String> = self
             .took
+            .get_mut()
+            .unwrap()
             .iter()
             .map(|(w, ms)| format!("{w} {ms:.0}"))
             .collect();
@@ -2693,10 +2697,10 @@ async fn ranked(
     if query.trim().is_empty() {
         return Ok((vec![], false));
     }
-    let mut slow = SlowLog {
+    let slow = SlowLog {
         scope: scope.to_string(),
         t0: std::time::Instant::now(),
-        took: vec![],
+        took: Default::default(),
         lists: Default::default(),
     };
     // The time the query names, its relative words ("last year") read as of the day it was asked, else the
@@ -2732,8 +2736,6 @@ async fn ranked(
     // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
     let q_stems: HashSet<String> = stems(&ordered.join(" "));
     let keyword = keyword_queries(&ordered, rank.classic)?;
-    let q_vec = Float32Array::from(embed_text(query).await?);
-    slow.mark("embed");
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
     let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
     // A fact the principal may see, found by a keyword ranking (with its score there, and which one) or by
@@ -2787,13 +2789,27 @@ async fn ranked(
         }
     };
 
-    let index = index_for(store, scope, pin).await?;
-    slow.mark("index");
+    // Embedding and storage reads are independent. Record each completion separately so a slow search
+    // still says which one it waited for, even when they finish out of order.
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
-    let (current, tail) = store.fact_files(scope, &index.held).await?;
+    let (q_vec, found) = tokio::join!(
+        async {
+            let v = embed_text(query).await?;
+            slow.mark("embed");
+            Ok::<_, anyhow::Error>(Float32Array::from(v))
+        },
+        async {
+            let index = index_for(store, scope, pin).await?;
+            slow.mark("index");
+            let (current, tail) = store.fact_files(scope, &index.held).await?;
+            slow.mark("files");
+            Ok::<_, anyhow::Error>((index, current, tail))
+        }
+    );
+    let q_vec = q_vec?;
+    let (index, current, tail) = found?;
     let current = index.trusted(current);
-    slow.mark("files");
     // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
     // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
     // be, so that part is skipped.
