@@ -181,6 +181,9 @@ pub(super) fn schema(base: &Schema, kind: &dyn EpisodeType) -> anyhow::Result<Sc
                 unit: None,
                 part_of: false,
                 description: d.to_string(),
+                freshness_days: None,
+                plan: false,
+                pending: vec![],
             });
         }
     }

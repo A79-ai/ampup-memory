@@ -243,6 +243,21 @@ pub struct PredicateDef {
     pub part_of: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Days a value holds without being stated again. A read past that, where the scope marks freshness
+    /// (`crate::freshness`), marks it stale ("as of <date>, not confirmed since") instead of serving it as
+    /// current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_days: Option<u32>,
+    /// `date` / `timestamp`: the date something is planned for (a due date, a close date). Once it has passed
+    /// while nothing says its entity is settled (a `pending` status, or no status), reads mark it, and that
+    /// status, overdue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
+    /// `enum` / `string`, a status: the values that mean its entity is still pending (`open`). One of them
+    /// after the entity's plan date has passed reads overdue; any other value says it is settled, and a settled
+    /// value never reads stale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -434,6 +449,28 @@ impl Schema {
                     !pd.part_of || pd.value == ValueType::Ref,
                     "predicate {ty}.{p}: `part_of` is only for ref values"
                 );
+                ensure!(
+                    pd.freshness_days != Some(0),
+                    "predicate {ty}.{p}: `freshness_days` must be at least 1"
+                );
+                ensure!(
+                    !pd.plan || pd.value.temporal(),
+                    "predicate {ty}.{p}: `plan` is only for date and timestamp values"
+                );
+                if !pd.pending.is_empty() {
+                    ensure!(
+                        matches!(pd.value, ValueType::Enum | ValueType::String),
+                        "predicate {ty}.{p}: `pending` is only for enum and string values"
+                    );
+                    if let Some(vs) = &pd.values {
+                        let unknown: Vec<&String> =
+                            pd.pending.iter().filter(|v| !vs.contains(v)).collect();
+                        ensure!(
+                            unknown.is_empty(),
+                            "predicate {ty}.{p}: `pending` names values it doesn't take: {unknown:?}"
+                        );
+                    }
+                }
             }
         }
         for (m, def) in &self.metrics {
@@ -513,6 +550,9 @@ impl Schema {
             unit: None,
             part_of: false,
             description: String::new(),
+            freshness_days: None,
+            plan: false,
+            pending: vec![],
         };
         match predicate {
             NAME => Some(plain(Card::One)),

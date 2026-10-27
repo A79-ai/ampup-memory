@@ -100,10 +100,42 @@ pub async fn brief(
         session.read_in(store, who, search::Col::FactId, &cited, None),
     )?;
     let by_id: HashMap<&str, &Fact> = cited.iter().map(|f| (f.fact_id.as_str(), f)).collect();
-    let flags: HashMap<&str, &String> = rows
+    let stored: HashMap<&str, &String> = rows
         .iter()
         .filter(|r| r.kind == "flag")
         .map(|r| (r.key.as_str(), &r.value))
+        .collect();
+    // Where the scope marks freshness (`crate::freshness`), what is stale or overdue now, rather than when the
+    // subject was last summarised: it replaces a stored flag but `superseded` and `ended`.
+    let now = session.now();
+    let schema = session.vis().schema.clone();
+    let schemas: Vec<&crate::query::schema::Schema> = schema.as_deref().into_iter().collect();
+    let marking =
+        crate::freshness::any(&schemas) && crate::freshness::on(store, session.scope()).await;
+    let marks = match marking {
+        true => {
+            let current: Vec<&Fact> = facts
+                .iter()
+                .filter(|f| f.valid_to.is_none_or(|t| t > now))
+                .collect();
+            crate::freshness::marks(&schemas, &current, now)
+        }
+        false => HashMap::new(),
+    };
+    let flags: HashMap<&str, String> = facts
+        .iter()
+        .chain(&cited)
+        .filter_map(|f| {
+            let kept = stored
+                .get(f.fact_id.as_str())
+                .filter(|s| s.as_str() == "superseded" || s.as_str() == "ended");
+            let flag = match (kept, marks.get(&f.fact_id)) {
+                (Some(s), _) => Some(s.to_string()),
+                (None, Some(m)) => Some(m.note(&f.predicate)),
+                (None, None) => stored.get(f.fact_id.as_str()).map(|s| s.to_string()),
+            };
+            flag.map(|fl| (f.fact_id.as_str(), fl))
+        })
         .collect();
     // At most EVIDENCE facts behind a row, leaving out those about `skip` (an item's own facts, which the item
     // already states), and how many more it cites.
@@ -117,7 +149,7 @@ pub async fn brief(
         let shown = all
             .iter()
             .take(EVIDENCE)
-            .map(|f| fact_json(f, flags.get(f.fact_id.as_str()).copied()))
+            .map(|f| fact_json(f, flags.get(f.fact_id.as_str())))
             .collect();
         (shown, all.len().saturating_sub(EVIDENCE))
     };
@@ -173,6 +205,18 @@ pub async fn brief(
                 let (ev, more) = evidence(r, &ids);
                 let mut item =
                     json!({"items": ids, "status": r.value, "note": r.note, "said": said});
+                // Still open once its plan's date has passed: overdue since then.
+                if marking && first.as_deref() == Some(r.value.as_str()) {
+                    let of: Vec<&Fact> = facts
+                        .iter()
+                        .filter(|f| ids.contains(&f.entity.as_str()))
+                        .filter(|f| f.valid_to.is_none_or(|t| t > now))
+                        .collect();
+                    if let Some((since, plan)) = crate::freshness::passed_plan(&schemas, &of, now) {
+                        item["freshness"] =
+                            crate::freshness::Mark::Overdue { since, plan }.to_json("status");
+                    }
+                }
                 if !ev.is_empty() {
                     item["evidence"] = json!(ev);
                 }
@@ -193,7 +237,7 @@ pub async fn brief(
         .iter()
         .filter(|f| {
             f.entity == subject
-                && flags
+                && stored
                     .get(f.fact_id.as_str())
                     .is_none_or(|fl| fl.as_str() != "superseded")
         })
@@ -201,7 +245,7 @@ pub async fn brief(
     own.sort_by_key(|f| std::cmp::Reverse(f.valid_from));
     let mut own: Vec<Value> = own
         .iter()
-        .map(|f| fact_json(f, flags.get(f.fact_id.as_str()).copied()))
+        .map(|f| fact_json(f, flags.get(f.fact_id.as_str())))
         .collect();
     let summarised = !rows.is_empty();
     let mut out = json!({

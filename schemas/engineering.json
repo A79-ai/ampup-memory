@@ -9,8 +9,8 @@
       "description": "A product feature or component, named in lower case (csv export, notetaker).",
       "predicates": {
         "decision": {"type": "text", "card": "many"},
-        "issue": {"type": "text", "card": "many"},
-        "owner": {"type": "text", "card": "many"},
+        "issue": {"type": "text", "card": "many", "freshness_days": 90},
+        "owner": {"type": "text", "card": "many", "freshness_days": 180},
         "how_it_works": {"type": "text", "card": "many"},
         "how_to_enable": {"type": "text", "card": "many"},
         "supports": {"type": "text", "card": "many"},

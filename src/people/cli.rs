@@ -283,6 +283,10 @@ pub enum OrgCmd {
         /// false)
         #[arg(long)]
         classic_ranking: Option<bool>,
+        /// Mark what the schema says has gone stale on read: values past their predicate's freshness_days, and
+        /// plans whose date has passed while still pending (default: the server's MEMSTORE_FRESHNESS, off)
+        #[arg(long)]
+        freshness: Option<bool>,
         /// Other scopes of the org its readers also search, comma-separated (team:<org>/<team>; "" unsets them;
         /// the operator only)
         #[arg(long)]
@@ -1061,6 +1065,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             aip_model,
             train_log,
             classic_ranking,
+            freshness,
             reads,
         }) => {
             let settings = directory::Settings {
@@ -1077,6 +1082,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 aip_model: aip_model.clone(),
                 train_log: *train_log,
                 classic_ranking: *classic_ranking,
+                freshness: *freshness,
                 reads: reads.as_deref().map(|r| {
                     r.split(',')
                         .map(str::trim)

@@ -544,6 +544,20 @@ pub(super) async fn search(
         .map(|f| (f.fact_id.clone(), f.source_episodes.clone()))
         .collect();
     let tallies = reads.tallies(store, who, &shown_facts).await?;
+    // What has gone stale or overdue, where the scope asks (`crate::freshness`): said beside the fact. A result
+    // holds its entities' every current fact, plans and statuses among them.
+    let marks = {
+        let all: Vec<&crate::Fact> = window
+            .iter()
+            .flat_map(|c| {
+                c.hits
+                    .iter()
+                    .map(|h| &h.fact)
+                    .chain(&rest[c.entity.as_str()])
+            })
+            .collect();
+        reads.marks(store, who, &all, ask.valid_at, true).await?
+    };
     // The scope of each found fact that isn't the caller's own.
     let hit_scope: HashMap<String, String> = hit_scope
         .into_iter()
@@ -555,6 +569,7 @@ pub(super) async fn search(
         hit_scope: &hit_scope,
         names: &names,
         tallies: &tallies,
+        marks: &marks,
         words: &words,
         query: ask.query,
         refs: vec![],
@@ -693,6 +708,8 @@ struct Text<'a> {
     hit_scope: &'a HashMap<String, String>,
     names: &'a HashMap<String, String>,
     tallies: &'a HashMap<String, crate::feedback::Tally>,
+    /// What has gone stale or overdue, by fact id (`crate::freshness`).
+    marks: &'a HashMap<String, crate::freshness::Mark>,
     words: &'a Words,
     query: &'a str,
     /// Episode ids in the order first shown: `e1` is the first.
@@ -842,12 +859,16 @@ impl<'a> Text<'a> {
                 continue;
             }
             let episode = f.source_episodes.first().cloned().unwrap_or_default();
-            let tail = self.tail(&[f], when);
+            // A stale fact's note says when it was stated, so its line doesn't again.
+            let mark = self.marks.get(&f.fact_id);
+            let stale = matches!(mark, Some(crate::freshness::Mark::Stale { .. }));
+            let tail = self.tail(&[f], if stale { f.valid_from } else { when });
+            let mark = mark.map_or(String::new(), |m| format!(" — {}", m.note(&f.predicate)));
             let quote = quote_of(f);
             let cite = crate::cite_json(f);
             let key = (f.predicate.clone(), episode.clone());
             let merge = match quote {
-                None if tail.is_empty() => merged.get(&key).copied(),
+                None if tail.is_empty() && mark.is_empty() => merged.get(&key).copied(),
                 _ => None,
             };
             if let Some(i) = merge {
@@ -871,7 +892,7 @@ impl<'a> Text<'a> {
                 cited_units.insert(format!("{episode} {p}"));
             }
             let line = match quote {
-                None if tail.is_empty() => {
+                None if tail.is_empty() && mark.is_empty() => {
                     let value = self.value(&f.value);
                     merged.insert(key, lines.len());
                     let ptr = match episode.is_empty() || main.as_deref() == Some(&episode) {
@@ -890,7 +911,7 @@ impl<'a> Text<'a> {
                             true => String::new(),
                             false => format!(" {}", self.pointer(&episode, cite.as_ref())),
                         };
-                    format!("{}: {value}{q}{ptr}{tail}", f.predicate)
+                    format!("{}: {value}{q}{ptr}{tail}{mark}", f.predicate)
                 }
             };
             used += line.len();
@@ -928,7 +949,10 @@ impl<'a> Text<'a> {
         order.sort_by_key(|f| (is_id(&f.value), std::cmp::Reverse(f.value.chars().count())));
         let mut parts: Vec<(String, Vec<String>)> = vec![];
         for f in &order {
-            let v = self.value(&f.value);
+            let mut v = self.value(&f.value);
+            if let Some(m) = self.marks.get(&f.fact_id) {
+                v = format!("{v} — {}", m.note(&f.predicate));
+            }
             match parts.iter_mut().find(|(p, _)| *p == f.predicate) {
                 Some((_, vs)) if !vs.contains(&v) => vs.push(v),
                 Some(_) => {}

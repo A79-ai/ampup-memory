@@ -770,6 +770,13 @@ pub struct Settings {
     /// unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classic_ranking: Option<bool>,
+    /// Whether the scope's reads mark what its schema says has gone stale (`crate::freshness`): a value not
+    /// stated again within its predicate's `freshness_days` reads "as of <date>, not confirmed since", and a plan
+    /// date that has passed while its entity is still pending reads overdue, in `search_memory`, `/search`,
+    /// `query_memory`'s entity cards and facts, and the brief. Nothing is dropped or ranked differently. Unset,
+    /// the server's `MEMSTORE_FRESHNESS` decides (off by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<bool>,
     /// Other scopes of the same org whose memory this scope's readers also search (`team:<org>/<team>`, or
     /// `org:<org>` for a team): the read routes they search through (`/search`, `/episode`, `search_memory`,
     /// `get_episode`) read this scope and these, each hit naming its scope. Writes, extraction, the schema and
@@ -790,6 +797,7 @@ impl Settings {
             && self.extract.is_none()
             && self.train_log.is_none()
             && self.classic_ranking.is_none()
+            && self.freshness.is_none()
             && self.reads.is_none()
             && !self.sets_models()
     }
@@ -822,6 +830,9 @@ impl Settings {
         }
         if other.classic_ranking.is_some() {
             self.classic_ranking = other.classic_ranking;
+        }
+        if other.freshness.is_some() {
+            self.freshness = other.freshness;
         }
         if other.reads.is_some() {
             self.reads = other.reads;
@@ -1747,6 +1758,13 @@ impl Directory {
         self.setting(scope, |s| s.classic_ranking, false)
     }
 
+    /// Whether reads in `scope` mark stale facts and passed plans (`Settings::freshness`): its team's setting,
+    /// else its org's, else the server's `MEMSTORE_FRESHNESS` (off unless set), which a scope the directory
+    /// doesn't hold also gets.
+    pub fn marks_freshness(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.freshness, crate::freshness::from_env())
+    }
+
     /// The other scopes `scope`'s readers also search (`Settings::reads`), in the order the setting names them:
     /// only the scope's own setting (a team's never comes from its org), only scopes of its own org, never itself,
     /// and only teams the org still has. None in a scope the directory doesn't hold.
@@ -2197,6 +2215,7 @@ impl Change {
                     && settings.advice_evidence.is_none()
                     && settings.extract.is_none()
                     && settings.classic_ranking.is_none()
+                    && settings.freshness.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2709,7 +2728,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"freshness\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

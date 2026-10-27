@@ -19,6 +19,7 @@ pub mod audit;
 pub mod auth;
 pub mod cell;
 pub mod episode_types;
+pub mod freshness;
 pub mod log_org;
 pub mod metrics;
 pub mod offboard;

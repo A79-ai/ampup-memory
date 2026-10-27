@@ -15,8 +15,9 @@ use arrow_array::Array as _;
 use arrow_array::cast::AsArray;
 
 use super::{State, ToolError, cell, writer};
+use crate::query::schema::Schema;
 use crate::search::passages::{PassageFilter, PassageHit};
-use crate::{Episode, Fact, MAIN, PagePin, Principal, Scope, Session, Store, search};
+use crate::{Episode, Fact, MAIN, PagePin, Principal, Scope, Session, Store, freshness, search};
 
 /// The sessions a read route reads: the caller's scope's, then those of the scopes its `reads` setting adds.
 #[derive(Clone)]
@@ -374,6 +375,54 @@ impl Reads {
             }
         }
         Ok(out)
+    }
+
+    /// What has gone stale or overdue among `facts` (`crate::freshness`), by fact id: a read's current facts as of
+    /// `valid_at` (`i64::MAX`: now). A read over history (None) marks nothing, and nor does a scope whose own
+    /// setting (or the server's) leaves marks off. The schemas of every scope read say what to mark. `whole`: the
+    /// facts hold their entities' plans and statuses; else those are read beside them, so a status can read
+    /// overdue.
+    pub async fn marks(
+        &self,
+        store: &Store,
+        who: &Principal,
+        facts: &[&Fact],
+        valid_at: Option<i64>,
+        whole: bool,
+    ) -> Result<HashMap<String, freshness::Mark>> {
+        let Some(at) = valid_at.map(|t| if t == i64::MAX { self.now() } else { t }) else {
+            return Ok(HashMap::new());
+        };
+        let held: Vec<std::sync::Arc<Schema>> = self
+            .sessions()
+            .filter_map(|s| s.vis().schema.clone())
+            .collect();
+        let schemas: Vec<&Schema> = held.iter().map(|s| s.as_ref()).collect();
+        if facts.is_empty()
+            || !freshness::any(&schemas)
+            || !freshness::on(store, self.own.scope()).await
+        {
+            return Ok(HashMap::new());
+        }
+        let mut beside = vec![];
+        if !whole {
+            let (ids, preds) = freshness::beside(&schemas, facts);
+            if !ids.is_empty() {
+                let lits = |v: BTreeSet<String>| v.into_iter().map(search::Lit::Str).collect();
+                let only = search::Filter::And(vec![
+                    search::Filter::In(search::Col::Entity, lits(ids)),
+                    search::Filter::In(search::Col::Predicate, lits(preds)),
+                ]);
+                beside = self.read_where(store, who, &only, valid_at).await?;
+            }
+        }
+        let have: HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+        let all: Vec<&Fact> = facts
+            .iter()
+            .copied()
+            .chain(beside.iter().filter(|f| !have.contains(f.fact_id.as_str())))
+            .collect();
+        Ok(freshness::marks(&schemas, &all, at))
     }
 }
 

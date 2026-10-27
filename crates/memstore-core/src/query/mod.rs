@@ -32,6 +32,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
+use crate::freshness::{self, Mark};
 use crate::search::{Col, Filter, Lit, Op};
 use crate::{Fact, Principal, Session, Store};
 use schema::{Card, Schema, ValueType};
@@ -1630,6 +1631,44 @@ impl Exec<'_> {
         v
     }
 
+    /// Read-time freshness marks on `facts` (`crate::freshness`), under `now` or `as_of` and where the scope asks
+    /// for them, by fact id. `whole`: the facts are their entities' every current fact; else each entity's plans
+    /// and statuses are read beside them, so a status can read overdue.
+    async fn marks(
+        &self,
+        facts: &[Fact],
+        time: Time,
+        whole: bool,
+    ) -> Result<HashMap<String, Mark>> {
+        let at = match time {
+            Time::Now => self.now,
+            Time::AsOf(t) => t,
+            _ => return Ok(HashMap::new()),
+        };
+        let Some(schema) = self.schema.as_deref() else {
+            return Ok(HashMap::new());
+        };
+        let schemas = [schema];
+        if facts.is_empty()
+            || !freshness::any(&schemas)
+            || !freshness::on(self.store, self.session.scope()).await
+        {
+            return Ok(HashMap::new());
+        }
+        let mut all: Vec<&Fact> = facts.iter().collect();
+        let mut beside = vec![];
+        if !whole {
+            let (ids, preds) = freshness::beside(&schemas, &all);
+            if !ids.is_empty() {
+                let preds: Vec<String> = preds.into_iter().collect();
+                beside = self.facts_of(&ids, Some(&preds), time).await?;
+            }
+        }
+        let have: BTreeSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+        all.extend(beside.iter().filter(|f| !have.contains(f.fact_id.as_str())));
+        Ok(freshness::marks(&schemas, &all, at))
+    }
+
     /// Entity cards: each entity's (selected) values, one-valued as an object, many as a list.
     async fn cards(&self, ids: &[String], q: &Query) -> Result<Vec<Value>> {
         let set: BTreeSet<String> = ids.iter().cloned().collect();
@@ -1655,6 +1694,8 @@ impl Exec<'_> {
             p.dedup();
         }
         let facts = self.facts_of(&set, preds.as_deref(), q.time).await?;
+        // What has gone stale or overdue, said beside the value rather than served as current.
+        let marks = self.marks(&facts, q.time, preds.is_none()).await?;
         let mut by_entity: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
         for f in facts {
             by_entity.entry(f.entity.clone()).or_default().push(f);
@@ -1694,7 +1735,10 @@ impl Exec<'_> {
                         continue;
                     }
                 }
-                let v = self.json_value(f, q.evidence);
+                let mut v = self.json_value(f, q.evidence);
+                if let Some(m) = marks.get(&f.fact_id) {
+                    v["freshness"] = m.to_json(&f.predicate);
+                }
                 if self.card(f) == Card::Many {
                     values
                         .entry(f.predicate.clone())
@@ -2371,6 +2415,8 @@ impl Exec<'_> {
         };
         let total = out.len();
         let (out, next) = q.page(out);
+        let shown: Vec<Fact> = out.iter().map(|(f, _)| f.clone()).collect();
+        let marks = self.marks(&shown, q.time, false).await?;
         let results: Vec<Value> = out
             .into_iter()
             .map(|(f, score)| {
@@ -2380,6 +2426,9 @@ impl Exec<'_> {
                 v["predicate"] = json!(f.predicate);
                 if let Some(s) = score {
                     v["score"] = json!(s);
+                }
+                if let Some(m) = marks.get(&f.fact_id) {
+                    v["freshness"] = m.to_json(&f.predicate);
                 }
                 v
             })

@@ -7939,6 +7939,12 @@ async fn facts(
         .map(|h| (h.fact.fact_id.clone(), h.fact.source_episodes.clone()))
         .collect();
     let tallies = reads.tallies(store, who, &ids).await?;
+    // What has gone stale or overdue, where the scope asks (`crate::freshness`): said beside the fact.
+    let shown: Vec<&crate::Fact> = found
+        .iter()
+        .flat_map(|h| std::iter::once(&h.fact).chain(&h.group))
+        .collect();
+    let marks = reads.marks(store, who, &shown, valid_at, false).await?;
     for h in &found {
         let mut v = json!({
             "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
@@ -7955,6 +7961,9 @@ async fn facts(
         }
         if let Some(t) = tallies.get(&h.fact.fact_id) {
             v["feedback"] = t.to_json();
+        }
+        if let Some(m) = marks.get(&h.fact.fact_id) {
+            v["freshness"] = m.to_json(&h.fact.predicate);
         }
         for (k, x) in [("unit", &h.fact.unit), ("time_basis", &h.fact.time_basis)] {
             if let Some(x) = x {
@@ -7982,16 +7991,22 @@ async fn facts(
             });
         }
         if !h.group.is_empty() {
-            v["facts"] =
-                json!(h
-                .group
-                .iter()
-                .map(|f| json!({
-                    "entity": f.entity, "predicate": f.predicate, "value": f.value,
-                    "valid_from": f.valid_from, "valid_to": f.valid_to, "fact_id": f.fact_id,
-                    "source_episodes": f.source_episodes, "quote": f.quote,
-                }))
-                .collect::<Vec<_>>());
+            v["facts"] = json!(
+                h.group
+                    .iter()
+                    .map(|f| {
+                        let mut g = json!({
+                            "entity": f.entity, "predicate": f.predicate, "value": f.value,
+                            "valid_from": f.valid_from, "valid_to": f.valid_to, "fact_id": f.fact_id,
+                            "source_episodes": f.source_episodes, "quote": f.quote,
+                        });
+                        if let Some(m) = marks.get(&f.fact_id) {
+                            g["freshness"] = m.to_json(&f.predicate);
+                        }
+                        g
+                    })
+                    .collect::<Vec<_>>()
+            );
         }
         if snippet_chars > 0
             && let Some(src) = h.fact.source_episodes.first()
