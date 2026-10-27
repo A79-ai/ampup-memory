@@ -3132,7 +3132,11 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     if cell::mine(&st.scope) {
         match search::warm(&store, &st.scope).await {
             Ok(()) => eprintln!("warmed {} in {} ms", st.scope, t.elapsed().as_millis()),
-            Err(e) => eprintln!("warming {} failed (reads load it): {e:#}", st.scope),
+            Err(e) => eprintln!(
+                "warming {} failed (reads load it): {}",
+                st.scope,
+                writer::redacted(&e)
+            ),
         }
     }
     if st.fixed() && !st.workspaces {
@@ -3176,7 +3180,10 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                     t.elapsed().as_millis(),
                     crate::metrics::process_memory()
                 ),
-                Err(e) => eprintln!("warming {scope} failed (reads load it): {e:#}"),
+                Err(e) => eprintln!(
+                    "warming {scope} failed (reads load it): {}",
+                    writer::redacted(&e)
+                ),
             }
         })
         .await;
@@ -3217,7 +3224,7 @@ async fn keep_warm(st: Arc<State>) {
                     eprintln!("keep-warm of {scope} took {} ms", t.elapsed().as_millis())
                 }
                 Ok(()) => {}
-                Err(e) => eprintln!("keep-warm of {scope} failed: {e:#}"),
+                Err(e) => eprintln!("keep-warm of {scope} failed: {}", writer::redacted(&e)),
             }
         }
     }
