@@ -44,6 +44,12 @@
 //! - a situation with no note (or none the caller may be served yet): its linked procedures;
 //! - a skill no situation links: its procedure.
 //!
+//! **Other scopes.** Where the caller's scope also reads others (its `reads` setting, the operator's: the server's
+//! `reads`), [`get_across`] routes over their lines too, on one list with the caller's own, each read as the caller
+//! (so its ACLs apply there as they do for its own readers) and served from its own scope, keyed `<scope>#<key>`.
+//! Another scope's note is served only past that scope's evidence bar, and as procedures are: its evidence is that
+//! scope's own, so no session of the caller's counts it.
+//!
 //! Why the note alone. On ORCA-bench's mini (132 tasks, Claude Haiku 5.5 as the agent, the notes learned from its
 //! own practice runs on 2 day folds, session `2026-10-21-mini-orca-passages-split`), by what `get_advice` served:
 //!
@@ -1391,15 +1397,19 @@ enum Candidate {
 /// The advice [`get`] serves for a question.
 #[derive(Clone, Debug)]
 pub struct Advised {
-    /// A situation's (`<category>/<situation>`) or an unlinked skill's (`skill:<slug>`).
+    /// A situation's (`<category>/<situation>`) or an unlinked skill's (`skill:<slug>`); `<scope>#` before it when
+    /// it is another scope's ([`get_across`]).
     pub key: String,
     pub text: String,
-    /// Whether the text holds the situation's note (else only its procedures).
+    /// Whether the text holds a note of the caller's own scope, which a session counts and revisits (else only
+    /// procedures, or another scope's note).
     pub note: bool,
     /// The skills the text holds, in its order: the note's, then each procedure served in full.
     pub skills: Vec<Skill>,
     /// How the routing call was shortlisted, when it had more lines than `MEMSTORE_ADVICE_ROUTE_SHORTLIST`.
     pub shortlist: Option<crate::advice_route::Shortlist>,
+    /// The scope it was served from, when that is another scope the caller reads ([`get_across`]).
+    pub scope: Option<String>,
 }
 
 /// The advice for `question`, if one kind of task the caller may be advised on fits; the routing model `router`
@@ -1415,7 +1425,34 @@ pub async fn get(
     serving: Serving,
     notes: Option<&BTreeSet<String>>,
 ) -> Result<Option<Advised>> {
-    get_in(
+    get_across(session, store, who, router, question, serving, notes, &[]).await
+}
+
+/// Another scope a caller's advice is routed over too: one its scope's `reads` setting names (`server::reads`),
+/// read with the caller's principal, so each of its documents' ACLs applies there as it does for its own readers.
+pub struct Also<'a> {
+    pub session: &'a Session,
+    /// The situations whose notes it may serve, as for a caller there outside a session (`None`: every one).
+    pub notes: Option<BTreeSet<String>>,
+}
+
+/// [`get`], routed over `also` too: each scope's lines (its situations and the compiled skills none of them
+/// links) compete with the caller's own on one list, the caller's own first, so a tie goes to its own. A line from
+/// another scope is keyed `<scope>#<key>` and served from that scope, and its answer names the scope
+/// ([`Advised::scope`]). It is served as procedures are, even where its text is that scope's note
+/// ([`Advised::note`] false): its evidence is its own scope's, so no session here counts it or revisits it.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_across(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    router: &Extractor,
+    question: &str,
+    serving: Serving,
+    notes: Option<&BTreeSet<String>>,
+    also: &[Also<'_>],
+) -> Result<Option<Advised>> {
+    route(
         session,
         store,
         who,
@@ -1424,6 +1461,7 @@ pub async fn get(
         serving,
         notes,
         &Space::team(),
+        also,
     )
     .await
 }
@@ -1441,15 +1479,32 @@ pub async fn get_in(
     notes: Option<&BTreeSet<String>>,
     space: &Space,
 ) -> Result<Option<Advised>> {
-    let Serving {
-        format,
-        max_chars,
-        procedures: with_procedures,
-    } = serving;
-    let mine = space.owner.is_some();
+    route(
+        session,
+        store,
+        who,
+        router,
+        question,
+        serving,
+        notes,
+        space,
+        &[],
+    )
+    .await
+}
+
+/// The lines `space` offers in `session`'s scope, with its map: each situation with a note `notes` lets it serve or
+/// with linked skills, then each compiled skill no such situation links (a personal space offers no skills).
+async fn offered(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    notes: Option<&BTreeSet<String>>,
+    space: &Space,
+) -> Result<(Option<Map>, Vec<Candidate>)> {
     let map = read_map(session, store, who, space).await?;
     crate::phases::mark("situations");
-    let catalog = if mine {
+    let catalog = if space.owner.is_some() {
         vec![]
     } else {
         skills(session, store, who).await?
@@ -1489,22 +1544,86 @@ pub async fn get_in(
             .filter(|s| !linked.contains(&s.key()))
             .map(Candidate::Skill),
     );
+    Ok((map, candidates))
+}
+
+/// [`get_in`] over `space` in the caller's scope and over `also` ([`get_across`]).
+#[allow(clippy::too_many_arguments)]
+async fn route(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    router: &Extractor,
+    question: &str,
+    serving: Serving,
+    notes: Option<&BTreeSet<String>>,
+    space: &Space,
+    also: &[Also<'_>],
+) -> Result<Option<Advised>> {
+    let Serving {
+        format,
+        max_chars,
+        procedures: with_procedures,
+    } = serving;
+    // Each candidate with the scope it is from: 0 the caller's own, `i` `also[i - 1]`.
+    let (map, own) = offered(session, store, who, notes, space).await?;
+    let mut maps = vec![map];
+    let mut candidates: Vec<(usize, Candidate)> = own.into_iter().map(|c| (0, c)).collect();
+    for (i, a) in also.iter().enumerate() {
+        // Another scope's that can't be read now is left out (and said in the log): the caller's own still answers.
+        let (map, theirs) =
+            match offered(a.session, store, who, a.notes.as_ref(), &Space::team()).await {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!(
+                        "advice in {} (read by {}) failed: {e:#}",
+                        a.session.scope(),
+                        session.scope()
+                    );
+                    (None, vec![])
+                }
+            };
+        maps.push(map);
+        candidates.extend(theirs.into_iter().map(|c| (i + 1, c)));
+    }
+    if !also.is_empty() {
+        crate::phases::mark("other scopes");
+    }
     if candidates.is_empty() {
         return Ok(None);
     }
-    // Each line: its key, its text, and the names in words it goes by.
+    // What a line from another scope is keyed with before its own key: `<scope>#`.
+    let tag = |from: usize| -> String {
+        match from {
+            0 => String::new(),
+            i => format!("{}#", also[i - 1].session.scope()),
+        }
+    };
+    // Each line: its key, its text, and the names in words it goes by. Another scope's line also goes by its key
+    // there, as a router may name it without the scope.
     let lines: Vec<(String, String, Vec<String>)> = candidates
         .iter()
-        .map(|c| match c {
+        .map(|(from, c)| match c {
             Candidate::Situation {
                 key, line, names, ..
-            } => (key.clone(), line.clone(), names.clone()),
+            } => {
+                let mut names = names.clone();
+                if *from > 0 {
+                    names.push(key.clone());
+                }
+                (format!("{}{key}", tag(*from)), line.clone(), names)
+            }
             Candidate::Skill(s) => {
                 let name = s.slug.replace('-', " ");
+                let key = format!("{SKILL}{}", s.key());
+                let mut names = vec![name.clone()];
+                if *from > 0 {
+                    names.push(key.clone());
+                }
                 (
-                    format!("{SKILL}{}", s.key()),
+                    format!("{}{key}", tag(*from)),
                     format!("{name}: {}", s.when),
-                    vec![name],
+                    names,
                 )
             }
         })
@@ -1609,8 +1728,17 @@ pub async fn get_in(
             (i, shortlist)
         }
     };
+    // Served from the scope the line is from, as that scope's readers are served it (its team space when it is
+    // another scope's).
+    let from = candidates[i].0;
+    let (session, team) = match from {
+        0 => (session, None),
+        n => (also[n - 1].session, Some(Space::team())),
+    };
+    let space = team.as_ref().unwrap_or(space);
+    let map = &maps[from];
     let mut served = vec![];
-    let (note, skills) = match &candidates[i] {
+    let (note, skills) = match &candidates[i].1 {
         Candidate::Situation {
             key, note, skills, ..
         } => {
@@ -1627,7 +1755,7 @@ pub async fn get_in(
                     .as_ref()
                     .and_then(|m| learned_skill(session, who, m, key, space))
             {
-                s.key = format!("{}{}", space.tag(), s.key);
+                s.key = format!("{}{}{}", space.tag(), tag(from), s.key);
                 served.push(s);
             }
             // The note alone, unless its procedures were asked for too: on ORCA-bench they cost the note 13 to
@@ -1654,7 +1782,7 @@ pub async fn get_in(
                 session.version_number(who, &crate::compile::skill_key(slug), None)
             {
                 served.push(Skill {
-                    key: format!("{SKILL}{slug}"),
+                    key: format!("{}{SKILL}{slug}", tag(from)),
                     origin: Origin::Documents,
                     version,
                     written_at: crate::audit::rfc3339(at),
@@ -1671,10 +1799,12 @@ pub async fn get_in(
     served.truncate(served.len().saturating_sub(dropped));
     Ok(Some(Advised {
         key: format!("{}{}", space.tag(), lines[i].0),
-        note: noted,
+        // Another scope's note is served as its procedures would be: a session here neither counts nor revisits it.
+        note: noted && from == 0,
         text,
         skills: served,
         shortlist,
+        scope: (from > 0).then(|| session.scope().to_string()),
     }))
 }
 
@@ -2127,6 +2257,9 @@ pub fn served(found: Option<Advised>) -> Value {
             let mut v = json!({"situation": a.key, "advice": a.text, "skills": a.skills});
             if let Some(s) = a.shortlist {
                 v["shortlist"] = json!(s);
+            }
+            if let Some(s) = a.scope {
+                v["scope"] = json!(s);
             }
             v
         }

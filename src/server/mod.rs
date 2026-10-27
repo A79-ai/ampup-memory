@@ -5355,6 +5355,7 @@ async fn handle(
                     conversation,
                     (format, max_chars, procedures),
                     false,
+                    advice_reads(&state, &store, &session).await,
                 )
                 .await
                 {
@@ -5376,6 +5377,7 @@ async fn handle(
                 (format, max_chars, procedures),
                 None,
                 notes,
+                &advice_reads(&state, &store, &session).await,
             )
             .await
             {
@@ -9276,11 +9278,13 @@ fn advice_procedures(args: &Value) -> Result<Option<bool>, ()> {
     }
 }
 
-/// The advice for `question` (`crate::advice::get`), routed by the extraction model, for a session in `arm` (none:
-/// a caller outside sessions), with the notes it may be served (`crate::sessions::notes_for`), or none at all
+/// The advice for `question` (`crate::advice::get_across`), routed by the extraction model, for a session in `arm`
+/// (none: a caller outside sessions), with the notes it may be served (`crate::sessions::notes_for`), or none at all
 /// when `notes` is false (`POST /advice {notes: false}`): the compiled procedures alone, as if no note had been
 /// learned. A note comes alone unless the call or the scope's admins (`set_settings {advice_procedures: true}`)
-/// ask for its procedures too.
+/// ask for its procedures too. `also` are the other scopes the caller's scope reads ([`advice_reads`]): their
+/// lines are routed over too, each with the notes it serves a caller there outside a session (whatever `arm`).
+#[allow(clippy::too_many_arguments)]
 async fn advice(
     session: &Session,
     store: &Store,
@@ -9289,6 +9293,7 @@ async fn advice(
     (format, max_chars, procedures): Asked,
     arm: Option<&str>,
     notes: bool,
+    also: &[Session],
 ) -> Result<Option<crate::advice::Advised>> {
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
@@ -9323,7 +9328,27 @@ async fn advice(
             return Ok(Some(a));
         }
     }
-    crate::advice::get(
+    // Another scope's notes as its own readers outside a session are served them: past its evidence bar only. One
+    // that can't be read now serves its procedures alone.
+    let mut others = vec![];
+    for o in also {
+        let notes = if own_notes {
+            crate::sessions::notes_for(store, o.scope(), None)
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!(
+                        "advice: {}'s evidence, read by {}, failed: {e:#}",
+                        o.scope(),
+                        session.scope()
+                    );
+                    Some(Default::default())
+                })
+        } else {
+            Some(Default::default())
+        };
+        others.push(crate::advice::Also { session: o, notes });
+    }
+    crate::advice::get_across(
         session,
         store,
         who,
@@ -9331,8 +9356,18 @@ async fn advice(
         question,
         serving,
         notes.as_ref(),
+        &others,
     )
     .await
+}
+
+/// The other scopes `session`'s scope reads (`Settings::reads`, [`Reads::of`]), which its advice routes over too:
+/// none on a branch or a snapshot, or where it reads itself alone.
+async fn advice_reads(state: &State, store: &Store, session: &Session) -> Vec<Session> {
+    Reads::of(state, store, session.clone())
+        .await
+        .also()
+        .to_vec()
 }
 
 /// What's wrong with a `POST /advice {files}` call: a 400.
@@ -9596,6 +9631,12 @@ async fn start_session(
     let context = args["context"].as_str().unwrap_or_default().trim();
     // An `agent`'s own call gets its session at once: the advice is routed on its own, and the session's next
     // get_advice hands it on. A hook (which waits in a copy no one waits on) and a program over REST wait for it.
+    // The other scopes its advice routes over too.
+    let also = if context.is_empty() {
+        vec![]
+    } else {
+        advice_reads(state, store, session).await
+    };
     if !context.is_empty() && agent {
         let (session, store, who) = (session.clone(), store.clone(), who.clone());
         let context = context.to_string();
@@ -9615,6 +9656,7 @@ async fn start_session(
                 asked,
                 arm.as_deref(),
                 true,
+                &also,
             ));
             let found = routed.await.unwrap_or_else(|e| {
                 eprintln!("advice: a session's opening routed nothing: {e:#}");
@@ -9640,6 +9682,7 @@ async fn start_session(
             (crate::advice::Format::from_env(), max_chars, procedures),
             arm,
             true,
+            &also,
         )
         .await
         {
@@ -9657,7 +9700,8 @@ async fn start_session(
     Ok((l, std::sync::Arc::new(served)))
 }
 
-/// An advice step of session `id`: the note `question` routes to, recorded in it.
+/// An advice step of session `id`: the note `question` routes to, recorded in it. `also` are the other scopes the
+/// caller's scope reads ([`advice_reads`]), routed over too.
 #[allow(clippy::too_many_arguments)]
 async fn session_advice(
     session: &Session,
@@ -9668,6 +9712,7 @@ async fn session_advice(
     conversation: Option<&str>,
     asked: Asked,
     agent: bool,
+    also: Vec<Session>,
 ) -> Result<std::sync::Arc<crate::sessions::Served>> {
     use crate::sessions::Served;
     if !via.may_write() {
@@ -9684,7 +9729,7 @@ async fn session_advice(
     let signed = provenance(who, "");
     if !agent {
         let arm = l.session.as_ref().map(|s| s.arm.as_str());
-        let found = advice(session, store, who, question, asked, arm, true).await?;
+        let found = advice(session, store, who, question, asked, arm, true, &also).await?;
         let served =
             crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation)
                 .await?;
@@ -9711,6 +9756,7 @@ async fn session_advice(
             asked,
             arm.as_deref(),
             true,
+            &also,
         ));
         let found = routed.await?;
         let scope = session.scope();
@@ -9852,6 +9898,7 @@ async fn get_advice_tool(
                     procedures.unwrap_or_default(),
                 ),
                 args["max_chars"].is_null(),
+                advice_reads(state, store, session).await,
             )
             .await
             .map(|served| served_text(&served))
@@ -9891,7 +9938,8 @@ async fn get_advice_tool(
             None,
             procedures.unwrap_or_default(),
         );
-        advice(session, store, who, question, asked, None, true)
+        let also = advice_reads(state, store, session).await;
+        advice(session, store, who, question, asked, None, true, &also)
             .await
             .map(|found| match found {
                 Some(a) => format!(

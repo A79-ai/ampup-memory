@@ -1,10 +1,12 @@
 //! Cross-scope reads. A scope whose `reads` setting names other scopes of its org (`Settings::reads`, the operator's
 //! to set) is read together with them on the routes its readers search through: `/search` (and its rows),
-//! `/episode`, and MCP's `search_memory` and `get_episode` (an episode, a fact or a subject by id). Each scope is
-//! read as it is for its own readers, with the caller's principal, so every episode's ACL applies in its own scope
-//! as it does there; a search ranks each with the caller's ranking, and the hits are merged by score, each naming
-//! its scope, the same episode (or source) found in two scopes shown once. Everything else (writes, extraction, the
-//! schema, advice, `query_memory`, briefs, documents) stays in the caller's own scope, which [`Reads`] derefs to.
+//! `/episode`, and MCP's `search_memory` and `get_episode` (an episode, a fact or a subject by id); and advice
+//! (`POST /advice`, MCP `get_advice` and a session's advice steps) routes over their skills and situations too
+//! ([`crate::advice::get_across`]). Each scope is read as it is for its own readers, with the caller's principal, so
+//! every episode's and document's ACL applies in its own scope as it does there; a search ranks each with the
+//! caller's ranking, and the hits are merged by score, each naming its scope, the same episode (or source) found in
+//! two scopes shown once. Everything else (writes, extraction, the schema, sessions, `query_memory`, briefs,
+//! documents) stays in the caller's own scope, which [`Reads`] derefs to.
 //! A scope with no `reads`, and every read on a branch or a snapshot, reads its own scope alone, as before.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -86,6 +88,11 @@ impl Reads {
             }
         }
         Reads { own, also }
+    }
+
+    /// The scopes read besides the caller's own, in the setting's order: what `get_advice` also routes over.
+    pub fn also(&self) -> &[Session] {
+        &self.also
     }
 
     /// Whether more than the caller's own scope is read.
