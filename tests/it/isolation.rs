@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use http_body_util::Full;
 use hyper::body::Bytes;
+use memstore::auth::tokens::Auth0;
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::server::{Options, serve_with};
 use memstore::{Episode, Fact, Scope, Store, platform};
@@ -48,6 +49,26 @@ pub(crate) fn id_token(issuer: &str, user: &str) -> String {
     jsonwebtoken::encode(
         &header,
         &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
+                "email_verified": true, "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// A token as the platform's Auth0 tenant would issue it to the CLI: `sub` names the connection (`google-oauth2|…`
+/// is the platform's own, `samlp|…` an Organization's enterprise one), and no `org_id`: the person signed in as
+/// themselves, not into an Organization.
+pub(crate) fn tenant_token(issuer: &str, user: &str, sub: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("k1".into());
+    jsonwebtoken::encode(
+        &header,
+        &json!({"iss": issuer, "aud": CLIENT_ID, "sub": sub, "email": user,
                 "email_verified": true, "iat": now, "exp": now + 3600}),
         &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
             .unwrap(),
@@ -983,6 +1004,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
 #[tokio::test(flavor = "multi_thread")]
 async fn asking_to_join_grants_nothing_until_an_admin_approves() {
     let issuer = start_idp().await;
+    // A second stand-in: the platform's Auth0 tenant, whose sign-ins name no Organization.
+    let tenant = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
         .await
@@ -999,7 +1022,13 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
             OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
                 .await
                 .unwrap(),
-        );
+        )
+        .with_auth0(
+            Auth0::discover(&tenant, vec![CLIENT_ID.into()], vec![], None, true)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(serve_with(
@@ -1165,6 +1194,76 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
         assert!(
             t.elapsed() < Duration::from_secs(15),
             "approved, still refused"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Through the platform's Auth0 tenant, as themselves (no Organization): the directory says which orgs
+    // are theirs. Bob, signed in with Google, is acme's member as the directory lists him. Kim, a stranger
+    // with Google, is in nothing, reads nothing, and may ask; an admin's invite lets her in. Through an
+    // Organization's enterprise connection with no Organization named, a token proves nothing: the
+    // connection asserts whatever email it likes, so even Bob's email reaches nothing and asks nothing.
+    let bob_google = tenant_token(&tenant, "bob@acme.com", "google-oauth2|bob");
+    let kim_google = tenant_token(&tenant, "kim@x.com", "google-oauth2|kim");
+    let bob_saml = tenant_token(&tenant, "bob@acme.com", "samlp|corp|bob");
+    // The tenant's own database (a username and password) vouches as Google does.
+    let bob_password = tenant_token(&tenant, "bob@acme.com", "auth0|bob");
+    let lee_password = tenant_token(&tenant, "lee@x.com", "auth0|lee");
+    for (who, t) in [("Google", &bob_google), ("a password", &bob_password)] {
+        let v = me(t).await;
+        assert_eq!(
+            v["memberships"]["acme"]["role"],
+            json!("member"),
+            "{who}: {v}"
+        );
+        assert!(
+            reads_acme(t).await,
+            "a member through the tenant with {who}"
+        );
+    }
+    let v = me(&lee_password).await;
+    assert_eq!(v["memberships"], json!({}), "{v}");
+    assert!(
+        !reads_acme(&lee_password).await,
+        "a stranger with a password read acme"
+    );
+    let (status, b) = changes(&lee_password, request.clone()).await;
+    assert_eq!(status, 200, "{b}");
+    assert_eq!(b["changes"], json!(["lee@x.com asked to join acme"]));
+    assert!(!reads_acme(&lee_password).await, "asking let him in");
+    let v = me(&kim_google).await;
+    assert_eq!(v["memberships"], json!({}), "{v}");
+    assert!(
+        !reads_acme(&kim_google).await,
+        "a stranger through the tenant read acme"
+    );
+    let (status, b) = changes(&kim_google, request.clone()).await;
+    assert_eq!(status, 200, "{b}");
+    assert_eq!(b["changes"], json!(["kim@x.com asked to join acme"]));
+    assert!(!reads_acme(&kim_google).await, "asking let her in");
+    let v = me(&bob_saml).await;
+    assert_eq!(
+        v["memberships"],
+        json!({}),
+        "an enterprise connection's token with no Organization vouched for an email: {v}"
+    );
+    assert!(!reads_acme(&bob_saml).await);
+    let (status, b) = changes(&bob_saml, request.clone()).await;
+    assert_eq!(status, 403, "an unvouched email asked to join: {b}");
+    let (status, b) = changes(
+        &ann,
+        json!({"op": "invite", "org": "acme", "members": [{"user": "kim@x.com"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{b}");
+    let v = me(&kim_google).await;
+    assert_eq!(v["memberships"]["acme"]["role"], json!("member"), "{v}");
+    assert_eq!(v["pending"], json!([]), "{v}");
+    let t = Instant::now();
+    while !reads_acme(&kim_google).await {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "approved through the tenant, still refused"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

@@ -71,6 +71,9 @@ pub enum PeopleCmd {
         team: Option<String>,
         #[arg(long)]
         no_browser: bool,
+        /// Sign in to the org's own Auth0 Organization (its enterprise connection) rather than as yourself
+        #[arg(long)]
+        sso: bool,
     },
     /// Set this machine up for a team's memory in one go: sign in (as `join`, unless already signed in to that
     /// org there), then install memstore in every coding agent found here (Claude Code's plugin; the hooks and
@@ -871,7 +874,8 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             org,
             team,
             no_browser,
-        } => join(server, org.as_deref(), team.as_deref(), *no_browser).await?,
+            sso,
+        } => join(server, org.as_deref(), team.as_deref(), *no_browser, *sso).await?,
         PeopleCmd::Setup {
             server,
             org,
@@ -1828,8 +1832,14 @@ async fn invite(to: &Target<'_>, a: &InviteArgs) -> Result<()> {
     Ok(())
 }
 
-async fn join(server: &str, org: Option<&str>, team: Option<&str>, no_browser: bool) -> Result<()> {
-    client::join(server, org, team, no_browser).await
+async fn join(
+    server: &str,
+    org: Option<&str>,
+    team: Option<&str>,
+    no_browser: bool,
+    sso: bool,
+) -> Result<()> {
+    client::join(server, org, team, no_browser, sso).await
 }
 
 /// `memstore setup`: sign in unless already signed in to `org` on `server`, install memstore in each coding agent
@@ -1878,7 +1888,7 @@ async fn set_up_machine(
             config.save()?;
             println!("Signed in to {server} already; switched to context {name}");
         }
-        (false, false) => join(server, org, team, no_browser).await?,
+        (false, false) => join(server, org, team, no_browser, false).await?,
     }
     let lead = if dry { "would change" } else { "changed" };
     for h in &agents {
@@ -2101,6 +2111,8 @@ async fn auth(to: &Target<'_>, a: &AuthCmd) -> Result<()> {
                 client_secret: client_secret.clone(),
                 no_browser: *no_browser,
                 org: config.get("org"),
+                // `auth login` is the org's own sign-in: its Organization where it has one.
+                sso: true,
                 port: *port,
             };
             let creds = client::login(server.as_deref(), &opts).await?;

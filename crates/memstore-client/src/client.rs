@@ -347,6 +347,9 @@ pub struct LoginOptions {
     pub no_browser: bool,
     /// Sign in for this org: through its own identity provider, if it has one.
     pub org: Option<String>,
+    /// Sign in to the org's Auth0 Organization (`organization=`: its enterprise connection, its groups)
+    /// rather than as yourself, for the directory to say which orgs are yours.
+    pub sso: bool,
     /// The loopback port the provider redirects to; else `MEMSTORE_LOGIN_PORT`, the port the server names,
     /// or any free one.
     pub port: Option<u16>,
@@ -434,8 +437,12 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
         .await
         .context("the server didn't say how to sign in; pass --issuer and --client-id")?;
         org_provider = meta["memstore_org"].as_str().map(String::from);
+        // Only for `--sso`: a sign-in bound to the Organization reaches only people it holds, and an
+        // Organization's enterprise connection holds whom the customer says. Everyone else signs in as
+        // themselves (Google, a password) and the directory says which orgs are theirs.
         organization = meta["memstore_auth0_organization"]
             .as_str()
+            .filter(|_| opts.sso)
             .map(String::from);
         port = port.or_else(|| {
             meta["memstore_cli_callback_port"]
@@ -752,19 +759,23 @@ pub async fn call_on(
     Ok(v)
 }
 
-/// `memstore join` (and `memstore-client join`): sign in to `server` and add a context for `org` (with no org
-/// named, the one org the server says you're in) and `team` there, then switch to it. Not a member of `org`:
-/// asks to join it (the org's admins are emailed to approve), and says so; run again once approved.
+/// `memstore join` (and `memstore-client join`): sign in to `server` as yourself, then add a context for `org`
+/// and `team` there and switch to it. With no org named, the one org the server says you're in; several, and
+/// a terminal asks which; none, and it asks which org to ask to join. Not a member of `org`: asks to join it
+/// (the org's admins are emailed to approve), and says so; run again once approved. `sso` signs in to the
+/// org's Auth0 Organization instead (an enterprise connection's people).
 pub async fn join(
     server: &str,
     org: Option<&str>,
     team: Option<&str>,
     no_browser: bool,
+    sso: bool,
 ) -> Result<()> {
     let server = server.trim_end_matches('/');
     let opts = LoginOptions {
         no_browser,
         org: org.map(String::from),
+        sso,
         ..Default::default()
     };
     let creds = login(Some(server), &opts).await?;
@@ -777,24 +788,39 @@ pub async fn join(
         Some(o) if member_of(o) => o.to_string(),
         Some(o) => return request_join(server, o, &creds.user, &me).await,
         None => {
-            let orgs: Vec<&String> = me["memberships"]
+            let orgs: Vec<String> = me["memberships"]
                 .as_object()
-                .map(|m| m.keys().collect())
+                .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default();
             match orgs.as_slice() {
-                [one] => one.to_string(),
-                [] => anyhow::bail!(
-                    "{} isn't a member of any org on {server} yet: memstore join {server} --org <org> asks to join one",
-                    creds.user
-                ),
-                many => anyhow::bail!(
-                    "{} is in several orgs ({}): pass --org",
-                    creds.user,
-                    many.iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                [one] => one.clone(),
+                [] => {
+                    // Nobody's yet: a terminal asks which org to ask to join; a hook or command says how.
+                    let Some(o) = ask(&format!(
+                        "{} isn't a member of any org on {server} yet. Which org do you want to join? (its name; an admin will be emailed to approve) ",
+                        creds.user
+                    ))?
+                    else {
+                        anyhow::bail!(
+                            "{} isn't a member of any org on {server} yet: name the org to ask to join (--org <org>; the plugin: /memstore:login --org <org>), and its admins are emailed to approve",
+                            creds.user
+                        )
+                    };
+                    return request_join(server, &o, &creds.user, &me).await;
+                }
+                many => {
+                    let list = many.join(", ");
+                    match choose(
+                        &format!("{} is in several orgs: which one here?", creds.user),
+                        many,
+                    )? {
+                        Some(o) => o,
+                        None => anyhow::bail!(
+                            "{} is in several orgs ({list}): name one (--org <org>; the plugin: /memstore:login --org <org>)",
+                            creds.user
+                        ),
+                    }
+                }
             }
         }
     };
@@ -806,6 +832,46 @@ pub async fn join(
     config.save()?;
     println!("Switched to context {name}");
     Ok(())
+}
+
+/// A line from the person at the terminal, or None where there is no terminal (a hook, the plugin's command)
+/// or they gave none.
+fn ask(prompt: &str) -> Result<Option<String>> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Ok(None);
+    }
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let line = line.trim();
+    Ok((!line.is_empty()).then(|| line.to_string()))
+}
+
+/// One of `options`, chosen at the terminal by number or name; None where there is no terminal.
+fn choose(prompt: &str, options: &[String]) -> Result<Option<String>> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Ok(None);
+    }
+    println!("{prompt}");
+    for (i, o) in options.iter().enumerate() {
+        println!("  {}. {o}", i + 1);
+    }
+    let Some(a) = ask("Number or name: ")? else {
+        return Ok(None);
+    };
+    let picked = a
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| options.get(i))
+        .or_else(|| options.iter().find(|o| **o == a));
+    match picked {
+        Some(o) => Ok(Some(o.clone())),
+        None => anyhow::bail!("{a} isn't one of them ({})", options.join(", ")),
+    }
 }
 
 /// Ask to join `org` on `server` as the signed-in person (the directory doesn't hold them there): the org's

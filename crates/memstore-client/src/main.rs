@@ -29,7 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Sign in to a server and add a context for an org (and team) there
+    /// Sign in to a server as yourself and add a context for an org (and team) there: the one you're in, or
+    /// one you choose; in none yet, name the org to ask to join (its admins are emailed to approve)
     Join {
         server: String,
         #[arg(long)]
@@ -38,6 +39,9 @@ enum Cmd {
         team: Option<String>,
         #[arg(long)]
         no_browser: bool,
+        /// Sign in to the org's own Auth0 Organization (its enterprise connection) rather than as yourself
+        #[arg(long)]
+        sso: bool,
     },
     /// A coding agent's hook: session-start, prompt, stop, session-end or status, reading the hook's JSON on stdin;
     /// `outcome good|bad [why]` rates the session's run. Never fails the session: errors go to stderr and it exits 0
@@ -70,7 +74,8 @@ async fn main() -> Result<()> {
             org,
             team,
             no_browser,
-        } => client::join(&server, org.as_deref(), team.as_deref(), no_browser).await,
+            sso,
+        } => client::join(&server, org.as_deref(), team.as_deref(), no_browser, sso).await,
         Cmd::Hook {
             event,
             args,

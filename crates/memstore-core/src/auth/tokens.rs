@@ -512,8 +512,11 @@ impl Auth0 {
 
     /// The person a token proves: RS256 only, issued by the tenant to one of the client ids, unexpired,
     /// its email verified in so many words. Bound to the org `bound` (org, Auth0 Organization) says its
-    /// `org_id` is, if exactly one; a token naming no Organization, or one no org is bound to, is a person
-    /// bound to no org: they sign in, and reach nothing.
+    /// `org_id` is, if exactly one. A token naming no Organization, issued through one of the platform's own
+    /// connections (Google, the tenant's database, passwordless), signs its holder in as the directory's
+    /// member wherever it lists them: people sign in first and the directory says which orgs are theirs
+    /// (`memstore join`, the plugin's `/memstore:login`). One naming an Organization no org is bound to
+    /// is a person bound to no org: they sign in, and reach nothing.
     async fn caller(&self, token: &str, bound: &[(String, String)]) -> Result<Caller> {
         let mut claims = self
             .oidc
@@ -571,11 +574,13 @@ impl Auth0 {
                 .iter()
                 .any(|c| s.split_once('|').is_some_and(|(k, _)| k == *c))
         });
-        // An MCP client's access token names no Organization (the client asks the tenant for none). When
-        // the tenant itself vouches for the email, its holder is the directory's member wherever it lists
-        // them, as one signed in through the server's own provider is. An enterprise connection's holder
-        // stays bound to the Organization the token names, like any other Auth0 sign-in.
-        let by_directory = for_resource && org_id.is_none() && platform;
+        // A token naming no Organization (an MCP client's access token: the client asks the tenant for
+        // none; the CLI's ID token: `memstore join` signs in first and asks the directory which orgs are
+        // theirs). When the tenant itself vouches for the email, its holder is the directory's member
+        // wherever it lists them, as one signed in through the server's own provider is. An enterprise
+        // connection's holder stays bound to the Organization the token names (the CLI's `--sso`), like
+        // any other Auth0 sign-in: such a connection asserts whatever email it likes.
+        let by_directory = org_id.is_none() && platform;
         Ok(Caller {
             aliases: vec![user.clone()],
             user,
