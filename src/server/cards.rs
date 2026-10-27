@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use super::reads::{self, Reads};
 use super::{ToolError, page_start, unmentioned};
 use crate::episode_types::{self, Header, Unit};
-use crate::{Episode, Principal, Session, Store, search};
+use crate::{Episode, Principal, Store, search};
 
 /// Facts one search reads before grouping them: every page of its results is cut from these.
 const POOL: usize = 100;
@@ -159,9 +160,9 @@ impl Source {
     }
 }
 
-/// Reads the episodes of `ids` not read yet into `sources`.
+/// Reads the episodes of `ids` not read yet into `sources`, from every scope read.
 async fn read(
-    session: &Session,
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     ids: Vec<String>,
@@ -174,7 +175,7 @@ async fn read(
     if todo.is_empty() {
         return Ok(());
     }
-    for (id, ep) in session.episodes(store, who, &todo).await? {
+    for (id, (_, ep)) in reads.episodes(store, who, &todo).await? {
         sources.insert(id, Source::of(&ep));
     }
     Ok(())
@@ -208,28 +209,32 @@ impl Card {
     }
 }
 
-/// The text answer to `ask`.
+/// The text answer to `ask`, from every scope read (`Reads`): each result and source from another scope than the
+/// caller's own names it.
 pub(super) async fn search(
-    session: &Session,
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     ask: &Ask<'_>,
 ) -> Result<String> {
     let fingerprint = {
         use sha2::Digest;
-        let h = sha2::Sha256::digest(
-            json!([
-                "results",
-                ask.query,
-                ask.tags,
-                ask.only.map(|f| format!("{f:?}")),
-                ask.valid_at,
-                ask.rank_at,
-                format!("{:?}", ask.order)
-            ])
-            .to_string()
-            .as_bytes(),
-        );
+        let mut asked = json!([
+            "results",
+            ask.query,
+            ask.tags,
+            ask.only.map(|f| format!("{f:?}")),
+            ask.valid_at,
+            ask.rank_at,
+            format!("{:?}", ask.order)
+        ]);
+        if reads.fans_out() {
+            asked
+                .as_array_mut()
+                .unwrap()
+                .push(json!(reads.scope_names()));
+        }
+        let h = sha2::Sha256::digest(asked.to_string().as_bytes());
         crate::auth::hex(&h)[..16].to_string()
     };
     let (offset, pin) = page_start(ask.page, &fingerprint)?;
@@ -237,13 +242,13 @@ pub(super) async fn search(
     let pin = match (pin, ask.page) {
         (Some(p), _) => Some(p),
         (None, Value::Null) => None,
-        (None, _) => Some(session.page_pin(store, session.now()).await?),
+        (None, _) => Some(reads.pins(store, reads.now()).await?),
     };
-    let session = match &pin {
-        Some(p) => session.resume(store, p).await?,
-        None => session.clone(),
+    let reads = match &pin {
+        Some(p) => reads.resume(store, p).await?,
+        None => reads.clone(),
     };
-    let now = session.now();
+    let now = reads.now();
     let rank = search::Rank {
         as_of: Some(
             ask.rank_at
@@ -263,28 +268,16 @@ pub(super) async fn search(
         .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
         .collect();
     only.extend(ask.only.cloned());
-    let facts = async {
-        match only.is_empty() {
-            true => {
-                session
-                    .search(store, who, ask.query, POOL, ask.valid_at, rank)
-                    .await
-            }
-            false => {
-                session
-                    .search_filtered(
-                        store,
-                        who,
-                        ask.query,
-                        POOL,
-                        ask.valid_at,
-                        &search::Filter::And(only),
-                        rank,
-                    )
-                    .await
-            }
-        }
-    };
+    let only = (!only.is_empty()).then_some(search::Filter::And(only));
+    let facts = reads.search(
+        store,
+        who,
+        ask.query,
+        POOL,
+        ask.valid_at,
+        only.as_ref(),
+        rank,
+    );
     // Source text that matches, for the first page (see below): searched while the facts are.
     let passage_filter = search::passages::PassageFilter {
         occurred_from: ask.since,
@@ -294,25 +287,26 @@ pub(super) async fn search(
     let source_text = async {
         match offset {
             0 => Some(
-                search::passages::search(
-                    store,
-                    session.scope(),
-                    session.vis(),
-                    session.index_pin(),
-                    who,
-                    Some(ask.query),
-                    &[],
-                    &passage_filter,
-                    PASSAGE_POOL,
-                    rank,
-                )
-                .await,
+                reads
+                    .passages(
+                        store,
+                        who,
+                        Some(ask.query),
+                        &passage_filter,
+                        PASSAGE_POOL,
+                        rank,
+                    )
+                    .await
+                    .map(|p| p.items),
             ),
             _ => None,
         }
     };
     let (pool, found) = tokio::join!(facts, source_text);
-    let pool = pool?;
+    let reads::Scoped {
+        items: pool,
+        from: hit_scope,
+    } = pool?;
 
     // A name nothing mentions, said once, on the first page.
     let missing = match offset {
@@ -321,7 +315,7 @@ pub(super) async fn search(
                 .iter()
                 .map(|h| json!({"entity": h.fact.entity, "value": h.fact.value, "quote": h.fact.quote}))
                 .collect();
-            unmentioned(&session, store, who, ask.query, &as_json).await?
+            unmentioned(&reads, store, who, ask.query, &as_json).await?
         }
         _ => vec![],
     };
@@ -351,7 +345,7 @@ pub(super) async fn search(
             .cloned()
             .collect()
     };
-    read(&session, store, who, item_episodes, &mut sources).await?;
+    read(&reads, store, who, item_episodes, &mut sources).await?;
     let home = |h: &search::Hit| -> String {
         if is_item(&h.fact.entity)
             && let Some(subject) = h
@@ -412,12 +406,15 @@ pub(super) async fn search(
             .cloned()
             .collect()
     };
-    let read_facts = session
+    let read_facts = reads
         .read_in(store, who, search::Col::Entity, &ids, record_at)
         .await?;
+    // One-valued where a scope read says so (the caller's own alone, unless it reads others).
     let one = |f: &crate::Fact| {
-        session.vis().schema.as_ref().is_some_and(|s| {
-            s.card(f.entity_type.as_deref(), &f.predicate) == crate::query::schema::Card::One
+        reads.sessions().any(|r| {
+            r.vis().schema.as_ref().is_some_and(|s| {
+                s.card(f.entity_type.as_deref(), &f.predicate) == crate::query::schema::Card::One
+            })
         })
     };
     let rest: HashMap<&str, Vec<crate::Fact>> = window
@@ -466,8 +463,7 @@ pub(super) async fn search(
             .filter(|p| !cited.contains(p.passage.episode_id.as_str()))
             .filter(|p| {
                 ask.kinds.is_empty()
-                    || session
-                        .vis()
+                    || reads
                         .episode_type(&p.passage.episode_id)
                         .is_some_and(|k| ask.kinds.contains(&k))
             })
@@ -483,7 +479,7 @@ pub(super) async fn search(
         .flat_map(|c| c.episodes().into_iter().take(EPISODES_PER_RESULT))
         .collect();
     wanted.extend(passages.iter().map(|p| p.passage.episode_id.clone()));
-    read(&session, store, who, wanted, &mut sources).await?;
+    read(&reads, store, who, wanted, &mut sources).await?;
     // What to call an id: a person by the name their episodes give, anything by its display name.
     let mut names: HashMap<String, String> = HashMap::new();
     for s in sources.values() {
@@ -514,7 +510,7 @@ pub(super) async fn search(
             .collect()
     };
     if !unnamed.is_empty() {
-        let mut found = session
+        let mut found = reads
             .read_where(
                 store,
                 who,
@@ -547,10 +543,16 @@ pub(super) async fn search(
         })
         .map(|f| (f.fact_id.clone(), f.source_episodes.clone()))
         .collect();
-    let tallies = crate::feedback::tallies(store, session.scope(), who, &shown_facts).await?;
+    let tallies = reads.tallies(store, who, &shown_facts).await?;
+    // The scope of each found fact that isn't the caller's own.
+    let hit_scope: HashMap<String, String> = hit_scope
+        .into_iter()
+        .map(|(id, i)| (id, reads.scope_at(i).to_string()))
+        .collect();
 
     let mut out = Text {
         sources: &sources,
+        hit_scope: &hit_scope,
         names: &names,
         tallies: &tallies,
         words: &words,
@@ -606,6 +608,7 @@ pub(super) async fn search(
             ask.query
         ),
     };
+
     if !cards.is_empty() {
         let mut how = vec![];
         if !words.types.is_empty() {
@@ -626,6 +629,14 @@ pub(super) async fn search(
         ));
     }
     lines.push(summary);
+    // Read across scopes, the answer says which.
+    if reads.fans_out() {
+        lines.push(format!(
+            "Searched {}; a result or source from other than {} names its scope.",
+            reads.scope_names().join(", "),
+            reads.scope()
+        ));
+    }
     if left_out > 0 {
         lines.push(format!(
             "Left out {left_out} facts that share none of the words {}.",
@@ -650,13 +661,21 @@ pub(super) async fn search(
         text.push_str("\nSources (get_episode reads one by its id):\n");
         for (i, id) in out.refs.iter().enumerate() {
             let kind = sources.get(id).map_or("episode", |s| s.kind);
-            text.push_str(&format!("e{} {id} {kind}\n", i + 1));
+            // From another scope than the caller's own: which.
+            match reads.holder(id, who).filter(|&h| h > 0) {
+                Some(h) => text.push_str(&format!(
+                    "e{} {id} {kind} in {}\n",
+                    i + 1,
+                    reads.scope_at(h)
+                )),
+                None => text.push_str(&format!("e{} {id} {kind}\n", i + 1)),
+            }
         }
     }
     if offset + shown < cards.len() {
         let next = match &pin {
-            Some(p) => p.encode(),
-            None => session.page_pin(store, now).await?.encode(),
+            Some(p) => reads::encode_pins(p),
+            None => reads::encode_pins(&reads.pins(store, now).await?),
         };
         text.push_str(&format!(
             "\n{} more: pass cursor \"{}.{fingerprint}.{next}\" for the next page.\n",
@@ -670,6 +689,8 @@ pub(super) async fn search(
 /// Renders results, numbering the episodes they cite (`e1`, `e2`) and naming each person once in full.
 struct Text<'a> {
     sources: &'a HashMap<String, Source>,
+    /// The scope of each found fact from another scope than the caller's own, by fact id.
+    hit_scope: &'a HashMap<String, String>,
     names: &'a HashMap<String, String>,
     tallies: &'a HashMap<String, crate::feedback::Tally>,
     words: &'a Words,
@@ -763,6 +784,14 @@ impl<'a> Text<'a> {
         if let Some(e) = &main {
             let r = self.eref(e);
             first.push_str(&format!(" [{r}]"));
+        }
+        // Found in another scope than the caller's own: which.
+        if let Some(scope) = c
+            .hits
+            .first()
+            .and_then(|h| self.hit_scope.get(&h.fact.fact_id))
+        {
+            first.push_str(&format!(" · in {scope}"));
         }
         let mut out = vec![first];
         // What was said: the line of its episode that best matches the query, unless a fact shown cites it. Its

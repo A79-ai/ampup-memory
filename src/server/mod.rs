@@ -23,6 +23,7 @@ use sha2::Digest;
 use crate::people::team;
 use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, search};
 use crate::{audit, auth, metrics};
+use reads::Reads;
 
 mod cards;
 pub mod cell;
@@ -30,6 +31,7 @@ pub mod compaction;
 mod episode_page;
 mod join;
 pub mod ratelimit;
+mod reads;
 mod reports;
 mod routing;
 pub mod writer;
@@ -4983,10 +4985,17 @@ async fn handle(
                 .key_use((&org, i), &key, &scope.to_string(), path, write);
             count_key_use(&state, &via, &org).await;
         }
+        // search_memory and get_episode also read the scopes this one's `reads` setting names.
+        let reads = match tool_call(&body) {
+            Some(("/mcp search_memory" | "/mcp get_episode", _)) => {
+                Reads::of(&state, &store, session).await
+            }
+            _ => Reads::alone(session),
+        };
         return Ok(
             match mcp(
                 &state,
-                &session,
+                &reads,
                 &who,
                 (writes, &via),
                 (view.as_of.as_deref(), view.browser),
@@ -5455,8 +5464,13 @@ async fn handle(
         );
     }
     let t0 = std::time::Instant::now();
+    // `/search` and `/episode` also read the scopes this one's `reads` setting names.
+    let reads = match path.as_str() {
+        "/search" | "/episode" => Reads::of(&state, &store, session).await,
+        _ => Reads::alone(session),
+    };
     Ok(
-        match search_rows(&state, &session, who.as_ref(), &body, &path).await {
+        match search_rows(&state, &reads, who.as_ref(), &body, &path).await {
             Ok(v) => {
                 let mut r = reply(StatusCode::OK, v);
                 // server-side search time, for benchmarks that call through a tunnel
@@ -7324,11 +7338,13 @@ async fn count_key_use(state: &State, via: &SignIn, org: &str) {
 /// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
 async fn search_rows(
     state: &State,
-    session: &Session,
+    reads: &Reads,
     who: Option<&Principal>,
     body: &[u8],
     path: &str,
 ) -> Result<Value> {
+    // `/query` and `/document` read the caller's own scope; `/search` and `/episode` every scope read.
+    let session: &Session = reads;
     let req: Value = serde_json::from_slice(body)?;
     // Snowflake service functions send {"data": [[row, args...], ...]} and want rows back;
     // BigQuery remote functions send {"calls": [[args...], ...]} and want {"replies": [...]}.
@@ -7393,10 +7409,10 @@ async fn search_rows(
         } else if path == "/episode" {
             let eid = r[arg].as_str().unwrap_or_default();
             let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
-            session
+            reads
                 .episode_body(&store, who, eid)
                 .await?
-                .map(|b| {
+                .map(|(_, b)| {
                     json!(excerpt(
                         &String::from_utf8_lossy(&b),
                         r[arg + 1].as_str(),
@@ -7419,7 +7435,7 @@ async fn search_rows(
             // {"hits", "cursor"} (the cursor of the next page, or null)
             let page = &r[arg + 4];
             let (hits, next) = facts(
-                session,
+                reads,
                 &store,
                 who,
                 query,
@@ -7493,17 +7509,20 @@ fn episode_kinds(v: &Value) -> std::result::Result<Vec<&'static str>, String> {
 /// `when` (from, to), as the search's dates keep its facts ([`occurred_window`]), ranked as of its end.
 /// Independent of the facts found, so it runs while they are searched.
 async fn passage_pool(
-    session: &Session,
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     query: &str,
     when: (Option<i64>, Option<i64>),
-) -> Result<Vec<search::passages::PassageHit>> {
+) -> Result<reads::Scoped<search::passages::PassageHit>> {
     if query.trim().is_empty() {
-        return Ok(vec![]);
+        return Ok(reads::Scoped {
+            items: vec![],
+            from: HashMap::new(),
+        });
     }
     let rank = search::Rank {
-        as_of: Some(when.1.unwrap_or_else(|| session.now())),
+        as_of: Some(when.1.unwrap_or_else(|| reads.now())),
         diverse: true,
         group: 0,
         classic: false,
@@ -7513,19 +7532,9 @@ async fn passage_pool(
         occurred_to: when.1,
         ..Default::default()
     };
-    let found = search::passages::search(
-        store,
-        session.scope(),
-        session.vis(),
-        session.index_pin(),
-        who,
-        Some(query),
-        &[],
-        &filter,
-        PASSAGES * 4,
-        rank,
-    )
-    .await;
+    let found = reads
+        .passages(store, who, Some(query), &filter, PASSAGES * 4, rank)
+        .await;
     crate::phases::mark("passage search");
     found
 }
@@ -7533,12 +7542,13 @@ async fn passage_pool(
 /// [`passage_pool`]'s passages from episodes none of `hits` cites (of `kinds`, when given), one per episode,
 /// each cut to the window that matches best.
 fn uncited_passages(
-    session: &Session,
+    reads: &Reads,
     query: &str,
-    found: Vec<search::passages::PassageHit>,
+    found: reads::Scoped<search::passages::PassageHit>,
     hits: &[Value],
     kinds: &[&str],
 ) -> Vec<Value> {
+    let reads::Scoped { items: found, from } = found;
     let cited: HashSet<&str> = hits
         .iter()
         .flat_map(|h| h["source_episodes"].as_array().into_iter().flatten())
@@ -7551,7 +7561,7 @@ fn uncited_passages(
     let mut out = vec![];
     for p in found {
         let e = &p.passage.episode_id;
-        let kind = session.vis().episode_type(e);
+        let kind = reads.episode_type(e);
         if cited.contains(e.as_str())
             || (!kinds.is_empty() && !kind.is_some_and(|k| kinds.contains(&k)))
             || search::stems(&p.passage.text).is_disjoint(&words)
@@ -7569,11 +7579,15 @@ fn uncited_passages(
             })
             .map(|u| crate::episode_types::render(&u))
             .unwrap_or_else(|| p.passage.text.clone());
-        out.push(json!({
+        let mut v = json!({
             "episode_id": e, "episode_type": kind, "source": p.passage.source,
             "occurred_at": p.passage.occurred_at, "score": p.score,
             "text": best_window(&text, query, PASSAGE_CHARS),
-        }));
+        });
+        if reads.fans_out() {
+            v["scope"] = json!(reads.scope_of(&from, e).to_string());
+        }
+        out.push(v);
         if out.len() == PASSAGES {
             break;
         }
@@ -7594,7 +7608,7 @@ fn names_a_thing(w: &str) -> bool {
 }
 
 async fn unmentioned(
-    session: &Session,
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     query: &str,
@@ -7632,7 +7646,11 @@ async fn unmentioned(
             group: 0,
             classic: false,
         };
-        let facts = session.search(store, who, &name, 5, None, rank).await?;
+        // Mentioned in any scope read is mentioned.
+        let facts = reads
+            .search(store, who, &name, 5, None, None, rank)
+            .await?
+            .items;
         if facts.iter().any(|h| {
             [&h.fact.entity, &h.fact.value]
                 .into_iter()
@@ -7641,19 +7659,17 @@ async fn unmentioned(
         }) {
             continue;
         }
-        let passages = search::passages::search(
-            store,
-            session.scope(),
-            session.vis(),
-            session.index_pin(),
-            who,
-            Some(&name),
-            &[],
-            &search::passages::PassageFilter::default(),
-            5,
-            rank,
-        )
-        .await?;
+        let passages = reads
+            .passages(
+                store,
+                who,
+                Some(&name),
+                &search::passages::PassageFilter::default(),
+                5,
+                rank,
+            )
+            .await?
+            .items;
         if passages.iter().any(|p| says(&p.passage.text, &name)) {
             continue;
         }
@@ -7740,9 +7756,9 @@ fn search_dates(
     Ok((valid_at, as_of.or(end), filters))
 }
 
-/// Where a page starts: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) a previous page of the search
-/// with this `fingerprint` returned, with the pin it reads as of.
-fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<crate::PagePin>)> {
+/// Where a page starts: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) a previous page of the search
+/// with this `fingerprint` returned, with the pins it reads as of (one per scope read, `~` between).
+fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<Vec<crate::PagePin>>)> {
     let again = || -> anyhow::Error {
         ToolError("cursor is the value a previous page returned".into()).into()
     };
@@ -7750,7 +7766,7 @@ fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<crate::P
         Value::Null => Ok((0, None)),
         Value::Number(n) => Ok((n.as_u64().unwrap_or(0) as usize, None)),
         Value::String(c) => match c.splitn(3, '.').collect::<Vec<_>>().as_slice() {
-            [n, fp, pin] if *fp == fingerprint => match (n.parse(), crate::PagePin::decode(pin)) {
+            [n, fp, pin] if *fp == fingerprint => match (n.parse(), reads::decode_pins(pin)) {
                 (Ok(n), Some(p)) => Ok((n, Some(p))),
                 _ => Err(again()),
             },
@@ -7763,7 +7779,7 @@ fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<crate::P
 
 #[allow(clippy::too_many_arguments)]
 async fn facts(
-    session: &Session,
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     query: &str,
@@ -7776,20 +7792,24 @@ async fn facts(
     tags: &[String],
     filter: Option<&search::Filter>,
 ) -> Result<(Vec<Value>, Option<String>)> {
-    // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pin>`) that reads what its first page read.
+    // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
-        let h = sha2::Sha256::digest(
-            json!([
-                query,
-                valid_at,
-                rank_at,
-                tags,
-                filter.map(|f| format!("{f:?}"))
-            ])
-            .to_string()
-            .as_bytes(),
-        );
+        let mut asked = json!([
+            query,
+            valid_at,
+            rank_at,
+            tags,
+            filter.map(|f| format!("{f:?}"))
+        ]);
+        // Read across scopes, a cursor names them: one from a search of other scopes is another search's.
+        if reads.fans_out() {
+            asked
+                .as_array_mut()
+                .unwrap()
+                .push(json!(reads.scope_names()));
+        }
+        let h = sha2::Sha256::digest(asked.to_string().as_bytes());
         crate::auth::hex(&h)[..16].to_string()
     };
     let (offset, pin) = page_start(page, &fingerprint)?;
@@ -7800,12 +7820,13 @@ async fn facts(
     let pin = match (pin, page) {
         (Some(p), _) => Some(p),
         (None, Value::Null) => None,
-        (None, _) => Some(session.page_pin(store, session.now()).await?),
+        (None, _) => Some(reads.pins(store, reads.now()).await?),
     };
-    let session = match &pin {
-        Some(p) => session.resume(store, p).await?,
-        None => session.clone(),
+    let reads = match &pin {
+        Some(p) => reads.resume(store, p).await?,
+        None => reads.clone(),
     };
+    let session: &Session = &reads;
     let now = session.now();
     // The scope's admins may have asked for the ranking from before #273 (`Settings::classic_ranking`).
     let classic = store
@@ -7835,29 +7856,36 @@ async fn facts(
         .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
         .collect();
     only.extend(filter.cloned());
-    let mut found = match only.is_empty() {
-        false => {
-            let f = search::Filter::And(only);
-            session
-                .search_filtered(store, who, query, offset + k + 1, valid_at, &f, rank)
-                .await?
-        }
-        true => {
-            session
-                .search(store, who, query, offset + k + 1, valid_at, rank)
-                .await?
-        }
-    };
+    // Each scope read is searched with this scope's ranking, and the hits merged (`Reads::search`).
+    let only = (!only.is_empty()).then_some(search::Filter::And(only));
+    let reads::Scoped {
+        items: mut found,
+        from,
+    } = reads
+        .search(
+            store,
+            who,
+            query,
+            offset + k + 1,
+            valid_at,
+            only.as_ref(),
+            rank,
+        )
+        .await?;
     crate::phases::mark("fact search");
     let more = found.len() > offset + k;
     let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
     let next = match (more, pin) {
         (false, _) => None,
-        (true, Some(p)) => Some(format!("{}.{fingerprint}.{}", offset + k, p.encode())),
+        (true, Some(p)) => Some(format!(
+            "{}.{fingerprint}.{}",
+            offset + k,
+            reads::encode_pins(&p)
+        )),
         (true, None) => Some(format!(
             "{}.{fingerprint}.{}",
             offset + k,
-            session.page_pin(store, now).await?.encode()
+            reads::encode_pins(&reads.pins(store, now).await?)
         )),
     };
     let mut snippets: HashMap<String, Option<String>> = HashMap::new();
@@ -7867,7 +7895,7 @@ async fn facts(
         .iter()
         .map(|h| (h.fact.fact_id.clone(), h.fact.source_episodes.clone()))
         .collect();
-    let tallies = crate::feedback::tallies(store, session.scope(), who, &ids).await?;
+    let tallies = reads.tallies(store, who, &ids).await?;
     for h in &found {
         let mut v = json!({
             "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
@@ -7875,6 +7903,10 @@ async fn facts(
             "source_episodes": h.fact.source_episodes, "quote": h.fact.quote, "score": h.score,
             "written_by": h.written_by,
         });
+        // Read across scopes, each hit names the one it is from.
+        if reads.fans_out() {
+            v["scope"] = json!(reads.scope_of(&from, &h.fact.fact_id).to_string());
+        }
         if !h.fact.tags.is_empty() {
             v["tags"] = json!(h.fact.tags);
         }
@@ -7893,7 +7925,7 @@ async fn facts(
             .fact
             .source_episodes
             .first()
-            .and_then(|e| session.vis().episode_type(e))
+            .and_then(|e| reads.episode_type(e))
         {
             v["episode_type"] = json!(t);
         }
@@ -7923,9 +7955,9 @@ async fn facts(
         {
             if !snippets.contains_key(src) && snippets.len() < SNIPPET_EPISODES {
                 // the reader's own access applies: an episode they can't see gives no text
-                let body = session.episode_body(store, who, src).await?;
-                let text =
-                    body.map(|b| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
+                let body = reads.episode_body(store, who, src).await?;
+                let text = body
+                    .map(|(_, b)| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
                 snippets.insert(src.clone(), text);
             }
             if let Some(Some(t)) = snippets.get(src) {
@@ -7986,12 +8018,14 @@ enum Writes {
 /// `via` says whether this caller may write (a reader key may not) and read (an ingest key may not).
 async fn mcp(
     state: &Arc<State>,
-    session: &Session,
+    reads: &Reads,
     who: &Principal,
     (writes, via): (Writes, &SignIn),
     (as_of, browser): (Option<&str>, bool),
     body: &[u8],
 ) -> Option<Value> {
+    // The caller's own scope: every tool but search_memory and get_episode reads and writes it alone.
+    let session: &Session = reads;
     let scope = session.scope();
     let (may_read, may_write) = (via.may_read(), via.may_write());
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -8244,7 +8278,7 @@ async fn mcp(
                     if !kinds.is_empty() {
                         let ids = kinds
                             .iter()
-                            .flat_map(|t| session.vis().episodes_of_type(t, who))
+                            .flat_map(|t| reads.episodes_of_type(t, who))
                             .collect();
                         only.push(search::Filter::Cites(search::Cited {
                             label: kinds.join(","),
@@ -8280,7 +8314,7 @@ async fn mcp(
                                 .map_or(cards::DEFAULT_CHARS, |n| n as usize)
                                 .clamp(cards::MIN_CHARS, cards::MAX_CHARS),
                         };
-                        let cards = cards::search(session, &store, who, &ask).await;
+                        let cards = cards::search(reads, &store, who, &ask).await;
                         crate::phases::mark("cards search");
                         cards
                     } else {
@@ -8288,7 +8322,7 @@ async fn mcp(
                     let first = matches!(page, Value::Null);
                     let (searched, pool) = tokio::join!(
                         facts(
-                            session,
+                            reads,
                             &store,
                             who,
                             query,
@@ -8303,7 +8337,7 @@ async fn mcp(
                         ),
                         async {
                             match first {
-                                true => Some(passage_pool(session, &store, who, query, when).await),
+                                true => Some(passage_pool(reads, &store, who, query, when).await),
                                 false => None,
                             }
                         }
@@ -8316,11 +8350,11 @@ async fn mcp(
                             // no fact was extracted from (a Slack thread off the goal, a remembered note).
                             let found = match pool {
                                 Some(pool) => match (
-                                    unmentioned(session, &store, who, query, &hits).await,
+                                    unmentioned(reads, &store, who, query, &hits).await,
                                     pool,
                                 ) {
                                     (Ok(m), Ok(p)) => {
-                                        Ok((m, uncited_passages(session, query, p, &hits, &kinds)))
+                                        Ok((m, uncited_passages(reads, query, p, &hits, &kinds)))
                                     }
                                     (Err(e), _) | (_, Err(e)) => Err(e),
                                 },
@@ -8354,9 +8388,9 @@ async fn mcp(
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
                     Some(key) => {
-                        document_text(session, &store, who, key, args).await
+                        document_text(reads, &store, who, key, args).await
                     }
-                    None => episode_page::get(session, &store, who, args).await,
+                    None => episode_page::get(reads, &store, who, args).await,
                 },
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
@@ -10326,12 +10360,14 @@ fn log_answer_tool() -> Value {
 /// the keys under it when it ends in "/"; a key with no version visible then reads as a fact's subject or id
 /// ([`episode_page::of_facts`]), else names its neighbours.
 async fn document_text(
-    session: &Session,
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     key: &str,
     args: &Value,
 ) -> Result<String> {
+    // Documents are the caller's own scope's; a fact's subject or id is looked for in every scope read.
+    let session: &Session = reads;
     use crate::query::schema::{day_micros, parse_day, parse_instant};
     let at = match args["as_of"].as_str().map(str::trim) {
         None => None,
@@ -10361,7 +10397,7 @@ async fn document_text(
             String::from_utf8_lossy(&body)
         ));
     }
-    if let Some(text) = episode_page::of_facts(session, store, who, args, key).await? {
+    if let Some(text) = episode_page::of_facts(reads, store, who, args, key).await? {
         return Ok(text);
     }
     let dir = key.rsplit_once('/').map_or("", |(d, _)| d);
@@ -11019,8 +11055,9 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     if q.trim().is_empty() {
         return Err(ToolError("question is required".into()).into());
     }
+    // ask_memory answers from the caller's own scope.
     let (hits, _) = facts(
-        session,
+        &Reads::alone(session.clone()),
         store,
         who,
         q,

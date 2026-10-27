@@ -283,6 +283,10 @@ pub enum OrgCmd {
         /// false)
         #[arg(long)]
         classic_ranking: Option<bool>,
+        /// Other scopes of the org its readers also search, comma-separated (team:<org>/<team>; "" unsets them;
+        /// the operator only)
+        #[arg(long)]
+        reads: Option<String>,
     },
     /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
     /// tenant counts in the org only from that Organization (for an AmpUp org, its webapp org id)
@@ -1057,6 +1061,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             aip_model,
             train_log,
             classic_ranking,
+            reads,
         }) => {
             let settings = directory::Settings {
                 compile: *compile,
@@ -1072,6 +1077,13 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 aip_model: aip_model.clone(),
                 train_log: *train_log,
                 classic_ranking: *classic_ranking,
+                reads: reads.as_deref().map(|r| {
+                    r.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                }),
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;

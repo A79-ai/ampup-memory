@@ -202,7 +202,11 @@ pub(crate) fn tool_text(raw: &str) -> (String, bool) {
 /// value carry it. Returns the episode id.
 async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
     store.ensure_scope(scope).await.unwrap();
-    let ep = Episode::new("note:owner", format!("{tag} owner note").as_bytes(), &["*"]);
+    let ep = Episode::new(
+        &format!("note:{tag}"),
+        format!("{tag} owner note").as_bytes(),
+        &["*"],
+    );
     let id = ep.episode_id.clone();
     let f = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&ep]);
     store.commit(scope, "test", &[ep], &[f]).await.unwrap();
@@ -1024,7 +1028,332 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             }
         }
     }
+
+    checked += cross_scope_reads(s, &store, &callers, &selections, tags, &person).await;
     eprintln!("checked {checked} responses");
+}
+
+/// Cross-scope reads (`Settings::reads`). Only the operator lets one scope's readers also search others, and only
+/// scopes of the same org that exist. Once org acme reads team a1, whoever reads acme's memory finds a1's too on the
+/// routes they search through (`/search`, `/episode`, `search_memory`, `get_episode`), each hit naming its scope and
+/// an episode both hold shown once, while every episode's ACL still applies in its own scope (carol's own note in
+/// a1 reaches no one else through acme). No other route and no other scope changes: a1's own readers still read
+/// a1 alone (a team never takes its org's setting), and a2, globex and the served scope read as before. Unset, acme
+/// reads itself alone again.
+async fn cross_scope_reads(
+    s: &str,
+    store: &Store,
+    callers: &[Caller],
+    selections: &[(Option<&str>, Option<&str>)],
+    before: &Tags,
+    person: &impl Fn(&str) -> String,
+) -> usize {
+    let mut checked = 0;
+    let set = |settings: Value| json!({"op": "set_settings", "org": "acme", "settings": settings});
+    let alice = person("alice@acme.com");
+    for (bearer, settings, why) in [
+        (
+            alice.as_str(),
+            json!({"reads": ["team:acme/a1"]}),
+            "only the operator",
+        ),
+        (
+            ADMIN_KEY,
+            json!({"reads": ["team:globex/b1"]}),
+            "scopes of org acme only",
+        ),
+        (
+            ADMIN_KEY,
+            json!({"reads": ["org:globex"]}),
+            "scopes of org acme only",
+        ),
+        (
+            ADMIN_KEY,
+            json!({"reads": ["org:acme"]}),
+            "the scope itself",
+        ),
+        (
+            ADMIN_KEY,
+            json!({"reads": ["team:acme/nope"]}),
+            "no team acme/nope",
+        ),
+        (
+            ADMIN_KEY,
+            json!({"reads": ["user:u1"]}),
+            "reads names scopes",
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), bearer, &set(settings.clone())).await;
+        assert_eq!(status, 403, "{settings}: {body}");
+        assert!(body.contains(why), "{settings}: {body}");
+        checked += 1;
+    }
+    // Nothing refused was set: acme's readers still read acme alone.
+    let (_, body) = post(
+        &format!("{s}/admin"),
+        ADMIN_KEY,
+        &json!({"op": "show", "org": "acme"}),
+    )
+    .await;
+    assert!(!body.contains("\"reads\""), "{body}");
+
+    // An episode both acme and a1 hold (the same id), and one source each holds a version of: each found once.
+    let mut tags = Tags {
+        memory: before.memory.clone(),
+        episode_only: before.episode_only.clone(),
+        profile: before.profile.clone(),
+        episodes: before.episodes.clone(),
+    };
+    let twice = Episode::new("note:shared", b"xdupsame owner note", &["*"]);
+    for (scope, version) in [("org:acme", "one"), ("team:acme/a1", "two")] {
+        let sc = Scope::parse(scope).unwrap();
+        let f = Fact::new("deal:xdupsame", "owner", "xdupsame").from_episodes(&[&twice]);
+        store
+            .commit(&sc, "test", std::slice::from_ref(&twice), &[f])
+            .await
+            .unwrap();
+        let ep = Episode::new(
+            "note:versioned",
+            format!("xdupsource owner note, version {version}").as_bytes(),
+            &["*"],
+        );
+        let f = Fact::new("deal:xdupsource", "owner", "xdupsource").from_episodes(&[&ep]);
+        tags.episodes
+            .push((ep.episode_id.clone(), scope.into(), "xdupsource".into()));
+        store.commit(&sc, "test", &[ep], &[f]).await.unwrap();
+        tags.memory
+            .entry(scope.into())
+            .or_default()
+            .extend(["xdupsame".to_string(), "xdupsource".to_string()]);
+    }
+    tags.episodes.push((
+        twice.episode_id.clone(),
+        "org:acme".into(),
+        "xdupsame".into(),
+    ));
+
+    admin(s, set(json!({"reads": ["team:acme/a1"]}))).await;
+    let (_, body) = post(
+        &format!("{s}/admin"),
+        ADMIN_KEY,
+        &json!({"op": "show", "org": "acme"}),
+    )
+    .await;
+    assert!(body.contains("team:acme/a1"), "{body}");
+    let acme = Scope::org("acme").unwrap();
+    let a1 = Scope::team("acme", "a1").unwrap();
+    // What a caller reads on the routes that search across scopes: their scope's, and a1's too through acme.
+    let reads = |scope: &Scope| -> Vec<Scope> {
+        match *scope == acme {
+            true => vec![acme.clone(), a1.clone()],
+            false => vec![scope.clone()],
+        }
+    };
+    // The server reads a snapshot up to ~1 s old: wait until a1's new memory reaches acme's reader key.
+    let a_reader = &callers
+        .iter()
+        .find(|c| c.name == "acme reader key")
+        .unwrap()
+        .bearer;
+    let t = Instant::now();
+    loop {
+        let (_, body) = post(
+            &format!("{s}/search"),
+            a_reader,
+            &json!({"calls": [["owner", 50]]}),
+        )
+        .await;
+        if body.contains("xteamalpha1") && body.contains("xdupsource") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "a1 never showed: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let entity_ids: Vec<String> = tags
+        .memory
+        .values()
+        .flatten()
+        .filter(|t| !tags.episode_only.contains(t))
+        .map(|t| format!("deal:{t}"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let all_ids: Vec<Value> = tags.episodes.iter().map(|(id, _, _)| json!([id])).collect();
+    let (tags, entity_ids, all_ids, reads) = (&tags, &entity_ids, &all_ids, &reads);
+    let runs = callers
+        .iter()
+        .flat_map(|c| selections.iter().map(move |&sel| (c, sel)));
+    checked += futures::stream::iter(runs)
+        .map(|(c, (org, team))| async move {
+            let mut checked = 0;
+            let ingest = matches!(c.kind, Kind::Key { ingest: true, .. });
+            let mut q: Vec<String> = vec![];
+            if let Some(o) = org {
+                q.push(format!("org={o}"));
+            }
+            if let Some(t) = team {
+                q.push(format!("team={t}"));
+            }
+            let sel = match q.is_empty() {
+                true => String::new(),
+                false => format!("?{}", q.join("&")),
+            };
+            let scope = entitled(&c.kind, org, team).ok();
+            let read: Vec<Scope> = scope.iter().filter(|_| !ingest).flat_map(reads).collect();
+            let mine: Vec<String> = read
+                .iter()
+                .flat_map(|s| tags.of(s))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut foreign: Vec<String> = tags
+                .all()
+                .into_iter()
+                .filter(|t| !mine.contains(t))
+                .collect();
+            if c.name != "a1 member" {
+                foreign.push(PRIVATE.to_string());
+                foreign.push(SESSION.to_string());
+            }
+            let mine_facts: Vec<String> = mine
+                .iter()
+                .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
+                .cloned()
+                .collect();
+            let mine_memory: Vec<String> = mine
+                .iter()
+                .filter(|t| !t.starts_with("xprof"))
+                .cloned()
+                .collect();
+            let what = |path: &str| format!("{} {path}{sel} (acme reads a1)", c.name);
+            let fans = read.len() > 1;
+            for (path, body, want) in [
+                (
+                    "/search",
+                    json!({"calls": [["owner", 50, -1, 400]]}),
+                    &mine_facts,
+                ),
+                ("/episode", json!({"calls": all_ids}), &mine_memory),
+            ] {
+                let (status, answer) = post(&format!("{s}{path}{sel}"), &c.bearer, &body).await;
+                assert_clean(&what(path), &answer, &foreign, &[]);
+                assert_eq!(
+                    status,
+                    if read.is_empty() { 403 } else { 200 },
+                    "{}: {answer}",
+                    what(path)
+                );
+                assert_sees(&what(path), &answer, want);
+                if path == "/search" && status == 200 {
+                    let hits: Vec<Value> =
+                        serde_json::from_str::<Value>(&answer).unwrap()["replies"][0]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                    // Each hit names its scope when more than one is read, and only then: as before.
+                    for h in &hits {
+                        let tag = h["value"].as_str().unwrap_or_default();
+                        let home = tags
+                            .memory
+                            .iter()
+                            .filter(|(_, t)| t.iter().any(|t| t == tag))
+                            .map(|(s, _)| s.clone())
+                            .collect::<Vec<_>>();
+                        match fans {
+                            true => assert!(
+                                home.contains(&h["scope"].as_str().unwrap_or_default().to_string()),
+                                "{}: {h} names {home:?}",
+                                what(path)
+                            ),
+                            false => assert!(h.get("scope").is_none(), "{}: {h}", what(path)),
+                        }
+                    }
+                    // What acme and a1 both hold is found once.
+                    for dup in ["xdupsame", "xdupsource"] {
+                        let n = hits.iter().filter(|h| h["value"] == dup).count();
+                        let held = mine_facts.iter().any(|t| t == dup);
+                        assert_eq!(n, usize::from(held), "{} {dup}: {answer}", what(path));
+                    }
+                }
+                checked += 1;
+            }
+            let mut tools = vec![
+                (
+                    "search_memory",
+                    json!({"query": "owner", "k": 50}),
+                    mine_facts.clone(),
+                ),
+                (
+                    "search_memory",
+                    json!({"query": "owner", "k": 50, "format": "json"}),
+                    mine_facts.clone(),
+                ),
+            ];
+            for e in entity_ids {
+                let tag = e.trim_start_matches("deal:").to_string();
+                let want = match mine_facts.contains(&tag) {
+                    true => vec![tag],
+                    false => vec![],
+                };
+                tools.push(("get_episode", json!({"episode_id": e}), want.clone()));
+                tools.push(("get_episode", json!({"document": e}), want));
+            }
+            for (id, home, tag) in &tags.episodes {
+                let want = match read.iter().any(|s| &s.to_string() == home) {
+                    true => vec![tag.clone()],
+                    false => vec![],
+                };
+                tools.push(("get_episode", json!({"episode_id": id}), want));
+            }
+            for (tool, args, want) in tools {
+                let (status, raw) = mcp_call(s, &sel, &c.bearer, tool, args.clone()).await;
+                let w = what(&format!("/mcp {tool} {args}"));
+                let asked: Vec<String> = ["episode_id", "document"]
+                    .iter()
+                    .filter_map(|k| args[*k].as_str().map(String::from))
+                    .filter(|a| a.starts_with("deal:"))
+                    .collect();
+                assert_clean(&w, &raw, &foreign, &asked);
+                match (&scope, ingest) {
+                    (None, _) => assert_eq!(status, 403, "{w}: {raw}"),
+                    (Some(_), true) => assert!(tool_text(&raw).1, "{w}: {raw}"),
+                    (Some(_), false) => {
+                        assert_eq!(status, 200, "{w}: {raw}");
+                        let (text, _) = tool_text(&raw);
+                        assert_sees(&w, &text, &want);
+                        // A result from a1 says so in acme's answer; no answer of a scope read alone names a scope.
+                        if tool == "search_memory" && args["format"].is_null() {
+                            assert_eq!(text.contains("in team:acme/a1"), fans, "{w}: {text}");
+                        }
+                    }
+                }
+                checked += 1;
+            }
+            checked
+        })
+        .buffer_unordered(8)
+        .collect::<Vec<usize>>()
+        .await
+        .into_iter()
+        .sum::<usize>();
+
+    // Unset, acme reads itself alone again.
+    admin(s, set(json!({"reads": []}))).await;
+    let (_, body) = post(
+        &format!("{s}/search"),
+        a_reader,
+        &json!({"calls": [["owner", 50]]}),
+    )
+    .await;
+    assert!(
+        body.contains("xorgalpha") && !body.contains("xteamalpha1"),
+        "{body}"
+    );
+    checked + 1
 }
 
 /// Asking to join an org (`memstore join` as someone the org doesn't hold) is recorded and grants nothing:

@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::ToolError;
+use super::reads::Reads;
 use crate::episode_types::{self, Cite, Unit};
 use crate::{Episode, Principal, Session, Store};
 
@@ -18,21 +19,22 @@ const WINDOW: usize = 5;
 
 /// What `get_episode` returns for an episode id: the raw body when it is short and no part is asked for, else
 /// the asked part (or the first page) as `{episode_id, type, units, from, to, text, next_offset?, note?}`.
-/// `whole: true` is the raw body whatever its size.
-pub async fn get(
-    session: &Session,
+/// `whole: true` is the raw body whatever its size. The episode is looked for in every scope read, the caller's
+/// own first.
+pub(super) async fn get(
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     args: &Value,
 ) -> Result<String> {
     let eid = args["episode_id"].as_str().unwrap_or_default();
-    let Some(body) = session.episode_body(store, who, eid).await? else {
-        return Ok(match of_facts(session, store, who, args, eid).await? {
+    let Some((i, body)) = reads.episode_body(store, who, eid).await? else {
+        return Ok(match of_facts(reads, store, who, args, eid).await? {
             Some(text) => text,
             None => NO_EPISODE.into(),
         });
     };
-    page(session, store, args, eid, &body).await
+    page(reads.session_at(i), store, args, eid, &body).await
 }
 
 /// What `get_episode` answers for an id it can't read: none such, or one the caller may not read, alike.
@@ -46,9 +48,10 @@ const NAMED: usize = 20;
 /// its facts cite, newest first, read as an episode id reads them. Only facts the caller may read lead anywhere
 /// (each cites only episodes they may read), so a subject whose facts are all hidden is None, as an unknown one
 /// is. With a part asked for (offset, limit, around, window, whole), only the newest episode, in that part;
-/// else the newest few that fit in a page together, and the others' ids.
-pub async fn of_facts(
-    session: &Session,
+/// else the newest few that fit in a page together, and the others' ids. Facts and episodes are looked for in
+/// every scope read.
+pub(super) async fn of_facts(
+    reads: &Reads,
     store: &Store,
     who: &Principal,
     args: &Value,
@@ -61,13 +64,13 @@ pub async fn of_facts(
     }
     let one = [id.to_string()];
     let (mut facts, head, is_fact) =
-        match session.read_in(store, who, Col::FactId, &one, None).await? {
+        match reads.read_in(store, who, Col::FactId, &one, None).await? {
             f if !f.is_empty() => {
                 let head = format!("Fact {id} ({} · {})", f[0].entity, f[0].predicate);
                 (f, head, true)
             }
             _ if id.contains(':') => (
-                session.read_in(store, who, Col::Entity, &one, None).await?,
+                reads.read_in(store, who, Col::Entity, &one, None).await?,
                 id.to_string(),
                 false,
             ),
@@ -86,9 +89,9 @@ pub async fn of_facts(
         .iter()
         .any(|k| !args[*k].is_null());
     let want = if paged { 1 } else { SUBJECT_EPISODES };
-    let mut read: Vec<(String, Episode)> = {
+    let mut read: Vec<(String, (usize, Episode))> = {
         let first: Vec<String> = cited.iter().take(want).cloned().collect();
-        let mut got = session.episodes(store, who, &first).await?;
+        let mut got = reads.episodes(store, who, &first).await?;
         first
             .into_iter()
             .filter_map(|e| got.remove(&e).map(|ep| (e, ep)))
@@ -97,12 +100,12 @@ pub async fn of_facts(
     if read.is_empty() {
         return Ok(None);
     }
-    read.sort_by_key(|(_, ep)| std::cmp::Reverse(ep.occurred_at));
+    read.sort_by_key(|(_, (_, ep))| std::cmp::Reverse(ep.occurred_at));
     let mut parts = vec![];
     let mut size = 0;
     let mut shown = vec![];
-    for (e, ep) in &read {
-        let text = page(session, store, args, e, &ep.body).await?;
+    for (e, (i, ep)) in &read {
+        let text = page(reads.session_at(*i), store, args, e, &ep.body).await?;
         if !shown.is_empty() && size + text.len() > PAGE_BYTES {
             break;
         }
@@ -110,7 +113,12 @@ pub async fn of_facts(
         let day = chrono::DateTime::from_timestamp_micros(ep.occurred_at)
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
-        parts.push(format!("--- episode {e} ({day})\n{text}"));
+        // From another scope than the caller's own: which.
+        let scope = match i {
+            0 => String::new(),
+            i => format!(", in {}", reads.scope_at(*i)),
+        };
+        parts.push(format!("--- episode {e} ({day}{scope})\n{text}"));
         shown.push(e.as_str());
     }
     let others: Vec<&str> = cited

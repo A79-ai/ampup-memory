@@ -75,6 +75,8 @@ pub struct Event {
 pub const ASK_AGAIN_AFTER: i64 = 86_400 * 1_000_000;
 /// How many people may wait to join one org at once: past it, asking is refused until an admin answers some.
 pub const MAX_PENDING: usize = 100;
+/// How many other scopes one scope's readers may also search (`Settings::reads`): each is searched on every read.
+const MAX_READS: usize = 8;
 
 /// The newest directory change format this engine understands, and the one it writes. Bump it when a
 /// change's meaning changes in a way an older engine would get wrong (a new field it would ignore, a
@@ -768,6 +770,14 @@ pub struct Settings {
     /// unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classic_ranking: Option<bool>,
+    /// Other scopes of the same org whose memory this scope's readers also search (`team:<org>/<team>`, or
+    /// `org:<org>` for a team): the read routes they search through (`/search`, `/episode`, `search_memory`,
+    /// `get_episode`) read this scope and these, each hit naming its scope. Writes, extraction, the schema and
+    /// advice stay in the scope itself, and so do its other reads. The setting is the scope's own: a team never
+    /// takes its org's, and a scope read this way doesn't pass on its own (`Directory::reads`). It decides who
+    /// reads what, so it is the operator's to set. An empty list unsets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<String>>,
 }
 
 impl Settings {
@@ -780,6 +790,7 @@ impl Settings {
             && self.extract.is_none()
             && self.train_log.is_none()
             && self.classic_ranking.is_none()
+            && self.reads.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -811,6 +822,9 @@ impl Settings {
         }
         if other.classic_ranking.is_some() {
             self.classic_ranking = other.classic_ranking;
+        }
+        if other.reads.is_some() {
+            self.reads = other.reads;
         }
         for (mine, theirs) in [
             (&mut self.extract_model, other.extract_model),
@@ -1733,6 +1747,39 @@ impl Directory {
         self.setting(scope, |s| s.classic_ranking, false)
     }
 
+    /// The other scopes `scope`'s readers also search (`Settings::reads`), in the order the setting names them:
+    /// only the scope's own setting (a team's never comes from its org), only scopes of its own org, never itself,
+    /// and only teams the org still has. None in a scope the directory doesn't hold.
+    pub fn reads(&self, scope: &crate::Scope) -> Vec<crate::Scope> {
+        let Some((name, org)) = scope.org_name().and_then(|o| self.orgs.get_key_value(o)) else {
+            return vec![];
+        };
+        let own = match scope {
+            crate::Scope::Team(id) => {
+                let team = id.split_once('/').map_or(id.as_str(), |(_, t)| t);
+                org.team_settings.get(team).and_then(|s| s.reads.as_ref())
+            }
+            _ => org.settings.reads.as_ref(),
+        };
+        let mut out: Vec<crate::Scope> = vec![];
+        for s in own.into_iter().flatten() {
+            let Ok(s) = crate::Scope::parse(s) else {
+                continue;
+            };
+            let held = match &s {
+                crate::Scope::Team(id) => id
+                    .split_once('/')
+                    .is_some_and(|(o, t)| o == name && org.teams.contains_key(t)),
+                crate::Scope::NamedOrg(o) => o == name,
+                _ => false,
+            };
+            if held && &s != scope && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
     /// A setting in `scope`: its team's, else its org's, else `default`, which a scope the directory doesn't hold
     /// also gets.
     fn setting(
@@ -2140,9 +2187,10 @@ impl Change {
             | Change::RemoveMember { .. }
             | Change::Invite { .. }
             | Change::Decline { .. } => true,
-            // An org's models, and nothing else of its settings.
+            // An org's models, its training log and which scopes its readers also search, and nothing else of
+            // its settings.
             Change::SetSettings { settings, .. } => {
-                (settings.sets_models() || settings.train_log.is_some())
+                (settings.sets_models() || settings.train_log.is_some() || settings.reads.is_some())
                     && settings.compile.is_none()
                     && settings.advice.is_none()
                     && settings.advice_procedures.is_none()
@@ -2661,7 +2709,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -2687,6 +2735,41 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                 refuse!(
                     "{me} may not set org {org_name}'s training log: it keeps the org's model calls whole, so only the operator (an admin key or an operator sign-in) may"
                 );
+            }
+            // Which other scopes a scope's readers search decides who reads what: the operator's to set, and only
+            // within the org (one org, so one cell: `cell::of_org`).
+            if let Some(reads) = &settings.reads {
+                if !superuser {
+                    refuse!(
+                        "{me} may not set which scopes org {org_name}'s readers also search: it decides who reads what, so only the operator (an admin key or an operator sign-in) may"
+                    );
+                }
+                if reads.len() > MAX_READS {
+                    refuse!("reads names at most {MAX_READS} scopes");
+                }
+                let own = match team {
+                    Some(t) => crate::Scope::team(org_name, t),
+                    None => crate::Scope::org(org_name),
+                }?;
+                for r in reads {
+                    let scope = match crate::Scope::parse(r.trim()) {
+                        Ok(s @ (crate::Scope::Team(_) | crate::Scope::NamedOrg(_))) => s,
+                        _ => refuse!(
+                            "reads names scopes of org {org_name}: team:{org_name}/<team> (or org:{org_name} for a team), not {r:?}"
+                        ),
+                    };
+                    if scope.org_name() != Some(org_name) {
+                        refuse!(
+                            "reads names scopes of org {org_name} only, not {r:?}: another org's memory is never read here"
+                        );
+                    }
+                    if scope == own {
+                        refuse!("{r} is the scope itself: reads names other scopes");
+                    }
+                    if let crate::Scope::Team(id) = &scope {
+                        has_team(id.split_once('/').map_or(id.as_str(), |(_, t)| t))?;
+                    }
+                }
             }
             for m in [
                 &settings.extract_model,
