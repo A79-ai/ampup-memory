@@ -193,6 +193,15 @@ pub enum OrgCmd {
         #[arg(long)]
         history: bool,
     },
+    /// Type an org's memory with a built-in schema or a JSON file, through the server (an org admin); --dry-run
+    /// makes every check the set would, the breaking-change check included, and commits nothing
+    SetSchema {
+        org: String,
+        /// A built-in schema's name or a schema's JSON file
+        schema: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Delete an org and all its memory, for good (the operator only): its keys and identity provider
     /// stop working, its members lose it, and its and its teams' tables, episode bodies and search
     /// indexes are deleted from storage. Run it again to finish a delete that stopped halfway
@@ -1020,6 +1029,11 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
         }
         PeopleCmd::Org(OrgCmd::List) => print_json(&to.view(None).await?)?,
         PeopleCmd::Org(OrgCmd::Show { org }) => print_json(&to.view(Some(&org_of(org)?)).await?)?,
+        PeopleCmd::Org(OrgCmd::SetSchema {
+            org,
+            schema,
+            dry_run,
+        }) => to.put_schema(org, schema, *dry_run).await?,
         PeopleCmd::Org(OrgCmd::Schema {
             org,
             branch,
@@ -1726,6 +1740,26 @@ impl Target<'_> {
             )
             .await,
         }
+    }
+
+    /// Type an org's memory with `schema` (a built-in name or a JSON file), through the server; with `dry_run`,
+    /// make the same checks and commit nothing.
+    async fn put_schema(&self, org: &str, schema: &str, dry_run: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.store.is_none(),
+            "org set-schema goes through a server: for a catalog, `memstore schema set org:{org} {schema}`"
+        );
+        let s = crate::query::schema::Schema::load(schema)?;
+        let v = client::call(
+            "POST",
+            "/admin",
+            Some(json!({"op": "set_schema", "org": org, "schema": s, "dry_run": dry_run})),
+        )
+        .await?;
+        for c in strings(&v["changes"]) {
+            println!("{}{c}", if dry_run { "would: " } else { "" });
+        }
+        Ok(())
     }
 
     /// Type an org's memory with a built-in schema.
