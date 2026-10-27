@@ -1273,7 +1273,6 @@ pub async fn serve_with(
         .store(true, std::sync::atomic::Ordering::Release);
     let drain = shutdown_drain();
     let handover = async {
-        state.writer.stop();
         // Held before the work stops (dropping its stores): their group commits are what may be in flight.
         let writing: Vec<Arc<Store>> = state
             .writing
@@ -1285,6 +1284,15 @@ pub async fn serve_with(
         for task in state.background.lock().unwrap().drain(..) {
             task.abort();
         }
+        // Session rows still held (an end, a judge's verdict) are written while this server still holds the lease,
+        // the background work that makes them stopped: once the lease is stopped its fenced store refuses a write,
+        // and they would be lost with the process.
+        match tokio::time::timeout(Duration::from_secs(15), crate::sessions::flush()).await {
+            Ok(Ok(n)) => eprintln!("sessions: wrote {n} held rows"),
+            Ok(Err(e)) => eprintln!("sessions: held rows not written before the handover: {e:#}"),
+            Err(_) => eprintln!("sessions: held rows not written before the handover: over 15s"),
+        }
+        state.writer.stop();
         let settled = futures::future::join_all(writing.iter().map(|s| s.commits_settled()));
         if tokio::time::timeout(Duration::from_secs(10), settled)
             .await
@@ -9720,7 +9728,13 @@ fn served_text(served: &crate::sessions::Served) -> String {
         } => format!(
             "Situation: `{situation}`\n{}\n\n{note}\n\n{}",
             crate::advice::named(skills),
-            evidence.line(*bar)
+            // A person's own note has no tally to show (it is theirs, learned from their past sessions).
+            if situation.starts_with(crate::advice::MINE_KEY) {
+                "This is your own advice, learned from your past sessions; only you see it."
+                    .to_string()
+            } else {
+                evidence.line(*bar)
+            }
         ),
         Served::Procedures {
             situation,
@@ -9753,7 +9767,12 @@ fn served_json(served: &crate::sessions::Served) -> Value {
             skills,
             ..
         } => {
-            json!({"situation": situation, "advice": note, "evidence": evidence, "skills": skills})
+            // A person's own note has no tally (it is theirs: `served_text` says so).
+            if situation.starts_with(crate::advice::MINE_KEY) {
+                json!({"situation": situation, "advice": note, "own": true, "skills": skills})
+            } else {
+                json!({"situation": situation, "advice": note, "evidence": evidence, "skills": skills})
+            }
         }
         Served::Procedures {
             situation,
