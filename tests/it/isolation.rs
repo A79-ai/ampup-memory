@@ -859,13 +859,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             // MCP: initialize (the org's profile), tools/list, and every read tool.
             let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            // A person who names no org and is in several or none is answered from the lobby (200, and still
+            // clean: it reads nothing); anyone else without a scope is refused.
+            let lobby = scope.is_none()
+                && org.is_none()
+                && team.is_none()
+                && matches!(&c.kind, Kind::Person(o) if o.len() != 1);
             for (m, body, want) in [("initialize", init, &mine_profile), ("tools/list", list, &vec![])] {
                 let (status, answer) = post(&format!("{s}/mcp{sel}"), &c.bearer, &body).await;
                 let w = what(&format!("/mcp {m}"));
                 assert_clean(&w, &answer, &foreign, &[]);
                 assert_eq!(
                     status,
-                    if scope.is_some() { 200 } else { 403 },
+                    if scope.is_some() || lobby { 200 } else { 403 },
                     "{w}: {answer}"
                 );
                 assert_sees(&w, &answer, want);
@@ -930,6 +936,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     .collect();
                 assert_clean(&w, &raw, &foreign, &asked);
                 match (&scope, ingest) {
+                    // The lobby has no memory tool: each answers as an error naming what to do.
+                    (None, _) if lobby => {
+                        assert_eq!(status, 200, "{w}: {raw}");
+                        let (text, failed) = tool_text(&raw);
+                        assert!(failed && text.starts_with("no tool"), "{w}: {raw}");
+                    }
                     (None, _) => assert_eq!(status, 403, "{w}: {raw}"),
                     (Some(_), true) => {
                         let (text, failed) = tool_text(&raw);
@@ -1214,6 +1226,11 @@ async fn cross_scope_reads(
                 false => format!("?{}", q.join("&")),
             };
             let scope = entitled(&c.kind, org, team).ok();
+            // As in the first sweep: a person in several orgs or none, naming none, gets the lobby.
+            let lobby = scope.is_none()
+                && org.is_none()
+                && team.is_none()
+                && matches!(&c.kind, Kind::Person(o) if o.len() != 1);
             let read: Vec<Scope> = scope.iter().filter(|_| !ingest).flat_map(reads).collect();
             let mine: Vec<String> = read
                 .iter()
@@ -1330,6 +1347,11 @@ async fn cross_scope_reads(
                     .collect();
                 assert_clean(&w, &raw, &foreign, &asked);
                 match (&scope, ingest) {
+                    (None, _) if lobby => {
+                        assert_eq!(status, 200, "{w}: {raw}");
+                        let (text, failed) = tool_text(&raw);
+                        assert!(failed && text.starts_with("no tool"), "{w}: {raw}");
+                    }
                     (None, _) => assert_eq!(status, 403, "{w}: {raw}"),
                     (Some(_), true) => assert!(tool_text(&raw).1, "{w}: {raw}"),
                     (Some(_), false) => {
@@ -1636,6 +1658,30 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+
+    // A stranger's MCP client that names no org gets the lobby, not a refusal: it reads nothing, and its one
+    // tool asks to join, which grants nothing until an admin approves.
+    let lin = id_token(&issuer, "lin@x.com");
+    let (status, body) =
+        mcp_call(s, "", &lin, "search_memory", json!({"query": "xacmeonly"})).await;
+    assert_eq!(status, 200, "{body}");
+    let (text, is_error) = tool_text(&body);
+    assert!(
+        is_error && !body.contains("xacmeonly"),
+        "the lobby read acme: {body}"
+    );
+    assert!(text.contains("no org"), "{text}");
+    let (status, body) = mcp_call(s, "", &lin, "request_join", json!({"org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    let (text, is_error) = tool_text(&body);
+    assert!(!is_error && text.contains("Asked to join acme"), "{body}");
+    let v = me(&lin).await;
+    assert_eq!(v["pending"], json!(["acme"]), "{v}");
+    assert_eq!(v["memberships"], json!({}), "{v}");
+    assert!(
+        !reads_acme(&lin).await,
+        "asking through the lobby let her in"
+    );
 }
 
 /// `/agent/run` (the console's Ask, on its arms) answers with what the tools its caller names returned, run as

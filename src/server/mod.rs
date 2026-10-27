@@ -31,6 +31,7 @@ pub mod cell;
 pub mod compaction;
 mod episode_page;
 mod join;
+mod lobby;
 pub mod maintenance;
 pub mod ratelimit;
 mod reads;
@@ -4555,6 +4556,22 @@ async fn handle(
             return Ok(r);
         }
         Err(e) => {
+            // A person's MCP client that named no org, where the directory holds them in several or none: told
+            // what to do in MCP rather than refused, which a client takes for a broken server.
+            // Still a refusal of memory: audited as one.
+            if path == "/mcp"
+                && named_scope(&req_query).is_none()
+                && let Some(w) = &who
+                && let Some(lobby) =
+                    mcp_lobby(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await
+            {
+                eprintln!("{path} for {user}: no org settled ({e:#}), answered from the lobby");
+                refused(None, w.user(), 403, audit::Reason::NotMember);
+                return Ok(match lobby::answer(&state, w, &via, &lobby, &body).await {
+                    Some(v) => reply(StatusCode::OK, v),
+                    None => reply(StatusCode::ACCEPTED, json!({})),
+                });
+            }
             eprintln!("refused {path} for {user}: {e:#}");
             let why = if e.to_string().contains("own identity provider") {
                 audit::Reason::ProviderRequired
@@ -5887,6 +5904,26 @@ fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
     }
     let path = audit::mcp_path(c["params"]["name"].as_str().unwrap_or_default());
     Some((path, audit::MCP_WRITES.contains(&path)))
+}
+
+/// The MCP lobby for a person who named no org and whom the directory holds in several orgs or none
+/// ([`lobby`]); `None` for anyone else, whose refusal stands.
+async fn mcp_lobby(
+    state: &State,
+    who: &Principal,
+    via: &SignIn,
+    org: Option<&str>,
+    team: Option<&str>,
+) -> Option<lobby::Lobby> {
+    if org.is_some() || team.is_some() || !via.person || via.key.is_some() || state.fixed() {
+        return None;
+    }
+    let store = state.store.read().unwrap().clone();
+    let dir = crate::people::directory::Directory::load(&store)
+        .await
+        .ok()?;
+    let user = crate::people::directory::user_id(who.user());
+    lobby::Lobby::of(dir.access(&user, via).into_keys().collect())
 }
 
 /// Whether a caller's memory is the directory's to decide (else they read the served scope).
