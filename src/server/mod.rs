@@ -108,6 +108,9 @@ struct State {
     directory_only: bool,
     /// Scopes callers have selected, kept indexed alongside `scope`.
     served: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
+    /// Scopes the start's warm-up loaded, which [`keep_warm`] keeps loaded: a new server's first caller finds them
+    /// as warm as the last one found the old server's.
+    warmed: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
     /// Orgs' identity providers and service keys as last read from the directory, and when.
     providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
     /// Seals orgs' provider client secrets for the directory, and opens them (`MEMSTORE_SECRET_KEY`).
@@ -522,6 +525,7 @@ pub async fn serve_with(
         directory_only: options.directory_only
             || std::env::var("MEMSTORE_DIRECTORY").is_ok_and(|v| v == "required"),
         served: Default::default(),
+        warmed: Default::default(),
         providers: Default::default(),
         secret_key,
         secret_env: options.secret_env,
@@ -3165,6 +3169,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     scopes.retain(|s| *s != st.scope && cell::mine(s));
     use futures::StreamExt;
     let store = &store;
+    let warmed = &st.warmed;
     let since = chrono::Utc::now().timestamp_millis() - warm_days() * 86_400_000;
     futures::stream::iter(scopes)
         .for_each_concurrent(4, |scope| async move {
@@ -3175,11 +3180,14 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
             let t = Instant::now();
             match search::warm(store, &scope).await {
-                Ok(()) => eprintln!(
-                    "warmed {scope} in {} ms ({})",
-                    t.elapsed().as_millis(),
-                    crate::metrics::process_memory()
-                ),
+                Ok(()) => {
+                    eprintln!(
+                        "warmed {scope} in {} ms ({})",
+                        t.elapsed().as_millis(),
+                        crate::metrics::process_memory()
+                    );
+                    warmed.lock().unwrap().insert(scope.clone());
+                }
                 Err(e) => eprintln!(
                     "warming {scope} failed (reads load it): {}",
                     writer::redacted(&e)
@@ -3193,8 +3201,9 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
 /// default 20, 0 never). A scope's table plan and visibility state are kept for `MEMSTORE_MAX_STALENESS_MS` and
 /// refreshed behind a read, but past `MEMSTORE_HARD_STALENESS_MS` (60 s) a read waits for them: on a busy org that
 /// is a catalog walk and the unindexed files read from object storage, 30 s on ampup's. A scope read now and then
-/// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. Only scopes a
-/// request has selected since the start (and the served one) are touched, a few at a time.
+/// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
+/// touched are the served one, those the start's warm-up loaded (so a new server, ready when it has warmed, is as
+/// warm for its first caller as the old one was for its last) and those a request has selected since, a few at a time.
 fn keep_warm_every() -> Option<Duration> {
     let secs = std::env::var("MEMSTORE_KEEP_WARM_SECS")
         .ok()
@@ -3204,7 +3213,7 @@ fn keep_warm_every() -> Option<Duration> {
 }
 
 async fn keep_warm(st: Arc<State>) {
-    const MOST: usize = 16;
+    const MOST: usize = 32;
     // A worker answers no reads, and a server that identifies no one serves one scope it already warmed.
     let Some(every) = keep_warm_every().filter(|_| st.role != Role::Worker) else {
         return;
@@ -3213,7 +3222,9 @@ async fn keep_warm(st: Arc<State>) {
         tokio::time::sleep(every).await;
         let store = st.store.read().unwrap().clone();
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
+        scopes.extend(st.warmed.lock().unwrap().iter().cloned());
         scopes.extend(st.served.lock().unwrap().iter().cloned());
+        scopes.sort();
         scopes.dedup();
         scopes.retain(cell::mine);
         scopes.truncate(MOST);
