@@ -1143,6 +1143,7 @@ pub async fn serve_with(
                 ),
             }
             st.ready.store(true, std::sync::atomic::Ordering::Release);
+            tokio::spawn(keep_warm(st));
         });
     }
     // What holds memory, every MEMSTORE_MEMORY_LOG_SECS (default 30, 0 for never): the process (resident,
@@ -3179,6 +3180,47 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
         })
         .await;
+}
+
+/// How often a server touches the scopes it serves so that a read never finds them cold (`MEMSTORE_KEEP_WARM_SECS`,
+/// default 20, 0 never). A scope's table plan and visibility state are kept for `MEMSTORE_MAX_STALENESS_MS` and
+/// refreshed behind a read, but past `MEMSTORE_HARD_STALENESS_MS` (60 s) a read waits for them: on a busy org that
+/// is a catalog walk and the unindexed files read from object storage, 30 s on ampup's. A scope read now and then
+/// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. Only scopes a
+/// request has selected since the start (and the served one) are touched, a few at a time.
+fn keep_warm_every() -> Option<Duration> {
+    let secs = std::env::var("MEMSTORE_KEEP_WARM_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(20);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+async fn keep_warm(st: Arc<State>) {
+    const MOST: usize = 16;
+    // A worker answers no reads, and a server that identifies no one serves one scope it already warmed.
+    let Some(every) = keep_warm_every().filter(|_| st.role != Role::Worker) else {
+        return;
+    };
+    loop {
+        tokio::time::sleep(every).await;
+        let store = st.store.read().unwrap().clone();
+        let mut scopes: Vec<Scope> = vec![st.scope.clone()];
+        scopes.extend(st.served.lock().unwrap().iter().cloned());
+        scopes.dedup();
+        scopes.retain(cell::mine);
+        scopes.truncate(MOST);
+        for scope in scopes {
+            let t = Instant::now();
+            match search::warm(&store, &scope).await {
+                Ok(()) if t.elapsed() > Duration::from_secs(5) => {
+                    eprintln!("keep-warm of {scope} took {} ms", t.elapsed().as_millis())
+                }
+                Ok(()) => {}
+                Err(e) => eprintln!("keep-warm of {scope} failed: {e:#}"),
+            }
+        }
+    }
 }
 
 /// How recently a scope's episodes must have changed for the start to warm it: `MEMSTORE_WARM_DAYS`,
