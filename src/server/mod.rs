@@ -4929,7 +4929,7 @@ async fn handle(
                 &session,
                 &who,
                 (writes, &via),
-                view.as_of.as_deref(),
+                (view.as_of.as_deref(), view.browser),
                 &body,
             )
             .await
@@ -5548,6 +5548,9 @@ struct View {
     branch: Option<String>,
     at: Option<String>,
     as_of: Option<String>,
+    /// `x-memstore-surface` or `?surface=` is `browser`: `/mcp` also lists `list_facts` and `list_advice`, for
+    /// the memory browser page. No other caller is offered them.
+    browser: bool,
 }
 
 impl View {
@@ -5571,6 +5574,7 @@ impl View {
             branch: pick("x-memstore-branch", "branch"),
             at: pick("x-memstore-at", "at"),
             as_of: pick("x-memstore-as-of", "as_of"),
+            browser: pick("x-memstore-surface", "surface").as_deref() == Some("browser"),
         }
     }
 
@@ -7910,7 +7914,7 @@ async fn mcp(
     session: &Session,
     who: &Principal,
     (writes, via): (Writes, &SignIn),
-    as_of: Option<&str>,
+    (as_of, browser): (Option<&str>, bool),
     body: &[u8],
 ) -> Option<Value> {
     let scope = session.scope();
@@ -8051,6 +8055,11 @@ async fn mcp(
             // order, the entry point first.
             let tools = tools.as_array_mut().unwrap();
             tools.retain(|t| listed.offers(t["name"].as_str().unwrap_or_default()));
+            // The memory browser page's connector (`?surface=browser`) lists its two read tools, so a page can
+            // name them; the agents' connector never does.
+            if browser && may_read {
+                tools.extend(browser_tools());
+            }
             if listed == Listed::Default {
                 tools.sort_by_key(|t| DEFAULT_TOOLS.iter().position(|n| t["name"] == *n));
                 for t in tools.iter_mut().filter(|t| t["name"] == "search_memory") {
@@ -8711,6 +8720,53 @@ impl Listed {
             Listed::Named(names) => names.iter().any(|n| n == name),
         }
     }
+}
+
+/// `list_facts` and `list_advice`, for the memory browser page: what `/facts/list` and `/advice/list` answer,
+/// as the signed-in caller. Listed only on `/mcp?surface=browser`.
+fn browser_tools() -> Vec<Value> {
+    let window = |what: &str| json!({"type": "object", "description": format!("{what}: gte, gt, lte, lt, each a date (YYYY-MM-DD), an RFC 3339 time or microseconds")});
+    let strings = |what: &str| json!({"description": what, "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]});
+    vec![
+        json!({
+            "name": "list_facts",
+            "description": "List the facts you may read, newest first, narrowed by any of the filters; pages with `cursor`. \
+                For a browser page: an agent searches with search_memory instead.",
+            "inputSchema": {"type": "object", "properties": {
+                "text": {"type": "string", "description": "Case-insensitive substring of the value or its quote"},
+                "entity": strings("An entity id, or a list of them"),
+                "entity_type": strings("Entity type, or a list of them"),
+                "predicate": strings("Predicate, or a list of them"),
+                "source": strings("Source prefixes: the fact cites an episode whose source starts with one (mcp:remember_memory:, slack:, ampup:meeting:)"),
+                "tags": strings("Facts carrying any of these tags"),
+                "status": {"type": "string", "enum": ["open", "ended", "any"]},
+                "valid_from": window("Window on when the fact became true"),
+                "order": {"type": "string", "enum": ["newest", "oldest"]},
+                "limit": {"type": "integer", "description": "At most 500; default 50"},
+                "cursor": {"type": "string", "description": "From the previous page"},
+            }},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "list_advice",
+            "description": "List the advice you may read: your own and the team's, narrowed by any of the filters; pages with \
+                `cursor`. For a browser page: an agent gets advice with get_advice instead.",
+            "inputSchema": {"type": "object", "properties": {
+                "space": {"type": "string", "enum": ["mine", "team", "all"]},
+                "category": strings("Category, or a list of them"),
+                "situation": strings("Situation, or a list of them"),
+                "text": {"type": "string", "description": "Substring of the situation's `when` or its note"},
+                "ratified": {"type": "boolean", "description": "Past the evidence bar (org admins also see the rest)"},
+                "min_helped": {"type": "integer"},
+                "min_served": {"type": "integer"},
+                "learned": window("Window on when the note was written"),
+                "include": {"type": "string", "enum": ["text"], "description": "text: each entry carries its note"},
+                "limit": {"type": "integer", "description": "At most 200; default 50"},
+                "cursor": {"type": "string", "description": "From the previous page"},
+            }},
+            "annotations": {"readOnlyHint": true},
+        }),
+    ]
 }
 
 /// Whether a reader is offered `get_advice`. It needs no advice learned yet, since it serves a goal's AIP

@@ -936,6 +936,22 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 }
                 checked += 1;
             }
+            // The browser page's tools are listed on its own surface only, and never to a caller that can't read.
+            let listing = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let sep = if sel.contains('?') { '&' } else { '?' };
+            for (url, listed) in [
+                (format!("{s}/mcp{sel}"), false),
+                (format!("{s}/mcp{sel}{sep}surface=browser"), scope.is_some() && !ingest),
+            ] {
+                let (status, raw) = post(&url, &c.bearer, &listing).await;
+                let w = what("/mcp tools/list");
+                assert_eq!(
+                    status == 200 && raw.contains("\"list_facts\"") && raw.contains("\"list_advice\""),
+                    listed,
+                    "{w} {url}: {raw}"
+                );
+                checked += 1;
+            }
             checked
         })
         .buffer_unordered(8)
