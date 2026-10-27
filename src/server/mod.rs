@@ -8268,6 +8268,25 @@ async fn mcp(
                     None => episode_page::get(session, &store, who, args).await,
                 },
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
+                // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
+                // `tools/list` doesn't offer them, so an agent in a run isn't handed a way to page the whole
+                // store. Same rights as /facts/list and /advice/list.
+                "list_facts" => crate::listing::facts(&store, session, who, args)
+                    .await
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
+                "list_advice" => {
+                    let admin = via.key.is_none()
+                        && via.file_key.is_none()
+                        && match scope.org_name() {
+                            Some(org) => crate::people::directory::Directory::load(&store)
+                                .await
+                                .is_ok_and(|d| d.is_admin(who.user(), via, org)),
+                            None => false,
+                        };
+                    crate::listing::advice(&store, session, who, args, admin)
+                        .await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                }
                 "get_entity" => {
                     let mut ir = json!({"id": args["id"], "include": ["evidence"]});
                     if args["type"].is_string() {

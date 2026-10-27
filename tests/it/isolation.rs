@@ -883,6 +883,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"query": {"find": "passages", "text": "owner", "limit": 100}}),
                     mine_memory.clone(),
                 ),
+                // The memory browser's list tools: the same reads as /facts/list and /advice/list.
+                ("list_facts", json!({"limit": 500}), mine_facts.clone()),
+                ("list_advice", json!({}), vec![]),
             ];
             for e in entity_ids {
                 let own = mine_facts.iter().any(|t| e == &format!("deal:{t}"));
