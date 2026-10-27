@@ -1626,3 +1626,206 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// `/agent/run` (the console's Ask, on its arms) answers with what the tools its caller names returned, run as
+/// that caller: a member reads their org's memory there and nothing of another org's or a team's, a person
+/// outside the org and an ingest key are refused, and the model gets no tool it wasn't offered, a write
+/// above all. The model is a stand-in that calls tools on its first turn and answers with what they returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_run_reads_only_what_its_caller_may() {
+    if !crate::own_process("isolation::an_agent_run_reads_only_what_its_caller_may") {
+        return;
+    }
+    let url = agent_model().await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
+    unsafe {
+        std::env::set_var("MEMSTORE_EXTRACT", "openai");
+        std::env::set_var("MEMSTORE_EXTRACT_URL", &url);
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let feed = format!("msk_{}feed", uuid::Uuid::new_v4().simple());
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+        json!({"op": "create_key", "org": "acme", "name": "feed", "role": "ingest", "key": feed}),
+    ] {
+        admin(s, change).await;
+    }
+    for (scope, tag) in [
+        (Scope::org("acme").unwrap(), "xorgalpha"),
+        (Scope::team("acme", "a1").unwrap(), "xteamalpha1"),
+        (Scope::org("globex").unwrap(), "xorgbeta"),
+    ] {
+        seed(&store, &scope, tag).await;
+    }
+    let tags = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    let ask = json!({"question": "who owns what?", "tools": ["search_memory", "get_episode"]});
+    let run = |bearer: String| {
+        let ask = ask.clone();
+        async move { post(&format!("{s}/agent/run?org=acme"), &bearer, &ask).await }
+    };
+
+    // A member reads her org's memory through the run, and nothing of a team's or the other org's.
+    // The server reads a snapshot up to ~1 s old: run until the org's memory reaches her.
+    let alice = id_token(&issuer, "alice@acme.com");
+    let t = Instant::now();
+    let (status, body) = loop {
+        let (status, body) = run(alice.clone()).await;
+        if status != 200 || body.contains("xorgalpha") || t.elapsed() > Duration::from_secs(15) {
+            break (status, body);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(status, 200, "{body}");
+    assert_sees("alice's run in acme", &body, &tags(&["xorgalpha"]));
+    assert_clean(
+        "alice's run in acme",
+        &body,
+        &tags(&["xteamalpha1", "xorgbeta"]),
+        &[],
+    );
+    // The model asked for a write and a tool it wasn't offered: neither ran, and nothing was written.
+    let v: Value = serde_json::from_str(&body).unwrap();
+    for name in ["remember_memory", "query_memory"] {
+        let step = v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|st| st["tool"] == name)
+            .unwrap_or_else(|| panic!("the model's {name} call is in the trace: {body}"));
+        assert_eq!(step["ran"], json!(false), "{name} ran: {body}");
+    }
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &alice,
+        "query_memory",
+        json!({"query": {"find": "passages", "text": "xagentwrote"}}),
+    )
+    .await;
+    let (text, _) = tool_text(&raw);
+    assert!(!text.contains("xagentwrote"), "the run wrote: {raw}");
+
+    // Another org's admin, selecting acme, and acme's ingest key are refused, and read nothing.
+    let gary = id_token(&issuer, "gary@globex.com");
+    for (who, bearer) in [("gary in acme", gary), ("acme's ingest key", feed)] {
+        let (status, body) = run(bearer).await;
+        assert_ne!(status, 200, "{who} ran: {body}");
+        assert_clean(
+            who,
+            &body,
+            &tags(&["xorgalpha", "xteamalpha1", "xorgbeta"]),
+            &[],
+        );
+    }
+}
+
+/// A model API (OpenAI-compatible) standing in for an agent: on its first turn it calls search_memory, plus a
+/// write (remember_memory) and a tool this run doesn't offer (query_memory); then it answers with every tool
+/// result it was given, so whatever a tool returned shows in the answer.
+async fn agent_model() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![];
+                let mut chunk = [0u8; 8192];
+                let (start, len) = loop {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                        break (i + 4, len);
+                    }
+                };
+                while buf.len() < start + len {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req: Value = serde_json::from_slice(&buf[start..start + len]).unwrap();
+                let results: Vec<&str> = req["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .filter_map(|m| m["content"].as_str())
+                    .collect();
+                let call = |id: &str, name: &str, args: Value| {
+                    json!({"id": id, "type": "function",
+                           "function": {"name": name, "arguments": args.to_string()}})
+                };
+                let message = if results.is_empty() {
+                    json!({"role": "assistant", "content": null, "tool_calls": [
+                        call("c1", "search_memory", json!({"query": "owner", "k": 50})),
+                        call("c2", "remember_memory", json!({"source": "agent", "body": "xagentwrote"})),
+                        call("c3", "query_memory", json!({"query": {"find": "passages", "text": "owner"}})),
+                    ]})
+                } else {
+                    json!({"role": "assistant", "content": results.join("\n")})
+                };
+                let body = json!({"choices": [{"message": message, "finish_reason": "stop"}],
+                                  "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+                .to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                conn.write_all(head.as_bytes()).await.unwrap();
+                conn.write_all(body.as_bytes()).await.unwrap();
+                conn.shutdown().await.ok();
+            });
+        }
+    });
+    url
+}

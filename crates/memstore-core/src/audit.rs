@@ -227,8 +227,9 @@ impl Reason {
 }
 
 /// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 23] = [
+const ROUTES: [&str; 24] = [
     "/search",
+    "/agent/run",
     "/query",
     "/episode",
     "/mcp",

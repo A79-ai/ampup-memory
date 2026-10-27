@@ -747,6 +747,33 @@ impl Extractor {
         format!("{}@{h}", self.model)
     }
 
+    /// One turn of a conversation that uses tools, on an OpenAI-compatible API (OpenRouter): `body` as the
+    /// chat completions API takes it, sent with this model, and the reply's JSON. Never from the model-call
+    /// cache: a turn depends on what the tools answered.
+    pub(crate) async fn chat(&self, mut body: Value) -> Result<Value> {
+        if self.api != Api::OpenAi || self.batch {
+            return Err(Refused(format!(
+                "{} takes no tool calls here: an agent runs on an OpenAI-compatible backend (openrouter)",
+                self.backend
+            ))
+            .into());
+        }
+        body["model"] = json!(self.model);
+        let key = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            Auth::Google => Some(google_token().await?),
+        };
+        let (v, _) = self
+            .send(
+                &format!("{}/chat/completions", self.url),
+                &body,
+                key.as_deref(),
+            )
+            .await?;
+        self.count(&v, false);
+        Ok(v)
+    }
+
     /// The model's reply to one prompt.
     pub(crate) async fn complete(&self, prompt: &str) -> Result<String> {
         self.complete_with(prompt, 16000).await

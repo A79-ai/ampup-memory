@@ -25,6 +25,7 @@ use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, se
 use crate::{audit, auth, metrics};
 use reads::Reads;
 
+mod agent_run;
 mod cards;
 pub mod cell;
 pub mod compaction;
@@ -3966,6 +3967,13 @@ async fn handle(
         _ => None,
     };
     let browse = !internal && (path == "/browse" || list_op.is_some());
+    let agent_route = !internal && path == "/agent/run";
+    if agent_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {question, tools, model?, max_tool_calls?} to /agent/run"}),
+        ));
+    }
     if browse && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -4070,6 +4078,7 @@ async fn handle(
         && !ingest
         && !remember_route
         && !browse
+        && !agent_route
         && !retract_route
         && !forget_route
         && !close_route
@@ -5024,6 +5033,40 @@ async fn handle(
             .audit
             .key_use((&org, i), &key, &scope.to_string(), route, false);
         count_key_use(&state, &via, &org).await;
+    }
+    if agent_route {
+        let who = who.expect("public port");
+        let ask = match serde_json::from_slice::<Value>(&body)
+            .map_err(|_| "body is a JSON object: {question, tools}".to_string())
+            .and_then(|v| agent_run::Ask::parse(&v))
+        {
+            Ok(a) => a,
+            Err(e) => return Ok(reply(StatusCode::BAD_REQUEST, json!({"error": e}))),
+        };
+        // A run asks a model on the server's account, as ask_memory does: stopped with asking, and metered as one.
+        if let Some(why) = stopped_why(&state, "ask") {
+            return Ok(reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": why})));
+        }
+        crate::usage::METER.op(crate::usage::Op::Ask { byok: state.byok }, who.user());
+        // Its tools read the scopes this one's `reads` setting names, as search_memory and get_episode do.
+        let reads = Reads::of(&state, &store, session).await;
+        // Boxed: the run's future is large, and inline it would grow the handler's for every request.
+        return Ok(
+            match Box::pin(agent_run::run(&state, &reads, &who, &via, ask)).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<ToolError>() {
+                    Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
+                    None => {
+                        eprintln!("agent run failed: {e:#}");
+                        crate::report::failure("agent run", &e);
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "agent run failed"}),
+                        )
+                    }
+                },
+            },
+        );
     }
     if runs_route {
         let who = who.expect("public port");
