@@ -2006,7 +2006,8 @@ impl Store {
                 .into_iter()
                 .filter(|id| expired_then.contains(id)),
         );
-        // A person's profile version that names any of them goes with them (its lines hold their notes' words).
+        // A person's profile version that names any of them goes with them (its lines hold their notes' words), as
+        // does one an earlier purge should have taken and didn't finish.
         gone.extend(self.profiles_naming(ns, &episodes, &gone).await?);
         // Only those still stored: a purge run again finds the rest of what it left, nothing more.
         Ok(episodes
@@ -2017,25 +2018,32 @@ impl Store {
     }
 
     /// The versions of people's profiles (`crate::is_profile_source`) among `episodes` of `ns`, forgotten or not,
-    /// whose body names an episode `gone` holds: a profile cites its notes by id, and a line holds the words of one.
+    /// that hold what a purge takes: a profile cites its notes by id, and a line holds the words of one. One goes
+    /// when its body names an episode `gone` holds or cites one no longer stored at all (an earlier purge took it,
+    /// and a write racing that purge put the version back), and when its body is gone. Only the body says what a
+    /// version names, and a purge deletes the bodies before the rows (so a run stopped halfway finds the same
+    /// episodes again): a version whose body is gone is one an erasure stopped before its rows went, and nothing
+    /// else would ever find it.
     async fn profiles_naming(
         &self,
         ns: &str,
         episodes: &[RecordBatch],
         gone: &HashSet<String>,
     ) -> Result<HashSet<String>> {
-        let profiles: HashSet<String> = episodes
-            .iter()
-            .flat_map(|b| {
-                strings(b, "episode_id")
-                    .into_iter()
-                    .zip(strings(b, "source"))
-            })
-            .filter(|(id, source)| crate::is_profile_source(source) && !gone.contains(id))
-            .map(|(id, _)| id)
-            .collect();
+        let (mut profiles, mut stored) = (HashSet::new(), HashSet::new());
+        for b in episodes {
+            for (id, source) in strings(b, "episode_id")
+                .into_iter()
+                .zip(strings(b, "source"))
+            {
+                if crate::is_profile_source(&source) && !gone.contains(&id) {
+                    profiles.insert(id.clone());
+                }
+                stored.insert(id);
+            }
+        }
         let mut out = HashSet::new();
-        if gone.is_empty() || profiles.is_empty() {
+        if profiles.is_empty() {
             return Ok(out);
         }
         let table = self.table(ns, EPISODES).await?;
@@ -2043,12 +2051,14 @@ impl Store {
         for id in profiles {
             let path = body_path(&table, &id);
             if !io.exists(&path).await? {
+                out.insert(id);
                 continue;
             }
             let body = io.new_input(path)?.read().await?;
             let named = String::from_utf8_lossy(&body)
                 .split(|c: char| !c.is_ascii_hexdigit())
-                .any(|w| w.len() == 64 && gone.contains(w));
+                .any(|w| w.len() == 64 && gone.contains(w))
+                || profile_cites(&body).iter().any(|n| !stored.contains(n));
             if named {
                 out.insert(id);
             }
@@ -2107,6 +2117,21 @@ impl Store {
             .await
     }
 
+    /// Delete the bodies of the episodes `ids` of `ns`, those still there.
+    async fn delete_bodies(&self, ns: &str, ids: &HashSet<String>) -> Result<()> {
+        let episodes = self.table(ns, EPISODES).await?;
+        let io = episodes.file_io();
+        for id in ids {
+            let path = body_path(&episodes, id);
+            if io.exists(&path).await? {
+                io.delete(&path)
+                    .await
+                    .with_context(|| format!("delete the body of episode {id}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Store::rewrite_in`] of `ns.name`; `scope` (`ns`'s) only for a compaction of its summaries.
     async fn rewrite_ns(
         &self,
@@ -2119,19 +2144,15 @@ impl Store {
     ) -> Result<Option<Compacted>> {
         let erasing = erasure.is_some();
         if erasing && name == EPISODES {
-            let episodes = self.table(ns, EPISODES).await?;
-            let io = episodes.file_io();
-            for id in &erasure.as_ref().unwrap().gone {
-                let path = body_path(&episodes, id);
-                if io.exists(&path).await? {
-                    io.delete(&path)
-                        .await
-                        .with_context(|| format!("delete the body of episode {id}"))?;
-                }
-            }
+            self.delete_bodies(ns, &erasure.as_ref().unwrap().gone)
+                .await?;
             // The indexes hold fact and passage text: deleted before the episodes go (so an index update
             // between the two can't keep them) and after (in case one ran meanwhile).
             crate::search::drop_namespace_index(self, ns).await?;
+        }
+        // Tests: a run killed before this table's rewrite (the episodes': after their bodies went, before their rows).
+        if erasing && std::env::var("MEMSTORE_STOP_BEFORE_REWRITE").is_ok_and(|t| t == name) {
+            anyhow::bail!("stopped before rewriting {ns}.{name} (MEMSTORE_STOP_BEFORE_REWRITE)");
         }
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
         // ran) goes too: what is stored is read once the tables before them are rewritten.
@@ -2172,6 +2193,12 @@ impl Store {
         drop(erased);
         if erasing && name == EPISODES {
             crate::search::drop_namespace_index(self, ns).await?;
+            // And the bodies, where every row of what it deletes went (not one person's rows of an id others share):
+            // one written back meanwhile, by a write that read it before it went (an ACL change of a profile
+            // version, say), belongs to no row left.
+            if let Some(e) = erasure.as_ref().filter(|e| e.rows.is_none()) {
+                self.delete_bodies(ns, &e.gone).await?;
+            }
         }
         let Some(r) = r else {
             return Ok(None);
@@ -2334,6 +2361,29 @@ impl<'a> Erasure<'a> {
             _ => None,
         }
     }
+}
+
+/// The notes a profile version's body cites: every string of its JSON that is an episode id (64 hex digits), but in
+/// its lines' words (`text`), which may quote anything. Nothing where the body isn't JSON.
+fn profile_cites(body: &[u8]) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) => {
+                out.push(s.clone())
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            Value::Object(o) => o
+                .iter()
+                .filter(|(k, _)| k.as_str() != "text")
+                .for_each(|(_, v)| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        walk(&v, &mut out);
+    }
+    out
 }
 
 /// The rows of `files` `keep` marks, and how many it didn't.

@@ -772,16 +772,6 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
     for t in ["xqpurgeyoungslack", "xqkeptoldslack", "xqkeptdeleted"] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }
-    let episode_files = |id: &str| -> Vec<PathBuf> {
-        files_with(&warehouse, id)
-            .into_iter()
-            .filter(|f| f.to_string_lossy().contains("/episodes/"))
-            .collect()
-    };
-    for id in [&acme_old, &acme_deleted] {
-        assert_eq!(episode_files(id), Vec::<PathBuf>::new(), "episode {id}");
-    }
-    assert!(!episode_files(&acme_young).is_empty());
     until(
         s,
         "?org=acme",
@@ -836,6 +826,18 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // Once it says so, their rows are in no file of the episodes table (a purge deletes the bodies first, so their
+    // words leave every file a moment before their rows do); the young one's stay.
+    let episode_files = |id: &str| -> Vec<PathBuf> {
+        files_with(&warehouse, id)
+            .into_iter()
+            .filter(|f| f.to_string_lossy().contains("/episodes/"))
+            .collect()
+    };
+    for id in [&acme_old, &acme_deleted] {
+        assert_eq!(episode_files(id), Vec::<PathBuf>::new(), "episode {id}");
+    }
+    assert!(!episode_files(&acme_young).is_empty());
     let (status, body) = admin_as(s, &gary, json!({"op": "audit", "org": "globex"})).await;
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("scheduled purge"), "{body}");
@@ -845,8 +847,10 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
 /// a note it purges. Carol's profile in acme (which folds profiles and asked for the purge) is folded from six notes
 /// of hers, one of them 100 days old. Then her oldest ages out (acme keeps notes 30 days) and her source deletes
 /// another: what she is handed and reads at once holds neither, the profile is folded again without them and its
-/// version that held them is hidden. Past the grace, the window's purge deletes both notes and that version from
-/// every file of the warehouse and the index; her other notes and the profile now standing stay.
+/// versions that held them are hidden. Past the grace, the window's first try at the purge stops right after it
+/// deleted the bodies, before the rows (as a server killed there would): only a version's body said what it names.
+/// The next night's purge still deletes both notes and every version naming them from every file of the warehouse
+/// and the index; her other notes and the profile now standing stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() {
     if !crate::own_process(
@@ -917,7 +921,7 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
     for change in [
         json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
         json!({"op": "invite", "org": "acme", "members": [{"user": "carol@acme.com"}]}),
-        json!({"op": "set_settings", "org": "acme", "settings": {"profile": true, "purge": true}}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"purge": true}}),
     ] {
         admin(s, change).await;
     }
@@ -931,6 +935,7 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         &["user:carol@acme.com"],
     );
     aged.occurred_at = chrono::Utc::now().timestamp_micros() - 100 * DAY;
+    let aged_id = aged.episode_id.clone();
     store
         .commit(&acme, "carol@acme.com", &[aged], &[])
         .await
@@ -973,7 +978,14 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
                 .to_string();
         }
     }
-    // Her profile, folded from all six.
+    // Her profile, folded from all six: turned on once they are written, since her 100-day-old note makes it due at
+    // the server's next sweep, and one in the middle of her writes would fold only some (the rest, fewer than five,
+    // wait a day).
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"profile": true}}),
+    )
+    .await;
     let doc = memstore::profile::document("carol@acme.com");
     let carol_reads = memstore::Principal::new("carol@acme.com", &[]);
     let profile = || async {
@@ -1030,7 +1042,10 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
     let t = Instant::now();
     loop {
         let now = profile().await;
+        // An empty read is a version's body caught mid-write (hiding the older versions writes theirs again, in place
+        // on a local disk): not one yet.
         if let Some((id, body)) = &now
+            && !body.is_empty()
             && !body.contains("xprofagednote")
             && !body.contains("xprofdeletednote")
         {
@@ -1043,11 +1058,13 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // Past the grace, the window's purge deletes both notes' and those versions' bodies and the indexes, and its
+    // first try stops there, before the rows go.
+    // SAFETY: this test runs in a process of its own (`own_process`); the server reads it only there.
+    unsafe { std::env::set_var("MEMSTORE_STOP_BEFORE_REWRITE", "episodes") };
     for t in ["xprofagednote", "xprofdeletednote"] {
         assert!(!in_files(t).is_empty(), "{t} is stored until the purge");
     }
-
-    // Past the grace, the window's purge deletes both notes and the version that held them from every file.
     let t = Instant::now();
     while ["xprofagednote", "xprofdeletednote"]
         .iter()
@@ -1066,11 +1083,77 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
             .filter(|f| f.to_string_lossy().contains("/episodes/"))
             .collect()
     };
+    assert!(
+        !episode_files(&first).is_empty(),
+        "the stopped purge left the rows of the version naming them"
+    );
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("MEMSTORE_STOP_BEFORE_REWRITE") };
+
+    // The next night's purge finishes: once acme's audit says it went, both notes and every version naming them are
+    // in no file.
+    let t = Instant::now();
+    loop {
+        let (status, body) = admin_as(s, &alice, json!({"op": "audit", "org": "acme"})).await;
+        assert_eq!(status, 200, "{body}");
+        let row = r#"scheduled purge (deleted at the source or past retention for over 8s): {\"episodes\":"#;
+        let purged: usize = body
+            .split(row)
+            .skip(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        if purged >= 2 {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "{purged} episodes purged in acme's audit: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for t in ["xprofagednote", "xprofdeletednote"] {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
+    }
     assert_eq!(
         episode_files(&first),
         Vec::<PathBuf>::new(),
         "the version naming them"
     );
+    // Every version of hers still stored has its body, and cites neither note.
+    store.invalidate(&acme.namespace(), memstore::EPISODES);
+    let source = memstore::profile::source("carol@acme.com");
+    let versions: Vec<String> = store
+        .rows(&acme.namespace(), memstore::EPISODES)
+        .await
+        .unwrap()
+        .rows
+        .iter()
+        .flat_map(|b| {
+            memstore::strings(b, "episode_id")
+                .into_iter()
+                .zip(memstore::strings(b, "source"))
+        })
+        .filter(|(_, s)| *s == source)
+        .map(|(id, _)| id)
+        .collect();
+    let bodies = store.episode_bodies(&acme, versions.clone()).await.unwrap();
+    for v in &versions {
+        let body = String::from_utf8_lossy(
+            bodies
+                .get(v)
+                .unwrap_or_else(|| panic!("version {v} is stored without its body")),
+        );
+        assert!(
+            !body.contains(&aged_id) && !body.contains(&deleted),
+            "version {v} names a purged note: {body}"
+        );
+    }
     for t in ["xprofkeepzero", "xprofkeepthree"] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }
