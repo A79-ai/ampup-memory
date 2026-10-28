@@ -786,8 +786,9 @@ pub(crate) struct Listed {
 
 /// The team's notes in `scope`, each with its trail: the runs it was learned from (where it was proposed), the
 /// sessions it was served in, and those whose judge found it helped (where it was validated). For the org's
-/// admins (`/admin {op: "advice_trail"}`): it names who ran what. `key` narrows it to one note. The runs come
-/// from the map as `who` may read it; a map they can't read leaves only the sessions.
+/// admins (`/admin {op: "advice_trail"}`): it names who ran what and what they asked, since an org's admins read
+/// all of its people's activity. `key` narrows it to one note. The runs come from the map as `who` may read it; a
+/// map they can't read leaves only the sessions.
 pub async fn trail(
     store: &Store,
     scope: &Scope,
@@ -803,9 +804,6 @@ pub async fn trail(
     let Some(m) = &map else {
         return Ok(json!({"notes": [], "map": false}));
     };
-    let vis = store.visibility(scope, crate::MAIN).await?;
-    let sees = |e: &str| vis.can_see_episode(e, who);
-    let words = |l: &crate::qa_log::Logged| crate::activity::readable(l, who.user(), sees);
     let mut notes: BTreeMap<String, Value> = BTreeMap::new();
     // A note's entry, made on first sight; none for a note other than the one asked for.
     fn slot<'a>(
@@ -836,7 +834,7 @@ pub async fn trail(
                 .expect("a list")
                 .push(json!({
                     "id": run, "user": l.map(|l| &l.asker),
-                    "question": l.filter(|l| words(l)).map(|l| &l.question),
+                    "question": l.map(|l| &l.question),
                     "at": l.map(|l| l.asked_at), "reward": l.and_then(|l| l.reward),
                 }));
         }
@@ -855,7 +853,7 @@ pub async fn trail(
             let n = verdicts.as_ref().map(|v| &v["notes"][k]);
             let helped = n.and_then(|n| n["helped"].as_bool());
             let e = json!({"id": l.answer_id, "user": l.asker,
-                           "question": words(l).then_some(&l.question), "at": l.asked_at,
+                           "question": &l.question, "at": l.asked_at,
                            "applied": n.and_then(|n| n["applied"].as_bool()), "helped": helped,
                            "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())});
             if helped == Some(true) {

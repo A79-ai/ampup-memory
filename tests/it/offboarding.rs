@@ -738,6 +738,16 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "params": {"name": "log_answer", "arguments": {"question": "xqcarolasked who owns the launch"}}});
     let (_, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
     assert!(raw.contains("answer_id"), "{raw}");
+    // The entry's id, as the tool's text names it.
+    let carol_entry: String = raw
+        .split_once("answer_id")
+        .map_or("", |(_, r)| r)
+        .chars()
+        .skip_while(|c| !c.is_ascii_hexdigit())
+        .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+        .collect();
+    assert!(carol_entry.len() >= 32, "{raw}");
+    let conversation = json!({"op": "conversation", "org": "acme", "id": carol_entry});
     let activity = json!({"op": "activity", "org": "acme"});
     let t = Instant::now();
     loop {
@@ -749,8 +759,19 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(t.elapsed() < Duration::from_secs(20), "{body}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // Her admin reads the entry whole.
+    let (status, body) = admin_as(s, &alice, conversation.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("xqcarolasked"), "{body}");
     for (who, req) in [
         (&bob, activity.clone()),
+        (&bob, conversation.clone()),
+        (&gary, conversation.clone()),
+        (&ALICE_FILE_KEY.to_string(), conversation.clone()),
+        (
+            &alice,
+            json!({"op": "conversation", "org": "acme", "team": "a1", "id": carol_entry}),
+        ),
         (&gary, activity.clone()),
         (&ALICE_FILE_KEY.to_string(), activity.clone()),
         (&bob, json!({"op": "advice_trail", "org": "acme"})),
@@ -803,6 +824,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert_eq!(status, 200, "{body}");
     for req in [
         activity.clone(),
+        conversation.clone(),
         json!({"op": "advice_trail", "org": "acme"}),
     ] {
         let (status, body) = admin_as(s, &alice, req.clone()).await;
@@ -830,7 +852,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let done: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(done["forgotten"]["acme"]["episodes"], 2, "{body}");
     assert_eq!(done["forgotten"]["acme"]["facts"], 2, "{body}");
-    // Her activity is gone from what her admins read.
+    // Her activity is gone from what her admins read, her conversation too.
+    let (status, body) = admin_as(s, &alice, conversation.clone()).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(!body.contains("xqcarolasked"), "{body}");
     let (status, body) = admin_as(s, &alice, activity.clone()).await;
     assert_eq!(status, 200, "{body}");
     assert!(

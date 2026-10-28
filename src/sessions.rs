@@ -1289,7 +1289,8 @@ pub async fn judge(
             .unwrap_or_else(|| "(no longer readable)".into());
         notes.push(format!("Note `{k}`:\n{note}"));
     }
-    let transcript = match l.episodes.first() {
+    // Kept last, after the episodes its cited facts come from ([`end`]).
+    let transcript = match l.episodes.last() {
         Some(e) => store
             .episode_bodies(scope, vec![e.clone()])
             .await?

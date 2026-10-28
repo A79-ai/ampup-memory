@@ -6773,9 +6773,10 @@ async fn directory_change(
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
-    if req["op"] == "activity" {
-        // Each person's activity in the org's memory (or a team's): its admins (and the operator), unless the
-        // org turned it off. Never a service key: what people asked is theirs and their admins' alone.
+    if req["op"] == "activity" || req["op"] == "conversation" {
+        // Each person's activity in the org's memory (or a team's), every word of it, and one entry's transcript
+        // (`conversation`, by `id`): its admins (and the operator), unless the org turned it off. Never a service
+        // key: what people asked is theirs and their admins' alone.
         if via.file_key.is_some() {
             return Err(Refused(format!(
                 "{} is a service key: it doesn't read people's activity",
@@ -6807,16 +6808,21 @@ async fn directory_change(
                 .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
         };
-        let (since, _) = audit_window(
-            &json!({"since_secs": req["since_secs"].as_i64().unwrap_or(30 * 86_400)}),
-        )?;
-        let limit = req["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
         let log = crate::qa_log::list(&store, &scope, None).await?;
-        let vis = store.visibility(&scope, crate::MAIN).await?;
-        let mut v =
-            crate::activity::view(&log, req["user"].as_str(), since, limit, who.user(), |e| {
-                vis.can_see_episode(e, who)
-            });
+        let mut v = if req["op"] == "conversation" {
+            let id = req["id"].as_str().unwrap_or_default();
+            let Some(v) = crate::activity::transcript(&store, &scope, &log, id).await? else {
+                return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
+            };
+            eprintln!("conversation: {} read {id} in {scope}", who.user());
+            v
+        } else {
+            let (since, _) = audit_window(
+                &json!({"since_secs": req["since_secs"].as_i64().unwrap_or(30 * 86_400)}),
+            )?;
+            let limit = req["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+            crate::activity::view(&log, req["user"].as_str(), since, limit)
+        };
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
         return Ok(v);
