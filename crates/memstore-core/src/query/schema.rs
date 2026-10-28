@@ -273,6 +273,11 @@ pub struct PredicateDef {
     /// value never reads stale.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<String>,
+    /// `many`: the values are items of one list, all held at once (the tools a customer uses, its product lines,
+    /// the steps of how it works). A newer one joins the others and never replaces one, so the dream
+    /// (`memstore::dream`) never ends one; an item dropped is said by a fact of its own. It changes no read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -472,6 +477,10 @@ impl Schema {
                     !pd.plan || pd.value.temporal(),
                     "predicate {ty}.{p}: `plan` is only for date and timestamp values"
                 );
+                ensure!(
+                    !pd.list || pd.card == Card::Many,
+                    "predicate {ty}.{p}: `list` is only for card many (a list holds several values)"
+                );
                 if !pd.pending.is_empty() {
                     ensure!(
                         matches!(pd.value, ValueType::Enum | ValueType::String),
@@ -595,6 +604,7 @@ impl Schema {
             freshness_days: None,
             plan: false,
             pending: vec![],
+            list: false,
         };
         match predicate {
             NAME => Some(plain(Card::One)),
@@ -774,8 +784,8 @@ impl Schema {
     /// the typed columns and the type they were written with, so a change that reads them
     /// differently (a new value type, cardinality, unit or id rule, a narrower enum or ref, a
     /// removed type or predicate) silently changes answers. Additive changes (new types and
-    /// predicates, more enum values, an enum opened, a ref widened, descriptions, strict to open)
-    /// return nothing.
+    /// predicates, more enum values, an enum opened, a ref widened, descriptions, a `list` mark, strict to
+    /// open) return nothing.
     pub fn breaking_changes(&self, old: &Schema) -> Vec<String> {
         let mut out = vec![];
         if self.name != old.name {

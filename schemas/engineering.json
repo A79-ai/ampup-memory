@@ -13,8 +13,8 @@
         "owner": {"type": "text", "card": "many", "freshness_days": 180},
         "how_it_works": {"type": "text", "card": "many"},
         "how_to_enable": {"type": "text", "card": "many"},
-        "supports": {"type": "text", "card": "many"},
-        "shipped_in": {"type": "text", "card": "many"},
+        "supports": {"type": "text", "card": "many", "list": true},
+        "shipped_in": {"type": "text", "card": "many", "list": true},
         "changed_in": {"type": "text", "card": "many"},
         "requested_by": {"type": "text", "card": "many"}
       }

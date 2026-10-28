@@ -184,6 +184,7 @@ pub(super) fn schema(base: &Schema, kind: &dyn EpisodeType) -> anyhow::Result<Sc
                 freshness_days: None,
                 plan: false,
                 pending: vec![],
+                list: false,
             });
         }
     }

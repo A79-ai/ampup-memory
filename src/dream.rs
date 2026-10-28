@@ -19,10 +19,13 @@
 //! Code has the last word over what the model says ([`Audience::may_end`], [`may_link`]):
 //!
 //! - a value of a predicate that holds several at once is never ended: references to other things (a `ref`
-//!   predicate, or a value that is a thing's id, such as `topic.owner`, `deal.champion`, `meeting.attended_by`) and
-//!   predicates named for people in a role (`owner`, `decision_maker`, `*_by`). A new one joins the others. Free
-//!   text kept many to a thing (decisions, issues, steps) can still be replaced, one matter at a time. A record of
-//!   something that happened (`change`, `milestone`, `result`) is never ended, nor a value a newer one restates;
+//!   predicate, or a value that is a thing's id, such as `topic.owner`, `deal.champion`, `meeting.attended_by`),
+//!   predicates named for people in a role (`owner`, `decision_maker`, `*_by`), and those the schema marks a `list`
+//!   (`deal.current_tool`, `account.product_line`: one speaker's tool, or one bought before, is not the team's
+//!   list). A new one joins the others. Free text kept many to a thing (decisions, issues, steps) can still be
+//!   replaced, one matter at a time. A record of something that happened (`change`, `milestone`, `result`) is never
+//!   ended, nor a value a newer one restates, and nothing is ended by a fact dated after the pass (a meeting set for
+//!   next week replaces nothing yet), so no closure lands in the future;
 //! - a link joins only facts that state the same thing: of one kind of value, of no two different stated times, and
 //!   of one predicate unless one restates the other; a step someone will take never folds into a decision, issue or
 //!   claim (it would hide who does the work), and two steps or two people in a role only when one restates the
@@ -788,6 +791,8 @@ async fn run(
     let seen = at.values().max().copied().unwrap_or_default();
     // Every thing the scope holds facts about: a value that is one of these ids refers to it.
     let ids: HashSet<&str> = v.facts.iter().map(|(_, f)| f.entity.as_str()).collect();
+    // When the pass began: what is dated after it ends nothing.
+    let now = now_micros();
 
     // The shared audiences, widest first: each with the open facts every holder of its entry may read, and the newest
     // value of each one-valued predicate it may read, open or not (a read reads only that one as current).
@@ -863,6 +868,7 @@ async fn run(
             marks: &marks,
             at: &at,
             ids: &ids,
+            now,
         };
         let weigh: Vec<&Fact> = open.iter().copied().filter(|f| v.weighable(f)).collect();
         let shown: Vec<&Fact> = weigh
@@ -1035,6 +1041,8 @@ struct Audience<'a> {
     at: &'a HashMap<&'a str, i64>,
     /// Every thing the scope holds facts about.
     ids: &'a HashSet<&'a str>,
+    /// When the pass began: a fact dated after it ends nothing.
+    now: i64,
 }
 
 impl Audience<'_> {
@@ -1113,19 +1121,28 @@ impl Audience<'_> {
             })
     }
 
-    /// Whether code lets `by` end `old`, whatever the model said: one thing, a strictly newer fact, another value
-    /// (not one restating the other, every word of the shorter in the longer: that is the same thing said twice),
-    /// values of one kind where the schema types both, neither a value kept with others at once (a reference, or a
-    /// predicate named for people in a role), and an older fact that isn't a record of something that happened.
+    /// A fact of a predicate its schema marks a `list`: its values are held together, so none is ever ended.
+    fn listed(&self, f: &Fact) -> bool {
+        self.schema
+            .and_then(|s| s.predicate(&type_of(f), &f.predicate))
+            .is_some_and(|p| p.list)
+    }
+
+    /// Whether code lets `by` end `old`, whatever the model said: one thing, a strictly newer fact that has become
+    /// true by the pass (the closure is dated at it, so never in the future), another value (not one restating the
+    /// other, every word of the shorter in the longer: that is the same thing said twice), values of one kind where
+    /// the schema types both, neither a value kept with others at once (a reference, a predicate named for people in
+    /// a role, or one the schema marks a list), and an older fact that isn't a record of something that happened.
     fn may_end(&self, old: &Fact, by: &Fact) -> bool {
         by.valid_from > old.valid_from
+            && by.valid_from <= self.now
             && squash(&old.value) != squash(&by.value)
             && !says_again(&old.value, &by.value)
             && same_kind(self.schema, old, by)
             && !is_event(&old.predicate)
             && ![old, by]
                 .iter()
-                .any(|f| self.refers(f) || is_role(&f.predicate))
+                .any(|f| self.refers(f) || is_role(&f.predicate) || self.listed(f))
     }
 }
 
