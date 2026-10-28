@@ -3244,10 +3244,26 @@ impl Store {
         anyhow::bail!("merge of {branch:?} kept racing concurrent commits; giving up")
     }
 
-    async fn merge_once(&self, scope: &Scope, branch: &str, actor: &str) -> Result<String> {
+    /// What main and `branch` each changed since the branch's base, and where they disagree: the keys
+    /// (`<entity>.<predicate>`) both changed to different values. A merge is refused while any remain.
+    pub async fn branch_diff(&self, scope: &Scope, branch: &str) -> Result<BranchDiff> {
+        let d = self.since_base(scope, branch, false).await?;
+        Ok(BranchDiff {
+            main_changed: d.main_changes.len(),
+            branch_changed: d.branch_changes.len(),
+            conflicts: d.conflicts(),
+        })
+    }
+
+    /// The commits main and `branch` each made since the branch's base, and the (entity, predicate) values each
+    /// wrote in them. A merge reads both tables `fresh` (dropping their cached rows, shared by every reader);
+    /// a look at the difference reads what is cached.
+    async fn since_base(&self, scope: &Scope, branch: &str, fresh: bool) -> Result<SinceBase> {
         let ns = scope.namespace();
-        self.invalidate(SYSTEM_NS, LEDGER);
-        self.invalidate(&ns, FACTS);
+        if fresh {
+            self.invalidate(SYSTEM_NS, LEDGER);
+            self.invalidate(&ns, FACTS);
+        }
         let (ledger, facts) =
             tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, FACTS))?;
         let ledger = Ledger::from_batches(&ledger.rows, &ns);
@@ -3263,8 +3279,6 @@ impl Store {
                 .collect()
         };
         let (main_new, branch_new) = (since(MAIN), since(branch));
-
-        type Changes = HashMap<(String, String), BTreeSet<String>>;
         let (mut main_changes, mut branch_changes) = (Changes::new(), Changes::new());
         for b in facts.rows.iter() {
             let (commit, ent, pred, val) = (
@@ -3289,15 +3303,20 @@ impl Store {
                 }
             }
         }
-        let mut conflicts: Vec<String> = branch_changes
-            .iter()
-            .filter_map(|(k, theirs)| {
-                let ours = main_changes.get(k)?;
-                // Keys only: the values may come from episodes the merging actor cannot see.
-                (ours != theirs).then(|| format!("{}.{}", k.0, k.1))
-            })
-            .collect();
-        conflicts.sort();
+        Ok(SinceBase {
+            ledger,
+            main_new,
+            branch_new,
+            main_changes,
+            branch_changes,
+        })
+    }
+
+    async fn merge_once(&self, scope: &Scope, branch: &str, actor: &str) -> Result<String> {
+        let ns = scope.namespace();
+        let d = self.since_base(scope, branch, true).await?;
+        let conflicts = d.conflicts();
+        let (ledger, main_new, branch_new) = (d.ledger, d.main_new, d.branch_new);
         anyhow::ensure!(
             conflicts.is_empty(),
             "merge of {branch:?} has {} conflict(s): {}",
@@ -7565,6 +7584,44 @@ pub(crate) fn is_commit_conflict(e: &anyhow::Error) -> bool {
             ie.kind() == iceberg::ErrorKind::CatalogCommitConflicts || ie.retryable()
         })
     })
+}
+
+/// An (entity, predicate)'s values written since a branch's base, per key.
+type Changes = HashMap<(String, String), BTreeSet<String>>;
+
+/// What main and a branch each changed since the branch's base ([`Store::branch_diff`]).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct BranchDiff {
+    /// How many (entity, predicate) keys main wrote since the base.
+    pub main_changed: usize,
+    /// How many the branch wrote.
+    pub branch_changed: usize,
+    /// The keys both changed to different values (`<entity>.<predicate>`), sorted: keys only, since the values may
+    /// come from episodes the reader cannot see.
+    pub conflicts: Vec<String>,
+}
+
+struct SinceBase {
+    ledger: Ledger,
+    main_new: HashSet<String>,
+    branch_new: HashSet<String>,
+    main_changes: Changes,
+    branch_changes: Changes,
+}
+
+impl SinceBase {
+    fn conflicts(&self) -> Vec<String> {
+        let mut conflicts: Vec<String> = self
+            .branch_changes
+            .iter()
+            .filter_map(|(k, theirs)| {
+                let ours = self.main_changes.get(k)?;
+                (ours != theirs).then(|| format!("{}.{}", k.0, k.1))
+            })
+            .collect();
+        conflicts.sort();
+        conflicts
+    }
 }
 
 /// Marker error: a merge's heads moved before its commit landed.

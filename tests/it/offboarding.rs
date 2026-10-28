@@ -764,6 +764,27 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             &alice,
             json!({"op": "advice_trail", "org": "acme", "team": "a1"}),
         ),
+        // A branch's diff and its merge into main: the org's admins, a team's only for its readers.
+        (
+            &bob,
+            json!({"op": "branch_diff", "org": "acme", "branch": "trial"}),
+        ),
+        (
+            &bob,
+            json!({"op": "merge_branch", "org": "acme", "branch": "trial"}),
+        ),
+        (
+            &gary,
+            json!({"op": "merge_branch", "org": "acme", "branch": "trial"}),
+        ),
+        (
+            &alice,
+            json!({"op": "branch_diff", "org": "acme", "team": "a1", "branch": "trial"}),
+        ),
+        (
+            &alice,
+            json!({"op": "merge_branch", "org": "acme", "team": "a1", "branch": "trial"}),
+        ),
     ] {
         let (status, body) = admin_as(s, who, req.clone()).await;
         assert_eq!(status, 403, "{req}: {body}");

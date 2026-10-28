@@ -6849,6 +6849,61 @@ async fn directory_change(
         v["scope"] = json!(scope.to_string());
         return Ok(v);
     }
+    if req["op"] == "branch_diff" || req["op"] == "merge_branch" {
+        // A branch of the org's memory (or a team's) against main: what each changed since the branch was made and
+        // the keys both changed differently, and merging it into main once none are left. Its admins (and the
+        // operator), and a team's only for its readers.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't read or merge branches",
+                who.user()
+            ))
+            .into());
+        }
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read or merge org {org}'s branches (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Refused(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
+        };
+        let branch = req["branch"].as_str().unwrap_or_default();
+        if branch.is_empty() || branch == crate::MAIN {
+            return Err(Refused("branch must name a branch other than main".into()).into());
+        }
+        if req["op"] == "branch_diff" {
+            let d = store
+                .branch_diff(&scope, branch)
+                .await
+                .map_err(|e| Refused(format!("{e:#}")))?;
+            return Ok(
+                json!({"org": org, "scope": scope.to_string(), "branch": branch,
+                             "main_changed": d.main_changed, "branch_changed": d.branch_changed,
+                             "conflicts": d.conflicts}),
+            );
+        }
+        let commit = store
+            .merge(&scope, branch, who.user())
+            .await
+            .map_err(|e| Refused(format!("{e:#}")))?;
+        eprintln!(
+            "merge: {} merged {branch:?} into main of {scope}",
+            who.user()
+        );
+        return Ok(
+            json!({"org": org, "scope": scope.to_string(), "branch": branch, "merged": commit}),
+        );
+    }
     if req["op"] == "learn_advice" {
         // Learning reads every rewarded run in the scope, traces kept to their recorders included, so only the
         // org's admins (or the operator) start it. It runs on: the reply says it started.
