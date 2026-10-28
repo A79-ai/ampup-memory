@@ -6788,10 +6788,11 @@ async fn directory_change(
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
-    if req["op"] == "activity" || req["op"] == "conversation" {
-        // Each person's activity in the org's memory (or a team's), every word of it, and one entry's transcript
-        // (`conversation`, by `id`): its admins (and the operator), unless the org turned it off. Never a service
-        // key: what people asked is theirs and their admins' alone.
+    if req["op"] == "activity" || req["op"] == "conversation" || req["op"] == "user_facts" {
+        // Each person's activity in the org's memory (or a team's), every word of it, one entry's transcript
+        // (`conversation`, by `id`), and the facts from what one person wrote or said (`user_facts`, those the
+        // admin may read): its admins (and the operator), unless the org turned it off. Never a service key: what
+        // people asked is theirs and their admins' alone.
         if via.file_key.is_some() {
             return Err(Refused(format!(
                 "{} is a service key: it doesn't read people's activity",
@@ -6831,6 +6832,39 @@ async fn directory_change(
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());
             v
+        } else if req["op"] == "user_facts" {
+            let user = req["user"].as_str().map(str::trim).unwrap_or_default();
+            if user.is_empty() {
+                anyhow::bail!("user_facts needs the person's id (user)");
+            }
+            let limit = req["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+            // A query keeps the facts naming any of its words (of three letters or more), those naming the most
+            // first; without one, all of them, newest first.
+            let query = req["query"].as_str().unwrap_or_default().to_lowercase();
+            let words: Vec<&str> = query
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.chars().count() >= 3)
+                .collect();
+            let also = crate::activity::transcripts_of(&log, user);
+            let (facts, _) = store
+                .facts_from(&scope, who, user, &also, usize::MAX)
+                .await?;
+            let mut hits: Vec<(usize, &crate::Fact)> = facts
+                .iter()
+                .map(|f| {
+                    let text = format!("{} {} {}", f.entity, f.predicate, f.value).to_lowercase();
+                    (words.iter().filter(|w| text.contains(**w)).count(), f)
+                })
+                .filter(|(n, _)| words.is_empty() || *n > 0)
+                .collect();
+            hits.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            let hits: Vec<&crate::Fact> = hits.into_iter().map(|(_, f)| f).collect();
+            let shown: Vec<Value> = hits
+                .iter()
+                .take(limit)
+                .map(|f| crate::browse::fact_json(f))
+                .collect();
+            json!({"user": user, "facts": shown, "more": hits.len() > limit, "conversations": also.len()})
         } else {
             let (since, _) = audit_window(
                 &json!({"since_secs": req["since_secs"].as_i64().unwrap_or(30 * 86_400)}),

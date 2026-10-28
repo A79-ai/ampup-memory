@@ -763,6 +763,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, body) = admin_as(s, &alice, conversation.clone()).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("xqcarolasked"), "{body}");
+    // And the facts from what she wrote (Studio's "by person" filter): those citing her note, no one else's.
+    let user_facts = json!({"op": "user_facts", "org": "acme", "user": "Carol@acme.com"});
+    let (status, body) = admin_as(s, &alice, user_facts.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("xqmixedfact"), "{body}");
+    assert!(
+        !body.contains("xqbobfact") && !body.contains("xqorgalpha"),
+        "{body}"
+    );
     for (who, req) in [
         (&bob, activity.clone()),
         (&bob, conversation.clone()),
@@ -774,6 +783,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         ),
         (&gary, activity.clone()),
         (&ALICE_FILE_KEY.to_string(), activity.clone()),
+        (&bob, user_facts.clone()),
+        (&gary, user_facts.clone()),
+        (&ALICE_FILE_KEY.to_string(), user_facts.clone()),
+        (
+            &alice,
+            json!({"op": "user_facts", "org": "acme", "team": "a1", "user": "carol@acme.com"}),
+        ),
         (&bob, json!({"op": "advice_trail", "org": "acme"})),
         (&gary, json!({"op": "advice_trail", "org": "acme"})),
         // A team is isolated from the rest of its org, its admins included: Alice isn't in a1.
@@ -809,7 +825,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     ] {
         let (status, body) = admin_as(s, who, req.clone()).await;
         assert_eq!(status, 403, "{req}: {body}");
-        assert!(!body.contains("xqcarolasked"), "{body}");
+        assert!(
+            !body.contains("xqcarolasked") && !body.contains("xqmixedfact"),
+            "{body}"
+        );
     }
     // The setting is the org's: a team's is refused, never taken and ignored.
     let (status, body) = admin_as(
@@ -825,11 +844,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for req in [
         activity.clone(),
         conversation.clone(),
+        user_facts.clone(),
         json!({"op": "advice_trail", "org": "acme"}),
     ] {
         let (status, body) = admin_as(s, &alice, req.clone()).await;
         assert_eq!(status, 403, "{req}: {body}");
-        assert!(!body.contains("xqcarolasked"), "{body}");
+        assert!(
+            !body.contains("xqcarolasked") && !body.contains("xqmixedfact"),
+            "{body}"
+        );
     }
     let on = json!({"op": "set_settings", "org": "acme", "settings": {"activity": true}});
     let (status, body) = admin_as(s, &alice, on).await;
@@ -862,6 +885,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !body.contains("xqcarolasked") && !body.to_lowercase().contains("carol@acme.com"),
         "{body}"
     );
+    let (status, body) = admin_as(s, &alice, user_facts.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("xqmixedfact"), "{body}");
     // Gone from every read path, for everyone; the rest of acme's memory stays.
     until(s, "?org=acme", &bob, &acme_ids, "acme after forget", |r| {
         r.as_ref().is_some_and(|r| {

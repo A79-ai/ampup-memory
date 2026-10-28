@@ -5186,6 +5186,65 @@ impl Store {
             .collect())
     }
 
+    /// The facts on main `who` may read that cite an episode from `user`: one they wrote (a remembered note, their
+    /// own learned advice: what forgetting them erases) or one of `also` (their conversations' transcripts),
+    /// newest first, at most `limit`, and whether there were more. Studio's "by person" filter (`/admin {op:
+    /// "user_facts"}`): one pass over the episodes and the facts as cached, only when asked, so nothing is kept
+    /// per episode for it.
+    pub async fn facts_from(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        user: &str,
+        also: &HashSet<String>,
+        limit: usize,
+    ) -> Result<(Vec<Fact>, bool)> {
+        let ns = scope.namespace();
+        let (vis, episodes, facts) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.rows(&ns, EPISODES),
+            self.rows(&ns, FACTS)
+        )?;
+        let prefix = format!("{REMEMBER_SOURCE}:{}:", people::directory::user_id(user));
+        let mine = format!(
+            "{PERSONAL_ADVICE_SOURCE}{}",
+            auth::acl::norm_id(user.trim())
+        );
+        let mut from: HashSet<String> = also.clone();
+        for b in episodes.rows.iter() {
+            let (commit, id, source) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+            );
+            for i in 0..b.num_rows() {
+                if vis.committed.contains(&commit[i])
+                    && (source[i].to_lowercase().starts_with(&prefix) || source[i] == mine)
+                {
+                    from.insert(id[i].clone());
+                }
+            }
+        }
+        let mut out: Vec<Fact> = facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .filter(|(c, f)| {
+                f.source_episodes.iter().any(|e| from.contains(e)) && vis.allows(c, f, who, None)
+            })
+            .map(|(_, f)| vis.annotate(f, who))
+            .collect();
+        out.sort_by(|a, b| {
+            b.valid_from
+                .cmp(&a.valid_from)
+                .then(a.fact_id.cmp(&b.fact_id))
+        });
+        out.dedup_by(|a, b| a.fact_id == b.fact_id);
+        let more = out.len() > limit;
+        out.truncate(limit);
+        Ok((out, more))
+    }
+
     /// Who wrote each committed fact of `scope` on main: the actor of the commit that added it (`extract:<model>`
     /// for the engine's extraction, the caller for `/facts`, an import's name for an import).
     pub async fn fact_authors(&self, scope: &Scope) -> Result<HashMap<String, String>> {

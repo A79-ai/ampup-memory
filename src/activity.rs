@@ -128,6 +128,16 @@ fn transcript_of(l: &Logged) -> Option<&str> {
         .filter(|e| e.len() == 64 && e.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+/// The transcripts of `user`'s sessions and runs in `log`: the episodes holding what they said.
+pub fn transcripts_of(log: &[Logged], user: &str) -> std::collections::HashSet<String> {
+    let user = crate::people::directory::user_id(user);
+    log.iter()
+        .filter(|l| kind_of(l) != "answer" && crate::people::directory::user_id(&l.asker) == user)
+        .filter_map(transcript_of)
+        .map(str::to_string)
+        .collect()
+}
+
 /// Entry `id` of `log` with its transcript (its end, past [`TRANSCRIPT_MAX`] characters), for an org's admin
 /// (`/admin {op: "conversation"}`): read whatever its ACL, since the admins read their people's activity.
 /// None: no such entry.
