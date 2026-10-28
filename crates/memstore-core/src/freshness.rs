@@ -5,16 +5,19 @@
 //!
 //! Given an entity's current facts and the time a read is as of, [`marks`] says which of them are:
 //!
-//! - **stale**: not stated again within the predicate's `freshness_days` ("as of <date>, not confirmed since"); a
-//!   status with `pending` values ages only while pending;
+//! - **later**: restated afterwards with other figures: a newer current fact of the same entity says the same thing
+//!   in the same words with different numbers ("later on <date>: <its value>"). It says what replaced a value and
+//!   when, which neither the dates beside each value nor a `stale` mark do. A word match, not an understanding;
+//! - **stale** (only where [`KINDS_ENV`] names it): not stated again within the predicate's `freshness_days` ("as
+//!   of <date>, not confirmed since"); a status with `pending` values ages only while pending;
 //! - **overdue**: a plan date that has passed while nothing says its entity is settled (no status, or a status
-//!   still at a `pending` value), and that pending status ("overdue since <date> (due)"). A settled status (`done`,
-//!   `won`) marks nothing.
+//!   still at a `pending` value), and that pending status. The note says what is known, not what to conclude:
+//!   "passed; nothing since says it happened or was dropped". A settled status (`done`, `won`) marks nothing.
 //!
-//! Nothing is written, no model is asked and no job runs: the marks come from the facts' own times on every read,
-//! so a value stated again is fresh again at once, and history (`as_of`, `changes`) reads as it did. Nothing is
-//! dropped and nothing ranks differently either: a mark is a note on what is served. Reads mark facts only where
-//! the scope asks ([`on`]), so the two can be compared.
+//! A fact both later and stale is later. Nothing is written, no model is asked and no job runs: the marks come from
+//! the facts' own times and words on every read, so a value stated again is fresh again at once, and history
+//! (`as_of`, `changes`) reads as it did. Nothing is dropped and nothing ranks differently either: a mark is a note on
+//! what is served. Reads mark facts only where the scope asks ([`on`]), so the two can be compared.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -28,9 +31,23 @@ const DAY_US: i64 = 86_400_000_000;
 /// The environment variable that turns marks on for every scope that doesn't set `freshness` itself.
 pub const ENV: &str = "MEMSTORE_FRESHNESS";
 
+/// Which kinds of mark reads give where marks are on (`MEMSTORE_FRESHNESS_MARKS=later,overdue,stale`): `later` and
+/// `overdue` unless it says. `stale` is asked for by name: on LongMemEval (cbb results/longmemeval/
+/// 2026-10-28-freshness-v2) it marked most facts a reader sees, said nothing their dates don't, and cost answers.
+pub const KINDS_ENV: &str = "MEMSTORE_FRESHNESS_MARKS";
+
+/// How much of a newer value a `later` mark quotes.
+const LATER_CHARS: usize = 160;
+
 /// What a read says about a current fact instead of serving it as plainly current.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mark {
+    /// Restated at `since` by `fact` with other figures: `value` is what it says now.
+    Later {
+        since: i64,
+        fact: String,
+        value: String,
+    },
     /// Last stated at `since`, longer ago than its predicate's `freshness_days`.
     Stale { since: i64 },
     /// Its entity's plan `plan` (a predicate such as `due`) passed at `since` while nothing says the entity is
@@ -41,25 +58,43 @@ pub enum Mark {
 impl Mark {
     pub fn kind(&self) -> &'static str {
         match self {
+            Mark::Later { .. } => "later",
             Mark::Stale { .. } => "stale",
             Mark::Overdue { .. } => "overdue",
         }
     }
 
-    /// What a reader is told after a value of `predicate`: `stale: as of 2026-04-02, not confirmed since`,
-    /// `overdue` (the plan itself), `overdue since 2026-04-15 (due)` (its status).
+    /// What a reader is told after a value of `predicate`: `later on 2026-05-30: "two free nights"`,
+    /// `stale: as of 2026-04-02, not confirmed since`, `passed; nothing since says it happened or was dropped` (the
+    /// plan itself), `its due date, 2026-04-15, passed; nothing since says it happened or was dropped` (its status).
     pub fn note(&self, predicate: &str) -> String {
+        const UNSETTLED: &str = "nothing since says it happened or was dropped";
         match self {
+            Mark::Later { since, value, .. } => {
+                let mut v: String = value.chars().take(LATER_CHARS).collect();
+                if v.len() < value.len() {
+                    v.push('…');
+                }
+                format!("later on {}: \"{v}\"", day(*since))
+            }
             Mark::Stale { since } => format!("stale: as of {}, not confirmed since", day(*since)),
-            Mark::Overdue { plan, .. } if plan == predicate => "overdue".into(),
-            Mark::Overdue { since, plan } => format!("overdue since {} ({plan})", day(*since)),
+            Mark::Overdue { plan, .. } if plan == predicate => format!("passed; {UNSETTLED}"),
+            Mark::Overdue { since, plan } => {
+                format!("its {plan} date, {}, passed; {UNSETTLED}", day(*since))
+            }
         }
     }
 
-    /// `{"mark", "since", "plan"?, "note"}`, as JSON answers carry it (`freshness`) on a value of `predicate`.
+    /// `{"mark", "since", "plan"?, "fact_id"?, "value"?, "note"}`, as JSON answers carry it (`freshness`) on a
+    /// value of `predicate`. A `later` mark names the newer fact and its value.
     pub fn to_json(&self, predicate: &str) -> Value {
         let mut v = json!({"mark": self.kind(), "note": self.note(predicate)});
         match self {
+            Mark::Later { since, fact, value } => {
+                v["since"] = json!(day(*since));
+                v["fact_id"] = json!(fact);
+                v["value"] = json!(value);
+            }
             Mark::Stale { since } => v["since"] = json!(day(*since)),
             Mark::Overdue { since, plan } => {
                 v["since"] = json!(day(*since));
@@ -67,6 +102,18 @@ impl Mark {
             }
         }
         v
+    }
+}
+
+/// The kinds of mark reads give ([`KINDS_ENV`]): `later` and `overdue`, unless the environment names others.
+fn kinds() -> BTreeSet<String> {
+    match std::env::var(KINDS_ENV) {
+        Ok(v) if !v.trim().is_empty() => v
+            .split(',')
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect(),
+        _ => ["later", "overdue"].into_iter().map(String::from).collect(),
     }
 }
 
@@ -226,9 +273,173 @@ fn squash(v: &str) -> String {
         .collect()
 }
 
-/// The marks on `facts` (current facts, each entity's plans and statuses among them) as of `at`, by fact id.
-/// A fact both stale and overdue is overdue.
+/// The marks on `facts` (current facts, each entity's plans and statuses among them) as of `at`, by fact id, of
+/// the kinds reads give ([`KINDS_ENV`]). A fact later and stale is later; stale and overdue, overdue.
 pub fn marks(schemas: &[&Schema], facts: &[&Fact], at: i64) -> HashMap<String, Mark> {
+    let kinds = kinds();
+    let mut out = passed_and_stale(schemas, facts, at);
+    out.retain(|_, m| kinds.contains(m.kind()));
+    if kinds.contains("later") {
+        out.extend(later(schemas, facts, at));
+    }
+    out
+}
+
+/// Words that say nothing of what a statement is about.
+const STOP: &str = "a about again all already also an and any are as at be been being but by can could current \
+    currently did do does each few for from had has have he her him his how i in into is it its just less many \
+    may me might mine more most much must my new no not now of on only or our over recent recently s she should \
+    so some still such than that the their them then there these they this those to under user users very was \
+    we were what when where which who whom whose why will with would yes you your";
+
+/// Number words, counted as figures.
+const NUMBERS: &str = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen \
+    fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty hundred thousand single double first \
+    second third fourth fifth sixth seventh eighth ninth tenth half";
+
+/// Whether `w` is one of `list`'s words.
+fn listed(list: &str, w: &str) -> bool {
+    list.split_ascii_whitespace().any(|x| x == w)
+}
+
+/// Month names, as dates write them.
+const MONTHS: &str = "jan january feb february mar march apr april may jun june jul july aug august sep sept \
+    september oct october nov november dec december";
+
+/// A value as a statement: the words it is about (stop words out, a plural `s` off) and its figures (numbers and
+/// number words, a time's parts each on its own). A date in it is neither: it says when, not what changed
+/// ("2024-12-04: all eleven cases" and "2024-12-31: all eleven cases" say the same thing of two days).
+fn statement(v: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    // Each token with the character just before it, so `2024-12-04` and `Jun 12, 2026` read as dates.
+    let mut toks: Vec<(String, char)> = vec![];
+    let (mut cur, mut sep) = (String::new(), ' ');
+    for c in v.chars().chain([' ']) {
+        if c.is_alphanumeric() {
+            cur.extend(c.to_lowercase());
+        } else {
+            if !cur.is_empty() {
+                toks.push((std::mem::take(&mut cur), sep));
+            }
+            sep = c;
+        }
+    }
+    let year = |t: &str| t.len() == 4 && t.parse::<u32>().is_ok_and(|y| (1900..2100).contains(&y));
+    let day = |t: &str| {
+        let d = t.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        (t == d || ["st", "nd", "rd", "th"].contains(&&t[d.len()..]))
+            && d.parse::<u32>().is_ok_and(|n| (1..=31).contains(&n))
+    };
+    let num = |t: &str| t.chars().all(|c| c.is_ascii_digit());
+    let joined = |c: char| c == '-' || c == '/';
+    let mut date: Vec<bool> = toks
+        .iter()
+        .map(|(t, _)| year(t) || listed(MONTHS, t))
+        .collect();
+    for i in 0..toks.len() {
+        let (t, s) = (&toks[i].0, toks[i].1);
+        let after_month = i > 0 && listed(MONTHS, &toks[i - 1].0) && !listed(MONTHS, t);
+        let before_month = toks.get(i + 1).is_some_and(|(n, _)| listed(MONTHS, n));
+        if (day(t) && (after_month || before_month))
+            || (num(t) && joined(s) && i > 0 && date[i - 1])
+        {
+            date[i] = true;
+        }
+    }
+    // A date's leading parts (`12/04/2024`, `04-12`), from its end.
+    for i in (0..toks.len().saturating_sub(1)).rev() {
+        if num(&toks[i].0) && joined(toks[i + 1].1) && date[i + 1] {
+            date[i] = true;
+        }
+    }
+    let (mut words, mut figures) = (BTreeSet::new(), BTreeSet::new());
+    for ((w, _), d) in toks.into_iter().zip(date) {
+        if d {
+            continue;
+        }
+        if w.starts_with(|c: char| c.is_ascii_digit()) || listed(NUMBERS, &w) {
+            figures.insert(w);
+        } else if !listed(STOP, &w) {
+            let w = match w.strip_suffix('s') {
+                Some(s) if w.chars().count() > 3 && !s.ends_with('s') => s.to_string(),
+                _ => w,
+            };
+            if w.chars().count() > 1 {
+                words.insert(w);
+            }
+        }
+    }
+    (words, figures)
+}
+
+/// How closely a restatement must match its older statement: the words they must have in common, at least, and
+/// as a share of all their words (Jaccard).
+const SHARED_WORDS: usize = 2;
+const CLOSE: f64 = 0.4;
+
+/// `later` marks: each current fact of a predicate with `freshness_days` (not a plan, not a pending status) that a
+/// newer current fact of the same entity restates with other figures. A restatement is said after it (a later
+/// `valid_from`), of a predicate with `freshness_days` too, in the same words (at least [`SHARED_WORDS`] in common,
+/// and [`CLOSE`] of all of them), with figures that differ both ways: each has a number the other lacks ("a single
+/// free night", then "two free nights"; "used it for 6 months", then "for 9 months"). The newest restatement is the
+/// one named. Only the same entity's: another entity's look-alike is most often another thing's figure (a second
+/// plan's deductible, another rollout's error rate).
+fn later(schemas: &[&Schema], facts: &[&Fact], at: i64) -> HashMap<String, Mark> {
+    struct Said<'a> {
+        f: &'a Fact,
+        words: BTreeSet<String>,
+        figures: BTreeSet<String>,
+    }
+    let said: Vec<Said> = facts
+        .iter()
+        .filter(|f| f.valid_to.is_none_or(|t| t > at) && f.valid_from <= at)
+        .filter_map(|f| {
+            let r = rule(schemas, type_of(schemas, f), &f.predicate)?;
+            (r.days.is_some() && !r.plan && r.pending.is_empty()).then_some(f)
+        })
+        .map(|f| {
+            let (words, figures) = statement(&f.value);
+            Said { f, words, figures }
+        })
+        .filter(|s| !s.figures.is_empty() && s.words.len() >= SHARED_WORDS)
+        .collect();
+    let mut out: HashMap<String, Mark> = HashMap::new();
+    for old in &said {
+        let mut newest: Option<&Said> = None;
+        for new in &said {
+            if new.f.entity != old.f.entity
+                || new.f.valid_from <= old.f.valid_from
+                || old.figures.is_subset(&new.figures)
+                || new.figures.is_subset(&old.figures)
+            {
+                continue;
+            }
+            let shared = old.words.intersection(&new.words).count();
+            let all = old.words.union(&new.words).count();
+            if shared < SHARED_WORDS || (shared as f64) < CLOSE * all as f64 {
+                continue;
+            }
+            if newest
+                .is_none_or(|n| (n.f.valid_from, &n.f.fact_id) < (new.f.valid_from, &new.f.fact_id))
+            {
+                newest = Some(new);
+            }
+        }
+        if let Some(n) = newest {
+            out.insert(
+                old.f.fact_id.clone(),
+                Mark::Later {
+                    since: n.f.valid_from,
+                    fact: n.f.fact_id.clone(),
+                    value: n.f.value.clone(),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Plans passed and values gone stale (`marks` before restatements): a fact both is overdue.
+fn passed_and_stale(schemas: &[&Schema], facts: &[&Fact], at: i64) -> HashMap<String, Mark> {
     let mut out = HashMap::new();
     let ruled: Vec<(&Fact, Rule)> = facts
         .iter()
