@@ -159,17 +159,6 @@ pub fn check(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `sql` reads `facts`: when it doesn't, every visible version needn't be read to answer it, only what
-/// holds now. One that doesn't parse: yes (running it says why it fails).
-pub fn reads_facts(sql: &str) -> bool {
-    let state = SessionContext::new().state();
-    let dialect = state.config_options().sql_parser.dialect;
-    state
-        .sql_to_statement(sql, &dialect)
-        .and_then(|st| state.resolve_table_references(&st))
-        .map_or(true, |refs| refs.iter().any(|r| r.table() == TABLES[0]))
-}
-
 /// Run `sql` over `facts` (every visible version) and `current`; each row as a JSON object, in the query's
 /// column order, with the column names.
 pub async fn run(

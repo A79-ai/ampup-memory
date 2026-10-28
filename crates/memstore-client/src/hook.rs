@@ -1020,14 +1020,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
 /// with `evidence` each number's cited facts, `limit` a row). Signed in as the hooks are (`MEMSTORE_URL`,
 /// `MEMSTORE_TOKEN` and `MEMSTORE_ORG` for a service; else the CLI's sign-in), so a service such as AmpUp's
 /// API can run it with its org's key. `filters` (where clauses, JSON) narrow what it counts. Fails when the
-/// memory has no metric of that name. The server keeps an answer until `refresh` asks for it anew (or memory
-/// loses something it read).
+/// memory has no metric of that name.
 pub async fn metric(
     name: &str,
     evidence: bool,
     limit: Option<u64>,
     filters: Option<&str>,
-    refresh: bool,
 ) -> Result<()> {
     let client = Client::from_env(Duration::from_secs(120));
     let mut q = json!({"find": "metrics", "names": [name]});
@@ -1039,9 +1037,6 @@ pub async fn metric(
     }
     if let Some(l) = limit {
         q["limit"] = json!(l);
-    }
-    if refresh {
-        q["refresh"] = json!(true);
     }
     let answer = client
         .send("/query", &json!({"calls": [[q]]}))

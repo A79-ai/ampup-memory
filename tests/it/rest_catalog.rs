@@ -418,12 +418,6 @@ async fn reads(s: &str, sel: &str, bearer: &str, ids: &[&str]) -> Option<String>
             "/query",
             json!({"data": [[0, {"find": "passages", "text": "note owner", "limit": 100}]]}),
         ),
-        // The named metrics' answers, kept between reads (and past new writes) in each process, and the
-        // facts they cite: a forget through one process must reach the other's kept answers too.
-        (
-            "/query",
-            json!({"data": [[0, {"find": "metrics", "include": ["evidence"], "limit": 500}]]}),
-        ),
     ];
     for id in ids {
         paths.push(("/episode", json!({"data": [[0, id]]})));
@@ -572,14 +566,6 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
     let acme_scope = Scope::org(&acme).unwrap();
     let a1 = Scope::team(&acme, "a1").unwrap();
     let globex_scope = Scope::org(&globex).unwrap();
-    // A SQL metric over the deals' owners on each: its answer is kept by each server process.
-    for s in [&acme_scope, &a1, &globex_scope] {
-        store.ensure_scope(s).await.unwrap();
-        store
-            .set_schema(s, "main", "test", &crate::isolation::owners_schema(), false)
-            .await
-            .unwrap();
-    }
     let org_note = seed(&store, &acme_scope, &tag("orgalpha")).await;
     let team_note = seed(&store, &a1, &tag("teamalpha")).await;
     let g_note = seed(&store, &globex_scope, &tag("orgbeta")).await;
