@@ -3351,6 +3351,38 @@ struct ScopeWalk {
     round: usize,
 }
 
+/// This server's search index updates, one at a time: two updating a scope's index at once undo each other's
+/// work. Held by the refresh's round over the scopes, or by the maintenance window's update of a scope it rewrote.
+static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A turn at [`INDEXING`], given back when dropped (an abort at shutdown included).
+struct Indexing;
+
+impl Indexing {
+    fn claim() -> Option<Indexing> {
+        (!INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel)).then_some(Indexing)
+    }
+
+    /// Wait for a turn until `deadline`; None if it didn't come.
+    async fn wait(deadline: chrono::DateTime<chrono::Utc>) -> Option<Indexing> {
+        loop {
+            if let Some(turn) = Indexing::claim() {
+                return Some(turn);
+            }
+            if chrono::Utc::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+impl Drop for Indexing {
+    fn drop(&mut self) {
+        INDEXING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl ScopeWalk {
     async fn next(&mut self, state: &State, store: &Store) -> Vec<Scope> {
         let mut scopes = std::collections::BTreeSet::from([state.scope.clone()]);
@@ -3727,14 +3759,15 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
     *state.store.write().unwrap() = store.clone();
     let rewarm = store.clone();
     tokio::spawn(async move { rewarm.rewarm().await });
-    static INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // A worker's walk over the directory, kept across rounds (it remembers the scopes whose tables it has
     // completed).
     static WALK: std::sync::LazyLock<tokio::sync::Mutex<ScopeWalk>> =
         std::sync::LazyLock::new(Default::default);
     // Only the server that holds the writer lease updates the index: two updating it at once undo each
     // other's work (`writer`). The others read what it writes.
-    if state.writer.holds() && !INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+    if state.writer.holds()
+        && let Some(turn) = Indexing::claim()
+    {
         let mut scopes = vec![state.scope.clone()];
         scopes.extend(state.served.lock().unwrap().iter().cloned());
         scopes.dedup();
@@ -3772,7 +3805,7 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
             if all {
                 *index_ok.lock().unwrap() = Some(started);
             }
-            INDEXING.store(false, std::sync::atomic::Ordering::Release);
+            drop(turn);
         });
     }
     Ok(())

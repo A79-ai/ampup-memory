@@ -31,8 +31,9 @@ use serde_json::{Value, json};
 
 use crate::people::directory::{Actor, Directory, Event, Forgotten, Refused, user_id};
 use crate::{
-    AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, EPISODES, FACTS, FEEDBACK, KEY_USAGE, LEDGER,
-    Ledger, MAIN, QA_LOG, QUOTES, RETENTION, RETRACTIONS, SYSTEM_NS, Scope, Store, body_path,
+    AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, DIRECTORY, DIRECTORY_SNAPSHOT, EPISODES,
+    EXTRACTIONS, FACTS, FEEDBACK, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG, QUOTES,
+    RETENTION, RETRACTIONS, SCHEMAS, SYSTEM_NS, Scope, Store, USAGE_HOURS, body_path,
     optional_strings, read_files, read_planned, strings, timestamps,
 };
 
@@ -60,6 +61,36 @@ pub const COMPACTED_AT_PROP: &str = "memstore.compacted-at";
 /// A scope's episodes table carries this property: when `serve`'s nightly maintenance window last finished with
 /// the scope (ms since the epoch), so the next night takes the scopes least recently maintained first.
 pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
+/// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
+/// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
+/// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
+pub const SCOPE_TABLES: [&str; 13] = [
+    FACTS,
+    QUOTES,
+    CLOSURES,
+    AGGREGATES,
+    AGG_REQUESTS,
+    QA_LOG,
+    FEEDBACK,
+    EXTRACTIONS,
+    SCHEMAS,
+    RETENTION,
+    RETRACTIONS,
+    crate::workspace::SNAPSHOTS,
+    EPISODES,
+];
+/// The system ledger's table name, in `memory_system`.
+pub const LEDGER_TABLE: &str = LEDGER;
+/// Every table of the system namespace (`memory_system`), the ledger first.
+pub const SYSTEM_TABLES: [&str; 7] = [
+    LEDGER,
+    DIRECTORY,
+    DIRECTORY_SNAPSHOT,
+    INSTALLATIONS,
+    KEY_USAGE,
+    crate::audit::AUDIT,
+    USAGE_HOURS,
+];
 /// How often a pass is started again from a fresh read after another rewrite of the table landed first (a forget
 /// racing a compaction): each try either lands or gives up with nothing of it committed.
 const MEANWHILE_TRIES: u32 = 5;
@@ -540,20 +571,92 @@ impl Store {
         self.table_status(&scope.namespace(), AGGREGATES).await
     }
 
-    /// [`Store::sweep_ledger`] for a scope's summaries. Returns how many files were deleted; 0 if the scope has
-    /// none.
-    pub async fn sweep_aggregates(&self, scope: &Scope) -> Result<usize> {
-        let ns = scope.namespace();
+    /// A table of `scope` (a system table for None) compacted ([`Store::compact_table`]), every row kept but a
+    /// scope's summaries' older runs no reader is served ([`Store::compact_aggregates`]). None if there is no
+    /// such table.
+    pub async fn compact_in(
+        &self,
+        scope: Option<&Scope>,
+        name: &str,
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
+        match scope {
+            None => self.compact_table(SYSTEM_NS, name, progress).await,
+            Some(s) if name == AGGREGATES => self.compact_aggregates(s, progress).await,
+            Some(s) => self.compact_table(&s.namespace(), name, progress).await,
+        }
+    }
+
+    /// [`Store::sweep_ledger`] for any table of `scope` (a system table for None). Returns how many files were
+    /// deleted; 0 if there is no such table.
+    pub async fn sweep_table(&self, scope: Option<&Scope>, name: &str) -> Result<usize> {
+        let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
         let nsi = NamespaceIdent::new(ns.clone());
-        let ident = TableIdent::new(nsi.clone(), AGGREGATES.into());
+        let ident = TableIdent::new(nsi.clone(), name.into());
         if !self.catalog().namespace_exists(&nsi).await?
             || !self.catalog().table_exists(&ident).await?
         {
             return Ok(0);
         }
         let n = self.sweep_rewrite(&ident).await?;
-        self.forget_cached(&ns, AGGREGATES);
+        self.forget_cached(&ns, name);
         Ok(n)
+    }
+
+    /// A table of `scope`'s (a system table for None) files as its current snapshot lists them
+    /// ([`Store::table_status`]). None if there is no such table.
+    pub async fn status_in(
+        &self,
+        scope: Option<&Scope>,
+        name: &str,
+    ) -> Result<Option<LedgerStatus>> {
+        let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
+        self.table_status(&ns, name).await
+    }
+
+    /// The tables of `scope` (the system's for None) by name, in one listing; none if its namespace doesn't exist.
+    /// With it, [`Store::status_listed`] and [`Store::trim_listed`] don't ask the catalog whether each exists.
+    pub async fn tables_in(&self, scope: Option<&Scope>) -> Result<HashSet<String>> {
+        let nsi = NamespaceIdent::new(scope.map_or(SYSTEM_NS.to_string(), Scope::namespace));
+        if !self.catalog().namespace_exists(&nsi).await? {
+            return Ok(HashSet::new());
+        }
+        Ok(self
+            .catalog()
+            .list_tables(&nsi)
+            .await?
+            .into_iter()
+            .map(|t| t.name().to_string())
+            .collect())
+    }
+
+    /// [`Store::status_in`] of a table [`Store::tables_in`] listed: one load of its metadata and a read of its
+    /// manifest list, nothing asked of the catalog besides.
+    pub async fn status_listed(&self, scope: Option<&Scope>, name: &str) -> Result<LedgerStatus> {
+        let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
+        let ident = TableIdent::new(NamespaceIdent::new(ns), name.into());
+        self.loaded_status(&ident).await
+    }
+
+    /// Expire the history of the tables of `scope` (the system's for None) `names` lists, as [`Store::maintain`]
+    /// does, past the newest `keep` snapshots, for tables [`Store::tables_in`] listed: one load of each. Returns
+    /// (table, snapshots before, after) per table.
+    pub async fn trim_listed(
+        &self,
+        scope: Option<&Scope>,
+        names: &[&str],
+        keep: usize,
+    ) -> Result<Vec<(String, usize, usize)>> {
+        let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
+        let mut out = vec![];
+        for name in names {
+            let ident = TableIdent::new(NamespaceIdent::new(ns.clone()), (*name).into());
+            let table = self.load_fresh(&ident).await?;
+            let (before, after) = crate::trim_to(&*self.catalog(), &table, keep).await?;
+            self.invalidate(&ns, name);
+            out.push((format!("{ns}.{name}"), before, after));
+        }
+        Ok(out)
     }
 
     /// `ns.name`'s files as its current snapshot lists them, from its metadata and manifest list alone (no data
@@ -567,7 +670,12 @@ impl Store {
         {
             return Ok(None);
         }
-        let table = self.load_fresh(&ident).await?;
+        self.loaded_status(&ident).await.map(Some)
+    }
+
+    /// [`Store::table_status`] of a table known to exist.
+    async fn loaded_status(&self, ident: &TableIdent) -> Result<LedgerStatus> {
+        let table = self.load_fresh(ident).await?;
         let meta = table.metadata();
         let props = meta.properties();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -604,7 +712,7 @@ impl Store {
             ..Default::default()
         };
         let Some(current) = meta.current_snapshot() else {
-            return Ok(Some(status));
+            return Ok(status);
         };
         let list = crate::manifest_list(&table, current)
             .await?
@@ -623,7 +731,7 @@ impl Store {
             .get("total-files-size")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        Ok(Some(status))
+        Ok(status)
     }
 
     /// Finish a rewrite of the system ledger that stopped after its commit (expire what it replaced, delete the
@@ -1388,13 +1496,6 @@ impl Store {
             }
         }
         Ok(n)
-    }
-
-    /// [`Store::sweep_rewrites`] for a scope's tables: what a rewrite that stopped after its commit left (the
-    /// replaced snapshots and the files only they referenced) and the files of passes that never landed and are an
-    /// hour old. Returns how many files were deleted.
-    pub async fn sweep_scope_rewrites(&self, scope: &Scope) -> Result<usize> {
-        self.sweep_rewrites(&scope.namespace()).await
     }
 
     /// When the nightly maintenance window last finished with `scope` (ms since the epoch), as the scope's

@@ -36,7 +36,7 @@ use crate::{DEFAULT_ORG, EPISODES, FACTS, MAIN, Scope, Session, Store};
 
 /// The table in a workspace's own scope that holds its snapshots. Not `snapshots`: a REST catalog (Polaris)
 /// reads `<namespace>.snapshots` as the snapshots metadata table of a table named like the namespace.
-const SNAPSHOTS: &str = "workspace_snapshots";
+pub(crate) const SNAPSHOTS: &str = "workspace_snapshots";
 
 /// What makes an org a workspace, as its directory entry keeps it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -3766,7 +3766,7 @@ impl Store {
 
     /// [`Store::maintain_over`] of the system tables alone (the ledger, the directory and its snapshots,
     /// installations, key usage, the audit log): they are the catalog's, not a scope's.
-    pub async fn maintain_system(
+    async fn maintain_system(
         &self,
         keep: usize,
         over: usize,
@@ -3796,18 +3796,11 @@ impl Store {
             }
             let table = self.table(tns, name).await?;
             let n = table.metadata().snapshots().count();
-            let history = History {
-                keep,
-                ..History::from_env()
-            };
             let (before, after) = if n > over.max(keep) {
                 let fresh = self.catalog().load_table(&ident).await?;
-                expire_history(&*self.catalog(), &fresh, history).await?
+                trim_to(&*self.catalog(), &fresh, keep).await?
             } else {
-                // Trimmed already, but a local table may still hold what was there from before.
-                delete_retired().await;
-                sweep_local(&*self.catalog(), &table, history).await;
-                (n, n)
+                trim_to(&*self.catalog(), &table, n.max(keep)).await?
             };
             self.invalidate(tns, name);
             out.push((format!("{tns}.{name}"), before, after));
@@ -7074,6 +7067,27 @@ async fn forget_metadata(before: &Table, after: &Table) {
         // Gone already (another writer's commit dropped it first) is fine.
         let _ = after.file_io().delete(path).await;
     }
+}
+
+/// Expire the snapshots of `table` past the newest `keep` ([`expire_history`]) when it holds more; otherwise only
+/// delete what earlier expiries left due (and, on a local table, what was there from before). Returns the snapshots
+/// before and after.
+pub(crate) async fn trim_to(
+    catalog: &dyn Catalog,
+    table: &Table,
+    keep: usize,
+) -> Result<(usize, usize)> {
+    let history = History {
+        keep,
+        ..History::from_env()
+    };
+    let n = table.metadata().snapshots().count();
+    if n > keep {
+        return expire_history(catalog, table, history).await;
+    }
+    delete_retired().await;
+    sweep_local(catalog, table, history).await;
+    Ok((n, n))
 }
 
 /// Expire the snapshots of `table` past what `history` keeps, then delete their manifest lists and the

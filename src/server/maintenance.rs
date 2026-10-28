@@ -1,6 +1,6 @@
 //! The nightly maintenance window: the only time `serve` rewrites storage.
 //!
-//! A rewrite (a compaction of the ledger or of a scope's summaries) reads a whole table and writes it again. Run on
+//! A rewrite (a compaction of a table, `compaction`) reads a whole table and writes it again. Run on
 //! a timer at any hour, they landed in the working day (ampup's summaries: 428 MB rewritten at 13:45 Pacific), and
 //! right after a start every scope's ran at once, and object storage answered the burst with 429s. So every rewrite
 //! runs in one announced window a night, `MEMSTORE_MAINTAIN_WINDOW` (default `02:00-06:00 America/Los_Angeles`;
@@ -17,20 +17,25 @@
 //!   the night's queue, tried again after a longer pause (up to [`THROTTLE_TRIES`] times), and if it is still
 //!   refused it goes first the next night.
 //!
-//! The system tables (the ledger) come first, by the default cell. Then, in each scope, in this order:
+//! The system tables (the ledger, the directory, the audit log, ...) come first, by the default cell. Then, in each scope, in this order:
 //!
 //! 1. the dream step ([`dream_step`], `crate::dream`, on the scopes `MEMSTORE_DREAM_ON` names): a pass over the
 //!    scope's memory before it is rewritten. It never holds back what follows: a failure, or a pass past its budget
 //!    (`MEMSTORE_DREAM_BUDGET`, default `5m`, and never past the night's), is logged and the rewrite and the sweep
 //!    run anyway. Deletion never waits on it either: forget and retract take effect on request, not here;
-//! 2. the rewrite: each table past its threshold compacted (`compaction`), the replaced files deleted as each lands;
-//! 3. the sweep: what an interrupted rewrite left (its replaced snapshots and files, the files of passes that never
-//!    landed) deleted, and every table's snapshots past the newest `MEMSTORE_MAINTAIN_KEEP` expired with the
-//!    metadata only they named: from here, what a rewrite left out is gone from storage.
+//! 2. the rewrites: the scope's tables listed once, and each past its threshold compacted (`compaction`), what
+//!    cites episodes first and the episodes last; the files a rewrite replaced are deleted as it lands, and what an
+//!    interrupted one left is finished. A rewrite of the facts or the episodes makes every file new to the scope's
+//!    search indexes, which trust only the files they cover: they are brought up to date then and there
+//!    (`"reindex"`, one index update at a time on a server, reusing the vectors they hold), not left to scan the
+//!    whole table until the day's refresh;
+//! 3. the sweep: every table's snapshots past the newest `MEMSTORE_MAINTAIN_KEEP` expired, and the manifest lists
+//!    and metadata files only they named deleted.
 //!
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
-//! "dream":{...},"rewrites":{"aggregates":{"result":"ok","data_files_before":...,"data_files_after":...,
-//! "rows":...}},"sweep":{"files_deleted":...,"snapshots_before":...,"snapshots_after":...},"duration_ms":...}`,
+//! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
+//! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"sweep":{"tables":13,
+//! "snapshots_before":...,"snapshots_after":...},"duration_ms":...}`,
 //! a scope the budget didn't reach `{"result":"skipped_for_budget"}`, and the night one more
 //! (`maintenance night: {...}`). The day's maintenance round (`MEMSTORE_MAINTAIN_SECS`) still expires snapshots of
 //! busy tables, which every write needs, and keeps the ledger's metrics; it rewrites nothing.
@@ -220,6 +225,8 @@ pub struct Config {
     pub keep: usize,
     pub ledger: compaction::Config,
     pub aggregates: compaction::Config,
+    /// Every other table's (`MEMSTORE_COMPACT*`).
+    pub tables: compaction::Config,
 }
 
 impl Config {
@@ -245,6 +252,7 @@ impl Config {
                 .max(1),
             ledger: compaction::Config::from_env()?,
             aggregates: compaction::Config::aggregates_from_env()?,
+            tables: compaction::Config::tables_from_env()?,
         })
     }
 
@@ -272,8 +280,8 @@ impl Config {
         }
         if self.window != Window::Off {
             line.push_str(&format!(
-                "; one scope at a time, {}s apart, budget {}, dream step up to {}s a scope; rewrites (ledger and \
-                 summaries compaction) run only then",
+                "; one scope at a time, {}s apart, budget {}, dream step up to {}s a scope; rewrites (table \
+                 compaction) run only then",
                 self.pace.as_secs_f64(),
                 self.budget
                     .map_or("until the window closes".into(), |b| format!("{}s", b.as_secs())),
@@ -380,46 +388,72 @@ async fn turn(
             run_dream(store, scope, c.dream.min(left())).await,
         );
     }
-    // 2. The rewrites, each only with budget left. The age triggers are read as of the window's close: a table
-    // compacted at this hour last night is due again tonight.
+    // 2. The rewrites, each table past its threshold, each only with budget left. The age triggers are read as of
+    // the window's close: a table compacted at this hour last night is due again tonight.
     let as_of = night.closes.timestamp_millis();
     let mut rewrites = serde_json::Map::new();
-    let tables: [&str; 1] = [match scope {
-        None => "ledger",
-        Some(_) => "aggregates",
-    }];
-    for table in tables {
+    let mut indexed_files_rewritten = false;
+    // Which tables there are, in one listing: each is then read once for its files, never asked about first.
+    let there = match store.tables_in(scope).await {
+        Ok(t) => t,
+        Err(e) => {
+            let v = failed(&mut ended, &e);
+            o.insert("tables".into(), v);
+            o.insert("result".into(), json!(ended.name()));
+            return (ended, line);
+        }
+    };
+    let tables: Vec<&str> = match scope {
+        None => &crate::offboard::SYSTEM_TABLES[..],
+        Some(_) => &crate::offboard::SCOPE_TABLES[..],
+    }
+    .iter()
+    .copied()
+    .filter(|t| there.contains(*t))
+    .collect();
+    for &table in &tables {
         if left().is_zero() {
             ended = Ended::OutOfBudget;
             rewrites.insert(table.into(), json!({"result": "skipped_for_budget"}));
             continue;
         }
-        let r = match scope {
-            None => compaction::ledger(store, &c.ledger, as_of).await,
-            Some(s) => compaction::aggregates(store, s, &c.aggregates, as_of).await,
+        let t = compaction::Target { scope, table };
+        let config = match (scope, table) {
+            (None, crate::offboard::LEDGER_TABLE) => &c.ledger,
+            (Some(_), crate::AGGREGATES) => &c.aggregates,
+            _ => &c.tables,
         };
-        let v = match r {
+        let v = match compaction::run(store, t, config, as_of).await {
             Ok(v) => summary(&v),
             Err(e) => failed(&mut ended, &e),
         };
+        // A rewritten file is new to the search indexes, whose rows of the files it replaced are no longer trusted.
+        if scope.is_some()
+            && [crate::FACTS, crate::EPISODES].contains(&table)
+            && v["result"] == "ok"
+        {
+            indexed_files_rewritten = true;
+        }
         rewrites.insert(table.into(), v);
     }
     o.insert("rewrites".into(), Value::Object(rewrites));
-    // 3. The sweep: what interrupted rewrites left, then every table's expired snapshots.
+    // Its facts or episodes rewritten, the scope's search indexes cover none of their files: searches would scan
+    // them whole (keyword only past a few hundred facts) until the next index update. That runs now, in the
+    // window, reusing the vectors the indexes hold.
+    if let (Some(scope), true) = (scope, indexed_files_rewritten) {
+        o.insert("reindex".into(), reindex(store, scope, deadline).await);
+    }
+    // 3. The sweep: every table's snapshots past the newest `keep` expired, and the manifest lists and metadata files
+    // only they named deleted. (What an interrupted rewrite left was finished in step 2: a table marked so is
+    // planned as a sweep.)
     let sweep = async {
-        let files = match scope {
-            None => store.sweep_ledger().await?,
-            Some(s) => store.sweep_scope_rewrites(s).await?,
-        };
-        let trimmed = match scope {
-            None => store.maintain_system(c.keep, c.keep).await?,
-            Some(s) => store.maintain_over(s, c.keep, c.keep, false).await?,
-        };
+        let trimmed = store.trim_listed(scope, &tables, c.keep).await?;
         let (before, after) = trimmed
             .iter()
             .fold((0, 0), |(b, a), (_, x, y)| (b + x, a + y));
-        anyhow::Ok(json!({"files_deleted": files, "tables": trimmed.len(),
-                          "snapshots_before": before, "snapshots_after": after}))
+        anyhow::Ok(
+            json!({"tables": trimmed.len(), "snapshots_before": before, "snapshots_after": after}),
+        )
     };
     let v = match sweep.await {
         Ok(v) => v,
@@ -442,6 +476,28 @@ fn summary(v: &Value) -> Value {
         o.remove("action");
     }
     v
+}
+
+/// Bring `scope`'s fact and passage indexes up to date after its facts or episodes were rewritten. One index update
+/// at a time on a server (two at once undo each other's work): this waits for the refresh's to finish, up to the
+/// night's deadline, and otherwise leaves it to the refresh's next round.
+async fn reindex(store: &Store, scope: &Scope, deadline: DateTime<Utc>) -> Value {
+    let started = Instant::now();
+    let Some(_turn) = super::Indexing::wait(deadline).await else {
+        return json!({"result": "left_to_the_index_refresh"});
+    };
+    let r = async {
+        let (facts, _) = crate::search::update(store, scope).await?;
+        let (passages, _, _) = crate::search::passages::update(store, scope).await?;
+        anyhow::Ok((facts, passages))
+    }
+    .await;
+    match r {
+        Ok((facts, passages)) => json!({"result": "ok", "fact_rows": facts, "passages": passages,
+                                       "duration_ms": started.elapsed().as_millis() as u64}),
+        Err(e) => json!({"result": "failed", "error": super::writer::redacted(&e),
+                         "duration_ms": started.elapsed().as_millis() as u64}),
+    }
 }
 
 /// Start the window's loop: every `tick` (the maintenance round), on the writer lease's holder, a night's pass
