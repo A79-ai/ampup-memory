@@ -21,8 +21,9 @@
 //!
 //! 1. the dream step ([`dream_step`], `crate::dream`, on the scopes `MEMSTORE_DREAM_ON` names): a pass over the
 //!    scope's memory before it is rewritten. It never holds back what follows: a failure, or a pass past its budget
-//!    (`MEMSTORE_DREAM_BUDGET`, default `5m`, and never past the night's), is logged and the rewrite and the sweep
-//!    run anyway. Deletion never waits on it either: forget and retract take effect on request, not here;
+//!    (`MEMSTORE_DREAM_BUDGET`, default `10m`, and never past the night's), is logged and the rewrite and the sweep
+//!    run anyway; no model call starts past 85% of it, so what the pass did by then is committed. Deletion never
+//!    waits on it either: forget and retract take effect on request, not here;
 //! 2. the rewrites: the scope's tables listed once, and each past its threshold compacted (`compaction`), what
 //!    cites episodes first and the episodes last; the files a rewrite replaced are deleted as it lands, and what an
 //!    interrupted one left is finished. Where the scope's org turned on the scheduled purge (`Settings::purge`),
@@ -251,7 +252,7 @@ impl Config {
             window: Window::from_env()?,
             budget: span("MEMSTORE_MAINTAIN_BUDGET")?.filter(|d| !d.is_zero()),
             pace: span("MEMSTORE_MAINTAIN_PACE")?.unwrap_or(Duration::from_secs(2)),
-            dream: span("MEMSTORE_DREAM_BUDGET")?.unwrap_or(Duration::from_secs(300)),
+            dream: span("MEMSTORE_DREAM_BUDGET")?.unwrap_or(Duration::from_secs(600)),
             keep: var("MEMSTORE_MAINTAIN_KEEP")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(10usize)
@@ -305,12 +306,14 @@ impl Config {
 /// what it did as counts for the night's line. Whatever it returns, or however long it takes, the rewrite and the
 /// sweep run after it ([`run_dream`] catches its failure).
 pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Result<Value> {
-    let _ = budget;
     let on = crate::dream::On::from_env().is_some_and(|on| on.covers(scope));
     let ex = crate::extract::Extractor::dream_from_env()?;
     match (on, ex) {
         (true, Some(ex)) => {
-            let gate = crate::dream::Gate::from_env()?;
+            // No call starts past 85% of the budget, so the calls in flight finish and what the pass did is committed
+            // before [`run_dream`] gives up on it (a pass cut off there commits nothing).
+            let mut gate = crate::dream::Gate::from_env()?;
+            gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
             Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())
         }
         _ => Ok(json!({"result": "none"})),

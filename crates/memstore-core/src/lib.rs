@@ -53,6 +53,15 @@ pub fn is_profile_source(source: &str) -> bool {
 /// episode each (a `dream:` source), readable by the audience the dream ran for. A reader who may read one is
 /// served one of the two facts where search would show both ([`Vis::duplicates`]).
 pub const DREAM_SAME: &str = "dream/same/";
+/// The tag on every fact a dream writes.
+pub const DREAM_TAG: &str = "dream";
+
+/// A name a dream gave a thing (`_name`, `_alias`): it finds the thing by that name (`match`, a passage search's
+/// name variants) and says nothing of it, so search never serves it as a hit or a group's member.
+pub fn dream_name(f: &Fact) -> bool {
+    (f.predicate == query::schema::NAME || f.predicate == query::schema::ALIAS)
+        && f.tags.iter().any(|t| t == DREAM_TAG)
+}
 
 use people::directory;
 use query::schema;

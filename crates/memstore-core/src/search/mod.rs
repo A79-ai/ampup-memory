@@ -3190,6 +3190,10 @@ async fn ranked(
             .then(kw(b).total_cmp(&kw(a)))
             .then(tiebreak(a, b))
     });
+    // A dream's names of a thing (`_name`, `_alias`) are for finding it by another name (`match`, a passage search's
+    // name variants), not what it holds: never a hit, nor a group's member (below), where they would push out what
+    // the thing's facts say.
+    out.retain(|h| !crate::dream_name(&h.fact));
     // Near-duplicates: facts about the same entity that say the same thing (the same value but for case,
     // spacing and punctuation) show once, the best ranked; the others come with it in a group, or not at all.
     let same = |s: &str| -> String {
@@ -3199,6 +3203,11 @@ async fn ranked(
             .collect()
     };
     let mut kept: Vec<Hit> = Vec::with_capacity(out.len());
+    // The hits each kept hit folded in by a dream's link (other words, so other facts): should the kept hit be shown
+    // only in another hit's group, they are hits again in its place, never lost with it.
+    let mut folded: Vec<Vec<Hit>> = vec![];
+    // How many of each kept hit's sources are its own (a fold adds the folded facts' sources after them).
+    let mut own: Vec<usize> = vec![];
     if !rank.classic && knob("DEDUP", 1.0) > 0.0 {
         // So do facts a dream linked as duplicates, where this reader may read the link: each joins its group, and
         // the one shown cites the others' sources too (both citations kept).
@@ -3209,8 +3218,8 @@ async fn ranked(
             let by_link = linked
                 .get(&h.fact.fact_id)
                 .map(|g| (String::new(), g.clone()));
-            let at = match seen.get(&by_value) {
-                Some(i) => Some(*i),
+            let (at, link) = match seen.get(&by_value) {
+                Some(i) => (Some(*i), false),
                 None => match by_link.as_ref().and_then(|k| seen.get(k)) {
                     Some(&i) => {
                         let shown = &mut kept[i].fact.source_episodes;
@@ -3219,18 +3228,23 @@ async fn ranked(
                                 shown.push(e.clone());
                             }
                         }
-                        Some(i)
+                        (Some(i), true)
                     }
-                    None => None,
+                    None => (None, false),
                 },
             };
             let at = match at {
                 Some(i) => {
-                    kept[i].group.push(h.fact);
+                    kept[i].group.push(h.fact.clone());
+                    if link {
+                        folded[i].push(h);
+                    }
                     i
                 }
                 None => {
+                    own.push(h.fact.source_episodes.len());
                     kept.push(h);
+                    folded.push(vec![]);
                     kept.len() - 1
                 }
             };
@@ -3240,6 +3254,8 @@ async fn ranked(
             }
         }
     } else {
+        folded = out.iter().map(|_| vec![]).collect();
+        own = out.iter().map(|h| h.fact.source_episodes.len()).collect();
         kept = out;
     }
     if rank.group == 0 {
@@ -3266,7 +3282,8 @@ async fn ranked(
     if !entities.is_empty() {
         for (commit, f) in scan(store, scope, &Filter::In(Col::Entity, entities), false).await? {
             let key = (f.entity.clone(), f.predicate.clone());
-            if !vis.allows(&commit, &f, who, valid_at)
+            if crate::dream_name(&f)
+                || !vis.allows(&commit, &f, who, valid_at)
                 || filter.is_some_and(|flt| !flt.matches(&f))
                 || (one(&f) && (!looked_up.contains(&key) || superseded(&f, &newest)))
             {
@@ -3288,15 +3305,37 @@ async fn ranked(
     let mut groups: Vec<Hit> = vec![];
     // `GROUP_POOL`: only facts the search itself found (by keyword or meaning) join a group.
     let pooled = knob("GROUP_POOL", 0.0) > 0.0;
-    for mut h in kept {
+    let mut queue: std::collections::VecDeque<(Hit, Vec<Hit>, usize)> = kept
+        .into_iter()
+        .zip(folded)
+        .zip(own)
+        .map(|((h, f), n)| (h, f, n))
+        .collect();
+    while let Some((mut h, linked, own)) = queue.pop_front() {
         if groups.len() >= k {
             break;
         }
         if !shown.insert(h.fact.fact_id.clone()) {
+            // Shown already, in a better hit's group: what a dream's link folded into it would go unseen with it, so
+            // the first of them is a hit here instead (it leads its own group), the others folded into it.
+            let mut rest: Vec<Hit> = linked
+                .into_iter()
+                .filter(|d| !shown.contains(&d.fact.fact_id))
+                .collect();
+            if !rest.is_empty() {
+                let mut first = rest.remove(0);
+                first.group = rest.iter().map(|d| d.fact.clone()).collect();
+                let n = first.fact.source_episodes.len();
+                queue.push_front((first, rest, n));
+            }
             continue;
         }
+        // What a dream's link folded in comes with the hit without taking a slot of its group: the hit cites it,
+        // and it doesn't push out what else the thing holds.
+        let free: HashSet<String> = linked.iter().map(|d| d.fact.fact_id.clone()).collect();
         let dups = std::mem::take(&mut h.group);
-        let sources: HashSet<&String> = h.fact.source_episodes.iter().collect();
+        // The facts its own sources cite join it first, not those of what it folded in.
+        let sources: HashSet<&String> = h.fact.source_episodes.iter().take(own).collect();
         let mut more: Vec<(u8, usize, &Fact)> = about
             .get(&h.fact.entity)
             .into_iter()
@@ -3325,14 +3364,17 @@ async fn ranked(
                 .then(a.2.fact_id.cmp(&b.2.fact_id))
         });
         let mut group: Vec<Fact> = vec![];
+        let mut slots = 0;
         for f in dups
             .into_iter()
             .chain(more.into_iter().map(|(_, _, f)| f.clone()))
         {
-            if group.len() >= rank.group {
-                break;
+            let linked = free.contains(&f.fact_id);
+            if slots >= rank.group && !linked {
+                continue;
             }
             if shown.insert(f.fact_id.clone()) {
+                slots += usize::from(!linked);
                 group.push(f);
             }
         }

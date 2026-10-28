@@ -847,7 +847,7 @@ pub async fn serve_with(
         // Dreaming (`crate::dream`): off unless MEMSTORE_DREAM_ON names the scopes. Each hour, a scope it names
         // whose extraction has caught up releases what its dreams rest on that is gone, and once a day
         // (`MEMSTORE_DREAM_SECS`), when 200 new facts wait (`MEMSTORE_DREAM_FACTS`), gets a pass within its budget
-        // of model calls (`MEMSTORE_DREAM_CALLS`). The nightly maintenance window's dream step runs the same step
+        // of model calls (`MEMSTORE_DREAM_CALLS`, `MEMSTORE_DREAM_PARALLEL` at a time). The nightly maintenance window's dream step runs the same step
         // (`maintenance::dream_step`); the gate is the dreamer's last pass in the ledger, so the two share it.
         match (
             crate::dream::On::from_env(),
