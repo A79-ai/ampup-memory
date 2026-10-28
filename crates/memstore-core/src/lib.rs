@@ -3295,6 +3295,7 @@ impl Store {
         Ok(BranchDiff {
             main_changed: d.main_changes.len(),
             branch_changed: d.branch_changes.len(),
+            branch_commits: d.branch_new.len(),
             conflicts: d.conflicts(),
         })
     }
@@ -6861,6 +6862,8 @@ fn qa_log_schema() -> Result<Schema> {
         // The advice ops fired in it mid-run (`get_advice` with an event), as a JSON array of
         // `<kind>:<tool>:<situation>:<op>` strings.
         ("fires", false, PrimitiveType::String),
+        // The branch its writes land on, where its org gives each session one (`session_branches`).
+        ("branch", false, PrimitiveType::String),
     ])
 }
 
@@ -7930,6 +7933,8 @@ pub struct BranchDiff {
     pub main_changed: usize,
     /// How many the branch wrote.
     pub branch_changed: usize,
+    /// How many commits the branch made that main doesn't have yet (episodes alone count too): none once merged.
+    pub branch_commits: usize,
     /// The keys both changed to different values (`<entity>.<predicate>`), sorted: keys only, since the values may
     /// come from episodes the reader cannot see.
     pub conflicts: Vec<String>,

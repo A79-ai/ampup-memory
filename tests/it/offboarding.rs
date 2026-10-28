@@ -927,11 +927,69 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert_eq!(status, 200, "{body}");
 
     // Carol is in a session as she is forgotten: its row is held for the next flush (`memstore::sessions`), not
-    // committed yet.
+    // committed yet. Acme gives each session a branch of its own: what she remembers in it is on that branch,
+    // not yet merged, as she is forgotten.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "set_settings", "org": "acme", "settings": {"session_branches": true}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "start_session", "arguments": {"context": "xqcarolsession plan the launch"}}});
     let (_, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
     assert!(raw.contains("session_id"), "{raw}");
+    let text: Value = serde_json::from_str(&raw).unwrap();
+    let started: Value = serde_json::from_str(
+        text["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}"),
+    )
+    .unwrap_or_default();
+    let sid = started["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!sid.is_empty(), "{raw}");
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "remember_memory", "arguments": {"source": "notes", "body": "xqcarolbranch owner note",
+            "for": "team", "session_id": sid}}});
+    let (_, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
+    assert!(raw.contains("session's branch s-"), "{raw}");
+    let branch_note = raw
+        .split("episode ")
+        .nth(1)
+        .and_then(|t| t.split(',').next())
+        .unwrap()
+        .to_string();
+    let branch: String = raw
+        .split("branch s-")
+        .nth(1)
+        .map(|t| {
+            format!(
+                "s-{}",
+                t.chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect::<String>()
+            )
+        })
+        .unwrap();
+    let on_branch = format!("?org=acme&branch={branch}");
+    until(
+        s,
+        &on_branch,
+        &alice,
+        &[&branch_note],
+        "carol's note on her session's branch",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqcarolbranch")),
+    )
+    .await;
+    // Main doesn't have it until the session's branch merges.
+    let main = reads(s, "?org=acme", &alice, &[&branch_note])
+        .await
+        .unwrap();
+    assert!(!main.contains("xqcarolbranch"), "{main}");
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -941,7 +999,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert_eq!(status, 200, "{body}");
     let done: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 2, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 3, "{body}");
     assert_eq!(done["forgotten"]["acme"]["facts"], 2, "{body}");
     // Her activity is gone from what her admins read, her conversation too.
     let (status, body) = admin_as(s, &alice, conversation.clone()).await;
@@ -956,6 +1014,19 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, body) = admin_as(s, &alice, user_facts.clone()).await;
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("xqmixedfact"), "{body}");
+    // Gone from her session's branch too.
+    until(
+        s,
+        &on_branch,
+        &alice,
+        &[&branch_note],
+        "her session's branch after forget",
+        |r| {
+            r.as_ref()
+                .is_some_and(|r| !r.contains("xqcarolbranch") && r.contains("xqbobkeeps"))
+        },
+    )
+    .await;
     // Gone from every read path, for everyone; the rest of acme's memory stays.
     until(s, "?org=acme", &bob, &acme_ids, "acme after forget", |r| {
         r.as_ref().is_some_and(|r| {

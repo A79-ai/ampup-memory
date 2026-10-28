@@ -31,6 +31,7 @@ use crate::people::directory::Directory;
 use crate::qa_log::{Logged, SessionPart};
 use crate::runs::Refused;
 use crate::{Episode, MAIN, Principal, Scope, Store, now_micros};
+use sha2::Digest as _;
 
 /// The answer log's kind for a session.
 pub const KIND: &str = "session";
@@ -573,6 +574,119 @@ pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Re
         .into_iter()
         .find(|l| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND))
         .ok_or_else(|| refuse(format!("no session {id} that you started")))
+}
+
+/// The prefix of a session's branch: `s-` and 12 hex digits of its id.
+pub const BRANCH_PREFIX: &str = "s-";
+
+/// The branch session `id` of `scope` writes on, where its org gives each session one: `s-` and 12 hex digits of
+/// the scope and id, so it is known from the session alone (two writes racing to make it make the same one, and
+/// nothing has to be kept on the session's row for its branch to be found).
+pub fn branch_name(scope: &Scope, id: &str) -> String {
+    let digest = sha2::Sha256::digest(format!("{scope}\u{0}{id}").as_bytes());
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("{BRANCH_PREFIX}{hex}")
+}
+
+/// The branch session `id` writes on, where `who` started it and its org gives each session one
+/// (`session_branches`, [`branch_name`]): the one it made, or (`create`, for a write) one made now from main as it
+/// is. None where it writes to main: the org doesn't branch sessions, the session has ended, or (not `create`) it
+/// hasn't written.
+pub async fn branch_of(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    create: bool,
+) -> Result<Option<String>> {
+    let l = find(store, scope, who, id).await?;
+    let Some(s) = l.session.as_ref() else {
+        return Ok(None);
+    };
+    let name = branch_name(scope, &l.answer_id);
+    if store.branch_heads(scope).await?.contains_key(&name) {
+        return Ok(Some(name));
+    }
+    if !create || s.ended_at.is_some() {
+        return Ok(None);
+    }
+    let Some(org) = scope.org_name() else {
+        return Ok(None);
+    };
+    if !store.directory().await?.dir.session_branches(org) {
+        return Ok(None);
+    }
+    if let Err(e) = store.create_branch(scope, &name, who.user()).await
+        && !store.branch_heads(scope).await?.contains_key(&name)
+    {
+        return Err(e);
+    }
+    // Shown with the session (Studio): set on its row as it is now, since other steps update it meanwhile.
+    let mut l = find(store, scope, who, id).await?;
+    if let Some(s) = l.session.as_mut()
+        && s.branch.is_none()
+    {
+        s.branch = Some(name.clone());
+        put(store, scope, who.user(), l);
+    }
+    Ok(Some(name))
+}
+
+/// The actor of a session branch's merge into main once it ended clean.
+pub const MERGER: &str = "memstore:session-merge";
+
+/// How long after its session ended a branch is still looked after: merged by then unless a key conflicts, which
+/// Studio shows its owner.
+const TENDED_FOR: i64 = 7 * 86_400 * 1_000_000;
+
+/// What [`tend_branches`] did in one scope: episodes it extracted on session branches, and branches it merged.
+#[derive(Default)]
+pub struct Tended {
+    pub extracted: usize,
+    pub merged: Vec<String>,
+}
+
+/// Session branches of `scope` (its org's `session_branches`), one round: extract what each holds that hasn't been
+/// read (the schema's contract: other extraction reads main), and merge into main each whose session ended and
+/// which has nothing left to read and no conflict. One that conflicts waits for its keys' owners (Studio's
+/// Branches, `/admin {op: "merge_branch", keep}`). Only the branches of sessions open or ended in the last week.
+pub async fn tend_branches(store: &Store, scope: &Scope, ex: &Extractor) -> Result<Tended> {
+    let mut out = Tended::default();
+    let heads = store.branch_heads(scope).await?;
+    if !heads.keys().any(|b| b.starts_with(BRANCH_PREFIX)) {
+        return Ok(out);
+    }
+    let since = now_micros() - TENDED_FOR;
+    // Each session's branch, and whether it ended.
+    let mut branches: BTreeMap<String, bool> = BTreeMap::new();
+    for l in list(store, scope).await? {
+        let Some(s) = &l.session else { continue };
+        if s.ended_at.is_some_and(|t| t < since) {
+            continue;
+        }
+        let name = branch_name(scope, &l.answer_id);
+        if heads.contains_key(&name) {
+            branches.insert(name, s.ended_at.is_some());
+        }
+    }
+    for (b, ended) in branches {
+        // Merged (or never written) and over: nothing left to read or merge.
+        if ended && store.branch_diff(scope, &b).await?.branch_commits == 0 {
+            continue;
+        }
+        let r = crate::extract::run_on(store, scope, &b, ex, 50).await?;
+        out.extracted += r.episodes;
+        if r.episodes + r.failed > 0 || !ended {
+            continue;
+        }
+        let d = store.branch_diff(scope, &b).await?;
+        if d.branch_commits == 0 || !d.conflicts.is_empty() {
+            continue;
+        }
+        store.merge(scope, &b, MERGER).await?;
+        out.merged.push(b);
+    }
+    Ok(out)
 }
 
 /// What a session's advice step shows the agent.

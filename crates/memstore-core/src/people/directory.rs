@@ -827,6 +827,11 @@ pub struct Settings {
     /// (a team's is ignored); on unless set false, for an org that keeps people's questions to themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<bool>,
+    /// Whether each session that writes gets a branch of its own (`crate::sessions`): what it remembers lands
+    /// there, its reads see main as of then plus its own writes, and once it ends a clean branch merges into main
+    /// on its own while one that conflicts waits for the key's owner. An org setting; off unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_branches: Option<bool>,
 }
 
 impl Settings {
@@ -847,6 +852,7 @@ impl Settings {
             && self.reads.is_none()
             && self.purge.is_none()
             && self.activity.is_none()
+            && self.session_branches.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -872,6 +878,9 @@ impl Settings {
         }
         if other.activity.is_some() {
             self.activity = other.activity;
+        }
+        if other.session_branches.is_some() {
+            self.session_branches = other.session_branches;
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
@@ -1807,6 +1816,15 @@ impl Directory {
         self.setting(scope, |s| s.advice, self.holds(scope))
     }
 
+    /// Whether a session in `org` that writes gets a branch of its own (its `session_branches` setting): off unless
+    /// the org set it true.
+    pub fn session_branches(&self, org: &str) -> bool {
+        self.orgs
+            .get(org)
+            .and_then(|o| o.settings.session_branches)
+            .unwrap_or(false)
+    }
+
     /// Whether `org`'s admins may read each person's activity (its `activity` setting): on unless the org set it
     /// false.
     pub fn shows_activity(&self, org: &str) -> bool {
@@ -2344,6 +2362,7 @@ impl Change {
                     && settings.purge.is_none()
                     && settings.profile.is_none()
                     && settings.activity.is_none()
+                    && settings.session_branches.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2857,9 +2876,14 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             if team.is_some() && settings.activity.is_some() {
                 refuse!("activity is the org's setting, not a team's: set it without a team");
             }
+            if team.is_some() && settings.session_branches.is_some() {
+                refuse!(
+                    "session_branches is the org's setting, not a team's: set it without a team"
+                );
+            }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

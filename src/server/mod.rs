@@ -972,6 +972,23 @@ pub async fn serve_with(
                             }
                             Err(e) => eprintln!("extraction of {scope} failed: {e:#}"),
                         }
+                        // Its sessions' own branches, where its org gives each session one.
+                        if scope.org_name().is_some_and(|o| {
+                            dir.as_ref().is_some_and(|d| d.session_branches(o))
+                        }) {
+                            match crate::sessions::tend_branches(store, &scope, ex).await {
+                                Ok(t) => {
+                                    if t.extracted > 0 || !t.merged.is_empty() {
+                                        eprintln!(
+                                            "session branches of {scope}: {} episodes extracted, merged {:?}",
+                                            t.extracted, t.merged
+                                        );
+                                    }
+                                    read += t.extracted;
+                                }
+                                Err(e) => eprintln!("session branches of {scope} failed: {e:#}"),
+                            }
+                        }
                         (read, down, waiting)
                     })
                     .buffer_unordered(parallel)
@@ -6977,7 +6994,7 @@ async fn directory_change(
                 .collect();
             return Ok(
                 json!({"org": org, "scope": scope.to_string(), "branch": branch,
-                             "main_changed": d.main_changed, "branch_changed": d.branch_changed,
+                             "main_changed": d.main_changed, "branch_changed": d.branch_changed, "branch_commits": d.branch_commits,
                              "conflicts": d.conflicts, "conflict_values": values}),
             );
         }
@@ -8724,12 +8741,53 @@ async fn mcp(
                     *t = lean_search();
                 }
             }
+            // Where the org gives each session a branch, the session's writes and reads name it.
+            let store = state.store.read().unwrap().clone();
+            if let Some(org) = scope.org_name()
+                && store
+                    .directory()
+                    .await
+                    .is_ok_and(|d| d.dir.session_branches(org))
+            {
+                for t in tools.iter_mut().filter(|t| {
+                    matches!(
+                        t["name"].as_str(),
+                        Some("remember_memory" | "search_memory" | "query_memory")
+                    )
+                }) {
+                    t["inputSchema"]["properties"]["session_id"] = json!({"type": "string",
+                        "description": "This conversation's session (start_session): what it remembers lands on \
+                            its own branch, and it reads that branch"});
+                }
+            }
             ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let args = &req["params"]["arguments"];
             let store = state.store.read().unwrap().clone();
             let name = req["params"]["name"].as_str().unwrap_or_default();
+            // A read in a session that has its own branch reads that branch: main as it was when the session
+            // first wrote, and what it wrote since.
+            let on_branch;
+            let (reads, session): (&Reads, &Session) = match args["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && matches!(name, "search_memory" | "query_memory"))
+            {
+                Some(sid) if may_read && session.on_main_now() => {
+                    match crate::sessions::branch_of(&store, scope, who, sid, false).await {
+                        Ok(Some(b)) => match store.pin(scope, &b).await {
+                            Ok(s) => {
+                                on_branch = Reads::alone(s);
+                                (&on_branch, &on_branch)
+                            }
+                            Err(e) => return ok(text(format!("{e:#}"), true)),
+                        },
+                        _ => (reads, session),
+                    }
+                }
+                _ => (reads, session),
+            };
             if !may_read && name != "remember_memory" {
                 eprintln!("mcp {name} refused for {}: an ingest key", who.user());
                 return ok(text(
@@ -11577,7 +11635,27 @@ async fn commit_remembered(
             [one] => *one == format!("user:{}", who.user()) || (state.fixed() && *one == "*"),
             _ => false,
         };
-    store.commit(scope, who.user(), &[ep], &[]).await?;
+    // In a session, on its branch where its org gives each session one (`crate::sessions::branch_of`).
+    let branch = match args["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sid) => crate::sessions::branch_of(store, scope, who, sid, true).await?,
+        None => None,
+    };
+    let readers = match &branch {
+        Some(b) => {
+            store.commit_on(scope, b, who.user(), &[ep], &[]).await?;
+            format!(
+                "{readers}, on this session's branch {b} (it merges into main once the session ends)"
+            )
+        }
+        None => {
+            store.commit(scope, who.user(), &[ep], &[]).await?;
+            readers
+        }
+    };
     if note {
         crate::profile::noted(
             store.clone(),

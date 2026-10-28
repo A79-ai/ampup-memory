@@ -101,6 +101,10 @@ pub struct SessionPart {
     /// The advice ops fired mid-run (`crate::sessions::fire`), each `<kind>:<tool>:<situation>:<op>`.
     #[serde(default)]
     pub fires: Vec<String>,
+    /// The branch its writes land on, where its org gives each session one (`session_branches`): made on its
+    /// first write, merged into main once it ends ([`crate::sessions::branch_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
@@ -582,7 +586,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
         let (harness, arm, served, withheld) =
             (oo("harness"), oo("arm"), oo("served"), oo("withheld"));
         let (conversation, verdicts, acl) = (oo("conversation"), oo("verdicts"), oo("acl"));
-        let (ended_by, fires) = (oo("ended_by"), oo("fires"));
+        let (ended_by, fires, branch) = (oo("ended_by"), oo("fires"), oo("branch"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -642,6 +646,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                                 .as_deref()
                                 .and_then(|f| serde_json::from_str(f).ok())
                                 .unwrap_or_default(),
+                            branch: branch[i].clone(),
                         }),
                     },
                 ),
@@ -753,6 +758,7 @@ impl StoreQaLog for Store {
                         })
                     }),
                 ),
+                ("branch", opt(&|l| sp(l, &|s| s.branch.clone()))),
             ],
             OnConflict::Recommit,
         )

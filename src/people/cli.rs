@@ -314,6 +314,10 @@ pub enum OrgCmd {
         /// used (default true)
         #[arg(long)]
         activity: Option<bool>,
+        /// Whether each session that writes gets a branch of its own, merged into main once it ends (default
+        /// false)
+        #[arg(long)]
+        session_branches: Option<bool>,
     },
     /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
     /// tenant counts in the org only from that Organization (for an AmpUp org, its webapp org id)
@@ -1096,6 +1100,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             reads,
             purge,
             activity,
+            session_branches,
         }) => {
             let settings = directory::Settings {
                 compile: *compile,
@@ -1125,6 +1130,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }),
                 purge: *purge,
                 activity: *activity,
+                session_branches: *session_branches,
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;
