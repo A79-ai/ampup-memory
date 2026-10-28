@@ -1205,6 +1205,13 @@ pub async fn serve_with(
     // `MEMSTORE_READY_TIMEOUT_SECS`, which counts only slowness: past it the server says it is ready anyway
     // (once the first part has loaded) and the warm-up goes on, since a scope that won't warm (an index being
     // rebuilt, an org with a broken table) must not keep a deploy, or a lone server's restart, from serving.
+    // Every index search scores on Lance's one CPU pool: its size is the ceiling on searches scoring at once.
+    eprintln!(
+        "lance cpu pool: {} threads (LANCE_CPU_THREADS={:?}, LANCE_IO_CORE_RESERVATION={:?})",
+        lance_core::utils::tokio::get_num_compute_intensive_cpus(),
+        std::env::var("LANCE_CPU_THREADS").ok(),
+        std::env::var("LANCE_IO_CORE_RESERVATION").ok()
+    );
     {
         let st = state.clone();
         tokio::spawn(async move {

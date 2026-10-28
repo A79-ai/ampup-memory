@@ -52,6 +52,7 @@ typetag = "0.2.23"
 uuid = { version = "1.27.0", features = ["v4"] }
 fastembed = { version = "7.1.1", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
 lance-linalg = "13"
+lance-core = "13"
 roaring = "0.11.5"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 rand = "0.8"
@@ -129,6 +130,7 @@ typetag.workspace = true
 uuid.workspace = true
 fastembed.workspace = true
 lance-linalg.workspace = true
+lance-core.workspace = true
 roaring.workspace = true
 jsonwebtoken.workspace = true
 rand.workspace = true

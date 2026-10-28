@@ -51,6 +51,7 @@ typetag.workspace = true
 uuid.workspace = true
 fastembed.workspace = true
 lance-linalg.workspace = true
+lance-core.workspace = true
 roaring.workspace = true
 jsonwebtoken.workspace = true
 rand.workspace = true
