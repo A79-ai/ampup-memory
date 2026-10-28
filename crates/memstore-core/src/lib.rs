@@ -3413,6 +3413,22 @@ impl Store {
         Ok(out.into_values().collect())
     }
 
+    /// The episodes `branch` committed that main doesn't have yet: its own, since its base or its last merge.
+    pub async fn branch_episodes(&self, scope: &Scope, branch: &str) -> Result<HashSet<String>> {
+        let d = self.since_base(scope, branch, false).await?;
+        let ns = scope.namespace();
+        let mut out = HashSet::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            for i in 0..b.num_rows() {
+                if d.branch_new.contains(&commit[i]) {
+                    out.insert(id[i].clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The commits main and `branch` each made since the branch's base, and the (entity, predicate) values each
     /// wrote in them. A merge reads both tables `fresh` (dropping their cached rows, shared by every reader);
     /// a look at the difference reads what is cached.

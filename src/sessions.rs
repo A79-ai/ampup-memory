@@ -647,7 +647,8 @@ pub struct Tended {
 }
 
 /// Session branches of `scope` (its org's `session_branches`), one round: extract what each holds that hasn't been
-/// read (the schema's contract: other extraction reads main), and merge into main each whose session ended and
+/// read of its own episodes (the schema's contract: other extraction reads main), and merge into main each whose
+/// session ended and
 /// which has nothing left to read and no conflict. One that conflicts waits for its keys' owners (Studio's
 /// Branches, `/admin {op: "merge_branch", keep}`). Only the branches of sessions open or ended in the last week.
 pub async fn tend_branches(store: &Store, scope: &Scope, ex: &Extractor) -> Result<Tended> {
@@ -674,7 +675,9 @@ pub async fn tend_branches(store: &Store, scope: &Scope, ex: &Extractor) -> Resu
         if ended && store.branch_diff(scope, &b).await?.branch_commits == 0 {
             continue;
         }
-        let r = crate::extract::run_on(store, scope, &b, ex, 50).await?;
+        // Its own episodes alone: what main had when it was made is main's to read.
+        let own = store.branch_episodes(scope, &b).await?;
+        let r = crate::extract::run_only_on(store, scope, &b, ex, 50, &own).await?;
         out.extracted += r.episodes;
         if r.episodes + r.failed > 0 || !ended {
             continue;

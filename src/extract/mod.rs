@@ -1632,6 +1632,27 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
     run_on(store, scope, MAIN, ex, limit).await
 }
 
+/// The schema's contract on `branch`, over the episodes `only` names (a session branch's own,
+/// [`crate::sessions::tend_branches`]): what main had when the branch was made is main's to read, so it is never
+/// read twice.
+pub async fn run_only_on(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    ex: &Extractor,
+    limit: usize,
+    only: &HashSet<String>,
+) -> Result<Run> {
+    if only.is_empty() {
+        return Ok(Run::default());
+    }
+    let active: Vec<goals::Contract> = goals::contract_on(store, scope, branch)
+        .await?
+        .into_iter()
+        .collect();
+    goals::run(store, scope, branch, ex, &active, limit, None, Some(only)).await
+}
+
 /// [`run`] on `branch`: what the schema set there names, its facts committed there. Goal-blind extraction reads
 /// main only (it reconciles with main's facts), so on another branch only the schema's contract is extracted.
 pub async fn run_on(
@@ -1645,7 +1666,7 @@ pub async fn run_on(
         .await?
         .into_iter()
         .collect();
-    let mut done = goals::run(store, scope, branch, ex, &active, limit, None).await?;
+    let mut done = goals::run(store, scope, branch, ex, &active, limit, None, None).await?;
     let rest = limit.saturating_sub(done.episodes + done.failed);
     if rest > 0
         && branch == MAIN
@@ -1689,7 +1710,17 @@ pub async fn dry_run_on(
         .await?
         .into_iter()
         .collect();
-    let mut r = goals::run(store, scope, branch, ex, &active, limit, Some(&mut report)).await?;
+    let mut r = goals::run(
+        store,
+        scope,
+        branch,
+        ex,
+        &active,
+        limit,
+        Some(&mut report),
+        None,
+    )
+    .await?;
     let rest = limit.saturating_sub(r.episodes + r.failed);
     if rest > 0
         && branch == MAIN

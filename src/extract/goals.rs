@@ -1486,8 +1486,9 @@ pub(super) fn drop_note(d: &Value) -> String {
 }
 
 /// Extract, with each of `contracts` (the schema's, where it extracts), up to `limit` episodes in all that it
-/// reads and hasn't yet, on `branch`: its schema, its reads and its commits. With `report`, commit nothing and
-/// describe what would be written.
+/// reads and hasn't yet, on `branch`: its schema, its reads and its commits; only those of `only`, where given.
+/// With `report`, commit nothing and describe what would be written.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     store: &Store,
     scope: &Scope,
@@ -1496,6 +1497,7 @@ pub(super) async fn run(
     contracts: &[Contract],
     limit: usize,
     mut report: Option<&mut Vec<Value>>,
+    only: Option<&HashSet<String>>,
 ) -> Result<Run> {
     let base = store.schema(scope, branch).await?;
     let mut done = Run::default();
@@ -1511,8 +1513,11 @@ pub(super) async fn run(
             let who = named(base.as_deref());
             let as_said = said(base.as_deref());
             let sources = &g.sources;
-            let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
-                &|e| sources.matches(e) && super::typed(scope, e);
+            let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
+                sources.matches(e)
+                    && super::typed(scope, e)
+                    && only.is_none_or(|o| o.contains(&e.episode_id))
+            };
             let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
             let (todo, unreadable) = store
                 .to_extract_where_on(scope, branch, &k, want + tried.len(), keep)
