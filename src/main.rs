@@ -1001,21 +1001,22 @@ async fn compile(
         )
     })?;
     let scope_ = Scope::parse(scope)?;
+    let dir = memstore::people::directory::Directory::load(store)
+        .await
+        .ok();
     let sources = match sources {
         Some(s) => memstore::compile::parse_sources(s),
-        None => {
-            let dir = memstore::people::directory::Directory::load(store)
-                .await
-                .ok();
-            memstore::compile::sources_for(dir.as_ref(), &scope_)
-        }
+        None => memstore::compile::sources_for(dir.as_ref(), &scope_),
     };
+    // The scope's batch size and what its sources are, as its settings say, as `serve` compiles it.
+    let opts = memstore::compile::options_for(dir.as_ref(), &scope_);
     anyhow::ensure!(
         !sources.is_empty(),
         "{scope} has no compile sources: pass --sources kb:,file: (or * for every source), or set the org's \
          compile_sources"
     );
-    let r = memstore::compile::run(store, &scope_, branch, &sources, &cx, limit).await?;
+    let r =
+        memstore::compile::run_with(store, &scope_, branch, &sources, &cx, &opts, limit).await?;
     println!(
         "{scope} on {branch}: {} with {}: {} sources compiled ({} not compile sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
         sources.join(","),

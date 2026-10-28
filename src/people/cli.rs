@@ -253,6 +253,13 @@ pub enum OrgCmd {
         /// source ("" unsets them)
         #[arg(long)]
         compile_sources: Option<String>,
+        /// Sources per compile round (default: the server's MEMSTORE_COMPILE_BATCH, 12; 0 unsets it)
+        #[arg(long)]
+        compile_batch: Option<usize>,
+        /// What the compile sources are: errors (error reports: each skill's when names the exception and its
+        /// message) ("" unsets it)
+        #[arg(long)]
+        compile_kind: Option<String>,
         /// Learn advice from rewarded runs and judged sessions on its own (default true; false turns it off)
         #[arg(long)]
         advice: Option<bool>,
@@ -1072,6 +1079,8 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             team,
             compile,
             compile_sources,
+            compile_batch,
+            compile_kind,
             advice,
             advice_procedures,
             advice_evidence,
@@ -1093,6 +1102,8 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 compile_sources: compile_sources
                     .as_deref()
                     .map(crate::compile::parse_sources),
+                compile_batch: *compile_batch,
+                compile_kind: compile_kind.clone(),
                 advice: *advice,
                 advice_procedures: *advice_procedures,
                 advice_evidence: *advice_evidence,

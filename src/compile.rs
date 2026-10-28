@@ -29,6 +29,13 @@
 //! library last read of that record. `memstore compile` runs the same thing on any branch, as a memory build
 //! does.
 //!
+//! **Per scope.** A scope's org (or team) may set two more ([`options_for`]), each only where it is set: its
+//! batch size (`compile_batch`, sources per round, over `MEMSTORE_COMPILE_BATCH`; a round writes at most 8
+//! skills, so sources that are each a situation of their own want 8 or fewer), and what its sources are
+//! (`compile_kind`: `errors` has each skill's `when` name the exception and its message as reported). A kind
+//! changes the prompt and so the compiler's id; the batch size doesn't, and a scope that sets neither compiles
+//! with the same prompt, under the same id, as before either existed.
+//!
 //! **Audiences.** Sources whose ACLs differ never share a batch. A skill, its graph and its index are
 //! readable by exactly the ACL of the sources they were compiled from, so a skill never shows a reader what
 //! a source they can't read said. A skill whose audience isn't everyone carries its audience in its slug
@@ -75,6 +82,50 @@ pub fn sources_for(
         })
 }
 
+/// How a scope compiles beyond its sources and models, as its org's (or team's) settings say ([`options_for`]).
+/// The default is how every scope compiled before these settings: the server's batch size and the one prompt,
+/// under the same compiler id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Sources per round (`compile_batch`), else the server's `MEMSTORE_COMPILE_BATCH`. Not part of the
+    /// compiler's id: a new batch size compiles nothing again.
+    pub batch: Option<usize>,
+    /// What the sources are (`compile_kind`), where the prompt says so. Part of the compiler's id, as the
+    /// prompt is.
+    pub kind: Option<Kind>,
+}
+
+/// What a scope's compile sources are, where the compile prompt says so (`compile_kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Error reports (Sentry issues): each skill's `when` names the exception type and message as reported,
+    /// which is how an agent asks about the error (on 30 later Sentry questions, skills whose `when` described
+    /// the fix instead were routed to by topic words alone).
+    Errors,
+}
+
+impl Kind {
+    /// The kind a `compile_kind` setting names (`errors`); none for any other.
+    pub fn parse(name: &str) -> Option<Kind> {
+        match name {
+            "errors" => Some(Kind::Errors),
+            _ => None,
+        }
+    }
+}
+
+/// The compile options `scope` has: its team's `compile_batch` and `compile_kind`, else its org's; the default
+/// (the server's batch, the one prompt) where neither sets them, or with no directory.
+pub fn options_for(dir: Option<&crate::people::directory::Directory>, scope: &Scope) -> Options {
+    let Some(d) = dir else {
+        return Options::default();
+    };
+    Options {
+        batch: d.compile_batch(scope),
+        kind: d.compile_kind(scope).as_deref().and_then(Kind::parse),
+    }
+}
+
 /// Compile sources from a comma-separated list: `kb:,file:`, or `*`.
 pub fn parse_sources(list: &str) -> Vec<String> {
     list.split(',')
@@ -93,10 +144,10 @@ fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
             .any(|p| p == "*" || source.starts_with(p.as_str()))
 }
 
-/// Sources per model call, and their text in all: `MEMSTORE_COMPILE_BATCH` (default 12) and
-/// `MEMSTORE_COMPILE_BATCH_CHARS` (default 60,000). Rounds run one after another, since each sees the library
-/// the last one left (a round's AIP graphs are compiled while the next round's C2S runs), so a memory build over a
-/// large corpus raises both to make fewer, longer rounds.
+/// Sources per model call, and their text in all: `MEMSTORE_COMPILE_BATCH` (default 12; a scope's `compile_batch`
+/// wins, [`Options::batch`]) and `MEMSTORE_COMPILE_BATCH_CHARS` (default 60,000). Rounds run one after another,
+/// since each sees the library the last one left (a round's AIP graphs are compiled while the next round's C2S
+/// runs), so a memory build over a large corpus raises both to make fewer, longer rounds.
 fn batch() -> usize {
     env_count("MEMSTORE_COMPILE_BATCH", 12)
 }
@@ -165,6 +216,25 @@ procedure, return no skills.
 Reply with JSON only: {\"skills\": [{\"slug\": \"...\", \"title\": \"...\", \"when\": \"...\", \
 \"steps\": [\"...\"], \"if\": [\"...\"], \"sources\": [\"SRC1\"]}]}
 ";
+
+/// The C2S prompt's `when` line, after which a kind's line goes.
+const WHEN_LINE: &str = "- `when`: the situation, as an agent would recognize it;\n";
+/// What [`Kind::Errors`] adds to the C2S prompt, after its `when` line.
+const ERRORS_LINE: &str = "- the sources are error reports: a skill's `when` names the exception type and its message \
+as reported, and where it was raised, as an agent asking about that error would put it;\n";
+
+/// The C2S prompt for sources of `kind`: [`C2S_PROMPT`] itself where none is set, so a scope that sets no kind
+/// keeps its compiler id.
+fn c2s_prompt(kind: Option<Kind>) -> std::borrow::Cow<'static, str> {
+    match kind {
+        None => std::borrow::Cow::Borrowed(C2S_PROMPT),
+        Some(Kind::Errors) => std::borrow::Cow::Owned(C2S_PROMPT.replacen(
+            WHEN_LINE,
+            &format!("{WHEN_LINE}{ERRORS_LINE}"),
+            1,
+        )),
+    }
+}
 
 const AIP_PROMPT: &str = "Compile this skill into an AIP step graph (the portable prose subset of AIP v0.3): \
 its purpose, when to use it (trigger_when), the look-alike situations it is not for (do_not_use_when: routing \
@@ -253,10 +323,16 @@ fn short_hash(bytes: &[u8]) -> String {
 
 /// The compiler's id for `sources`: them, the prompts and the model. A change to any compiles again.
 pub fn compiler_id(sources: &[String], cx: &Extractor) -> String {
+    compiler_id_with(sources, cx, &Options::default())
+}
+
+/// The compiler's id for `sources` with a scope's `opts`: a kind changes the prompt, so the id; the batch size
+/// doesn't. With the default options it is [`compiler_id`].
+pub fn compiler_id_with(sources: &[String], cx: &Extractor, opts: &Options) -> String {
     let mut s = sources.to_vec();
     s.sort();
     s.dedup();
-    let prompts = format!("{C2S_PROMPT}{AIP_PROMPT}");
+    let prompts = format!("{}{AIP_PROMPT}", c2s_prompt(opts.kind));
     let model = match aip_model(cx) {
         Some(m) => format!("{}+aip={m}", cx.model()),
         None => cx.model().to_string(),
@@ -458,13 +534,14 @@ pub(crate) fn parse_skill(body: &[u8]) -> Option<(Meta, String)> {
 impl Extractor {
     async fn c2s(
         &self,
+        template: &str,
         index: &str,
         context: &str,
         sources: &[(String, String)],
     ) -> Result<Vec<Skill>> {
         let texts: Vec<&str> = sources.iter().map(|(_, t)| t.as_str()).collect();
         let f = fence(&texts);
-        let mut prompt = C2S_PROMPT
+        let mut prompt = template
             .replace(
                 "{index}",
                 if index.is_empty() {
@@ -577,15 +654,39 @@ pub async fn run(
     cx: &Extractor,
     limit: usize,
 ) -> Result<Compiled> {
+    run_with(
+        store,
+        scope,
+        branch,
+        sources,
+        cx,
+        &Options::default(),
+        limit,
+    )
+    .await
+}
+
+/// [`run`] with the scope's compile options ([`options_for`]): its batch size and what its sources are.
+pub async fn run_with(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    sources: &[String],
+    cx: &Extractor,
+    opts: &Options,
+    limit: usize,
+) -> Result<Compiled> {
     let mut done = Compiled::default();
     if sources.is_empty() {
         return Ok(done);
     }
-    let id = compiler_id(sources, cx);
+    let id = compiler_id_with(sources, cx, opts);
+    let size = opts.batch.unwrap_or_else(batch);
+    let template = c2s_prompt(opts.kind);
     let actor = SOURCE;
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
-        let want = (limit - done.episodes - done.failed).min(4 * batch());
+        let want = (limit - done.episodes - done.failed).min(4 * size);
         let (todo, unreadable) = store
             .to_reread_on(scope, branch, &id, want + tried.len())
             .await?;
@@ -634,7 +735,7 @@ pub async fn run(
                 let n = e.body.len().min(MAX_SOURCE);
                 if batches
                     .last()
-                    .is_none_or(|b| b.len() >= batch() || chars + n > batch_chars())
+                    .is_none_or(|b| b.len() >= size || chars + n > batch_chars())
                 {
                     batches.push(vec![]);
                     chars = 0;
@@ -649,7 +750,7 @@ pub async fn run(
                 let round = match library(store, scope, branch, &acl).await {
                     Ok(lib) => match ahead.take() {
                         Some((guess, r)) if guess == lib => r,
-                        _ => c2s_round(&acl, batch, lib, cx, &id).await,
+                        _ => c2s_round(&template, &acl, batch, lib, cx, &id).await,
                     },
                     Err(e) => Err(e),
                 };
@@ -680,7 +781,10 @@ pub async fn run(
                     },
                     async {
                         let (b, guess) = next?;
-                        Some((guess.clone(), c2s_round(&acl, b, guess, cx, &id).await))
+                        Some((
+                            guess.clone(),
+                            c2s_round(&template, &acl, b, guess, cx, &id).await,
+                        ))
                     }
                 );
                 ahead = next;
@@ -741,8 +845,10 @@ impl Round {
     }
 }
 
-/// One batch's C2S round on the library `lib`: the skills it creates or changes, as documents.
+/// One batch's C2S round on the library `lib`, with the C2S prompt `template`: the skills it creates or changes,
+/// as documents.
 async fn c2s_round(
+    template: &str,
     acl: &[String],
     batch: &[Episode],
     lib: Library,
@@ -790,7 +896,7 @@ async fn c2s_round(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let skills = cx.c2s(&index, &context, &sources).await?;
+    let skills = cx.c2s(template, &index, &context, &sources).await?;
     let by_handle: HashMap<&str, &Episode> =
         handles.iter().map(|(h, e)| (h.as_str(), *e)).collect();
     let names: HashMap<String, String> = batch

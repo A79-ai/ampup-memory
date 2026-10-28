@@ -1047,7 +1047,18 @@ pub async fn serve_with(
                     }
                     // The org's (or team's) models, where the operator chose them (`set_settings`).
                     let cx = scoped_models(&cx, dir.as_ref(), &scope);
-                    match crate::compile::run(&store, &scope, crate::MAIN, &sources, &cx, 100).await
+                    // Its batch size and what its sources are, where its admins said (`set_settings`).
+                    let opts = crate::compile::options_for(dir.as_ref(), &scope);
+                    match crate::compile::run_with(
+                        &store,
+                        &scope,
+                        crate::MAIN,
+                        &sources,
+                        &cx,
+                        &opts,
+                        100,
+                    )
+                    .await
                     {
                         Ok(r) => {
                             if r.episodes + r.failed > 0 {

@@ -77,6 +77,10 @@ pub const ASK_AGAIN_AFTER: i64 = 86_400 * 1_000_000;
 pub const MAX_PENDING: usize = 100;
 /// How many other scopes one scope's readers may also search (`Settings::reads`): each is searched on every read.
 const MAX_READS: usize = 8;
+/// The most sources one compile round may take (`Settings::compile_batch`).
+const MAX_COMPILE_BATCH: usize = 100;
+/// What a scope's compile sources may be said to be (`Settings::compile_kind`); `""` unsets it.
+pub const COMPILE_KINDS: &[&str] = &["", "errors"];
 
 /// The newest directory change format this engine understands, and the one it writes. Bump it when a
 /// change's meaning changes in a way an older engine would get wrong (a new field it would ignore, a
@@ -727,6 +731,18 @@ pub struct Settings {
     /// list unsets it, back to the org's (or the server's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_sources: Option<Vec<String>>,
+    /// Sources per compile round in the scope, instead of the server's `MEMSTORE_COMPILE_BATCH` (12). A round
+    /// writes at most 8 skills, so where each source is a situation of its own (an error report) a batch of 8 or
+    /// fewer leaves none without its skill. It doesn't change the compiler's id: nothing compiles again. 0 unsets
+    /// it, back to the org's (or the server's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_batch: Option<usize>,
+    /// What the scope's compile sources are, where the compile prompt should say so: `errors` (error reports, such
+    /// as Sentry issues) has each skill's `when` name the exception type and message as reported, which is what an
+    /// agent asks about. Unset, the scope compiles with the one prompt every scope does. A kind changes the prompt,
+    /// so the compiler's id: the scope's history compiles again. `""` unsets it, back to the org's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_kind: Option<String>,
     /// Whether the engine learns advice from the scope's rewarded runs and sessions on its own, and judges those
     /// nobody rewarded (`crate::advice_loop`): model calls over every recorder's traces. On unless set false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -817,6 +833,8 @@ impl Settings {
     pub fn is_empty(&self) -> bool {
         self.compile.is_none()
             && self.compile_sources.is_none()
+            && self.compile_batch.is_none()
+            && self.compile_kind.is_none()
             && self.advice.is_none()
             && self.advice_procedures.is_none()
             && self.advice_evidence.is_none()
@@ -842,6 +860,12 @@ impl Settings {
         }
         if other.compile_sources.is_some() {
             self.compile_sources = other.compile_sources;
+        }
+        if other.compile_batch.is_some() {
+            self.compile_batch = other.compile_batch;
+        }
+        if other.compile_kind.is_some() {
+            self.compile_kind = other.compile_kind;
         }
         if other.advice.is_some() {
             self.advice = other.advice;
@@ -1718,6 +1742,34 @@ impl Directory {
         team.and_then(|t| org.team_settings.get(t))
             .and_then(set)
             .or_else(|| set(&org.settings))
+    }
+
+    /// The sources per compile round `scope` sets (`Settings::compile_batch`): its team's, else its org's; none
+    /// where neither sets one (0 is unset), or in a scope the directory doesn't hold.
+    pub fn compile_batch(&self, scope: &crate::Scope) -> Option<usize> {
+        self.team_or_org(scope, |s| s.compile_batch.filter(|&n| n > 0))
+    }
+
+    /// What `scope`'s compile sources are (`Settings::compile_kind`, such as `errors`): its team's, else its org's;
+    /// none where neither sets one (`""` is unset), or in a scope the directory doesn't hold.
+    pub fn compile_kind(&self, scope: &crate::Scope) -> Option<String> {
+        self.team_or_org(scope, |s| s.compile_kind.clone().filter(|k| !k.is_empty()))
+    }
+
+    /// A setting of `scope`'s team where it sets one, else of its org; none in a scope the directory doesn't hold.
+    fn team_or_org<T>(
+        &self,
+        scope: &crate::Scope,
+        pick: impl Fn(&Settings) -> Option<T>,
+    ) -> Option<T> {
+        let org = scope.org_name().and_then(|o| self.orgs.get(o))?;
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(&pick)
+            .or_else(|| pick(&org.settings))
     }
 
     /// Whether the engine extracts `scope`'s episodes no goal reads, goal-blind (`crate::extract`): its team's
@@ -2807,7 +2859,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -2821,6 +2873,21 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                         );
                     }
                 }
+            }
+            if settings
+                .compile_batch
+                .is_some_and(|n| n > MAX_COMPILE_BATCH)
+            {
+                refuse!(
+                    "compile_batch is at most {MAX_COMPILE_BATCH} sources a round (0 unsets it)"
+                );
+            }
+            if let Some(k) = &settings.compile_kind
+                && !COMPILE_KINDS.contains(&k.as_str())
+            {
+                refuse!(
+                    "invalid compile_kind {k:?}: \"errors\" (the sources are error reports), or \"\" to unset it"
+                );
             }
             // A model spends the platform's model budget: the operator's to choose, never an org admin's.
             if settings.sets_models() && !superuser {
