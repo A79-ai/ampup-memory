@@ -784,6 +784,107 @@ pub(crate) struct Listed {
     pub merged_into: Option<String>,
 }
 
+/// The team's notes in `scope`, each with its trail: the runs it was learned from (where it was proposed), the
+/// sessions it was served in, and those whose judge found it helped (where it was validated). For the org's
+/// admins (`/admin {op: "advice_trail"}`): it names who ran what. `key` narrows it to one note. The runs come
+/// from the map as `who` may read it; a map they can't read leaves only the sessions.
+pub async fn trail(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    only: Option<&str>,
+) -> Result<Value> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let space = Space::team();
+    let map = read_map(&session, store, who, &space).await?;
+    let log = crate::qa_log::list(store, scope, None).await?;
+    let by_id: BTreeMap<&str, &crate::qa_log::Logged> =
+        log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
+    let Some(m) = &map else {
+        return Ok(json!({"notes": [], "map": false}));
+    };
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let sees = |e: &str| vis.can_see_episode(e, who);
+    let words = |l: &crate::qa_log::Logged| crate::activity::readable(l, who.user(), sees);
+    let mut notes: BTreeMap<String, Value> = BTreeMap::new();
+    // A note's entry, made on first sight; none for a note other than the one asked for.
+    fn slot<'a>(
+        notes: &'a mut BTreeMap<String, Value>,
+        only: Option<&str>,
+        k: &str,
+        (c, s): (&str, &str),
+    ) -> Option<&'a mut Value> {
+        if only.is_some_and(|o| o != k) {
+            return None;
+        }
+        Some(notes.entry(k.to_string()).or_insert_with(|| {
+            json!({"key": k, "category": c, "situation": s, "learned_from": [], "served_in": [],
+                   "validated_in": []})
+        }))
+    }
+    for (c, cat) in &m.categories {
+        for s in cat.situations.keys() {
+            slot(&mut notes, only, &key(c, s), (c, s));
+        }
+    }
+    for (run, (c, s)) in &m.assign {
+        let k = key(c, s);
+        if let Some(v) = slot(&mut notes, only, &k, (c, s)) {
+            let l = by_id.get(run.as_str());
+            v["learned_from"]
+                .as_array_mut()
+                .expect("a list")
+                .push(json!({
+                    "id": run, "user": l.map(|l| &l.asker),
+                    "question": l.filter(|l| words(l)).map(|l| &l.question),
+                    "at": l.map(|l| l.asked_at), "reward": l.and_then(|l| l.reward),
+                }));
+        }
+    }
+    for l in &log {
+        let Some(s) = &l.session else { continue };
+        let verdicts = s
+            .verdicts
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<Value>(v).ok());
+        for k in &s.served {
+            // Only the notes of the map the reader may read.
+            let Some(v) = notes.get_mut(k) else {
+                continue;
+            };
+            let n = verdicts.as_ref().map(|v| &v["notes"][k]);
+            let helped = n.and_then(|n| n["helped"].as_bool());
+            let e = json!({"id": l.answer_id, "user": l.asker,
+                           "question": words(l).then_some(&l.question), "at": l.asked_at,
+                           "applied": n.and_then(|n| n["applied"].as_bool()), "helped": helped,
+                           "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())});
+            if helped == Some(true) {
+                v["validated_in"]
+                    .as_array_mut()
+                    .expect("a list")
+                    .push(e.clone());
+            }
+            v["served_in"].as_array_mut().expect("a list").push(e);
+        }
+    }
+    for v in notes.values_mut() {
+        for k in ["learned_from", "served_in", "validated_in"] {
+            if let Some(a) = v[k].as_array_mut() {
+                a.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
+            }
+        }
+        let users: BTreeSet<&str> = v["served_in"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["user"].as_str())
+            .collect();
+        let n = users.len();
+        v["people"] = json!(n);
+    }
+    Ok(json!({"notes": notes.into_values().collect::<Vec<_>>(), "map": true}))
+}
+
 /// Every situation `space`'s map holds that `who` may read the map of, each with its note when `who` may read
 /// that too. A situation with neither a note nor linked skills is a bare entry the router doesn't serve: left out.
 pub(crate) async fn listed(

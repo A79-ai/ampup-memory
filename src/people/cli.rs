@@ -303,6 +303,10 @@ pub enum OrgCmd {
         /// its retention, once hidden for MEMSTORE_PURGE_GRACE (7 days) (default false)
         #[arg(long)]
         purge: Option<bool>,
+        /// Whether the org's admins may read each person's activity: their questions, answers and what each
+        /// used (default true)
+        #[arg(long)]
+        activity: Option<bool>,
     },
     /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
     /// tenant counts in the org only from that Organization (for an AmpUp org, its webapp org id)
@@ -1082,6 +1086,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             profile,
             reads,
             purge,
+            activity,
         }) => {
             let settings = directory::Settings {
                 compile: *compile,
@@ -1108,6 +1113,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                         .collect()
                 }),
                 purge: *purge,
+                activity: *activity,
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;

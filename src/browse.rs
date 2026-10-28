@@ -385,6 +385,24 @@ async fn skills(
             let mut v = json!({"path": path, "name": name,
                                "kind": if index { "skill_index" } else { "skill" },
                                "markdown": markdown, "episode_id": id, "occurred_at": at});
+            // The episodes it was compiled from that the caller may read, each with its name; the rest
+            // are only counted.
+            if let Some((meta, _)) = crate::compile::parse_skill(&body) {
+                let vis = session.vis();
+                let (seen, hidden): (Vec<_>, Vec<_>) = meta
+                    .sources
+                    .iter()
+                    .enumerate()
+                    .partition(|(_, e)| vis.can_see_episode(e, who));
+                v["sources"] = json!(
+                    seen.iter()
+                        .map(|(i, e)| json!({"episode_id": e, "name": meta.names.get(*i)}))
+                        .collect::<Vec<_>>()
+                );
+                if !hidden.is_empty() {
+                    v["sources_hidden"] = json!(hidden.len());
+                }
+            }
             if !index {
                 let graph = session
                     .document(store, who, &crate::compile::aip_key(name), None)

@@ -6762,6 +6762,93 @@ async fn directory_change(
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
     }
+    if req["op"] == "activity" {
+        // Each person's activity in the org's memory (or a team's): its admins (and the operator), unless the
+        // org turned it off. Never a service key: what people asked is theirs and their admins' alone.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't read people's activity",
+                who.user()
+            ))
+            .into());
+        }
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s activity (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Refused(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
+        };
+        let (since, _) = audit_window(
+            &json!({"since_secs": req["since_secs"].as_i64().unwrap_or(30 * 86_400)}),
+        )?;
+        let limit = req["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+        let log = crate::qa_log::list(&store, &scope, None).await?;
+        let vis = store.visibility(&scope, crate::MAIN).await?;
+        let mut v =
+            crate::activity::view(&log, req["user"].as_str(), since, limit, who.user(), |e| {
+                vis.can_see_episode(e, who)
+            });
+        v["org"] = json!(org);
+        v["scope"] = json!(scope.to_string());
+        return Ok(v);
+    }
+    if req["op"] == "advice_trail" {
+        // Where each of the team's notes was proposed, used and validated: who ran what, so the org's admins
+        // alone (and the operator), and only where the org shows people's activity.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't read advice's trail",
+                who.user()
+            ))
+            .into());
+        }
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s advice trail (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Refused(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
+        };
+        let mut v = crate::advice::trail(&store, &scope, who, req["key"].as_str()).await?;
+        v["org"] = json!(org);
+        v["scope"] = json!(scope.to_string());
+        return Ok(v);
+    }
     if req["op"] == "learn_advice" {
         // Learning reads every rewarded run in the scope, traces kept to their recorders included, so only the
         // org's admins (or the operator) start it. It runs on: the reply says it started.

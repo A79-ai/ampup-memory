@@ -200,7 +200,8 @@ struct Skill {
 pub(crate) struct Meta {
     slug: String,
     acl: Vec<String>,
-    sources: Vec<String>,
+    /// The episodes it was compiled from.
+    pub(crate) sources: Vec<String>,
     /// Each source's name, as `sources` orders them.
     #[serde(default)]
     pub(crate) names: Vec<String>,

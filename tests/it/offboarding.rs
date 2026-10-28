@@ -732,6 +732,66 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
 
+    // Carol's activity (`/admin {op: activity}`) is her org's admins' to read, no one else's, and none of
+    // theirs where the org turned it off.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "log_answer", "arguments": {"question": "xqcarolasked who owns the launch"}}});
+    let (_, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
+    assert!(raw.contains("answer_id"), "{raw}");
+    let activity = json!({"op": "activity", "org": "acme"});
+    let t = Instant::now();
+    loop {
+        let (status, body) = admin_as(s, &alice, activity.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        if body.contains("xqcarolasked") && body.contains("carol@acme.com") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for (who, req) in [
+        (&bob, activity.clone()),
+        (&gary, activity.clone()),
+        (&ALICE_FILE_KEY.to_string(), activity.clone()),
+        (&bob, json!({"op": "advice_trail", "org": "acme"})),
+        (&gary, json!({"op": "advice_trail", "org": "acme"})),
+        // A team is isolated from the rest of its org, its admins included: Alice isn't in a1.
+        (
+            &alice,
+            json!({"op": "activity", "org": "acme", "team": "a1"}),
+        ),
+        (
+            &alice,
+            json!({"op": "advice_trail", "org": "acme", "team": "a1"}),
+        ),
+    ] {
+        let (status, body) = admin_as(s, who, req.clone()).await;
+        assert_eq!(status, 403, "{req}: {body}");
+        assert!(!body.contains("xqcarolasked"), "{body}");
+    }
+    // The setting is the org's: a team's is refused, never taken and ignored.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "set_settings", "org": "acme", "team": "a1", "settings": {"activity": false}}),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+    let off = json!({"op": "set_settings", "org": "acme", "settings": {"activity": false}});
+    let (status, body) = admin_as(s, &alice, off).await;
+    assert_eq!(status, 200, "{body}");
+    for req in [
+        activity.clone(),
+        json!({"op": "advice_trail", "org": "acme"}),
+    ] {
+        let (status, body) = admin_as(s, &alice, req.clone()).await;
+        assert_eq!(status, 403, "{req}: {body}");
+        assert!(!body.contains("xqcarolasked"), "{body}");
+    }
+    let on = json!({"op": "set_settings", "org": "acme", "settings": {"activity": true}});
+    let (status, body) = admin_as(s, &alice, on).await;
+    assert_eq!(status, 200, "{body}");
+
     // Carol is in a session as she is forgotten: its row is held for the next flush (`memstore::sessions`), not
     // committed yet.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -749,6 +809,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let done: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(done["forgotten"]["acme"]["episodes"], 2, "{body}");
     assert_eq!(done["forgotten"]["acme"]["facts"], 2, "{body}");
+    // Her activity is gone from what her admins read.
+    let (status, body) = admin_as(s, &alice, activity.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("xqcarolasked") && !body.to_lowercase().contains("carol@acme.com"),
+        "{body}"
+    );
     // Gone from every read path, for everyone; the rest of acme's memory stays.
     until(s, "?org=acme", &bob, &acme_ids, "acme after forget", |r| {
         r.as_ref().is_some_and(|r| {

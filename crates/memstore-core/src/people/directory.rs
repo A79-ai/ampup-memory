@@ -806,6 +806,11 @@ pub struct Settings {
     /// set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purge: Option<bool>,
+    /// Whether the org's admins may read each person's activity (`/admin {op: "activity"}`): the questions
+    /// they asked, their sessions' answers, and the facts, episodes and advice each used. An org setting
+    /// (a team's is ignored); on unless set false, for an org that keeps people's questions to themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<bool>,
 }
 
 impl Settings {
@@ -823,6 +828,7 @@ impl Settings {
             && self.profile.is_none()
             && self.reads.is_none()
             && self.purge.is_none()
+            && self.activity.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -839,6 +845,9 @@ impl Settings {
         }
         if other.advice.is_some() {
             self.advice = other.advice;
+        }
+        if other.activity.is_some() {
+            self.activity = other.activity;
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
@@ -1746,6 +1755,15 @@ impl Directory {
         self.setting(scope, |s| s.advice, self.holds(scope))
     }
 
+    /// Whether `org`'s admins may read each person's activity (its `activity` setting): on unless the org set it
+    /// false.
+    pub fn shows_activity(&self, org: &str) -> bool {
+        self.orgs
+            .get(org)
+            .and_then(|o| o.settings.activity)
+            .unwrap_or(true)
+    }
+
     /// Whether advice in `scope` serves a situation's note with its linked procedures (`crate::advice`): its
     /// team's `advice_procedures` setting, else its org's; off (the note alone) where neither sets it, and in a
     /// scope the directory doesn't hold.
@@ -2273,6 +2291,7 @@ impl Change {
                     && settings.advice_curation.is_none()
                     && settings.purge.is_none()
                     && settings.profile.is_none()
+                    && settings.activity.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2783,9 +2802,12 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             vec![e]
         }
         Change::SetSettings { team, settings, .. } => {
+            if team.is_some() && settings.activity.is_some() {
+                refuse!("activity is the org's setting, not a team's: set it without a team");
+            }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

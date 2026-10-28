@@ -31,6 +31,7 @@ macro_rules! eprintln {
     };
 }
 
+pub mod activity;
 pub mod advice;
 pub mod advice_curate;
 pub mod advice_files;
