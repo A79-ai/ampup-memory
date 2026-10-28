@@ -5007,6 +5007,8 @@ impl Store {
                 cached.entry(k.clone()).or_insert_with(|| b.clone());
             }
         }
+        let t_tail = Instant::now();
+        let read_now = std::sync::atomic::AtomicUsize::new(0);
         let reads = tasks
             .into_iter()
             .map(|t| (file_key(&t), t))
@@ -5014,14 +5016,25 @@ impl Store {
             .map(|(k, task)| {
                 let hit = cached.get(&k).cloned();
                 let table = &table;
+                let read_now = &read_now;
                 async move {
                     if let Some(b) = hit {
                         return Ok::<_, anyhow::Error>((k, b));
                     }
+                    read_now.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok((k, Arc::new(read_task(table, task).await?)))
                 }
             });
         let tail = futures::future::try_join_all(reads).await?;
+        // Unindexed files read from storage: how many, and how long, when it was slow.
+        let read_now = read_now.into_inner();
+        if t_tail.elapsed() > Duration::from_secs(1) {
+            eprintln!(
+                "memstore: slow tail of {ns}: {} ms reading {read_now} of {} unindexed files",
+                t_tail.elapsed().as_millis(),
+                tail.len()
+            );
+        }
         self.tail
             .lock()
             .unwrap()
@@ -7424,10 +7437,12 @@ async fn load_plan(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<FileSc
 
 async fn load_plan_once(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<FileScanTask>)> {
     let ident = TableIdent::new(NamespaceIdent::new(ns.into()), FACTS.into());
+    let t0 = Instant::now();
     let table = catalog
         .load_table(&ident)
         .await
         .with_context(|| format!("load table {ns}.{FACTS}"))?;
+    let loaded = t0.elapsed();
     let tasks = match table.metadata().current_snapshot() {
         None => vec![],
         Some(_) => {
@@ -7441,6 +7456,16 @@ async fn load_plan_once(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<F
                 .await?
         }
     };
+    // A plan that takes long says where: the table's metadata, or listing its files from the manifests.
+    if t0.elapsed() > Duration::from_secs(1) {
+        eprintln!(
+            "memstore: slow plan of {ns}: {} ms ({} ms loading the table, {} snapshots, then {} files planned)",
+            t0.elapsed().as_millis(),
+            loaded.as_millis(),
+            table.metadata().snapshots().count(),
+            tasks.len()
+        );
+    }
     Ok((table, tasks))
 }
 
