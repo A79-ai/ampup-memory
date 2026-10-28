@@ -31,6 +31,7 @@ iceberg-catalog-rest.workspace = true
 iceberg-storage-opendal.workspace = true
 opendal.workspace = true
 lance.workspace = true
+datafusion.workspace = true
 lance-index.workspace = true
 lance-tokenizer.workspace = true
 toml_edit.workspace = true

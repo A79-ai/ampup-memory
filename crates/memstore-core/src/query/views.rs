@@ -69,6 +69,11 @@ impl View {
             View::Values(m) => m.values().map(Vec::len).sum(),
             View::Names(m) => m.values().map(Vec::len).sum(),
             // A group or a cited fact weighs about what a kept value does.
+            View::Answer(a) if a["rows"].is_array() => a["rows"].as_array().map_or(1, |r| {
+                r.iter()
+                    .map(|r| 1 + r["cites"].as_array().map_or(0, Vec::len))
+                    .sum()
+            }),
             View::Answer(a) => a["groups"].as_array().map_or(1, |g| {
                 g.iter()
                     .map(|g| {

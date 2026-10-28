@@ -12,6 +12,7 @@ pub use bytes;
 pub use chrono;
 pub use clap;
 pub use csv;
+pub use datafusion;
 pub use ed25519_dalek;
 pub use fastembed;
 pub use futures;

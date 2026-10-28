@@ -213,6 +213,18 @@ async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
     id
 }
 
+/// A schema whose SQL metric reads every deal's owner and cites it (the facts `seed` writes): a named metric is
+/// one more read path, and its kept answer one more place memory could outlive a forget.
+pub(crate) fn owners_schema() -> memstore::query::schema::Schema {
+    serde_json::from_value(
+        json!({"name": "owners", "mode": "open", "types": {"deal": {}},
+        "metrics": {"owners": {"tags": ["deals"], "types": ["deal"],
+            "sql": "SELECT value AS owner, count(*) AS deals, array_agg(fact_id) AS fact_ids \
+                    FROM current WHERE predicate = 'owner' GROUP BY value"}}}),
+    )
+    .unwrap()
+}
+
 /// Who reads.
 #[derive(Clone)]
 enum Kind {
@@ -441,6 +453,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         episodes: vec![],
     };
     for (scope, tag) in &scopes {
+        store
+            .set_schema(scope, "main", "test", &owners_schema(), false)
+            .await
+            .unwrap();
         let id = seed(&store, scope, tag).await;
         tags.memory
             .entry(scope.to_string())
@@ -767,7 +783,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 ),
                 (
                     "/query",
-                    json!({"calls": [[{"find": "entities", "include": ["evidence"], "limit": 500}]]}),
+                    json!({"calls": [[{"find": "entities", "type": "deal", "include": ["evidence"], "limit": 500}]]}),
                     &mine_facts,
                 ),
                 (
@@ -778,7 +794,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 // A count's citations: each group's members and the facts that put them there.
                 (
                     "/query",
-                    json!({"calls": [[{"find": "count", "group_by": "owner", "include": ["evidence"], "limit": 500}]]}),
+                    json!({"calls": [[{"find": "count", "type": "deal", "group_by": "owner", "include": ["evidence"], "limit": 500}]]}),
+                    &mine_facts,
+                ),
+                // The named metrics, a SQL one among them: its rows and the facts they cite.
+                (
+                    "/query",
+                    json!({"calls": [[{"find": "metrics", "include": ["evidence"], "limit": 500}]]}),
                     &mine_facts,
                 ),
                 (
@@ -896,7 +918,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 ),
                 (
                     "query_memory",
-                    json!({"query": {"find": "count", "group_by": "owner", "include": ["evidence"], "limit": 500}}),
+                    json!({"query": {"find": "count", "type": "deal", "group_by": "owner", "include": ["evidence"], "limit": 500}}),
+                    mine_facts.clone(),
+                ),
+                (
+                    "query_memory",
+                    json!({"query": {"find": "metrics", "include": ["evidence"], "limit": 500}}),
                     mine_facts.clone(),
                 ),
                 (

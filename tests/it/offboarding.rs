@@ -181,6 +181,11 @@ async fn reads(s: &str, sel: &str, bearer: &str, ids: &[&str]) -> Option<String>
             "/query",
             json!({"data": [[0, {"find": "passages", "text": "note owner", "limit": 100}]]}),
         ),
+        // The named metrics' answers (kept between reads) and the facts they cite.
+        (
+            "/query",
+            json!({"data": [[0, {"find": "metrics", "include": ["evidence"], "limit": 500}]]}),
+        ),
     ];
     for id in ids {
         paths.push(("/episode", json!({"data": [[0, id]]})));
@@ -387,6 +392,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let acme = Scope::org("acme").unwrap();
     let a1 = Scope::team("acme", "a1").unwrap();
     let globex = Scope::org("globex").unwrap();
+    // A SQL metric over the deals' owners on each: its kept answer is read below before and after the forget.
+    for s in [&acme, &a1, &globex] {
+        store
+            .set_schema(s, "main", "test", &crate::isolation::owners_schema(), false)
+            .await
+            .unwrap();
+    }
     let org_note = seed(&store, &acme, "xqorgalpha").await;
     let team_note = seed(&store, &a1, "xqteamalpha").await;
     let b_note = seed(&store, &globex, "xqorgbeta").await;

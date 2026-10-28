@@ -26,6 +26,7 @@
 //! The caller's identity is never a clause: every fact is filtered by what they may see.
 
 pub mod schema;
+pub mod sql;
 mod views;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -177,6 +178,8 @@ pub struct Query {
     pub metrics: Vec<Metric>,
     /// For `find: metrics`: only the named metrics with one of these tags (none: all).
     pub tags: Vec<String>,
+    /// For `find: metrics`: only these named metrics (none: all).
+    pub names: Vec<String>,
     pub order: Option<Order>,
     pub evidence: bool,
     pub about: Option<About>,
@@ -224,7 +227,7 @@ impl Query {
         const KEYS: &[&str] = &[
             "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
             "metrics", "order", "include", "limit", "cursor", "about", "evidence", "recency",
-            "diverse", "tags",
+            "diverse", "tags", "names",
         ];
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return bad(format!(
@@ -486,6 +489,7 @@ impl Query {
             group_by: parse_group_by(o.get("group_by"))?,
             metrics,
             tags: strings("tags")?.unwrap_or_default(),
+            names: strings("names")?.unwrap_or_default(),
             order,
             evidence: !include.is_empty(),
             about,
@@ -797,7 +801,22 @@ fn expand_metric(v: &Value, schema: Option<&Schema>) -> Result<Value> {
     let Some(def) = schema.and_then(|s| s.metrics.get(name)) else {
         return bad(format!("no metric {name:?} (metrics: {})", known()));
     };
-    let mut q = def.query.clone();
+    let Some(mut q) = def.query.clone() else {
+        // A SQL metric is answered as written: only how much it cites can change.
+        let mut q = json!({"find": "metrics", "names": [name]});
+        for (k, extra) in v.as_object().into_iter().flatten() {
+            match k.as_str() {
+                "metric" => {}
+                "limit" | "include" => q[k.as_str()] = extra.clone(),
+                other => {
+                    return bad(format!(
+                        "metric {name} is SQL: it takes limit and include, not {other:?}"
+                    ));
+                }
+            }
+        }
+        return Ok(q);
+    };
     for (k, extra) in v.as_object().into_iter().flatten() {
         match k.as_str() {
             "metric" => {}
@@ -2687,6 +2706,9 @@ impl Exec<'_> {
             if !q.tags.is_empty() && !def.tags.iter().any(|t| q.tags.contains(t)) {
                 continue;
             }
+            if !q.names.is_empty() && !q.names.contains(name) {
+                continue;
+            }
             for t in &def.tags {
                 by_tag.entry(t).or_default().push(name);
             }
@@ -2694,10 +2716,21 @@ impl Exec<'_> {
             if q.evidence {
                 call["include"] = json!(["evidence"]);
             }
-            let mq = Query::parse(&expand_metric(&call, Some(&schema))?, self.now)?;
-            let key = self.view_key(What::Metric(call.to_string())).await?;
+            // The definition too: an edited metric is answered anew, though the facts it reads didn't change.
+            let key = self
+                .view_key(What::Metric(format!(
+                    "{call} {}",
+                    serde_json::to_string(def)?
+                )))
+                .await?;
             let view = views::get_or_build(key, self.session.vis_arc(), || async {
-                let mut answer = Box::pin(self.count(&mq)).await?;
+                let mut answer = match &def.sql {
+                    Some(sql) => Box::pin(self.sql_metric(sql, &def.types, q)).await?,
+                    None => {
+                        let mq = Query::parse(&expand_metric(&call, Some(&schema))?, self.now)?;
+                        Box::pin(self.count(&mq)).await?
+                    }
+                };
                 answer["computed_at"] = json!(schema::format_instant(self.now));
                 Ok(View::Answer(Arc::new(answer)))
             })
@@ -2714,6 +2747,66 @@ impl Exec<'_> {
             }));
         }
         Ok(json!({"find": "metrics", "total": metrics.len(), "tags": by_tag, "metrics": metrics}))
+    }
+
+    /// A SQL metric's answer: its rows over the caller's visible facts of `types` (`sql::run`), each row's
+    /// `fact_ids` turned into citations (up to `q.limit`, with `q.evidence`) from those same facts only.
+    async fn sql_metric(&self, sql: &str, types: &[String], q: &Query) -> Result<Value> {
+        let schema = self.schema.clone();
+        let ty_of = |f: &Fact| -> Option<String> {
+            f.entity_type.clone().or_else(|| {
+                schema
+                    .as_deref()
+                    .and_then(|s| s.entity_type(&f.entity))
+                    .map(String::from)
+            })
+        };
+        let wanted = |f: &Fact| ty_of(f).is_some_and(|t| types.contains(&t));
+        let mut filter = types
+            .iter()
+            .map(|t| Filter::Eq(Col::EntityType, Lit::Str(t.clone())))
+            .collect::<Vec<_>>();
+        // Facts written before the scope had a schema carry no type: their ids say it.
+        filter.push(Filter::Null(Col::EntityType));
+        let filter = Filter::Or(filter);
+        let mut history = self.visible(&filter, Time::All).await?;
+        history.retain(wanted);
+        let mut now = self.visible(&filter, Time::Now).await?;
+        now.retain(wanted);
+        let current = self.current(now, Time::Now).await?;
+        // A query that fails (too long, too big) is answered with why, and that answer is kept like any
+        // other: asking again before the facts change doesn't run it again.
+        let (columns, rows) = match sql::run(sql, &history, &current, &ty_of).await {
+            Ok(r) => r,
+            Err(e) => return Ok(json!({"find": "sql", "error": format!("{e:#}")})),
+        };
+        let by_id: HashMap<&str, &Fact> = history
+            .iter()
+            .chain(&current)
+            .map(|f| (f.fact_id.as_str(), f))
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let cited = sql::take_cites(&mut row)?;
+            let mut row = Value::Object(row);
+            if q.evidence {
+                let facts: Vec<Value> = cited
+                    .iter()
+                    .filter_map(|id| by_id.get(id.as_str()))
+                    .take(q.limit)
+                    .map(|f| {
+                        let mut v = self.json_value(f, true);
+                        v["entity"] = json!(f.entity);
+                        v["predicate"] = json!(f.predicate);
+                        v
+                    })
+                    .collect();
+                row["cites"] = json!(facts);
+            }
+            out.push(row);
+        }
+        let columns: Vec<String> = columns.into_iter().filter(|c| c != sql::CITES).collect();
+        Ok(json!({"find": "sql", "total": out.len(), "columns": columns, "rows": out}))
     }
 
     async fn changes(&self, q: &Query) -> Result<Value> {

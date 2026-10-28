@@ -197,8 +197,17 @@ pub struct MetricDef {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// A `find: count` query. A caller may add `where` clauses and set `time`, `group_by` and
-    /// `limit`; the rest stays as written.
-    pub query: serde_json::Value,
+    /// `limit`; the rest stays as written. A metric has this or `sql`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<serde_json::Value>,
+    /// A SQL `SELECT` over the reader's visible facts of `types` (see `crate::query::sql`): tables
+    /// `facts` (their whole history) and `current` (what holds now). A `fact_ids` column (a list of fact
+    /// ids) cites each row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    /// The entity types `sql` reads: only their facts are loaded into its tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
 }
 
 fn first_version() -> u32 {
@@ -490,7 +499,28 @@ impl Schema {
                     "metric {m}: tag {t:?} must be lower_snake_case and not start with _"
                 );
             }
-            let q = def.query.as_object();
+            match (&def.query, &def.sql) {
+                (Some(_), None) => ensure!(
+                    def.types.is_empty(),
+                    "metric {m}: types is for a sql metric (a query names its type)"
+                ),
+                (None, Some(sql)) => {
+                    ensure!(
+                        !def.types.is_empty(),
+                        "metric {m}: sql needs the types it reads"
+                    );
+                    for t in &def.types {
+                        ensure!(
+                            self.types.contains_key(t),
+                            "metric {m}: type {t:?} is not one this schema declares"
+                        );
+                    }
+                    super::sql::check(sql).map_err(|e| anyhow::anyhow!("metric {m}: {e:#}"))?;
+                    continue;
+                }
+                _ => anyhow::bail!("metric {m}: give it a query or sql, not both"),
+            }
+            let q = def.query.as_ref().and_then(|q| q.as_object());
             ensure!(
                 q.and_then(|q| q.get("find")).and_then(|f| f.as_str()) == Some("count"),
                 "metric {m}: query must be an object with \"find\": \"count\""

@@ -30,6 +30,8 @@ opendal = { version = "0.57", features = ["services-gcs", "services-s3", "servic
 # Only the object stores memstore keeps indexes in (a local path, gs://, s3://, abfss://). Lance's defaults add OSS,
 # COS, TOS, GooseFS, Hugging Face and geo: 113 build units, about an eighth of a cold build.
 lance = { version = "13", default-features = false, features = ["aws", "azure", "gcp"] }
+# Named metrics written as SQL, run over a reader's visible facts: the DataFusion Lance already builds, with its features.
+datafusion = { version = "54", default-features = false, features = ["crypto_expressions", "datetime_expressions", "encoding_expressions", "nested_expressions", "regex_expressions", "sql", "string_expressions", "unicode_expressions"] }
 lance-index = "13"
 lance-tokenizer = "13"
 toml_edit = "0.25"
