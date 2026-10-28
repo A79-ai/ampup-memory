@@ -1720,9 +1720,16 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         )
         .await
         .unwrap();
+    // And read by no one but the dreamer: hashes of keys a reader could guess would tell them a forgotten person
+    // was in memory.
     for rec in &weighed {
-        assert!(rec.acl == [eng] || rec.acl == [sales], "{:?}", rec.acl);
+        assert_eq!(rec.acl, [memstore::dream::WEIGHED_ACL], "{rec:?}");
         let body = String::from_utf8_lossy(&bodies[&rec.episode_id]).to_string();
+        assert!(
+            body.contains(&format!("\"audience\":\"{eng}\""))
+                || body.contains(&format!("\"audience\":\"{sales}\"")),
+            "{body}"
+        );
         for word in [
             "gke",
             "zzsales",
@@ -1802,6 +1809,10 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
     assert!(env.readable(&alice, &eng_records).await.iter().all(|r| *r));
     assert!(env.readable(&carol, &eng_records).await.iter().all(|r| !r));
     assert!(env.readable(&bob, &eng_records).await.iter().all(|r| !r));
+    let weighed_ids: Vec<&str> = weighed.iter().map(|e| e.episode_id.as_str()).collect();
+    for who in [&alice, &carol, &bob] {
+        assert!(env.readable(who, &weighed_ids).await.iter().all(|r| !r));
+    }
 
     // A forget of what a decision rests on: the alias that drew on the page's note goes at once, and the ending
     // whose newer value is forgotten is released by the next pass.

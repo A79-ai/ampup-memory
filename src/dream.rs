@@ -87,6 +87,10 @@ pub const ALIASES: &str = "dream/alias/";
 /// Where a pass records what it weighed for one audience, `dream/weighed/<audience>/<when>`: hashes of the parts of
 /// things and of the names it weighed, and the newest commit it saw. Not a decision: nothing rests on it.
 pub const WEIGHED: &str = "dream/weighed/";
+/// The ACL of a weighed record: an entry no reader holds (no sign-in names an address under `.invalid`), so only the
+/// dreamer reads it, from storage. Its hashes are of keys a reader could guess (`contact:jane@acme.com`): one
+/// readable by the audience would let them confirm that a person was in memory after their facts were forgotten.
+pub const WEIGHED_ACL: &str = "user:dream@memstore.invalid";
 /// The tag on every fact a dream writes: search never serves its names as hits ([`crate::dream_name`]).
 pub const TAG: &str = crate::DREAM_TAG;
 /// A release is committed as `dream:<model>@<version>/release`: withdrawn with the dreamer, and not a pass (the
@@ -680,6 +684,19 @@ struct Writes {
 impl Writes {
     /// A decision's record: an engine document of ids only, filed under `key`, readable by `entry`. It occurred
     /// when the newest fact it rests on became true, so it never makes the memory look newer than it is.
+    /// What a pass weighed for an audience, as a record only the dreamer reads ([`WEIGHED_ACL`]).
+    fn weighed(&mut self, reader: &str, key: String, body: Value, at: i64) {
+        let mut e = Episode::sourced(
+            &format!("{SOURCE}{reader}"),
+            body.to_string().as_bytes(),
+            &[WEIGHED_ACL],
+        )
+        .without_text_index()
+        .version_of(&key);
+        e.occurred_at = at;
+        self.records.push(e);
+    }
+
     fn record(&mut self, reader: &str, entry: &str, key: String, body: Value, at: i64) -> String {
         let mut e = Episode::sourced(
             &format!("{SOURCE}{reader}"),
@@ -929,9 +946,8 @@ async fn run(
         let when = now_micros();
         let body = json!({"dream": cx.reader, "kind": "weighed", "audience": cx.entry, "seen": seen,
                           "at": when, "parts": parts, "names": names});
-        writes.record(
+        writes.weighed(
             cx.reader,
-            cx.entry,
             format!("{WEIGHED}{}/{when}", cx.entry),
             body,
             seen,
@@ -978,14 +994,18 @@ async fn release(
         let (true, Some(key)) = (source.starts_with(SOURCE), doc) else {
             continue;
         };
-        // What a pass weighed rests on no fact: it is never released.
-        if key.starts_with(WEIGHED) {
-            continue;
-        }
         let Some(acl) = v.vis.acls.get(id) else {
             continue;
         };
         if acl.iter().all(|a| a == FORGOTTEN) {
+            continue;
+        }
+        // What a pass weighed rests on no fact: kept, unless its audience may read it (one written before
+        // `WEIGHED_ACL`), which goes; the next pass weighs those parts again.
+        if key.starts_with(WEIGHED) {
+            if acl.iter().any(|a| a != WEIGHED_ACL) {
+                gone.push((id, key));
+            }
             continue;
         }
         let readers = audience(acl);
@@ -1003,10 +1023,13 @@ async fn release(
     }
     gone.sort();
     for (id, key) in &gone {
-        report.decisions.push(json!({
-            "kind": "release", "record": key, "episode": id,
-            "why": "a fact it rests on is gone for its audience",
-        }));
+        let why = match key.starts_with(WEIGHED) {
+            true => "its audience may read what it hashed",
+            false => "a fact it rests on is gone for its audience",
+        };
+        report
+            .decisions
+            .push(json!({"kind": "release", "record": key, "episode": id, "why": why}));
         if !dry_run {
             store
                 .change_acl(
