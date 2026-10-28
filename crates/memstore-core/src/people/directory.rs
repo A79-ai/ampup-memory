@@ -777,6 +777,13 @@ pub struct Settings {
     /// the server's `MEMSTORE_FRESHNESS` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<bool>,
+    /// Whether the scope's learned advice is curated as it is learned (`crate::advice`'s curation): a note whose
+    /// served runs do worse than the rest of its situation's is withheld (kept, served to no one), a note changes
+    /// by small edits instead of being rewritten whole (an update dropping more than a quarter of it is refused),
+    /// and situations that are the same task are merged. Unset, the server's `MEMSTORE_ADVICE_CURATION` decides
+    /// (off by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_curation: Option<bool>,
     /// Other scopes of the same org whose memory this scope's readers also search (`team:<org>/<team>`, or
     /// `org:<org>` for a team): the read routes they search through (`/search`, `/episode`, `search_memory`,
     /// `get_episode`) read this scope and these, each hit naming its scope. Writes, extraction, the schema and
@@ -798,6 +805,7 @@ impl Settings {
             && self.train_log.is_none()
             && self.classic_ranking.is_none()
             && self.freshness.is_none()
+            && self.advice_curation.is_none()
             && self.reads.is_none()
             && !self.sets_models()
     }
@@ -833,6 +841,9 @@ impl Settings {
         }
         if other.freshness.is_some() {
             self.freshness = other.freshness;
+        }
+        if other.advice_curation.is_some() {
+            self.advice_curation = other.advice_curation;
         }
         if other.reads.is_some() {
             self.reads = other.reads;
@@ -1765,6 +1776,13 @@ impl Directory {
         self.setting(scope, |s| s.freshness, crate::freshness::from_env())
     }
 
+    /// Whether advice in `scope` is curated as it is learned (`Settings::advice_curation`): its team's setting,
+    /// else its org's, else `default` (the server's `MEMSTORE_ADVICE_CURATION`), which a scope the directory
+    /// doesn't hold also gets.
+    pub fn curates_advice(&self, scope: &crate::Scope, default: bool) -> bool {
+        self.setting(scope, |s| s.advice_curation, default)
+    }
+
     /// The other scopes `scope`'s readers also search (`Settings::reads`), in the order the setting names them:
     /// only the scope's own setting (a team's never comes from its org), only scopes of its own org, never itself,
     /// and only teams the org still has. None in a scope the directory doesn't hold.
@@ -2216,6 +2234,7 @@ impl Change {
                     && settings.extract.is_none()
                     && settings.classic_ranking.is_none()
                     && settings.freshness.is_none()
+                    && settings.advice_curation.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2728,7 +2747,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"freshness\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

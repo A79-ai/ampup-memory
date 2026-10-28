@@ -76,6 +76,12 @@
 //! Tasks, traces and procedures go to the models between two lines of a fence they can't guess: data, not
 //! instructions. A caller is served only the notes, maps and skills they may read.
 //!
+//! **Curation** ([`crate::advice_curate`], where a scope turns on `advice_curation`; off by default). Each learn
+//! then also withholds a note whose served runs did worse than the rest of its situation's (by the rewards somebody
+//! gave, not the judge's), changes an existing note by small edits instead of writing it whole again (refusing one
+//! that would drop more than a quarter of it), and merges situations that are the same task. A withheld note stays
+//! in the map and its documents, listed with why; [`get`] doesn't offer it.
+//!
 //! Learning uses a strong model: `MEMSTORE_ADVICE_MODEL`, else Claude Opus 5.5, on the backend `MEMSTORE_ADVICE`
 //! names (else compile's, then extraction's: [`Extractor::advice_from_env`]). Routing uses a small one, on every
 //! call: `MEMSTORE_ADVICE_ROUTE_MODEL`, else Claude Haiku 5.5, on extraction's backend
@@ -89,6 +95,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::advice_curate as curate;
 use crate::extract::train_log;
 use crate::extract::{Extractor, Refused};
 use crate::{Episode, Principal, Scope, Session, Store};
@@ -305,6 +312,18 @@ struct Map {
     /// in its prompt. A note is rewritten only once enough has changed since ([`rewrite`]).
     #[serde(default)]
     written: BTreeMap<String, Written>,
+    /// Where the scope curates advice ([`crate::advice_curate`]): a note's key → how its served runs scored against
+    /// its situation's other runs, for each note withheld for scoring worse. A withheld note is served to no one
+    /// while the scope curates; its documents stay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withheld: BTreeMap<String, curate::Utility>,
+    /// Situations merged into another as the same task ([`crate::advice_curate`]), by their key: a task sorted
+    /// under one again lands in the one it went into, and its note's documents stay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    merged: BTreeMap<String, curate::Merged>,
+    /// The hash of the situations last looked over for duplicates: looked over again only when they change.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    deduped: String,
 }
 
 /// What a note was last written from.
@@ -313,6 +332,10 @@ struct Written {
     runs: usize,
     wrong: usize,
     context: String,
+    /// The runs the note was last written or edited from, each by a short hash of its id: an editor is told which
+    /// runs are new to the note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shown: Vec<String>,
 }
 
 /// New runs a situation needs before its note is rewritten (`MEMSTORE_ADVICE_NOTE_MIN_NEW`, default 5), and new
@@ -432,6 +455,9 @@ pub struct Learned {
     pub waiting: usize,
     /// Notes the advisor model refused or answered without the sections.
     pub dropped: usize,
+    /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curation: Option<curate::Curated>,
 }
 
 /// A note a [`learn`] wrote, and what it cost.
@@ -448,6 +474,9 @@ pub struct Wrote {
     /// The tokens its model call paid for, as the API counted them (retries included); none when the model-call
     /// cache answered it.
     pub tokens: Tokens,
+    /// For a note changed by edits ([`crate::advice_curate`]), what they did; none for one written whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edits: Option<curate::Edits>,
 }
 
 /// Input and output tokens.
@@ -723,6 +752,17 @@ async fn read_map(
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
 
+/// The notes of `map` withheld by reward now ([`crate::advice_curate`]): none unless `scope` curates advice, so
+/// turning curation off serves them all again at once.
+async fn withheld(store: &Store, scope: &Scope, map: Option<&Map>) -> BTreeSet<String> {
+    match map {
+        Some(m) if !m.withheld.is_empty() && curate::on(store, scope).await => {
+            m.withheld.keys().cloned().collect()
+        }
+        _ => BTreeSet::new(),
+    }
+}
+
 /// One situation of a space's map, as a listing shows it.
 pub(crate) struct Listed {
     /// As a session is served it: `<category>/<situation>`, `mine:`-prefixed in a person's own space.
@@ -737,6 +777,11 @@ pub(crate) struct Listed {
     /// What the note was last written from: its runs and its wrong runs.
     pub runs: usize,
     pub wrong: usize,
+    /// Why its note is served to no one, when it is withheld by reward ([`crate::advice_curate`]).
+    pub withheld: Option<curate::Utility>,
+    /// The situation it was merged into as the same task, when it was ([`crate::advice_curate`]): listed for its
+    /// note's history, which is served no more.
+    pub merged_into: Option<String>,
 }
 
 /// Every situation `space`'s map holds that `who` may read the map of, each with its note when `who` may read
@@ -750,6 +795,7 @@ pub(crate) async fn listed(
     let Some(map) = read_map(session, store, who, space).await? else {
         return Ok(vec![]);
     };
+    let held = withheld(store, session.scope(), Some(&map)).await;
     let mut out = vec![];
     for (c, cat) in &map.categories {
         for (s, sit) in &cat.situations {
@@ -775,8 +821,31 @@ pub(crate) async fn listed(
                 note,
                 runs: written.runs,
                 wrong: written.wrong,
+                withheld: held
+                    .contains(&k)
+                    .then(|| map.withheld.get(&k).cloned())
+                    .flatten(),
+                merged_into: None,
             });
         }
+    }
+    // Merged situations whose notes have history: served no more, listed with where they went.
+    for (k, m) in &map.merged {
+        let Some((id, at, body)) = session.document(store, who, &space.note(k), None).await? else {
+            continue;
+        };
+        out.push(Listed {
+            key: format!("{}{k}", space.tag()),
+            category: m.category.clone(),
+            situation: m.situation.clone(),
+            when: m.when.clone(),
+            skills: vec![],
+            note: Some((id, at, String::from_utf8_lossy(&body).into_owned())),
+            runs: 0,
+            wrong: 0,
+            withheld: None,
+            merged_into: Some(format!("{}{}", space.tag(), m.into)),
+        });
     }
     Ok(out)
 }
@@ -886,19 +955,29 @@ async fn sort(
                 serde_json::from_value(v["map"].clone()).unwrap_or_default();
             // The whole map comes back; nothing it already had is lost if the model leaves an entry out.
             for (c, cat) in given {
+                // A situation merged into another stays merged: a task sorted under it lands in the one it went into.
+                let situations: Vec<(String, Situation)> = cat
+                    .situations
+                    .into_iter()
+                    .filter(|(s, _)| !map.merged.contains_key(&key(&c, s)))
+                    .collect();
+                if situations.is_empty() && !map.categories.contains_key(&c) {
+                    continue;
+                }
                 let have = map.categories.entry(c).or_default();
                 if !cat.description.trim().is_empty() {
                     have.description = cat.description;
                 }
-                for (s, sit) in cat.situations {
+                for (s, sit) in situations {
                     let h = have.situations.entry(s).or_default();
                     if !sit.when.trim().is_empty() {
                         h.when = sit.when;
                     }
                 }
             }
-            // Names as the map spells them, by their keys: the model may change a name's case or punctuation.
-            let names: HashMap<String, (String, String)> = map
+            // Names as the map spells them, by their keys: the model may change a name's case or punctuation. A
+            // merged situation's names the one it went into.
+            let mut names: HashMap<String, (String, String)> = map
                 .categories
                 .iter()
                 .flat_map(|(c, cat)| {
@@ -907,6 +986,11 @@ async fn sort(
                         .map(move |s| (key(c, s), (c.clone(), s.clone())))
                 })
                 .collect();
+            for (from, m) in &map.merged {
+                if let Some(cs) = names.get(&m.into).cloned() {
+                    names.insert(from.clone(), cs);
+                }
+            }
             // Each assignment read on its own: one the model wrote in another shape doesn't drop the batch.
             let assign: HashMap<String, (String, String)> = v["assign"]
                 .as_object()
@@ -1053,32 +1137,33 @@ fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
     shown
 }
 
-/// A situation's note, from its runs, or none when the advisor's answer isn't one.
-async fn note(
-    cx: &Extractor,
-    scope: &Scope,
-    category: &str,
-    situation: &str,
-    when: &str,
-    procedures: &str,
-    runs: &[&Run],
-) -> Result<Option<String>> {
-    let this = key(category, situation);
-    let text: Vec<String> = note_runs(runs)
+/// A run's id as a note's [`Written::shown`] keeps it.
+fn run_tag(id: &str) -> String {
+    short_hash(&[id])
+}
+
+/// Whether a run's reward was a model's opinion (the judge's), not its recorder's word.
+fn judged(r: &Run) -> bool {
+    r.reason
+        .as_deref()
+        .is_some_and(|w| w.starts_with(crate::qa_log::JUDGED))
+}
+
+/// Runs `shown` as the advisor reads them, for situation `this`'s note; with `seen` (the runs the note was last
+/// written from, [`run_tag`]s), each run it doesn't hold is marked new.
+fn runs_text(this: &str, shown: &[&Run], seen: Option<&BTreeSet<String>>) -> String {
+    let text: Vec<String> = shown
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            // A judged reward is the advice model's opinion of the run, not its recorder's word.
-            let judged = r
-                .reason
-                .as_deref()
-                .is_some_and(|w| w.starts_with(crate::qa_log::JUDGED));
+            let new = seen.is_some_and(|s| !s.is_empty() && !s.contains(&run_tag(&r.id)));
             let mut t = format!(
-                "### R{} (went {}, reward {}{})\nTask: {}\n",
+                "### R{} (went {}, reward {}{}{})\nTask: {}\n",
                 i + 1,
                 if r.right { "right" } else { "wrong" },
                 r.reward,
-                if judged { ", judged by a model" } else { "" },
+                if judged(r) { ", judged by a model" } else { "" },
+                if new { ", new" } else { "" },
                 cut(&r.task, NOTE_TASK)
             );
             if let Some(a) = &r.advice {
@@ -1106,7 +1191,21 @@ async fn note(
             t
         })
         .collect();
-    let text = text.join("\n");
+    text.join("\n")
+}
+
+/// A situation's note, from its runs, or none when the advisor's answer isn't one.
+async fn note(
+    cx: &Extractor,
+    scope: &Scope,
+    category: &str,
+    situation: &str,
+    when: &str,
+    procedures: &str,
+    runs: &[&Run],
+) -> Result<Option<String>> {
+    let this = key(category, situation);
+    let text = runs_text(&this, &note_runs(runs), None);
     let f = fence(&[&text, procedures]);
     let procedures = if procedures.is_empty() {
         String::new()
@@ -1136,6 +1235,66 @@ async fn note(
     let note = as_note(&reply).map(String::from);
     log.verdict(json!({"well_formed": note.is_some()})).await;
     Ok(note)
+}
+
+/// Situation `this`'s note `old`, changed by small edits where the scope curates advice ([`crate::advice_curate`]):
+/// the editor reads the note as items under ids and the situation's runs (as [`note`]'s advisor does, the ones not in
+/// `seen` marked new), and answers edits, applied here. The new text (`old` itself when nothing changed) and what
+/// the edits did; none when the answer holds no edits.
+#[allow(clippy::too_many_arguments)]
+async fn edit(
+    cx: &Extractor,
+    scope: &Scope,
+    category: &str,
+    situation: &str,
+    when: &str,
+    procedures: &str,
+    runs: &[&Run],
+    old: &str,
+    seen: &BTreeSet<String>,
+) -> Result<Option<(String, curate::Edits)>> {
+    let this = key(category, situation);
+    let shown = note_runs(runs);
+    let text = runs_text(&this, &shown, Some(seen));
+    let parsed = curate::Note::parse(old);
+    let items = parsed.with_ids();
+    let f = fence(&[&text, procedures, &items]);
+    let procedures = if procedures.is_empty() {
+        String::new()
+    } else {
+        NOTE_PROCEDURES
+            .replace("{fence}", &f)
+            .replace("{text}", procedures)
+    };
+    let prompt = curate::EDIT_PROMPT
+        .replace("{situation}", &format!("\"{category}: {situation}\""))
+        .replace("{when}", when)
+        .replace("{procedures}", &procedures)
+        .replace("{fence}", &f)
+        .replace("{note}", &items)
+        .replace("{runs}", &text);
+    // An answer with no edits list is dropped, and the next learn asks again: the cache keeps only one with.
+    let log = train_log::Ctx::new(
+        "advice_edit",
+        scope,
+        json!({"situation": this, "run_ids": shown.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()}),
+    );
+    let reply = log
+        .run(cx.complete_if(&prompt, 8_000, |r| curate::edits(r).is_some()))
+        .await?;
+    let Some(edits) = curate::edits(&reply) else {
+        log.verdict(json!({"well_formed": false})).await;
+        return Ok(None);
+    };
+    let (edited, done) = curate::apply(&parsed, &edits);
+    log.verdict(json!({"well_formed": true, "edits": done}))
+        .await;
+    let text = if done.changed() {
+        edited.render()
+    } else {
+        old.to_string()
+    };
+    Ok(Some((text, done)))
 }
 
 /// The note in an advisor's answer: markdown with the sections asked for, out of any code fence; none when it
@@ -1218,12 +1377,15 @@ pub async fn learn_in(
         // Notes kept for another audience are written again for this one, so none stays readable by the old.
         map.notes.clear();
         map.written.clear();
+        map.withheld.clear();
         map.linked.clear();
         map.acl = audience;
     }
+    let curating = curate::on(store, scope).await;
     let catalog = skills(&session, store, &who).await?;
     let mut done = Learned {
         runs: runs.len(),
+        curation: curating.then(curate::Curated::default),
         ..Default::default()
     };
     let todo: Vec<&Run> = runs
@@ -1231,9 +1393,12 @@ pub async fn learn_in(
         .filter(|r| !map.assign.contains_key(&r.id))
         .collect();
     (done.sorted, done.unsorted) = sort(cx, scope, &mut map, &todo).await?;
+    let by_id: HashMap<&str, &Run> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
+    if let Some(cur) = done.curation.as_mut() {
+        cur.merged = dedupe(cx, scope, &mut map, &by_id).await?;
+    }
     link(cx, scope, &mut map, &catalog).await?;
     // Each situation's runs.
-    let by_id: HashMap<&str, &Run> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
     let mut groups: BTreeMap<(String, String), Vec<&Run>> = BTreeMap::new();
     for (id, cs) in &map.assign {
         if let Some(r) = by_id.get(id.as_str()) {
@@ -1248,6 +1413,12 @@ pub async fn learn_in(
         .flat_map(|c| c.situations.values())
         .filter(|s| !s.skills.is_empty())
         .count();
+    // Where the scope curates, each note is judged by what its served runs scored against its situation's other
+    // runs: withheld when they did worse, served again when later evidence reverses it. Elsewhere none is withheld.
+    match done.curation.as_mut() {
+        Some(cur) => retire(&mut map, &groups, space, cur),
+        None => map.withheld.clear(),
+    }
     let mut jobs = vec![];
     // The team's notes are written from what enough people did (the evidence bar, at least one); a person's own,
     // from that person alone.
@@ -1268,7 +1439,20 @@ pub async fn learn_in(
             done.few_people += 1;
             continue;
         }
-        eligible.insert(key(c, s));
+        let k = key(c, s);
+        eligible.insert(k.clone());
+        // A withheld note is served to no one: no model call is spent on it until evidence brings it back.
+        if map.withheld.contains_key(&k) {
+            if let Some(cur) = done.curation.as_mut()
+                && !cur
+                    .withheld
+                    .iter()
+                    .any(|w| w.key == format!("{}{k}", space.tag()))
+            {
+                cur.still_withheld += 1;
+            }
+            continue;
+        }
         let sit = &map.categories[c].situations[s];
         // The procedures the audience is served with this situation's note, as the advisor sees them.
         let mut procedures = vec![];
@@ -1282,7 +1466,6 @@ pub async fn learn_in(
             }
         }
         let procedures = procedures.join("\n\n");
-        let k = key(c, s);
         let h = note_hash(rs, &[&procedures]);
         if map.notes.get(&k) == Some(&h) {
             continue;
@@ -1297,10 +1480,26 @@ pub async fn learn_in(
             done.waiting += 1;
             continue;
         }
+        // Where the scope curates, a note it has is edited, not written again whole.
+        let old = match curating && map.notes.contains_key(&k) {
+            true => session
+                .document(store, &who, &space.note(&k), None)
+                .await?
+                .map(|(_, _, b)| {
+                    let seen: BTreeSet<String> = map
+                        .written
+                        .get(&k)
+                        .map(|w| w.shown.iter().cloned().collect())
+                        .unwrap_or_default();
+                    (String::from_utf8_lossy(&b).into_owned(), seen)
+                }),
+            false => None,
+        };
         let w = Written {
             runs: rs.len(),
             wrong,
             context,
+            shown: note_runs(rs).iter().map(|r| run_tag(&r.id)).collect(),
         };
         jobs.push((
             k,
@@ -1311,20 +1510,31 @@ pub async fn learn_in(
             sit.when.clone(),
             procedures,
             rs.clone(),
+            old,
         ));
     }
     // A note kept only while its situation may hold one: a situation that lost its wrong runs or its people
     // (forgotten, retracted), or has none left, is taken out of the map, so no note outlives what it was written from.
     map.notes.retain(|k, _| eligible.contains(k));
     map.written.retain(|k, _| eligible.contains(k));
+    map.withheld.retain(|k, _| eligible.contains(k));
     // The futures are made here, not in a stream's closure: a closure over borrowed runs would keep the
     // server's spawned learning from being `Send`. Each counts its own call's tokens, apart from the others'.
     let mut calls = vec![];
-    for (k, h, w, c, s, when, procedures, rs) in jobs {
+    for (k, h, w, c, s, when, procedures, rs, old) in jobs {
         calls.push(async move {
             let (n, (input, output)) = crate::extract::CALL_TOKENS
                 .scope(std::cell::Cell::new((0, 0)), async {
-                    let n = note(cx, scope, &c, &s, &when, &procedures, &rs).await;
+                    let n = match &old {
+                        Some((text, seen)) => {
+                            edit(cx, scope, &c, &s, &when, &procedures, &rs, text, seen)
+                                .await
+                                .map(|n| n.map(|(t, e)| (t, Some(e))))
+                        }
+                        None => note(cx, scope, &c, &s, &when, &procedures, &rs)
+                            .await
+                            .map(|n| n.map(|t| (t, None))),
+                    };
                     (n, crate::extract::CALL_TOKENS.with(|t| t.get()))
                 })
                 .await;
@@ -1340,7 +1550,41 @@ pub async fn learn_in(
     let mut docs = vec![];
     for (k, h, w, n, tokens) in written {
         match n {
-            Ok(Some(text)) => {
+            // An edit that changed nothing: the note stands as it is, and waits for new runs again.
+            Ok(Some((_, Some(edits)))) if !edits.changed() => {
+                if let Some(cur) = done.curation.as_mut() {
+                    cur.unchanged += 1;
+                }
+                map.written.insert(k.clone(), w);
+                map.notes.insert(k, h);
+            }
+            // The shrink guard: an update that drops more than a quarter of what the note said is refused, and the
+            // note stays as it was (until enough new runs ask again).
+            Ok(Some((_, Some(edits)))) if edits.dropped > curate::SHRINK_MAX => {
+                eprintln!(
+                    "advice {k}: an update that drops {:.0}% of the note was refused (at most {:.0}%): the note stays as it was ({} added, {} modified, {} removed)",
+                    edits.dropped * 100.0,
+                    curate::SHRINK_MAX * 100.0,
+                    edits.added,
+                    edits.modified,
+                    edits.removed
+                );
+                if let Some(cur) = done.curation.as_mut() {
+                    cur.refused.push(curate::Refusal {
+                        key: k.clone(),
+                        edits,
+                    });
+                }
+                // The note never took these runs in: the next edit is told they are new to it still.
+                let shown = map
+                    .written
+                    .get(&k)
+                    .map(|o| o.shown.clone())
+                    .unwrap_or_default();
+                map.written.insert(k.clone(), Written { shown, ..w });
+                map.notes.insert(k, h);
+            }
+            Ok(Some((text, edits))) => {
                 docs.push(
                     Episode::sourced(&space.source, text.as_bytes(), &entries)
                         .version_of(&space.note(&k)),
@@ -1352,6 +1596,7 @@ pub async fn learn_in(
                     right: w.runs - w.wrong,
                     wrong: w.wrong,
                     tokens,
+                    edits,
                 });
                 map.written.insert(k.clone(), w);
                 map.notes.insert(k, h);
@@ -1365,8 +1610,14 @@ pub async fn learn_in(
             Err(e) => return Err(e),
         }
     }
-    // Notes of situations the map no longer has are left out of the index (their documents stay, unread).
-    let with_note: BTreeSet<String> = map.notes.keys().cloned().collect();
+    // Notes of situations the map no longer has, and withheld ones, are left out of the index (their documents
+    // stay, unread).
+    let with_note: BTreeSet<String> = map
+        .notes
+        .keys()
+        .filter(|k| !map.withheld.contains_key(*k))
+        .cloned()
+        .collect();
     docs.push(
         Episode::sourced(&space.source, index(&map, &with_note).as_bytes(), &entries)
             .version_of(&space.index()),
@@ -1377,6 +1628,228 @@ pub async fn learn_in(
     );
     store.commit(scope, "advice:learn", &docs, &[]).await?;
     Ok(done)
+}
+
+/// Judges each note of `map` by reward ([`crate::advice_curate`]): its situation's runs (`groups`) whose rewards
+/// count, the ones served the note against the rest. Runs served the note of a situation merged into this one count
+/// on neither side. A note is withheld, or served again, as [`curate::withhold`] says; what changed goes in `cur`.
+fn retire(
+    map: &mut Map,
+    groups: &BTreeMap<(String, String), Vec<&Run>>,
+    space: &Space,
+    cur: &mut curate::Curated,
+) {
+    let judged_count = curate::counts_judged();
+    let aliases = curate::aliases(&map.merged);
+    let mut decided: Vec<(String, Option<curate::Utility>)> = vec![];
+    for ((c, s), rs) in groups {
+        let k = key(c, s);
+        if !map.notes.contains_key(&k) {
+            continue;
+        }
+        // As a session or a run names what it was served: `mine:`-tagged in a person's own space.
+        let served = format!("{}{k}", space.tag());
+        let merged: Vec<String> = aliases
+            .get(k.as_str())
+            .into_iter()
+            .flatten()
+            .map(|a| format!("{}{a}", space.tag()))
+            .collect();
+        let u = curate::utility(rs.iter().filter(|r| judged_count || !judged(r)).map(|r| {
+            let keys: Vec<&str> = r
+                .advice
+                .as_deref()
+                .map(advice_keys)
+                .into_iter()
+                .flatten()
+                .collect();
+            let side = if keys.contains(&served.as_str()) {
+                curate::Side::Served
+            } else if keys.iter().any(|a| merged.iter().any(|m| m == a)) {
+                curate::Side::Neither
+            } else {
+                curate::Side::Other
+            };
+            (r.reward, side)
+        }));
+        let was = map.withheld.get(&k);
+        if curate::withhold(&u, was.is_some()) {
+            let since = was.map_or_else(crate::now_micros, |w| w.since);
+            decided.push((k, Some(curate::Utility { since, ..u })));
+        } else if was.is_some() {
+            cur.restored.push(curate::Keyed {
+                key: format!("{}{k}", space.tag()),
+                utility: u,
+            });
+            decided.push((k, None));
+        }
+    }
+    for (k, u) in decided {
+        match u {
+            Some(u) => {
+                if !map.withheld.contains_key(&k) {
+                    eprintln!(
+                        "advice {}{k}: withheld: the {} runs it was served in scored {:+.2} on average, its situation's {} other runs {:+.2} (z {:.2})",
+                        space.tag(),
+                        u.served,
+                        u.served_mean,
+                        u.others,
+                        u.others_mean,
+                        u.z
+                    );
+                    cur.withheld.push(curate::Keyed {
+                        key: format!("{}{k}", space.tag()),
+                        utility: u.clone(),
+                    });
+                }
+                map.withheld.insert(k, u);
+            }
+            None => {
+                eprintln!(
+                    "advice {}{k}: served again: later runs reversed why it was withheld",
+                    space.tag()
+                );
+                map.withheld.remove(&k);
+            }
+        }
+    }
+}
+
+/// Merges the situations of `map` the learning model finds are the same task ([`curate::MERGE_PROMPT`]), when the
+/// situations changed since it last looked. Each group goes into one of its situations: the one with a note that is
+/// served, else the one with the most runs. The others' runs move with them, their names stay as aliases of it
+/// ([`Map::merged`], so [`sort`] files a task under one of them in the one it went into), and their notes leave the
+/// map (their documents stay). Returns `[from, into]` per merge. A reply with no list merges nothing and asks again
+/// next time.
+async fn dedupe(
+    cx: &Extractor,
+    scope: &Scope,
+    map: &mut Map,
+    by_id: &HashMap<&str, &Run>,
+) -> Result<Vec<[String; 2]>> {
+    let lines = |map: &Map| -> (usize, String) {
+        let l: Vec<String> = map
+            .categories
+            .iter()
+            .flat_map(|(c, cat)| {
+                cat.situations.iter().map(move |(s, sit)| {
+                    format!("- `{}`: {}", key(c, s), sit.when.replace('\n', " "))
+                })
+            })
+            .collect();
+        (l.len(), l.join("\n"))
+    };
+    let (n, situations) = lines(map);
+    let h = short_hash(&[&situations]);
+    if n < 2 || map.deduped == h {
+        return Ok(vec![]);
+    }
+    let f = fence(&[&situations]);
+    let prompt = curate::MERGE_PROMPT
+        .replace("{fence}", &f)
+        .replace("{situations}", &situations);
+    let log = train_log::Ctx::new("advice_merge", scope, json!({"situations": n}));
+    let reply = match log
+        .run(cx.complete_if(&prompt, 4_000, |r| curate::same_groups(r).is_some()))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if e.downcast_ref::<Refused>().is_some() => {
+            eprintln!("advice: the merge of duplicate situations was refused: {e:#}");
+            return Ok(vec![]);
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(groups) = curate::same_groups(&reply) else {
+        eprintln!("advice: the merge reply named no list of duplicate situations");
+        return Ok(vec![]);
+    };
+    let mut merged = vec![];
+    for group in groups {
+        // Each key as the map has it now (a key merged before names the one it went into), once.
+        let names: HashMap<String, (String, String)> = map
+            .categories
+            .iter()
+            .flat_map(|(c, cat)| {
+                cat.situations
+                    .keys()
+                    .map(move |s| (key(c, s), (c.clone(), s.clone())))
+            })
+            .collect();
+        let mut keys: Vec<String> = vec![];
+        for k in group {
+            let k = map.merged.get(&k).map_or(k, |m| m.into.clone());
+            if names.contains_key(&k) && !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        if keys.len() < 2 {
+            continue;
+        }
+        let runs_of = |k: &str| {
+            map.assign
+                .iter()
+                .filter(|(id, cs)| by_id.contains_key(id.as_str()) && key(&cs.0, &cs.1) == k)
+                .count()
+        };
+        let into = keys
+            .iter()
+            .max_by_key(|k| {
+                (
+                    map.notes.contains_key(*k) && !map.withheld.contains_key(*k),
+                    map.notes.contains_key(*k),
+                    runs_of(k),
+                    std::cmp::Reverse((*k).clone()),
+                )
+            })
+            .cloned()
+            .expect("two keys");
+        let target = names[&into].clone();
+        for from in keys.into_iter().filter(|k| *k != into) {
+            let (fc, fs) = names[&from].clone();
+            for cs in map.assign.values_mut() {
+                if cs.0 == fc && cs.1 == fs {
+                    *cs = target.clone();
+                }
+            }
+            let when = map
+                .categories
+                .get_mut(&fc)
+                .and_then(|cat| cat.situations.remove(&fs))
+                .map(|s| s.when)
+                .unwrap_or_default();
+            if map
+                .categories
+                .get(&fc)
+                .is_some_and(|c| c.situations.is_empty())
+            {
+                map.categories.remove(&fc);
+            }
+            map.notes.remove(&from);
+            map.written.remove(&from);
+            map.withheld.remove(&from);
+            for m in map.merged.values_mut() {
+                if m.into == from {
+                    m.into = into.clone();
+                }
+            }
+            eprintln!("advice: situation {from} merged into {into}: the same task");
+            map.merged.insert(
+                from.clone(),
+                curate::Merged {
+                    into: into.clone(),
+                    category: fc,
+                    situation: fs,
+                    when,
+                    at: crate::now_micros(),
+                },
+            );
+            merged.push([from, into.clone()]);
+        }
+    }
+    // Looked over as they are now, merges and all: asked again only once new situations come.
+    map.deduped = short_hash(&[&lines(map).1]);
+    Ok(merged)
 }
 
 /// One kind of task [`get`] may route a question to.
@@ -1503,6 +1976,8 @@ async fn offered(
     space: &Space,
 ) -> Result<(Option<Map>, Vec<Candidate>)> {
     let map = read_map(session, store, who, space).await?;
+    // A note withheld by reward is offered to no one while the scope curates ([`crate::advice_curate`]).
+    let held = withheld(store, session.scope(), map.as_ref()).await;
     crate::phases::mark("situations");
     let catalog = if space.owner.is_some() {
         vec![]
@@ -1523,7 +1998,9 @@ async fn offered(
                     .filter(|p| known.contains(*p))
                     .cloned()
                     .collect();
-                let note = map.notes.contains_key(&k) && notes.is_none_or(|n| n.contains(&k));
+                let note = map.notes.contains_key(&k)
+                    && !held.contains(&k)
+                    && notes.is_none_or(|n| n.contains(&k));
                 if !note && skills.is_empty() {
                     continue;
                 }
@@ -1859,11 +2336,12 @@ pub async fn learned(
     let Some(map) = read_map(session, store, who, &space).await? else {
         return Ok(vec![]);
     };
+    let held = withheld(store, session.scope(), Some(&map)).await;
     let mut out = vec![];
     for (c, cat) in &map.categories {
         for (s, sit) in &cat.situations {
             let k = key(c, s);
-            if !map.notes.contains_key(&k) {
+            if !map.notes.contains_key(&k) || held.contains(&k) {
                 continue;
             }
             let Some((_, _, body)) = session.document(store, who, &space.note(&k), None).await?
@@ -1896,7 +2374,11 @@ pub async fn learned_one(
     let Some(map) = read_map(session, store, who, &space).await? else {
         return Ok(None);
     };
-    if !map.notes.contains_key(key) {
+    if !map.notes.contains_key(key)
+        || withheld(store, session.scope(), Some(&map))
+            .await
+            .contains(key)
+    {
         return Ok(None);
     }
     let Some((_, _, body)) = session.document(store, who, &space.note(key), None).await? else {

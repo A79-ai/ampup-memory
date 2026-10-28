@@ -287,6 +287,10 @@ pub enum OrgCmd {
         /// plans whose date has passed while still pending (default: the server's MEMSTORE_FRESHNESS, off)
         #[arg(long)]
         freshness: Option<bool>,
+        /// Curate learned advice: withhold a note whose served runs do worse than the rest, change notes by small
+        /// edits, merge situations that are the same task (default false, or the server's MEMSTORE_ADVICE_CURATION)
+        #[arg(long)]
+        advice_curation: Option<bool>,
         /// Other scopes of the org its readers also search, comma-separated (team:<org>/<team>; "" unsets them;
         /// the operator only)
         #[arg(long)]
@@ -1066,6 +1070,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             train_log,
             classic_ranking,
             freshness,
+            advice_curation,
             reads,
         }) => {
             let settings = directory::Settings {
@@ -1083,6 +1088,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 train_log: *train_log,
                 classic_ranking: *classic_ranking,
                 freshness: *freshness,
+                advice_curation: *advice_curation,
                 reads: reads.as_deref().map(|r| {
                     r.split(',')
                         .map(str::trim)

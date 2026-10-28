@@ -19,7 +19,9 @@
 //! the situation's `when` or its note), `ratified` (past the evidence bar: only org admins also see the
 //! candidates, whose evidence is still being gathered), `min_helped`, `min_served` and `learned` (`{gte, gt, lte,
 //! lt}` on when the note was written). With `include: "text"` each entry carries its note. A person's own
-//! entries show no evidence: a tally is the team's, and counts other people's sessions.
+//! entries show no evidence: a tally is the team's, and counts other people's sessions. Where the scope curates
+//! advice (`crate::advice_curate`), a note withheld by reward says so (`withheld`: its served runs against the rest),
+//! and a situation merged into another is listed with its note's history and `merged_into`.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -328,6 +330,13 @@ pub async fn advice(
             "when": l.when, "skills": l.skills, "learned_at": l.note.as_ref().map(|(_, at, _)| at),
             "note_id": l.note.as_ref().map(|(id, _, _)| id), "note_chars": note.chars().count(),
             "runs": l.runs, "wrong": l.wrong, "ratified": ratified_now, "evidence": evidence});
+        // Where the scope curates advice: a note withheld by reward (and why), or a situation merged into another.
+        if let Some(w) = &l.withheld {
+            v["withheld"] = json!(w);
+        }
+        if let Some(m) = &l.merged_into {
+            v["merged_into"] = json!(m);
+        }
         if with_text {
             v["text"] = json!(note);
         }

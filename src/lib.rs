@@ -32,6 +32,7 @@ macro_rules! eprintln {
 }
 
 pub mod advice;
+pub mod advice_curate;
 pub mod advice_files;
 pub mod advice_loop;
 pub mod advice_route;
