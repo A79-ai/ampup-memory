@@ -295,6 +295,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("MEMSTORE_INDEX_URI", &index_dir) };
+    // Every audit event is also appended to this file as it is flushed (the SIEM sink).
+    let sink_file = dir.path().join("audit-sink.ndjson");
+    unsafe {
+        std::env::set_var(
+            "MEMSTORE_AUDIT_SINK",
+            format!("file:{}", sink_file.display()),
+        )
+    };
     // The server's maintenance window, held open, compacts the ledger whenever it holds more than two data files,
     // every second: the forget and the delete below race those compactions, as they would a production server's
     // in the night.
@@ -1154,6 +1162,59 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .unwrap_or_else(|| panic!("no tombstone: {audit}"));
     assert_eq!(tomb["actor"], "alice@acme.com", "{tomb}");
     assert!(!audit.to_string().contains("xq"), "{audit}");
+
+    // Reads are audited: acme's key and acme's people read acme above, each read a row naming the caller,
+    // the memory and the episodes that came back, in acme's audit only and with none of their text.
+    let reads_of = |org: &'static str| {
+        let (s, a) = (s.to_string(), org);
+        async move {
+            admin(
+                &s,
+                json!({"op": "audit", "org": a, "kind": "read", "since_secs": 3600}),
+            )
+            .await
+        }
+    };
+    let acme_reads = reads_of("acme").await;
+    let rows = acme_reads["events"].as_array().unwrap();
+    let key_read = rows
+        .iter()
+        .find(|e| e["actor"] == "key:acme/dash" && e["scope"] == "org:acme")
+        .unwrap_or_else(|| panic!("no read row for acme's key: {acme_reads}"));
+    assert!(
+        key_read["episodes"]
+            .as_array()
+            .is_some_and(|e| !e.is_empty()),
+        "{key_read}"
+    );
+    assert!(
+        rows.iter().any(|e| e["actor"] == "bob@acme.com"),
+        "bob's read: {acme_reads}"
+    );
+    assert!(!acme_reads.to_string().contains("xq"), "{acme_reads}");
+    let globex_reads = reads_of("globex").await;
+    assert!(
+        !globex_reads.to_string().contains("acme"),
+        "acme's reads in globex's audit: {globex_reads}"
+    );
+    // A caller who must be refused leaves no read row: carol, forgotten above, reads nothing of acme's.
+    let (status, _) = admin_as(
+        s,
+        &carol,
+        json!({"op": "audit", "org": "acme", "kind": "read"}),
+    )
+    .await;
+    assert_ne!(status, 200, "a member read the audit");
+    // The sink got the same events as lines of JSON, once each, and nothing of anyone's text.
+    let sunk = std::fs::read_to_string(&sink_file).unwrap();
+    assert!(
+        sunk.lines().any(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            v["kind"] == "read" && v["actor"] == "key:acme/dash" && v["source"] == "memstore"
+        }),
+        "no read line in the sink: {sunk}"
+    );
+    assert!(!sunk.contains("xq"), "{sunk}");
 
     // A delete that stopped after the directory change: initech is gone from the directory, its memory
     // still stored. Its name can't be taken until the delete is run again, which finishes it.

@@ -1,6 +1,6 @@
 //! The audit log: who changed access, who signed in, who was refused, and which key read or wrote what.
 //!
-//! Six kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
+//! Seven kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
 //!
 //! - `change`: a directory change (`memory_system.directory`, already an append-only log with each
 //!   change's time, actor and org). It is read from there, not copied.
@@ -13,6 +13,10 @@
 //!   diagnostic it ran in one (`crate::agent::support`). The agent writes them with the operator's admin
 //!   key (the `/admin` op `support_event`, [`SupportEvent`]); they belong to no org, so they show in the
 //!   operator's view (`memstore audit --operator`).
+//! - `read`: one request that read memory: who, which memory, through which route or tool, how many items
+//!   came back and (up to [`MAX_READ_IDS`]) which episodes they were from. Ids are the store's own, never
+//!   anything the caller typed. A request whose read doesn't go through the shared read path (a query, a
+//!   brief) is a row with no episodes.
 //! - `maintenance`: a run of the server's own storage maintenance that rewrites a system table (the ledger's
 //!   compaction, [`maintenance`]): what it did, in counts only, and how it ended. Under no org, by the
 //!   server (`server`): the operator's view.
@@ -54,6 +58,11 @@ pub const AUDIT: &str = "audit";
 /// Buffered rows a server holds at most; beyond this, new events are dropped (and logged) until a write
 /// lands, so a flood of refusals can't grow memory without bound.
 pub const MAX_PENDING: usize = 10_000;
+/// Buffered `read` rows a server holds at most, apart from [`MAX_PENDING`] so a burst of reads can't push
+/// out sign-ins and refusals.
+pub const MAX_READS: usize = 10_000;
+/// Episode ids one `read` row names at most; its item count says how many there were.
+pub const MAX_READ_IDS: usize = 100;
 /// How often a server writes its buffered events, unless `MEMSTORE_AUDIT_FLUSH_SECS` says otherwise.
 pub const DEFAULT_FLUSH: Duration = Duration::from_secs(60);
 /// An audit read makes its server write its buffer at most this often.
@@ -70,6 +79,7 @@ pub enum Kind {
     Key,
     Support,
     Maintenance,
+    Read,
 }
 
 impl Kind {
@@ -81,6 +91,7 @@ impl Kind {
             Kind::Key => "key",
             Kind::Support => "support",
             Kind::Maintenance => "maintenance",
+            Kind::Read => "read",
         }
     }
 
@@ -92,9 +103,10 @@ impl Kind {
             "key" => Kind::Key,
             "support" => Kind::Support,
             "maintenance" => Kind::Maintenance,
+            "read" => Kind::Read,
             _ => {
                 anyhow::bail!(
-                    "an audit kind is change, signin, refusal, key, support or maintenance, got {s:?}"
+                    "an audit kind is change, signin, refusal, key, read, support or maintenance, got {s:?}"
                 )
             }
         })
@@ -424,6 +436,17 @@ impl Entry {
                     o.insert("as".into(), json!(person));
                 }
             }
+            Kind::Read => {
+                o.insert("items".into(), json!(self.reads));
+                let ids: Vec<&str> = self
+                    .detail
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter(|i| !i.is_empty())
+                    .collect();
+                o.insert("episodes".into(), json!(ids));
+            }
             // Made by the server from counts and a fixed outcome ([`maintenance`]): shown as it is.
             Kind::Maintenance => {
                 o.insert("detail".into(), json!(code));
@@ -550,6 +573,8 @@ struct Pending {
     retry: Vec<Entry>,
     /// Support session events, written as they come ([`Recorder::support`]).
     support: Vec<Entry>,
+    /// Reads ([`Recorder::read`]), one row each, capped apart at [`MAX_READS`].
+    reads: Vec<Entry>,
     /// Events dropped because the buffer was full, since the last log line about it.
     dropped: u64,
 }
@@ -579,6 +604,7 @@ impl Pending {
         rows.extend(self.retry_refusals.iter().cloned());
         rows.extend(self.signins.iter().cloned());
         rows.extend(self.support.iter().cloned());
+        rows.extend(self.reads.iter().cloned());
         for ((org, actor, path, status, reason), (at, n)) in &self.refusals {
             let mut e = Entry::new(*at, Kind::Refusal, org.clone(), actor.clone());
             e.path = Some(path.to_string());
@@ -612,7 +638,13 @@ pub struct Recorder {
     failing: AtomicBool,
     /// Failed writes and dropped events, for `/metrics`.
     metrics: crate::metrics::AuditMetrics,
+    /// Where each event also goes as it is flushed (a log shipper, a SIEM), if the deployment set one.
+    sink: Mutex<Option<Sink>>,
 }
+
+/// Takes the rows a flush has just taken, once each, and the number of events dropped since the last one.
+/// It must not block: a slow destination does its work elsewhere.
+pub type Sink = Arc<dyn Fn(&[Entry], u64) + Send + Sync>;
 
 impl Recorder {
     pub fn new() -> Arc<Self> {
@@ -704,6 +736,47 @@ impl Recorder {
         }
     }
 
+    /// A request of `actor` (a person's verified id, `key:<org>/<name>` or `file:<id>`) read `scope` through
+    /// `route`: `items` came back, from `episodes` (at most [`MAX_READ_IDS`] are kept, in order). One row
+    /// per request, unlike a key's use, so who read what, and when, can be told.
+    pub fn read(
+        &self,
+        org: OrgOf,
+        actor: &str,
+        scope: &str,
+        route: &'static str,
+        items: usize,
+        episodes: &[String],
+    ) {
+        let Some(org) = org_name(org) else {
+            return;
+        };
+        let mut e = Entry::new(now_us(), Kind::Read, Some(org), clean(actor));
+        e.scope = Some(clean(scope));
+        e.path = Some(route.to_string());
+        e.reads = items as i64;
+        let ids: Vec<&str> = episodes
+            .iter()
+            .map(String::as_str)
+            .filter(|i| i.len() <= 64 && i.bytes().all(|b| b.is_ascii_hexdigit()))
+            .take(MAX_READ_IDS)
+            .collect();
+        if !ids.is_empty() {
+            e.detail = Some(ids.join(","));
+        }
+        let mut p = self.pending.lock().unwrap();
+        if p.reads.len() >= MAX_READS {
+            p.dropped += 1;
+            return;
+        }
+        p.reads.push(e);
+    }
+
+    /// Also send each event to `sink` as it is flushed.
+    pub fn set_sink(&self, sink: Sink) {
+        *self.sink.lock().unwrap() = Some(sink);
+    }
+
     /// A support session event the deployment agent reported; buffered like the rest (the caller then
     /// writes it at once, [`Recorder::flush`]). Whether there was room for it.
     pub fn support(&self, e: &SupportEvent) -> bool {
@@ -731,23 +804,31 @@ impl Recorder {
     }
 
     /// Everything buffered, as rows; the buffer is left empty (sign-ins already seen stay seen).
-    fn take(&self) -> (Vec<Entry>, u64) {
+    fn take(&self) -> (Vec<Entry>, usize, u64) {
         let mut p = self.pending.lock().unwrap();
         let rows = p.entries();
+        // Rows a failed write handed back come first ([`Pending::entries`]); the sink has had them.
+        let retried = p.retry.len() + p.retry_refusals.len();
         p.retry.clear();
         p.retry_refusals.clear();
         p.signins.clear();
         p.support.clear();
+        p.reads.clear();
         p.refusals.clear();
         p.keys.clear();
-        (rows, std::mem::take(&mut p.dropped))
+        (rows, retried, std::mem::take(&mut p.dropped))
     }
 
     /// Write what is buffered, in one append. On failure the rows go back to be written next time (as many
     /// as fit), and the error is returned for the caller to log: nothing a request waits on.
     pub async fn flush(&self, store: &Store) -> Result<usize> {
         let _one = self.writing.lock().await;
-        let (rows, dropped) = self.take();
+        let (rows, retried, dropped) = self.take();
+        // The sink gets each event once, before the catalog write, so a catalog that is down loses nothing
+        // the sink can keep, and what couldn't be buffered is said as a count.
+        if let Some(sink) = self.sink.lock().unwrap().clone() {
+            sink(&rows[retried..], dropped);
+        }
         if dropped > 0 {
             self.metrics.dropped.inc_by(dropped);
             eprintln!(
@@ -995,7 +1076,7 @@ pub async fn collect(
             out.push(a);
         }
     }
-    if [Kind::Signin, Kind::Refusal, Kind::Key]
+    if [Kind::Signin, Kind::Refusal, Kind::Key, Kind::Read]
         .into_iter()
         .any(wants)
     {

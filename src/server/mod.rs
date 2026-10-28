@@ -496,6 +496,10 @@ pub async fn serve_with(
     ));
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
+    metrics.register(Box::new(crate::audit_sink::SINK_FAILURES.clone()));
+    if let Some(sink) = crate::audit_sink::from_env()? {
+        recorder.set_sink(sink);
+    }
     let metrics_port = match options.metrics_port {
         Some(p) => Some(p),
         None => match std::env::var("MEMSTORE_METRICS_PORT") {
@@ -5274,21 +5278,27 @@ async fn handle(
             }
             _ => Reads::alone(session),
         };
-        return Ok(
-            match mcp(
-                &state,
-                &reads,
-                &who,
-                (writes, &via),
-                (view.as_of.as_deref(), view.browser),
-                &body,
-            )
-            .await
-            {
-                Some(v) => reply(StatusCode::OK, v),
-                None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
-            },
-        );
+        let answer = mcp(
+            &state,
+            &reads,
+            &who,
+            (writes, &via),
+            (view.as_of.as_deref(), view.browser),
+            &body,
+        )
+        .await;
+        // A tool that read memory and answered: who read what is audited (`audit::Kind::Read`).
+        if let (Some(v), Some((path, false))) = (&answer, tool_call(&body))
+            && !["/mcp skills", "/mcp log_answer", "/mcp get_advice"].contains(&path)
+            && v["error"].is_null()
+            && v["result"]["isError"] != true
+        {
+            audit_read(&state, Some(&who), &via, &scope, path, &reads).await;
+        }
+        return Ok(match answer {
+            Some(v) => reply(StatusCode::OK, v),
+            None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
+        });
     }
     // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them.
     if !via.may_read() {
@@ -5795,6 +5805,7 @@ async fn handle(
     Ok(
         match search_rows(&state, &reads, who.as_ref(), &body, &path).await {
             Ok(v) => {
+                audit_read(&state, who.as_ref(), &via, &scope, route, &reads).await;
                 let mut r = reply(StatusCode::OK, v);
                 // server-side search time, for benchmarks that call through a tunnel
                 r.headers_mut().insert(
@@ -7867,6 +7878,40 @@ fn limit_key(
             crate::people::directory::user_id(who.user())
         ),
     ))
+}
+
+/// Audit a request that read memory: its caller, the memory, the route or tool, and what came back
+/// ([`Reads::took`]). Recorded in the org the caller belongs to; a caller no org holds (a personal scope) has none.
+async fn audit_read(
+    state: &State,
+    who: Option<&Principal>,
+    via: &SignIn,
+    scope: &Scope,
+    route: &'static str,
+    reads: &Reads,
+) {
+    let (org, actor) = match key_caller(state, via, scope).await {
+        Some((org, key)) => (Some(org), key),
+        None => match who {
+            Some(w) => (
+                member_org(state, Some(w), via, scope.org_name()).await,
+                w.user().to_string(),
+            ),
+            None => return,
+        },
+    };
+    let Some((org, incarnation)) = org else {
+        return;
+    };
+    let (items, episodes) = reads.took();
+    state.audit.read(
+        Some((&org, incarnation)),
+        &actor,
+        &scope.to_string(),
+        route,
+        items,
+        &episodes,
+    );
 }
 
 /// A service key's use, counted by its org (only an org the directory holds; `-` otherwise) and role.

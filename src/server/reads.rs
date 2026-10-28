@@ -27,6 +27,15 @@ pub(super) struct Reads {
     own: Session,
     /// The scopes `reads` adds, on main as it is now (or as a cursor pinned them), in the setting's order.
     also: Vec<Session>,
+    /// What these reads returned, for the audit's `read` row ([`Reads::took`]). Shared by clones.
+    seen: std::sync::Arc<std::sync::Mutex<Seen>>,
+}
+
+/// Items and source episodes a request's reads returned.
+#[derive(Default)]
+struct Seen {
+    items: usize,
+    episodes: Vec<String>,
 }
 
 impl Deref for Reads {
@@ -46,7 +55,11 @@ pub(super) struct Scoped<T> {
 impl Reads {
     /// The caller's own scope alone.
     pub fn alone(own: Session) -> Self {
-        Reads { own, also: vec![] }
+        Reads {
+            own,
+            also: vec![],
+            seen: Default::default(),
+        }
     }
 
     /// The caller's scope and those its `reads` setting names, each this cell's, pinned on main as it is now. A
@@ -87,7 +100,31 @@ impl Reads {
                 ),
             }
         }
-        Reads { own, also }
+        Reads {
+            own,
+            also,
+            seen: Default::default(),
+        }
+    }
+
+    /// Note what a read returned: `items` of them, from these episodes.
+    fn note<'a>(&self, items: usize, ids: impl Iterator<Item = &'a str>) {
+        let mut s = self.seen.lock().unwrap();
+        s.items += items;
+        for id in ids {
+            if s.episodes.len() >= crate::audit::MAX_READ_IDS {
+                break;
+            }
+            if !s.episodes.iter().any(|e| e == id) {
+                s.episodes.push(id.to_string());
+            }
+        }
+    }
+
+    /// What the reads so far returned: how many items, and the episodes they were from.
+    pub fn took(&self) -> (usize, Vec<String>) {
+        let s = self.seen.lock().unwrap();
+        (s.items, s.episodes.clone())
     }
 
     /// The scopes read besides the caller's own, in the setting's order: what `get_advice` also routes over.
@@ -144,7 +181,11 @@ impl Reads {
                 .map(|(s, p)| s.resume(store, p)),
         )
         .await?;
-        Ok(Reads { own, also })
+        Ok(Reads {
+            own,
+            also,
+            seen: self.seen.clone(),
+        })
     }
 
     /// The top `k` facts for `query` across the scopes read: each scope searched with `rank` (the caller's) and
@@ -174,8 +215,15 @@ impl Reads {
             }
         };
         if !self.fans_out() {
+            let items = one(&self.own).await?;
+            self.note(
+                items.len(),
+                items
+                    .iter()
+                    .flat_map(|h| h.fact.source_episodes.iter().map(String::as_str)),
+            );
             return Ok(Scoped {
-                items: one(&self.own).await?,
+                items,
                 from: HashMap::new(),
             });
         }
@@ -195,7 +243,14 @@ impl Reads {
             |_| None,
             &sources,
         );
-        Ok(scoped(merged, k, |h| h.fact.fact_id.clone()))
+        let out = scoped(merged, k, |h| h.fact.fact_id.clone());
+        self.note(
+            out.items.len(),
+            out.items
+                .iter()
+                .flat_map(|h| h.fact.source_episodes.iter().map(String::as_str)),
+        );
+        Ok(out)
     }
 
     /// The top `k` passages across the scopes read, as [`Reads::search`] merges facts: by score, a passage of an
@@ -229,8 +284,13 @@ impl Reads {
             }
         };
         if !self.fans_out() {
+            let items = one(&self.own).await?;
+            self.note(
+                items.len(),
+                items.iter().map(|p| p.passage.episode_id.as_str()),
+            );
             return Ok(Scoped {
-                items: one(&self.own).await?,
+                items,
                 from: HashMap::new(),
             });
         }
@@ -245,7 +305,12 @@ impl Reads {
             |p| Some(p.passage.source.as_str()),
             &HashMap::new(),
         );
-        Ok(scoped(merged, k, |p| p.passage.episode_id.clone()))
+        let out = scoped(merged, k, |p| p.passage.episode_id.clone());
+        self.note(
+            out.items.len(),
+            out.items.iter().map(|p| p.passage.episode_id.as_str()),
+        );
+        Ok(out)
     }
 
     /// Each scope's list, the caller's own first; another scope's that failed is left out (and logged).
@@ -289,6 +354,7 @@ impl Reads {
     ) -> Result<Option<(usize, Vec<u8>)>> {
         for (i, s) in self.sessions().enumerate() {
             if let Some(b) = s.episode_body(store, who, episode_id).await? {
+                self.note(1, std::iter::once(episode_id));
                 return Ok(Some((i, b)));
             }
         }
@@ -317,6 +383,7 @@ impl Reads {
                 out.insert(id, (i, ep));
             }
         }
+        self.note(out.len(), out.keys().map(String::as_str));
         Ok(out)
     }
 
