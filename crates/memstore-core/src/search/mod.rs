@@ -2488,7 +2488,9 @@ fn keyword_queries(
     if classic {
         return Ok(out);
     }
-    let and = knob("AND", 2.0);
+    // Off by default: on the relevance set (126 queries, 10-27) no mean dropped without it and 108 rankings
+    // were the same, and it is a whole keyword query's scoring, which queues on Lance's CPU pool under load.
+    let and = knob("AND", 0.0);
     if distinct.len() > 1 && and > 0.0 {
         out.push((combined(Operator::And)?, and));
     }
