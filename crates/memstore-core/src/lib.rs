@@ -24,6 +24,7 @@ pub mod log_org;
 pub mod metrics;
 pub mod offboard;
 pub mod people;
+pub mod pins;
 pub mod platform;
 pub mod query;
 pub mod retention;
@@ -2057,6 +2058,14 @@ impl Store {
             e.fetched = None;
             e.generation = generation;
         }
+    }
+
+    /// A side table just created here: no longer taken for missing ([`Store::side_rows`]).
+    pub(crate) fn forget_missing(&self, ns: &str, name: &str) {
+        self.no_side_table
+            .lock()
+            .unwrap()
+            .remove(&format!("{ns}.{name}"));
     }
 
     /// Create the system ledger if missing: every cell's, whatever scopes it holds.

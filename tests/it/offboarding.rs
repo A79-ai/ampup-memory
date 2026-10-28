@@ -5,9 +5,9 @@
 //!   acme's facts, entities and episodes, nothing of globex's, no key or key hash;
 //! - callers who must be refused are: globex's admin forgetting an acme member, a plain member forgetting
 //!   anyone, acme's admin deleting acme, acme's admin exporting globex, a service key exporting;
-//! - acme's admin forgets carol: her episodes are gone from search, queries and episode reads, and from
-//!   every file in the warehouse and the search index; everyone else's memory stays; a tombstone is in
-//!   acme's audit and carol no longer belongs to acme;
+//! - acme's admin forgets carol: her episodes are gone from search, queries and episode reads, through pins taken
+//!   before the forget too (a forget wins over a pin), and from every file in the warehouse and the search index;
+//!   everyone else's memory stays; a tombstone is in acme's audit and carol no longer belongs to acme;
 //! - an org deleted only in the directory (a delete that stopped halfway) can't be created again until
 //!   `org delete` is run again, which finishes it;
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
@@ -689,6 +689,37 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
 
+    // Bob and Carol pin the memory they read, as a long-running agent does (`POST /pin`): Bob acme's, Carol a1's.
+    // Through his pin Bob reads what he reads unpinned, Carol's note in acme among it. The forget below wins over
+    // both pins: a pin never keeps forgotten memory readable, nor stored.
+    let take_pin = async |sel: &str, bearer: &str| -> String {
+        let (status, body) =
+            post(&format!("{s}/pin{sel}"), bearer, &json!({"ttl_secs": 3600})).await;
+        assert_eq!(status, 200, "pin {sel}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()["pin"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let bob_pin = take_pin("?org=acme", &bob).await;
+    let carol_pin = take_pin("?org=acme&team=a1", &carol).await;
+    let bob_pinned = format!("?org=acme&at={bob_pin}");
+    until(
+        s,
+        &bob_pinned,
+        &bob,
+        &acme_ids,
+        "bob through his pin",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                ["xqorgalpha", "xqbobkeeps", "xqcarolorg", "xqmixedfact"]
+                    .iter()
+                    .all(|t| r.contains(t))
+            })
+        },
+    )
+    .await;
+
     // Carol is in a session as she is forgotten: its row is held for the next flush (`memstore::sessions`), not
     // committed yet.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -729,6 +760,21 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         },
     )
     .await;
+    // Through Bob's pin, taken before the forget, Carol's memory is gone too; the rest of what it holds stays.
+    until(
+        s,
+        &bob_pinned,
+        &bob,
+        &acme_ids,
+        "bob's pin after forget",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                carol_tags.iter().all(|t| !r.contains(t))
+                    && ["xqorgalpha", "xqbobkeeps"].iter().all(|t| r.contains(t))
+            })
+        },
+    )
+    .await;
     // Carol no longer belongs to acme or its team.
     until(
         s,
@@ -759,8 +805,22 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         },
     )
     .await;
+    // Nor through her own pin of a1, read by Dan.
+    until(
+        s,
+        &format!("?org=acme&team=a1&at={carol_pin}"),
+        &dan,
+        &a1_ids,
+        "a1 through carol's pin after forget",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                carol_tags.iter().all(|t| !r.contains(t)) && r.contains("xqteamalpha")
+            })
+        },
+    )
+    .await;
     // And from every file: tables, old snapshots, bodies, the search index. Her held session row too: the flush
-    // after the forget doesn't bring it back.
+    // after the forget doesn't bring it back. The two live pins keep none of it.
     memstore::sessions::flush().await.unwrap();
     for t in carol_tags.iter().chain(&["xqcarolsession"]) {
         assert!(

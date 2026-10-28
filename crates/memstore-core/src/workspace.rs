@@ -342,7 +342,8 @@ pub async fn find_snapshot(store: &Store, ws: &str, id: &str) -> Result<Arc<Snap
 }
 
 /// What a read sees: `scope` on `branch` (else main, or the snapshot's branch), pinned to snapshot `at` if
-/// given. Only a workspace's scopes have snapshots.
+/// given. Only a workspace's scopes have snapshots; any scope may have pins (`crate::pins`: an `at` of `pin_…`),
+/// each read on its own branch.
 pub async fn read_session(
     store: &Store,
     scope: &Scope,
@@ -352,6 +353,21 @@ pub async fn read_session(
     let Some(at) = at else {
         return store.pin(scope, branch.unwrap_or(MAIN)).await;
     };
+    if at.starts_with(crate::pins::PREFIX) {
+        let pin = store.find_pin(scope, at).await?;
+        if let Some(b) = branch
+            && b != pin.branch
+        {
+            return Err(crate::pins::Refused(
+                crate::pins::Why::Bad,
+                format!("pin {at} holds branch {}, not {b}", pin.branch),
+            )
+            .into());
+        }
+        return store
+            .pin_at(scope, &pin.branch, &pin.id, &pin.heads, pin.at, None)
+            .await;
+    }
     let ws = match scope.org_name() {
         Some(o) if o != DEFAULT_ORG => o,
         _ => anyhow::bail!("{scope} is not a workspace's: it has no snapshots"),

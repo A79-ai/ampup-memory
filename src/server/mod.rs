@@ -4085,6 +4085,13 @@ async fn handle(
         ));
     }
     let retract_route = !internal && path == "/retract";
+    let pin_route = !internal && path == "/pin";
+    if pin_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {ttl_secs?, branch?} to /pin to pin the memory read here, {renew: <pin>, ttl_secs?} or {release: <pin>}"}),
+        ));
+    }
     if remember_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -4184,6 +4191,7 @@ async fn handle(
         && !browse
         && !agent_route
         && !retract_route
+        && !pin_route
         && !forget_route
         && !close_route
         && !facts_route
@@ -4767,6 +4775,84 @@ async fn handle(
                     json!({"error": "doctor failed"}),
                 )
             }
+        });
+    }
+    // `/pin`: pin the memory this request reads (its scope and branch, as they are now) for a long-running reader,
+    // renew a pin, or release one (`crate::pins`). Anyone who may read here may take one: it holds nothing they
+    // couldn't read, and reads through it still go by their own access. Only who took it (or the operator) renews or
+    // releases it.
+    if pin_route {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        if !via.may_read() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{} only writes: it is an ingest key, and a pin is for reading", who.user())}),
+            ));
+        }
+        let args: Value = match body.iter().all(u8::is_ascii_whitespace) {
+            true => json!({}),
+            false => match serde_json::from_slice::<Value>(&body) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return Ok(reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "the body is a JSON object: {ttl_secs?, branch?}, {renew, ttl_secs?} or {release}"}),
+                    ));
+                }
+            },
+        };
+        let ttl = args["ttl_secs"].as_u64();
+        let store = state.store.read().unwrap().clone();
+        let me = who.user().to_string();
+        let mine = |p: &crate::pins::Pin| superuser || p.by == me;
+        let done = if let Some(id) = args["renew"].as_str() {
+            store.renew_pin(&scope, id, &mine, ttl).await
+        } else if let Some(id) = args["release"].as_str() {
+            store.release_pin(&scope, id, &mine).await
+        } else if view.at.is_some() {
+            Err(crate::pins::Refused(
+                crate::pins::Why::Bad,
+                "a pin holds a branch as it is now: drop the snapshot or pin (x-memstore-at, ?at=)"
+                    .into(),
+            )
+            .into())
+        } else {
+            let branch = view
+                .branch
+                .clone()
+                .or_else(|| args["branch"].as_str().map(str::to_string))
+                .unwrap_or_else(|| MAIN.to_string());
+            store.take_pin(&scope, &branch, &me, ttl).await
+        };
+        return Ok(match done {
+            Ok(p) => reply(
+                StatusCode::OK,
+                json!({"pin": p.id, "scope": p.scope, "branch": p.branch, "heads": p.heads,
+                       "at": audit::rfc3339(p.at), "expires_at": audit::rfc3339(p.expires_at),
+                       "until": audit::rfc3339(p.until), "released": p.released,
+                       "read_with": format!("x-memstore-at: {}", p.id)}),
+            ),
+            Err(e) => match e.downcast_ref::<crate::pins::Refused>() {
+                Some(r) => {
+                    let code = match r.0 {
+                        crate::pins::Why::Unknown => StatusCode::NOT_FOUND,
+                        crate::pins::Why::Dead => StatusCode::GONE,
+                        crate::pins::Why::NotYours => StatusCode::FORBIDDEN,
+                        crate::pins::Why::Bad => StatusCode::BAD_REQUEST,
+                    };
+                    reply(code, json!({"error": r.1}))
+                }
+                None => {
+                    eprintln!("pin failed for {me}: {e:#}");
+                    crate::report::failure("pin", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "pin failed"}),
+                    )
+                }
+            },
         });
     }
     // `/retract` by anyone but the operator (answered above): an admin of the org whose memory the request

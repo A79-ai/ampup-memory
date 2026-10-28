@@ -1052,8 +1052,152 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         }
     }
 
+    checked += pinned_reads(s, &callers, &selections, tags, carol).await;
     checked += cross_scope_reads(s, &store, &callers, &selections, tags, &person).await;
     eprintln!("checked {checked} responses");
+}
+
+/// Pinned reads (`memstore::pins`): a long-running reader pins the memory it reads (`POST /pin`) and reads it
+/// through the pin (`?at=pin_…`). A pin holds nothing its reader couldn't read. Only a caller who may read a scope
+/// takes one there (an ingest key, a caller refused there, may not). A pin is read only in its own scope: with any
+/// other selection it is refused and answers nothing. Read through it, every caller sees what they would unpinned:
+/// their own scope's memory, never another's, and never another person's own note.
+async fn pinned_reads(
+    s: &str,
+    callers: &[Caller],
+    selections: &[(Option<&str>, Option<&str>)],
+    tags: &Tags,
+    carol: &str,
+) -> usize {
+    let sel_of = |org: Option<&str>, team: Option<&str>| {
+        let q: Vec<String> = [
+            org.map(|o| format!("org={o}")),
+            team.map(|t| format!("team={t}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        q.join("&")
+    };
+    let mut checked = 0;
+    // A pin of each scope some caller may read, taken by the first who may; every other caller and selection that
+    // may not read there is refused one.
+    let mut pins: Vec<(Scope, String)> = vec![];
+    for c in callers {
+        for &(org, team) in selections {
+            let ingest = matches!(c.kind, Kind::Key { ingest: true, .. });
+            let scope = entitled(&c.kind, org, team).ok().filter(|_| !ingest);
+            let q = sel_of(org, team);
+            let url = format!(
+                "{s}/pin{}",
+                if q.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{q}")
+                }
+            );
+            let taken = scope
+                .as_ref()
+                .is_some_and(|sc| pins.iter().any(|(p, _)| p == sc));
+            if taken {
+                continue;
+            }
+            let (status, body) = post(&url, &c.bearer, &json!({"ttl_secs": 3600})).await;
+            checked += 1;
+            match &scope {
+                Some(sc) => {
+                    assert_eq!(status, 200, "{} pins {url}: {body}", c.name);
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(v["scope"], sc.to_string(), "{} pins {url}: {body}", c.name);
+                    pins.push((sc.clone(), v["pin"].as_str().unwrap().to_string()));
+                }
+                None => {
+                    assert_ne!(status, 200, "{} may not pin {url}: {body}", c.name);
+                    assert_clean(&format!("{} /pin {url}", c.name), &body, &tags.all(), &[]);
+                }
+            }
+        }
+    }
+    assert!(pins.len() >= 5, "a pin of every readable scope: {pins:?}");
+    let pins = &pins;
+    let runs: Vec<_> = callers
+        .iter()
+        .flat_map(|c| selections.iter().map(move |&sel| (c, sel)))
+        .flat_map(|(c, sel)| pins.iter().map(move |p| (c, sel, p)))
+        .collect();
+    let pinned: usize = futures::stream::iter(runs)
+        .map(|(c, (org, team), (pin_scope, pin))| async move {
+            let ingest = matches!(c.kind, Kind::Key { ingest: true, .. });
+            let scope = entitled(&c.kind, org, team).ok();
+            let q = sel_of(org, team);
+            let sel = if q.is_empty() {
+                format!("?at={pin}")
+            } else {
+                format!("?{q}&at={pin}")
+            };
+            let reads = scope.as_ref().filter(|s| !ingest && *s == pin_scope);
+            let mut foreign = tags.foreign(reads);
+            if c.bearer != carol {
+                foreign.push(PRIVATE.to_string());
+                foreign.push(SESSION.to_string());
+            }
+            let mine: Vec<String> = reads
+                .map(|s| tags.of(s))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
+                .collect();
+            let what = |path: &str| format!("{} {path}{sel} (pin of {pin_scope})", c.name);
+            let (status, body) = post(
+                &format!("{s}/query{sel}"),
+                &c.bearer,
+                &json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
+            )
+            .await;
+            assert_clean(&what("/query"), &body, &foreign, &[]);
+            match (scope.as_ref(), reads) {
+                // Refused here, pin or no pin.
+                (None, _) => assert_eq!(status, 403, "{}: {body}", what("/query")),
+                // An ingest key reads nothing, through a pin too (another scope's pin isn't one here either).
+                (Some(_), None) if ingest => {
+                    assert!([400, 403].contains(&status), "{}: {body}", what("/query"))
+                }
+                // Another scope's pin: no pin here.
+                (Some(_), None) => assert_eq!(status, 400, "{}: {body}", what("/query")),
+                (Some(_), Some(_)) => {
+                    assert_eq!(status, 200, "{}: {body}", what("/query"));
+                    assert_sees(&what("/query"), &body, &mine);
+                }
+            }
+            let (status, raw) = mcp_call(
+                s,
+                &sel,
+                &c.bearer,
+                "search_memory",
+                json!({"query": "owner note deal", "k": 50}),
+            )
+            .await;
+            assert_clean(&what("search_memory"), &raw, &foreign, &[]);
+            if reads.is_some() {
+                assert_eq!(status, 200, "{}: {raw}", what("search_memory"));
+                let (text, err) = tool_text(&raw);
+                assert!(!err, "{}: {text}", what("search_memory"));
+            } else {
+                assert_ne!(
+                    (status, tool_text(&raw).1),
+                    (200, false),
+                    "{}: {raw}",
+                    what("search_memory")
+                );
+            }
+            2
+        })
+        .buffer_unordered(8)
+        .collect::<Vec<usize>>()
+        .await
+        .into_iter()
+        .sum();
+    checked + pinned
 }
 
 /// Cross-scope reads (`Settings::reads`). Only the operator lets one scope's readers also search others, and only

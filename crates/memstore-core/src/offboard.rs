@@ -64,7 +64,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 13] = [
+pub const SCOPE_TABLES: [&str; 14] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -77,6 +77,7 @@ pub const SCOPE_TABLES: [&str; 13] = [
     RETENTION,
     RETRACTIONS,
     crate::workspace::SNAPSHOTS,
+    crate::pins::PINS,
     EPISODES,
 ];
 /// The system ledger's table name, in `memory_system`.
@@ -459,9 +460,9 @@ impl Store {
     /// Which rows of a scope's summaries a reader may still be served, as a `keep` for [`Store::rewrite`]. A
     /// summary run (its rows share a commit) is read only while it is the newest run of its (goal, subject,
     /// audience) that a reader sees, so a run is kept when it is that for some reader: on any branch now; at any
-    /// of the workspace's snapshots; or on a page a cursor will still fetch, which, as the index keeps its
-    /// versions (`MEMSTORE_INDEX_KEEP_VERSIONS_SECS`), is honoured for `MEMSTORE_AGGREGATES_KEEP_SECS` (an hour):
-    /// every run recorded since, and the newest before. A row of no commit yet (a pass still writing) is kept.
+    /// of the workspace's snapshots; through any live pin (`crate::pins`); or on a page a cursor will still fetch,
+    /// which, as the index keeps its versions (`MEMSTORE_INDEX_KEEP_VERSIONS_SECS`), is honoured for
+    /// `MEMSTORE_AGGREGATES_KEEP_SECS` (an hour): every run recorded since, and the newest before. A row of no commit yet (a pass still writing) is kept.
     /// The rest are older versions no read reaches.
     async fn aggregates_keep(
         &self,
@@ -480,6 +481,10 @@ impl Store {
             .into_iter()
             .map(|b| ledger.visible(b))
             .collect();
+        // A live pin (`crate::pins`), as a snapshot: its runs are kept while it is.
+        for pin in self.live_pins(scope, crate::now_micros()).await? {
+            views.push(ledger.reachable(&pin.heads));
+        }
         if let Some(ws) = scope.org_name() {
             for snap in self.snapshots(ws).await? {
                 for heads in snap

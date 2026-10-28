@@ -8,12 +8,13 @@
 //!   sources and team a1 (its own scope, its own policy) stay;
 //! - a message that ages out while the server runs goes on its own, with no write to prompt it;
 //! - loosening the policy brings back what no purge has removed; `memstore org retention` shows it;
-//! - `memstore org purge acme` removes the aged-out messages from every file in the warehouse and index.
+//! - `memstore org purge acme` removes the aged-out messages from every file in the warehouse and index, though a
+//!   member pinned acme's memory before they aged out (a pin holds commits, not deleted memory).
 //!
 //! And the nightly maintenance window's scheduled purge, held open: org admins alone turn it on (`purge`); in the
 //! org that did, what aged out and what its source deleted leave every file once hidden for the grace, in the
-//! rewrites that compact the tables, and the org's audit says how much went; what is younger stays, and so does
-//! everything of an org that didn't turn it on.
+//! rewrites that compact the tables, though a member pinned the org's memory before (a pin never keeps it), and the
+//! org's audit says how much went; what is younger stays, and so does everything of an org that didn't turn it on.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -343,6 +344,29 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     })
     .await;
 
+    // Bob pins acme's memory as it is now, as a long-running agent does (`POST /pin`): every message in it.
+    let (status, body) = post(
+        &format!("{s}/pin?org=acme"),
+        &bob,
+        &json!({"ttl_secs": 3600}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let pin: Value = serde_json::from_str(&body).unwrap();
+    let pinned = format!("?org=acme&at={}", pin["pin"].as_str().unwrap());
+    until(
+        s,
+        &pinned,
+        &bob,
+        &ids,
+        "bob reads acme through his pin",
+        |r| {
+            r.as_ref()
+                .is_some_and(|r| all.iter().all(|t| r.contains(t)))
+        },
+    )
+    .await;
+
     // Refused, and nothing changes: a service key, a file key in alice's name, globex's admin, a member,
     // an org that doesn't exist.
     let policy = json!(["slack:=30d", "slack:C-legal:=forever"]);
@@ -399,6 +423,23 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         })
         .await;
     }
+    // A pin holds commits, not who may read what: what aged out is gone through Bob's pin too.
+    until(
+        s,
+        &pinned,
+        &bob,
+        &ids,
+        "acme under 30 days, through a pin",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                !r.contains("xqoldslack")
+                    && ["xqyoungslack", "xqlegalslack", "xqoldnote"]
+                        .iter()
+                        .all(|t| r.contains(t))
+            })
+        },
+    )
+    .await;
     // Team a1 is its own scope with its own (empty) policy.
     until(
         s,
@@ -508,6 +549,23 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     for t in ["xqyoungslack", "xqlegalslack", "xqoldnote", "xqteamslack"] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }
+    // Bob's pin, live all along, kept none of it: through it he reads what is left, and nothing purged.
+    until(
+        s,
+        &pinned,
+        &bob,
+        &ids,
+        "acme after the purge, through a pin",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                !r.contains("xqoldslack")
+                    && ["xqyoungslack", "xqlegalslack", "xqoldnote"]
+                        .iter()
+                        .all(|t| r.contains(t))
+            })
+        },
+    )
+    .await;
     // Acme's audit holds each policy change and the purge, counts and rules only, never what went.
     let (status, body) = admin_as(s, &alice, json!({"op": "audit", "org": "acme"})).await;
     assert_eq!(status, 200, "{body}");
@@ -627,11 +685,29 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
 
     // In each org: a message older than its policy, a young one, and one its source then deletes.
     let (acme, globex) = (Scope::org("acme").unwrap(), Scope::org("globex").unwrap());
+    // The server reads acme first, so the messages below are commits its cache hasn't seen when Bob pins acme right
+    // after them: a pin still holds every commit made before it was asked for, whoever made it.
+    assert!(reads(s, "?org=acme", &bob, &[]).await.is_some());
     let acme_old = seed(&store, &acme, "slack:C1:1.0", "xqpurgeoldslack", 100 * DAY).await;
     let acme_young = seed(&store, &acme, "slack:C1:2.0", "xqpurgeyoungslack", DAY).await;
     let acme_deleted = seed(&store, &acme, "slack:C1:3.0", "xqpurgedeleted", DAY).await;
     seed(&store, &globex, "slack:G1:1.0", "xqkeptoldslack", 100 * DAY).await;
     seed(&store, &globex, "slack:G1:3.0", "xqkeptdeleted", DAY).await;
+    // Bob pins acme's memory as it is now, every message in it, and keeps the pin live throughout: it never keeps
+    // what the purge deletes.
+    let (status, body) = post(
+        &format!("{s}/pin?org=acme"),
+        &bob,
+        &json!({"ttl_secs": 3600}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let pinned = format!(
+        "?org=acme&at={}",
+        serde_json::from_str::<Value>(&body).unwrap()["pin"]
+            .as_str()
+            .unwrap()
+    );
     // Each is hidden from the commit that hides it on: at or after these.
     let deleting = Instant::now();
     for (scope, source) in [(&acme, "slack:C1:3.0"), (&globex, "slack:G1:3.0")] {
@@ -713,6 +789,22 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
         &[&acme_young],
         "acme reads its young message",
         |r| r.as_ref().is_some_and(|r| r.contains("xqpurgeyoungslack")),
+    )
+    .await;
+    // Through Bob's pin, live all along: the young message, and nothing purged.
+    until(
+        s,
+        &pinned,
+        &bob,
+        &[&acme_young, &acme_old, &acme_deleted],
+        "acme through a pin taken before the purge",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                r.contains("xqpurgeyoungslack")
+                    && !r.contains("xqpurgeoldslack")
+                    && !r.contains("xqpurgedeleted")
+            })
+        },
     )
     .await;
 
