@@ -3242,10 +3242,25 @@ impl Store {
     /// branch's base. If both sides changed the same key to different values the merge fails
     /// and lists the conflicts; nothing is resolved by last write. Returns the merge commit id.
     pub async fn merge(&self, scope: &Scope, branch: &str, actor: &str) -> Result<String> {
+        self.merge_resolving(scope, branch, actor, &BTreeMap::new())
+            .await
+    }
+
+    /// [`Store::merge`], with the side kept for each conflicting key (`<entity>.<predicate>`, as
+    /// [`BranchDiff::conflicts`] names it): every conflict needs one, and nothing else may have one. The other
+    /// side's facts for the key are closed as of the merge (they keep their rows: what was true until then),
+    /// cited by a record of the decision (`merge:<branch>`, ids only) committed with the merge itself.
+    pub async fn merge_resolving(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        keep: &BTreeMap<String, Side>,
+    ) -> Result<String> {
         // The conflict check holds only for the heads it saw; if either side moves before the
         // merge commit lands, check again.
         for _ in 0..20 {
-            match self.merge_once(scope, branch, actor).await {
+            match self.merge_once(scope, branch, actor, keep).await {
                 Err(e) if e.is::<HeadsMoved>() => continue,
                 r => return r,
             }
@@ -3264,6 +3279,65 @@ impl Store {
         })
     }
 
+    /// Each conflict of `branch` ([`Store::branch_diff`]) with the values main and the branch wrote for it since the
+    /// base, as `who` reads them on each side: a value from a fact `who` may not read is left out and counted.
+    pub async fn conflict_values(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        who: &Principal,
+    ) -> Result<Vec<ConflictValues>> {
+        let d = self.since_base(scope, branch, false).await?;
+        let conflicts = d.conflicts();
+        if conflicts.is_empty() {
+            return Ok(vec![]);
+        }
+        let ns = scope.namespace();
+        let (main, theirs, facts) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.visibility(scope, branch),
+            self.rows(&ns, FACTS)
+        )?;
+        let mut out: BTreeMap<String, ConflictValues> = conflicts
+            .iter()
+            .map(|k| {
+                (
+                    k.clone(),
+                    ConflictValues {
+                        key: k.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let mut seen: HashSet<(bool, String)> = HashSet::new();
+        for b in facts.rows.iter() {
+            for (commit, f) in decode_facts(b, "source_episodes") {
+                let key = format!("{}.{}", f.entity, f.predicate);
+                let Some(c) = out.get_mut(&key) else { continue };
+                for (on_main, since, vis) in
+                    [(true, &d.main_new, &main), (false, &d.branch_new, &theirs)]
+                {
+                    if !since.contains(&commit) || !seen.insert((on_main, f.fact_id.clone())) {
+                        continue;
+                    }
+                    let (values, hidden) = match on_main {
+                        true => (&mut c.main, &mut c.main_hidden),
+                        false => (&mut c.branch, &mut c.branch_hidden),
+                    };
+                    if vis.allows(&commit, &f, who, None) {
+                        if !values.contains(&f.value) {
+                            values.push(f.value.clone());
+                        }
+                    } else {
+                        *hidden += 1;
+                    }
+                }
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
     /// The commits main and `branch` each made since the branch's base, and the (entity, predicate) values each
     /// wrote in them. A merge reads both tables `fresh` (dropping their cached rows, shared by every reader);
     /// a look at the difference reads what is cached.
@@ -3279,13 +3353,17 @@ impl Store {
         let base = ledger
             .base(branch)
             .with_context(|| format!("no branch {branch:?} in {}", scope.namespace()))?;
-        let base_set = ledger.reachable(&base);
+        // What both sides already share: the branch's base, and whatever of the branch an earlier merge brought
+        // into main. A merged branch has nothing left to merge; worked on again, only its new commits count.
+        let (on_main, on_branch) = (
+            ledger.reachable(&ledger.heads(MAIN)),
+            ledger.reachable(&ledger.heads(branch)),
+        );
+        let mut base_set = ledger.reachable(&base);
+        base_set.extend(on_main.intersection(&on_branch).cloned());
         let since = |b: &str| -> HashSet<String> {
-            ledger
-                .reachable(&ledger.heads(b))
-                .difference(&base_set)
-                .cloned()
-                .collect()
+            let all = if b == MAIN { &on_main } else { &on_branch };
+            all.difference(&base_set).cloned().collect()
         };
         let (main_new, branch_new) = (since(MAIN), since(branch));
         let (mut main_changes, mut branch_changes) = (Changes::new(), Changes::new());
@@ -3321,17 +3399,48 @@ impl Store {
         })
     }
 
-    async fn merge_once(&self, scope: &Scope, branch: &str, actor: &str) -> Result<String> {
+    async fn merge_once(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        keep: &BTreeMap<String, Side>,
+    ) -> Result<String> {
         let ns = scope.namespace();
         let d = self.since_base(scope, branch, true).await?;
         let conflicts = d.conflicts();
+        if let Some(k) = keep.keys().find(|k| d.ambiguous().contains(*k)) {
+            anyhow::bail!(
+                "{k} names more than one (entity, predicate) changed since the branch was made: \
+                 resolve it on the branch instead"
+            );
+        }
+        // Each kept side by the exact (entity, predicate) in conflict it names.
+        let resolve: HashMap<(String, String), Side> = d
+            .conflict_pairs()
+            .into_iter()
+            .filter_map(|k| {
+                let side = keep.get(&format!("{}.{}", k.0, k.1))?;
+                Some((k, *side))
+            })
+            .collect();
         let (ledger, main_new, branch_new) = (d.ledger, d.main_new, d.branch_new);
+        let open: Vec<&String> = conflicts
+            .iter()
+            .filter(|k| !keep.contains_key(*k))
+            .collect();
         anyhow::ensure!(
-            conflicts.is_empty(),
+            open.is_empty(),
             "merge of {branch:?} has {} conflict(s): {}",
-            conflicts.len(),
-            conflicts.join("; ")
+            open.len(),
+            open.iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
         );
+        if let Some(k) = keep.keys().find(|k| !conflicts.contains(k)) {
+            anyhow::bail!("{k} is not a conflict of {branch:?}: nothing to resolve");
+        }
 
         // A schema committed on the branch becomes main's by this merge, so it meets main's rules
         // here: never backwards, and a breaking change only with a higher version.
@@ -3375,6 +3484,10 @@ impl Store {
         };
         let (main_heads, branch_heads) = (sorted(ledger.heads(MAIN)), sorted(ledger.heads(branch)));
         let id = uuid::Uuid::new_v4().to_string();
+        if !keep.is_empty() {
+            self.write_resolutions(scope, branch, actor, &id, &resolve, &main_new, &branch_new)
+                .await?;
+        }
         self.append_ledger(&id, scope, MAIN, actor, &|l: &Ledger| {
             if sorted(l.heads(MAIN)) != main_heads || sorted(l.heads(branch)) != branch_heads {
                 return Err(HeadsMoved.into());
@@ -3383,6 +3496,90 @@ impl Store {
         })
         .await?;
         Ok(id)
+    }
+
+    /// A merge's resolved conflicts, under its commit id `id` (visible once its ledger row lands): the closures of
+    /// the losing side's facts for each key, as of now, and the record they cite. The record holds ids only and is
+    /// readable by everyone who reads any of the closed facts' sources, so a closure reaches each of their readers.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_resolutions(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        id: &str,
+        keep: &HashMap<(String, String), Side>,
+        main_new: &HashSet<String>,
+        branch_new: &HashSet<String>,
+    ) -> Result<()> {
+        let ns = scope.namespace();
+        let (main, theirs, facts) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.visibility(scope, branch),
+            self.rows(&ns, FACTS)
+        )?;
+        let now = now_micros();
+        let mut ends: BTreeMap<String, i64> = BTreeMap::new();
+        let mut acl: BTreeSet<String> = BTreeSet::new();
+        let mut decided: BTreeMap<String, (Side, Vec<String>)> = BTreeMap::new();
+        for b in facts.rows.iter() {
+            for (commit, f) in decode_facts(b, "source_episodes") {
+                let key = (f.entity.clone(), f.predicate.clone());
+                let Some(side) = keep.get(&key) else { continue };
+                // The side not kept loses its writes since the base.
+                let lost = match side {
+                    Side::Main => branch_new.contains(&commit),
+                    Side::Branch => main_new.contains(&commit),
+                };
+                if !lost || ends.contains_key(&f.fact_id) {
+                    continue;
+                }
+                for e in &f.source_episodes {
+                    for v in [&main, &theirs] {
+                        acl.extend(v.acls.get(e).into_iter().flatten().cloned());
+                    }
+                }
+                ends.insert(f.fact_id.clone(), now.max(f.valid_from + 1));
+                decided
+                    .entry(format!("{}.{}", key.0, key.1))
+                    .or_insert((*side, vec![]))
+                    .1
+                    .push(f.fact_id);
+            }
+        }
+        if ends.is_empty() {
+            return Ok(());
+        }
+        acl.retain(|a| a != FORGOTTEN);
+        anyhow::ensure!(
+            !acl.is_empty(),
+            "the facts this merge would close have no sources anyone reads"
+        );
+        let body = serde_json::json!({
+            "merged": branch,
+            "by": actor,
+            "kept": decided.values().map(|(s, ids)| serde_json::json!({"side": s.name(), "closed": ids}))
+                .collect::<Vec<_>>(),
+        });
+        let acl: Vec<&str> = acl.iter().map(String::as_str).collect();
+        let mut record = Episode::sourced(
+            &format!("{MERGE_SOURCE}{branch}"),
+            body.to_string().as_bytes(),
+            &acl,
+        )
+        .without_text_index();
+        record.occurred_at = now;
+        self.write_episodes(&ns, &[(id, &record)]).await?;
+        let rows: Vec<Closure> = ends
+            .iter()
+            .map(|(f, t)| Closure {
+                fact_id: f.clone(),
+                valid_to: *t,
+                episode_id: record.episode_id.clone(),
+            })
+            .collect();
+        let rows: Vec<(&str, &Closure)> = rows.iter().map(|c| (id, c)).collect();
+        self.write_closure_rows(&ns, &rows).await
     }
 
     /// Step 1 of a commit: bodies, then rows tagged with a pending commit id.
@@ -7657,6 +7854,37 @@ pub(crate) fn is_commit_conflict(e: &anyhow::Error) -> bool {
 /// An (entity, predicate)'s values written since a branch's base, per key.
 type Changes = HashMap<(String, String), BTreeSet<String>>;
 
+/// Which side's value a merge keeps for a conflicting key ([`Store::merge_resolving`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Main,
+    Branch,
+}
+
+impl Side {
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Main => "main",
+            Side::Branch => "branch",
+        }
+    }
+}
+
+/// A conflicting key's values on each side since the branch's base, as one reader reads them
+/// ([`Store::conflict_values`]).
+#[derive(Clone, Debug, Default)]
+pub struct ConflictValues {
+    pub key: String,
+    pub main: Vec<String>,
+    pub branch: Vec<String>,
+    /// Values from facts the reader may not read, left out.
+    pub main_hidden: usize,
+    pub branch_hidden: usize,
+}
+
+/// The source of a merge's record of the conflicts it resolved: `merge:<branch>`.
+pub const MERGE_SOURCE: &str = "merge:";
+
 /// What main and a branch each changed since the branch's base ([`Store::branch_diff`]).
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct BranchDiff {
@@ -7680,15 +7908,44 @@ struct SinceBase {
 impl SinceBase {
     fn conflicts(&self) -> Vec<String> {
         let mut conflicts: Vec<String> = self
-            .branch_changes
+            .conflict_pairs()
             .iter()
-            .filter_map(|(k, theirs)| {
-                let ours = self.main_changes.get(k)?;
-                (ours != theirs).then(|| format!("{}.{}", k.0, k.1))
-            })
+            .map(|k| format!("{}.{}", k.0, k.1))
             .collect();
         conflicts.sort();
         conflicts
+    }
+
+    /// The (entity, predicate) keys both sides changed to different values.
+    fn conflict_pairs(&self) -> HashSet<(String, String)> {
+        self.branch_changes
+            .iter()
+            .filter(|(k, theirs)| {
+                self.main_changes
+                    .get(*k)
+                    .is_some_and(|ours| ours != *theirs)
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Keys named `<entity>.<predicate>` that more than one (entity, predicate) either side changed reads as
+    /// (a `.` in an entity or a predicate): a resolution can't name one of those apart from the other.
+    fn ambiguous(&self) -> HashSet<String> {
+        let mut seen: HashMap<String, &(String, String)> = HashMap::new();
+        let mut out = HashSet::new();
+        for k in self.main_changes.keys().chain(self.branch_changes.keys()) {
+            let name = format!("{}.{}", k.0, k.1);
+            match seen.get(&name) {
+                Some(other) if *other != k => {
+                    out.insert(name);
+                }
+                _ => {
+                    seen.insert(name, k);
+                }
+            }
+        }
+        out
     }
 }
 

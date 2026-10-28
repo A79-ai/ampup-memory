@@ -759,6 +759,74 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(t.elapsed() < Duration::from_secs(20), "{body}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // A branch's conflicts show their admin each side's values, but only those they may read: a value from Bob's
+    // private note is withheld (counted, never shown). A member may not resolve them by merging.
+    {
+        let ep = |src: &str, body: &str, acl: &[&str]| Episode::new(src, body.as_bytes(), acl);
+        let shared = ep("note:owner", "xqres shared note", &["group:acme.all"]);
+        let private = ep("note:owner", "xqres bob only note", &["user:bob@acme.com"]);
+        store
+            .commit(&acme, "test", &[shared.clone(), private.clone()], &[])
+            .await
+            .unwrap();
+        store
+            .create_branch(&acme, "resolve", "tester")
+            .await
+            .unwrap();
+        let f =
+            |p: &str, v: &str, from: &Episode| Fact::new("deal:xqres", p, v).from_episodes(&[from]);
+        store
+            .commit(
+                &acme,
+                "test",
+                &[],
+                &[
+                    f("owner", "xqmainowner", &shared),
+                    f("secret", "xqmainsecret", &private),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .commit_on(
+                &acme,
+                "resolve",
+                "agent",
+                &[],
+                &[
+                    f("owner", "xqbranchowner", &shared),
+                    f("secret", "xqbranchsecret", &private),
+                ],
+            )
+            .await
+            .unwrap();
+        let diff = json!({"op": "branch_diff", "org": "acme", "branch": "resolve"});
+        let t = Instant::now();
+        // The server reads the ledger as cached: the branch shows up within its refresh.
+        let body = loop {
+            let (status, body) = admin_as(s, &alice, diff.clone()).await;
+            if status == 200 && body.contains("xqbranchowner") && body.contains("xqmainowner") {
+                break body;
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "{body}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert!(body.contains("deal:xqres.secret"), "{body}");
+        assert!(
+            !body.contains("xqmainsecret") && !body.contains("xqbranchsecret"),
+            "{body}"
+        );
+        let keep = json!({"op": "merge_branch", "org": "acme", "branch": "resolve",
+            "keep": {"deal:xqres.owner": "main", "deal:xqres.secret": "branch"}});
+        for who in [&bob, &gary] {
+            let (status, body) = admin_as(s, who, keep.clone()).await;
+            assert_eq!(status, 403, "{body}");
+            assert!(
+                !body.contains("xqmainsecret") && !body.contains("xqbranchsecret"),
+                "{body}"
+            );
+        }
+    }
     // Her admin reads the entry whole.
     let (status, body) = admin_as(s, &alice, conversation.clone()).await;
     assert_eq!(status, 200, "{body}");

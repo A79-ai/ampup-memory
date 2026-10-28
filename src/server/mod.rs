@@ -1946,6 +1946,18 @@ fn gateway_principal(state: &State, user: String, held: Vec<String>) -> Result<P
     Ok(token_principal(state, user, held))
 }
 
+/// `who` reading org `org`'s memory as one of its members does: with what is shared with the whole org
+/// (`auth::acl::org_wide`), as a read the directory resolved adds it. For `/admin` ops that read facts as the
+/// admin, who names the org in the request rather than selecting it.
+fn as_member(who: &Principal, org: &str) -> Principal {
+    let mut w = who.clone();
+    let all = auth::acl::org_wide(org);
+    if !w.groups().contains(&all) {
+        w.add_groups([all]);
+    }
+    w
+}
+
 /// The caller a token proves, with the deployment's groups and any membership changes pushed since.
 fn token_principal(state: &State, user: String, token_groups: Vec<String>) -> Principal {
     let mut groups = state.groups.clone();
@@ -6847,7 +6859,7 @@ async fn directory_change(
                 .collect();
             let also = crate::activity::transcripts_of(&log, user);
             let (facts, _) = store
-                .facts_from(&scope, who, user, &also, usize::MAX)
+                .facts_from(&scope, &as_member(who, org), user, &also, usize::MAX)
                 .await?;
             let mut hits: Vec<(usize, &crate::Fact)> = facts
                 .iter()
@@ -6952,19 +6964,46 @@ async fn directory_change(
                 .branch_diff(&scope, branch)
                 .await
                 .map_err(|e| Refused(format!("{e:#}")))?;
+            // Each conflict's values on both sides, those the admin may read: what the key's owner decides between.
+            let values: Vec<Value> = store
+                .conflict_values(&scope, branch, &as_member(who, org))
+                .await
+                .map_err(|e| Refused(format!("{e:#}")))?
+                .into_iter()
+                .map(|c| {
+                    json!({"key": c.key, "main": c.main, "branch": c.branch,
+                           "main_hidden": c.main_hidden, "branch_hidden": c.branch_hidden})
+                })
+                .collect();
             return Ok(
                 json!({"org": org, "scope": scope.to_string(), "branch": branch,
                              "main_changed": d.main_changed, "branch_changed": d.branch_changed,
-                             "conflicts": d.conflicts}),
+                             "conflicts": d.conflicts, "conflict_values": values}),
             );
         }
+        // The side kept for each conflicting key (`{"<entity>.<predicate>": "main" | "branch"}`): every conflict
+        // needs one. The other side's facts for the key end as of the merge.
+        let mut keep = std::collections::BTreeMap::new();
+        if let Some(m) = req["keep"].as_object() {
+            for (k, v) in m {
+                let side = match v.as_str() {
+                    Some("main") => crate::Side::Main,
+                    Some("branch") => crate::Side::Branch,
+                    _ => anyhow::bail!("keep[{k:?}] is \"main\" or \"branch\""),
+                };
+                keep.insert(k.clone(), side);
+            }
+        } else if !req["keep"].is_null() {
+            anyhow::bail!("keep maps each conflicting key to \"main\" or \"branch\"");
+        }
         let commit = store
-            .merge(&scope, branch, who.user())
+            .merge_resolving(&scope, branch, who.user(), &keep)
             .await
             .map_err(|e| Refused(format!("{e:#}")))?;
         eprintln!(
-            "merge: {} merged {branch:?} into main of {scope}",
-            who.user()
+            "merge: {} merged {branch:?} into main of {scope}, resolving {} conflict(s)",
+            who.user(),
+            keep.len()
         );
         return Ok(
             json!({"org": org, "scope": scope.to_string(), "branch": branch, "merged": commit}),
