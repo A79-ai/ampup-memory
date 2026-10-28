@@ -36,6 +36,10 @@ pub const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 /// The source family of one person's own learned advice, `advice:mine:<user id>`: forgetting the person deletes
 /// it, as it does what they wrote ([`REMEMBER_SOURCE`]).
 pub const PERSONAL_ADVICE_SOURCE: &str = "advice:mine:";
+/// The documents a dream records its duplicate links under, `dream/same/<kept fact>/<duplicate fact>`: one
+/// episode each (a `dream:` source), readable by the audience the dream ran for. A reader who may read one is
+/// served one of the two facts where search would show both ([`Vis::duplicates`]).
+pub const DREAM_SAME: &str = "dream/same/";
 
 use people::directory;
 use query::schema;
@@ -829,6 +833,41 @@ impl Vis {
                 .version_at(d, who, at)
                 .is_some_and(|(_, id)| id == episode_id),
         }
+    }
+
+    /// The duplicate links this reader may read ([`DREAM_SAME`]): each linked fact with the one fact its group of
+    /// duplicates goes by (facts linked to each other directly or through others are one group). Search serves
+    /// one fact of a group and keeps the others with it, as it does facts with the same value.
+    pub fn duplicates(&self, who: &Principal) -> HashMap<String, String> {
+        let mut parent: HashMap<String, String> = HashMap::new();
+        fn root<'a>(parent: &'a HashMap<String, String>, mut f: &'a str) -> String {
+            while let Some(p) = parent.get(f).filter(|p| *p != f) {
+                f = p;
+            }
+            f.to_string()
+        }
+        for key in self.documents.versions.keys() {
+            let Some((a, b)) = key
+                .strip_prefix(DREAM_SAME)
+                .and_then(|rest| rest.split_once('/'))
+            else {
+                continue;
+            };
+            if a == b || self.version_at(key, who, None).is_none() {
+                continue;
+            }
+            for f in [a, b] {
+                parent.entry(f.to_string()).or_insert_with(|| f.to_string());
+            }
+            let (ra, rb) = (root(&parent, a), root(&parent, b));
+            // The smaller id leads, so the same links give the same groups however they are read.
+            let (lead, other) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+            parent.insert(other, lead);
+        }
+        parent
+            .keys()
+            .map(|f| (f.clone(), root(&parent, f)))
+            .collect()
     }
 
     /// The documents under `prefix` this reader sees a version of at `at`, sorted.
@@ -2561,6 +2600,32 @@ impl Store {
     ) -> Result<String> {
         anyhow::ensure!(!read.is_empty(), "nothing compiled");
         self.commit_full(scope, branch, actor, documents, &[], read, &[], None)
+            .await
+    }
+
+    /// Commit what the engine derived from what the scope holds, on main, in one commit: its own records
+    /// (`episode_types::ENGINE_SOURCES` documents), facts that cite them or what they rest on, closures citing
+    /// them, and the record of what it read (`extractions` rows under its id). A dream's pass, say.
+    pub async fn commit_derived(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        records: &[Episode],
+        facts: &[Fact],
+        read: &[Extraction],
+        closures: &[Closure],
+    ) -> Result<String> {
+        anyhow::ensure!(
+            records
+                .iter()
+                .all(|e| episode_types::engine_source(&e.source)),
+            "only the engine's own documents are committed as what it derived"
+        );
+        anyhow::ensure!(
+            !(records.is_empty() && facts.is_empty() && read.is_empty() && closures.is_empty()),
+            "nothing derived"
+        );
+        self.commit_full(scope, MAIN, actor, records, facts, read, closures, None)
             .await
     }
 
@@ -5519,8 +5584,8 @@ impl Store {
                 WITHDRAWABLE
                     .iter()
                     .any(|w| p.starts_with(w) && p.len() > w.len()),
-                "only an extractor's commits are withdrawn (an actor starting extract:, backfill: or aggregate:, \
-                 and more than that)"
+                "only an extractor's commits are withdrawn (an actor starting extract:, backfill:, aggregate: or \
+                 dream:, and more than that)"
             );
         }
         // First: a table read before its schema evolves is held stale by the write that follows.
@@ -6198,9 +6263,10 @@ fn retracted_writes(
     (facts, withdrawn)
 }
 
-/// The actors whose commits may be withdrawn: the engine's derived writes (facts and their reads, summaries),
-/// never a commit that holds episodes.
-pub const WITHDRAWABLE: [&str; 3] = ["extract:", "backfill:", "aggregate:"];
+/// The actors whose commits may be withdrawn: the engine's derived writes (facts and their reads, summaries, a
+/// dream's links and endings), never a commit that holds a caller's episodes (a dream's commits hold only its own
+/// records, `dream:` sources, which go with it).
+pub const WITHDRAWABLE: [&str; 4] = ["extract:", "backfill:", "aggregate:", "dream:"];
 
 /// What committed retractions hide ([`retracted`]).
 pub struct Retracted {

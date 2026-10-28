@@ -840,6 +840,74 @@ pub async fn serve_with(
                 }
             }
         });
+        // Dreaming (`crate::dream`): off unless MEMSTORE_DREAM_ON names the scopes. Each hour, a scope it names
+        // whose extraction has caught up releases what its dreams rest on that is gone, and once a day
+        // (`MEMSTORE_DREAM_SECS`), when 200 new facts wait (`MEMSTORE_DREAM_FACTS`), gets a pass within its budget
+        // of model calls (`MEMSTORE_DREAM_CALLS`). The nightly maintenance window's dream step runs the same step
+        // (`maintenance::dream_step`); the gate is the dreamer's last pass in the ledger, so the two share it.
+        match (
+            crate::dream::On::from_env(),
+            crate::extract::Extractor::dream_from_env()?,
+        ) {
+            (None, _) => {}
+            (Some(_), None) => eprintln!("dreaming is off: MEMSTORE_DREAM=off"),
+            (Some(on), Some(dx)) => {
+                let gate = crate::dream::Gate::from_env()?;
+                eprintln!(
+                    "dreaming with {} on {on}: a pass at most every {}s once {} new facts wait, {} model calls each",
+                    crate::dream::dreamer(&dx),
+                    gate.every.as_secs(),
+                    gate.facts,
+                    gate.budget.calls
+                );
+                let dst = state.clone();
+                let ready = settled.clone();
+                state.background(async move {
+                    let mut walk = ScopeWalk::default();
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(3600).min(gate.every)).await;
+                        if !dst.writer.holds() {
+                            continue;
+                        }
+                        let store = dst.writing_store();
+                        let scopes: Vec<Scope> = {
+                            let all = walk.next(&dst, &store).await;
+                            let ready = ready.lock().unwrap();
+                            all.into_iter()
+                                .filter(|s| on.covers(s) && ready.contains(s))
+                                .collect()
+                        };
+                        // One scope at a time: a pass is a few model calls, once a day.
+                        for scope in scopes {
+                            if !dst.writer.holds() {
+                                break;
+                            }
+                            let tick = crate::dream::tick(&store, &scope, &dx, &gate);
+                            match crate::log_org::with(scope.org_name(), tick).await {
+                                Ok(r) => {
+                                    if !r.skipped || r.released > 0 {
+                                        eprintln!(
+                                            "dreamed over {scope}: {} new facts, {} calls ({} failed, {} left), {} \
+                                             ended, {} linked, {} aliases, {} refused, {} released",
+                                            r.new_facts,
+                                            r.calls,
+                                            r.failed,
+                                            r.left,
+                                            r.ended,
+                                            r.linked,
+                                            r.aliased,
+                                            r.refused,
+                                            r.released
+                                        );
+                                    }
+                                }
+                                Err(e) => eprintln!("dreaming over {scope} failed: {e:#}"),
+                            }
+                        }
+                    }
+                });
+            }
+        }
         let ext = state.clone();
         ext.background(async move {
             // While the API is down (every call this round failed for want of it), wait twice as long

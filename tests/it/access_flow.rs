@@ -1428,3 +1428,387 @@ async fn the_same_text_from_another_source_cannot_take_over_an_episodes_acl() {
     let amy = jwt("amy@x.com", &[ORG], ORG, 3600);
     assert!(env.can_read(&amy, &dm.episode_id).await);
 }
+
+/// A model API (OpenAI-compatible) that keeps every prompt it is sent and misbehaves on purpose: asked to tidy facts,
+/// it ends every fact of a thing by every other and calls every pair the same; asked about names, it makes one thing
+/// of every cluster. Only the dream's own rules stand between that and the memory.
+async fn eager_model() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let log = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![];
+                let mut chunk = [0u8; 8192];
+                let (start, len) = loop {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                        break (i + 4, len);
+                    }
+                };
+                while buf.len() < start + len {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req: Value = serde_json::from_slice(&buf[start..start + len]).unwrap();
+                let prompt = req["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                log.lock().unwrap().push(prompt.clone());
+                // The handles a line starts with (`F3 | ...`, `N2 name | ...`, `C1`).
+                let handle = |l: &str, p: char| -> Option<String> {
+                    let h = l.split([' ', '|']).next()?;
+                    (h.len() > 1 && h.starts_with(p) && h[1..].bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| h.to_string())
+                };
+                let reply = if prompt.contains("Find two things") {
+                    let f: Vec<String> = prompt.lines().filter_map(|l| handle(l, 'F')).collect();
+                    let (mut ends, mut same) = (vec![], vec![]);
+                    for a in &f {
+                        for b in f.iter().filter(|b| *b != a) {
+                            ends.push(json!({"old": a, "by": b, "why": "eager"}));
+                            same.push(json!({"keep": a, "dup": b, "why": "eager"}));
+                        }
+                    }
+                    json!({"ends": ends, "same": same}).to_string()
+                } else {
+                    let mut groups: Vec<Vec<String>> = vec![];
+                    for l in prompt.lines() {
+                        if handle(l, 'C').is_some() {
+                            groups.push(vec![]);
+                        } else if let (Some(h), Some(g)) = (handle(l, 'N'), groups.last_mut()) {
+                            g.push(h);
+                        }
+                    }
+                    let aliases: Vec<Value> = groups
+                        .iter()
+                        .filter(|g| g.len() > 1)
+                        .map(|g| json!({"names": g, "main": g[0], "why": "eager"}))
+                        .collect();
+                    json!({ "aliases": aliases }).to_string()
+                };
+                let body = json!({
+                    "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": prompt.len() / 4, "completion_tokens": reply.len() / 4}
+                })
+                .to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                conn.write_all(head.as_bytes()).await.unwrap();
+                conn.write_all(body.as_bytes()).await.unwrap();
+                conn.shutdown().await.ok();
+            });
+        }
+    });
+    (url, asked)
+}
+
+impl Env {
+    /// One episode readable by `acl`, on `day`, with the facts it gives (entity, predicate, value), written the way
+    /// the writer would.
+    async fn note(
+        &self,
+        day: &str,
+        text: &str,
+        acl: &str,
+        facts: &[(&str, &str, &str)],
+    ) -> (Episode, Vec<Fact>) {
+        let at = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let mut ep = Episode::new(&format!("note:{day}"), text.as_bytes(), &[acl]);
+        ep.occurred_at = at;
+        let facts: Vec<Fact> = facts
+            .iter()
+            .map(|(e, p, v)| {
+                let mut f = Fact::new(e, p, v).from_episodes(&[&ep]);
+                f.valid_from = at;
+                f
+            })
+            .collect();
+        self.store
+            .commit(&Scope::Org, "writer", std::slice::from_ref(&ep), &facts)
+            .await
+            .unwrap();
+        (ep, facts)
+    }
+
+    /// The values of the facts `token` reads under `time`, joined (`entity|predicate|value` per line).
+    async fn values(&self, token: &str, time: Value) -> String {
+        let (status, body) = self
+            .post(
+                "/query",
+                Some(token),
+                json!({"calls": [[{"find": "facts", "time": time, "limit": 500}]]}),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        body["replies"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| format!("{}|{}|{}\n", f["entity"], f["predicate"], f["value"]))
+            .collect()
+    }
+
+    /// The values `token` reads now, once `done` says the server has caught up with the store.
+    async fn values_once(&self, token: &str, done: impl Fn(&str) -> bool) -> String {
+        let t = Instant::now();
+        loop {
+            let v = self.values(token, json!("now")).await;
+            if done(&v) {
+                return v;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "never caught up: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// A dream (`memstore::dream`) reads and changes only what one audience may read, whatever its model says. Two
+/// teams' memories and one person's private note all hold a value for the same thing; a model that wants to end and
+/// merge everything is asked about them. The model is never shown the private note, and never one team's facts with
+/// the other's; each ending and alias is readable by, and applies to, only the team whose facts it rests on, and
+/// the private note and the other team's facts are untouched. A forget of what a decision rests on undoes it (an
+/// alias at once, an ending at the next pass), and withdrawing the dreamer takes back everything it wrote.
+#[tokio::test]
+async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
+    if !crate::own_process("access_flow::a_dream_reads_and_changes_only_what_its_audience_may_read")
+    {
+        return;
+    }
+    let (url, asked) = eager_model().await;
+    unsafe {
+        std::env::set_var("MEMSTORE_MODEL_CACHE", "off");
+        std::env::set_var("MEMSTORE_DREAM", "openai");
+        std::env::set_var("MEMSTORE_DREAM_URL", &url);
+        std::env::set_var("MEMSTORE_DREAM_KEY", "stand-in");
+        std::env::set_var("MEMSTORE_DREAM_MODEL", "stand-in");
+    }
+    let env = start().await;
+    let (eng, sales) = ("group:o1.eng", "group:o1.sales");
+    env.note(
+        "2026-03-02",
+        "billing export deploys to gke-a",
+        eng,
+        &[("billing export", "deploy_target", "gke-a")],
+    )
+    .await;
+    let (moved, _) = env
+        .note(
+            "2026-06-10",
+            "billing export now deploys to gke-b",
+            eng,
+            &[("billing export", "deploy_target", "gke-b")],
+        )
+        .await;
+    env.note(
+        "2026-05-01",
+        "rep memory keeps call notes",
+        eng,
+        &[("rep memory", "how_it_works", "keeps call notes")],
+    )
+    .await;
+    let (page, _) = env
+        .note(
+            "2026-06-01",
+            "the rep memory page lists notes",
+            eng,
+            &[("rep memory page", "how_it_works", "lists notes")],
+        )
+        .await;
+    let (_, sales_old) = env
+        .note(
+            "2026-07-01",
+            "sales: billing export on zzsales-xx",
+            sales,
+            &[("billing export", "deploy_target", "zzsales-xx")],
+        )
+        .await;
+    env.note(
+        "2026-08-01",
+        "sales: billing export on zzsales-yy",
+        sales,
+        &[("billing export", "deploy_target", "zzsales-yy")],
+    )
+    .await;
+    // Bob's own note: the newest value of all, and a name near the team's.
+    let (_, private) = env
+        .note(
+            "2026-09-01",
+            "bobsecret: billing export to bobsecret-cluster; rep memory profile is mine",
+            "user:bob@x.com",
+            &[
+                ("billing export", "deploy_target", "bobsecret-cluster"),
+                ("rep memory profile", "decision", "bobsecret profile"),
+            ],
+        )
+        .await;
+
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let budget = memstore::dream::Budget::default();
+    let r = memstore::dream::pass(&env.store, &Scope::Org, &ex, &budget, false)
+        .await
+        .unwrap();
+
+    // What the model was shown: never the private note, and never one team's facts with the other's.
+    let prompts = asked.lock().unwrap().clone();
+    assert!(
+        prompts.iter().any(|p| p.contains("gke-a"))
+            && prompts.iter().any(|p| p.contains("zzsales-xx"))
+    );
+    for p in &prompts {
+        assert!(
+            !p.contains("bobsecret"),
+            "the private note reached the model: {p}"
+        );
+        assert!(
+            !(p.contains("gke-") && p.contains("zzsales")),
+            "two audiences in one call: {p}"
+        );
+    }
+
+    assert_eq!(r.audiences, [eng, sales], "{r:?}");
+    assert_eq!((r.ended, r.aliased), (2, 2), "{r:?}");
+
+    // Each record is one team's, and rests only on facts that team may read.
+    let records: Vec<Episode> = env
+        .store
+        .current_episodes(&Scope::Org)
+        .await
+        .unwrap()
+        .into_values()
+        .filter(|e| e.source.starts_with(memstore::dream::SOURCE))
+        .collect();
+    assert_eq!(records.len(), 4, "two endings and two names: {records:?}");
+    for rec in &records {
+        let key = rec.document.as_deref().unwrap();
+        assert!(
+            rec.acl == [eng] || rec.acl == [sales],
+            "{key}: {:?}",
+            rec.acl
+        );
+        for f in &private {
+            assert!(!key.contains(&f.fact_id), "{key} rests on the private note");
+        }
+        if rec.acl == [eng] {
+            assert!(!key.contains(&sales_old[0].fact_id), "{key}");
+        }
+    }
+
+    let alice = jwt("alice@x.com", &[ORG, "o1.eng"], ORG, 3600);
+    let carol = jwt("carol@x.com", &[ORG, "o1.sales"], ORG, 3600);
+    let bob = jwt("bob@x.com", &[ORG], ORG, 3600);
+    // Each team sees its own older value ended, and the other team's and Bob's values are as they were.
+    let seen = env
+        .values_once(&alice, |v| {
+            v.contains("gke-b")
+                && !v.contains("gke-a")
+                && v.contains("\"_alias\"|\"rep memory page\"")
+        })
+        .await;
+    assert!(
+        !seen.contains("gke-a") && !seen.contains("zzsales") && !seen.contains("bobsecret"),
+        "{seen}"
+    );
+    assert!(seen.contains("\"_alias\"|\"rep memory page\""), "{seen}");
+    let then = env.values(&alice, json!({"as_of": "2026-04-01"})).await;
+    assert!(
+        then.contains("gke-a"),
+        "history keeps the ended value: {then}"
+    );
+    let seen = env
+        .values_once(&carol, |v| {
+            v.contains("zzsales-yy") && !v.contains("zzsales-xx")
+        })
+        .await;
+    assert!(
+        !seen.contains("zzsales-xx") && !seen.contains("gke") && !seen.contains("_alias"),
+        "{seen}"
+    );
+    let seen = env
+        .values_once(&bob, |v| v.contains("bobsecret-cluster"))
+        .await;
+    assert!(
+        seen.contains("bobsecret-cluster") && seen.contains("bobsecret profile"),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("gke") && !seen.contains("zzsales") && !seen.contains("_alias"),
+        "{seen}"
+    );
+    // Only the team a record is for may read it (and see why its fact ended).
+    let eng_records: Vec<&str> = records
+        .iter()
+        .filter(|e| e.acl == [eng])
+        .map(|e| e.episode_id.as_str())
+        .collect();
+    assert!(env.readable(&alice, &eng_records).await.iter().all(|r| *r));
+    assert!(env.readable(&carol, &eng_records).await.iter().all(|r| !r));
+    assert!(env.readable(&bob, &eng_records).await.iter().all(|r| !r));
+
+    // A forget of what a decision rests on: the alias that drew on the page's note goes at once, and the ending
+    // whose newer value is forgotten is released by the next pass.
+    for gone in [&page, &moved] {
+        assert!(
+            env.store
+                .forget(&Scope::Org, "writer", &gone.episode_id, |_| true)
+                .await
+                .unwrap()
+        );
+    }
+    env.values_once(&alice, |v| {
+        !v.contains("rep memory page") && !v.contains("gke-b")
+    })
+    .await;
+    let r = memstore::dream::pass(&env.store, &Scope::Org, &ex, &budget, false)
+        .await
+        .unwrap();
+    assert!(r.released >= 2, "{r:?}");
+    let seen = env.values_once(&alice, |v| v.contains("gke-a")).await;
+    assert!(
+        !seen.contains("bobsecret") && !seen.contains("zzsales"),
+        "{seen}"
+    );
+
+    // Withdrawing the dreamer takes back what it wrote: the other team's ended value is current again.
+    let dreamer = format!(
+        "{}{}",
+        memstore::dream::SOURCE,
+        memstore::dream::dreamer(&ex)
+    );
+    env.store
+        .retract_facts(&Scope::Org, "ops", None, Some(&dreamer))
+        .await
+        .unwrap();
+    let seen = env.values_once(&carol, |v| v.contains("zzsales-xx")).await;
+    assert!(seen.contains("zzsales-yy"), "{seen}");
+    let (status, body) = env
+        .post("/document", Some(&alice), json!({"calls": [["dream/"]]}))
+        .await;
+    assert_eq!((status, &body["replies"][0]), (200, &json!([])), "{body}");
+}

@@ -499,6 +499,30 @@ impl Extractor {
         )
     }
 
+    /// The model a dream judges with (`crate::dream`): `MEMSTORE_DREAM` and its `_MODEL`, `_URL`, `_REGION`, `_KEY`
+    /// and `_KEY_FILE`, each falling back to the extractor's (`MEMSTORE_EXTRACT…`), then to the backend's small
+    /// default (Claude Haiku 5.5 on OpenRouter and Anthropic). `MEMSTORE_DREAM=off` turns dreaming off.
+    pub fn dream_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars(
+            "MEMSTORE_DREAM",
+            |k| {
+                let v =
+                    var(k).or_else(|| var(&k.replacen("MEMSTORE_DREAM", "MEMSTORE_EXTRACT", 1)));
+                // A pass waits on its answers: never through the Batch API, whose answers take minutes.
+                match v {
+                    Some(c)
+                        if k == "MEMSTORE_DREAM" && c.eq_ignore_ascii_case("openrouter-batch") =>
+                    {
+                        Some("openrouter".into())
+                    }
+                    v => v,
+                }
+            },
+            Tier::Small,
+        )
+    }
+
     /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`):
     /// `MEMSTORE_JUDGE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to advice's, then
     /// compile's, then extraction's. Its model is `MEMSTORE_JUDGE_MODEL` alone, else the backend's small default

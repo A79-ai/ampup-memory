@@ -251,6 +251,24 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Dream over the scope's open facts: end values a newer fact replaced, link facts that say the same thing and
+    /// link names of one thing as aliases, per shared audience, weighing only what came in since the last pass.
+    /// Writes only new rows (records, closures, links, aliases), all withdrawable as one actor. MEMSTORE_DREAM
+    /// picks the backend (else MEMSTORE_EXTRACT's; default OpenRouter, Claude Haiku 5.5)
+    Dream {
+        #[arg(default_value = "org")]
+        scope: String,
+        /// Print every decision (what it would end, link and alias, with the facts and the model's reason) as
+        /// JSON lines, and commit nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Most model calls this pass (else MEMSTORE_DREAM_CALLS, default 20)
+        #[arg(long)]
+        calls: Option<usize>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Where a subject stands, as a caller reads it: scores, gaps, items, current facts, each cited
     Brief {
         scope: String,
@@ -328,8 +346,9 @@ enum Cmd {
         local: Option<PathBuf>,
     },
     /// Take back facts, for every reader: one by id, or every commit an extractor made so far (an actor prefix
-    /// from the ledger, such as extract:<model>@g1/schema:<name>@v2). A withdrawn extractor's episodes are read
-    /// again by the next extraction, and summaries citing its facts are redone by the next aggregation
+    /// from the ledger, such as extract:<model>@g1/schema:<name>@v2, or a dreamer's, dream:<model>@s1). A withdrawn
+    /// extractor's episodes are read again by the next extraction, summaries citing its facts are redone by the next
+    /// aggregation, and a withdrawn dreamer's endings, links and aliases are gone
     RetractFacts {
         scope: String,
         #[arg(
@@ -1432,6 +1451,52 @@ async fn extract(
     Ok(())
 }
 
+/// `memstore dream`: one pass, or with `dry_run` what a pass would do.
+async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) -> Result<()> {
+    let ex =
+        memstore::extract::Extractor::dream_from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
+    let scope = Scope::parse(scope)?;
+    let mut budget = memstore::dream::Budget::from_env()?;
+    if let Some(n) = calls {
+        anyhow::ensure!(n > 0, "--calls is a whole number above 0");
+        budget.calls = n;
+    }
+    let r = memstore::dream::pass(store, &scope, &ex, &budget, dry_run).await?;
+    for d in &r.decisions {
+        println!("{d}");
+    }
+    eprintln!(
+        "{}{}: {} new facts; audiences {}; weighed {} things and {} name clusters in {} calls ({} failed, {} left \
+         for the next pass); {} ended, {} linked as duplicates, {} aliases, {} refused, {} released; {} episodes \
+         recorded; {}",
+        r.dreamer,
+        if dry_run {
+            " (dry run, nothing committed)"
+        } else {
+            ""
+        },
+        r.new_facts,
+        if r.audiences.is_empty() {
+            "none".to_string()
+        } else {
+            r.audiences.join(", ")
+        },
+        r.things,
+        r.clusters,
+        r.calls,
+        r.failed,
+        r.left,
+        r.ended,
+        r.linked,
+        r.aliased,
+        r.refused,
+        r.released,
+        r.recorded,
+        ex.calls()
+    );
+    Ok(())
+}
+
 /// `user` or `user:group1,group2`.
 fn principal(user: &str) -> Principal {
     let (user, groups) = user.split_once(':').unwrap_or((user, ""));
@@ -1448,6 +1513,7 @@ fn builds(cmd: &Cmd) -> bool {
         Cmd::Backfill { .. }
             | Cmd::Compile { .. }
             | Cmd::Extract { .. }
+            | Cmd::Dream { .. }
             | Cmd::Advice { .. }
             | Cmd::Aggregate { .. }
             | Cmd::Load { .. }
@@ -1501,6 +1567,15 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = Store::new(memstore::platform::local_dir(dir).await?);
             return extract(&store, scope, branch, *limit, *dry_run).await;
+        }
+        Cmd::Dream {
+            scope,
+            dry_run,
+            calls,
+            local: Some(dir),
+        } => {
+            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            return dream(&store, scope, *dry_run, *calls).await;
         }
         Cmd::Load {
             dir: corpus_dir,
@@ -2189,6 +2264,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             ..
         } => extract(&store, &scope, &branch, limit, dry_run).await?,
+        Cmd::Dream {
+            scope,
+            dry_run,
+            calls,
+            ..
+        } => dream(&store, &scope, dry_run, calls).await?,
         Cmd::Aggregate {
             scope,
             now,

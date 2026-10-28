@@ -248,9 +248,10 @@ pub fn name_of_source(source: &str) -> Option<&'static str> {
 }
 
 /// Sources the engine writes itself, never a caller: goals from before they were retired (`goal:`), compiled
-/// skills (`compile:`) and advice learned from runs (`advice:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
+/// skills (`compile:`), advice learned from runs (`advice:`) and a dream's record of each decision it made
+/// (`dream:`). They are the engine's documents about the memory, of no episode type, and nothing extracts
 /// facts from them.
-pub const ENGINE_SOURCES: [&str; 3] = ["goal:", "compile:", "advice:"];
+pub const ENGINE_SOURCES: [&str; 4] = ["goal:", "compile:", "advice:", "dream:"];
 
 /// Whether `source` is one the engine writes itself ([`ENGINE_SOURCES`]).
 pub fn engine_source(source: &str) -> bool {

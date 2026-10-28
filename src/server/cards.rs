@@ -417,10 +417,20 @@ pub(super) async fn search(
             })
         })
     };
+    // Facts a dream linked as duplicates (where the reader may read the link): a result shows one of each group.
+    let linked: HashMap<String, String> = reads
+        .sessions()
+        .flat_map(|s| s.vis().duplicates(who))
+        .collect();
     let rest: HashMap<&str, Vec<crate::Fact>> = window
         .iter()
         .map(|c| {
             let mut seen: HashSet<&str> = c.hits.iter().map(|h| h.fact.fact_id.as_str()).collect();
+            let mut groups: HashSet<&str> = c
+                .hits
+                .iter()
+                .filter_map(|h| linked.get(&h.fact.fact_id).map(String::as_str))
+                .collect();
             let mut keys: HashSet<(&str, &str)> = c
                 .hits
                 .iter()
@@ -437,6 +447,11 @@ pub(super) async fn search(
             let more = more
                 .into_iter()
                 .filter(|f| seen.insert(f.fact_id.as_str()))
+                .filter(|f| {
+                    linked
+                        .get(&f.fact_id)
+                        .is_none_or(|g| groups.insert(g.as_str()))
+                })
                 .filter(|f| !one(f) || keys.insert((f.entity.as_str(), f.predicate.as_str())))
                 .cloned()
                 .collect();
@@ -572,6 +587,7 @@ pub(super) async fn search(
         marks: &marks,
         words: &words,
         query: ask.query,
+        linked: &linked,
         refs: vec![],
         named: HashSet::new(),
     };
@@ -712,6 +728,8 @@ struct Text<'a> {
     marks: &'a HashMap<String, crate::freshness::Mark>,
     words: &'a Words,
     query: &'a str,
+    /// Facts a dream linked as duplicates ([`crate::Vis::duplicates`]): the one shown cites the others' sources too.
+    linked: &'a HashMap<String, String>,
     /// Episode ids in the order first shown: `e1` is the first.
     refs: Vec<String>,
     /// Ids already named with the id.
@@ -914,6 +932,14 @@ impl<'a> Text<'a> {
                     format!("{}: {value}{q}{ptr}{tail}{mark}", f.predicate)
                 }
             };
+            // A duplicate a dream linked: the fact shown keeps the others' citations (search added their sources).
+            let mut line = line;
+            if self.linked.contains_key(&f.fact_id) {
+                for e in f.source_episodes.iter().skip(1) {
+                    let p = self.pointer(e, None);
+                    line.push_str(&format!(" {p}"));
+                }
+            }
             used += line.len();
             lines.push(line);
         }

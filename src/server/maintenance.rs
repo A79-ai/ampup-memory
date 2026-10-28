@@ -19,10 +19,10 @@
 //!
 //! The system tables (the ledger) come first, by the default cell. Then, in each scope, in this order:
 //!
-//! 1. the dream step ([`dream_step`]): a pass over the scope's memory before it is rewritten. It never holds back
-//!    what follows: a failure, or a pass past its budget (`MEMSTORE_DREAM_BUDGET`, default `5m`, and never past
-//!    the night's), is logged and the rewrite and the sweep run anyway. Deletion never waits on it either: forget
-//!    and retract take effect on request, not here;
+//! 1. the dream step ([`dream_step`], `crate::dream`, on the scopes `MEMSTORE_DREAM_ON` names): a pass over the
+//!    scope's memory before it is rewritten. It never holds back what follows: a failure, or a pass past its budget
+//!    (`MEMSTORE_DREAM_BUDGET`, default `5m`, and never past the night's), is logged and the rewrite and the sweep
+//!    run anyway. Deletion never waits on it either: forget and retract take effect on request, not here;
 //! 2. the rewrite: each table past its threshold compacted (`compaction`), the replaced files deleted as each lands;
 //! 3. the sweep: what an interrupted rewrite left (its replaced snapshots and files, the files of passes that never
 //!    landed) deleted, and every table's snapshots past the newest `MEMSTORE_MAINTAIN_KEEP` expired with the
@@ -284,13 +284,22 @@ impl Config {
     }
 }
 
-/// The pre-rewrite dream step's slot: a pass over a scope's memory before the night's rewrite of it, within
-/// `budget`. Today a no-op. The dream pass plugs in here (`crate::dream::pass(store, scope, budget)`), returning
+/// The pre-rewrite dream step: a pass over a scope's memory before the night's rewrite of it, within `budget`
+/// ([`run_dream`] bounds it). It is the dream's own gated step (`crate::dream::tick`: releases, and a pass once a
+/// day when enough new facts wait), only on the scopes `MEMSTORE_DREAM_ON` names, so off by default; it answers
 /// what it did as counts for the night's line. Whatever it returns, or however long it takes, the rewrite and the
-/// sweep run after it ([`run_dream`] bounds it and catches its failure).
+/// sweep run after it ([`run_dream`] catches its failure).
 pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Result<Value> {
-    let _ = (store, scope, budget);
-    Ok(json!({"result": "none"}))
+    let _ = budget;
+    let on = crate::dream::On::from_env().is_some_and(|on| on.covers(scope));
+    let ex = crate::extract::Extractor::dream_from_env()?;
+    match (on, ex) {
+        (true, Some(ex)) => {
+            let gate = crate::dream::Gate::from_env()?;
+            Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())
+        }
+        _ => Ok(json!({"result": "none"})),
+    }
 }
 
 /// [`dream_step`], bounded by `budget` and never failing: what it did, or why it didn't, for the night's line.

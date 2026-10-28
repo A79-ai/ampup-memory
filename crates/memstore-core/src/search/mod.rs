@@ -3198,14 +3198,43 @@ async fn ranked(
     };
     let mut kept: Vec<Hit> = Vec::with_capacity(out.len());
     if !rank.classic && knob("DEDUP", 1.0) > 0.0 {
+        // So do facts a dream linked as duplicates, where this reader may read the link: each joins its group, and
+        // the one shown cites the others' sources too (both citations kept).
+        let linked = vis.duplicates(who);
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         for h in out {
-            match seen.entry((h.fact.entity.clone(), same(&h.fact.value))) {
-                std::collections::hash_map::Entry::Occupied(e) => kept[*e.get()].group.push(h.fact),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(kept.len());
-                    kept.push(h);
+            let by_value = (h.fact.entity.clone(), same(&h.fact.value));
+            let by_link = linked
+                .get(&h.fact.fact_id)
+                .map(|g| (String::new(), g.clone()));
+            let at = match seen.get(&by_value) {
+                Some(i) => Some(*i),
+                None => match by_link.as_ref().and_then(|k| seen.get(k)) {
+                    Some(&i) => {
+                        let shown = &mut kept[i].fact.source_episodes;
+                        for e in &h.fact.source_episodes {
+                            if !shown.contains(e) {
+                                shown.push(e.clone());
+                            }
+                        }
+                        Some(i)
+                    }
+                    None => None,
+                },
+            };
+            let at = match at {
+                Some(i) => {
+                    kept[i].group.push(h.fact);
+                    i
                 }
+                None => {
+                    kept.push(h);
+                    kept.len() - 1
+                }
+            };
+            seen.entry(by_value).or_insert(at);
+            if let Some(k) = by_link {
+                seen.entry(k).or_insert(at);
             }
         }
     } else {
