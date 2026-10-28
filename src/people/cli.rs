@@ -322,6 +322,10 @@ pub enum OrgCmd {
         /// false)
         #[arg(long)]
         session_branches: Option<bool>,
+        /// Replace payment card numbers, US social security numbers, IBANs and international phone numbers in text
+        /// written from now on with [card], [ssn], [iban] and [phone] before it is stored (default false)
+        #[arg(long)]
+        pii: Option<bool>,
     },
     /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
     /// tenant counts in the org only from that Organization (for an AmpUp org, its webapp org id)
@@ -1106,6 +1110,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             purge,
             activity,
             session_branches,
+            pii,
         }) => {
             let settings = directory::Settings {
                 compile: *compile,
@@ -1137,6 +1142,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 purge: *purge,
                 activity: *activity,
                 session_branches: *session_branches,
+                pii: *pii,
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;

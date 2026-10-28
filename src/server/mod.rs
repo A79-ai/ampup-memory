@@ -497,6 +497,7 @@ pub async fn serve_with(
     let recorder = audit::Recorder::new();
     metrics.register_audit(recorder.metrics());
     metrics.register(Box::new(crate::audit_sink::SINK_FAILURES.clone()));
+    metrics.register(Box::new(crate::pii::REDACTIONS.clone()));
     if let Some(sink) = crate::audit_sink::from_env()? {
         recorder.set_sink(sink);
     }
@@ -2950,6 +2951,9 @@ async fn ingest_episodes(
     let mut episodes = Vec::with_capacity(items.len());
     let mut sizes = Vec::with_capacity(items.len());
     let mut replaces = std::collections::BTreeSet::new();
+    let mut redacted = crate::pii::Found::default();
+    let pii_store = state.store.read().unwrap().clone();
+    let pii = pii_store.directory().await?.dir.redacts_pii(scope);
     for (i, e) in items.iter().enumerate() {
         let source = e["source"].as_str().unwrap_or_default();
         let text = e["body"].as_str().unwrap_or_default();
@@ -3006,6 +3010,15 @@ async fn ingest_episodes(
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
         }
+        // Personal identifiers go before the id is made and the text stored, extracted or indexed.
+        let text = if pii {
+            let (t, found) = crate::pii::redact(text);
+            found.count();
+            redacted.add(&found);
+            std::borrow::Cow::Owned(t)
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         // Ids cover the source: one source's record can never take over another's ACL.
         let mut ep = Episode::sourced(source, text.as_bytes(), &[]);
         ep.occurred_at = occurred_at;
@@ -3062,6 +3075,9 @@ async fn ingest_episodes(
         "committed": episodes.len(),
         "episode_ids": episodes.iter().map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
     });
+    if redacted.total() > 0 {
+        out["redacted"] = json!(redacted.0);
+    }
     if !replaces.is_empty() {
         // Each source was checked above (the key's prefixes, the server's own families), and the scope is
         // the batch's: retiring its older versions retires nothing the batch couldn't have written. Every
@@ -11295,6 +11311,7 @@ async fn close(
         None => vec!["*".to_string()],
     };
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
+    let (reason, _) = redacted_for(store, scope, reason).await?;
     let ep = crate::Episode::sourced(
         &provenance(who, &format!("close:{fact_id}")),
         reason.as_bytes(),
@@ -11653,6 +11670,22 @@ fn keep_later(
     });
 }
 
+/// `text` as `scope` stores it: with its personal identifiers replaced where the scope's team or org asks
+/// ([`crate::directory::Settings::pii`]), and what was replaced. A directory that can't be read refuses the write,
+/// since storing the text as it is would be the unsafe answer.
+async fn redacted_for(
+    store: &Store,
+    scope: &Scope,
+    text: &str,
+) -> Result<(String, crate::pii::Found)> {
+    if !store.directory().await?.dir.redacts_pii(scope) {
+        return Ok((text.to_string(), Default::default()));
+    }
+    let (out, found) = crate::pii::redact(text);
+    found.count();
+    Ok((out, found))
+}
+
 /// Commit one remembered text into `scope` as an episode: its id, and who may read it.
 async fn commit_remembered(
     state: &State,
@@ -11662,6 +11695,8 @@ async fn commit_remembered(
     args: &Value,
 ) -> Result<(String, String)> {
     let (source, body) = remember_args(args)?;
+    let (body, _) = redacted_for(store, scope, body).await?;
+    let body = body.as_str();
     // What the share pass writes is filed under its own author: no caller writes as it.
     if who.user() == crate::keep::SHARER {
         return Err(ToolError(format!(

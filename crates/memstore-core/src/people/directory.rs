@@ -839,6 +839,13 @@ pub struct Settings {
     /// on its own while one that conflicts waits for the key's owner. An org setting; off unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_branches: Option<bool>,
+    /// Whether text written into the scope (ingest, `remember_memory`, a fact's closing reason) has its personal
+    /// identifiers replaced before it is stored (`crate::pii`): payment card numbers, US social security numbers,
+    /// IBANs and international phone numbers become `[card]`, `[ssn]`, `[iban]` and `[phone]`. Only text written
+    /// after it is set is changed; what is stored stays as it was. Its team's setting wins over its org's; off
+    /// unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pii: Option<bool>,
 }
 
 impl Settings {
@@ -861,6 +868,7 @@ impl Settings {
             && self.purge.is_none()
             && self.activity.is_none()
             && self.session_branches.is_none()
+            && self.pii.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -889,6 +897,9 @@ impl Settings {
         }
         if other.session_branches.is_some() {
             self.session_branches = other.session_branches;
+        }
+        if other.pii.is_some() {
+            self.pii = other.pii;
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
@@ -1897,6 +1908,12 @@ impl Directory {
         self.setting(scope, |s| s.train_log, false)
     }
 
+    /// Whether text written into `scope` has personal identifiers replaced first (`Settings::pii`): its team's
+    /// setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn redacts_pii(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.pii, false)
+    }
+
     /// Whether fact search in `scope` ranks the classic way (`Settings::classic_ranking`): its team's setting, else
     /// its org's; off where neither sets it, and in a scope the directory doesn't hold.
     pub fn ranks_classic(&self, scope: &crate::Scope) -> bool {
@@ -2380,6 +2397,7 @@ impl Change {
                     && settings.profile.is_none()
                     && settings.activity.is_none()
                     && settings.session_branches.is_none()
+                    && settings.pii.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2900,7 +2918,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
