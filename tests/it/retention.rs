@@ -9,6 +9,11 @@
 //! - a message that ages out while the server runs goes on its own, with no write to prompt it;
 //! - loosening the policy brings back what no purge has removed; `memstore org retention` shows it;
 //! - `memstore org purge acme` removes the aged-out messages from every file in the warehouse and index.
+//!
+//! And the nightly maintenance window's scheduled purge, held open: org admins alone turn it on (`purge`); in the
+//! org that did, what aged out and what its source deleted leave every file once hidden for the grace, in the
+//! rewrites that compact the tables, and the org's audit says how much went; what is younger stays, and so does
+//! everything of an org that didn't turn it on.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +23,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::server::{Options, serve_with};
-use memstore::{Episode, Fact, Scope, Store, platform};
+use memstore::{AclTarget, Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -548,4 +553,198 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     for t in ["xqyoungslack", "xqlegalslack", "xqteamslack"] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_asked() {
+    // Its maintenance window and index location are set in the environment (below), which no other test may see.
+    if !crate::own_process(
+        "retention::the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_asked",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let index_dir = dir.path().join("index");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    unsafe { std::env::set_var("MEMSTORE_INDEX_URI", &index_dir) };
+    // The window held open, a pass every second; what is purged must have been hidden for 8 seconds first.
+    const GRACE: Duration = Duration::from_secs(8);
+    unsafe { std::env::set_var("MEMSTORE_MAINTAIN_WINDOW", "always") };
+    unsafe { std::env::set_var("MEMSTORE_MAINTAIN_SECS", "1") };
+    unsafe { std::env::set_var("MEMSTORE_MAINTAIN_PACE", "0") };
+    unsafe { std::env::set_var("MEMSTORE_PURGE_GRACE", "8s") };
+    let roots = [warehouse.as_path(), index_dir.as_path()];
+    let in_files =
+        |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
+
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+    ] {
+        admin(s, change).await;
+    }
+    let [alice, bob, gary] =
+        ["alice@acme.com", "bob@acme.com", "gary@globex.com"].map(|u| id_token(&issuer, u));
+
+    // In each org: a message older than its policy, a young one, and one its source then deletes.
+    let (acme, globex) = (Scope::org("acme").unwrap(), Scope::org("globex").unwrap());
+    let acme_old = seed(&store, &acme, "slack:C1:1.0", "xqpurgeoldslack", 100 * DAY).await;
+    let acme_young = seed(&store, &acme, "slack:C1:2.0", "xqpurgeyoungslack", DAY).await;
+    let acme_deleted = seed(&store, &acme, "slack:C1:3.0", "xqpurgedeleted", DAY).await;
+    seed(&store, &globex, "slack:G1:1.0", "xqkeptoldslack", 100 * DAY).await;
+    seed(&store, &globex, "slack:G1:3.0", "xqkeptdeleted", DAY).await;
+    // Each is hidden from the commit that hides it on: at or after these.
+    let deleting = Instant::now();
+    for (scope, source) in [(&acme, "slack:C1:3.0"), (&globex, "slack:G1:3.0")] {
+        store
+            .retract_episodes(scope, "connector", &AclTarget::Source(source.into()))
+            .await
+            .unwrap();
+    }
+    // Only an org's admins (or the operator) turn the purge on: a member and another org's admin are refused.
+    let purge_on =
+        |org: &str| json!({"op": "set_settings", "org": org, "settings": {"purge": true}});
+    for (who, org) in [(bob.as_str(), "acme"), (gary.as_str(), "acme")] {
+        let (status, body) = admin_as(s, who, purge_on(org)).await;
+        assert_eq!(status, 403, "{org}: {body}");
+    }
+    // Both keep Slack 30 days; acme asks for the purge, globex doesn't.
+    let aging = Instant::now();
+    for (who, org) in [(&alice, "acme"), (&gary, "globex")] {
+        let (status, body) = admin_as(
+            s,
+            who,
+            json!({"op": "retention", "org": org, "rules": ["slack:=30d"]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, body) = admin_as(s, &alice, purge_on("acme")).await;
+    assert_eq!(status, 200, "{body}");
+
+    // Hidden from every read at once, still in storage for the grace (the window runs every second meanwhile).
+    until(s, "?org=acme", &bob, &[], "acme hides what went", |r| {
+        r.as_ref().is_some_and(|r| {
+            r.contains("xqpurgeyoungslack")
+                && !r.contains("xqpurgeoldslack")
+                && !r.contains("xqpurgedeleted")
+        })
+    })
+    .await;
+    for (t, since) in [("xqpurgedeleted", deleting), ("xqpurgeoldslack", aging)] {
+        let within_grace = since.elapsed() < GRACE;
+        assert!(
+            !in_files(t).is_empty() || !within_grace,
+            "{t} was purged within the grace"
+        );
+    }
+
+    // Past the grace, a night's rewrites leave acme's aged-out and deleted messages out of every file: the
+    // episodes, their bodies, their facts and the index. The young one stays, and so does all of globex.
+    let t = Instant::now();
+    while ["xqpurgeoldslack", "xqpurgedeleted"]
+        .iter()
+        .any(|t| !in_files(t).is_empty())
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the window never purged: {:?}",
+            [in_files("xqpurgeoldslack"), in_files("xqpurgedeleted")]
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(aging.elapsed() >= GRACE, "purged within the grace");
+    for t in ["xqpurgeyoungslack", "xqkeptoldslack", "xqkeptdeleted"] {
+        assert!(!in_files(t).is_empty(), "{t} went with the purge");
+    }
+    let episode_files = |id: &str| -> Vec<PathBuf> {
+        files_with(&warehouse, id)
+            .into_iter()
+            .filter(|f| f.to_string_lossy().contains("/episodes/"))
+            .collect()
+    };
+    for id in [&acme_old, &acme_deleted] {
+        assert_eq!(episode_files(id), Vec::<PathBuf>::new(), "episode {id}");
+    }
+    assert!(!episode_files(&acme_young).is_empty());
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &[&acme_young],
+        "acme reads its young message",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqpurgeyoungslack")),
+    )
+    .await;
+
+    // Acme's audit says how much went, never what (each was hidden at its own time, so one night or two); globex's
+    // has no purge.
+    let t = Instant::now();
+    loop {
+        let (status, body) = admin_as(s, &alice, json!({"op": "audit", "org": "acme"})).await;
+        assert_eq!(status, 200, "{body}");
+        let row = r#"scheduled purge (deleted at the source or past retention for over 8s): {\"episodes\":"#;
+        let purged: usize = body
+            .split(row)
+            .skip(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        if purged == 2 {
+            assert!(!body.contains("xqpurge"), "{body}");
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "{purged} episodes purged in acme's audit: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (status, body) = admin_as(s, &gary, json!({"op": "audit", "org": "globex"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("scheduled purge"), "{body}");
 }

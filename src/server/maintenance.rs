@@ -25,7 +25,11 @@
 //!    run anyway. Deletion never waits on it either: forget and retract take effect on request, not here;
 //! 2. the rewrites: the scope's tables listed once, and each past its threshold compacted (`compaction`), what
 //!    cites episodes first and the episodes last; the files a rewrite replaced are deleted as it lands, and what an
-//!    interrupted one left is finished. A rewrite of the facts or the episodes makes every file new to the scope's
+//!    interrupted one left is finished. Where the scope's org turned on the scheduled purge (`Settings::purge`),
+//!    what its sources deleted and what aged past its retention, hidden for longer than `MEMSTORE_PURGE_GRACE`
+//!    (default `7d`), is left out of the same rewrites ([`crate::offboard::Erasure`], as `memstore org purge`
+//!    deletes it), a table with rows to delete rewritten whether or not a compaction is due, and the org's audit
+//!    says how much went. A rewrite of the facts or the episodes makes every file new to the scope's
 //!    search indexes, which trust only the files they cover: they are brought up to date then and there
 //!    (`"reindex"`, one index update at a time on a server, reusing the vectors they hold), not left to scan the
 //!    whole table until the day's refresh;
@@ -227,6 +231,8 @@ pub struct Config {
     pub aggregates: compaction::Config,
     /// Every other table's (`MEMSTORE_COMPACT*`).
     pub tables: compaction::Config,
+    /// How long what a scheduled purge deletes must have been hidden first (`MEMSTORE_PURGE_GRACE`).
+    pub purge_grace: Duration,
 }
 
 impl Config {
@@ -253,6 +259,7 @@ impl Config {
             ledger: compaction::Config::from_env()?,
             aggregates: compaction::Config::aggregates_from_env()?,
             tables: compaction::Config::tables_from_env()?,
+            purge_grace: span("MEMSTORE_PURGE_GRACE")?.unwrap_or(Duration::from_secs(7 * 86_400)),
         })
     }
 
@@ -364,13 +371,21 @@ fn failed(ended: &mut Ended, e: &anyhow::Error) -> Value {
     json!({"result": if throttled { "throttled" } else { "failed" }, "error": super::writer::redacted(e)})
 }
 
-/// A scope's (or, for `None`, the system tables') turn in the night: the dream step, the rewrites due, the sweep.
+/// Where a scope's org asked for the scheduled purge (`Settings::purge`): the org's incarnation, for its audit row.
+#[derive(Clone, Copy, Debug)]
+struct Purges {
+    incarnation: i64,
+}
+
+/// A scope's (or, for `None`, the system tables') turn in the night: the dream step, the rewrites due (with the
+/// scheduled purge's rows left out where the org asked for it), the sweep.
 async fn turn(
     store: &Store,
     scope: Option<&Scope>,
     c: &Config,
     night: &Night,
     deadline: DateTime<Utc>,
+    purges: Option<Purges>,
 ) -> (Ended, Value) {
     let started = Instant::now();
     let mut ended = Ended::Done;
@@ -411,6 +426,20 @@ async fn turn(
     .copied()
     .filter(|t| there.contains(*t))
     .collect();
+    // What the scheduled purge deletes, where the org asked for it: what the scope's sources deleted and what aged
+    // past its retention, hidden for longer than the grace. Left out of the same rewrites that compact the tables,
+    // after the dream step, which it never waits for beyond its budget.
+    let mut erasure = None;
+    if let (Some(scope), Some(_)) = (scope, purges) {
+        match store.purge_plan(scope, c.purge_grace).await {
+            Ok(e) => erasure = e,
+            Err(e) => {
+                let v = failed(&mut ended, &e);
+                o.insert("purge".into(), v);
+            }
+        }
+    }
+    let mut purged_episodes = false;
     for &table in &tables {
         if left().is_zero() {
             ended = Ended::OutOfBudget;
@@ -423,10 +452,13 @@ async fn turn(
             (Some(_), crate::AGGREGATES) => &c.aggregates,
             _ => &c.tables,
         };
-        let v = match compaction::run(store, t, config, as_of).await {
+        let v = match compaction::run(store, t, config, as_of, erasure.as_mut()).await {
             Ok(v) => summary(&v),
             Err(e) => failed(&mut ended, &e),
         };
+        if table == crate::EPISODES && erasure.is_some() && v["result"] == "ok" {
+            purged_episodes = true;
+        }
         // A rewritten file is new to the search indexes, whose rows of the files it replaced are no longer trusted.
         if scope.is_some()
             && [crate::FACTS, crate::EPISODES].contains(&table)
@@ -437,6 +469,32 @@ async fn turn(
         rewrites.insert(table.into(), v);
     }
     o.insert("rewrites".into(), Value::Object(rewrites));
+    // What the purge took, in the org's audit as `org purge` records it: counts only, never what went.
+    if let (Some(scope), Some(p), Some(e)) = (scope, purges, erasure.as_mut()) {
+        if purged_episodes {
+            e.counts.episodes = e.episodes();
+        }
+        let mut v = json!(e.counts);
+        let took = e.counts.episodes
+            + e.counts.facts
+            + e.counts.quotes
+            + e.counts.closures
+            + e.counts.answers;
+        if took > 0 {
+            let detail = format!(
+                "scheduled purge (deleted at the source or past retention for over {}s): {}",
+                c.purge_grace.as_secs(),
+                serde_json::to_string(&e.counts).unwrap_or_default()
+            );
+            if let Err(err) = audit_purge(store, scope, p, detail).await {
+                v["audit_error"] = json!(super::writer::redacted(&err));
+            }
+        }
+        if !purged_episodes {
+            v["episodes_left_for_next_night"] = json!(e.episodes());
+        }
+        o.insert("purge".into(), v);
+    }
     // Its facts or episodes rewritten, the scope's search indexes cover none of their files: searches would scan
     // them whole (keyword only past a few hundred facts) until the next index update. That runs now, in the
     // window, reusing the vectors the indexes hold.
@@ -466,6 +524,28 @@ async fn turn(
     );
     o.insert("result".into(), json!(ended.name()));
     (ended, line)
+}
+
+/// The scheduled purge's row in the org's audit (`memstore audit`), through the fenced store: as `org purge`'s,
+/// with the server as its actor.
+async fn audit_purge(store: &Store, scope: &Scope, p: Purges, detail: String) -> Result<()> {
+    store.check_fence()?;
+    store
+        .append_audit(&[crate::audit::Entry {
+            at: Utc::now().timestamp_micros(),
+            kind: crate::audit::Kind::Change,
+            org: scope.org_name().map(str::to_string),
+            incarnation: Some(p.incarnation),
+            actor: "server".into(),
+            scope: Some(scope.to_string()),
+            path: None,
+            detail: Some(detail),
+            status: None,
+            count: 1,
+            reads: 0,
+            writes: 0,
+        }])
+        .await
 }
 
 /// A rewrite's line, as the night's line carries it: its outcome and counts, not its scope again.
@@ -556,13 +636,31 @@ async fn pass(
     // The system tables first, once a night, by the default cell.
     let mut first = true;
     if cell::is_default() {
-        let (ended, l) = turn(&store, None, c, night, deadline).await;
+        let (ended, l) = turn(&store, None, c, night, deadline, None).await;
         line(ended, &l);
         first = false;
     }
     // This cell's scopes, least recently maintained first; those finished earlier tonight (before a restart, or a
     // lost lease) are not done again.
     let scopes = walk.next(st, &store).await;
+    // Which orgs asked for the scheduled purge: none tonight if the directory can't be read.
+    let dir = match crate::people::directory::Directory::load(&store).await {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!(
+                "maintenance night: the directory is unreadable, so no scheduled purge runs tonight: {}",
+                super::writer::redacted(&e)
+            );
+            None
+        }
+    };
+    let purges = |scope: &Scope| -> Option<Purges> {
+        let dir = dir.as_ref()?;
+        let org = dir.orgs.get(scope.org_name()?)?;
+        dir.purges(scope).then_some(Purges {
+            incarnation: org.created_at,
+        })
+    };
     let mut queue = vec![];
     for scope in scopes {
         let at = match maintained.get(&scope) {
@@ -609,7 +707,7 @@ async fn pass(
         }
         let (ended, mut l) = crate::log_org::with(
             scope.org_name(),
-            turn(&store, Some(&scope), c, night, deadline),
+            turn(&store, Some(&scope), c, night, deadline, purges(&scope)),
         )
         .await;
         match ended {

@@ -792,6 +792,15 @@ pub struct Settings {
     /// reads what, so it is the operator's to set. An empty list unsets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<String>>,
+    /// Whether `serve`'s nightly maintenance window deletes from storage what the scope's sources deleted
+    /// (`POST /retract`) and what aged past its retention policy, once hidden for longer than the server's
+    /// `MEMSTORE_PURGE_GRACE` (7 days): the episodes, their bodies, the facts citing them and what hangs off those,
+    /// left out of the same rewrite that compacts each table, as `memstore org purge` does on request. Reads hide
+    /// all of it already; this takes it out of the files. What it deletes can't be brought back by loosening the
+    /// policy (and the store's own soft delete, where it has one, keeps it only as long as that lasts). Off unless
+    /// set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge: Option<bool>,
 }
 
 impl Settings {
@@ -807,6 +816,7 @@ impl Settings {
             && self.freshness.is_none()
             && self.advice_curation.is_none()
             && self.reads.is_none()
+            && self.purge.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -847,6 +857,9 @@ impl Settings {
         }
         if other.reads.is_some() {
             self.reads = other.reads;
+        }
+        if other.purge.is_some() {
+            self.purge = other.purge;
         }
         for (mine, theirs) in [
             (&mut self.extract_model, other.extract_model),
@@ -1709,6 +1722,13 @@ impl Directory {
         self.setting(scope, |s| s.extract, true)
     }
 
+    /// Whether the nightly maintenance window deletes from storage what `scope`'s sources deleted and what aged
+    /// past its retention (`Settings::purge`): its team's setting, else its org's; off where neither sets it, and
+    /// in a scope the directory doesn't hold.
+    pub fn purges(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.purge, false)
+    }
+
     /// Whether the engine learns advice in `scope` on its own and judges its unrewarded runs
     /// (`crate::advice_loop`): its team's `advice` setting, else its org's; on where neither sets it (the
     /// sessions its people end teach advice, which is served beyond their own only once others ratify it;
@@ -2235,6 +2255,7 @@ impl Change {
                     && settings.classic_ranking.is_none()
                     && settings.freshness.is_none()
                     && settings.advice_curation.is_none()
+                    && settings.purge.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2747,7 +2768,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

@@ -571,22 +571,6 @@ impl Store {
         self.table_status(&scope.namespace(), AGGREGATES).await
     }
 
-    /// A table of `scope` (a system table for None) compacted ([`Store::compact_table`]), every row kept but a
-    /// scope's summaries' older runs no reader is served ([`Store::compact_aggregates`]). None if there is no
-    /// such table.
-    pub async fn compact_in(
-        &self,
-        scope: Option<&Scope>,
-        name: &str,
-        progress: Progress<'_>,
-    ) -> Result<Option<Compacted>> {
-        match scope {
-            None => self.compact_table(SYSTEM_NS, name, progress).await,
-            Some(s) if name == AGGREGATES => self.compact_aggregates(s, progress).await,
-            Some(s) => self.compact_table(&s.namespace(), name, progress).await,
-        }
-    }
-
     /// [`Store::sweep_ledger`] for any table of `scope` (a system table for None). Returns how many files were
     /// deleted; 0 if there is no such table.
     pub async fn sweep_table(&self, scope: Option<&Scope>, name: &str) -> Result<usize> {
@@ -1931,8 +1915,9 @@ impl Store {
         // An id another source shares (an episode written before `remember_memory` ids covered their
         // source, whose body someone else wrote too) stays, with its body; only the rows this person wrote go.
         let gone: HashSet<String> = theirs.difference(&others).cloned().collect();
+        let authored_rows = |_: &str, source: &str| authored(source);
         let mut out = self
-            .erase_in(ns, &gone, &|_, source| authored(source))
+            .erase_in(ns, Erasure::rows(gone, &authored_rows))
             .await?;
         out.episodes = theirs.len();
         out.answers += asked;
@@ -1945,12 +1930,33 @@ impl Store {
     /// quotes, the closures they are evidence for, and the namespace's search indexes. The retraction rows
     /// stay (they hold only ids), so a late retry of a purged episode is still retracted. A version a newer one
     /// only superseded (`replaces_source`) isn't deleted and stays, with its facts, to come back if written
-    /// again. Nothing to purge, nothing rewritten.
+    /// again. Nothing to purge, nothing rewritten. The nightly window's scheduled purge goes the same way
+    /// ([`Store::purgeable_in`], an [`Erasure`]), with a grace and inside its compactions.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
         self.sweep_rewrites(ns).await?;
+        let gone = self.purgeable_in(ns, std::time::Duration::ZERO).await?;
+        if gone.is_empty() {
+            return Ok(Forgotten::default());
+        }
+        let n = gone.len();
+        let mut out = self.erase_in(ns, Erasure::of(gone)).await?;
+        out.episodes = n;
+        Ok(out)
+    }
+
+    /// The episodes of `ns` a purge deletes, those still stored: the ones its sources deleted (a delete, not a
+    /// version a newer one superseded) and the ones past its retention policy, each hidden for longer than `grace`.
+    /// A deleted one counts once the commit that deleted it is `grace` old; one past retention, once it is past it
+    /// `grace` ago both under the policy now and under the policy then (a policy tightened within the grace deletes
+    /// nothing it newly hides until it has held that long). With no grace, everything hidden now.
+    pub async fn purgeable_in(
+        &self,
+        ns: &str,
+        grace: std::time::Duration,
+    ) -> Result<HashSet<String>> {
         let episodes_ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&episodes_ident).await? {
-            return Ok(Forgotten::default());
+            return Ok(HashSet::new());
         }
         // Read fresh, not from a cached snapshot: a retraction committed just now is purged too.
         let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
@@ -1968,139 +1974,306 @@ impl Store {
             Ok(files.values().flat_map(|v| v.iter().cloned()).collect())
         };
         let (retractions, episodes) = (read(RETRACTIONS).await?, read(EPISODES).await?);
+        let now = chrono::Utc::now().timestamp_micros();
+        let cutoff = now - grace.as_micros() as i64;
         let on_main = |c: &str| committed.contains(c);
+        // What was committed at least `grace` ago (with none, everything committed).
+        let settled =
+            |c: &str| on_main(c) && (grace.is_zero() || times.get(c).is_some_and(|t| *t <= cutoff));
         // A version only a newer one superseded isn't deleted: it stays, to come back if written again.
         let crate::Retracted {
-            hidden: mut retracted,
+            hidden: mut gone,
             superseded,
             ..
-        } = crate::retracted(&retractions, &episodes, &on_main, &|c| {
+        } = crate::retracted(&retractions, &episodes, &settled, &|c| {
             times.get(c).copied()
         });
-        retracted.retain(|id| !superseded.contains_key(id));
-        let policy = crate::newest_retention(&read(RETENTION).await?, &on_main)?;
-        let now = chrono::Utc::now().timestamp_micros();
-        retracted.extend(crate::expired(&episodes, &policy, now).0);
+        gone.retain(|id| !superseded.contains_key(id));
+        let retention = read(RETENTION).await?;
+        let (now_policy, then_policy) = (
+            crate::newest_retention(&retention, &on_main)?,
+            crate::newest_retention(&retention, &settled)?,
+        );
+        let expired_then = crate::expired(&episodes, &then_policy, cutoff).0;
+        gone.extend(
+            crate::expired(&episodes, &now_policy, cutoff)
+                .0
+                .into_iter()
+                .filter(|id| expired_then.contains(id)),
+        );
         // Only those still stored: a purge run again finds the rest of what it left, nothing more.
-        let gone: HashSet<String> = episodes
+        Ok(episodes
             .iter()
             .flat_map(|b| strings(b, "episode_id"))
-            .filter(|id| retracted.contains(id))
-            .collect();
-        if gone.is_empty() {
-            return Ok(Forgotten::default());
-        }
-        let mut out = self.erase_in(ns, &gone, &|id, _| gone.contains(id)).await?;
-        out.episodes = gone.len();
-        Ok(out)
+            .filter(|id| gone.contains(id))
+            .collect())
     }
 
-    /// Delete the episodes `gone` names from one namespace: the facts citing any of them, those facts'
-    /// backfilled quotes, the closures they are evidence for, their bodies, the episode rows `drop`
-    /// marks (by id and source), and the namespace's search indexes. `episodes` is left at 0.
-    async fn erase_in(
+    /// The nightly window's scheduled purge of `scope` ([`Store::purgeable_in`] with its grace), as an [`Erasure`]
+    /// for the window's rewrites to leave out; None when there is nothing to purge.
+    pub async fn purge_plan(
+        &self,
+        scope: &Scope,
+        grace: std::time::Duration,
+    ) -> Result<Option<Erasure<'static>>> {
+        let gone = self.purgeable_in(&scope.namespace(), grace).await?;
+        Ok((!gone.is_empty()).then(|| Erasure::of(gone)))
+    }
+
+    /// Delete what `erasure` names from one namespace ([`Erasure`]): a table at a time, each rewritten leaving its
+    /// rows out, the facts first and the episodes last, so a run stopped halfway finds the same episodes again.
+    /// `episodes` is left as the erasure holds it.
+    async fn erase_in(&self, ns: &str, mut erasure: Erasure<'_>) -> Result<Forgotten> {
+        for name in ERASED_TABLES {
+            self.rewrite_ns(ns, None, name, false, Some(&mut erasure), &quiet)
+                .await?;
+        }
+        Ok(erasure.counts)
+    }
+
+    /// One table of `scope` (a system table for None) rewritten in the nightly window: compacted when `compact`
+    /// (every row kept, but a scope's summaries' older runs no reader is served, [`Store::compact_aggregates`]),
+    /// and leaving out what `erasure` deletes. One rewrite does both. None when there was nothing to do: not
+    /// compacted, and nothing of the table's to delete.
+    pub async fn rewrite_in(
+        &self,
+        scope: Option<&Scope>,
+        name: &str,
+        compact: bool,
+        erasure: Option<&mut Erasure<'_>>,
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
+        let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
+        self.rewrite_ns(&ns, scope, name, compact, erasure, progress)
+            .await
+    }
+
+    /// [`Store::rewrite_in`] of `ns.name`; `scope` (`ns`'s) only for a compaction of its summaries.
+    async fn rewrite_ns(
         &self,
         ns: &str,
-        gone: &HashSet<String>,
-        drop: &(dyn Fn(&str, &str) -> bool + Send + Sync),
-    ) -> Result<Forgotten> {
-        let mut out = Forgotten::default();
-        let episodes = self.table(ns, EPISODES).await?;
-        // Facts first, the episodes last: run again after stopping halfway, the same episodes are found.
-        let mut dropped_facts: HashSet<String> = HashSet::new();
-        out.facts = self
-            .rewrite_table(ns, FACTS, &mut |b| {
-                let ids = strings(b, "fact_id");
-                Ok(strings(b, "source_episodes")
-                    .iter()
-                    .zip(ids)
-                    .map(|(src, id)| {
-                        let cites = src.split(',').any(|e| gone.contains(e.trim()));
-                        if cites {
-                            dropped_facts.insert(id);
-                        }
-                        Some(!cites)
-                    })
-                    .collect())
-            })
-            .await?;
-        out.quotes = self
-            .rewrite_table(ns, QUOTES, &mut |b| {
-                Ok(strings(b, "fact_id")
-                    .iter()
-                    .map(|f| Some(!dropped_facts.contains(f)))
-                    .collect())
-            })
-            .await?;
-        out.closures = self
-            .rewrite_table(ns, CLOSURES, &mut |b| {
+        scope: Option<&Scope>,
+        name: &str,
+        compact: bool,
+        mut erasure: Option<&mut Erasure<'_>>,
+        progress: Progress<'_>,
+    ) -> Result<Option<Compacted>> {
+        let erasing = erasure.is_some();
+        if erasing && name == EPISODES {
+            let episodes = self.table(ns, EPISODES).await?;
+            let io = episodes.file_io();
+            for id in &erasure.as_ref().unwrap().gone {
+                let path = body_path(&episodes, id);
+                if io.exists(&path).await? {
+                    io.delete(&path)
+                        .await
+                        .with_context(|| format!("delete the body of episode {id}"))?;
+                }
+            }
+            // The indexes hold fact and passage text: deleted before the episodes go (so an index update
+            // between the two can't keep them) and after (in case one ran meanwhile).
+            crate::search::drop_namespace_index(self, ns).await?;
+        }
+        // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
+        // ran) goes too: what is stored is read once the tables before them are rewritten.
+        if erasing
+            && (name == QA_LOG || name == FEEDBACK)
+            && let Some(e) = erasure.as_mut()
+            && e.stored.is_none()
+        {
+            let episodes = self.table(ns, EPISODES).await?;
+            e.stored = Some(
+                read_files(&episodes, HashMap::new())
+                    .await?
+                    .values()
+                    .flat_map(|v| v.iter())
+                    .flat_map(|b| strings(b, "episode_id"))
+                    .collect(),
+            );
+        }
+        let mut older_runs = match (compact, scope) {
+            (true, Some(s)) if name == AGGREGATES => Some(self.aggregates_keep(s).await?),
+            _ => None,
+        };
+        let mut erased = erasure.as_mut().and_then(|e| e.keep(name));
+        if !compact && erased.is_none() {
+            return Ok(None);
+        }
+        let mut keep = |b: &RecordBatch| -> Result<BooleanArray> {
+            let mut k = keep_all(b)?;
+            if let Some(f) = older_runs.as_mut() {
+                k = arrow_arith::boolean::and(&k, &f(b)?)?;
+            }
+            if let Some(f) = erased.as_mut() {
+                k = arrow_arith::boolean::and(&k, &f(b)?)?;
+            }
+            Ok(k)
+        };
+        let r = self.rewrite(ns, name, &mut keep, compact, progress).await?;
+        drop(erased);
+        if erasing && name == EPISODES {
+            crate::search::drop_namespace_index(self, ns).await?;
+        }
+        let Some(r) = r else {
+            return Ok(None);
+        };
+        if let Some(e) = erasure {
+            let counted = match name {
+                FACTS => Some(&mut e.counts.facts),
+                QUOTES => Some(&mut e.counts.quotes),
+                CLOSURES => Some(&mut e.counts.closures),
+                QA_LOG => Some(&mut e.counts.answers),
+                _ => None,
+            };
+            if let Some(n) = counted {
+                *n += r.removed;
+            }
+        }
+        Ok(Some(Compacted {
+            removed: r.removed,
+            files_before: r.files_before,
+            snapshots_before: r.snapshots_before,
+            files_after: r.files_after,
+            before: r.kept,
+            late: r.late,
+            after: r.after,
+            restarts: r.restarts,
+            swap_tries: r.swap_tries,
+        }))
+    }
+}
+
+/// Which episode rows go, by id and source.
+type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
+
+/// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
+pub const ERASED_TABLES: [&str; 7] = [
+    FACTS, QUOTES, CLOSURES, AGGREGATES, QA_LOG, FEEDBACK, EPISODES,
+];
+
+/// What a deletion takes out of one namespace: the episodes `gone` names and everything drawn from them. The facts
+/// citing any of them, those facts' backfilled quotes, the closures they are evidence for, the summaries drawing on
+/// any of them, the logged answers and the feedback citing any of them (or an episode no longer stored at all), the
+/// episodes' bodies and the namespace's search indexes, and the episode rows themselves (all of a gone episode's,
+/// or those `rows` marks by id and source). A forget, a purge on request and the nightly window's scheduled purge
+/// each build one; each table's rewrite then leaves its rows out ([`Store::rewrite_in`]), in [`ERASED_TABLES`]'s
+/// order. The retraction and extraction rows stay (they hold only ids).
+pub struct Erasure<'a> {
+    gone: HashSet<String>,
+    rows: Option<&'a RowsGone<'a>>,
+    /// Facts left out so far: their quotes go too.
+    dropped_facts: HashSet<String>,
+    /// The episode ids stored when the answer log is rewritten.
+    stored: Option<HashSet<String>>,
+    /// What went, as the audit and `org purge` report it (`episodes` as the caller counts them).
+    pub counts: Forgotten,
+}
+
+impl<'a> Erasure<'a> {
+    /// Every row of the episodes `gone` names.
+    pub fn of(gone: HashSet<String>) -> Self {
+        Erasure {
+            gone,
+            rows: None,
+            dropped_facts: HashSet::new(),
+            stored: None,
+            counts: Forgotten::default(),
+        }
+    }
+
+    /// Only the rows of the episodes table `rows` marks (by id and source) go; what cites `gone` goes whole.
+    fn rows(gone: HashSet<String>, rows: &'a RowsGone<'a>) -> Self {
+        Erasure {
+            rows: Some(rows),
+            ..Erasure::of(gone)
+        }
+    }
+
+    /// How many episodes it deletes.
+    pub fn episodes(&self) -> usize {
+        self.gone.len()
+    }
+
+    /// Which rows of `table` stay, as a `keep` for [`Store::rewrite`]; None if it takes nothing from the table.
+    #[allow(clippy::type_complexity)]
+    fn keep(
+        &mut self,
+        table: &str,
+    ) -> Option<Box<dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send + '_>> {
+        let gone = &self.gone;
+        let cites = move |eps: &str, stored: Option<&HashSet<String>>| {
+            let mut of = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
+            of.any(|e| gone.contains(e) || stored.is_some_and(|s| !s.contains(e)))
+        };
+        match table {
+            FACTS => {
+                let dropped = &mut self.dropped_facts;
+                Some(Box::new(move |b| {
+                    let ids = strings(b, "fact_id");
+                    Ok(strings(b, "source_episodes")
+                        .iter()
+                        .zip(ids)
+                        .map(|(src, id)| {
+                            let cited = src.split(',').any(|e| gone.contains(e.trim()));
+                            if cited {
+                                dropped.insert(id);
+                            }
+                            Some(!cited)
+                        })
+                        .collect())
+                }))
+            }
+            QUOTES => {
+                let dropped = &self.dropped_facts;
+                Some(Box::new(move |b| {
+                    Ok(strings(b, "fact_id")
+                        .iter()
+                        .map(|f| Some(!dropped.contains(f)))
+                        .collect())
+                }))
+            }
+            CLOSURES => Some(Box::new(move |b| {
                 Ok(strings(b, "episode_id")
                     .iter()
                     .map(|e| Some(!gone.contains(e)))
                     .collect())
-            })
-            .await?;
-        // Aggregates paraphrase every episode of their batch: a row drawn from one of them goes too (the
-        // subject's next aggregation rebuilds what is left).
-        self.rewrite_table(ns, AGGREGATES, &mut |b| {
-            Ok(strings(b, "episodes")
-                .iter()
-                .map(|eps| Some(!eps.split(',').any(|e| gone.contains(e.trim()))))
-                .collect())
-        })
-        .await?;
-        // A logged answer cited facts of its episodes: it goes with them, as does one citing an episode no
-        // longer stored at all (logged while an earlier erasure ran).
-        let stored: HashSet<String> = read_files(&episodes, HashMap::new())
-            .await?
-            .values()
-            .flat_map(|v| v.iter())
-            .flat_map(|b| strings(b, "episode_id"))
-            .collect();
-        out.answers = self
-            .rewrite_table(ns, QA_LOG, &mut |b| {
+            })),
+            // Summaries paraphrase every episode of their batch: a row drawn from one of them goes too (the
+            // subject's next summary rebuilds what is left).
+            AGGREGATES => Some(Box::new(move |b| {
                 Ok(strings(b, "episodes")
                     .iter()
-                    .map(|eps| {
-                        let mut cited = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
-                        Some(!cited.any(|e| gone.contains(e) || !stored.contains(e)))
-                    })
+                    .map(|eps| Some(!eps.split(',').any(|e| gone.contains(e.trim()))))
                     .collect())
-            })
-            .await?;
-        // Feedback on a fact goes with the fact's episodes.
-        self.rewrite_table(ns, FEEDBACK, &mut |b| {
-            Ok(strings(b, "episodes")
-                .iter()
-                .map(|eps| {
-                    let mut of = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
-                    Some(!of.any(|e| gone.contains(e) || !stored.contains(e)))
-                })
-                .collect())
-        })
-        .await?;
-        for id in gone {
-            let path = body_path(&episodes, id);
-            let io = episodes.file_io();
-            if io.exists(&path).await? {
-                io.delete(&path)
-                    .await
-                    .with_context(|| format!("delete the body of episode {id}"))?;
+            })),
+            // A logged answer cited facts of its episodes, and feedback is on a fact of its episodes: each goes
+            // with them, as does one citing an episode no longer stored at all.
+            QA_LOG | FEEDBACK => {
+                let stored = self.stored.as_ref();
+                Some(Box::new(move |b| {
+                    Ok(strings(b, "episodes")
+                        .iter()
+                        .map(|eps| Some(!cites(eps, stored)))
+                        .collect())
+                }))
             }
+            EPISODES => {
+                let rows = self.rows;
+                Some(Box::new(move |b| {
+                    Ok(strings(b, "episode_id")
+                        .iter()
+                        .zip(strings(b, "source"))
+                        .map(|(id, source)| {
+                            Some(!match rows {
+                                Some(f) => f(id, &source),
+                                None => gone.contains(id),
+                            })
+                        })
+                        .collect())
+                }))
+            }
+            _ => None,
         }
-        // The indexes hold fact and passage text: deleted before the episodes go (so an index update
-        // between the two can't keep them) and after (in case one ran meanwhile).
-        crate::search::drop_namespace_index(self, ns).await?;
-        self.rewrite_table(ns, EPISODES, &mut |b| {
-            Ok(strings(b, "episode_id")
-                .iter()
-                .zip(strings(b, "source"))
-                .map(|(id, source)| Some(!drop(id, &source)))
-                .collect())
-        })
-        .await?;
-        crate::search::drop_namespace_index(self, ns).await?;
-        Ok(out)
     }
 }
 

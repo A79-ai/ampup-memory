@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::offboard::LedgerStatus;
+use crate::offboard::{Erasure, LedgerStatus};
 use crate::{Scope, Store};
 
 use super::State;
@@ -276,12 +276,30 @@ impl Target<'_> {
 /// Each run logs its own line (`ledger compaction: {...}`, `aggregates compaction: {...}` with the scope, `table
 /// compaction: {...}` with the table) and appends an audit row; this returns what the window's line says of it. An
 /// error is a status that couldn't be read or a run that failed.
-pub(super) async fn run(store: &Store, t: Target<'_>, c: &Config, as_of_ms: i64) -> Result<Value> {
+pub(super) async fn run(
+    store: &Store,
+    t: Target<'_>,
+    c: &Config,
+    as_of_ms: i64,
+    erasure: Option<&mut Erasure<'_>>,
+) -> Result<Value> {
     // The window lists a scope's tables once ([`crate::Store::tables_in`]) and runs this only for those there.
     let status = store.status_listed(t.scope, t.table).await?;
     let plan = plan(c, &status, as_of_ms);
     if t.is_ledger() {
         crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.set(i64::from(plan == Plan::TooBig));
+    }
+    // A scheduled purge leaves its rows out of this table's rewrite: the compaction's when one is due, else one of
+    // its own (as `memstore org purge` would), whatever the thresholds say.
+    let erasure =
+        erasure.filter(|_| t.scope.is_some() && crate::offboard::ERASED_TABLES.contains(&t.table));
+    if let Some(e) = erasure {
+        let due = c.on && matches!(plan, Plan::Compact(_));
+        let trigger = match plan {
+            Plan::Compact(trigger) if c.on => trigger,
+            _ => "purge",
+        };
+        return compact(store, t, trigger, &status, due, Some(e)).await;
     }
     if !c.on {
         return Ok(json!({"result": "off", "data_files": status.data_files}));
@@ -297,7 +315,7 @@ pub(super) async fn run(store: &Store, t: Target<'_>, c: &Config, as_of_ms: i64)
             Ok(line)
         }
         Plan::Sweep => sweep(store, t, &status).await,
-        Plan::Compact(trigger) => compact(store, t, trigger, &status).await,
+        Plan::Compact(trigger) => compact(store, t, trigger, &status, true, None).await,
     }
 }
 
@@ -331,19 +349,27 @@ async fn sweep(store: &Store, t: Target<'_>, before: &LedgerStatus) -> Result<Va
     result.map(|_| line)
 }
 
+/// A rewrite of the table: compacted when `due`, and leaving out what `erasure` deletes from it.
 async fn compact(
     store: &Store,
     t: Target<'_>,
     trigger: &'static str,
     before: &LedgerStatus,
+    due: bool,
+    erasure: Option<&mut Erasure<'_>>,
 ) -> Result<Value> {
     let started = Instant::now();
     if t.is_ledger() {
         crate::take_ledger_wait();
     }
+    let purging = erasure.is_some();
     let result = store
-        .compact_in(t.scope, t.table, &crate::offboard::quiet)
+        .rewrite_in(t.scope, t.table, due, erasure, &crate::offboard::quiet)
         .await;
+    // A purge that found nothing of its own here, with no compaction due: nothing was written.
+    if !due && matches!(result, Ok(None)) {
+        return Ok(json!({"result": "not_due", "data_files": before.data_files}));
+    }
     let took = started.elapsed();
     let after = store.status_listed(t.scope, t.table).await.ok();
     let mut line = json!({
@@ -355,6 +381,9 @@ async fn compact(
     });
     t.label(&mut line);
     let o = line.as_object_mut().unwrap();
+    if purging {
+        o.insert("purge".into(), json!(true));
+    }
     if t.is_ledger() {
         let wait = crate::take_ledger_wait();
         crate::metrics::LEDGER_COMPACTION_SECONDS.observe(took.as_secs_f64());

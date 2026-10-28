@@ -807,7 +807,13 @@ async fn recheck(
         _ => OpenIndex {
             checked: std::time::Instant::now(),
             files_version: version,
-            passages: open(&p_uri).await?,
+            // `files` is written last, so without it the first build (of a new scope, or after a forget or a purge
+            // dropped the index) is still under way: `passages` may exist with no full-text index yet, and a keyword
+            // query on it fails. Nothing is trusted from it until `files` lands; episodes are read directly.
+            passages: match &files {
+                Some(_) => open(&p_uri).await?,
+                None => None,
+            },
             held: Arc::new(match &files {
                 Some(f) => search::covered(f).await?,
                 None => HashSet::new(),
