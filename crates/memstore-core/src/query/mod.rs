@@ -180,6 +180,8 @@ pub struct Query {
     pub tags: Vec<String>,
     /// For `find: metrics`: only these named metrics (none: all).
     pub names: Vec<String>,
+    /// `where` as given: for `find: metrics`, the filters each metric is answered under.
+    pub filters: Vec<Value>,
     pub order: Option<Order>,
     pub evidence: bool,
     pub about: Option<About>,
@@ -490,6 +492,11 @@ impl Query {
             metrics,
             tags: strings("tags")?.unwrap_or_default(),
             names: strings("names")?.unwrap_or_default(),
+            filters: match o.get("where") {
+                Some(Value::Array(a)) => a.clone(),
+                Some(c @ Value::Object(_)) => vec![c.clone()],
+                _ => vec![],
+            },
             order,
             evidence: !include.is_empty(),
             about,
@@ -807,10 +814,10 @@ fn expand_metric(v: &Value, schema: Option<&Schema>) -> Result<Value> {
         for (k, extra) in v.as_object().into_iter().flatten() {
             match k.as_str() {
                 "metric" => {}
-                "limit" | "include" => q[k.as_str()] = extra.clone(),
+                "limit" | "include" | "where" => q[k.as_str()] = extra.clone(),
                 other => {
                     return bad(format!(
-                        "metric {name} is SQL: it takes limit and include, not {other:?}"
+                        "metric {name} is SQL: it takes where, limit and include, not {other:?}"
                     ));
                 }
             }
@@ -2716,6 +2723,9 @@ impl Exec<'_> {
             if q.evidence {
                 call["include"] = json!(["evidence"]);
             }
+            if !q.filters.is_empty() {
+                call["where"] = json!(q.filters);
+            }
             // The definition too: an edited metric is answered anew, though the facts it reads didn't change.
             let key = self
                 .view_key(What::Metric(format!(
@@ -2725,7 +2735,7 @@ impl Exec<'_> {
                 .await?;
             let view = views::get_or_build(key, self.session.vis_arc(), || async {
                 let mut answer = match &def.sql {
-                    Some(sql) => Box::pin(self.sql_metric(sql, &def.types, q)).await?,
+                    Some(sql) => Box::pin(self.sql_metric(sql, &def.types, &q.filters, q)).await?,
                     None => {
                         let mq = Query::parse(&expand_metric(&call, Some(&schema))?, self.now)?;
                         Box::pin(self.count(&mq)).await?
@@ -2751,7 +2761,15 @@ impl Exec<'_> {
 
     /// A SQL metric's answer: its rows over the caller's visible facts of `types` (`sql::run`), each row's
     /// `fact_ids` turned into citations (up to `q.limit`, with `q.evidence`) from those same facts only.
-    async fn sql_metric(&self, sql: &str, types: &[String], q: &Query) -> Result<Value> {
+    /// `filters` (`where` clauses) narrow its tables: each holds for the types that have its attribute, and
+    /// those types' entities it doesn't hold for leave the tables, every fact of them.
+    async fn sql_metric(
+        &self,
+        sql: &str,
+        types: &[String],
+        filters: &[Value],
+        q: &Query,
+    ) -> Result<Value> {
         let schema = self.schema.clone();
         let ty_of = |f: &Fact| -> Option<String> {
             f.entity_type.clone().or_else(|| {
@@ -2769,6 +2787,11 @@ impl Exec<'_> {
         // Facts written before the scope had a schema carry no type: their ids say it.
         filter.push(Filter::Null(Col::EntityType));
         let filter = Filter::Or(filter);
+        let kept = self.filtered(types, filters).await?;
+        let wanted = |f: &Fact| {
+            wanted(f)
+                && ty_of(f).is_none_or(|t| kept.get(&t).is_none_or(|set| set.contains(&f.entity)))
+        };
         let mut history = self.visible(&filter, Time::All).await?;
         history.retain(wanted);
         let mut now = self.visible(&filter, Time::Now).await?;
@@ -2807,6 +2830,51 @@ impl Exec<'_> {
         }
         let columns: Vec<String> = columns.into_iter().filter(|c| c != sql::CITES).collect();
         Ok(json!({"find": "sql", "total": out.len(), "columns": columns, "rows": out}))
+    }
+
+    /// Per type of `types` a filter applies to, the entities of it every such filter holds for, as the
+    /// caller sees them now. A filter is an `attr` or `rel` clause; one no type has the attribute of is a
+    /// mistake.
+    async fn filtered(
+        &self,
+        types: &[String],
+        filters: &[Value],
+    ) -> Result<HashMap<String, BTreeSet<String>>> {
+        let mut out = HashMap::new();
+        if filters.is_empty() {
+            return Ok(out);
+        }
+        let schema = self.schema.as_deref();
+        let attr = |c: &Value| -> Result<String> {
+            match c.get("attr").or(c.get("rel")).and_then(Value::as_str) {
+                Some(a) => Ok(alias_name(a.split('.').next().unwrap_or(a))),
+                None => bad("a metric filter is an attr or rel clause"),
+            }
+        };
+        let has = |t: &str, a: &str| schema.is_some_and(|s| s.predicate(t, a).is_some());
+        for c in filters {
+            let a = attr(c)?;
+            if !types.iter().any(|t| has(t, &a)) {
+                return bad(format!(
+                    "filter on {a}: none of the metric's types ({}) has it",
+                    types.join(", ")
+                ));
+            }
+        }
+        for t in types {
+            let mut own = vec![];
+            for c in filters {
+                if has(t, &attr(c)?) {
+                    own.push(c.clone());
+                }
+            }
+            if own.is_empty() {
+                continue;
+            }
+            let sel = Query::parse(&json!({"type": t, "where": own}), self.now)?;
+            out.insert(t.clone(), Box::pin(self.select(&sel, 0)).await?);
+        }
+        Ok(out)
     }
 
     async fn changes(&self, q: &Query) -> Result<Value> {

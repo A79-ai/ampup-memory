@@ -60,6 +60,20 @@ enum Cmd {
     Mcp,
     /// Whether this machine's memory works: the server, who is signed in, the org and how the last hook went
     Doctor,
+    /// One of the memory's named metrics as JSON, answered as you see the memory (MEMSTORE_URL, MEMSTORE_TOKEN
+    /// and MEMSTORE_ORG sign a service in)
+    Metric {
+        name: String,
+        /// Cite each number: the facts behind it, with their quotes and source episodes
+        #[arg(long)]
+        evidence: bool,
+        /// At most this many cited facts (or counted members) a row
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Filters, as the query language's where clauses (JSON): `[{"attr": "owner", "eq": "rep:ann"}]`
+        #[arg(long = "where")]
+        filters: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -94,5 +108,11 @@ async fn main() -> Result<()> {
         }
         Cmd::Mcp => hook::bridge().await,
         Cmd::Doctor => hook::doctor().await,
+        Cmd::Metric {
+            name,
+            evidence,
+            limit,
+            filters,
+        } => hook::metric(&name, evidence, limit, filters.as_deref()).await,
     }
 }

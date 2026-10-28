@@ -1015,6 +1015,44 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     }
 }
 
+/// `memstore-client metric <name>`: one of the memory's named metrics (its schema's `metrics`), answered as the
+/// caller sees the memory, printed as JSON: its name, title, tags and answer (rows or groups, `computed_at`, and
+/// with `evidence` each number's cited facts, `limit` a row). Signed in as the hooks are (`MEMSTORE_URL`,
+/// `MEMSTORE_TOKEN` and `MEMSTORE_ORG` for a service; else the CLI's sign-in), so a service such as AmpUp's
+/// API can run it with its org's key. `filters` (where clauses, JSON) narrow what it counts. Fails when the
+/// memory has no metric of that name.
+pub async fn metric(
+    name: &str,
+    evidence: bool,
+    limit: Option<u64>,
+    filters: Option<&str>,
+) -> Result<()> {
+    let client = Client::from_env(Duration::from_secs(120));
+    let mut q = json!({"find": "metrics", "names": [name]});
+    if let Some(f) = filters {
+        q["where"] = serde_json::from_str(f).context("--where is JSON: a list of where clauses")?;
+    }
+    if evidence {
+        q["include"] = json!(["evidence"]);
+    }
+    if let Some(l) = limit {
+        q["limit"] = json!(l);
+    }
+    let answer = client
+        .send("/query", &json!({"calls": [[q]]}))
+        .await?
+        .context("/query answered nothing")?;
+    let reply = &answer["replies"][0];
+    if let Some(e) = reply["error"].as_str() {
+        bail!("{e}");
+    }
+    let Some(m) = reply["metrics"].as_array().and_then(|m| m.first()) else {
+        bail!("this memory has no metric {name:?}");
+    };
+    println!("{}", serde_json::to_string_pretty(m)?);
+    Ok(())
+}
+
 /// `memstore doctor` (and `memstore hook status`, `/memstore:status`): where the memory is and whether it's up,
 /// who is calling and until when, the org, what the caller may do there, what the memory runs (extraction,
 /// compiling, advice and its evidence bar), and how the last hook went. Fails when the server can't be used.
