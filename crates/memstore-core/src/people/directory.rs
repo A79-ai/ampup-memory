@@ -784,6 +784,11 @@ pub struct Settings {
     /// (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_curation: Option<bool>,
+    /// Whether each person's own notes in the scope are folded into one deduplicated, capped profile (the newer
+    /// note winning where two disagree), which `start_session` hands them with their newest few notes instead of
+    /// only their newest 20 (`memstore::profile`). Unset, the server's `MEMSTORE_PROFILE` decides (off by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<bool>,
     /// Other scopes of the same org whose memory this scope's readers also search (`team:<org>/<team>`, or
     /// `org:<org>` for a team): the read routes they search through (`/search`, `/episode`, `search_memory`,
     /// `get_episode`) read this scope and these, each hit naming its scope. Writes, extraction, the schema and
@@ -815,6 +820,7 @@ impl Settings {
             && self.classic_ranking.is_none()
             && self.freshness.is_none()
             && self.advice_curation.is_none()
+            && self.profile.is_none()
             && self.reads.is_none()
             && self.purge.is_none()
             && !self.sets_models()
@@ -854,6 +860,9 @@ impl Settings {
         }
         if other.advice_curation.is_some() {
             self.advice_curation = other.advice_curation;
+        }
+        if other.profile.is_some() {
+            self.profile = other.profile;
         }
         if other.reads.is_some() {
             self.reads = other.reads;
@@ -1803,6 +1812,13 @@ impl Directory {
         self.setting(scope, |s| s.advice_curation, default)
     }
 
+    /// Whether `scope` folds each person's notes into a profile and hands it at a session's start
+    /// (`Settings::profile`): its team's setting, else its org's, else the server's `MEMSTORE_PROFILE` (off unless
+    /// set, [`profiles_from_env`]), which a scope the directory doesn't hold also gets.
+    pub fn folds_profiles(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.profile, profiles_from_env())
+    }
+
     /// The other scopes `scope`'s readers also search (`Settings::reads`), in the order the setting names them:
     /// only the scope's own setting (a team's never comes from its org), only scopes of its own org, never itself,
     /// and only teams the org still has. None in a scope the directory doesn't hold.
@@ -2256,6 +2272,7 @@ impl Change {
                     && settings.freshness.is_none()
                     && settings.advice_curation.is_none()
                     && settings.purge.is_none()
+                    && settings.profile.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -2768,7 +2785,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
         Change::SetSettings { team, settings, .. } => {
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -3342,4 +3359,15 @@ pub fn parse_members(text: &str) -> Result<Vec<SyncMember>> {
         out.push(SyncMember { user, role, teams });
     }
     Ok(out)
+}
+
+/// Whether the server's `MEMSTORE_PROFILE` (`1`, `true`, `on` or `yes`) turns profiles on where no team or org
+/// setting says (`Settings::profile`).
+pub fn profiles_from_env() -> bool {
+    std::env::var("MEMSTORE_PROFILE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
 }

@@ -1111,3 +1111,373 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert_eq!(status, 403, "{body}");
 }
+
+/// What a person forgets leaves their profile (`memstore::profile`, the setting `profile`), and forgetting the person
+/// deletes it. Carol tells her agent five things in acme, which folds profiles; then she forgets one of them
+/// (`forget_memory`): the profile she is handed and reads holds the other four and nothing of it, and the version
+/// folded before, which held it, is read by no one. Then acme's admin forgets Carol: every version of her profile is
+/// gone from every file in the warehouse and the index, with her notes, and Bob's note stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_note_leaves_its_owners_profile() {
+    if !crate::own_process("offboarding::a_forgotten_note_leaves_its_owners_profile") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let index_dir = dir.path().join("index");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let model = crate::isolation::profile_model(String::new(), Default::default()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("MEMSTORE_INDEX_URI", &index_dir);
+        std::env::set_var("MEMSTORE_EXTRACT", "openai");
+        std::env::set_var("MEMSTORE_EXTRACT_URL", &model);
+        std::env::set_var("MEMSTORE_MODEL_CACHE", "off");
+        std::env::set_var("MEMSTORE_KEEP", "off");
+    }
+    let roots = [warehouse.as_path(), index_dir.as_path()];
+    let in_files =
+        |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"profile": true}}),
+    ] {
+        admin(s, change).await;
+    }
+    let [alice, bob, carol] =
+        ["alice@acme.com", "bob@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
+    let tool = |bearer: &str, name: &str, args: Value| {
+        let (bearer, name) = (bearer.to_string(), name.to_string());
+        async move {
+            let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": name, "arguments": args}});
+            let (_, raw) = post(&format!("{s}/mcp?org=acme"), &bearer, &call).await;
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        }
+    };
+    // Five notes of Carol's own (the fifth folds her profile), and one of Bob's.
+    let tags = [
+        "xpfoldzero",
+        "xpfoldone",
+        "xpfoldtwo",
+        "xpfoldthree",
+        "xpfoldfour",
+    ];
+    let mut ids = vec![];
+    for t in tags {
+        let said = tool(
+            &carol,
+            "remember_memory",
+            json!({"source": "notes", "body": format!("{t} preference: indent with spaces")}),
+        )
+        .await;
+        assert!(said.contains("visible to user:carol@acme.com"), "{said}");
+        ids.push(
+            said.split("episode ")
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let said = tool(
+        &bob,
+        "remember_memory",
+        json!({"source": "notes", "body": "xpbobkeeps owner note"}),
+    )
+    .await;
+    assert!(said.contains("visible to user:bob@acme.com"), "{said}");
+    let acme = Scope::org("acme").unwrap();
+    let doc = memstore::profile::document("carol@acme.com");
+    let carol_reads = memstore::Principal::new("carol@acme.com", &[]);
+    // Her profile as she reads it: its newest version's id and body.
+    let profile = || async {
+        store
+            .pin(&acme, memstore::MAIN)
+            .await
+            .unwrap()
+            .document(&store, &carol_reads, &doc, None)
+            .await
+            .unwrap()
+            .map(|(id, _, body)| (id, String::from_utf8(body).unwrap()))
+    };
+    let t = Instant::now();
+    let (folded, body) = loop {
+        if let Some(p) = profile().await {
+            break p;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "her profile was never folded"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    for t in tags {
+        assert!(body.contains(t), "{t} not in her profile: {body}");
+    }
+
+    // She forgets the third: the profile holds the others and nothing of it.
+    let said = tool(&carol, "forget_memory", json!({"episode_id": ids[2]})).await;
+    assert!(said.starts_with("forgot episode"), "{said}");
+    let t = Instant::now();
+    loop {
+        let (id, body) = profile().await.expect("her profile");
+        if id != folded {
+            assert!(
+                !body.contains("xpfoldtwo"),
+                "the forgotten note in her profile: {body}"
+            );
+            for t in ["xpfoldzero", "xpfoldone", "xpfoldthree", "xpfoldfour"] {
+                assert!(body.contains(t), "{t} left her profile: {body}");
+            }
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "her profile was never repaired: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let handed = tool(&carol, "start_session", json!({"harness": "test"})).await;
+    assert!(
+        !handed.contains("xpfoldtwo") && handed.contains("xpfoldzero"),
+        "{handed}"
+    );
+    let read = tool(&carol, "get_episode", json!({"document": doc})).await;
+    assert!(
+        !read.contains("xpfoldtwo") && read.contains("xpfoldzero"),
+        "{read}"
+    );
+    // The version folded before, which held it, is read by no one: not her, not acme's admin.
+    for bearer in [&carol, &alice] {
+        let read = tool(
+            bearer,
+            "get_episode",
+            json!({"episode_id": folded, "whole": true}),
+        )
+        .await;
+        assert_eq!(read, "no such episode (or not visible)");
+        let (_, raw) = post(
+            &format!("{s}/episode?org=acme"),
+            bearer,
+            &json!({"calls": [[folded]]}),
+        )
+        .await;
+        assert!(!raw.contains("xpfold"), "{raw}");
+    }
+
+    // Acme's admin forgets Carol: every version of her profile goes from every file, with her notes.
+    assert!(
+        !in_files("xpfoldzero").is_empty(),
+        "her notes and profile are stored"
+    );
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        profile().await.is_none(),
+        "her profile after she was forgotten"
+    );
+    for t in tags {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} still stored");
+    }
+    assert!(
+        !in_files("xpbobkeeps").is_empty(),
+        "bob's note went with her"
+    );
+}
+
+/// A fold racing a forget leaves nothing of what was forgotten (`memstore::profile`). Carol tells her agent five
+/// things in acme, which folds profiles; her profile's fold reads them and is held at its model call. Acme's admin
+/// forgets Carol meanwhile, and then the fold goes on: it checks her notes again right before and after it commits,
+/// finds none, and writes nothing, so none of her words is in any file of the warehouse or the index. Bob's note
+/// stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
+    if !crate::own_process(
+        "offboarding::a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let index_dir = dir.path().join("index");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let model = crate::isolation::gated_profile_model((asked.clone(), gate)).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("MEMSTORE_INDEX_URI", &index_dir);
+        std::env::set_var("MEMSTORE_EXTRACT", "openai");
+        std::env::set_var("MEMSTORE_EXTRACT_URL", &model);
+        std::env::set_var("MEMSTORE_MODEL_CACHE", "off");
+        std::env::set_var("MEMSTORE_KEEP", "off");
+    }
+    let roots = [warehouse.as_path(), index_dir.as_path()];
+    let in_files =
+        |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"profile": true}}),
+    ] {
+        admin(s, change).await;
+    }
+    let [alice, bob, carol] =
+        ["alice@acme.com", "bob@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
+    let remember = |bearer: &str, body: String| {
+        let bearer = bearer.to_string();
+        async move {
+            let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "remember_memory", "arguments": {"source": "notes", "body": body}}});
+            let (_, raw) = post(&format!("{s}/mcp?org=acme"), &bearer, &call).await;
+            assert!(raw.contains("visible to user:"), "{raw}");
+        }
+    };
+    let tags = [
+        "xpracezero",
+        "xpraceone",
+        "xpracetwo",
+        "xpracethree",
+        "xpracefour",
+    ];
+    for t in tags {
+        remember(&carol, format!("{t} preference: indent with spaces")).await;
+    }
+    remember(&bob, "xpracebobkeeps owner note".to_string()).await;
+    // Her fold has read her notes and waits on its model call.
+    let t = Instant::now();
+    while asked.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "no fold asked the model"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for t in tags {
+        assert!(!in_files(t).is_empty(), "{t} is stored");
+    }
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // The fold goes on, and has done what it would before this looks.
+    open.send(true).unwrap();
+    let acme = Scope::org("acme").unwrap();
+    let doc = memstore::profile::document("carol@acme.com");
+    let carol_reads = memstore::Principal::new("carol@acme.com", &[]);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        let session = store.pin(&acme, memstore::MAIN).await.unwrap();
+        let read = session
+            .document(&store, &carol_reads, &doc, None)
+            .await
+            .unwrap()
+            .map(|(id, _, body)| (id, String::from_utf8_lossy(&body).into_owned()));
+        assert!(
+            read.is_none(),
+            "a profile of hers after she was forgotten: {read:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for t in tags {
+        assert_eq!(
+            in_files(t),
+            Vec::<PathBuf>::new(),
+            "{t} stored after she was forgotten"
+        );
+    }
+    assert!(
+        !in_files("xpracebobkeeps").is_empty(),
+        "bob's note went with her"
+    );
+}

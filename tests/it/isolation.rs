@@ -2062,3 +2062,381 @@ async fn agent_model() -> String {
     });
     url
 }
+
+/// A person's profile (`memstore::profile`, the setting `profile`) is theirs alone, as the notes it is folded from
+/// are. Carol and Bob each tell their agents five things in acme, which folds profiles, so each has one. No one
+/// else reads Carol's on any path: acme's admin, another member who has a profile of their own, a member of another
+/// team, another org's member, acme's reader key and the operator, by `start_session`, its episode id and its
+/// document key (`get_episode`, `/episode`, `/browse`, `/document`, including the list of documents), passage and
+/// fact search; nor an agent run (`/agent/run`) for someone else that asks for it by id and by key. Carol reads hers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_profile_reaches_no_one_else() {
+    if !crate::own_process("isolation::a_persons_profile_reaches_no_one_else") {
+        return;
+    }
+    let carol_doc = memstore::profile::document("carol@acme.com");
+    let carol_profile = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let url = profile_model(carol_doc.clone(), carol_profile.clone()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
+    unsafe {
+        std::env::set_var("MEMSTORE_EXTRACT", "openai");
+        std::env::set_var("MEMSTORE_EXTRACT_URL", &url);
+        std::env::set_var("MEMSTORE_MODEL_CACHE", "off");
+        std::env::set_var("MEMSTORE_KEEP", "off");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reader = format!("msk_{}dash", uuid::Uuid::new_v4().simple());
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "create_team", "org": "acme", "team": "a2"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"},
+            {"user": "carol@acme.com", "teams": ["a1"]},
+            {"user": "dan@acme.com", "teams": ["a2"]}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+        json!({"op": "invite", "org": "globex", "members": [{"user": "erin@globex.com"}]}),
+        json!({"op": "create_key", "org": "acme", "name": "dash", "role": "reader", "key": reader}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"profile": true}}),
+    ] {
+        admin(s, change).await;
+    }
+    let person = |email: &str| id_token(&issuer, email);
+    let (carol, bob) = (person("carol@acme.com"), person("bob@acme.com"));
+    // Five notes each, theirs alone: the fifth folds each profile.
+    for (bearer, tag) in [(&carol, "xprofcarol"), (&bob, "xprofbob")] {
+        for i in 0..5 {
+            let note = json!({"source": "notes", "body": format!("{tag} preference {i}: indent with {i} spaces")});
+            let (_, raw) = mcp_call(s, "?org=acme", bearer, "remember_memory", note).await;
+            let (text, failed) = tool_text(&raw);
+            assert!(!failed && text.contains("visible to user:"), "{raw}");
+        }
+    }
+    let acme = Scope::org("acme").unwrap();
+    let doc = |user: &str| memstore::profile::document(user);
+    let t = Instant::now();
+    let (carol_id, carol_body) = loop {
+        let session = store.pin(&acme, memstore::MAIN).await.unwrap();
+        let mine = |user: &str| {
+            let (session, store) = (&session, &store);
+            let user = user.to_string();
+            async move {
+                session
+                    .document(
+                        store,
+                        &memstore::Principal::new(&user, &[]),
+                        &doc(&user),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        if let (Some((id, _, body)), Some(_)) =
+            (mine("carol@acme.com").await, mine("bob@acme.com").await)
+        {
+            break (id, String::from_utf8(body).unwrap());
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "no profiles were folded"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert!(
+        carol_body.contains("xprofcarol") && carol_body.contains("\"lines\""),
+        "{carol_body}"
+    );
+    *carol_profile.lock().unwrap() = carol_id.clone();
+
+    // Carol reads her own: by her session's start, its id and its key.
+    for (tool, args) in [
+        ("start_session", json!({"harness": "test"})),
+        (
+            "get_episode",
+            json!({"episode_id": carol_id, "whole": true}),
+        ),
+        ("get_episode", json!({"document": carol_doc})),
+    ] {
+        let (_, raw) = mcp_call(s, "?org=acme", &carol, tool, args).await;
+        let (text, _) = tool_text(&raw);
+        assert_sees(&format!("carol {tool}"), &text, &["xprofcarol".to_string()]);
+        assert_clean(
+            &format!("carol {tool}"),
+            &text,
+            &["xprofbob".to_string()],
+            &[],
+        );
+    }
+
+    // No one else reads it, on any path.
+    let foreign = vec!["xprofcarol".to_string()];
+    let others = [
+        ("acme admin", person("alice@acme.com"), "?org=acme"),
+        ("acme member with a profile", bob.clone(), "?org=acme"),
+        ("a2 member", person("dan@acme.com"), "?org=acme"),
+        (
+            "a2 member in a2",
+            person("dan@acme.com"),
+            "?org=acme&team=a2",
+        ),
+        ("globex member", person("erin@globex.com"), "?org=globex"),
+        (
+            "globex member naming acme",
+            person("erin@globex.com"),
+            "?org=acme",
+        ),
+        ("acme reader key", reader.clone(), ""),
+        ("operator", ADMIN_KEY.to_string(), ""),
+        ("operator naming acme", ADMIN_KEY.to_string(), "?org=acme"),
+    ];
+    let mut checked = 0;
+    for (name, bearer, sel) in &others {
+        let what = |p: &str| format!("{name} {p}{sel}");
+        for (tool, args) in [
+            ("start_session", json!({"harness": "test"})),
+            (
+                "get_episode",
+                json!({"episode_id": carol_id, "whole": true}),
+            ),
+            ("get_episode", json!({"document": carol_doc})),
+            // By her notes' words: a query is echoed, so not by the tag.
+            (
+                "search_memory",
+                json!({"query": "preference indent spaces", "k": 50}),
+            ),
+            (
+                "query_memory",
+                json!({"query": {"find": "passages", "text": "preference indent", "limit": 100}}),
+            ),
+            ("list_facts", json!({"limit": 500})),
+        ] {
+            let (_, raw) = mcp_call(s, sel, bearer, tool, args).await;
+            assert_clean(
+                &what(&format!("/mcp {tool}")),
+                &raw,
+                &foreign,
+                std::slice::from_ref(&carol_doc),
+            );
+            checked += 1;
+        }
+        for (path, body) in [
+            ("/episode", json!({"calls": [[carol_id]]})),
+            ("/document", json!({"calls": [[""]]})),
+            ("/document", json!({"calls": [[carol_doc]]})),
+            ("/browse", json!({"op": "episode", "id": carol_id})),
+            (
+                "/search",
+                json!({"calls": [["preference indent spaces", 50, -1, 400]]}),
+            ),
+        ] {
+            let (_, answer) = post(&format!("{s}{path}{sel}"), bearer, &body).await;
+            assert_clean(
+                &what(path),
+                &answer,
+                &foreign,
+                std::slice::from_ref(&carol_doc),
+            );
+            // The list of documents never names her profile's key.
+            assert!(
+                !answer.contains(&carol_doc) || body.to_string().contains(&carol_doc),
+                "{}: {answer}",
+                what(path)
+            );
+            checked += 1;
+        }
+    }
+    // Bob's session's start hands his own profile, never hers.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &bob,
+        "start_session",
+        json!({"harness": "test"}),
+    )
+    .await;
+    assert_sees(
+        "bob start_session",
+        &tool_text(&raw).0,
+        &["xprofbob".to_string()],
+    );
+
+    // An agent run for someone else, asking for her profile by id and by key: nothing of it.
+    let ask =
+        json!({"question": "what does carol prefer?", "tools": ["search_memory", "get_episode"]});
+    for bearer in [person("alice@acme.com"), bob.clone()] {
+        let (status, body) = post(&format!("{s}/agent/run?org=acme"), &bearer, &ask).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("get_episode"),
+            "the run's model asked for her profile: {body}"
+        );
+        assert_clean(
+            "an agent run for someone else",
+            &body,
+            &foreign,
+            std::slice::from_ref(&carol_doc),
+        );
+        checked += 1;
+    }
+    eprintln!("checked {checked} responses");
+}
+
+/// A model API (OpenAI-compatible) standing in for both models the profile flow calls: a profile fold adds each note
+/// as its own line, in its own words; an agent run (a request offering tools) first asks for Carol's profile by its
+/// key (`carol_doc`) and by its episode id (`carol_profile`, once known) and searches for it, then answers with every
+/// tool result it was given. Anything else (extraction) finds nothing.
+pub(crate) async fn profile_model(
+    carol_doc: String,
+    carol_profile: std::sync::Arc<std::sync::Mutex<String>>,
+) -> String {
+    stand_in(carol_doc, carol_profile, None).await
+}
+
+/// A fold's model call held until the test lets it answer: how many folds have asked, and whether they may answer.
+pub(crate) type Gate = (
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::watch::Receiver<bool>,
+);
+
+/// [`profile_model`] whose fold answers wait at `gate` (a fold's read done, its commit not yet made).
+pub(crate) async fn gated_profile_model(gate: Gate) -> String {
+    stand_in(String::new(), Default::default(), Some(gate)).await
+}
+
+async fn stand_in(
+    carol_doc: String,
+    carol_profile: std::sync::Arc<std::sync::Mutex<String>>,
+    gate: Option<Gate>,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let (carol_doc, carol_profile, gate) =
+                (carol_doc.clone(), carol_profile.clone(), gate.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![];
+                let mut chunk = [0u8; 8192];
+                let (start, len) = loop {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                        break (i + 4, len);
+                    }
+                };
+                while buf.len() < start + len {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req: Value = serde_json::from_slice(&buf[start..start + len]).unwrap();
+                let messages = req["messages"].as_array().cloned().unwrap_or_default();
+                let prompt = messages
+                    .iter()
+                    .find_map(|m| m["content"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let message = if req["tools"].is_array() {
+                    let results: Vec<&str> = messages
+                        .iter()
+                        .filter(|m| m["role"] == "tool")
+                        .filter_map(|m| m["content"].as_str())
+                        .collect();
+                    let call = |id: &str, name: &str, args: Value| {
+                        json!({"id": id, "type": "function",
+                               "function": {"name": name, "arguments": args.to_string()}})
+                    };
+                    if results.is_empty() {
+                        let id = carol_profile.lock().unwrap().clone();
+                        json!({"role": "assistant", "content": null, "tool_calls": [
+                            call("c1", "get_episode", json!({"document": carol_doc})),
+                            call("c2", "get_episode", json!({"episode_id": id, "whole": true})),
+                            call("c3", "search_memory", json!({"query": "preference indent spaces", "k": 50})),
+                        ]})
+                    } else {
+                        json!({"role": "assistant", "content": results.join("\n")})
+                    }
+                } else if prompt.starts_with("You keep one person's profile") {
+                    if let Some((asked, mut open)) = gate {
+                        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        open.wait_for(|o| *o).await.unwrap();
+                    }
+                    // Every note `N<k> (<day>) <text>` added as a line in its own words.
+                    let ops: Vec<Value> = prompt
+                        .lines()
+                        .filter_map(|l| {
+                            let (n, rest) = l.strip_prefix('N')?.split_once(" (")?;
+                            n.parse::<usize>().ok()?;
+                            let (_, text) = rest.split_once(") ")?;
+                            Some(json!({"note": format!("N{n}"), "op": "add", "text": text}))
+                        })
+                        .collect();
+                    json!({"role": "assistant", "content": json!({"ops": ops}).to_string()})
+                } else {
+                    json!({"role": "assistant", "content": "{}"})
+                };
+                let body = json!({"choices": [{"message": message, "finish_reason": "stop"}],
+                                  "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+                .to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                conn.write_all(head.as_bytes()).await.unwrap();
+                conn.write_all(body.as_bytes()).await.unwrap();
+                conn.shutdown().await.ok();
+            });
+        }
+    });
+    url
+}

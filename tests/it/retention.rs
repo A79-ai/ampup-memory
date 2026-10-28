@@ -840,3 +840,243 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("scheduled purge"), "{body}");
 }
+
+/// The nightly window's scheduled purge takes every version of a person's profile (`memstore::profile`) that names
+/// a note it purges. Carol's profile in acme (which folds profiles and asked for the purge) is folded from six notes
+/// of hers, one of them 100 days old. Then her oldest ages out (acme keeps notes 30 days) and her source deletes
+/// another: what she is handed and reads at once holds neither, the profile is folded again without them and its
+/// version that held them is hidden. Past the grace, the window's purge deletes both notes and that version from
+/// every file of the warehouse and the index; her other notes and the profile now standing stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() {
+    if !crate::own_process(
+        "retention::the_nightly_window_purges_the_profile_versions_naming_what_it_purges",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let index_dir = dir.path().join("index");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let model = crate::isolation::profile_model(String::new(), Default::default()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("MEMSTORE_INDEX_URI", &index_dir);
+        // The window held open, a pass every second; what is purged must have been hidden for 8 seconds first.
+        std::env::set_var("MEMSTORE_MAINTAIN_WINDOW", "always");
+        std::env::set_var("MEMSTORE_MAINTAIN_SECS", "1");
+        std::env::set_var("MEMSTORE_MAINTAIN_PACE", "0");
+        std::env::set_var("MEMSTORE_PURGE_GRACE", "8s");
+        // Profiles are swept every second; folds ask the stand-in model.
+        std::env::set_var("MEMSTORE_SESSION_SWEEP_SECS", "1");
+        std::env::set_var("MEMSTORE_EXTRACT", "openai");
+        std::env::set_var("MEMSTORE_EXTRACT_URL", &model);
+        std::env::set_var("MEMSTORE_MODEL_CACHE", "off");
+        std::env::set_var("MEMSTORE_KEEP", "off");
+    }
+    let roots = [warehouse.as_path(), index_dir.as_path()];
+    let in_files =
+        |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "carol@acme.com"}]}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"profile": true, "purge": true}}),
+    ] {
+        admin(s, change).await;
+    }
+    let [alice, carol] = ["alice@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
+    let acme = Scope::org("acme").unwrap();
+    store.ensure_scope(&acme).await.unwrap();
+    // Her oldest note, from 100 days ago (written as her `remember_memory` would be, but dated then).
+    let mut aged = Episode::sourced(
+        "mcp:remember_memory:carol@acme.com:notes",
+        b"xprofagednote preference: indent with tabs",
+        &["user:carol@acme.com"],
+    );
+    aged.occurred_at = chrono::Utc::now().timestamp_micros() - 100 * DAY;
+    store
+        .commit(&acme, "carol@acme.com", &[aged], &[])
+        .await
+        .unwrap();
+    let tool = |name: &str, args: Value| {
+        let (bearer, name) = (carol.clone(), name.to_string());
+        async move {
+            let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": name, "arguments": args}});
+            let (_, raw) = post(&format!("{s}/mcp?org=acme"), &bearer, &call).await;
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        }
+    };
+    let mut deleted = String::new();
+    for t in [
+        "xprofdeletednote",
+        "xprofkeepzero",
+        "xprofkeepone",
+        "xprofkeeptwo",
+        "xprofkeepthree",
+    ] {
+        let said = tool(
+            "remember_memory",
+            json!({"source": "notes", "body": format!("{t} preference: indent with spaces")}),
+        )
+        .await;
+        assert!(said.contains("visible to user:carol@acme.com"), "{said}");
+        if t == "xprofdeletednote" {
+            deleted = said
+                .split("episode ")
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap()
+                .to_string();
+        }
+    }
+    // Her profile, folded from all six.
+    let doc = memstore::profile::document("carol@acme.com");
+    let carol_reads = memstore::Principal::new("carol@acme.com", &[]);
+    let profile = || async {
+        store
+            .pin(&acme, memstore::MAIN)
+            .await
+            .unwrap()
+            .document(&store, &carol_reads, &doc, None)
+            .await
+            .unwrap()
+            .map(|(id, _, body)| (id, String::from_utf8(body).unwrap()))
+    };
+    let t = Instant::now();
+    let (first, _) = loop {
+        if let Some((id, body)) = profile().await
+            && body.contains("xprofagednote")
+            && body.contains("xprofdeletednote")
+            && body.contains("xprofkeepthree")
+        {
+            break (id, body);
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "her profile was never folded: {:?}",
+            profile().await
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+
+    // Her oldest note ages out, and her source deletes another.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "retention", "org": "acme", "rules": ["mcp:remember_memory:=30d"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    store
+        .retract_episodes(&acme, "connector", &AclTarget::Episode(deleted.clone()))
+        .await
+        .unwrap();
+    // What she is handed holds neither once the server reads past them (its snapshot is up to a second old); the
+    // profile is folded again without them.
+    let t = Instant::now();
+    loop {
+        let handed = tool("start_session", json!({"harness": "test"})).await;
+        assert!(handed.contains("xprofkeepzero"), "{handed}");
+        if !handed.contains("xprofagednote") && !handed.contains("xprofdeletednote") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{handed}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let t = Instant::now();
+    loop {
+        let now = profile().await;
+        if let Some((id, body)) = &now
+            && !body.contains("xprofagednote")
+            && !body.contains("xprofdeletednote")
+        {
+            assert!(id != &first && body.contains("xprofkeepzero"), "{body}");
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "her profile was never folded again: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for t in ["xprofagednote", "xprofdeletednote"] {
+        assert!(!in_files(t).is_empty(), "{t} is stored until the purge");
+    }
+
+    // Past the grace, the window's purge deletes both notes and the version that held them from every file.
+    let t = Instant::now();
+    while ["xprofagednote", "xprofdeletednote"]
+        .iter()
+        .any(|t| !in_files(t).is_empty())
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the window never purged them: {:?}",
+            [in_files("xprofagednote"), in_files("xprofdeletednote")]
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let episode_files = |id: &str| -> Vec<PathBuf> {
+        files_with(&warehouse, id)
+            .into_iter()
+            .filter(|f| f.to_string_lossy().contains("/episodes/"))
+            .collect()
+    };
+    assert_eq!(
+        episode_files(&first),
+        Vec::<PathBuf>::new(),
+        "the version naming them"
+    );
+    for t in ["xprofkeepzero", "xprofkeepthree"] {
+        assert!(!in_files(t).is_empty(), "{t} went with the purge");
+    }
+    let (_, body) = profile().await.expect("the profile now standing");
+    assert!(
+        body.contains("xprofkeepzero") && !body.contains("xprofagednote"),
+        "{body}"
+    );
+}

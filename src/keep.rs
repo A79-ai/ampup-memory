@@ -90,7 +90,7 @@ fn same(a: &str, b: &str) -> bool {
 
 /// Whether `newer` says all `older` does: at least 90% of its words and every one of its numbers. Stricter than
 /// [`same`], since the older note isn't handed: "use pnpm in repo bar" doesn't hide "use pnpm in repo foo".
-fn repeats(newer: &str, older: &str) -> bool {
+pub(crate) fn repeats(newer: &str, older: &str) -> bool {
     let ((w, n), (ow, on)) = (words(newer), words(older));
     on.is_subset(&n) && ow.intersection(&w).count() * 10 >= ow.len().max(1) * 9
 }
@@ -395,7 +395,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
 
 /// A text's content words, lowercased, a plural's `s` dropped: its words of four letters or more but the commonest,
 /// and its numbers.
-fn stems(text: &str) -> HashSet<String> {
+pub(crate) fn stems(text: &str) -> HashSet<String> {
     const COMMON: [&str; 24] = [
         "this", "that", "these", "those", "with", "from", "into", "here", "there", "they", "them",
         "their", "have", "been", "were", "will", "would", "should", "when", "what", "which",
@@ -417,12 +417,13 @@ fn stems(text: &str) -> HashSet<String> {
 /// How many of each a session is handed: the newest.
 const HANDED: usize = 20;
 /// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
-const HANDED_CHARS: usize = 600;
+pub(crate) const HANDED_CHARS: usize = 600;
 
 /// What `who` asked to be remembered and what their team shares, newest first, to hand them at a session's start:
 /// their own notes (by them, readable by them alone, or on a server with one caller by everyone), sessions' notes
 /// and traces aside, and what [`share`] shared. Read from the episode rows the store keeps in memory, then the
-/// bodies of the newest [`HANDED`] of each.
+/// bodies of the newest [`HANDED`] of each. Where the scope folds profiles (`crate::profile`) and `who` has one,
+/// their own are its lines and the newest few notes it doesn't cite instead.
 pub async fn for_session(
     session: &crate::Session,
     store: &crate::Store,
@@ -438,31 +439,49 @@ pub async fn for_session(
         .rows(&session.scope().namespace(), crate::EPISODES)
         .await?;
     let (mut mine, mut team): (HashMap<String, i64>, HashMap<String, i64>) = Default::default();
+    // Their profile's newest version (`crate::profile`): by the server, under their own source, theirs alone.
+    let mut profile: Option<(String, i64)> = None;
     for b in snap.rows.iter() {
         let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
         let (commits, at) = (
             crate::strings(b, "commit_id"),
             crate::timestamps(b, "occurred_at"),
         );
+        let documents = crate::optional_strings(b, "document");
         for i in 0..ids.len() {
             let (id, source) = (&ids[i], &sources[i]);
+            let theirs = |acl: Option<&Vec<String>>| {
+                let acl = acl.map(Vec::as_slice).unwrap_or_default();
+                acl == alone.as_slice() || (one_caller && acl == ["*"])
+            };
             // What the share pass wrote: under its own author, which no caller is ([`SHARER`]), for everyone.
             let to = if *source == shared_source {
                 if vis.acls.get(id).map(Vec::as_slice) != Some(&["*".to_string()][..]) {
                     continue;
                 }
                 &mut team
+            } else if source.strip_prefix(&own) == Some(crate::profile::SOURCE_TAIL) {
+                let t = at[i].unwrap_or_default();
+                if documents[i]
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with(crate::profile::PREFIX))
+                    && vis.actor(&commits[i]) == Some(SHARER)
+                    && theirs(vis.acls.get(id))
+                    && vis.committed.contains(&commits[i])
+                    && vis.can_see_episode(id, who)
+                    && profile.as_ref().is_none_or(|(_, p)| t > *p)
+                {
+                    profile = Some((id.clone(), t));
+                }
+                continue;
             } else if source
                 .strip_prefix(&own)
                 // Not a run's trace, a session's (`session:<id>`) or the conversation a Stop kept of one
                 // (`session:<id>:conversation`), nor a hook's session note: what was said, not what to honour.
-                .is_some_and(|s| {
-                    !s.starts_with("run:") && !s.starts_with("session:") && !session_note(s)
-                })
+                .is_some_and(crate::profile::is_note)
             {
                 // Theirs alone.
-                let acl = vis.acls.get(id).map(Vec::as_slice).unwrap_or_default();
-                if acl != alone.as_slice() && !(one_caller && acl == ["*"]) {
+                if !theirs(vis.acls.get(id)) {
                     continue;
                 }
                 &mut mine
@@ -474,6 +493,12 @@ pub async fn for_session(
             }
         }
     }
+    let folded = match &profile {
+        Some((id, _)) if crate::profile::on(store, session.scope()).await => {
+            crate::profile::handed(session, store, &mine, id).await?
+        }
+        _ => None,
+    };
     // A few more than are handed, so the ones a newer note repeats leave room for others.
     let newest = |m: HashMap<String, i64>| {
         let mut v: Vec<(String, i64)> = m.into_iter().collect();
@@ -481,7 +506,12 @@ pub async fn for_session(
         v.truncate(HANDED * 2);
         v
     };
-    let (mine, team) = (newest(mine), newest(team));
+    // With a profile handed, their notes' bodies are read there.
+    let mine = match folded {
+        Some(_) => vec![],
+        None => newest(mine),
+    };
+    let team = newest(team);
     let bodies = store
         .episode_bodies(
             session.scope(),
@@ -517,12 +547,12 @@ pub async fn for_session(
         }
         out
     };
-    Ok((texts(&mine), texts(&team)))
+    Ok((folded.unwrap_or_else(|| texts(&mine)), texts(&team)))
 }
 
-/// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace aside) that hold
-/// every word of `matching`, newest first, at most 10: each episode id with the start of its text. What
-/// `forget_memory` answers when given words rather than an id, so the user can say which to forget.
+/// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace and their profile
+/// aside) that hold every word of `matching`, newest first, at most 10: each episode id with the start of its text.
+/// What `forget_memory` answers when given words rather than an id, so the user can say which to forget.
 pub async fn own_matching(
     session: &crate::Session,
     store: &crate::Store,
@@ -542,9 +572,10 @@ pub async fn own_matching(
             crate::timestamps(b, "occurred_at"),
         );
         for i in 0..ids.len() {
+            // Their profile (`crate::profile`) isn't a note of theirs to forget: it is folded from them.
             let theirs = sources[i]
                 .strip_prefix(&own)
-                .is_some_and(|s| !s.starts_with("run:"));
+                .is_some_and(|s| !s.starts_with("run:") && s != crate::profile::SOURCE_TAIL);
             if theirs && vis.committed.contains(&commits[i]) && vis.can_see_episode(&ids[i], who) {
                 found.insert(ids[i].clone(), at[i].unwrap_or_default());
             }
@@ -584,7 +615,7 @@ pub async fn own_matching(
 
 /// Whether a note's own source (what follows its author) is a coding agent's session note, which the hooks file
 /// as `<harness>:<repo>:<session id>`, a UUID.
-fn session_note(source: &str) -> bool {
+pub(crate) fn session_note(source: &str) -> bool {
     let last = source.rsplit(':').next().unwrap_or_default();
     last.len() == 36 && last.chars().filter(|c| *c == '-').count() == 4
 }

@@ -2006,12 +2006,66 @@ impl Store {
                 .into_iter()
                 .filter(|id| expired_then.contains(id)),
         );
+        // A person's profile version that names any of them goes with them (its lines hold their notes' words).
+        gone.extend(self.profiles_naming(ns, &episodes, &gone).await?);
         // Only those still stored: a purge run again finds the rest of what it left, nothing more.
         Ok(episodes
             .iter()
             .flat_map(|b| strings(b, "episode_id"))
             .filter(|id| gone.contains(id))
             .collect())
+    }
+
+    /// The versions of people's profiles (`crate::is_profile_source`) among `episodes` of `ns`, forgotten or not,
+    /// whose body names an episode `gone` holds: a profile cites its notes by id, and a line holds the words of one.
+    async fn profiles_naming(
+        &self,
+        ns: &str,
+        episodes: &[RecordBatch],
+        gone: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        let profiles: HashSet<String> = episodes
+            .iter()
+            .flat_map(|b| {
+                strings(b, "episode_id")
+                    .into_iter()
+                    .zip(strings(b, "source"))
+            })
+            .filter(|(id, source)| crate::is_profile_source(source) && !gone.contains(id))
+            .map(|(id, _)| id)
+            .collect();
+        let mut out = HashSet::new();
+        if gone.is_empty() || profiles.is_empty() {
+            return Ok(out);
+        }
+        let table = self.table(ns, EPISODES).await?;
+        let io = table.file_io();
+        for id in profiles {
+            let path = body_path(&table, &id);
+            if !io.exists(&path).await? {
+                continue;
+            }
+            let body = io.new_input(path)?.read().await?;
+            let named = String::from_utf8_lossy(&body)
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .any(|w| w.len() == 64 && gone.contains(w));
+            if named {
+                out.insert(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete the episodes `ids` of `scope` for good, and what was drawn from them (an [`Erasure`], as a forget
+    /// does): for a row the engine derived that must not outlive what it was drawn from (a person's profile
+    /// version committed just as a note it cites was forgotten or deleted).
+    pub async fn erase_episodes(&self, scope: &Scope, ids: HashSet<String>) -> Result<Forgotten> {
+        let ns = scope.namespace();
+        self.sweep_rewrites(&ns).await?;
+        let n = ids.len();
+        let mut out = self.erase_in(&ns, Erasure::of(ids)).await?;
+        out.episodes = n;
+        Ok(out)
     }
 
     /// The nightly window's scheduled purge of `scope` ([`Store::purgeable_in`] with its grace), as an [`Erasure`]

@@ -1779,13 +1779,18 @@ async fn run_with(
         }
         tried.extend(todo.iter().map(|e| e.episode_id.clone()));
         tried.extend(unreadable.iter().cloned());
-        // Goals and the compiled skills (`goals/…`, `skills/…`, `aip/…`) are about the memory, not sources: read,
-        // no facts.
+        // Goals, the compiled skills and people's profiles (`goals/…`, `skills/…`, `aip/…`, `profile-mine/…`) are
+        // about the memory, not sources: read, no facts.
         let (todo, own): (Vec<Episode>, Vec<Episode>) = todo.into_iter().partition(|e| {
             !e.document.as_deref().is_some_and(|d| {
-                ["goals/", crate::compile::SKILLS, crate::compile::AIP]
-                    .iter()
-                    .any(|p| d.starts_with(p))
+                [
+                    "goals/",
+                    crate::compile::SKILLS,
+                    crate::compile::AIP,
+                    crate::profile::PREFIX,
+                ]
+                .iter()
+                .any(|p| d.starts_with(p))
             })
         });
         let schema = schema.as_deref();

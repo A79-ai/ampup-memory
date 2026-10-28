@@ -291,6 +291,10 @@ pub enum OrgCmd {
         /// edits, merge situations that are the same task (default false, or the server's MEMSTORE_ADVICE_CURATION)
         #[arg(long)]
         advice_curation: Option<bool>,
+        /// Fold each person's own notes into one deduplicated, capped profile that start_session hands them with
+        /// their newest few notes, instead of their newest 20 alone (default: the server's MEMSTORE_PROFILE, off)
+        #[arg(long)]
+        profile: Option<bool>,
         /// Other scopes of the org its readers also search, comma-separated (team:<org>/<team>; "" unsets them;
         /// the operator only)
         #[arg(long)]
@@ -1075,6 +1079,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             classic_ranking,
             freshness,
             advice_curation,
+            profile,
             reads,
             purge,
         }) => {
@@ -1094,6 +1099,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 classic_ranking: *classic_ranking,
                 freshness: *freshness,
                 advice_curation: *advice_curation,
+                profile: *profile,
                 reads: reads.as_deref().map(|r| {
                     r.split(',')
                         .map(str::trim)

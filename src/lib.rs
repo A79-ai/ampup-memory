@@ -56,6 +56,7 @@ pub mod keep;
 pub mod mail;
 pub mod people;
 pub mod phases;
+pub mod profile;
 pub mod provision;
 pub mod qa_log;
 pub mod report;

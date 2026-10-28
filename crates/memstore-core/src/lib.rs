@@ -37,6 +37,18 @@ pub const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 /// The source family of one person's own learned advice, `advice:mine:<user id>`: forgetting the person deletes
 /// it, as it does what they wrote ([`REMEMBER_SOURCE`]).
 pub const PERSONAL_ADVICE_SOURCE: &str = "advice:mine:";
+/// What follows a person in their profile's source (`mcp:remember_memory:<them>:memstore:profile`, the server's
+/// fold of their notes, `memstore::profile`): no note may take it. A profile version names the notes it cites by
+/// id, so a purge of a note takes every version naming it ([`is_profile_source`]).
+pub const PROFILE_SOURCE_TAIL: &str = "memstore:profile";
+
+/// Whether `source` is a person's profile's ([`PROFILE_SOURCE_TAIL`]).
+pub fn is_profile_source(source: &str) -> bool {
+    source
+        .strip_prefix(REMEMBER_SOURCE)
+        .and_then(|s| s.strip_suffix(PROFILE_SOURCE_TAIL))
+        .is_some_and(|who| who.len() > 2 && who.starts_with(':') && who.ends_with(':'))
+}
 /// The documents a dream records its duplicate links under, `dream/same/<kept fact>/<duplicate fact>`: one
 /// episode each (a `dream:` source), readable by the audience the dream ran for. A reader who may read one is
 /// served one of the two facts where search would show both ([`Vis::duplicates`]).
