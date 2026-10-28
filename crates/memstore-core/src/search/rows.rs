@@ -54,6 +54,17 @@ impl<T> RowCache<T> {
         columns: &[&str],
         decode: impl Fn(&RecordBatch) -> Result<Vec<T>>,
     ) -> Result<Vec<Arc<T>>> {
+        Ok(self.get_counted(ds, ids, columns, decode).await?.0)
+    }
+
+    /// [`RowCache::get`], with how many distinct rows were not in memory and so taken from `ds`.
+    pub async fn get_counted(
+        &self,
+        ds: &Dataset,
+        ids: &[u64],
+        columns: &[&str],
+        decode: impl Fn(&RecordBatch) -> Result<Vec<T>>,
+    ) -> Result<(Vec<Arc<T>>, usize)> {
         // The version's commit time too: a dataset deleted and written again at the same path starts its
         // versions over, and none of its rows may be read for the old one's.
         let key = (
@@ -81,6 +92,7 @@ impl<T> RowCache<T> {
                 }
             }
         }
+        let taken = missing.len();
         if !missing.is_empty() {
             let batch = ds
                 .take_rows(
@@ -113,7 +125,7 @@ impl<T> RowCache<T> {
             }
             have.extend(rows);
         }
-        Ok(ids.iter().map(|id| have[id].clone()).collect())
+        Ok((ids.iter().map(|id| have[id].clone()).collect(), taken))
     }
 
     /// Forget every row (an index is deleted: memory that was forgotten must not stay here), and keep out the

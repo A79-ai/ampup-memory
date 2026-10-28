@@ -2154,9 +2154,19 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 
 /// The rows `ids` of index part `ds`, by id: from the row cache, the missing ones in one read.
 async fn fact_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
+    Ok(fact_rows_counted(ds, ids).await?.0)
+}
+
+/// [`fact_rows`], with how many rows it took from the part's files (the rest came from the row cache).
+async fn fact_rows_counted(
+    ds: &Dataset,
+    ids: Vec<u64>,
+) -> Result<(HashMap<u64, Arc<FactRow>>, usize)> {
     let columns: Vec<&str> = FACT_COLUMNS.iter().copied().chain(["vec"]).collect();
-    let rows = FACT_ROWS.get(ds, &ids, &columns, decode_rows).await?;
-    Ok(ids.into_iter().zip(rows).collect())
+    let (rows, taken) = FACT_ROWS
+        .get_counted(ds, &ids, &columns, decode_rows)
+        .await?;
+    Ok((ids.into_iter().zip(rows).collect(), taken))
 }
 
 /// Whether a scan with `filter` reads few rows, which its scalar indexes find: an entity's, a key's, or
@@ -2983,7 +2993,19 @@ async fn ranked(
             .filter(|l| l.0 == part)
             .flat_map(|l| l.2.iter().map(|(id, _)| *id))
             .collect();
-        fact_rows(ds, ids)
+        let log = &slow.lists;
+        async move {
+            let t = std::time::Instant::now();
+            let asked = ids.len();
+            let (rows, taken) = fact_rows_counted(ds, ids).await?;
+            if let Ok(mut l) = log.lock() {
+                l.push(format!(
+                    "part {part} rows {} ms {taken} of {asked} taken from storage",
+                    t.elapsed().as_millis()
+                ));
+            }
+            anyhow::Ok(rows)
+        }
     }))
     .await?;
     slow.mark("rows");
