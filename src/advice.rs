@@ -865,6 +865,18 @@ pub async fn trail(
             v["served_in"].as_array_mut().expect("a list").push(e);
         }
     }
+    // Each note's text, as `who` may read it, and what it was last written from: an admin reads what is served.
+    for (k, v) in notes.iter_mut() {
+        if !m.notes.contains_key(k) {
+            continue;
+        }
+        if let Some((_, _, body)) = session.document(store, who, &space.note(k), None).await? {
+            v["note"] = json!(String::from_utf8_lossy(&body));
+            if let Some(w) = m.written.get(k) {
+                v["written"] = json!({"runs": w.runs, "wrong": w.wrong});
+            }
+        }
+    }
     for v in notes.values_mut() {
         for k in ["learned_from", "served_in", "validated_in"] {
             if let Some(a) = v[k].as_array_mut() {
