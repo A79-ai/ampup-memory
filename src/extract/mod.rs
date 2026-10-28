@@ -51,7 +51,7 @@
 //! - `MEMSTORE_MODEL_CACHE`: where replies are kept by the request that asked for them, so a request asked again
 //!   (a store rebuilt from the same inputs) costs nothing ([`cache`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use std::sync::Arc;
@@ -164,15 +164,17 @@ pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
     });
 
 /// Facts extraction dropped because the schema (or the read's other checks) refused them, by org (an org the
-/// directory holds; `-` otherwise). Served on `/metrics` as `memstore_extraction_refused_facts_total`.
+/// directory holds; `-` otherwise) and reason (the drop's code, as the log line names it: `schema`, `no_quote`,
+/// `unknown_subject`, `ambiguous_subject`, `id_subject`, ...). Served on `/metrics` as
+/// `memstore_extraction_refused_facts_total`.
 pub static REFUSED_FACTS: std::sync::LazyLock<prometheus::IntCounterVec> = std::sync::LazyLock::new(
     || {
         prometheus::IntCounterVec::new(
             prometheus::Opts::new(
                 "memstore_extraction_refused_facts_total",
-                "Facts extraction found and dropped, refused by the schema or the read's checks, by org",
+                "Facts extraction found and dropped, refused by the schema or the read's checks, by org and reason",
             ),
-            &["org"],
+            &["org", "reason"],
         )
         .unwrap()
     },
@@ -1144,9 +1146,12 @@ impl Extractor {
     }
 }
 
-/// An episode's grounded facts the schema accepts, how many it refused, and why the first was refused (a reason
-/// code and the predicate: never the text's words).
-type Found = (Vec<Fact>, usize, Option<String>);
+/// An episode's grounded facts the schema accepts, why each one it refused was (a drop's code), and why the first
+/// was refused (a reason code and the predicate: never the text's words).
+type Found = (Vec<Fact>, Vec<String>, Option<String>);
+
+/// An episode read, the facts it gave and why each one it refused was: what reconcile takes.
+type Reading = (Episode, Vec<Fact>, Vec<String>);
 
 /// What reading one episode came to.
 #[derive(Default)]
@@ -1155,8 +1160,8 @@ struct Read {
     closures: Vec<Closure>,
     /// The known facts the closures end, in the same order.
     ended: Vec<Fact>,
-    /// Dropped: refused by the schema, or already known.
-    refused: usize,
+    /// Dropped because the schema refused them: why each was (a drop's code).
+    refused: Vec<String>,
     repeats: usize,
 }
 
@@ -1197,9 +1202,14 @@ impl Extractor {
                 );
             }
             let why = found.dropped.first().map(goals::drop_note);
-            return Ok((found.facts, found.dropped.len(), why));
+            let codes = found
+                .dropped
+                .iter()
+                .map(|d| d["code"].as_str().unwrap_or("?").to_string())
+                .collect();
+            return Ok((found.facts, codes, why));
         }
-        let (mut refused, mut why) = (0, None);
+        let (mut refused, mut why) = (vec![], None);
         let facts = self
             .facts(ep)
             .await?
@@ -1218,7 +1228,7 @@ impl Extractor {
                 let note = refusal_note(code, &f.predicate, &f.entity, &f.value);
                 eprintln!("extract {}: dropped a fact: {note}", ep.episode_id);
                 why.get_or_insert(note);
-                refused += 1;
+                refused.push(code.to_string());
                 false
             })
             .collect();
@@ -1232,7 +1242,7 @@ impl Extractor {
         scope: &Scope,
         ep: &Episode,
         facts: Vec<Fact>,
-        refused: usize,
+        refused: Vec<String>,
         engine: &std::collections::HashSet<String>,
     ) -> Result<Read> {
         let mut out = Read {
@@ -1526,6 +1536,8 @@ pub struct Run {
     pub unavailable: usize,
     /// Facts dropped because the scope's schema refuses them.
     pub refused: usize,
+    /// Those, by why each was dropped (a drop's code: `schema`, `no_quote`, `unknown_subject`, ...).
+    pub refused_by: BTreeMap<String, usize>,
     /// Facts dropped because they were already known.
     pub repeats: usize,
     /// Known facts ended by a new one that supersedes them.
@@ -1540,8 +1552,19 @@ impl Run {
         self.failed += o.failed;
         self.unavailable += o.unavailable;
         self.refused += o.refused;
+        for (code, n) in &o.refused_by {
+            *self.refused_by.entry(code.clone()).or_default() += n;
+        }
         self.repeats += o.repeats;
         self.closed += o.closed;
+    }
+
+    /// Count facts dropped, one per code: why each was.
+    pub(crate) fn refuse<'a>(&mut self, codes: impl IntoIterator<Item = &'a str>) {
+        for code in codes {
+            self.refused += 1;
+            *self.refused_by.entry(code.to_string()).or_default() += 1;
+        }
     }
 }
 
@@ -1827,8 +1850,7 @@ async fn run_with(
         let schema = schema.as_deref();
         // In a strictly typed scope, one offer per episode type, and what they add to the schema (their
         // catalogs), which the commit lays over the schema as the reads did.
-        let mut offers: std::collections::BTreeMap<&'static str, Arc<goals::Offer>> =
-            Default::default();
+        let mut offers: BTreeMap<&'static str, Arc<goals::Offer>> = Default::default();
         let mut adds: Option<crate::query::schema::Schema> = None;
         if let Some(base) = strict {
             for kind in todo.iter().filter_map(crate::episode_types::of) {
@@ -1870,7 +1892,7 @@ async fn run_with(
                 let r = log.run(ex.found(schema, offer, listing, &ep)).await;
                 log.verdict(match &r {
                     Ok((facts, refused, why)) => {
-                        json!({"facts_kept": facts.len(), "facts_refused": refused, "why_refused": why})
+                        json!({"facts_kept": facts.len(), "facts_refused": refused.len(), "why_refused": why})
                     }
                     Err(e) => json!({"error": format!("{e:#}").chars().take(300).collect::<String>()}),
                 })
@@ -1887,19 +1909,18 @@ async fn run_with(
             tokens: None,
         };
         let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
-        let mut ok: Vec<(Episode, Vec<Fact>, usize)> =
-            own.into_iter().map(|e| (e, vec![], 0)).collect();
+        let mut ok: Vec<Reading> = own.into_iter().map(|e| (e, vec![], vec![])).collect();
         for (ep, r) in found {
             match r {
                 // Every fact it found refused: not read, but a failed try, so it is read again and then given
                 // up on ([`crate::EXTRACT_TRIES`]), said loudly rather than recorded as an episode with nothing.
-                Ok((facts, refused, why)) if facts.is_empty() && refused > 0 => {
-                    let why = why.unwrap_or_default();
+                Ok((facts, codes, why)) if facts.is_empty() && !codes.is_empty() => {
+                    let (refused, why) = (codes.len(), why.unwrap_or_default());
                     eprintln!(
                         "ERROR extract {scope}: every fact of episode {} was refused ({refused}; the first: {why})",
                         ep.episode_id
                     );
-                    done.refused += refused;
+                    done.refuse(codes.iter().map(String::as_str));
                     if dry.is_none() {
                         record_refused(scope, &ep.episode_id, refused, why.clone());
                         REFUSALS
@@ -1916,11 +1937,11 @@ async fn run_with(
                     }
                     failed.push(try_failed(ep.episode_id));
                 }
-                Ok((facts, refused, why)) => {
+                Ok((facts, codes, why)) => {
                     if let (Some(why), None) = (why, &dry) {
-                        record_refused(scope, &ep.episode_id, refused, why);
+                        record_refused(scope, &ep.episode_id, codes.len(), why);
                     }
-                    ok.push((ep, facts, refused))
+                    ok.push((ep, facts, codes))
                 }
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
                     eprintln!("extract {}: {e:#}", ep.episode_id);
@@ -1941,7 +1962,7 @@ async fn run_with(
             (a.occurred_at, &a.episode_id).cmp(&(b.occurred_at, &b.episode_id))
         });
         let mut wave_of: std::collections::HashMap<(String, String), usize> = Default::default();
-        let mut waves: Vec<Vec<(Episode, Vec<Fact>, usize)>> = vec![];
+        let mut waves: Vec<Vec<Reading>> = vec![];
         for (ep, facts, refused) in ok {
             let keys: Vec<(String, String)> = facts
                 .iter()
@@ -1989,7 +2010,7 @@ async fn run_with(
             for (ep, r) in results {
                 match r {
                     Ok(r) => {
-                        done.refused += r.refused;
+                        done.refuse(r.refused.iter().map(String::as_str));
                         done.repeats += r.repeats;
                         done.closed += r.closures.len();
                         if let Some(report) = dry.as_deref_mut() {
@@ -2003,7 +2024,7 @@ async fn run_with(
                                 "adds": r.facts.iter().map(fact).collect::<Vec<_>>(),
                                 "ends": r.ended.iter().map(fact).collect::<Vec<_>>(),
                                 "repeats": r.repeats,
-                                "refused": r.refused,
+                                "refused": r.refused.len(),
                             }));
                         }
                         read.push(Extraction {

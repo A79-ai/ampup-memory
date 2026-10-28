@@ -839,25 +839,53 @@ fn person_ref(pd: &schema::PredicateDef, value: &str, known: &[String]) -> Optio
 }
 
 /// A subject the read discovers, named as the engine stores it: `<type>:<name>` with the name in lower case
-/// and its words joined by `_`, so every document that names one request type names the same entity. The type
-/// is the one the model wrote, else the only discoverable type with this predicate.
-fn discovered(offer: &Offer, types: &[String], subject: &str, predicate: &str) -> Option<String> {
+/// and its words joined by `_`, so every document that names one request type names the same entity. Its type is
+/// the one the model wrote, else the only one of `types` that declares the predicate, else the schema's
+/// `default_type`, as the store types an id that names no type it declares ([`schema::Schema::entity_type`]):
+/// a name several types declare the predicate for, or none does (`user` where `subject` and `topic` both
+/// declare `event`), and a type the schema doesn't declare, its name kept (`person:rachel` is `subject:rachel`),
+/// so every later fact naming it, with that type or none, lands on the same entity.
+///
+/// Statement extraction never takes the default type. Every subject type there takes every kind, so a fact's kind
+/// says nothing about what its subject is, and people are named by their `rep:` or `contact:` id: a bare name
+/// there is mostly a person the model wrote by name (`JordanHale`), which a default such as `engineering`'s
+/// `feature` would file as a thing.
+///
+/// Refused, with why as a drop's code: a name shaped like a record's id (`id_subject`); a type the schema
+/// declares but the episode may not name by what it is, an item's (`unknown_subject`); and with no default type
+/// (`sales`, or statements), a name several types fit (`ambiguous_subject`), one none fits (`unknown_subject`)
+/// and a type the schema doesn't declare (`unknown_type`).
+fn discovered(
+    offer: &Offer,
+    types: &[String],
+    subject: &str,
+    predicate: &str,
+) -> Result<String, &'static str> {
+    let default = offer
+        .offered
+        .default_type
+        .as_ref()
+        .filter(|d| !offer.statements && types.contains(d));
     let (ty, name) = match subject.split_once(':') {
         Some((t, rest)) if types.iter().any(|d| d == t) => (t.to_string(), rest),
-        Some(_) => return None,
+        Some((t, _)) if offer.offered.types.contains_key(t) => return Err("unknown_subject"),
+        Some((_, rest)) => (default.ok_or("unknown_type")?.clone(), rest),
         None => {
-            let mut fits = types.iter().filter(|t| {
-                offer
-                    .offered
-                    .types
-                    .get(t.as_str())
-                    .is_some_and(|d| d.predicates.contains_key(predicate))
-            });
-            let t = fits.next()?;
-            if fits.next().is_some() {
-                return None;
+            let fits: Vec<&String> = types
+                .iter()
+                .filter(|t| {
+                    offer
+                        .offered
+                        .types
+                        .get(t.as_str())
+                        .is_some_and(|d| d.predicates.contains_key(predicate))
+                })
+                .collect();
+            match fits[..] {
+                [t] => (t.clone(), subject),
+                [] => (default.ok_or("unknown_subject")?.clone(), subject),
+                _ => (default.ok_or("ambiguous_subject")?.clone(), subject),
             }
-            (t.clone(), subject)
         }
     };
     let words: Vec<String> = name
@@ -879,7 +907,13 @@ fn discovered(offer: &Offer, types: &[String], subject: &str, predicate: &str) -
     let id_shaped = words.first().is_some_and(|w| w == "hs")
         || words.iter().all(|w| w.chars().all(|c| c.is_ascii_digit()))
         || longest_run >= 9;
-    (!name.is_empty() && name.len() <= 80 && !id_shaped).then(|| format!("{ty}:{name}"))
+    if name.is_empty() || name.len() > 80 {
+        Err("unknown_subject")
+    } else if id_shaped {
+        Err("id_subject")
+    } else {
+        Ok(format!("{ty}:{name}"))
+    }
 }
 
 /// People an episode may be about: its connector names them, but they say nothing about what else it is about.
@@ -1011,7 +1045,7 @@ impl Listing {
             .filter(|(id, _)| {
                 !id.split_once(':')
                     .is_some_and(|(t, _)| PERSON_TYPES.contains(&t))
-                    && discovered(offer, &named, id, "").as_ref() == Some(*id)
+                    && discovered(offer, &named, id, "").as_ref() == Ok(*id)
             })
             .filter_map(|(id, facts)| {
                 let (share, said) = name_said_by(id.split_once(':')?.1, &stems)?;
@@ -1238,17 +1272,28 @@ fn settle(
         // Facts are about what the episode is about (its `about` ids and the people on it) or about items it
         // opens. An episode about nothing, or about people only, may also name subjects by what they are
         // ([`nameable`]). Never about another id the text alone names.
-        let found = (!is_item && !known.contains(&subject))
+        match (!is_item && !known.contains(&subject))
             .then(|| discovered(offer, &named, &subject, &predicate))
-            .flatten();
-        if let Some(id) = found {
-            subject = id;
-        } else if !is_item && !known.contains(&subject) {
-            dropped.push(drop(
-                "unknown_subject",
-                format!("{subject} is not an id this episode is about"),
-            ));
-            continue;
+        {
+            None => {}
+            Some(Ok(id)) => subject = id,
+            Some(Err(code)) => {
+                let why = match code {
+                    "id_subject" => "and its name is a record's id, not what the text calls it",
+                    "ambiguous_subject" => {
+                        "and it has no type: several types declare the predicate, and no default type applies"
+                    }
+                    "unknown_type" => {
+                        "and its type is not one the schema declares, and no default type applies"
+                    }
+                    _ => "nor one the text may name by what it is",
+                };
+                dropped.push(drop(
+                    code,
+                    format!("{subject} is not an id this episode is about, {why}"),
+                ));
+                continue;
+            }
         }
         if let Some(v) = offer
             .checked
@@ -1605,7 +1650,12 @@ pub(super) async fn run(
                         if let Some(rep) = report.as_deref_mut() {
                             rep.push(described(&ep, &o, &found));
                         }
-                        done.refused += found.dropped.len();
+                        done.refuse(
+                            found
+                                .dropped
+                                .iter()
+                                .map(|d| d["code"].as_str().unwrap_or("?")),
+                        );
                         for d in &found.dropped {
                             eprintln!(
                                 "extract {} with {as_said}: dropped a fact: {}",

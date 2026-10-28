@@ -963,13 +963,16 @@ pub async fn serve_with(
                                     );
                                 }
                                 if r.refused > 0 {
-                                    // Labelled by an org the directory holds, else `-`.
+                                    // Labelled by an org the directory holds, else `-`, and by why (a drop's code,
+                                    // one of a set the engine names).
                                     let org = scope.org_name().filter(|o| {
                                         dir.as_ref().is_some_and(|d| d.orgs.contains_key(*o))
                                     });
-                                    crate::extract::REFUSED_FACTS
-                                        .with_label_values(&[org.unwrap_or("-")])
-                                        .inc_by(r.refused as u64);
+                                    for (reason, n) in &r.refused_by {
+                                        crate::extract::REFUSED_FACTS
+                                            .with_label_values(&[org.unwrap_or("-"), reason])
+                                            .inc_by(*n as u64);
+                                    }
                                 }
                                 read += r.episodes;
                                 down += r.unavailable;
