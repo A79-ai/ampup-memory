@@ -1168,7 +1168,10 @@ pub async fn serve_with(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(600u64);
-    if every > 0 {
+    // Expiring snapshots and compacting are background writes, which a `serve` server leaves to its cell's worker:
+    // both doing the rounds doubled the catalog reads, and the catalog throttles a burst (BigLake's per-minute
+    // read quota, spent when a deploy restarts every pod at once).
+    if every > 0 && state.role != Role::Serve {
         let keep = std::env::var("MEMSTORE_MAINTAIN_KEEP")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1176,7 +1179,19 @@ pub async fn serve_with(
             .max(1);
         let st = state.clone();
         tokio::spawn(async move {
-            let mut wait = Duration::from_secs(every.min(60));
+            // The first round once the warm-up is done (it reads the same tables), and then after a random part
+            // of a round's interval, at most five minutes: servers restarted together don't all read every table
+            // in the same minute.
+            while !st.ready.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            let spread = every.min(300);
+            let mut wait =
+                Duration::from_secs((uuid::Uuid::new_v4().as_u128() % (spread as u128 + 1)) as u64);
+            eprintln!(
+                "table maintenance: first round in {}s, then every {every}s",
+                wait.as_secs()
+            );
             let mut walk = ScopeWalk::default();
             loop {
                 tokio::time::sleep(wait).await;
