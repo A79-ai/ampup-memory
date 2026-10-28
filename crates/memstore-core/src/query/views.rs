@@ -26,6 +26,8 @@ pub(super) enum What {
     Values(String, String),
     /// Each entity with another name (an alias): all its names.
     Names,
+    /// A named metric's answer, for the call (JSON) that asked for it.
+    Metric(String),
 }
 
 /// An entity's current value of an attribute, as filters and grouping read it.
@@ -57,6 +59,7 @@ pub(super) enum View {
     Universe(Arc<BTreeSet<String>>),
     Values(Arc<HashMap<String, Vec<Cur>>>),
     Names(Arc<std::collections::BTreeMap<String, Vec<String>>>),
+    Answer(Arc<serde_json::Value>),
 }
 
 impl View {
@@ -65,6 +68,18 @@ impl View {
             View::Universe(s) => s.len(),
             View::Values(m) => m.values().map(Vec::len).sum(),
             View::Names(m) => m.values().map(Vec::len).sum(),
+            // A group or a cited fact weighs about what a kept value does.
+            View::Answer(a) => a["groups"].as_array().map_or(1, |g| {
+                g.iter()
+                    .map(|g| {
+                        1 + g["members"].as_array().map_or(0, |m| {
+                            m.iter()
+                                .map(|m| m["facts"].as_array().map_or(1, Vec::len))
+                                .sum()
+                        })
+                    })
+                    .sum()
+            }),
         }
     }
 }

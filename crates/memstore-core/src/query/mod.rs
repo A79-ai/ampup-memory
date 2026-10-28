@@ -14,7 +14,8 @@
 //!
 //! `find`: `entities` (cards: each entity's values), `facts`, `count` (with `group_by` and
 //! `metrics`; `include: ["evidence"]` cites, per group, up to `limit` of the entities it counted with
-//! the facts that put each there), `changes` (what started or ended in a window, or ever), `passages` (snippets of
+//! the facts that put each there), `metrics` (the schema's named metrics with any of `tags`, each
+//! answered as a count and kept for the reader until what they see changes), `changes` (what started or ended in a window, or ever), `passages` (snippets of
 //! source text with ids; the same ids read the whole text) or `schema`. `where`
 //! clauses all hold; each is `{"attr", <op>: value}` (`eq ne in gt gte lt lte between exists
 //! missing contains older_than within`), `{"rel": attr, "to": query}` (follow a reference),
@@ -85,6 +86,8 @@ pub enum Find {
     /// `evidence`, ranked by `text`.
     Passages,
     Schema,
+    /// The schema's named metrics (those with any of `tags`, or all), each answered as a count.
+    Metrics,
 }
 
 /// What passages must be about: these entity ids, or the entities a sub-query selects.
@@ -172,6 +175,8 @@ pub struct Query {
     /// Attributes (or one-hop dotted paths such as `owner.name`) to group counts by.
     pub group_by: Vec<String>,
     pub metrics: Vec<Metric>,
+    /// For `find: metrics`: only the named metrics with one of these tags (none: all).
+    pub tags: Vec<String>,
     pub order: Option<Order>,
     pub evidence: bool,
     pub about: Option<About>,
@@ -219,7 +224,7 @@ impl Query {
         const KEYS: &[&str] = &[
             "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
             "metrics", "order", "include", "limit", "cursor", "about", "evidence", "recency",
-            "diverse",
+            "diverse", "tags",
         ];
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return bad(format!(
@@ -234,9 +239,10 @@ impl Query {
             "changes" => Find::Changes,
             "passages" => Find::Passages,
             "schema" => Find::Schema,
+            "metrics" => Find::Metrics,
             f => {
                 return bad(format!(
-                    "find must be entities, facts, count, changes, passages or schema, not {f:?}"
+                    "find must be entities, facts, count, changes, passages, schema or metrics, not {f:?}"
                 ));
             }
         };
@@ -479,6 +485,7 @@ impl Query {
             select: strings("select")?,
             group_by: parse_group_by(o.get("group_by"))?,
             metrics,
+            tags: strings("tags")?.unwrap_or_default(),
             order,
             evidence: !include.is_empty(),
             about,
@@ -717,6 +724,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, q: &Query) -
         Find::Facts => Box::pin(x.facts(q)).await?,
         Find::Count => Box::pin(x.count(q)).await?,
         Find::Changes => Box::pin(x.changes(q)).await?,
+        Find::Metrics => Box::pin(x.named_metrics(q)).await?,
     };
     if let Some(o) = out.as_object_mut() {
         if o.get("total").and_then(Value::as_u64) == Some(0) && o.get("note").is_none() {
@@ -2664,6 +2672,48 @@ impl Exec<'_> {
                 json!(out)
             })
             .collect())
+    }
+
+    /// The schema's named metrics with one of `q.tags` (all when none), each answered as a count under now
+    /// (with citations when `q.evidence`, `q.limit` members a group), and which metrics each tag holds.
+    /// Each answer is kept as a view: the reader's next call reads it until the memory they see changes.
+    async fn named_metrics(&self, q: &Query) -> Result<Value> {
+        let Some(schema) = self.schema.clone() else {
+            return bad("this memory has no schema, so no named metrics");
+        };
+        let mut metrics = vec![];
+        let mut by_tag: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, def) in &schema.metrics {
+            if !q.tags.is_empty() && !def.tags.iter().any(|t| q.tags.contains(t)) {
+                continue;
+            }
+            for t in &def.tags {
+                by_tag.entry(t).or_default().push(name);
+            }
+            let mut call = json!({"metric": name, "limit": q.limit});
+            if q.evidence {
+                call["include"] = json!(["evidence"]);
+            }
+            let mq = Query::parse(&expand_metric(&call, Some(&schema))?, self.now)?;
+            let key = self.view_key(What::Metric(call.to_string())).await?;
+            let view = views::get_or_build(key, self.session.vis_arc(), || async {
+                let mut answer = Box::pin(self.count(&mq)).await?;
+                answer["computed_at"] = json!(schema::format_instant(self.now));
+                Ok(View::Answer(Arc::new(answer)))
+            })
+            .await?;
+            let View::Answer(answer) = view else {
+                unreachable!("a metric key holds an answer")
+            };
+            metrics.push(json!({
+                "name": name,
+                "title": if def.title.is_empty() { name } else { &def.title },
+                "description": def.description,
+                "tags": def.tags,
+                "answer": *answer,
+            }));
+        }
+        Ok(json!({"find": "metrics", "total": metrics.len(), "tags": by_tag, "metrics": metrics}))
     }
 
     async fn changes(&self, q: &Query) -> Result<Value> {
