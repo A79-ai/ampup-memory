@@ -1195,6 +1195,38 @@ async fn cross_scope_reads(
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // The search above can pass on one scope's xdupsource alone: a request pins the scopes it also reads (a1)
+    // fresh, while its own scope's snapshot (acme's) may lag a second behind. Wait for both versions' episodes.
+    let dups: Vec<(String, &str)> = tags
+        .episodes
+        .iter()
+        .filter(|(_, _, tag)| tag == "xdupsource")
+        .map(|(id, home, _)| {
+            let v = if home == "org:acme" {
+                "version one"
+            } else {
+                "version two"
+            };
+            (id.clone(), v)
+        })
+        .collect();
+    assert_eq!(dups.len(), 2);
+    loop {
+        let mut seen = 0;
+        for (id, version) in &dups {
+            let (_, raw) =
+                mcp_call(s, "", a_reader, "get_episode", json!({"episode_id": id})).await;
+            seen += usize::from(tool_text(&raw).0.contains(version));
+        }
+        if seen == dups.len() {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "acme's and a1's xdupsource episodes never both showed"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     let entity_ids: Vec<String> = tags
         .memory

@@ -68,6 +68,9 @@ fn tools(lobby: &Lobby) -> Value {
             "description": "List the memstore orgs this user belongs to and how to name one in this client. \
                 No memory is open until the client names one.",
             "inputSchema": {"type": "object", "properties": {}},
+            // It only reads the caller's own orgs: a client runs it without asking (Codex asks otherwise, and
+            // refuses where it can't). request_join mails admins, so it carries no such hint.
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
         }]),
         Lobby::NoOrg => json!([{
             "name": "request_join",
