@@ -26,8 +26,9 @@ pub(super) enum What {
     Values(String, String),
     /// Each entity with another name (an alias): all its names.
     Names,
-    /// A named metric's answer, for the call (JSON) that asked for it.
-    Metric(String),
+    /// A named metric's answer, kept past new writes ([`Key::lasting`]): the scope's namespace, and the
+    /// call (JSON) that asked for it.
+    LastingMetric(String, String),
 }
 
 /// An entity's current value of an attribute, as filters and grouping read it.
@@ -111,6 +112,83 @@ impl Key {
             what,
         }
     }
+
+    /// The key of a metric's answer that new writes don't make stale: kept for the reader under the state's
+    /// [`Vis::removals`] (no two states share one unless one follows the other with nothing lost, so a
+    /// branch's or a pinned read's answers are their own), so anything memory loses (a retraction, a forget, a narrowed ACL, an episode
+    /// aged out) leaves it behind, while facts written since are left out until someone asks for it anew
+    /// ([`forget`]).
+    pub(super) fn lasting(
+        scope: String,
+        removals: u64,
+        facts_generation: u64,
+        tokens: &Arc<Vec<String>>,
+        call: String,
+    ) -> Key {
+        Key {
+            // No state's address: the facts generation ([`facts_generation`]).
+            vis: facts_generation as usize,
+            files: removals,
+            tokens: tokens.clone(),
+            what: What::LastingMetric(scope, call),
+        }
+    }
+
+    fn is_lasting(&self) -> bool {
+        matches!(self.what, What::LastingMetric(..))
+    }
+
+    /// Whether `self` is a lasting answer `newer` leaves behind: the same scope, under another state's
+    /// `removals` or another facts generation.
+    fn superseded_by(&self, newer: &Key) -> bool {
+        match (&self.what, &newer.what) {
+            (What::LastingMetric(a, _), What::LastingMetric(b, _)) => {
+                a == b && (self.files != newer.files || self.vis != newer.vis)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `scope`'s facts generation: the same while its facts table only gains data files, a new one once a
+/// file it held is gone (facts rewritten without some: an erasure or a forget run anywhere, compaction).
+/// Lasting answers are kept under it as well as `Vis::removals`: an erasure deletes facts before the
+/// episodes that would show it to a `Vis`, and may stop between the two.
+pub(super) fn facts_generation(scope: &str, files: Vec<String>) -> u64 {
+    type Seen = Mutex<HashMap<String, (BTreeSet<String>, u64)>>;
+    static SEEN: LazyLock<Seen> = LazyLock::new(Default::default);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let files: BTreeSet<String> = files.into_iter().collect();
+    let mut seen = SEEN.lock().unwrap();
+    let generation = match seen.get(scope) {
+        Some((had, g)) if had.is_subset(&files) => *g,
+        _ => NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    };
+    seen.insert(scope.to_string(), (files, generation));
+    generation
+}
+
+/// Drop `scope`'s lasting answers kept under any `removals` but this one: memory lost something they may
+/// hold.
+pub(super) fn drop_lasting(scope: &str, removals: u64) {
+    let mut c = CACHE.lock().unwrap();
+    let c = &mut *c;
+    c.entries.retain(|k, e| {
+        let stale =
+            matches!(&k.what, What::LastingMetric(s, _) if s == scope) && k.files != removals;
+        if stale {
+            c.size -= e.size;
+        }
+        !stale
+    });
+}
+
+/// Drop the view `key` names, so the next read builds it anew.
+pub(super) fn forget(key: &Key) {
+    let mut c = CACHE.lock().unwrap();
+    if let Some(e) = c.entries.remove(key) {
+        c.size -= e.size;
+    }
 }
 
 struct Entry {
@@ -168,9 +246,13 @@ where
         e.size = view.size().max(1);
         c.size += e.size;
     }
-    // Views of states no reader holds any more can't be asked for again.
-    c.entries.retain(|_, e| {
-        let live = e.vis.strong_count() > 0;
+    // Views of states no reader holds any more can't be asked for again. A lasting one outlives its state
+    // until its scope's memory loses something: it may hold what was lost, so it goes then.
+    c.entries.retain(|k, e| {
+        let live = match k.is_lasting() {
+            true => !k.superseded_by(&key),
+            false => e.vis.strong_count() > 0,
+        };
         if !live {
             c.size -= e.size;
         }

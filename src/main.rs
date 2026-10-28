@@ -262,7 +262,7 @@ enum Cmd {
         /// JSON lines, and commit nothing
         #[arg(long)]
         dry_run: bool,
-        /// Most model calls this pass (else MEMSTORE_DREAM_CALLS, default 100)
+        /// Most model calls this pass (else MEMSTORE_DREAM_CALLS, default 20)
         #[arg(long)]
         calls: Option<usize>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
@@ -346,7 +346,7 @@ enum Cmd {
         local: Option<PathBuf>,
     },
     /// Take back facts, for every reader: one by id, or every commit an extractor made so far (an actor prefix
-    /// from the ledger, such as extract:<model>@g1/schema:<name>@v2, or a dreamer's, dream:<model>@s2). A withdrawn
+    /// from the ledger, such as extract:<model>@g1/schema:<name>@v2, or a dreamer's, dream:<model>@s1). A withdrawn
     /// extractor's episodes are read again by the next extraction, summaries citing its facts are redone by the next
     /// aggregation, and a withdrawn dreamer's endings, links and aliases are gone
     RetractFacts {
@@ -1467,9 +1467,9 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
         println!("{d}");
     }
     eprintln!(
-        "{}{}: {} new facts; audiences {}; weighed {} parts of things and {} name clusters in {} calls ({} failed, {} \
-         left for the next pass); {} ended, {} linked as duplicates, {} aliases, {} refused, {} released; {} parts \
-         and names recorded as weighed; {}",
+        "{}{}: {} new facts; audiences {}; weighed {} things and {} name clusters in {} calls ({} failed, {} left \
+         for the next pass); {} ended, {} linked as duplicates, {} aliases, {} refused, {} released; {} episodes \
+         recorded; {}",
         r.dreamer,
         if dry_run {
             " (dry run, nothing committed)"

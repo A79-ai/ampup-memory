@@ -29,6 +29,12 @@ pub mod schema;
 pub mod sql;
 mod views;
 
+/// Memory in `scope` (its namespace, on main) lost something: drop the metric answers kept past new
+/// writes from before ([`views::Key::lasting`]).
+pub(crate) fn drop_lasting(scope: &str, removals: u64) {
+    views::drop_lasting(scope, removals);
+}
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -180,6 +186,8 @@ pub struct Query {
     pub tags: Vec<String>,
     /// For `find: metrics`: only these named metrics (none: all).
     pub names: Vec<String>,
+    /// For `find: metrics`: answer each anew rather than from the answer kept for this reader.
+    pub refresh: bool,
     /// `where` as given: for `find: metrics`, the filters each metric is answered under.
     pub filters: Vec<Value>,
     pub order: Option<Order>,
@@ -229,7 +237,7 @@ impl Query {
         const KEYS: &[&str] = &[
             "find", "type", "id", "match", "where", "time", "text", "select", "group_by",
             "metrics", "order", "include", "limit", "cursor", "about", "evidence", "recency",
-            "diverse", "tags", "names",
+            "diverse", "tags", "names", "refresh",
         ];
         if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return bad(format!(
@@ -492,6 +500,11 @@ impl Query {
             metrics,
             tags: strings("tags")?.unwrap_or_default(),
             names: strings("names")?.unwrap_or_default(),
+            refresh: match o.get("refresh") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return bad("refresh is true or false"),
+            },
             filters: match o.get("where") {
                 Some(Value::Array(a)) => a.clone(),
                 Some(c @ Value::Object(_)) => vec![c.clone()],
@@ -2702,13 +2715,19 @@ impl Exec<'_> {
 
     /// The schema's named metrics with one of `q.tags` (all when none), each answered as a count under now
     /// (with citations when `q.evidence`, `q.limit` members a group), and which metrics each tag holds.
-    /// Each answer is kept as a view: the reader's next call reads it until the memory they see changes.
+    /// Each answer is kept for the reader past new writes, until `q.refresh` asks for it anew or memory
+    /// loses something it may have read (`Vis::removals`): a page of metrics reads in a moment while the
+    /// facts keep coming.
     async fn named_metrics(&self, q: &Query) -> Result<Value> {
         let Some(schema) = self.schema.clone() else {
             return bad("this memory has no schema, so no named metrics");
         };
         let mut metrics = vec![];
         let mut by_tag: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let facts_generation = views::facts_generation(
+            &self.session.scope().namespace(),
+            crate::search::fact_file_names(self.store, self.session.scope()).await?,
+        );
         for (name, def) in &schema.metrics {
             if !q.tags.is_empty() && !def.tags.iter().any(|t| q.tags.contains(t)) {
                 continue;
@@ -2727,12 +2746,17 @@ impl Exec<'_> {
                 call["where"] = json!(q.filters);
             }
             // The definition too: an edited metric is answered anew, though the facts it reads didn't change.
-            let key = self
-                .view_key(What::Metric(format!(
-                    "{call} {}",
-                    serde_json::to_string(def)?
-                )))
-                .await?;
+            let keyed = format!("{call} {}", serde_json::to_string(def)?);
+            let key = views::Key::lasting(
+                self.session.scope().namespace(),
+                self.session.vis().removals,
+                facts_generation,
+                self.who.tokens(),
+                keyed,
+            );
+            if q.refresh {
+                views::forget(&key);
+            }
             let view = views::get_or_build(key, self.session.vis_arc(), || async {
                 let mut answer = match &def.sql {
                     Some(sql) => Box::pin(self.sql_metric(sql, &def.types, &q.filters, q)).await?,
@@ -2792,7 +2816,11 @@ impl Exec<'_> {
             wanted(f)
                 && ty_of(f).is_none_or(|t| kept.get(&t).is_none_or(|set| set.contains(&f.entity)))
         };
-        let mut history = self.visible(&filter, Time::All).await?;
+        // Every visible version only for a metric that reads them: most read `current` alone.
+        let mut history = match sql::reads_facts(sql) {
+            true => self.visible(&filter, Time::All).await?,
+            false => vec![],
+        };
         history.retain(wanted);
         let mut now = self.visible(&filter, Time::Now).await?;
         now.retain(wanted);

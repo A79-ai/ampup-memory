@@ -53,15 +53,6 @@ pub fn is_profile_source(source: &str) -> bool {
 /// episode each (a `dream:` source), readable by the audience the dream ran for. A reader who may read one is
 /// served one of the two facts where search would show both ([`Vis::duplicates`]).
 pub const DREAM_SAME: &str = "dream/same/";
-/// The tag on every fact a dream writes.
-pub const DREAM_TAG: &str = "dream";
-
-/// A name a dream gave a thing (`_name`, `_alias`): it finds the thing by that name (`match`, a passage search's
-/// name variants) and says nothing of it, so search never serves it as a hit or a group's member.
-pub fn dream_name(f: &Fact) -> bool {
-    (f.predicate == query::schema::NAME || f.predicate == query::schema::ALIAS)
-        && f.tags.iter().any(|t| t == DREAM_TAG)
-}
 
 use people::directory;
 use query::schema;
@@ -757,6 +748,17 @@ pub struct Vis {
     /// Who made each committed commit (the ledger's actor): `extract:<model>` for the engine's extraction,
     /// the caller for an agent's or a script's write, an import's name.
     pub actors: HashMap<String, String>,
+    /// Changes whenever this branch's memory loses something a reader could have read (an episode or fact
+    /// retracted, forgotten or aged out, an ACL narrowed, a commit withdrawn, the retention or schema
+    /// changed), and only then: new writes keep it. What is kept past new writes (a metric's answer) is
+    /// kept under it, so it never outlives what it read.
+    pub removals: u64,
+}
+
+/// The next fresh [`Vis::removals`]: a state with no earlier one to compare with gets one never used before.
+fn fresh_removals() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -803,6 +805,24 @@ impl Documents {
 }
 
 impl Vis {
+    /// Whether this state lost anything a reader could read in `prev`, the state it follows: an episode,
+    /// a fact or a commit `prev` held and this one doesn't, an episode's ACL changed (narrowed, or
+    /// forgotten), or another retention or schema. Only additions since: false.
+    fn lost_since(&self, prev: &Vis) -> bool {
+        self.retracted.iter().any(|e| !prev.retracted.contains(e))
+            || self
+                .retracted_facts
+                .iter()
+                .any(|f| !prev.retracted_facts.contains(f))
+            || prev.committed.iter().any(|c| !self.committed.contains(c))
+            || prev
+                .acls
+                .iter()
+                .any(|(e, acl)| self.acls.get(e) != Some(acl))
+            || self.retention != prev.retention
+            || self.schemas.len() != prev.schemas.len()
+    }
+
     /// Whether an episode is gone for everyone: retracted, erased, or forgotten by its author (re-ACLed to
     /// [`FORGOTTEN`]). What rests on it (a logged answer, a run, feedback) goes with it.
     pub fn is_gone(&self, episode: &str) -> bool {
@@ -4935,6 +4955,14 @@ impl Store {
         if let Some(v) = cached() {
             return Ok(v);
         }
+        // The state this one follows, to tell whether memory lost anything since (`Vis::removals`). A
+        // pinned read's state follows no other.
+        let prev = match pinned {
+            None => self.vis.lock().unwrap().get(&key).map(|(_, v)| v.clone()),
+            Some(_) => None,
+        };
+        let prev_removals = prev.as_ref().map(|p| p.removals);
+        let scope_ns = ns.clone();
         let branch = branch.to_string();
         let heads = pinned.map(|(_, h)| h.to_vec());
         let vis = tokio::task::spawn_blocking(move || {
@@ -5098,7 +5126,7 @@ impl Store {
                 })
                 .collect();
             actors.retain(|c, _| committed.contains(c));
-            Ok::<_, anyhow::Error>(Arc::new(Vis {
+            let mut vis = Vis {
                 committed,
                 index: auth::AclIndex::build(&acls),
                 acls,
@@ -5117,9 +5145,19 @@ impl Store {
                 fresh_until,
                 heads,
                 actors,
-            }))
+                removals: 0,
+            };
+            vis.removals = match &prev {
+                Some(p) if !vis.lost_since(p) => p.removals,
+                _ => fresh_removals(),
+            };
+            Ok::<_, anyhow::Error>(Arc::new(vis))
         })
         .await??;
+        // Main's memory lost something: what was kept past new writes from before goes.
+        if key.1 == MAIN && prev_removals != Some(vis.removals) {
+            query::drop_lasting(&scope_ns, vis.removals);
+        }
         let mut cached = self.vis.lock().unwrap();
         // Pages pin their first page's heads ([`Session::resume`]): keep a few such states per scope, not one
         // per cursor ever followed.

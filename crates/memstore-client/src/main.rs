@@ -73,6 +73,10 @@ enum Cmd {
         /// Filters, as the query language's where clauses (JSON): `[{"attr": "owner", "eq": "rep:ann"}]`
         #[arg(long = "where")]
         filters: Option<String>,
+        /// Answer it anew: without it, the answer kept since it was last computed (`computed_at`), however
+        /// many facts came since
+        #[arg(long)]
+        refresh: bool,
     },
 }
 
@@ -113,6 +117,7 @@ async fn main() -> Result<()> {
             evidence,
             limit,
             filters,
-        } => hook::metric(&name, evidence, limit, filters.as_deref()).await,
+            refresh,
+        } => hook::metric(&name, evidence, limit, filters.as_deref(), refresh).await,
     }
 }

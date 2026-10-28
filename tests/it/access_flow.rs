@@ -1696,47 +1696,15 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
     assert_eq!((r.ended, r.aliased), (2, 2), "{r:?}");
 
     // Each record is one team's, and rests only on facts that team may read.
-    let (weighed, records): (Vec<Episode>, Vec<Episode>) = env
+    let records: Vec<Episode> = env
         .store
         .current_episodes(&Scope::Org)
         .await
         .unwrap()
         .into_values()
         .filter(|e| e.source.starts_with(memstore::dream::SOURCE))
-        .partition(|e| {
-            e.document
-                .as_deref()
-                .is_some_and(|d| d.starts_with(memstore::dream::WEIGHED))
-        });
+        .collect();
     assert_eq!(records.len(), 4, "two endings and two names: {records:?}");
-    // What the pass weighed, one record per team: that team's alone, and hashes only, never a fact, a value or a
-    // name of the memory (they outlive what they hash, so they must say nothing of it).
-    assert_eq!(weighed.len(), 2, "{weighed:?}");
-    let bodies = env
-        .store
-        .episode_bodies(
-            &Scope::Org,
-            weighed.iter().map(|e| e.episode_id.clone()).collect(),
-        )
-        .await
-        .unwrap();
-    for rec in &weighed {
-        assert!(rec.acl == [eng] || rec.acl == [sales], "{:?}", rec.acl);
-        let body = String::from_utf8_lossy(&bodies[&rec.episode_id]).to_string();
-        for word in [
-            "gke",
-            "zzsales",
-            "bobsecret",
-            "billing",
-            "rep memory",
-            "deploy",
-        ] {
-            assert!(!body.contains(word), "{word} in {body}");
-        }
-        for f in private.iter().chain(&sales_old) {
-            assert!(!body.contains(&f.fact_id), "{body}");
-        }
-    }
     for rec in &records {
         let key = rec.document.as_deref().unwrap();
         assert!(
