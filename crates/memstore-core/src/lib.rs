@@ -1445,6 +1445,51 @@ impl Session {
             .collect())
     }
 
+    /// The episodes whose source starts with one of `prefixes` that the principal may read in this session, as
+    /// (episode id, source, occurred_at), in the table's order: no body is read. A version a newer one of its
+    /// source replaced (`replaces_source`) is left out, as everywhere it is hidden.
+    pub async fn sourced(
+        &self,
+        store: &Store,
+        who: &Principal,
+        prefixes: &[&str],
+    ) -> Result<Vec<(String, String, i64)>> {
+        let mut out = vec![];
+        let mut seen = HashSet::new();
+        for b in store
+            .rows(&self.scope.namespace(), EPISODES)
+            .await?
+            .rows
+            .iter()
+        {
+            let source = b
+                .column_by_name("source")
+                .expect("source")
+                .as_string::<i32>();
+            let rows: Vec<usize> = (0..source.len())
+                .filter(|&i| prefixes.iter().any(|p| source.value(i).starts_with(p)))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let (id, commit) = (strings(b, "episode_id"), strings(b, "commit_id"));
+            let at = timestamps(b, "occurred_at");
+            for i in rows {
+                if self.vis.committed.contains(&commit[i])
+                    && self.vis.can_see_episode(&id[i], who)
+                    && seen.insert(id[i].clone())
+                {
+                    out.push((
+                        id[i].clone(),
+                        source.value(i).to_string(),
+                        at[i].unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The version of document `key` that `who` sees in this session at `at` (microseconds since the
     /// epoch; `None` is now), as (episode id, occurred_at, body); see [`Store::document`].
     pub async fn document(

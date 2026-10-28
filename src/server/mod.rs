@@ -5616,8 +5616,9 @@ async fn handle(
                 ));
             }
             let conversation = args["conversation_so_far"].as_str();
-            return Ok(
-                match session_advice(
+            let also = advice_reads(&state, &store, &session).await;
+            let (served, leads) = tokio::join!(
+                session_advice(
                     &session,
                     &store,
                     (&who, &via),
@@ -5626,21 +5627,22 @@ async fn handle(
                     conversation,
                     (format, max_chars, procedures),
                     false,
-                    advice_reads(&state, &store, &session).await,
-                )
-                .await
-                {
-                    Ok(served) => reply(StatusCode::OK, served_json(&served)),
-                    Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error": e.to_string()}),
-                    ),
-                    Err(e) => sessions_reply(e),
-                },
+                    also.clone(),
+                ),
+                error_leads(&session, &store, &who, &question, &also),
             );
+            return Ok(match served {
+                Ok(served) => reply(StatusCode::OK, with_leads(served_json(&served), &leads)),
+                Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": e.to_string()}),
+                ),
+                Err(e) => sessions_reply(e),
+            });
         }
-        return Ok(
-            match advice(
+        let also = advice_reads(&state, &store, &session).await;
+        let (found, leads) = tokio::join!(
+            advice(
                 &session,
                 &store,
                 &who,
@@ -5648,24 +5650,27 @@ async fn handle(
                 (format, max_chars, procedures),
                 None,
                 notes,
-                &advice_reads(&state, &store, &session).await,
-            )
-            .await
-            {
-                Ok(found) => reply(StatusCode::OK, crate::advice::served(found)),
-                Err(e) => match e.downcast_ref::<ToolError>() {
-                    Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
-                    None => {
-                        eprintln!("advice failed: {e:#}");
-                        crate::report::failure("advice", &e);
-                        reply(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({"error": "advice failed"}),
-                        )
-                    }
-                },
-            },
+                &also,
+            ),
+            error_leads(&session, &store, &who, &question, &also),
         );
+        return Ok(match found {
+            Ok(found) => reply(
+                StatusCode::OK,
+                with_leads(crate::advice::served(found), &leads),
+            ),
+            Err(e) => match e.downcast_ref::<ToolError>() {
+                Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
+                None => {
+                    eprintln!("advice failed: {e:#}");
+                    crate::report::failure("advice", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "advice failed"}),
+                    )
+                }
+            },
+        });
     }
     if brief_route {
         let who = who.expect("public port");
@@ -9913,6 +9918,50 @@ async fn advice_reads(state: &State, store: &Store, session: &Session) -> Vec<Se
         .to_vec()
 }
 
+/// The similar past errors and their fixes `question` leads to (`crate::error_leads`), from what `who` may read in
+/// `session`'s scope and in `also`: only where the scope sets `error_leads` (its team's setting, else its org's) and
+/// the question carries an error. None otherwise, so a scope that doesn't set it is answered as before.
+async fn error_leads(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    question: &str,
+    also: &[Session],
+) -> Vec<crate::error_leads::Lead> {
+    if !crate::error_leads::asks_about_error(question)
+        || !crate::people::directory::Directory::load(store)
+            .await
+            .is_ok_and(|d| d.leads_errors(session.scope()))
+    {
+        return vec![];
+    }
+    crate::error_leads::leads(session, store, who, question, also).await
+}
+
+/// An advice answer with its error leads, when there are any (`"leads"`).
+fn with_leads(mut answer: Value, leads: &[crate::error_leads::Lead]) -> Value {
+    if !leads.is_empty() {
+        answer["leads"] = json!(leads);
+    }
+    answer
+}
+
+/// `get_advice`'s text with its error leads after it, when there are any: as many as fit in `max_chars`, where a
+/// hook caps the text.
+fn with_leads_text(
+    text: String,
+    leads: &[crate::error_leads::Lead],
+    max_chars: Option<usize>,
+) -> String {
+    for n in (1..=leads.len()).rev() {
+        let led = format!("{text}\n\n{}", crate::error_leads::render(&leads[..n]));
+        if max_chars.is_none_or(|m| led.chars().count() <= m) {
+            return led;
+        }
+    }
+    text
+}
+
 /// What's wrong with a `POST /advice {files}` call: a 400.
 #[derive(Debug)]
 struct FilesAsked(String);
@@ -10428,25 +10477,35 @@ async fn get_advice_tool(
         Ok(text)
     } else if let Some(id) = id {
         if writes == Writes::Scope {
-            session_advice(
-                session,
-                store,
-                (who, via),
-                id,
-                question,
-                conversation,
-                // A hook fits the advice to its context's cap (not offered to agents).
-                (
-                    crate::advice::Format::from_env(),
-                    args["max_chars"].as_u64().map(|n| n.max(500) as usize),
-                    procedures.unwrap_or_default(),
+            let also = advice_reads(state, store, session).await;
+            let (served, leads) = tokio::join!(
+                session_advice(
+                    session,
+                    store,
+                    (who, via),
+                    id,
+                    question,
+                    conversation,
+                    // A hook fits the advice to its context's cap (not offered to agents).
+                    (
+                        crate::advice::Format::from_env(),
+                        args["max_chars"].as_u64().map(|n| n.max(500) as usize),
+                        procedures.unwrap_or_default(),
+                    ),
+                    args["max_chars"].is_null(),
+                    also.clone(),
                 ),
-                args["max_chars"].is_null(),
-                advice_reads(state, store, session).await,
-            )
-            .await
-            .map(|served| served_text(&served))
-            .map_err(runs_error)
+                error_leads(session, store, who, question, &also),
+            );
+            served
+                .map(|served| {
+                    with_leads_text(
+                        served_text(&served),
+                        &leads,
+                        args["max_chars"].as_u64().map(|n| n.max(500) as usize),
+                    )
+                })
+                .map_err(runs_error)
         } else {
             Err(ToolError(format!("sessions on {scope} aren't kept here")).into())
         }
@@ -10457,25 +10516,29 @@ async fn get_advice_tool(
         if let Ok(Some(p)) = procedures {
             opening["procedures"] = json!(p);
         }
-        start_session(
-            state,
-            session,
-            store,
-            who,
-            via,
-            &opening,
-            args["max_chars"].is_null(),
-        )
-        .await
-        .map(|(l, served)| {
-            format!(
-                "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
+        let also = advice_reads(state, store, session).await;
+        let (started, leads) = tokio::join!(
+            start_session(
+                state,
+                session,
+                store,
+                who,
+                via,
+                &opening,
+                args["max_chars"].is_null(),
+            ),
+            error_leads(session, store, who, question, &also),
+        );
+        started
+            .map(|(l, served)| {
+                format!(
+                    "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
                      and end_session from now on)",
-                served_text(&served),
-                l.answer_id
-            )
-        })
-        .map_err(runs_error)
+                    with_leads_text(served_text(&served), &leads, None),
+                    l.answer_id
+                )
+            })
+            .map_err(runs_error)
     } else {
         let asked = (
             crate::advice::Format::from_env(),
@@ -10483,9 +10546,12 @@ async fn get_advice_tool(
             procedures.unwrap_or_default(),
         );
         let also = advice_reads(state, store, session).await;
-        advice(session, store, who, question, asked, None, true, &also)
-            .await
-            .map(|found| match found {
+        let (found, leads) = tokio::join!(
+            advice(session, store, who, question, asked, None, true, &also),
+            error_leads(session, store, who, question, &also),
+        );
+        found.map(|found| {
+            let text = match found {
                 Some(a) => format!(
                     "Situation: `{}`\n{}\n\n{}",
                     a.key,
@@ -10493,7 +10559,9 @@ async fn get_advice_tool(
                     a.text
                 ),
                 None => "No advice for this kind of question.".into(),
-            })
+            };
+            with_leads_text(text, &leads, None)
+        })
     }
 }
 

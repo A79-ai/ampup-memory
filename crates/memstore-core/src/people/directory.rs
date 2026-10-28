@@ -757,6 +757,13 @@ pub struct Settings {
     /// every note: where agents ask outside sessions (a review bot's `POST /advice`), no session ever judges one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_evidence: Option<usize>,
+    /// Whether advice asked about an error (a Sentry short ID or issue link, an exception and its message, or stack
+    /// frames) also leads to up to 3 similar past errors and the PRs that fixed them (`crate::error_leads`), from
+    /// the `sentry:` and `github:` episodes the caller may read here and in the scopes this one reads: matched by
+    /// exception, message, frames and the files the fixes changed, and by their words. No model call. Off unless set
+    /// true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_leads: Option<bool>,
     /// Whether the engine reads every episode of the scope no goal extracts for facts, goal-blind
     /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no schema naming it
     /// set up, which `search_memory` then finds with the episode cited. A model call per episode. On unless set
@@ -843,6 +850,7 @@ impl Settings {
             && self.advice.is_none()
             && self.advice_procedures.is_none()
             && self.advice_evidence.is_none()
+            && self.error_leads.is_none()
             && self.extract.is_none()
             && self.train_log.is_none()
             && self.classic_ranking.is_none()
@@ -887,6 +895,9 @@ impl Settings {
         }
         if other.advice_evidence.is_some() {
             self.advice_evidence = other.advice_evidence;
+        }
+        if other.error_leads.is_some() {
+            self.error_leads = other.error_leads;
         }
         if other.extract.is_some() {
             self.extract = other.extract;
@@ -1839,6 +1850,12 @@ impl Directory {
     /// scope the directory doesn't hold.
     pub fn advises_procedures(&self, scope: &crate::Scope) -> bool {
         self.setting(scope, |s| s.advice_procedures, false)
+    }
+
+    /// Whether advice in `scope` leads an error to similar past ones and their fixes (`Settings::error_leads`): its
+    /// team's setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn leads_errors(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.error_leads, false)
     }
 
     /// The people a learned note must have helped before `scope` serves it outside the trial arm
@@ -2883,7 +2900,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
