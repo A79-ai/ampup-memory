@@ -757,6 +757,17 @@ pub struct Vis {
     /// Who made each committed commit (the ledger's actor): `extract:<model>` for the engine's extraction,
     /// the caller for an agent's or a script's write, an import's name.
     pub actors: HashMap<String, String>,
+    /// Changes whenever this branch's memory loses something a reader could have read (an episode or fact
+    /// retracted, forgotten or aged out, an ACL narrowed, a commit withdrawn, the retention or schema
+    /// changed), and only then: new writes keep it. What is kept past new writes (a metric's answer) is
+    /// kept under it, so it never outlives what it read.
+    pub removals: u64,
+}
+
+/// The next fresh [`Vis::removals`]: a state with no earlier one to compare with gets one never used before.
+fn fresh_removals() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -803,6 +814,24 @@ impl Documents {
 }
 
 impl Vis {
+    /// Whether this state lost anything a reader could read in `prev`, the state it follows: an episode,
+    /// a fact or a commit `prev` held and this one doesn't, an episode's ACL changed (narrowed, or
+    /// forgotten), or another retention or schema. Only additions since: false.
+    fn lost_since(&self, prev: &Vis) -> bool {
+        self.retracted.iter().any(|e| !prev.retracted.contains(e))
+            || self
+                .retracted_facts
+                .iter()
+                .any(|f| !prev.retracted_facts.contains(f))
+            || prev.committed.iter().any(|c| !self.committed.contains(c))
+            || prev
+                .acls
+                .iter()
+                .any(|(e, acl)| self.acls.get(e) != Some(acl))
+            || self.retention != prev.retention
+            || self.schemas.len() != prev.schemas.len()
+    }
+
     /// Whether an episode is gone for everyone: retracted, erased, or forgotten by its author (re-ACLed to
     /// [`FORGOTTEN`]). What rests on it (a logged answer, a run, feedback) goes with it.
     pub fn is_gone(&self, episode: &str) -> bool {
@@ -4981,6 +5010,14 @@ impl Store {
         if let Some(v) = cached() {
             return Ok(v);
         }
+        // The state this one follows, to tell whether memory lost anything since (`Vis::removals`). A
+        // pinned read's state follows no other.
+        let prev = match pinned {
+            None => self.vis.lock().unwrap().get(&key).map(|(_, v)| v.clone()),
+            Some(_) => None,
+        };
+        let prev_removals = prev.as_ref().map(|p| p.removals);
+        let scope_ns = ns.clone();
         let branch = branch.to_string();
         let heads = pinned.map(|(_, h)| h.to_vec());
         let vis = tokio::task::spawn_blocking(move || {
@@ -5144,7 +5181,7 @@ impl Store {
                 })
                 .collect();
             actors.retain(|c, _| committed.contains(c));
-            Ok::<_, anyhow::Error>(Arc::new(Vis {
+            let mut vis = Vis {
                 committed,
                 index: auth::AclIndex::build(&acls),
                 acls,
@@ -5163,9 +5200,19 @@ impl Store {
                 fresh_until,
                 heads,
                 actors,
-            }))
+                removals: 0,
+            };
+            vis.removals = match &prev {
+                Some(p) if !vis.lost_since(p) => p.removals,
+                _ => fresh_removals(),
+            };
+            Ok::<_, anyhow::Error>(Arc::new(vis))
         })
         .await??;
+        // Main's memory lost something: what was kept past new writes from before goes.
+        if key.1 == MAIN && prev_removals != Some(vis.removals) {
+            query::drop_lasting(&scope_ns, vis.removals);
+        }
         let mut cached = self.vis.lock().unwrap();
         // Pages pin their first page's heads ([`Session::resume`]): keep a few such states per scope, not one
         // per cursor ever followed.
@@ -5206,22 +5253,15 @@ impl Store {
         Ok(self.rows(ns, name).await?.rows)
     }
 
-    /// The facts table's current data files, by file key (path plus delete files): the set of
-    /// all current keys, and the decoded rows of those not in `skip`. A file that gained row
-    /// deletes gets a new key, so anything derived from its old rows reads as stale. Metadata
-    /// is reused within the staleness window and decoded files are cached until they leave the
-    /// current snapshot or get indexed.
-    pub async fn fact_files(
-        &self,
-        scope: &Scope,
-        skip: &HashSet<String>,
-    ) -> Result<(HashSet<String>, Vec<(String, Arc<Vec<RecordBatch>>)>)> {
-        let ns = scope.namespace();
+    /// The facts table's plan for `ns`: its table and data files. Same policy as `rows`: the cached plan,
+    /// refreshed in the background once older than the staleness window.
+    async fn facts_plan(&self, ns: &str) -> Result<(Table, Vec<FileScanTask>)> {
+        let ns = ns.to_string();
         // Same policy as `rows`: serve the cached plan and refresh it in the background once
         // older than the staleness window; block only when cold, after an own write (the entry
         // is removed), or past the hard staleness limit.
         let planned = self.plans.lock().unwrap().get(&ns).cloned();
-        let (table, tasks) = match planned {
+        Ok(match planned {
             Some((at, table, tasks)) if at.elapsed() < self.hard_staleness => {
                 if at.elapsed() >= self.max_staleness
                     && self
@@ -5275,7 +5315,33 @@ impl Store {
                 }
                 (table, tasks)
             }
-        };
+        })
+    }
+
+    /// The facts table's data files for `scope` by file key, with the sequence number of the snapshot
+    /// they're from (0 for none), as one plan holds them: what a later snapshot no longer holds was
+    /// rewritten away.
+    pub async fn fact_files_at(&self, scope: &Scope) -> Result<(i64, Vec<String>)> {
+        let (table, tasks) = self.facts_plan(&scope.namespace()).await?;
+        let seq = table
+            .metadata()
+            .current_snapshot()
+            .map_or(0, |s| s.sequence_number());
+        Ok((seq, tasks.iter().map(file_key).collect()))
+    }
+
+    /// The facts table's current data files, by file key (path plus delete files): the set of
+    /// all current keys, and the decoded rows of those not in `skip`. A file that gained row
+    /// deletes gets a new key, so anything derived from its old rows reads as stale. Metadata
+    /// is reused within the staleness window and decoded files are cached until they leave the
+    /// current snapshot or get indexed.
+    pub async fn fact_files(
+        &self,
+        scope: &Scope,
+        skip: &HashSet<String>,
+    ) -> Result<(HashSet<String>, Vec<(String, Arc<Vec<RecordBatch>>)>)> {
+        let ns = scope.namespace();
+        let (table, tasks) = self.facts_plan(&ns).await?;
         let current: HashSet<String> = tasks.iter().map(file_key).collect();
         let mut cached = self.tail.lock().unwrap().remove(&ns).unwrap_or_default();
         // The read cache may already hold some of these files decoded.
