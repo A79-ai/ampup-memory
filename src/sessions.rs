@@ -925,7 +925,7 @@ async fn served_note(
 }
 
 /// Where in a task an agent asks for advice (`get_advice`'s `moment`). The first ask routes the task to a
-/// situation; the later ones (a fork, being stuck, being done) re-read the note it was served.
+/// situation; the later ones (a fork, being stuck, a step done, being done) re-read the note it was served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moment {
     /// Before substantive work: route the task to its situation.
@@ -936,6 +936,8 @@ pub enum Moment {
     Stuck,
     /// About to declare the task done.
     Done,
+    /// A step of the task is finished and the agent is moving on to the next.
+    Next,
 }
 
 impl Moment {
@@ -945,8 +947,9 @@ impl Moment {
             Some("fork") => Ok(Self::Fork),
             Some("stuck") => Ok(Self::Stuck),
             Some("done") => Ok(Self::Done),
+            Some("next") => Ok(Self::Next),
             Some(other) => Err(refuse(format!(
-                "moment {other:?} is start, fork, stuck or done"
+                "moment {other:?} is start, fork, stuck, done or next"
             ))),
         }
     }
@@ -968,8 +971,200 @@ impl Moment {
                 "Before you declare done, check your result against these.",
                 &["Pitfalls", "Verification"],
             ),
+            Self::Next => (
+                "A step is done: check it against these, then the steps ahead.",
+                &["Verification", "Steps", "Pitfalls"],
+            ),
         }
     }
+}
+
+/// Most pieces of advice a session's hooks hand its agent on their own.
+const MAX_HOOK_ADVICE: usize = 12;
+/// The most lines of a served note one step of the work is handed.
+const STEP_LINES: usize = 3;
+/// What each session's hooks asked and handed on, in this process.
+struct Asked {
+    /// When it was last used: what a session's hooks left idle is dropped ([`asked_in`]).
+    used: std::time::Instant,
+    /// The last question routed afresh.
+    routed: Option<u64>,
+    /// Lines of advice handed on, by hash: a line is handed once.
+    handed: std::collections::HashSet<u64>,
+    /// Pieces of advice handed on.
+    count: usize,
+}
+static ASKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Asked>>> =
+    std::sync::LazyLock::new(Default::default);
+/// The most sessions tracked at once.
+const MAX_TRACKED: usize = 10_000;
+
+/// What the hooks have asked in session `id` of `who` in `scope`: a session is one caller's, so one caller's
+/// session id never reaches another's entry. An entry idle for the session's idle time goes, and the oldest go
+/// when there are [`MAX_TRACKED`].
+fn asked_in<R>(scope: &Scope, who: &Principal, id: &str, f: impl FnOnce(&mut Asked) -> R) -> R {
+    let key = format!("{scope}\0{}\0{id}", who.user());
+    let mut all = ASKED.lock().unwrap();
+    if all.len() >= MAX_TRACKED {
+        all.retain(|_, a| a.used.elapsed() < idle());
+        if all.len() >= MAX_TRACKED {
+            let mut by_age: Vec<_> = all.iter().map(|(k, a)| (a.used, k.clone())).collect();
+            by_age.sort();
+            for (_, k) in by_age.into_iter().take(MAX_TRACKED / 10) {
+                all.remove(&k);
+            }
+        }
+    }
+    let a = all.entry(key).or_insert_with(|| Asked {
+        used: std::time::Instant::now(),
+        routed: None,
+        handed: Default::default(),
+        count: 0,
+    });
+    a.used = std::time::Instant::now();
+    f(a)
+}
+
+fn hash_of(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Whether a hook's step in session `id` with this `question` may route it afresh: not the one the last such
+/// step routed (a session served no note by it would route the same task at every step to the same nothing).
+pub fn new_question(scope: &Scope, who: &Principal, id: &str, question: &str) -> bool {
+    asked_in(scope, who, id, |a| {
+        let h = hash_of(question);
+        let new = a.routed != Some(h);
+        a.routed = Some(h);
+        new
+    })
+}
+
+/// Whether session `id` may be handed more advice by its hooks: it is under its cap.
+pub fn under_cap(scope: &Scope, who: &Principal, id: &str) -> bool {
+    asked_in(scope, who, id, |a| a.count < MAX_HOOK_ADVICE)
+}
+
+/// Notes that `advice` was handed to session `id`'s agent: each of its lines is not handed again.
+pub fn hand(scope: &Scope, who: &Principal, id: &str, advice: &str) {
+    asked_in(scope, who, id, |a| {
+        a.count += 1;
+        a.handed.extend(
+            advice
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(hash_of),
+        );
+    });
+}
+
+/// What a step of the work gets from the notes its session was served.
+pub enum StepAdvice {
+    /// The session was served no note: the task may route afresh.
+    NoNote,
+    /// Every line of its notes that bears on this step was handed already.
+    Nothing,
+    /// The lines (as served text) that best fit this step.
+    Lines(String),
+}
+
+/// The lines of the notes session `id` was served (what to check, the steps ahead, the pitfalls) that best fit the
+/// step the agent is at, which `step` says: the end of its conversation. Lines handed already are left out, and
+/// the best [`STEP_LINES`] by keyword and embedding rank (`crate::advice_route::ranked`) are served, so each step
+/// gets what bears on it, not the whole note again.
+pub async fn step_advice(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    step: &str,
+) -> Result<StepAdvice> {
+    let l = Box::pin(find(store, scope, who, id)).await?;
+    let served = l
+        .session
+        .as_ref()
+        .map(|s| s.served.clone())
+        .unwrap_or_default();
+    if served.is_empty() {
+        return Ok(StepAdvice::NoNote);
+    }
+    let mut lines: Vec<(String, String)> = vec![];
+    for k in served.iter().rev() {
+        let Some(note) = Box::pin(served_note(store, scope, who, k)).await? else {
+            continue;
+        };
+        for heading in ["Verification", "Steps", "Pitfalls"] {
+            for line in crate::advice::section_body(&note, heading)
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                lines.push((k.clone(), line.to_string()));
+            }
+        }
+    }
+    asked_in(scope, who, id, |a| {
+        lines.retain(|(_, t)| !a.handed.contains(&hash_of(t)));
+    });
+    if lines.is_empty() {
+        return Ok(StepAdvice::Nothing);
+    }
+    let texts: Vec<String> = lines.iter().map(|(_, t)| t.clone()).collect();
+    let (order, _) = crate::advice_route::ranked(step, &texts).await;
+    let mut picked: Vec<&(String, String)> = order
+        .into_iter()
+        .take(STEP_LINES)
+        .filter_map(|i| lines.get(i))
+        .collect();
+    // In the note's own order, under the situation the first came from.
+    picked.sort_by_key(|p| lines.iter().position(|x| std::ptr::eq(x, *p)));
+    let Some((k, _)) = picked.first().map(|p| (*p).clone()) else {
+        return Ok(StepAdvice::Nothing);
+    };
+    let body: Vec<&str> = picked.iter().map(|(_, t)| t.as_str()).collect();
+    Ok(StepAdvice::Lines(format!(
+        "Situation: `{k}`\nFor the step you are at, from past runs of this kind of task:\n{}",
+        body.join("\n")
+    )))
+}
+
+/// Whether `advice`, found for the agent's `task` and the end of its `conversation`, is relevant to what it is
+/// doing now and would help it next: a decisions model answers, and advice below `MEMSTORE_ADVICE_USEFUL_MIN`
+/// (0.4) is dropped. With no decisions model, or none that answers, nothing is served: advice no one checked
+/// stays out of the way.
+pub async fn useful(task: &str, conversation: &str, advice: &str) -> Result<bool> {
+    let Some(d) = crate::decide::Decider::from_env()? else {
+        return Ok(false);
+    };
+    let min = std::env::var("MEMSTORE_ADVICE_USEFUL_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(0.4);
+    let recent: String = {
+        let n = conversation.chars().count();
+        conversation.chars().skip(n.saturating_sub(3_000)).collect()
+    };
+    let state = json!({
+        "task": head(task, 1_500),
+        "conversation_end": crate::hook::redact(&recent),
+        "advice": head(advice, 3_000),
+    });
+    let question = crate::decide::Question::Likely(
+        "An AI agent is working for a user, and the team's advice above was found for it. Is that advice \
+         relevant to exactly what the agent is doing right now, and would it change or sharpen what the agent \
+         does next? Answer low for advice about a different kind of task, advice the agent has plainly already \
+         followed, or generic advice that says nothing specific to this work."
+            .into(),
+    );
+    let answers = d.decide(&state, vec![("useful".into(), question)]).await?;
+    let p = answers.get("useful").map_or(0.0, |a| a.likely());
+    eprintln!("advice useful: {p:.2} (bar {min})");
+    Ok(p >= min)
 }
 
 /// A later moment of open session `l` (not [`Moment::Start`]): the note it was served last, cut to what the

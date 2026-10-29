@@ -10151,18 +10151,24 @@ fn advice_tool() -> Value {
         "description": "The organization's lessons for this kind of task: the steps that got the right outcome in \
             its past runs and the pitfalls of the runs that didn't, or, until runs teach one, the procedure \
             compiled from its documents. Call it before substantive work: once you've oriented (found the files, \
-            read what's there) and before you write, edit or answer. With session_id, call it again only at these \
-            moments, naming the moment: `fork` when choosing between approaches or about to change something \
-            shared or hard to undo; `stuck` when the same error recurs or an approach isn't converging; `done` \
-            when about to declare the task finished, after saving the result. Not after every step. Follow it \
-            unless the data contradicts it. It may say it has none: then carry on as usual. Its reply starts with \
+            read what's there) and before you write, edit or answer. With session_id, call it again whenever it \
+            would help, naming the moment: `next` when a step is finished and you are moving to the next one \
+            (pass the next step as the question); `fork` when choosing between approaches or about to change \
+            something shared or hard to undo; `stuck` when you need help: the same error recurs, an approach \
+            isn't converging or you are unsure; `done` when about to declare the task finished, after saving \
+            the result. A later moment re-reads the advice already served, so it is cheap. Follow it unless the \
+            data contradicts it. It may say it has none: then carry on as usual. Its reply starts with \
             `Situation: <key>` and names the skill; when you finish, pass that key as `advice` to record_run.",
         "inputSchema": {"type": "object", "required": ["question"], "properties": {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
             "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
-            "moment": {"type": "string", "enum": ["start", "fork", "stuck", "done"], "description": "Where you \
+            "moment": {"type": "string", "enum": ["start", "fork", "stuck", "done", "next"], "description": "Where you \
                 are in the task (default start). A later moment re-reads the advice already given for it."},
             "conversation_so_far": {"type": "string", "description": "A condensed account of the conversation so far"},
+            "decide": {"type": "boolean", "description": "With session_id, the task as question and a moment: \
+                the advice goes out only if a decisions model finds it relevant and useful to what the agent \
+                is doing, and not twice. The harness's hooks send these after turns and steps; an agent \
+                needn't."},
             "event": {"type": "object", "description": "Mid-task, with session_id: a tool about to be called \
                 (kind pre_tool, with tool and args), a tool's result or error (post_tool, with tool and result \
                 or error), or a stop (with conversation_so_far, kept with no model call). Answers {op: \
@@ -10209,7 +10215,8 @@ fn lifecycle_instructions(advised: bool) -> String {
         },
         if advised {
             "When a new task starts, call get_advice with the session_id and the task, once you've oriented and \
-             before substantive work; call it again with moment fork, stuck or done at those moments. "
+             before substantive work; call it again whenever it would help: moment next when a step is finished and \
+             you move to the next, fork, stuck (you need help) or done. "
         } else {
             ""
         },
@@ -10461,10 +10468,33 @@ async fn session_moment(
     id: &str,
     moment: crate::sessions::Moment,
     conversation: Option<&str>,
+    step: Option<&str>,
 ) -> Result<Option<String>> {
     if !via.may_write() {
         return Err(
             crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
+        );
+    }
+    // A hook's step (`decide`): the lines of the served notes that fit the step, not the note again.
+    if let Some(step) = step {
+        let end: String = {
+            let n = step.chars().count();
+            step.chars().skip(n.saturating_sub(700)).collect()
+        };
+        return Ok(
+            match Box::pin(crate::sessions::step_advice(
+                store,
+                session.scope(),
+                who,
+                id,
+                &end,
+            ))
+            .await?
+            {
+                crate::sessions::StepAdvice::NoNote => None,
+                crate::sessions::StepAdvice::Nothing => Some(NO_NEW_ADVICE.into()),
+                crate::sessions::StepAdvice::Lines(t) => Some(t),
+            },
         );
     }
     let l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
@@ -10486,11 +10516,50 @@ async fn session_moment(
     })
 }
 
-/// The `get_advice` tool: an event's op in a session, a session's advice step, a session opened for an
+/// The `get_advice` tool. Advice a harness's hooks asked for with `decide` is checked once more before it goes
+/// out: a decisions model says whether it is relevant to what the agent is doing and would help it next
+/// (`crate::sessions::useful`), and what isn't is answered as no new advice.
+#[allow(clippy::too_many_arguments)]
+async fn get_advice_tool(
+    state: &State,
+    session: &Session,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    writes: Writes,
+    args: &Value,
+) -> Result<String> {
+    let text = Box::pin(get_advice_step(
+        state, session, store, scope, who, via, writes, args,
+    ))
+    .await?;
+    if args["decide"].as_bool() != Some(true) || !text.starts_with("Situation: ") {
+        return Ok(text);
+    }
+    let id = args["session_id"].as_str().unwrap_or_default();
+    if !crate::sessions::under_cap(scope, who, id) {
+        return Ok(NO_NEW_ADVICE.into());
+    }
+    let useful = crate::sessions::useful(
+        args["question"].as_str().unwrap_or_default(),
+        args["conversation_so_far"].as_str().unwrap_or_default(),
+        &text,
+    )
+    .await
+    .map_err(runs_error)?;
+    if !useful {
+        return Ok(NO_NEW_ADVICE.into());
+    }
+    crate::sessions::hand(scope, who, id, &text);
+    Ok(text)
+}
+
+/// The `get_advice` tool's work: an event's op in a session, a session's advice step, a session opened for an
 /// agent that skipped start_session, or advice outside sessions. Its own function, boxed by its caller: the
 /// handler's future would otherwise carry every one of these for every request.
 #[allow(clippy::too_many_arguments)]
-async fn get_advice_tool(
+async fn get_advice_step(
     state: &State,
     session: &Session,
     store: &Store,
@@ -10505,11 +10574,22 @@ async fn get_advice_tool(
         .as_str()
         .map(str::trim)
         .filter(|i| !i.is_empty());
-    let conversation = args["conversation_so_far"].as_str();
+    let mut conversation = args["conversation_so_far"].as_str();
     // A harness may ask for a note's procedures too, or not (not offered to agents).
     let procedures = advice_procedures(args);
     let event = crate::sessions::Event::parse(&args["event"]).map_err(runs_error);
     let moment = crate::sessions::Moment::parse(&args["moment"]).map_err(runs_error);
+    // `decide`: a harness's hooks ask for advice at a step's end (`moment`, which the hook knows from what the
+    // agent did), and it goes out only if a decisions model finds it relevant and useful ([`get_advice_tool`]).
+    // The conversation it sends is read for that, not kept.
+    let decide = args["decide"].as_bool() == Some(true);
+    if decide {
+        let named = matches!(&moment, Ok(m) if *m != crate::sessions::Moment::Start);
+        if !named || id.is_none() || writes != Writes::Scope || question.is_empty() {
+            return Ok(NO_NEW_ADVICE.into());
+        }
+        conversation = None;
+    }
     // The session the id stands for: a name the caller gave is its own, opened on first use.
     let resolved = match id {
         Some(i) if writes == Writes::Scope && event.is_ok() && moment.is_ok() => Some(
@@ -10553,12 +10633,24 @@ async fn get_advice_tool(
         && writes == Writes::Scope
         // Boxed, as session_fire's is: inline, its future would grow the handler's for every request.
         && let Some(text) =
-            Box::pin(session_moment(session, store, (who, via), id, m, conversation))
-                .await
+            Box::pin(session_moment(
+                session,
+                store,
+                (who, via),
+                id,
+                m,
+                conversation,
+                args["conversation_so_far"].as_str().filter(|_| decide),
+            ))
+            .await
                 .map_err(runs_error)?
     {
         Ok(text)
     } else if let Some(id) = id {
+        // A hook's step that found no note to re-read routes the task afresh only when it is a new one.
+        if decide && !crate::sessions::new_question(scope, who, id, question) {
+            return Ok(NO_NEW_ADVICE.into());
+        }
         if writes == Writes::Scope {
             let also = advice_reads(state, store, session).await;
             let (served, leads) = tokio::join!(

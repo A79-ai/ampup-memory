@@ -13,6 +13,11 @@
 //!   goes to `get_advice` in the session, which answers from the note the session was served: an `inform` is
 //!   added to Claude's context, a `block` refuses the call with its reason (served only where the server has
 //!   `MEMSTORE_ADVICE_BLOCK=on`). No note served, or none of its triggers matching: nothing, and no model call.
+//! - After a turn that did tool work (`stop`) and after a tool call that usually ends a step (`post-tool`: a
+//!   commit, a push, a build or test run, a task ticked off), the hook asks `get_advice` for the `next` moment
+//!   with `decide`: the session's note is re-read for it, and goes out only if a decisions model finds it relevant
+//!   and useful to what the agent is doing. It reaches the agent with the session's next hook. The agent's own
+//!   call stays as simple as before.
 //! - `end` (SessionEnd) also ends the memstore session (`end_session`) with its trace: each prompt, each answer
 //!   (short) and each tool call with the start of its result, secrets redacted, and its last answer as the
 //!   outcome, so the advice served in it can be judged and learned from. Claude Code gives SessionEnd hooks
@@ -820,7 +825,8 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         {
             let _ = std::fs::write(m, "");
         }
-        if !has_work(event, &input) || detach(&raw, event, harness).is_ok() {
+        if !(has_work(event, &input) && due(event, &input)) || detach(&raw, event, harness).is_ok()
+        {
             // What is on this machine already: a continued session's line and what the memory held about the repo
             // when last asked (a harness with no later hook gets nothing else), the open session's line and what its
             // user asked to be remembered, then the inbox, as much as the context takes.
@@ -870,15 +876,28 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         "session-end" => remember_session(&client, &input, 0, harness).await,
         "stop" if detached => {
             let keep = keep_due(&input);
-            let (remembered, kept) =
-                tokio::join!(remember_session(&client, &input, EVERY, harness), async {
+            let (remembered, kept, advised) = tokio::join!(
+                remember_session(&client, &input, EVERY, harness),
+                async {
                     match keep {
                         true => keep_session(&client, &input, harness).await,
                         false => Ok(()),
                     }
-                });
+                },
+                async {
+                    // A turn that made no tool call ended no step.
+                    match turn_calls(&input, harness) > 0 && claim_decision(&input) {
+                        true => decide_advice(&client, &input, harness).await,
+                        false => Ok(None),
+                    }
+                }
+            );
             if let Err(e) = kept {
                 warn(format!("the session's conversation wasn't kept: {e:#}"));
+            }
+            match advised {
+                Ok(a) => say(harness, &input, "Stop", &[a])?,
+                Err(e) => warn(format!("no advice: {e:#}")),
             }
             remembered
         }
@@ -972,6 +991,11 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 return Ok(());
             };
             let pre = event == "pre-tool";
+            // A step's end: the decisions model says whether advice is needed, and for which moment.
+            if !pre && ends_step(&input) {
+                let advised = decide_advice(&client, &input, harness).await?;
+                return say(harness, &input, "PostToolUse", &[advised]);
+            }
             let response = &input["tool_response"];
             // Cut and redacted here, before they leave the machine (the server redacts again), as the
             // end hook's trace is.
@@ -1536,7 +1560,7 @@ fn marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
 /// Removes per-session markers a week old: those of harness sessions that never reached their end (killed, or a
 /// harness with no end hook), which would otherwise pile up.
 fn prune_markers() {
-    const KINDS: [&str; 14] = [
+    const KINDS: [&str; 15] = [
         "session",
         "advised",
         "asked",
@@ -1551,6 +1575,7 @@ fn prune_markers() {
         "taken",
         "lined",
         "recall",
+        "decided",
     ];
     let Some(dir) = marker("prune", "x").and_then(|m| m.parent().map(Path::to_path_buf)) else {
         return;
@@ -1636,13 +1661,111 @@ fn has_work(event: &str, input: &Value) -> bool {
     match event {
         "prompt" => !prompt_of(input).trim().is_empty(),
         "pre-tool" | "post-tool" => {
-            was_advised(input)
-                && session_id(input).is_some()
+            session_id(input).is_some()
                 && field(input, &["tool_name", "toolName"]).is_some()
-                && (event == "pre-tool" || looks_failed(&input["tool_response"]))
+                && ((was_advised(input)
+                    && (event == "pre-tool" || looks_failed(&input["tool_response"])))
+                    || (event == "post-tool" && ends_step(input)))
         }
         _ => true,
     }
+}
+
+/// How soon after one the hooks ask for advice again: a step's end and the turn that ends with it are one ask.
+const DECIDE_GAP: Duration = Duration::from_secs(30);
+
+/// Whether this tool call, which went well, usually ends a step of the work: a commit, a push, a build or a test
+/// run, or a task ticked off.
+fn ends_step(input: &Value) -> bool {
+    let Some(tool) = field(input, &["tool_name", "toolName"]) else {
+        return false;
+    };
+    if looks_failed(&input["tool_response"]) {
+        return false;
+    }
+    let args = head_of(&input["tool_input"], 2_000).to_ascii_lowercase();
+    match tool {
+        "TodoWrite" | "TaskUpdate" => args.contains("completed"),
+        "Bash" => [
+            "git commit",
+            "git push",
+            "gh pr create",
+            "cargo test",
+            "cargo build",
+            "pytest",
+            "npm test",
+            "npm run build",
+            "pnpm test",
+            "go test",
+            "make test",
+        ]
+        .iter()
+        .any(|c| args.contains(c)),
+        _ => false,
+    }
+}
+
+/// Whether this hook may ask for advice now: none was asked in the last [`DECIDE_GAP`]. Marks it asked
+/// when due, so two hooks close together ask once.
+fn claim_decision(input: &Value) -> bool {
+    let Some(m) = marker("decided", session_of(input)) else {
+        return false;
+    };
+    let fresh = std::fs::metadata(&m)
+        .and_then(|md| md.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < DECIDE_GAP));
+    !fresh && std::fs::write(&m, "").is_ok()
+}
+
+/// Whether hook `event` goes on to its work now: a step's end only when advice may be asked for.
+fn due(event: &str, input: &Value) -> bool {
+    !(event == "post-tool" && ends_step(input)) || claim_decision(input)
+}
+
+/// How many tool calls the harness session's last turn made: the entries since the last prompt the user typed.
+fn turn_calls(input: &Value, harness: Harness) -> usize {
+    let entries = transcript_entries(input, harness);
+    let typed = |v: &Value| -> bool {
+        let v = match harness {
+            Harness::ClaudeCode => v.clone(),
+            _ => normalized(v.clone()),
+        };
+        v["type"].as_str() == Some("user")
+            && v["isMeta"].as_bool() != Some(true)
+            && match &v["message"]["content"] {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(b) => b.iter().any(|b| b["type"].as_str() == Some("text")),
+                _ => false,
+            }
+    };
+    let from = entries.iter().rposition(typed).unwrap_or(0);
+    segment(entries.get(from..).unwrap_or_default(), harness).calls
+}
+
+/// The advice for a step's end (the `next` moment) as context, if the server finds it relevant and useful: the
+/// task is the session's last prompt, and the end of the conversation is what the advice is checked against.
+async fn decide_advice(client: &Client, input: &Value, harness: Harness) -> Result<Option<String>> {
+    let Some(id) = session_id(input) else {
+        return Ok(None);
+    };
+    let seen = trace_since(input, harness);
+    let Some(task) = seen.prompts.last().cloned() else {
+        return Ok(None);
+    };
+    let n = seen.trace.chars().count();
+    let tail: String = seen.trace.chars().skip(n.saturating_sub(4_000)).collect();
+    let text = in_session(
+        client,
+        input,
+        json!({"session_id": id, "question": task, "decide": true, "moment": "next",
+               "conversation_so_far": tail, "max_chars": MAX_ADVICE}),
+    )
+    .await?;
+    if !text.starts_with("Situation: ") {
+        return Ok(None);
+    }
+    mark_advised(input);
+    Ok(Some(format!("{ADVICE_LEAD}:\n{}", capped(&text))))
 }
 
 /// The most a hook adds to the context: Claude Code takes at most 10,000 characters of it.
@@ -1685,7 +1808,7 @@ fn opened_line(input: &Value) -> Option<String> {
     }
     let remembered = claim_or_read("handed", session_of(input), true).unwrap_or_default();
     Some(format!(
-        "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it){remembered}"
+        "memstore session: {id} (pass it as session_id to get_advice when you need help and when a step is finished and you move to the next (moment next); the hooks end it){remembered}"
     ))
 }
 
@@ -1806,9 +1929,9 @@ async fn open_session(
         let _ = write_whole(&r, &remembered);
     }
     std::fs::write(m, id)?;
-    // The agent asks for advice again, when the task changes, in this session (the `memstore-advice` skill).
+    // The agent asks for advice again, when it needs help or finishes a step, in this session (the `memstore-advice` skill).
     let mut context = format!(
-        "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it)"
+        "memstore session: {id} (pass it as session_id to get_advice when you need help and when a step is finished and you move to the next (moment next); the hooks end it)"
     );
     if !apart {
         context.push_str(&remembered);
@@ -1900,7 +2023,7 @@ async fn advise(
     let line = first("lined", session_of(input)).then(|| {
         let remembered = claim_or_read("handed", session_of(input), true).unwrap_or_default();
         format!(
-            "memstore session: {id} (pass it as session_id to get_advice when the task changes; the hooks end it){remembered}"
+            "memstore session: {id} (pass it as session_id to get_advice when you need help and when a step is finished and you move to the next (moment next); the hooks end it){remembered}"
         )
     });
     let text = match asked {
@@ -1983,7 +2106,7 @@ fn continued(input: &Value) -> Option<String> {
         .filter(|_| ["resume", "compact"].contains(&source))
         .map(|id| {
             format!(
-                "memstore session: {id} (continued; pass it as session_id to get_advice when the task changes; \
+                "memstore session: {id} (continued; pass it as session_id to get_advice when you need help and when a step is finished and you move to the next (moment next); \
                  the hooks end it)"
             )
         })
