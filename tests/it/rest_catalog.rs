@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use futures::TryStreamExt;
 use http_body_util::Full;
 use hyper::body::Bytes;
-use memstore::{Episode, Fact, Scope, Store, auth, platform};
+use memstore::{AclTarget, Episode, Fact, Scope, Store, auth, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -663,6 +663,52 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
         until(s, "", &a_key, &acme_ids, "acme's key reads acme", |r| {
             r.as_ref().is_some_and(|r| r.contains(&tag("orgalpha")))
         })
+        .await;
+    }
+
+    // A record's newer version replaces the old (`replaces_source`): the answers kept may still hold the old
+    // version's text, so deleting that version later reaches them in both processes.
+    let old = seed(&store, &acme_scope, &tag("replacedold")).await;
+    for s in [a, b] {
+        until(s, &sel_acme, &bob, &[], "bob reads the old version", |r| {
+            r.as_ref().is_some_and(|r| r.contains(&tag("replacedold")))
+        })
+        .await;
+    }
+    let new = seed(&store, &acme_scope, &tag("replacednew")).await;
+    store
+        .supersede(
+            &acme_scope,
+            "test",
+            &[AclTarget::SourceExcept {
+                source: "note:owner".into(),
+                keep: vec![new, org_note.clone()],
+            }],
+        )
+        .await
+        .unwrap();
+    for s in [a, b] {
+        until(s, &sel_acme, &bob, &[], "bob reads the new version", |r| {
+            r.as_ref().is_some_and(|r| r.contains(&tag("replacednew")))
+        })
+        .await;
+    }
+    let (status, body) = post(
+        &format!("{a}/retract{sel_acme}"),
+        ADMIN_KEY,
+        &json!({"episode_id": old}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for s in [a, b] {
+        until(
+            s,
+            &sel_acme,
+            &bob,
+            &[],
+            "the replaced version deleted",
+            |r| r.as_ref().is_some_and(|r| !r.contains(&tag("replacedold"))),
+        )
         .await;
     }
 

@@ -762,6 +762,14 @@ pub struct Vis {
     /// changed), and only then: new writes keep it. What is kept past new writes (a metric's answer) is
     /// kept under it, so it never outlives what it read.
     pub removals: u64,
+    /// For each source with a superseded version ([`Vis::superseded`]), the ACLs of its versions readers see
+    /// now: whether the version that replaced one is readable by everyone who could read it.
+    source_acls: HashMap<String, Vec<Vec<String>>>,
+    /// Each superseded episode's newest ACL here: one forgotten or narrowed since the state before is a loss,
+    /// though a newer version replaced it.
+    replaced_acls: HashMap<String, Vec<String>>,
+    /// The superseded episodes aged out: what was kept may hold their text, which retention takes away.
+    replaced_aged: HashSet<String>,
 }
 
 /// The next fresh [`Vis::removals`]: a state with no earlier one to compare with gets one never used before.
@@ -817,19 +825,75 @@ impl Vis {
     /// Whether this state lost anything a reader could read in `prev`, the state it follows: an episode,
     /// a fact or a commit `prev` held and this one doesn't, an episode's ACL changed (narrowed, or
     /// forgotten), or another retention or schema. Only additions since: false.
-    fn lost_since(&self, prev: &Vis) -> bool {
-        self.retracted.iter().any(|e| !prev.retracted.contains(e))
-            || self
-                .retracted_facts
-                .iter()
-                .any(|f| !prev.retracted_facts.contains(f))
-            || prev.committed.iter().any(|c| !self.committed.contains(c))
-            || prev
-                .acls
-                .iter()
-                .any(|(e, acl)| self.acls.get(e) != Some(acl))
-            || self.retention != prev.retention
-            || self.schemas.len() != prev.schemas.len()
+    ///
+    /// A version a newer one of its source replaced (`replaces_source`) is no loss when every version of that
+    /// source readers see now may be read by everyone who could read the old one: what was kept says what the
+    /// older version said until someone asks anew. A newer version with a narrower ACL is a loss. Says which
+    /// check found the loss.
+    ///
+    /// What was kept may hold a replaced version's text, so it goes when that version is deleted, forgotten,
+    /// narrowed or aged out later.
+    fn lost_since(&self, prev: &Vis) -> Option<&'static str> {
+        let replaced = |e: &str, old: Option<&Vec<String>>| {
+            let (Some(source), Some(old)) = (self.superseded.get(e), old) else {
+                return false;
+            };
+            if self.replaced_acls.get(e) != Some(old) || self.replaced_aged.contains(e) {
+                return false;
+            }
+            self.source_acls.get(source).is_some_and(|now| {
+                !now.is_empty() && now.iter().all(|acl| old.iter().all(|a| acl.contains(a)))
+            })
+        };
+        if self
+            .retracted
+            .iter()
+            .any(|e| !prev.retracted.contains(e) && !replaced(e, prev.acls.get(e)))
+        {
+            return Some("an episode retracted, forgotten or aged out");
+        }
+        if prev
+            .superseded
+            .keys()
+            .any(|e| !self.superseded.contains_key(e) && self.retracted.contains(e))
+        {
+            return Some("a replaced version deleted");
+        }
+        if prev.replaced_acls.iter().any(|(e, acl)| {
+            self.superseded.contains_key(e) && self.replaced_acls.get(e) != Some(acl)
+        }) {
+            return Some("a replaced version forgotten or narrowed");
+        }
+        if self
+            .replaced_aged
+            .iter()
+            .any(|e| !prev.replaced_aged.contains(e))
+        {
+            return Some("a replaced version aged out");
+        }
+        if self
+            .retracted_facts
+            .iter()
+            .any(|f| !prev.retracted_facts.contains(f))
+        {
+            return Some("a fact retracted");
+        }
+        if prev.committed.iter().any(|c| !self.committed.contains(c)) {
+            return Some("a commit withdrawn");
+        }
+        if prev.acls.iter().any(|(e, acl)| match self.acls.get(e) {
+            Some(now) => now != acl,
+            None => !replaced(e, Some(acl)),
+        }) {
+            return Some("an ACL changed");
+        }
+        if self.retention != prev.retention {
+            return Some("the retention changed");
+        }
+        if self.schemas.len() != prev.schemas.len() {
+            return Some("the schema changed");
+        }
+        None
     }
 
     /// Whether an episode is gone for everyone: retracted, erased, or forgotten by its author (re-ACLed to
@@ -5034,6 +5098,7 @@ impl Store {
         };
         let prev_removals = prev.as_ref().map(|p| p.removals);
         let scope_ns = ns.clone();
+        let scope_ns_log = ns.clone();
         let branch = branch.to_string();
         let heads = pinned.map(|(_, h)| h.to_vec());
         let vis = tokio::task::spawn_blocking(move || {
@@ -5099,6 +5164,11 @@ impl Store {
             let retention = newest_retention(&retention, &deleted)?;
             committed.retain(|c| !withdrawn.contains(c));
             let (aged, fresh_until) = expired(&episodes.rows, &retention, now_micros());
+            let replaced_aged: HashSet<String> = aged
+                .iter()
+                .filter(|e| superseded.contains_key(*e))
+                .cloned()
+                .collect();
             retracted.extend(aged);
             // Each episode this view holds, under its newest ACL here or on main.
             let mut acls = match &on_main {
@@ -5111,9 +5181,15 @@ impl Store {
                     now
                 }
             };
+            let replaced_acls: HashMap<String, Vec<String>> = superseded
+                .keys()
+                .filter_map(|e| Some((e.clone(), acls.get(e)?.clone())))
+                .collect();
             acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
             let mut kinds = HashMap::new();
+            let replaced_sources: HashSet<&String> = superseded.values().collect();
+            let mut source_acls: HashMap<String, Vec<Vec<String>>> = HashMap::new();
             for b in episodes.rows.iter() {
                 let (commit, id, source) = (
                     strings(b, "commit_id"),
@@ -5121,11 +5197,17 @@ impl Store {
                     strings(b, "source"),
                 );
                 for i in 0..b.num_rows() {
-                    if acls.contains_key(&id[i])
-                        && committed.contains(&commit[i])
-                        && let Some(t) = episode_types::name_of_source(&source[i])
-                    {
+                    if !acls.contains_key(&id[i]) || !committed.contains(&commit[i]) {
+                        continue;
+                    }
+                    if let Some(t) = episode_types::name_of_source(&source[i]) {
                         kinds.insert(id[i].clone(), t);
+                    }
+                    if replaced_sources.contains(&source[i]) {
+                        source_acls
+                            .entry(source[i].clone())
+                            .or_default()
+                            .push(acls[&id[i]].clone());
                     }
                 }
             }
@@ -5217,10 +5299,21 @@ impl Store {
                 heads,
                 actors,
                 removals: 0,
+                source_acls,
+                replaced_acls,
+                replaced_aged,
             };
             vis.removals = match &prev {
-                Some(p) if !vis.lost_since(p) => p.removals,
-                _ => fresh_removals(),
+                Some(p) => match vis.lost_since(p) {
+                    None => p.removals,
+                    Some(why) => {
+                        eprintln!(
+                            "memstore: {scope_ns_log} lost something ({why}): its kept metric answers go"
+                        );
+                        fresh_removals()
+                    }
+                },
+                None => fresh_removals(),
             };
             Ok::<_, anyhow::Error>(Arc::new(vis))
         })

@@ -172,7 +172,11 @@ pub(super) fn facts_generation(scope: &str, seq: i64, files: Vec<String>) -> u64
         Some(s) if seq < s.seq => fresh(),
         Some(s) if seq == s.seq && files == s.files => s.generation,
         Some(s) => {
-            if !s.files.is_subset(&files) {
+            let gone = s.files.difference(&files).count();
+            if gone > 0 {
+                eprintln!(
+                    "memstore: {scope}'s facts table lost {gone} data files (rewritten): its kept metric answers go"
+                );
                 s.generation = fresh();
             }
             s.seq = seq;
