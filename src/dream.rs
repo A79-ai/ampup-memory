@@ -29,7 +29,14 @@
 //! - a link joins only facts that state the same thing: of one kind of value, of no two different stated times, and
 //!   of one predicate unless one restates the other; a step someone will take never folds into a decision, issue or
 //!   claim (it would hide who does the work), and two steps or two people in a role only when one restates the
-//!   other, never two in a sequence.
+//!   other, never two in a sequence;
+//! - an alias joins only names of things people name ([`records`], [`id_named`]): never items or records of another
+//!   thing (the schema's item types, and the types that are part of another and that no other type refers to: in
+//!   `sales`, commitments, objections, tasks, and stakeholders, a contact's part in one deal), nor things named by an
+//!   id (`commitment:<episode>#<n>`). Two of those are two records however alike they read: two objections of one
+//!   meeting, one person's part in two deals. They are never put to the model. And a one-word name more names of its
+//!   type hold than a cluster shows (`onboarding`) is never given to another as its alias: it may mean any of them,
+//!   and as one thing's alias it would draw every name it is near into that thing.
 //!
 //! References are never shown to the model (nothing of theirs can end or link), and neither is an older value of a
 //! one-valued predicate, which every read already reads as replaced.
@@ -568,6 +575,69 @@ fn name_words(name: &str) -> BTreeSet<String> {
 fn near(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
     let shared = a.intersection(b).count();
     shared >= 1 && (a.is_subset(b) || b.is_subset(a) || shared >= 2)
+}
+
+/// The types whose things are items or records of another thing, never named on their own: the schema's item types
+/// (`extract.aggregates.items`: a commitment, an objection, a meeting plan), and each type that is part of another (a
+/// `part_of` reference) and that no other type refers to (in `sales`: commitment, objection, task, and stakeholder, a
+/// contact's part in one deal; a deal, contact or meeting is referred to). Two of them are two records, however alike
+/// they read: two objections of one meeting, one person's part in two deals.
+fn records(schema: Option<&crate::query::schema::Schema>) -> HashSet<String> {
+    let Some(s) = schema else {
+        return HashSet::new();
+    };
+    let mut out: HashSet<String> = s
+        .extract
+        .as_ref()
+        .and_then(|e| e.aggregates.as_ref())
+        .map(|a| a.items.keys().cloned().collect())
+        .unwrap_or_default();
+    let referred: HashSet<&str> = s
+        .types
+        .iter()
+        .flat_map(|(ty, d)| {
+            d.predicates
+                .values()
+                .filter(|p| p.value == ValueType::Ref)
+                .flat_map(|p| p.to.iter())
+                .filter(move |t| *t != ty)
+                .map(String::as_str)
+        })
+        .collect();
+    out.extend(
+        s.types
+            .iter()
+            .filter(|(ty, d)| {
+                !referred.contains(ty.as_str())
+                    && d.predicates
+                        .values()
+                        .any(|p| p.value == ValueType::Ref && p.part_of)
+            })
+            .map(|(ty, _)| ty.clone()),
+    );
+    out
+}
+
+/// Whether a thing is named by an id rather than a name: an item an episode opened (`<type>:<episode>#<n>`,
+/// whatever it is called), or a name every word of which is a number or a hash (`b0164054 5`, a uuid's parts). Two
+/// of those say nothing by their names of being one thing.
+fn id_named(id: &str, name: &str) -> bool {
+    let hex = |w: &str| w.bytes().all(|b| b.is_ascii_hexdigit());
+    let item = id
+        .split_once(':')
+        .and_then(|(_, rest)| rest.split_once('#'))
+        .is_some_and(|(ep, n)| {
+            !ep.is_empty() && hex(ep) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        });
+    let id_word = |w: &str| {
+        w.bytes().all(|b| b.is_ascii_digit())
+            || (w.len() >= 4
+                && hex(w)
+                && w.bytes().any(|b| b.is_ascii_digit())
+                && w.bytes().any(|b| b.is_ascii_alphabetic()))
+    };
+    let name = squash(name);
+    item || (!name.is_empty() && name.split(' ').all(id_word))
 }
 
 fn day(t: i64) -> String {
@@ -1734,6 +1804,8 @@ struct Clusters<'a> {
     all: Vec<Named<'a>>,
     /// Every name each entity already goes by.
     known: HashMap<&'a str, HashSet<String>>,
+    /// Names never given to another as its alias: one word that more names of its type hold than a cluster shows.
+    generic: HashSet<usize>,
     /// Calls of whole clusters, in the order a pass weighs them.
     calls: Vec<Vec<Vec<usize>>>,
 }
@@ -1749,7 +1821,8 @@ impl Clusters<'_> {
 }
 
 /// Aliases' plan: clusters of near names of one type around each thing with a fact new since its names were weighed
-/// (least recently weighed first: never, then the oldest), in calls of up to [`NAMES_PER_CALL`] names.
+/// (least recently weighed first: never, then the oldest), in calls of up to [`NAMES_PER_CALL`] names. Items, records
+/// of another thing and things named by an id are in none ([`records`], [`id_named`]).
 fn plan_names<'a>(
     cx: &Audience<'a>,
     shown: &[&'a Fact],
@@ -1775,6 +1848,8 @@ fn plan_names<'a>(
     for f in shown {
         by_id.entry(f.entity.as_str()).or_default().push(f);
     }
+    // Items and records of another thing, and things named by an id, are never put to the model.
+    let records = records(cx.schema);
     let mut all: Vec<Named<'a>> = by_id
         .into_iter()
         .map(|(id, mut facts)| {
@@ -1803,7 +1878,7 @@ fn plan_names<'a>(
                 new,
             }
         })
-        .filter(|n| !n.words.is_empty())
+        .filter(|n| !n.words.is_empty() && !records.contains(&n.ty) && !id_named(n.id, &n.name))
         .collect();
     all.sort_by(|a, b| b.facts.len().cmp(&a.facts.len()).then(a.id.cmp(b.id)));
     let mut index: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
@@ -1815,6 +1890,17 @@ fn plan_names<'a>(
                 .push(i);
         }
     }
+    let generic: HashSet<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            n.words.len() == 1
+                && n.words
+                    .iter()
+                    .all(|w| index[&(n.ty.as_str(), w.as_str())].len() > CLUSTER)
+        })
+        .map(|(i, _)| i)
+        .collect();
     let goes_by = |a: &Named, b: &Named| {
         known
             .get(a.id)
@@ -1879,7 +1965,12 @@ fn plan_names<'a>(
         size += c.len();
         calls.last_mut().unwrap().push(c);
     }
-    Clusters { all, known, calls }
+    Clusters {
+        all,
+        known,
+        generic,
+        calls,
+    }
 }
 
 /// Aliases over the planned calls, at most `cap` of them: the model says which names one thing, and the main one gets
@@ -1892,7 +1983,12 @@ async fn run_names<'a>(
     writes: &mut Writes<'_>,
     report: &mut Report,
 ) -> Result<()> {
-    let Clusters { all, known, calls } = plan;
+    let Clusters {
+        all,
+        known,
+        generic,
+        calls,
+    } = plan;
     // What the cap leaves: in the next pass.
     report.left += calls.iter().skip(cap).map(Vec::len).sum::<usize>();
     let goes_by = |a: &Named, b: &Named| {
@@ -2005,6 +2101,14 @@ async fn run_names<'a>(
                     report.refused += 1;
                     continue;
                 }
+            }
+            // A generic one-word name (`onboarding`) is never another's alias: it may mean any of the names near it,
+            // and as one thing's alias it would draw every later group it is in into that thing.
+            let proposed = members.len();
+            members.retain(|j| *j == main || !generic.contains(j));
+            report.refused += proposed - members.len();
+            if members.len() < 2 {
+                continue;
             }
             let c = &all[main];
             let mut wrote: Vec<Value> = vec![];
