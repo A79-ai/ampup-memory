@@ -4024,13 +4024,13 @@ async fn handle(
         && (internal
             || !matches!(
                 path.as_str(),
-                "/runs" | "/runs/reward" | "/advice" | "/sessions" | "/sessions/end"
+                "/runs" | "/runs/reward" | "/advice" | "/sessions" | "/sessions/end" | "/mcp"
             ))
     {
         refused(None, "-", 403, audit::Reason::AsDenied);
         return Ok(reply(
             StatusCode::FORBIDDEN,
-            json!({"error": "x-memstore-as is taken on /runs, /runs/reward, /advice, /sessions and /sessions/end only"}),
+            json!({"error": "x-memstore-as is taken on /runs, /runs/reward, /advice, /sessions, /sessions/end and /mcp only"}),
         ));
     }
     if path == "/mcp" && req.method() != hyper::Method::POST {
@@ -5303,6 +5303,7 @@ async fn handle(
             &who,
             (writes, &via),
             (view.as_of.as_deref(), view.browser),
+            acting.is_some(),
             &body,
         )
         .await;
@@ -8653,6 +8654,7 @@ async fn mcp(
     who: &Principal,
     (writes, via): (Writes, &SignIn),
     (as_of, browser): (Option<&str>, bool),
+    acting: bool,
     body: &[u8],
 ) -> Option<Value> {
     // The caller's own scope: every tool but search_memory and get_episode reads and writes it alone.
@@ -8797,7 +8799,8 @@ async fn mcp(
             // The browser surface also lists query_memory, whose `passages` search the page's raw-episode arm uses.
             tools.retain(|t| {
                 let name = t["name"].as_str().unwrap_or_default();
-                listed.offers(name) || (browser && name == "query_memory")
+                (listed.offers(name) || (browser && name == "query_memory"))
+                    && (!acting || ACTING_TOOLS.contains(&name))
             });
             // The memory browser page's connector (`?surface=browser`) lists its two read tools, so a page can
             // name them; the agents' connector never does.
@@ -8835,6 +8838,13 @@ async fn mcp(
             let args = &req["params"]["arguments"];
             let store = state.store.read().unwrap().clone();
             let name = req["params"]["name"].as_str().unwrap_or_default();
+            if acting && !ACTING_TOOLS.contains(&name) {
+                eprintln!("mcp {name} refused for {}: acting for a member", who.user());
+                return ok(text(
+                    format!("{name} is not a tool a recorder key may call for a member"),
+                    true,
+                ));
+            }
             // A read in a session that has its own branch reads that branch: main as it was when the session
             // first wrote, and what it wrote since.
             let on_branch;
@@ -9450,6 +9460,15 @@ const DEFAULT_TOOLS: [&str; 9] = [
     "forget_memory",
     "get_brief",
     "list_briefs",
+];
+
+/// What a recorder key may call over `/mcp` for the member it names in `x-memstore-as`: the session loop,
+/// advice and reading, never writing or forgetting memory as them.
+const ACTING_TOOLS: [&str; 4] = [
+    "start_session",
+    "end_session",
+    "get_advice",
+    "search_memory",
 ];
 
 /// `search_memory` as the default surface lists it: the query, how many, a period and the next page. Its other

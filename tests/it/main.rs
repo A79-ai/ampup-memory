@@ -21,6 +21,7 @@ mod index_old_versions;
 mod isolation;
 mod listing;
 mod local_serve;
+mod mcp_act_as;
 mod merge_subjects;
 mod offboarding;
 mod org_retract;
