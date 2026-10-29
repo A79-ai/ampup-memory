@@ -1462,14 +1462,15 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
         anyhow::ensure!(n > 0, "--calls is a whole number above 0");
         budget.calls = n;
     }
-    let r = memstore::dream::pass(store, &scope, &ex, &budget, dry_run).await?;
-    for d in &r.decisions {
-        println!("{d}");
-    }
+    // Each decision as its batch commits: a pass cut off midway has printed all it kept.
+    let r = memstore::dream::pass_with(store, &scope, &ex, &budget, dry_run, &mut |d| {
+        println!("{d}")
+    })
+    .await?;
     eprintln!(
         "{}{}: {} new facts; audiences {}; weighed {} parts of things and {} name clusters in {} calls ({} failed, {} \
          left for the next pass); {} ended, {} linked as duplicates, {} aliases, {} refused, {} released; {} parts \
-         and names recorded as weighed; {}",
+         and names recorded as weighed, in {} batches; {}",
         r.dreamer,
         if dry_run {
             " (dry run, nothing committed)"
@@ -1493,6 +1494,7 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
         r.refused,
         r.released,
         r.recorded,
+        r.commits,
         ex.calls()
     );
     Ok(())

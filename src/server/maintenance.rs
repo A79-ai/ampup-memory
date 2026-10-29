@@ -22,7 +22,8 @@
 //! 1. the dream step ([`dream_step`], `crate::dream`, on the scopes `MEMSTORE_DREAM_ON` names): a pass over the
 //!    scope's memory before it is rewritten. It never holds back what follows: a failure, or a pass past its budget
 //!    (`MEMSTORE_DREAM_BUDGET`, default `10m`, and never past the night's), is logged and the rewrite and the sweep
-//!    run anyway; no model call starts past 85% of it, so what the pass did by then is committed. Deletion never
+//!    run anyway; no model call starts past 85% of it, so what the pass did by then is committed (and a pass commits
+//!    in batches as it goes, so one cut off keeps what it committed before). Deletion never
 //!    waits on it either: forget and retract take effect on request, not here;
 //! 2. the rewrites: the scope's tables listed once, and each past its threshold compacted (`compaction`), what
 //!    cites episodes first and the episodes last; the files a rewrite replaced are deleted as it lands, and what an
@@ -311,7 +312,8 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
     match (on, ex) {
         (true, Some(ex)) => {
             // No call starts past 85% of the budget, so the calls in flight finish and what the pass did is committed
-            // before [`run_dream`] gives up on it (a pass cut off there commits nothing).
+            // before [`run_dream`] gives up on it. A pass cut off there still keeps the batches it committed before
+            // (`MEMSTORE_DREAM_COMMIT_EVERY`, `MEMSTORE_DREAM_COMMIT_SECS`), and the next goes on after them.
             let mut gate = crate::dream::Gate::from_env()?;
             gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
             Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())

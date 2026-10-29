@@ -5800,13 +5800,42 @@ impl Store {
         target: &AclTarget,
         acl: &[String],
     ) -> Result<usize> {
+        self.change_acl_all(scope, actor, std::slice::from_ref(target), acl)
+            .await
+    }
+
+    /// [`Store::change_acl`] for several targets at once: every episode any of them names, read once and
+    /// committed together (a commit per 500 episodes), not a commit per target. A dream releasing hundreds of
+    /// records at once spent seconds on each.
+    pub async fn change_acl_all(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+        acl: &[String],
+    ) -> Result<usize> {
         anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
         let ns = scope.namespace();
         let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
+        // Episodes named by id are looked up, not matched one target at a time: a list can name thousands.
+        let ids: HashSet<&str> = targets
+            .iter()
+            .filter_map(|t| match t {
+                AclTarget::Episode(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let others: Vec<&AclTarget> = targets
+            .iter()
+            .filter(|t| !matches!(t, AclTarget::Episode(_)))
+            .collect();
         let newest = self.current_episodes(scope).await?;
         let mut todo: Vec<Episode> = newest
             .into_values()
-            .filter(|e| target.matches(&e.episode_id, &e.source))
+            .filter(|e| {
+                ids.contains(e.episode_id.as_str())
+                    || others.iter().any(|t| t.matches(&e.episode_id, &e.source))
+            })
             .filter(|e| {
                 e.acl
                     .iter()

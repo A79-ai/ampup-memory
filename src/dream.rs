@@ -42,7 +42,8 @@
 //! A decision stands while what it rests on does. Each pass first releases (re-ACLs to no one) every record whose
 //! facts its audience may no longer read: a source forgotten, aged out or retracted, a writer withdrawn. An ended
 //! fact whose replacement is forgotten is then current again, as it is under a reconcile closure citing a forgotten
-//! episode.
+//! episode. The releases are one commit, however many: a source re-ACLing thousands of episodes can leave hundreds
+//! of records to release, and a commit each took a pass's whole time.
 //!
 //! It picks up where the last pass left off. A thing is weighed in parts: one, all its facts, when they fit a page;
 //! else a predicate at a time, a predicate longer than a page in overlapping pages. Each pass records, per audience,
@@ -52,11 +53,16 @@
 //! first: what was never weighed, then the oldest. A share of every pass's calls is kept for names
 //! (`MEMSTORE_DREAM_NAMES`), so aliases are reached whatever the backlog of things.
 //!
+//! It commits as it goes. A pass commits its decisions in batches ([`Budget::commit_every`] decisions, or
+//! [`Budget::commit_secs`] since the last batch), each with the record of the parts and names it weighed to reach
+//! them, and only those: a pass cut off midway (a deploy replacing its pod, the nightly window's timeout) keeps every
+//! batch committed before, and the next pass goes on after them, weighing nothing twice.
+//!
 //! Gated, capped and undoable. The server runs a pass per scope at most once a day (`MEMSTORE_DREAM_SECS`), once 200
 //! new facts (`MEMSTORE_DREAM_FACTS`) wait, within a budget of model calls ([`Budget`]), and only on the scopes
-//! `MEMSTORE_DREAM_ON` names: off by default. Everything a pass commits is one actor, `dream:<model>@<version>`, and
-//! `retract-facts --extractor dream:<model>@<version>` takes back its endings, links, aliases and records at once.
-//! `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
+//! `MEMSTORE_DREAM_ON` names: off by default. Everything a pass commits, every batch, is one actor,
+//! `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>` takes back its endings, links,
+//! aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -210,6 +216,11 @@ pub struct Budget {
     pub parallel: usize,
     /// No call starts after this; what the pass did by then is committed.
     pub until: Option<Instant>,
+    /// Decisions a pass holds before it commits them, as a batch with the record of what it weighed to reach them:
+    /// a pass cut off midway keeps every batch committed before.
+    pub commit_every: usize,
+    /// And the longest it holds anything it decided or weighed: a batch at least this often.
+    pub commit_secs: Duration,
 }
 
 impl Default for Budget {
@@ -220,13 +231,18 @@ impl Default for Budget {
             names: 25,
             parallel: 8,
             until: None,
+            // About a minute of a busy scope's pass (ampup's: ~90 decisions a minute, a commit ~4 s), so a pod
+            // replaced midway loses a minute or two, not the pass.
+            commit_every: 100,
+            commit_secs: Duration::from_secs(120),
         }
     }
 }
 
 impl Budget {
     /// `MEMSTORE_DREAM_CALLS` (default 100), `MEMSTORE_DREAM_AUDIENCES` (default 6), `MEMSTORE_DREAM_NAMES`
-    /// (percent, default 25) and `MEMSTORE_DREAM_PARALLEL` (default 8).
+    /// (percent, default 25), `MEMSTORE_DREAM_PARALLEL` (default 8), and a batch every `MEMSTORE_DREAM_COMMIT_EVERY`
+    /// decisions (default 100) or `MEMSTORE_DREAM_COMMIT_SECS` (default 120).
     pub fn from_env() -> Result<Self> {
         let d = Budget::default();
         let names = match std::env::var("MEMSTORE_DREAM_NAMES") {
@@ -247,6 +263,11 @@ impl Budget {
             names,
             parallel: positive("MEMSTORE_DREAM_PARALLEL", d.parallel)?,
             until: None,
+            commit_every: positive("MEMSTORE_DREAM_COMMIT_EVERY", d.commit_every)?,
+            commit_secs: Duration::from_secs(positive(
+                "MEMSTORE_DREAM_COMMIT_SECS",
+                d.commit_secs.as_secs() as usize,
+            )? as u64),
         })
     }
 }
@@ -339,6 +360,8 @@ pub struct Report {
     pub released: usize,
     /// Parts of things and names recorded as weighed.
     pub recorded: usize,
+    /// Batches committed: decisions with what was weighed to reach them (the releases' commit aside).
+    pub commits: usize,
     /// Every decision, with its evidence and the model's reason: one JSON object each.
     pub decisions: Vec<Value>,
     /// The gate held the pass back (the server's [`tick`]): too soon, or too few new facts.
@@ -360,14 +383,36 @@ pub async fn pass(
     budget: &Budget,
     dry_run: bool,
 ) -> Result<Report> {
-    run(store, scope, ex, budget, dry_run, None).await
+    run(store, scope, ex, budget, dry_run, None, &mut |_| {}).await
+}
+
+/// [`pass`], handing `tell` each decision once its batch is committed (with `dry_run`, once it would be): a pass cut
+/// off midway has told every decision it kept, and none it didn't.
+pub async fn pass_with(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    budget: &Budget,
+    dry_run: bool,
+    tell: &mut (dyn FnMut(&Value) + Send),
+) -> Result<Report> {
+    run(store, scope, ex, budget, dry_run, None, tell).await
 }
 
 /// The server's step for a scope it dreams over (its hourly loop, the nightly maintenance window's dream step):
 /// releases always (no model call), and a pass once `gate.every` has gone by since this dreamer's last pass (its
 /// last commit in the ledger, so restarts and both callers share it) and at least `gate.facts` new facts wait.
 pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Result<Report> {
-    run(store, scope, ex, &gate.budget, false, Some(gate)).await
+    run(
+        store,
+        scope,
+        ex,
+        &gate.budget,
+        false,
+        Some(gate),
+        &mut |_| {},
+    )
+    .await
 }
 
 impl Report {
@@ -379,7 +424,7 @@ impl Report {
             "things": self.things, "clusters": self.clusters,
             "calls": self.calls, "failed": self.failed, "left": self.left, "ended": self.ended,
             "linked": self.linked, "aliased": self.aliased, "refused": self.refused, "released": self.released,
-            "recorded": self.recorded,
+            "recorded": self.recorded, "commits": self.commits,
         })
     }
 }
@@ -668,12 +713,34 @@ fn says_again(a: &str, b: &str) -> bool {
     !short.is_empty() && long.windows(short.len()).any(|w| w == short.as_slice())
 }
 
-/// What one pass commits.
-#[derive(Default)]
-struct Writes {
+/// What a pass has decided and weighed and not yet committed, and where it commits it: a batch at a time
+/// ([`Budget::commit_every`] decisions, or [`Budget::commit_secs`] since the last batch), between model calls, so a
+/// batch holds whole calls: each decision with the record of the parts and names weighed to reach it, and those
+/// alone. A pass cut off midway keeps every batch committed before, and the next pass weighs only what they don't
+/// record as weighed.
+struct Writes<'a> {
+    store: &'a Store,
+    scope: &'a Scope,
+    /// The dreamer, and the actor every batch commits as (`dream:` and the dreamer).
+    reader: &'a str,
+    actor: &'a str,
+    dry_run: bool,
+    /// The newest commit the pass saw: what it weighs is recorded as weighed as of it.
+    seen: i64,
+    every: usize,
+    secs: Duration,
+    /// When the last batch was committed (or the weighing began).
+    since: Instant,
+    /// Told each decision once its batch is committed; `told` of the report's decisions have been.
+    tell: &'a mut (dyn FnMut(&Value) + Send),
+    told: usize,
     records: Vec<Episode>,
     facts: Vec<Fact>,
     closures: Vec<Closure>,
+    /// Hashes of the parts of things and of the names weighed since the last batch, per audience entry.
+    weighed: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    /// Every part and name this pass recorded as weighed (audience entry, names or parts, hash): each once.
+    recorded: HashSet<(String, bool, String)>,
     /// Facts this pass ended, and those it linked as a duplicate, in any audience: each once a pass.
     ended: HashSet<String>,
     dups: HashSet<String>,
@@ -681,34 +748,98 @@ struct Writes {
     ends_of: HashMap<String, usize>,
 }
 
-impl Writes {
+impl Writes<'_> {
     /// A decision's record: an engine document of ids only, filed under `key`, readable by `entry`. It occurred
     /// when the newest fact it rests on became true, so it never makes the memory look newer than it is.
-    /// What a pass weighed for an audience, as a record only the dreamer reads ([`WEIGHED_ACL`]).
-    fn weighed(&mut self, reader: &str, key: String, body: Value, at: i64) {
-        let mut e = Episode::sourced(
-            &format!("{SOURCE}{reader}"),
-            body.to_string().as_bytes(),
-            &[WEIGHED_ACL],
-        )
-        .without_text_index()
-        .version_of(&key);
-        e.occurred_at = at;
-        self.records.push(e);
-    }
-
-    fn record(&mut self, reader: &str, entry: &str, key: String, body: Value, at: i64) -> String {
-        let mut e = Episode::sourced(
-            &format!("{SOURCE}{reader}"),
-            body.to_string().as_bytes(),
-            &[entry],
-        )
-        .without_text_index()
-        .version_of(&key);
+    fn record(&mut self, entry: &str, key: String, body: Value, at: i64) -> String {
+        let mut e = Episode::sourced(self.actor, body.to_string().as_bytes(), &[entry])
+            .without_text_index()
+            .version_of(&key);
         e.occurred_at = at;
         let id = e.episode_id.clone();
         self.records.push(e);
         id
+    }
+
+    /// Parts of things (or, with `names`, names) an audience weighed: recorded as weighed with the next batch.
+    fn weigh(&mut self, entry: &str, names: bool, hashes: impl IntoIterator<Item = String>) {
+        let (parts, named) = self.weighed.entry(entry.to_string()).or_default();
+        if names { named } else { parts }.extend(hashes);
+    }
+
+    /// Whether a batch is due: `every` decisions wait, or `secs` have gone by with anything decided or weighed.
+    fn due(&self) -> bool {
+        let waiting = || {
+            !self.records.is_empty()
+                || self
+                    .weighed
+                    .values()
+                    .any(|(p, n)| !p.is_empty() || !n.is_empty())
+        };
+        self.records.len() >= self.every || (self.since.elapsed() >= self.secs && waiting())
+    }
+
+    /// [`Writes::commit`] when a batch is due.
+    async fn commit_if_due(&mut self, report: &mut Report) -> Result<()> {
+        if self.due() {
+            self.commit(report).await?;
+        }
+        Ok(())
+    }
+
+    /// Commit what waits as one batch: its decisions, and per audience a record of what it weighed (as of the
+    /// newest commit the pass saw: hashes only, read by the dreamer alone, [`WEIGHED_ACL`]). With a dry run,
+    /// nothing is committed and the batch is only counted and told.
+    async fn commit(&mut self, report: &mut Report) -> Result<()> {
+        let mut records = std::mem::take(&mut self.records);
+        let (facts, closures) = (
+            std::mem::take(&mut self.facts),
+            std::mem::take(&mut self.closures),
+        );
+        let decided = records.len();
+        let mut weighed = 0;
+        for (entry, (parts, names)) in std::mem::take(&mut self.weighed) {
+            let mut once = |names: bool, hs: BTreeSet<String>| -> Vec<String> {
+                hs.into_iter()
+                    .filter(|h| self.recorded.insert((entry.clone(), names, h.clone())))
+                    .collect()
+            };
+            let (parts, names) = (once(false, parts), once(true, names));
+            if parts.is_empty() && names.is_empty() {
+                continue;
+            }
+            weighed += parts.len() + names.len();
+            let when = now_micros();
+            let body = json!({"dream": self.reader, "kind": "weighed", "audience": entry, "seen": self.seen,
+                              "at": when, "parts": parts, "names": names});
+            let mut e = Episode::sourced(self.actor, body.to_string().as_bytes(), &[WEIGHED_ACL])
+                .without_text_index()
+                .version_of(&format!("{WEIGHED}{entry}/{when}"));
+            e.occurred_at = self.seen;
+            records.push(e);
+        }
+        self.since = Instant::now();
+        if records.is_empty() {
+            return Ok(());
+        }
+        if !self.dry_run {
+            let started = Instant::now();
+            self.store
+                .commit_derived(self.scope, self.actor, &records, &facts, &[], &closures)
+                .await?;
+            eprintln!(
+                "dream {}: committed {decided} decisions and {weighed} parts and names weighed ({} ms)",
+                self.scope,
+                started.elapsed().as_millis()
+            );
+        }
+        report.recorded += weighed;
+        report.commits += 1;
+        for d in &report.decisions[self.told..] {
+            (self.tell)(d);
+        }
+        self.told = report.decisions.len();
+        Ok(())
     }
 }
 
@@ -769,6 +900,7 @@ async fn run(
     budget: &Budget,
     dry_run: bool,
     gate: Option<&Gate>,
+    tell: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<Report> {
     let reader = dreamer(ex);
     let actor = format!("{SOURCE}{reader}");
@@ -784,6 +916,9 @@ async fn run(
     let mut v = view(store, scope).await?;
     if release(store, scope, &actor, &v, dry_run, &mut report).await? && !dry_run {
         v = view(store, scope).await?;
+    }
+    for d in &report.decisions {
+        tell(d);
     }
     let (schema, ledger) = tokio::try_join!(store.schema(scope, MAIN), store.ledger_rows(scope))?;
     let marks = marks(store, scope, &actor, &v).await?;
@@ -913,7 +1048,27 @@ async fn run(
         return Ok(report);
     }
 
-    let mut writes = Writes::default();
+    let mut writes = Writes {
+        store,
+        scope,
+        reader: &reader,
+        actor: &actor,
+        dry_run,
+        seen,
+        every: budget.commit_every.max(1),
+        secs: budget.commit_secs,
+        since: Instant::now(),
+        told: report.decisions.len(),
+        tell,
+        records: vec![],
+        facts: vec![],
+        closures: vec![],
+        weighed: BTreeMap::new(),
+        recorded: HashSet::new(),
+        ended: HashSet::new(),
+        dups: HashSet::new(),
+        ends_of: HashMap::new(),
+    };
     for (cx, sweep, beyond, clusters) in plans {
         report.audiences.push(cx.entry.to_string());
         // Pages of big things past what one pass weighs of a thing: first in the next pass.
@@ -930,42 +1085,12 @@ async fn run(
                 .min(left)
         };
         let sweep_calls = sweep.len().min(left - kept);
-        let parts = run_sweep(&cx, sweep, sweep_calls, &mut writes, &mut report).await;
+        run_sweep(&cx, sweep, sweep_calls, &mut writes, &mut report).await?;
         let left = budget.calls.saturating_sub(report.calls);
-        let names = run_names(&cx, clusters, left, &mut writes, &mut report).await;
-        if parts.is_empty() && names.is_empty() {
-            continue;
-        }
-        // What this audience weighed, as of the newest commit the pass saw: hashes only.
-        let (mut parts, mut names) = (parts, names);
-        for hs in [&mut parts, &mut names] {
-            hs.sort();
-            hs.dedup();
-        }
-        report.recorded += parts.len() + names.len();
-        let when = now_micros();
-        let body = json!({"dream": cx.reader, "kind": "weighed", "audience": cx.entry, "seen": seen,
-                          "at": when, "parts": parts, "names": names});
-        writes.weighed(
-            cx.reader,
-            format!("{WEIGHED}{}/{when}", cx.entry),
-            body,
-            seen,
-        );
+        run_names(&cx, clusters, left, &mut writes, &mut report).await?;
     }
-    if dry_run || writes.records.is_empty() {
-        return Ok(report);
-    }
-    store
-        .commit_derived(
-            scope,
-            &actor,
-            &writes.records,
-            &writes.facts,
-            &[],
-            &writes.closures,
-        )
-        .await?;
+    // What the batches before left.
+    writes.commit(&mut report).await?;
     Ok(report)
 }
 
@@ -975,7 +1100,9 @@ fn one_valued(schema: Option<&crate::query::schema::Schema>, f: &Fact) -> bool {
 }
 
 /// Release every record whose facts its audience may no longer read: re-ACL it to no one, so its closure, link or
-/// alias stops applying for everyone. Returns whether any was.
+/// alias stops applying for everyone. All of them in one commit (one per 500 records), not a commit each: a source
+/// re-ACLing thousands of episodes left ampup's passes hundreds to release, at about 4 s a commit. Returns whether
+/// any was.
 async fn release(
     store: &Store,
     scope: &Scope,
@@ -1030,16 +1157,25 @@ async fn release(
         report
             .decisions
             .push(json!({"kind": "release", "record": key, "episode": id, "why": why}));
-        if !dry_run {
-            store
-                .change_acl(
-                    scope,
-                    &format!("{actor}/{RELEASE}"),
-                    &AclTarget::Episode(id.to_string()),
-                    &[FORGOTTEN.to_string()],
-                )
-                .await?;
-        }
+    }
+    if !dry_run && !gone.is_empty() {
+        let started = Instant::now();
+        let targets: Vec<AclTarget> = gone
+            .iter()
+            .map(|(id, _)| AclTarget::Episode(id.to_string()))
+            .collect();
+        let n = store
+            .change_acl_all(
+                scope,
+                &format!("{actor}/{RELEASE}"),
+                &targets,
+                &[FORGOTTEN.to_string()],
+            )
+            .await?;
+        eprintln!(
+            "dream {scope}: released {n} records ({} ms)",
+            started.elapsed().as_millis()
+        );
     }
     report.released = gone.len();
     Ok(!gone.is_empty())
@@ -1415,16 +1551,15 @@ fn about(cx: &Audience) -> String {
         .unwrap_or_default()
 }
 
-/// Endings and duplicates over the planned calls, at most `cap` of them, `budget.parallel` at a time. Returns the
-/// parts it weighed.
+/// Endings and duplicates over the planned calls, at most `cap` of them, `budget.parallel` at a time, each call's
+/// decisions and the parts it weighed into the batch, committed as batches fall due.
 async fn run_sweep<'a>(
     cx: &Audience<'a>,
     calls: Vec<Vec<Unit<'a>>>,
     cap: usize,
-    writes: &mut Writes,
+    writes: &mut Writes<'_>,
     report: &mut Report,
-) -> Vec<String> {
-    let mut weighed = vec![];
+) -> Result<()> {
     // What the cap leaves: in the next pass.
     report.left += calls.iter().skip(cap).map(Vec::len).sum::<usize>();
     let about = about(cx);
@@ -1522,7 +1657,7 @@ async fn run_sweep<'a>(
             let key = format!("{ENDS}{}/{}", old.fact_id, by.fact_id);
             let body = json!({"dream": cx.reader, "kind": "ends", "audience": cx.entry,
                               "old": old.fact_id, "by": by.fact_id, "at": now_micros()});
-            let record = writes.record(cx.reader, cx.entry, key, body, by.valid_from);
+            let record = writes.record(cx.entry, key, body, by.valid_from);
             writes.closures.push(Closure {
                 fact_id: old.fact_id.clone(),
                 valid_to: by.valid_from,
@@ -1561,26 +1696,23 @@ async fn run_sweep<'a>(
             let key = format!("{DREAM_SAME}{}/{}", keep.fact_id, dup.fact_id);
             let body = json!({"dream": cx.reader, "kind": "same", "audience": cx.entry,
                               "keep": keep.fact_id, "dup": dup.fact_id, "at": now_micros()});
-            let record = writes.record(
-                cx.reader,
-                cx.entry,
-                key,
-                body,
-                keep.valid_from.max(dup.valid_from),
-            );
+            let record = writes.record(cx.entry, key, body, keep.valid_from.max(dup.valid_from));
             report.linked += 1;
             report.decisions.push(json!({
                 "kind": "same", "audience": cx.entry, "keep": line(keep), "dup": line(dup),
                 "why": why(s), "record": record,
             }));
         }
-        for (t, u) in call.iter().enumerate() {
-            if !capped.contains(&t) {
-                weighed.extend(u.parts.iter().cloned());
-            }
-        }
+        let weighed: Vec<String> = call
+            .iter()
+            .enumerate()
+            .filter(|(t, _)| !capped.contains(t))
+            .flat_map(|(_, u)| u.parts.iter().cloned())
+            .collect();
+        writes.weigh(cx.entry, false, weighed);
+        writes.commit_if_due(report).await?;
     }
-    weighed
+    Ok(())
 }
 
 /// One entity as aliasing weighs it.
@@ -1751,16 +1883,16 @@ fn plan_names<'a>(
 }
 
 /// Aliases over the planned calls, at most `cap` of them: the model says which names one thing, and the main one gets
-/// the others' names as `_alias` facts. Returns the hashes of the names it weighed.
+/// the others' names as `_alias` facts. Each call's aliases and the names it weighed go into the batch, committed as
+/// batches fall due.
 async fn run_names<'a>(
     cx: &Audience<'a>,
     plan: Clusters<'a>,
     cap: usize,
-    writes: &mut Writes,
+    writes: &mut Writes<'_>,
     report: &mut Report,
-) -> Vec<String> {
+) -> Result<()> {
     let Clusters { all, known, calls } = plan;
-    let mut weighed = vec![];
     // What the cap leaves: in the next pass.
     report.left += calls.iter().skip(cap).map(Vec::len).sum::<usize>();
     let goes_by = |a: &Named, b: &Named| {
@@ -1921,7 +2053,7 @@ async fn run_names<'a>(
                 let key = format!("{ALIASES}{}", f.fact_id);
                 let body = json!({"dream": cx.reader, "kind": "alias", "audience": cx.entry,
                                   "fact": f.fact_id, "at": now_micros()});
-                let record = writes.record(cx.reader, cx.entry, key, body, f.valid_from);
+                let record = writes.record(cx.entry, key, body, f.valid_from);
                 f.source_episodes = sources.clone();
                 f.source_episodes.push(record);
                 wrote.push(json!([f.fact_id, f.entity, f.predicate, f.value]));
@@ -1941,9 +2073,13 @@ async fn run_names<'a>(
                 "writes": wrote, "why": flat(a["why"].as_str().unwrap_or_default(), 200),
             }));
         }
-        for members in &call {
-            weighed.extend(members.iter().map(|j| all[*j].hash.clone()));
-        }
+        let weighed: Vec<String> = call
+            .iter()
+            .flatten()
+            .map(|j| all[*j].hash.clone())
+            .collect();
+        writes.weigh(cx.entry, true, weighed);
+        writes.commit_if_due(report).await?;
     }
-    weighed
+    Ok(())
 }
