@@ -740,6 +740,16 @@ pub async fn advise(
     }
     let kept = keep_conversation(store, scope, who, signed, &id, s, conversation).await?;
     let (served, changed) = serve(store, scope, s, found).await?;
+    if let Served::Procedures {
+        situation, text, ..
+    } = &served
+    {
+        asked_in(scope, who, &id, |a| {
+            if !a.procedures.iter().any(|(k, _)| k == situation) {
+                a.procedures.push((situation.clone(), text.clone()));
+            }
+        });
+    }
     if kept || changed {
         crate::qa_log::daily_cap(store, scope, who)
             .await
@@ -983,6 +993,8 @@ impl Moment {
 const MAX_HOOK_ADVICE: usize = 12;
 /// The most lines of a served note one step of the work is handed.
 const STEP_LINES: usize = 3;
+/// The steps of a served skill handed at once: the one the agent is at and the next.
+const STEP_AHEAD: usize = 2;
 /// What each session's hooks asked and handed on, in this process.
 struct Asked {
     /// When it was last used: what a session's hooks left idle is dropped ([`asked_in`]).
@@ -993,6 +1005,9 @@ struct Asked {
     handed: std::collections::HashSet<u64>,
     /// Pieces of advice handed on.
     count: usize,
+    /// The procedures the session was served with no note (`Served::Procedures`), by situation: they are not
+    /// recorded in the session, so the steps of a skill are ranked from here.
+    procedures: Vec<(String, String)>,
 }
 static ASKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Asked>>> =
     std::sync::LazyLock::new(Default::default);
@@ -1020,6 +1035,7 @@ fn asked_in<R>(scope: &Scope, who: &Principal, id: &str, f: impl FnOnce(&mut Ask
         routed: None,
         handed: Default::default(),
         count: 0,
+        procedures: vec![],
     });
     a.used = std::time::Instant::now();
     f(a)
@@ -1062,6 +1078,13 @@ pub fn hand(scope: &Scope, who: &Principal, id: &str, advice: &str) {
     });
 }
 
+/// Whether `line` is a numbered step of a served procedure (`1. **Name**: ...`, or with a checkbox before it).
+fn is_step(line: &str) -> bool {
+    let line = line.trim_start_matches("- [ ] ");
+    line.split_once(". ")
+        .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// What a step of the work gets from the notes its session was served.
 pub enum StepAdvice {
     /// The session was served no note: the task may route afresh.
@@ -1089,8 +1112,35 @@ pub async fn step_advice(
         .as_ref()
         .map(|s| s.served.clone())
         .unwrap_or_default();
+    let procedures = asked_in(scope, who, id, |a| a.procedures.clone());
     if served.is_empty() {
-        return Ok(StepAdvice::NoNote);
+        // A skill is an order: find the step the agent is at, and serve it and the one after.
+        let Some((k, text)) = procedures.last() else {
+            return Ok(StepAdvice::NoNote);
+        };
+        let steps: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|t| is_step(t))
+            .map(str::to_string)
+            .collect();
+        let (order, _) = crate::advice_route::ranked(step, &steps).await;
+        let Some(at) = order.first().copied() else {
+            return Ok(StepAdvice::Nothing);
+        };
+        let mut ahead: Vec<&String> = steps.iter().skip(at).collect();
+        asked_in(scope, who, id, |a| {
+            ahead.retain(|t| !a.handed.contains(&hash_of(t)));
+        });
+        ahead.truncate(STEP_AHEAD);
+        if ahead.is_empty() {
+            return Ok(StepAdvice::Nothing);
+        }
+        let body: Vec<&str> = ahead.iter().map(|t| t.as_str()).collect();
+        return Ok(StepAdvice::Lines(format!(
+            "Situation: `{k}`\nThe step you are at in this procedure, and the one after:\n{}",
+            body.join("\n")
+        )));
     }
     let mut lines: Vec<(String, String)> = vec![];
     for k in served.iter().rev() {
