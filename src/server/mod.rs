@@ -10721,7 +10721,10 @@ async fn get_advice_step(
                         args["max_chars"].as_u64().map(|n| n.max(500) as usize),
                         procedures.unwrap_or_default(),
                     ),
-                    (args["max_chars"].is_null(), args["keep"].as_bool() != Some(false)),
+                    (
+                        args["max_chars"].is_null(),
+                        args["keep"].as_bool() != Some(false)
+                    ),
                     also.clone(),
                 ),
                 error_leads(session, store, who, question, &also),
