@@ -730,7 +730,21 @@ pub async fn call_on(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let mut creds = Credentials::load_for(server, org)?
+    call_as(server, org, org, team, method, path, body).await
+}
+
+/// A request to `server` with the sign-in kept for `signed_in` (an org's own, else the server's), selecting
+/// `org` and `team`: `join` asks who it signed in as before any org is selected, with the sign-in it just made.
+async fn call_as(
+    server: &str,
+    signed_in: Option<&str>,
+    org: Option<&str>,
+    team: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let mut creds = Credentials::load_for(server, signed_in)?
         .with_context(|| format!("not signed in to {server}: run {}", sign_in_hint()))?;
     let bearer = creds.bearer().await?;
     let url = format!("{server}{path}");
@@ -782,11 +796,13 @@ pub async fn join(
     println!("Signed in as {}", creds.user);
     let mut ctx = Context::default();
     ctx.set("server", Some(server))?;
-    let me = call_on(server, None, None, "GET", "/me", None).await?;
+    // Through an org's own provider the sign-in is kept under that org (`<server>#<org>`), not the server.
+    let signed_in = creds.org();
+    let me = call_as(server, signed_in, None, None, "GET", "/me", None).await?;
     let member_of = |o: &str| me["memberships"].get(o).is_some();
     let org = match org {
         Some(o) if member_of(o) => o.to_string(),
-        Some(o) => return request_join(server, o, &creds.user, &me).await,
+        Some(o) => return request_join(server, signed_in, o, &creds.user, &me).await,
         None => {
             let orgs: Vec<String> = me["memberships"]
                 .as_object()
@@ -806,7 +822,7 @@ pub async fn join(
                             creds.user
                         )
                     };
-                    return request_join(server, &o, &creds.user, &me).await;
+                    return request_join(server, signed_in, &o, &creds.user, &me).await;
                 }
                 many => {
                     let list = many.join(", ");
@@ -876,7 +892,13 @@ fn choose(prompt: &str, options: &[String]) -> Result<Option<String>> {
 
 /// Ask to join `org` on `server` as the signed-in person (the directory doesn't hold them there): the org's
 /// admins are emailed to approve. Asked already: says so. Once approved, the next `join` gets in.
-async fn request_join(server: &str, org: &str, user: &str, me: &Value) -> Result<()> {
+async fn request_join(
+    server: &str,
+    signed_in: Option<&str>,
+    org: &str,
+    user: &str,
+    me: &Value,
+) -> Result<()> {
     let waiting = me["pending"]
         .as_array()
         .is_some_and(|p| p.iter().any(|o| o == org));
@@ -887,7 +909,7 @@ async fn request_join(server: &str, org: &str, user: &str, me: &Value) -> Result
         return Ok(());
     }
     let body = json!({"op": "request_join", "org": org});
-    match call_on(server, None, None, "POST", "/admin", Some(body)).await {
+    match call_as(server, signed_in, None, None, "POST", "/admin", Some(body)).await {
         Ok(_) => println!(
             "{user} isn't a member of {org} on {server} yet: asked to join it. The org's admins have been emailed to approve; once they do, run this again."
         ),
