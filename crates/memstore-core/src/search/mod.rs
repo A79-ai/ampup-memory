@@ -119,11 +119,35 @@ pub fn recency_bias(at: i64, as_of: Option<i64>) -> f32 {
 }
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
 pub const VEC_INDEX_ROWS: usize = 20_000;
-/// IVF partitions probed per vector search: all of them (a part has ~sqrt(rows) partitions,
-/// so up to ~260k rows). Measured on 87k facts: probing 32 of 295 changed 22% of the top 15
-/// and cost 8 points on R1; probing all gives the exact top 15 at 58 ms vs 132 ms for a scan
-/// without the index, whose layout is what makes it faster.
-pub const NPROBES: usize = 512;
+/// The vector index a part gets: IVF_SQ, about sqrt(rows) partitions, each vector held as one byte a
+/// dimension. It replaced IVF_FLAT (four bytes a dimension), whose index of staging's ampup facts (868k rows,
+/// 5.3 GB) outgrew the index cache, so each search read it again from object storage: 7–28 s.
+pub fn vec_index(rows: usize) -> lance::index::vector::VectorIndexParams {
+    lance::index::vector::VectorIndexParams::with_ivf_sq_params(
+        lance_linalg::distance::MetricType::L2,
+        lance_index::vector::ivf::IvfBuildParams::new(((rows as f64).sqrt() as usize).max(1)),
+        Default::default(),
+    )
+}
+/// What Lance names the index [`vec_index`] builds; a part whose vector index is another kind is rebuilt.
+pub const VEC_INDEX_KIND: &str = "IVF_SQ";
+/// IVF partitions a vector search probes (`MEMSTORE_INDEX_NPROBES`): all of them. Measured on a copy of ampup's
+/// 868k facts with 38 real asks and 200 facts as queries: 40 ms, and 0.97 of the exact top 15 (0.99 of the top
+/// 300); probing 320 of 931 partitions took 15 ms but kept 0.935 of an ask's top 15.
+const NPROBES: usize = 1 << 20;
+/// When set (`MEMSTORE_INDEX_REFINE`), a vector search ranks this many times the rows asked for by their
+/// one-byte vectors, then those again by their full vectors: exact top 15 (1.00), but each search then reads
+/// that many rows from object storage (about 1 s for 600 from GCS), so it is off.
+const REFINE: u32 = 0;
+
+/// Sets how a vector search on an indexed part probes and refines (see [`vec_index`]).
+pub fn probe(scan: &mut lance::dataset::scanner::Scanner) {
+    scan.minimum_nprobes(index_knob("NPROBES", NPROBES));
+    let refine = index_knob("REFINE", REFINE as usize) as u32;
+    if refine > 0 {
+        scan.refine(refine);
+    }
+}
 /// Most unindexed facts one search embeds (see `search_with`).
 pub const TAIL_EMBED_MAX: usize = 500;
 /// Vectors of unindexed facts and passages by text, so repeated searches don't re-embed the same
@@ -1186,11 +1210,22 @@ pub(crate) async fn build_index(
                 .any(|i| i.fragment_bitmap.as_ref().is_some_and(|b| b.contains(id)))
         })
     };
-    if !mine.is_empty() && ds.fragments().iter().all(|f| covered(f.id)) {
+    // A vector index of another kind than `vec_index` builds is rebuilt, not extended.
+    let stale = !mine.is_empty()
+        && matches!(index_type, IndexType::Vector)
+        && !ds
+            .index_statistics(name)
+            .await
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|s| s["index_type"] == VEC_INDEX_KIND);
+    if !stale && !mine.is_empty() && ds.fragments().iter().all(|f| covered(f.id)) {
         return Ok(());
     }
     let uri = ds.uri().to_string();
-    if !mine.is_empty() {
+    if stale {
+        eprintln!("memstore: rebuilding index {name} of {uri} as {VEC_INDEX_KIND}");
+    } else if !mine.is_empty() {
         // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
         // for staging's ampup passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
         // Deltas accumulate, one per update, until `tidy` merges them.
@@ -1729,8 +1764,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             .await?;
         }
         // Small parts are searched by a flat scan of their embeddings; past VEC_INDEX_ROWS that
-        // scan dominates search time, so the part gets an IVF index (exact distances within the
-        // probed partitions; about sqrt(rows) partitions, all probed: see NPROBES).
+        // scan dominates search time, so the part gets a vector index (see `vec_index`).
         let rows = ds.count_rows(None).await?;
         if rows >= VEC_INDEX_ROWS {
             build_index(
@@ -1738,10 +1772,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 &["vec"],
                 IndexType::Vector,
                 "vec",
-                &lance::index::vector::VectorIndexParams::ivf_flat(
-                    (rows as f64).sqrt() as usize,
-                    lance_linalg::distance::MetricType::L2,
-                ),
+                &vec_index(rows),
             )
             .await?;
         }
@@ -2565,7 +2596,7 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
         }
         if rows::nearest_flat(ds, "vec", &q, 1, None).await?.is_none() {
             let mut scan = ds.scan();
-            scan.nearest("vec", &q, 1)?.nprobes(NPROBES);
+            probe(scan.nearest("vec", &q, 1)?);
             rows::ids(scan).await?;
         }
     }
@@ -2952,7 +2983,7 @@ async fn ranked(
             }
             match signal {
                 None => {
-                    scan.nearest("vec", &q_vec, fetch)?.nprobes(NPROBES);
+                    probe(scan.nearest("vec", &q_vec, fetch)?);
                 }
                 Some(s) => {
                     scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
@@ -3648,10 +3679,7 @@ mod index_tests {
             .await
             .unwrap()
             .unwrap();
-        let ivf = lance::index::vector::VectorIndexParams::ivf_flat(
-            4,
-            lance_linalg::distance::MetricType::L2,
-        );
+        let ivf = vec_index(16);
         let fts = InvertedIndexParams::default();
         build_index(&mut ds, &["vec"], IndexType::Vector, "vec", &ivf)
             .await

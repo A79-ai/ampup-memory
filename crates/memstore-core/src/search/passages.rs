@@ -674,10 +674,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
                 &["vec"],
                 IndexType::Vector,
                 "vec",
-                &lance::index::vector::VectorIndexParams::ivf_flat(
-                    (rows as f64).sqrt() as usize,
-                    lance_linalg::distance::MetricType::L2,
-                ),
+                &search::vec_index(rows),
             )
             .await?;
         }
@@ -848,7 +845,7 @@ pub async fn warm(
         .is_none()
     {
         let mut scan = ds.scan();
-        scan.nearest("vec", q, 1)?.nprobes(search::NPROBES);
+        search::probe(scan.nearest("vec", q, 1)?);
         search::rows::ids(scan).await?;
     }
     Ok(())
@@ -1102,7 +1099,7 @@ pub async fn search(
                     scan.filter(f)?.prefilter(true);
                 }
                 if by_vector {
-                    scan.nearest("vec", &q_vec, fetch)?.nprobes(search::NPROBES);
+                    search::probe(scan.nearest("vec", &q_vec, fetch)?);
                 } else {
                     scan.full_text_search(
                         FullTextSearchQuery::new(fts.clone()).limit(Some(fetch as i64)),
