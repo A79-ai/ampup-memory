@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use memstore_client::{client, hook};
+use memstore_client::{client, hook, update};
 
 /// The release this was built as (`v0.1.0-rc.7`, from the release workflow), else the crate's version: the
 /// plugin compares it with the latest release to keep the client current.
@@ -78,6 +78,9 @@ enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
+    /// Install the newest release over this binary, if it is newer (a session's start runs this in the background)
+    #[command(hide = true)]
+    Update,
 }
 
 #[tokio::main]
@@ -93,13 +96,19 @@ async fn main() -> Result<()> {
             team,
             no_browser,
             sso,
-        } => client::join(&server, org.as_deref(), team.as_deref(), no_browser, sso).await,
+        } => {
+            update::before_sign_in(VERSION).await;
+            client::join(&server, org.as_deref(), team.as_deref(), no_browser, sso).await
+        }
         Cmd::Hook {
             event,
             args,
             harness,
             session,
         } => {
+            if event == "session-start" && std::env::var_os("MEMSTORE_HOOK_DETACHED").is_none() {
+                update::in_background(VERSION);
+            }
             let r = match hook::Harness::parse(&harness) {
                 Ok(_) if event == "outcome" => hook::outcome(session.as_deref(), &args).await,
                 Ok(h) => hook::run_in(&event, h).await,
@@ -119,5 +128,9 @@ async fn main() -> Result<()> {
             filters,
             refresh,
         } => hook::metric(&name, evidence, limit, filters.as_deref(), refresh).await,
+        Cmd::Update => {
+            update::now(VERSION).await;
+            Ok(())
+        }
     }
 }
