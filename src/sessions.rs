@@ -127,6 +127,22 @@ fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args[key].as_str().map(str::trim).filter(|t| !t.is_empty())
 }
 
+/// The first thing a hook's transcript has the user say (its `User: ` lines), past what the harness said for them:
+/// a compacted conversation's summary, an interruption, a loaded tool.
+fn first_said(transcript: &str) -> Option<&str> {
+    transcript
+        .lines()
+        .filter_map(|l| l.strip_prefix("User: "))
+        .map(str::trim)
+        .find(|t| {
+            !t.is_empty()
+                && !t.starts_with("This session is being continued")
+                && !t.starts_with("[Request interrupted")
+                && !t.starts_with("Tool loaded.")
+                && !t.starts_with('<')
+        })
+}
+
 /// Opens a session for `who`, its transcript to be kept to `acl`, with the id `named` if the caller named one
 /// (else a new one). Its row is held in [`BUFFER`] at once, so its steps find it; the caller records its advice
 /// with [`opened`], or drops it with [`abandon`].
@@ -355,6 +371,17 @@ fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: L
 /// Holds session row `l` (written by `actor`) for the next flush.
 fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
     hold(&mut BUFFER.lock().unwrap(), store, scope, actor, l);
+}
+
+/// Names session `l`'s task `question`, its first ask, if it has none: a session a harness's start hook opened
+/// before anything was asked, most of which are left open and end idle, with no end to name it.
+pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, question: &str) {
+    let question = question.trim();
+    if !l.question.trim().is_empty() || question.is_empty() || question == "-" {
+        return;
+    }
+    l.question = crate::hook::redact(&head(question, MAX_CONTEXT));
+    put(store, scope, who.user(), l.clone());
 }
 
 /// How often held session rows are committed: `MEMSTORE_SESSION_FLUSH_SECS`, default 60.
@@ -1567,8 +1594,9 @@ pub async fn end(
     s.ended_at = Some(now_micros());
     // A session opened before anything was asked (a harness's start hook) takes the task its end names (the
     // first prompt), so its transcript says what it was for.
+    // One ended idle names none: the first thing its conversation has the user say stands in.
     if l.question.trim().is_empty()
-        && let Some(t) = text(args, "task")
+        && let Some(t) = text(args, "task").or_else(|| transcript.as_deref().and_then(first_said))
     {
         l.question = crate::hook::redact(&head(t, MAX_CONTEXT));
     }

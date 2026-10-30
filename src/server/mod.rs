@@ -5656,7 +5656,7 @@ async fn handle(
                     &question,
                     conversation,
                     (format, max_chars, procedures),
-                    false,
+                    (false, args["keep"].as_bool() != Some(false)),
                     also.clone(),
                 ),
                 error_leads(&session, &store, &who, &question, &also),
@@ -10412,7 +10412,7 @@ async fn session_advice(
     question: &str,
     conversation: Option<&str>,
     asked: Asked,
-    agent: bool,
+    (agent, keep): (bool, bool),
     also: Vec<Session>,
 ) -> Result<std::sync::Arc<crate::sessions::Served>> {
     use crate::sessions::Served;
@@ -10421,11 +10421,16 @@ async fn session_advice(
             crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
         );
     }
-    let l = crate::sessions::find(store, session.scope(), who, id).await?;
+    let mut l = crate::sessions::find(store, session.scope(), who, id).await?;
     // An ended session is refused before any routing, as its step would be: an agent hears why at once, never
     // "still being looked up" and a failure later.
     if l.session.as_ref().is_some_and(|s| s.ended_at.is_some()) {
         return Err(crate::runs::Refused(format!("session {} has ended", l.answer_id)).into());
+    }
+    // Named before routing, which may fail: the session's task is there whatever it is served. Not with `keep:
+    // false` (MEMSTORE_CAPTURE=off), where nothing the user said is kept.
+    if keep {
+        crate::sessions::name_task(store, session.scope(), who, &mut l, question);
     }
     let signed = provenance(who, "");
     if !agent {
@@ -10716,7 +10721,7 @@ async fn get_advice_step(
                         args["max_chars"].as_u64().map(|n| n.max(500) as usize),
                         procedures.unwrap_or_default(),
                     ),
-                    args["max_chars"].is_null(),
+                    (args["max_chars"].is_null(), args["keep"].as_bool() != Some(false)),
                     also.clone(),
                 ),
                 error_leads(session, store, who, question, &also),
