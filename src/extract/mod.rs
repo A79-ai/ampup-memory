@@ -148,9 +148,9 @@ async fn google_token() -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
-/// Tokens the extraction model read (`in`) and wrote (`out`) since the server started, from each reply's
-/// `usage` (extraction and aggregation; not `ask_memory`'s answers, which go through Vertex). Served on
-/// `/metrics` as `memstore_model_tokens_total`.
+/// Tokens the extraction model read (`in`, and of those `in_cached`, read from the provider's prompt cache) and
+/// wrote (`out`) since the server started, from each reply's `usage` (extraction and aggregation; not
+/// `ask_memory`'s answers, which go through Vertex). Served on `/metrics` as `memstore_model_tokens_total`.
 pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
     std::sync::LazyLock::new(|| {
         prometheus::IntCounterVec::new(
@@ -832,15 +832,46 @@ impl Extractor {
         self.complete_whole_if(prompt, max_tokens, |_| true).await
     }
 
+    /// [`Extractor::complete_with`] with `system`, a part that is the same from call to call (a router's
+    /// instructions and index), sent ahead of `prompt` as the request's system message, where the provider's
+    /// prompt cache can keep it: the next call with the same `system` reads it from there instead of paying for it
+    /// again. Anthropic, and Claude on OpenRouter, cache nothing they aren't told to, so it is marked for them
+    /// (`cache_control`), and Claude on Bedrock gets a cache point; OpenAI, Gemini and other OpenAI-compatible
+    /// providers keep a long unchanged prefix on their own. A part shorter than the model's least cacheable prefix
+    /// is sent all the same and isn't cached. The model reads what it read as one prompt, `system`, a blank line,
+    /// then `prompt`: so the training log records it.
+    pub(crate) async fn complete_cached_with(
+        &self,
+        system: &str,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> Result<String> {
+        Ok(self
+            .complete_whole_in(Some(system), prompt, max_tokens, |_| true)
+            .await?
+            .0)
+    }
+
     async fn complete_whole_if(
         &self,
         prompt: &str,
         max_tokens: u32,
         usable: fn(&str) -> bool,
     ) -> Result<(String, bool)> {
+        self.complete_whole_in(None, prompt, max_tokens, usable)
+            .await
+    }
+
+    async fn complete_whole_in(
+        &self,
+        system: Option<&str>,
+        prompt: &str,
+        max_tokens: u32,
+        usable: fn(&str) -> bool,
+    ) -> Result<(String, bool)> {
         let temperature = takes_temperature(&self.model);
         match self
-            .complete_once(prompt, max_tokens, temperature, usable)
+            .complete_once(system, prompt, max_tokens, temperature, usable)
             .await
         {
             // A model that refuses a temperature (newer Claude models deprecate it) is asked again without
@@ -853,7 +884,8 @@ impl Extractor {
                         self.model
                     );
                 }
-                self.complete_once(prompt, max_tokens, false, usable).await
+                self.complete_once(system, prompt, max_tokens, false, usable)
+                    .await
             }
             r => r,
         }
@@ -861,6 +893,7 @@ impl Extractor {
 
     async fn complete_once(
         &self,
+        system: Option<&str>,
         prompt: &str,
         max_tokens: u32,
         temperature: bool,
@@ -868,8 +901,12 @@ impl Extractor {
     ) -> Result<(String, bool)> {
         let (url, body) = match self.api {
             Api::OpenAi => {
-                let mut body = json!({"model": self.model,
-                                      "messages": [{"role": "user", "content": prompt}]});
+                let mut messages = vec![];
+                if let Some(s) = system {
+                    messages.push(json!({"role": "system", "content": self.system_content(s)}));
+                }
+                messages.push(json!({"role": "user", "content": prompt}));
+                let mut body = json!({"model": self.model, "messages": messages});
                 if temperature {
                     body["temperature"] = json!(0);
                 }
@@ -886,6 +923,9 @@ impl Extractor {
                 if !thinks() {
                     body["thinking"] = json!({"type": "disabled"});
                 }
+                if let Some(s) = system {
+                    body["system"] = json!([{"type": "text", "text": s, "cache_control": {"type": "ephemeral"}}]);
+                }
                 (format!("{}/messages", self.url), body)
             }
             Api::Bedrock => {
@@ -894,6 +934,14 @@ impl Extractor {
                 if temperature {
                     body["inferenceConfig"]["temperature"] = json!(0);
                 }
+                if let Some(s) = system {
+                    let mut parts = vec![json!({"text": s})];
+                    // Converse caches only where a model takes cache points (Claude's); another refuses one.
+                    if self.model.contains("anthropic.claude") {
+                        parts.push(json!({"cachePoint": {"type": "default"}}));
+                    }
+                    body["system"] = json!(parts);
+                }
                 (format!("{}/model/{}/converse", self.url, self.model), body)
             }
         };
@@ -901,6 +949,11 @@ impl Extractor {
         if self.batch {
             body["max_tokens"] = json!(max_tokens);
         }
+        let whole_prompt = match system {
+            Some(s) => std::borrow::Cow::Owned(format!("{s}\n\n{prompt}")),
+            None => std::borrow::Cow::Borrowed(prompt),
+        };
+        let prompt: &str = &whole_prompt;
         // The same request, asked before and answered in full, is answered from the model-call cache: the reply
         // the API gave then, read as a fresh one is, and counted as cached rather than paid.
         let cached = cache::key(&self.backend, &self.model, &body.to_string());
@@ -994,10 +1047,46 @@ impl Extractor {
                 &v["usage"]["prompt_tokens"],
                 &v["usage"]["completion_tokens"],
             ),
-            Api::Anthropic => (&v["usage"]["input_tokens"], &v["usage"]["output_tokens"]),
-            Api::Bedrock => (&v["usage"]["inputTokens"], &v["usage"]["outputTokens"]),
+            // Anthropic and Bedrock count the prompt their cache read or kept apart from the rest of it: `in` is
+            // the whole prompt, as OpenAI's `prompt_tokens` is.
+            Api::Anthropic => {
+                let u = &v["usage"];
+                let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                let read = n("input_tokens")
+                    + n("cache_read_input_tokens")
+                    + n("cache_creation_input_tokens");
+                return (read, n("output_tokens"));
+            }
+            Api::Bedrock => {
+                let u = &v["usage"];
+                let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                let read =
+                    n("inputTokens") + n("cacheReadInputTokens") + n("cacheWriteInputTokens");
+                return (read, n("outputTokens"));
+            }
         };
         (read.as_u64().unwrap_or(0), wrote.as_u64().unwrap_or(0))
+    }
+
+    /// Of a reply's input tokens, those the provider read from its prompt cache.
+    fn prompt_cache_read(&self, v: &Value) -> u64 {
+        let n = match self.api {
+            Api::OpenAi => &v["usage"]["prompt_tokens_details"]["cached_tokens"],
+            Api::Anthropic => &v["usage"]["cache_read_input_tokens"],
+            Api::Bedrock => &v["usage"]["cacheReadInputTokens"],
+        };
+        n.as_u64().unwrap_or(0)
+    }
+
+    /// A system message's content on an OpenAI-compatible API: for Claude on OpenRouter, a text part marked for
+    /// the prompt cache (OpenRouter passes `cache_control` on to Anthropic); elsewhere the text, as OpenAI and
+    /// Gemini cache an unchanged prefix on their own.
+    fn system_content(&self, s: &str) -> Value {
+        if self.backend == "openrouter" && self.model.starts_with("anthropic/") {
+            json!([{"type": "text", "text": s, "cache_control": {"type": "ephemeral"}}])
+        } else {
+            json!(s)
+        }
     }
 
     /// Whether a reply is a whole answer the model-call cache may keep: no error in it, and the model stopped on
@@ -1092,6 +1181,9 @@ impl Extractor {
         cache::CALLS.with_label_values(&["miss"]).inc();
         MODEL_TOKENS.with_label_values(&["in"]).inc_by(read);
         MODEL_TOKENS.with_label_values(&["out"]).inc_by(wrote);
+        MODEL_TOKENS
+            .with_label_values(&["in_cached"])
+            .inc_by(self.prompt_cache_read(v));
         // And the hour's usage, by the model's family (`crate::usage`).
         crate::usage::METER.tokens(&self.model, read + wrote);
         // And this extractor's own count, for what one run (a backfill) spends.

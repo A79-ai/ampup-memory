@@ -297,11 +297,13 @@ pub(crate) async fn record(call: Call<'_>) {
         refs["also_read"] = json!(also);
     }
     ctx.0.calls.lock().unwrap().push(id.clone());
-    // The body without its prompt: what else was asked of the API (thinking, temperature).
+    // The body without its prompt (its messages, and a system part sent apart for the prompt cache, which
+    // `prompt` holds whole): what else was asked of the API (thinking, temperature).
     let mut params = call.body.clone();
     if let Some(o) = params.as_object_mut() {
         o.remove("messages");
         o.remove("model");
+        o.remove("system");
     }
     let record = json!({
         "v": 1, "id": id, "ts": chrono::Utc::now().to_rfc3339(), "memstore": env!("CARGO_PKG_VERSION"),

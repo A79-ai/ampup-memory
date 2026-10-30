@@ -63,10 +63,20 @@ async fn router(seen: Arc<Mutex<Vec<String>>>) -> u16 {
                     }
                 };
                 let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let prompt = req["messages"][0]["content"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
+                // Every message, in order: the router sends its instructions and index as a system part
+                // (a string, or text parts with a cache marker), and the question as the user message.
+                let prompt = req["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| match &m["content"] {
+                        Value::Array(parts) => {
+                            parts.iter().filter_map(|p| p["text"].as_str()).collect()
+                        }
+                        c => c.as_str().unwrap_or_default().to_string(),
+                    })
+                    .collect::<Vec<String>>()
+                    .join("\n\n");
                 seen.lock().unwrap().push(prompt.clone());
                 // The question is after the instructions; each index line is "- `key`: text".
                 let question = prompt
