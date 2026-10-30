@@ -620,6 +620,93 @@ pub(crate) fn session_note(source: &str) -> bool {
     last.len() == 36 && last.chars().filter(|c| *c == '-').count() == 4
 }
 
+/// The most of each kind of note [`bearing_on`] hands.
+const BEARING: usize = 8;
+
+/// Of `notes` (what [`for_session`] read: the user's own and the team's, newest first, each `(day) text`), the
+/// ones that bear on `task`, newest first, at most [`BEARING`] of each: the ones a decisions model finds the agent
+/// should know or honour doing it (one request for all of them), or, with no decisions model or when it fails, the
+/// ones that share a word with the task. Handed whole, the newest twenty were mostly about other work: replaying 8
+/// real Claude Code sessions on the ampup org, each began with the same 13, from competitor positioning to a blog's
+/// tone, whatever the task was.
+pub async fn bearing_on(
+    task: &str,
+    (mine, team): (Vec<String>, Vec<String>),
+) -> (Vec<String>, Vec<String>) {
+    let all: Vec<&String> = mine.iter().chain(&team).collect();
+    if all.is_empty() || task.trim().is_empty() {
+        return (mine, team);
+    }
+    let keep: Vec<bool> = match judged(task, &all).await {
+        Some(k) => k,
+        None => {
+            let informative: Vec<String> = crate::search::terms(task)
+                .into_iter()
+                .filter(|t| crate::search::informative(t))
+                .collect();
+            let words = crate::search::stems(&informative.join(" "));
+            all.iter()
+                .map(|n| crate::search::stems(n).iter().any(|w| words.contains(w)))
+                .collect()
+        }
+    };
+    let (kept_mine, kept_team) = keep.split_at(mine.len());
+    let pick = |notes: Vec<String>, keep: &[bool]| -> Vec<String> {
+        notes
+            .into_iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(n, _)| n)
+            .take(BEARING)
+            .collect()
+    };
+    (pick(mine, kept_mine), pick(team, kept_team))
+}
+
+/// Whether each of `notes` bears on `task`, as a decisions model judges it; none with no model or when it fails.
+async fn judged(task: &str, notes: &[&String]) -> Option<Vec<bool>> {
+    let d = crate::decide::Decider::from_env().ok().flatten()?;
+    let questions = notes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            (
+                format!("note{i}"),
+                crate::decide::Question::Likely(format!(
+                    "The state is a task a user gave an AI agent. Should the agent know or honour this note, which \
+                     the user or their team asked to be remembered, while doing that task? Answer low for a note \
+                     about other work, another project or another topic: {}",
+                    n.replace('\n', " ")
+                )),
+            )
+        })
+        .collect();
+    let state = serde_json::json!(task.chars().take(3_000).collect::<String>());
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        d.decide(&state, questions),
+    )
+    .await
+    {
+        Ok(Ok(a)) => Some(
+            (0..notes.len())
+                .map(|i| {
+                    a.get(&format!("note{i}"))
+                        .is_some_and(|a| a.likely() >= 0.5)
+                })
+                .collect(),
+        ),
+        Ok(Err(e)) => {
+            eprintln!("remembered notes: the decisions model failed, kept by shared words: {e:#}");
+            None
+        }
+        Err(_) => {
+            eprintln!("remembered notes: no decisions within 5s, kept by shared words");
+            None
+        }
+    }
+}
+
 /// `out` (`start_session`'s answer) with what the user and their team asked to be remembered.
 pub fn with_remembered(out: String, (mine, team): (Vec<String>, Vec<String>)) -> String {
     if mine.is_empty() && team.is_empty() {

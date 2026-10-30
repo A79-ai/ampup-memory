@@ -9204,6 +9204,11 @@ async fn mcp(
                         eprintln!("start_session: reading what {} asked to be remembered failed: {e:#}", who.user());
                         Default::default()
                     });
+                    // With what the user asked, only the notes that bear on it.
+                    let remembered = match args["context"].as_str().map(str::trim).filter(|c| !c.is_empty()) {
+                        Some(c) => crate::keep::bearing_on(c, remembered).await,
+                        None => remembered,
+                    };
                     started
                         .map(|(l, served)| {
                             // What the user opened with is checked for what to keep once the session answered.
@@ -10177,6 +10182,10 @@ fn advice_tool() -> Value {
                 "properties": {
                     "kind": {"type": "string", "enum": ["pre_tool", "post_tool", "stop"]},
                     "tool": {"type": "string"}, "args": {}, "result": {}, "error": {}}},
+            "remembered": {"type": "boolean", "description": "With session_id, at a task's first ask: the answer \
+                is JSON, the advice as `text` with the notes the user and their team asked to be remembered that \
+                bear on the task (`remembered_for_you`, `team_shared`). The harness's hooks send it; an agent \
+                needn't."},
             "keep": KEEP_ARG.clone(),
         }},
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
@@ -10539,10 +10548,41 @@ async fn get_advice_tool(
     writes: Writes,
     args: &Value,
 ) -> Result<String> {
-    let text = Box::pin(get_advice_step(
-        state, session, store, scope, who, via, writes, args,
-    ))
-    .await?;
+    // A hook's first ask of a session (`remembered`) is answered with the notes that bear on its task, alongside the
+    // advice: the session's start, which hands notes otherwise, came before the task was known.
+    let remembered = args["remembered"].as_bool() == Some(true)
+        && args["decide"].as_bool() != Some(true)
+        && args["event"].is_null()
+        && writes == Writes::Scope;
+    let (text, notes) = tokio::join!(
+        Box::pin(get_advice_step(
+            state, session, store, scope, who, via, writes, args,
+        )),
+        async {
+            match remembered {
+                true => Some(
+                    crate::keep::for_session(session, store, who, state.fixed())
+                        .await
+                        .unwrap_or_else(|e| {
+                            eprintln!(
+                                "get_advice: reading what {} asked to be remembered failed: {e:#}",
+                                who.user()
+                            );
+                            Default::default()
+                        }),
+                ),
+                false => None,
+            }
+        }
+    );
+    let text = text?;
+    if let Some(notes) = notes {
+        let question = args["question"].as_str().unwrap_or_default();
+        let (mine, team) = crate::keep::bearing_on(question, notes).await;
+        return Ok(
+            json!({"text": text, "remembered_for_you": mine, "team_shared": team}).to_string(),
+        );
+    }
     if args["decide"].as_bool() != Some(true) || !text.starts_with("Situation: ") {
         return Ok(text);
     }

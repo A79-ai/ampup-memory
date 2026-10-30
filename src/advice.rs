@@ -2218,11 +2218,15 @@ async fn route(
         .collect();
     // A decisions model picks among the best ranked lines when there is one (`crate::advice_route::decide`): one
     // request, no key to parse. The chat router, as before, without one or when it fails.
-    let decided = match crate::decide::Decider::from_env() {
-        Ok(Some(d)) => {
+    let decider = crate::decide::Decider::from_env().unwrap_or_else(|e| {
+        eprintln!("advice: no decisions model ({e:#}), the chat router routes");
+        None
+    });
+    let decided = match &decider {
+        Some(d) => {
             let texts: Vec<String> = lines.iter().map(|(_, t, _)| t.clone()).collect();
             let keys: Vec<&str> = lines.iter().map(|(k, _, _)| k.as_str()).collect();
-            match Box::pin(decide_logged(&d, session.scope(), question, &texts, &keys)).await {
+            match Box::pin(decide_logged(d, session.scope(), question, &texts, &keys)).await {
                 Ok(pick) => Some(pick),
                 Err(e) => {
                     eprintln!("advice: the decisions model failed, the chat router routes: {e:#}");
@@ -2230,12 +2234,13 @@ async fn route(
                 }
             }
         }
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("advice: no decisions model ({e:#}), the chat router routes");
-            None
-        }
+        None => None,
     };
+    // What the decisions model routed is served only if, read whole, it is for this very task
+    // (`crate::advice_route::fits`).
+    let check_fit = decider
+        .as_ref()
+        .filter(|_| matches!(decided, Some(Some(_))));
     let (i, shortlist) = match decided {
         Some(Some(i)) => {
             crate::phases::mark("routed");
@@ -2383,6 +2388,11 @@ async fn route(
     }
     let noted = note.is_some();
     let (text, dropped) = fit(note, procedures, more, format, max_chars);
+    if let Some(d) = check_fit
+        && !crate::advice_route::fits(d, question, &text).await
+    {
+        return Ok(None);
+    }
     // A procedure left out to fit is named in the text, not served.
     served.truncate(served.len().saturating_sub(dropped));
     Ok(Some(Advised {

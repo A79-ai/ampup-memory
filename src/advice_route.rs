@@ -245,6 +245,50 @@ pub async fn decide(
     }
 }
 
+/// `MEMSTORE_ADVICE_FIT_MIN`: how likely the decisions model must find routed advice to be for the very task asked
+/// for it to be served ([`fits`], default 0.5).
+pub fn fit_min() -> f64 {
+    std::env::var("MEMSTORE_ADVICE_FIT_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.5)
+}
+
+/// Whether `advice`, which [`decide`] routed `question` to, is for that very task, as the decisions model judges it
+/// reading the advice whole. [`decide`] asks of each line's one-line description whether the question is that kind
+/// of task, and a skill for another change in the same area, on the same files or about the same feature passes that
+/// as readily as the right one: replaying 8 real Claude Code sessions on the ampup org, all 5 compiled skills served
+/// were of that kind, picked at 0.67 to 0.93. A model that fails or is slow serves nothing.
+pub async fn fits(d: &crate::decide::Decider, question: &str, advice: &str) -> bool {
+    let head: String = advice.chars().take(3_000).collect();
+    let state = serde_json::json!({"request": question, "advice": head});
+    let q = crate::decide::Question::Likely(
+        "An AI agent was given the request above, and the advice above was found for it. Is the advice for this \
+         very task, so that following it is what doing the request takes? Answer low when it is for a different \
+         task, even one in the same area, on the same files or about the same feature, and when the request is too \
+         short or vague to tell."
+            .into(),
+    );
+    let answered =
+        tokio::time::timeout(DECIDE_WAIT, d.decide(&state, vec![("fits".into(), q)])).await;
+    let p = match answered {
+        Ok(Ok(a)) => a.get("fits").map_or(0.0, |a| a.likely()),
+        Ok(Err(e)) => {
+            eprintln!("advice: whether the routed advice fits wasn't answered, none served: {e:#}");
+            return false;
+        }
+        Err(_) => {
+            eprintln!(
+                "advice: whether the routed advice fits wasn't answered within {DECIDE_WAIT:?}, none served"
+            );
+            return false;
+        }
+    };
+    let min = fit_min();
+    eprintln!("advice: the routed advice fits the request {p:.2} (bar {min})");
+    p >= min
+}
+
 /// `text`'s words as the full-text index holds them, from the cache when they are there.
 fn stems(text: &str) -> Arc<HashSet<String>> {
     if let Some(s) = STEMS.lock().unwrap().get(text) {
