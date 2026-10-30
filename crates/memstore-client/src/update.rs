@@ -19,8 +19,11 @@ fn repo() -> String {
     std::env::var("MEMSTORE_CLIENT_REPO").unwrap_or_else(|_| "A79-ai/ampup-memory".into())
 }
 
+/// A client release (`v0.1.7`) only: not a build that isn't one, nor the copy a server release bundles
+/// (`v0.1.0-rc.22`), which the public client releases would replace with a different program's version.
 fn enabled(current: &str) -> bool {
     current.starts_with('v')
+        && !current.contains('-')
         && std::env::var_os("MEMSTORE_VERSION").is_none()
         && std::env::var("MEMSTORE_CLIENT_UPDATE").as_deref() != Ok("off")
         && std::env::var_os(UPDATED).is_none()
