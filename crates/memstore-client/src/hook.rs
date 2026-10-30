@@ -1690,11 +1690,15 @@ fn has_work(event: &str, input: &Value) -> bool {
 const DECIDE_GAP: Duration = Duration::from_secs(30);
 
 /// Whether this tool call, which went well, usually ends a step of the work: a commit, a push, a build or a test
-/// run, or a task ticked off.
+/// run, or a task ticked off. A subagent's call ends none: its hooks fire under the session it was started from
+/// (Claude Code names the subagent as `agent_id`), and advice said there would reach the subagent, not the session.
 fn ends_step(input: &Value) -> bool {
     let Some(tool) = field(input, &["tool_name", "toolName"]) else {
         return false;
     };
+    if field(input, &["agent_id"]).is_some_and(|a| !a.is_empty()) {
+        return false;
+    }
     if looks_failed(&input["tool_response"]) {
         return false;
     }
