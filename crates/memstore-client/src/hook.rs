@@ -318,7 +318,7 @@ impl Client {
         let res = req
             .send()
             .await
-            .map_err(|e| Unreached(format!("no memstore at {}: {e:#}", self.url)))?;
+            .map_err(|e| Unreached(format!("no memstore at {}: {}", self.url, sent_error(&e))))?;
         let status = res.status();
         let text = res
             .text()
@@ -418,6 +418,21 @@ impl std::fmt::Display for Unreached {
 }
 
 impl std::error::Error for Unreached {}
+
+/// Why a request never got its answer, with what reqwest keeps under its own message ("error sending request"):
+/// a timeout and how long it waited, or the connection's, TLS's or DNS's own error.
+fn sent_error(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    if e.is_timeout() {
+        out.push_str(": timed out");
+    }
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        out.push_str(&format!(": {s}"));
+        source = s.source();
+    }
+    out
+}
 
 fn worth_retrying(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<Unreached>().is_some())
@@ -1885,7 +1900,9 @@ async fn open_session(
     let text = client
         .tool(
             "start_session",
-            json!({"harness": harness.name(), "context": context, "max_chars": MAX_ADVICE}),
+            kept_unless_off(
+                json!({"harness": harness.name(), "context": context, "max_chars": MAX_ADVICE}),
+            ),
         )
         .await?;
     let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
@@ -2166,13 +2183,22 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
 /// `get_advice` in the session this harness opened. A session the server says has ended, or isn't
 /// this caller's, is dropped: its markers go, so the next hook opens a new one instead of asking a dead id.
 async fn in_session(client: &Client, input: &Value, args: Value) -> Result<String> {
-    let answered = client.tool("get_advice", args).await;
+    let answered = client.tool("get_advice", kept_unless_off(args)).await;
     if let Err(e) = &answered
         && session_gone(e)
     {
         forget_session(input);
     }
     answered
+}
+
+/// A session call's `args`, with `keep: false` under MEMSTORE_CAPTURE=off: the server then keeps nothing the user
+/// said in it either (what it would otherwise take from a prompt or a task as their memory).
+fn kept_unless_off(mut args: Value) -> Value {
+    if std::env::var("MEMSTORE_CAPTURE").is_ok_and(|v| v == "off") {
+        args["keep"] = json!(false);
+    }
+    args
 }
 
 fn session_gone(e: &anyhow::Error) -> bool {
@@ -2205,6 +2231,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     if transcript_of(input).is_some_and(|p| !Path::new(p).exists()) {
         args["discard"] = json!(true);
     }
+    let args = kept_unless_off(args);
     let call = tool_call("end_session", &args);
     let ended = client.tool("end_session", args).await;
     let ended = queue_if_unreached(

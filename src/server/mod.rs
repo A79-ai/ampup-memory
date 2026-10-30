@@ -9208,7 +9208,7 @@ async fn mcp(
                         .map(|(l, served)| {
                             // What the user opened with is checked for what to keep once the session answered.
                             let said = args["context"].as_str().unwrap_or_default();
-                            keep_later(state, &store, scope, who, via, said, &l.answer_id);
+                            keep_later(state, &store, scope, who, via, args, said, &l.answer_id);
                             let out =
                                 session_started(&l, &served, session.vis().episode_type_counts(who));
                             crate::keep::with_remembered(out, remembered)
@@ -9224,7 +9224,7 @@ async fn mcp(
                     // The transcript holds what the user said since: what the session hasn't kept yet is kept.
                     let id = args["session_id"].as_str().unwrap_or_default().trim();
                     let said = args["transcript"].as_str().unwrap_or_default();
-                    keep_later(state, &store, scope, who, via, said, id);
+                    keep_later(state, &store, scope, who, via, args, said, id);
                     end_session(state, &store, scope, who, via, args)
                         .await
                         .map(|v| v.to_string())
@@ -9235,7 +9235,7 @@ async fn mcp(
                 "get_advice" if args["event"].is_null() && writes == Writes::Scope => {
                     let id = args["session_id"].as_str().unwrap_or_default().trim();
                     let said = args["question"].as_str().unwrap_or_default();
-                    keep_later(state, &store, scope, who, via, said, id);
+                    keep_later(state, &store, scope, who, via, args, said, id);
                     Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)).await
                 }
                 "get_advice" => {
@@ -10177,6 +10177,7 @@ fn advice_tool() -> Value {
                 "properties": {
                     "kind": {"type": "string", "enum": ["pre_tool", "post_tool", "stop"]},
                     "tool": {"type": "string"}, "args": {}, "result": {}, "error": {}}},
+            "keep": KEEP_ARG.clone(),
         }},
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
     })
@@ -10224,6 +10225,12 @@ fn lifecycle_instructions(advised: bool) -> String {
     )
 }
 
+/// The `keep` argument of the session calls: false and nothing the user said in the call is kept.
+static KEEP_ARG: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    json!({"type": "boolean", "description": "false: nothing the user said in this call is kept as their memory \
+        (default true; the hooks send false when the user turned capture off)"})
+});
+
 /// `start_session` and `end_session`, offered where the memory is written.
 fn session_tools() -> Vec<Value> {
     vec![
@@ -10241,6 +10248,7 @@ fn session_tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "context": {"type": "string", "description": "What the user asked, with what came with it"},
                 "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
+                "keep": KEEP_ARG.clone(),
             }},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
@@ -10256,6 +10264,7 @@ fn session_tools() -> Vec<Value> {
                 "outcome": {"type": "string", "description": "How it turned out"},
                 "reward": {"type": "number", "minimum": -1, "maximum": 1, "description": "If known: -1 it went wrong, 1 it worked"},
                 "reason": {"type": "string", "description": "Why the reward"},
+                "keep": KEEP_ARG.clone(),
             }, "required": ["session_id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
@@ -11746,17 +11755,19 @@ fn kept_texts(kept: &[(crate::keep::Kept, String)]) -> Vec<String> {
 /// [`keep_said`] for session `session_id`, run on after the session call answers: the call never waits for its
 /// model call. What the session kept so far isn't kept again ([`crate::keep::kept_in`]), and what the agent then
 /// remembers of it isn't written twice ([`crate::keep::written`]). Only the session arms call it, each where the
-/// caller writes into the scope.
+/// caller writes into the scope. A call with `keep: false` (the hooks' with MEMSTORE_CAPTURE=off) keeps nothing.
+#[allow(clippy::too_many_arguments)]
 fn keep_later(
     state: &Arc<State>,
     store: &Store,
     scope: &Scope,
     who: &Principal,
     via: &SignIn,
+    args: &Value,
     said: &str,
     session_id: &str,
 ) {
-    if !crate::keep::on() || said.trim().is_empty() {
+    if !crate::keep::on() || args["keep"].as_bool() == Some(false) || said.trim().is_empty() {
         return;
     }
     let (state, store, scope, who, via) = (
