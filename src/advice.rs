@@ -678,10 +678,13 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
         .into_iter()
         .filter(|l| l.reward.is_some() || l.rating.is_some())
         // A session with no task or no transcript (one ended before its task was kept, or with nothing asked)
-        // would be sorted by nothing and teach nothing.
+        // would be sorted by nothing and teach nothing; an automated one (a `claude -p` reviewer, a probe, an
+        // eval's generator) is no person's work.
         .filter(|l| {
             (l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
-                || (!l.question.trim().is_empty() && !l.episodes.is_empty())
+                || (!l.question.trim().is_empty()
+                    && !l.episodes.is_empty()
+                    && !crate::sessions::automated(l))
         })
         .filter(|l| only.is_none_or(|u| crate::auth::acl::norm_id(l.asker.trim()) == u))
         .collect();
@@ -1470,6 +1473,18 @@ pub async fn learn(
     learn_in(store, scope, cx, acl, min_wrong, &Space::team()).await
 }
 
+/// [`learn`] from a new map: every run sorted again, every note written again. For a map whose runs were sorted by
+/// what they no longer say (a session's task named after it was sorted) or no longer count (automated, taskless).
+pub async fn relearn(
+    store: &Store,
+    scope: &Scope,
+    cx: &Extractor,
+    acl: &[String],
+    min_wrong: usize,
+) -> Result<Learned> {
+    learn_space(store, scope, cx, acl, min_wrong, &Space::team(), true).await
+}
+
 /// [`learn`] in `space`: one person's own (their runs only, for them alone), or the team's.
 pub async fn learn_in(
     store: &Store,
@@ -1478,6 +1493,18 @@ pub async fn learn_in(
     acl: &[String],
     min_wrong: usize,
     space: &Space,
+) -> Result<Learned> {
+    learn_space(store, scope, cx, acl, min_wrong, space, false).await
+}
+
+async fn learn_space(
+    store: &Store,
+    scope: &Scope,
+    cx: &Extractor,
+    acl: &[String],
+    min_wrong: usize,
+    space: &Space,
+    resort: bool,
 ) -> Result<Learned> {
     // A personal space is written for its owner, whatever audience the caller passed.
     let own: Vec<String> = space.audience().into_iter().collect();
@@ -1488,6 +1515,16 @@ pub async fn learn_in(
     let mut map = read_map(&session, store, &who, space)
         .await?
         .unwrap_or_default();
+    if resort {
+        // What curation decided stays: a note withheld for scoring worse isn't served again for being re-sorted, and
+        // a situation merged into another still lands there.
+        map = Map {
+            acl: map.acl,
+            withheld: map.withheld,
+            merged: map.merged,
+            ..Map::default()
+        };
+    }
     let mut audience = acl.to_vec();
     audience.sort();
     if map.acl != audience {

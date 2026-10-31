@@ -134,13 +134,28 @@ fn first_said(transcript: &str) -> Option<&str> {
         .lines()
         .filter_map(|l| l.strip_prefix("User: "))
         .map(str::trim)
-        .find(|t| {
-            !t.is_empty()
-                && !t.starts_with("This session is being continued")
-                && !t.starts_with("[Request interrupted")
-                && !t.starts_with("Tool loaded.")
-                && !t.starts_with('<')
-        })
+        .find(|t| an_ask(t))
+}
+
+/// Whether a user turn is something asked, not what the harness says in the user's place (a resumed session's
+/// summary, an interrupt, a deferred tool's `Tool loaded.`, a system reminder).
+fn an_ask(t: &str) -> bool {
+    let t = t.trim();
+    !t.is_empty()
+        && t != "-"
+        && !t.starts_with("This session is being continued")
+        && !t.starts_with("[Request interrupted")
+        && !t.starts_with("Tool loaded.")
+        // The harness's own tags, not a prompt that starts with markup of the user's.
+        && ![
+            "<system-reminder",
+            "<command-",
+            "<local-command",
+            "<task-notification",
+            "<user-prompt-submit-hook",
+        ]
+        .iter()
+        .any(|p| t.starts_with(p))
 }
 
 /// Opens a session for `who`, its transcript to be kept to `acl`, with the id `named` if the caller named one
@@ -377,7 +392,7 @@ fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
 /// before anything was asked, most of which are left open and end idle, with no end to name it.
 pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, question: &str) {
     let question = question.trim();
-    if !l.question.trim().is_empty() || question.is_empty() || question == "-" {
+    if !l.question.trim().is_empty() || !an_ask(question) {
         return;
     }
     l.question = crate::hook::redact(&head(question, MAX_CONTEXT));
@@ -1584,6 +1599,55 @@ fn of_the_note(text: &str, sources: &[&str]) -> bool {
 /// `s` on one line, at most 120 characters.
 fn one_line(s: &str) -> String {
     head(&s.split_whitespace().collect::<Vec<_>>().join(" "), 120)
+}
+
+/// The suffix of an automated session's harness: a harness run by a program, not a person (Claude Code's
+/// `claude -p` and SDK runs: a reviewer, a probe, an eval's generator), as its hook names it, or an admin marked it
+/// ([`mark_automated`]).
+pub const AUTOMATED: &str = ":sdk";
+
+/// Whether session `l` was an automated one ([`AUTOMATED`]): advice learns from people's sessions only.
+pub fn automated(l: &Logged) -> bool {
+    l.session
+        .as_ref()
+        .and_then(|s| s.harness.as_deref())
+        .is_some_and(|h| h.ends_with(AUTOMATED))
+}
+
+/// Marks the sessions of `ids` in `scope` automated ([`AUTOMATED`]): ones that ran before their hook named them
+/// so. A session already marked, or not in the scope's log, is left as it is; under the same reads and lock as
+/// [`clear_empty`], so a newer row is never overwritten. With `dry_run`, only counts them. Their count per person.
+pub async fn mark_automated(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    ids: &std::collections::BTreeSet<String>,
+    dry_run: bool,
+) -> Result<BTreeMap<String, usize>> {
+    let settling = SETTLING.read().await;
+    let logged = crate::qa_log::list(store, scope, None).await?;
+    let ns = scope.namespace();
+    let mut counts = BTreeMap::new();
+    let mut buffer = BUFFER.lock().unwrap();
+    for l in logged.into_iter().filter(|l| ids.contains(&l.answer_id)) {
+        let mut l = match buffer.get(&(ns.clone(), l.answer_id.clone())) {
+            Some(h) => h.l.clone(),
+            None => l,
+        };
+        if l.session.is_none() || automated(&l) {
+            continue;
+        }
+        *counts.entry(l.asker.clone()).or_insert(0) += 1;
+        if !dry_run {
+            let s = l.session.as_mut().expect("a session");
+            let h = s.harness.clone().unwrap_or_default();
+            s.harness = Some(format!("{h}{AUTOMATED}"));
+            hold(&mut buffer, store, scope, actor, l);
+        }
+    }
+    drop(buffer);
+    drop(settling);
+    Ok(counts)
 }
 
 /// Whether session `l` was ended discarded (its run kept no transcript) or empty (nothing was asked in it), so it

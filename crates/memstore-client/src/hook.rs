@@ -685,6 +685,18 @@ impl Harness {
         }
     }
 
+    /// Its name on a memstore session: with `:sdk` when a program runs it, not a person (Claude Code started by
+    /// `claude -p` or an SDK, `CLAUDE_CODE_ENTRYPOINT` `sdk-*`: a reviewer, a probe, an eval's generator), whose
+    /// sessions advice doesn't learn from.
+    fn session_name(self) -> String {
+        let automated = self == Harness::ClaudeCode
+            && std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| e.starts_with("sdk"));
+        match automated {
+            true => format!("{}:sdk", self.name()),
+            false => self.name().to_string(),
+        }
+    }
+
     /// How a condensed session names it.
     fn label(self) -> &'static str {
         match self {
@@ -1906,7 +1918,7 @@ async fn open_session(
         .tool(
             "start_session",
             kept_unless_off(
-                json!({"harness": harness.name(), "context": context, "max_chars": MAX_ADVICE}),
+                json!({"harness": harness.session_name(), "context": context, "max_chars": MAX_ADVICE}),
             ),
         )
         .await?;

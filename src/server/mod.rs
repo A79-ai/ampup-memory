@@ -7062,15 +7062,16 @@ async fn directory_change(
             json!({"org": org, "scope": scope.to_string(), "branch": branch, "merged": commit}),
         );
     }
-    if req["op"] == "clear_empty_sessions" {
+    if req["op"] == "clear_empty_sessions" || req["op"] == "mark_automated_sessions" {
         // Sessions that ended with nothing asked and nothing kept, ended `empty` as they would end now
-        // (`crate::sessions::clear_empty`): the org's admins (or the operator). A dry run (the default) counts them.
+        // (`crate::sessions::clear_empty`), or the sessions `ids` names marked automated, out of advice
+        // (`crate::sessions::mark_automated`): the org's admins (or the operator). A dry run (the default) counts them.
         let org = req["org"].as_str().unwrap_or_default();
         crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
         let dir = Directory::load(&store).await?;
         if !superuser && !dir.is_admin(who.user(), via, org) {
             return Err(Refused(format!(
-                "{} may not clear org {org}'s sessions (only its admins may)",
+                "{} may not change org {org}'s sessions (only its admins may)",
                 who.user()
             ))
             .into());
@@ -7097,12 +7098,20 @@ async fn directory_change(
             .into());
         }
         let dry_run = req["dry_run"].as_bool() != Some(false);
-        let counts = crate::sessions::clear_empty(&store, &scope, who.user(), dry_run).await?;
+        let counts = if req["op"] == "clear_empty_sessions" {
+            crate::sessions::clear_empty(&store, &scope, who.user(), dry_run).await?
+        } else {
+            let ids: std::collections::BTreeSet<String> =
+                serde_json::from_value(req["ids"].clone())
+                    .map_err(|_| Refused("ids is a list of session ids".into()))?;
+            crate::sessions::mark_automated(&store, &scope, who.user(), &ids, dry_run).await?
+        };
         let total: usize = counts.values().sum();
         eprintln!(
-            "clear_empty_sessions: {} {} {total} in {scope}",
+            "{}: {} {} {total} in {scope}",
+            req["op"].as_str().unwrap_or_default(),
             who.user(),
-            if dry_run { "counted" } else { "ended empty" }
+            if dry_run { "counted" } else { "changed" }
         );
         return Ok(
             json!({"org": org, "scope": scope.to_string(), "dry_run": dry_run,
@@ -7121,8 +7130,12 @@ async fn directory_change(
             ))
             .into());
         }
-        let scope = match req["team"].as_str() {
-            Some(t) => Scope::team(org, t)?,
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t)?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org)?,
         };
         let acl: Vec<String> = match &req["acl"] {
@@ -7131,6 +7144,8 @@ async fn directory_change(
                 .map_err(|_| Refused("acl is a list of ACL entries, such as group:sales".into()))?,
         };
         let min_wrong = req["min_wrong"].as_u64().unwrap_or(2) as usize;
+        // `resort`: from a new map, every run sorted and every note written again (`crate::advice::relearn`).
+        let resort = req["resort"].as_bool() == Some(true);
         let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
             return Err(Refused("this server has no model to learn advice with".into()).into());
         };
@@ -7152,18 +7167,26 @@ async fn directory_change(
         }
         // One learn at a time in a scope: the server's own timer (`crate::advice_loop`) may be learning there.
         let Some(claim) = crate::advice_loop::claim(&scope) else {
-            return Ok(json!({"org": org, "team": req["team"], "learning": true, "already": true}));
+            // A resort asked for while the timer learns isn't done: said, so it is asked again.
+            return Ok(
+                json!({"org": org, "team": req["team"], "learning": true, "already": true,
+                             "resort": false}),
+            );
         };
         let s = scope.clone();
         let store = state.writing_store();
         state.background(async move {
             let _claim = claim;
-            match crate::advice::learn(&store, &s, &cx, &acl, min_wrong).await {
+            let done = match resort {
+                true => crate::advice::relearn(&store, &s, &cx, &acl, min_wrong).await,
+                false => crate::advice::learn(&store, &s, &cx, &acl, min_wrong).await,
+            };
+            match done {
                 Ok(done) => eprintln!("advice {s:?}: {}", json!(done)),
                 Err(e) => eprintln!("advice {s:?}: failed: {e:#}"),
             }
         });
-        return Ok(json!({"org": org, "team": req["team"], "learning": true}));
+        return Ok(json!({"org": org, "team": req["team"], "learning": true, "resort": resort}));
     }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"

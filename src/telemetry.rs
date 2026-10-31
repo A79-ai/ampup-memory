@@ -760,9 +760,14 @@ pub enum Harness {
 }
 
 impl Harness {
-    /// The harness a session named (`start_session`'s `harness`, free text): one of the set, else `other`.
+    /// The harness a session named (`start_session`'s `harness`, free text): one of the set, else `other`. An
+    /// automated session's (`crate::sessions::AUTOMATED`) is its harness's.
     pub fn of(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        let name = name.trim();
+        let name = name
+            .strip_suffix(crate::sessions::AUTOMATED)
+            .unwrap_or(name);
+        match name.to_ascii_lowercase().replace('_', "-").as_str() {
             "claude-code" | "claude" => Harness::ClaudeCode,
             "codex" => Harness::Codex,
             "gemini" => Harness::Gemini,
