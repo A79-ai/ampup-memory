@@ -172,6 +172,136 @@ fn an_ask(t: &str) -> bool {
         .any(|p| t.starts_with(p))
 }
 
+/// What Claude Code says in the user's place around a message the person sent mid-turn.
+const MIDTURN: &str = "The user sent a new message while you were working:";
+const MIDTURN_END: &str = "\n\nThis is how Claude Code surfaces";
+const INTERRUPT: &str = "[Request interrupted by user";
+/// The names a transcript gives the agent's turns (`crate::hook`'s condensing: `Claude` in Claude Code, else the
+/// harness's label), each as `<name>: ` or `<name> wrote <file>:`.
+const AGENTS: [&str; 6] = [
+    "Claude",
+    "Claude Code",
+    "Codex",
+    "Gemini CLI",
+    "Cursor",
+    "Copilot",
+];
+
+/// A turn of a transcript, by who has it.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    Person,
+    Agent,
+    Tool,
+}
+
+/// The turn a transcript line starts, if it starts one, with its text.
+fn turn_of(line: &str) -> Option<(Turn, &str)> {
+    if let Some(t) = line.strip_prefix("User: ") {
+        return Some((Turn::Person, t));
+    }
+    if line.starts_with("  tool ") || line.starts_with("    -> ") {
+        return Some((Turn::Tool, ""));
+    }
+    AGENTS.iter().find_map(|a| {
+        let rest = line.strip_prefix(a)?;
+        match rest.strip_prefix(": ") {
+            Some(t) => Some((Turn::Agent, t)),
+            None => rest.starts_with(" wrote ").then_some((Turn::Agent, "")),
+        }
+    })
+}
+
+/// The person's own words in a user turn, and whether the turn starts by interrupting the agent: the harness
+/// wraps a message sent mid-turn, and sends an interrupted ask again after its interrupt.
+fn person_said(t: &str) -> (&str, bool) {
+    let mut t = t.trim();
+    let cut = t.starts_with(INTERRUPT);
+    if cut {
+        t = t.split_once(']').map_or("", |(_, r)| r.trim());
+    }
+    if let Some(m) = t.strip_prefix(MIDTURN) {
+        t = m.split(MIDTURN_END).next().unwrap_or(m).trim();
+    }
+    (t, cut)
+}
+
+/// One request of a session: the person's ask, its turn from `at` to `to` (byte offsets in the transcript's
+/// episode, `to` where the next request starts), the agent's last reply to it, and whether the person
+/// interrupted the agent at it.
+pub(crate) struct Ask {
+    pub at: usize,
+    pub to: usize,
+    pub said: String,
+    pub reply: String,
+    pub interrupted: bool,
+}
+
+/// A kept transcript (a session's episode, or a conversation) as the requests the person made in it, in order.
+/// An ask sent again (after an interrupt, or with more added) is the same request.
+pub(crate) fn asks(body: &str) -> Vec<Ask> {
+    let start = body
+        .find("\nTrace:\n")
+        .map_or(0, |i| i + "\nTrace:\n".len());
+    let end = body[start..]
+        .rfind("\nOutcome: ")
+        .map_or(body.len(), |i| start + i);
+    let mut turns: Vec<(Turn, usize, String)> = vec![];
+    let mut at = start;
+    for line in body[start..end].split_inclusive('\n') {
+        let l = line.trim_end_matches('\n');
+        match turn_of(l) {
+            Some((k, t)) => turns.push((k, at, t.to_string())),
+            None => {
+                if let Some(last) = turns.last_mut().filter(|t| t.0 != Turn::Tool) {
+                    last.2.push('\n');
+                    last.2.push_str(l);
+                }
+            }
+        }
+        at += line.len();
+    }
+    let mut out: Vec<Ask> = vec![];
+    for (k, at, t) in turns {
+        match k {
+            Turn::Person => {
+                let (said, cut) = person_said(&t);
+                if cut && let Some(a) = out.last_mut() {
+                    a.interrupted = true;
+                }
+                if !an_ask(said) {
+                    continue;
+                }
+                if let Some(a) = out.last_mut()
+                    && said.starts_with(a.said.as_str())
+                {
+                    // Its outcome is how the request sent again went.
+                    a.said = said.to_string();
+                    a.interrupted = false;
+                    continue;
+                }
+                if let Some(a) = out.last_mut() {
+                    a.to = at;
+                }
+                out.push(Ask {
+                    at,
+                    to: end,
+                    said: said.to_string(),
+                    reply: String::new(),
+                    interrupted: false,
+                });
+            }
+            Turn::Agent if !t.trim().is_empty() => {
+                if let Some(a) = out.last_mut() {
+                    a.reply = t;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Opens a session for `who`, its transcript to be kept to `acl`, with the id `named` if the caller named one
 /// (else a new one). Its row is held in [`BUFFER`] at once, so its steps find it; the caller records its advice
 /// with [`opened`], or drops it with [`abandon`].
@@ -1929,6 +2059,137 @@ fn verdicts(v: &Value, served: &[String]) -> Value {
     json!({"outcome": outcome, "reason": v["reason"].as_str().map(|r| head(r, 300)), "notes": notes})
 }
 
+const NEXT_MOVE: &str = "An AI coding agent was given request {n} below (in `requests`) and answered it. From the \
+person's next message, and whether they interrupted the agent before it finished, say how that request went for \
+them.";
+const NEXT_MOVES: [(&str, &str); 3] = [
+    (
+        "accepted",
+        "the next message approves the result or builds on it: thanks it, says it works or is merged, or goes on \
+         to the next step on top of what the agent did",
+    ),
+    (
+        "corrected",
+        "the next message says the result is wrong, incomplete or not what was asked, asks to redo or fix it, \
+         reports it still fails, or stops the agent to change what it is doing",
+    ),
+    (
+        "neither",
+        "the next message starts something unrelated, only adds information, asks about something else, or \
+         doesn't show how the request went",
+    ),
+];
+/// How sure the decisions model must be of a request's grade for advice to learn from it.
+const SURE_OF_NEXT: f64 = 0.7;
+/// A request's ask, reply and next message, as long as the decisions model reads each.
+const NEXT_TEXT: usize = 1_500;
+
+/// Grades each request of judged session `l` but its last by the person's next move, with the decisions model
+/// `d`: `accepted` (they approved it or built on it), `corrected` (they said it was wrong, or stopped the agent to
+/// change course) or `neither`, kept in its verdicts as `tasks` (`of` the transcript's episode, each request's
+/// `at` and `to` in it), so advice learns from each request a person made, not only from a session as a whole.
+/// A session of one request keeps the judge's outcome alone. Whether it was graded (on the row as it stands
+/// now, if it is still the session read).
+pub async fn grade_tasks(
+    store: &Store,
+    scope: &Scope,
+    d: &crate::decide::Decider,
+    l: &Logged,
+) -> Result<bool> {
+    let Some(e) = l.episodes.last() else {
+        return Ok(false);
+    };
+    let body = store
+        .episode_bodies(scope, vec![e.clone()])
+        .await?
+        .remove(e)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let asks = asks(&body);
+    let mut graded = vec![];
+    if asks.len() > 1 {
+        let requests: Vec<Value> = asks
+            .iter()
+            .zip(&asks[1..])
+            .enumerate()
+            .map(|(i, (a, next))| {
+                json!({
+                    "n": i + 1,
+                    "request": head(&a.said, NEXT_TEXT),
+                    "agent's last reply": tail(&a.reply, NEXT_TEXT),
+                    "interrupted": a.interrupted,
+                    "next message": head(&next.said, NEXT_TEXT),
+                })
+            })
+            .collect();
+        let questions = (1..=requests.len())
+            .map(|n| {
+                (
+                    format!("r{n}"),
+                    crate::decide::Question::Choice(
+                        NEXT_MOVE.replace("{n}", &n.to_string()),
+                        NEXT_MOVES.to_vec(),
+                    ),
+                )
+            })
+            .collect();
+        let answers = d.decide(&json!({"requests": requests}), questions).await?;
+        for (i, a) in asks[..asks.len() - 1].iter().enumerate() {
+            let grade = match answers.get(&format!("r{}", i + 1)) {
+                Some(x) if x.chose("accepted", SURE_OF_NEXT) => "accepted",
+                Some(x) if x.chose("corrected", SURE_OF_NEXT) => "corrected",
+                _ => "neither",
+            };
+            graded.push(json!({"at": a.at, "to": a.to, "grade": grade}));
+        }
+    }
+    let mut fresh = Box::pin(find(
+        store,
+        scope,
+        &Principal::from_parts(l.asker.clone(), vec![]),
+        &l.answer_id,
+    ))
+    .await?;
+    let fs = fresh.session.as_mut().expect("a session");
+    let Some(mut v) = fs
+        .verdicts
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+    else {
+        return Ok(false);
+    };
+    if fs.ended_at.is_none() || fresh.episodes != l.episodes || v.get("tasks").is_some() {
+        return Ok(false);
+    }
+    v["tasks"] = json!({"of": e, "graded": graded});
+    fs.verdicts = Some(v.to_string());
+    put(store, scope, &fresh.asker.clone(), fresh);
+    Ok(true)
+}
+
+/// A session's graded requests: its transcript's episode, and each graded request's `(at, to, accepted)` in it.
+pub(crate) type Graded = (String, Vec<(usize, usize, bool)>);
+
+/// Session `l`'s requests graded by the person's next move ([`grade_tasks`]), as `(at, to, accepted)` in its
+/// transcript's episode `of`: only those graded `accepted` or `corrected`.
+pub(crate) fn graded_tasks(l: &Logged) -> Option<Graded> {
+    let v: Value = serde_json::from_str(l.session.as_ref()?.verdicts.as_deref()?).ok()?;
+    let t = v.get("tasks")?;
+    let graded = t["graded"]
+        .as_array()?
+        .iter()
+        .filter_map(|g| {
+            let ok = match g["grade"].as_str()? {
+                "accepted" => true,
+                "corrected" => false,
+                _ => return None,
+            };
+            Some((g["at"].as_u64()? as usize, g["to"].as_u64()? as usize, ok))
+        })
+        .collect();
+    Some((t["of"].as_str()?.to_string(), graded))
+}
+
 /// A fence none of `texts` holds, made from them ([`crate::extract::fence`]).
 fn fence(texts: &[&str]) -> String {
     crate::extract::fence(texts)
@@ -1945,7 +2206,12 @@ fn json_object(reply: &str) -> Option<Value> {
 pub struct Swept {
     pub ended: usize,
     pub judged: usize,
+    /// Sessions graded request by request ([`grade_tasks`]).
+    pub graded: usize,
 }
+
+/// Sessions a sweep tries to grade at most ([`grade_tasks`]): a scope's backlog is worked through a sweep at a time.
+const MAX_GRADED: usize = 50;
 
 /// Ends the scope's sessions idle for longer than `idle`, signing each transcript with `signed(asker)`, then
 /// judges the ended sessions that aren't judged yet (with `cx`, when there is one): all of them where the scope
@@ -1959,6 +2225,11 @@ pub async fn sweep(
     signed: impl Fn(&str) -> String,
 ) -> Result<Swept> {
     let mut done = Swept::default();
+    let decider = crate::decide::Decider::from_env().unwrap_or_else(|e| {
+        eprintln!("sessions {scope}: no decisions model to grade requests with: {e:#}");
+        None
+    });
+    let mut tried = 0;
     let before = now_micros() - idle.as_micros() as i64;
     let sessions: Vec<Logged> = list(store, scope)
         .await?
@@ -2002,10 +2273,28 @@ pub async fn sweep(
         // an admin turned learning off, only the sessions that were routed advice are (the evidence for that
         // advice), so a transcript goes to no model for a team that opted out.
         // One that kept nothing has nothing to judge.
-        if discarded(&l)
-            || s.verdicts.is_some()
-            || (!learning && s.served.is_empty() && s.withheld.is_empty())
-        {
+        if discarded(&l) || (!learning && s.served.is_empty() && s.withheld.is_empty()) {
+            continue;
+        }
+        // A judged session of a person's, where advice learns, is graded request by request once.
+        if let Some(v) = &s.verdicts {
+            let ungraded = || {
+                serde_json::from_str::<Value>(v)
+                    .is_ok_and(|v| v.get("unscored").is_none() && v.get("tasks").is_none())
+            };
+            if let Some(d) = decider
+                .as_ref()
+                .filter(|_| learning && tried < MAX_GRADED && !automated(&l) && ungraded())
+            {
+                // Every try counts toward the cap: a decisions model that keeps failing costs a sweep at most that
+                // many calls, not one per ungraded session in the scope.
+                tried += 1;
+                match grade_tasks(store, scope, d, &l).await {
+                    Ok(true) => done.graded += 1,
+                    Ok(false) => {}
+                    Err(e) => eprintln!("sessions {scope}: grading {}: {e:#}", l.answer_id),
+                }
+            }
             continue;
         }
         if let Some(cx) = cx {

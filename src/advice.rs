@@ -676,13 +676,13 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
     let mut logged: Vec<_> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
-        .filter(|l| l.reward.is_some() || l.rating.is_some())
+        .filter(|l| l.reward.is_some() || l.rating.is_some() || graded(l).is_some())
         // A session with no task or no transcript (one ended before its task was kept, or with nothing asked)
         // would be sorted by nothing and teach nothing; an automated one (a `claude -p` reviewer, a probe, an
         // eval's generator) is no person's work.
         .filter(|l| {
             (l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
-                || (!l.question.trim().is_empty()
+                || ((!l.question.trim().is_empty() || graded(l).is_some())
                     && !l.episodes.is_empty()
                     && !crate::sessions::automated(l))
         })
@@ -699,7 +699,14 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
     let bodies = store.episode_bodies(scope, traces).await?;
     Ok(logged
         .into_iter()
-        .map(|l| {
+        .flat_map(|l| {
+            // A session graded request by request teaches by each request the person's next move graded, in
+            // place of its whole.
+            if let Some(g) = graded(&l)
+                && let Some(b) = bodies.get(&g.0)
+            {
+                return task_runs(&l, &String::from_utf8_lossy(b), &g.1);
+            }
             let (trace, advice) = match (l.kind.as_deref(), l.episodes.last()) {
                 (Some("run" | "session"), Some(e)) => bodies
                     .get(e)
@@ -732,7 +739,7 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
                 Some("helpful") => 1.0,
                 _ => -1.0,
             });
-            Run {
+            vec![Run {
                 id: l.answer_id,
                 asker: crate::auth::acl::norm_id(l.asker.trim()),
                 task: l.question,
@@ -743,9 +750,69 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
                 trace,
                 advice,
                 at: l.asked_at,
-            }
+            }]
         })
         .collect())
+}
+
+/// Session `l`'s requests graded by the person's next move ([`crate::sessions::grade_tasks`]), when at least one
+/// was graded on its transcript as kept now: the episode and each graded request.
+fn graded(l: &crate::qa_log::Logged) -> Option<crate::sessions::Graded> {
+    crate::sessions::graded_tasks(l)
+        .filter(|(of, g)| !g.is_empty() && l.episodes.last() == Some(of))
+}
+
+/// The runs of session `l`'s graded requests, read from its transcript `body`: each its ask, what the agent did
+/// for it, and the person's next message, which graded it. Each names the advice the session was served, as the
+/// session's own run did, so curation ([`curate`]) still sets the requests served a note against their
+/// situation's others.
+fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, bool)]) -> Vec<Run> {
+    let asks = crate::sessions::asks(body);
+    graded
+        .iter()
+        .filter_map(|&(at, to, accepted)| {
+            let a = asks.iter().find(|a| a.at == at)?;
+            let next = asks.iter().find(|a| a.at == to)?;
+            // A request made to correct the one before it goes on with that one's task, which names what it is.
+            let task = match graded.iter().find(|g| g.1 == at) {
+                Some(&(before, _, false)) => match asks.iter().find(|a| a.at == before) {
+                    Some(b) => format!("{}\nThen: {}", cut(&b.said, NOTE_TASK), a.said),
+                    None => a.said.clone(),
+                },
+                _ => a.said.clone(),
+            };
+            let trace = format!(
+                "{}\n\nNext, the person said: {}",
+                tail(body.get(at..to)?.trim(), NOTE_TRACE),
+                cut(&next.said, NOTE_TASK)
+            );
+            Some(Run {
+                id: format!("{}#{at}", l.answer_id),
+                asker: crate::auth::acl::norm_id(l.asker.trim()),
+                task,
+                outcome: Some(a.reply.clone()).filter(|r| !r.is_empty()),
+                right: accepted,
+                reward: if accepted { 1.0 } else { -1.0 },
+                // A fixed reason: the next message is the person's text, kept in the trace.
+                reason: Some(format!(
+                    "{}the person's next message, which {}",
+                    crate::qa_log::JUDGED,
+                    if accepted {
+                        "accepted the result or built on it"
+                    } else {
+                        "corrected it, or stopped the agent to change course"
+                    }
+                )),
+                trace,
+                advice: l
+                    .session
+                    .as_ref()
+                    .map(|s| s.served.join("; "))
+                    .filter(|s| !s.is_empty()),
+                at: l.asked_at,
+            })
+        })
+        .collect()
 }
 
 /// The map as `who` may read it, if any.
@@ -837,7 +904,8 @@ pub async fn trail(
     for (run, (c, s)) in &m.assign {
         let k = key(c, s);
         if let Some(v) = slot(&mut notes, only, &k, (c, s)) {
-            let l = by_id.get(run.as_str());
+            // A request's run is `<session>#<offset>` ([`task_runs`]): its session's entry.
+            let l = by_id.get(run.split('#').next().unwrap_or(run));
             v["learned_from"]
                 .as_array_mut()
                 .expect("a list")
