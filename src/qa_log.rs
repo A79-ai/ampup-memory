@@ -670,19 +670,31 @@ pub(crate) trait StoreQaLog {
 }
 
 impl StoreQaLog for Store {
-    /// Rows `asker` added to the log since `since` (µs), ratings included.
+    /// Rows `asker` added to the log since `since` (µs), ratings included; not the one row ending a session
+    /// `empty` (an admin's `clear_empty_sessions` writes one per session it clears, in the asker's name). Its
+    /// start was a row of its own, which counts, as does any other row of it.
     async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize> {
         let rows = self.side_rows(&scope.namespace(), QA_LOG).await?;
-        Ok(rows
-            .iter()
-            .map(|b| {
-                strings(b, "asker")
-                    .iter()
-                    .zip(timestamps(b, "recorded_at"))
-                    .filter(|(a, t)| a.as_str() == asker && t.is_some_and(|t| t >= since))
-                    .count()
-            })
-            .sum())
+        let mut ended_empty = std::collections::HashSet::new();
+        let mut n = 0;
+        for b in rows.iter() {
+            let ended_by = optional_strings(b, "ended_by");
+            for (((a, t), e), id) in strings(b, "asker")
+                .iter()
+                .zip(timestamps(b, "recorded_at"))
+                .zip(&ended_by)
+                .zip(strings(b, "answer_id"))
+            {
+                if a.as_str() != asker || !t.is_some_and(|t| t >= since) {
+                    continue;
+                }
+                if e.as_deref() == Some("empty") && ended_empty.insert(id) {
+                    continue;
+                }
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()> {

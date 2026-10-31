@@ -7062,6 +7062,53 @@ async fn directory_change(
             json!({"org": org, "scope": scope.to_string(), "branch": branch, "merged": commit}),
         );
     }
+    if req["op"] == "clear_empty_sessions" {
+        // Sessions that ended with nothing asked and nothing kept, ended `empty` as they would end now
+        // (`crate::sessions::clear_empty`): the org's admins (or the operator). A dry run (the default) counts them.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not clear org {org}'s sessions (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        // Its counts per person are activity: not where the org keeps that to each person.
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Refused(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
+        };
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to clear its sessions"
+            ))
+            .into());
+        }
+        let dry_run = req["dry_run"].as_bool() != Some(false);
+        let counts = crate::sessions::clear_empty(&store, &scope, who.user(), dry_run).await?;
+        let total: usize = counts.values().sum();
+        eprintln!(
+            "clear_empty_sessions: {} {} {total} in {scope}",
+            who.user(),
+            if dry_run { "counted" } else { "ended empty" }
+        );
+        return Ok(
+            json!({"org": org, "scope": scope.to_string(), "dry_run": dry_run,
+                         "sessions": total, "by_user": counts}),
+        );
+    }
     if req["op"] == "learn_advice" {
         // Learning reads every rewarded run in the scope, traces kept to their recorders included, so only the
         // org's admins (or the operator) start it. It runs on: the reply says it started.

@@ -38,6 +38,9 @@ pub fn view(entries: &[Logged], user: Option<&str>, since: i64, limit: usize) ->
     let recent: Vec<&Logged> = entries
         .iter()
         .filter(|l| l.updated_at.max(l.asked_at) >= since)
+        // A session that kept nothing (a harness's subprocess, or one closed before anything was asked) isn't a
+        // conversation anyone had.
+        .filter(|l| !crate::sessions::discarded(l))
         .collect();
     let mut people: BTreeMap<&str, Person> = BTreeMap::new();
     for l in &recent {

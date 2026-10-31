@@ -677,6 +677,12 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
         .await?
         .into_iter()
         .filter(|l| l.reward.is_some() || l.rating.is_some())
+        // A session with no task or no transcript (one ended before its task was kept, or with nothing asked)
+        // would be sorted by nothing and teach nothing.
+        .filter(|l| {
+            (l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
+                || (!l.question.trim().is_empty() && !l.episodes.is_empty())
+        })
         .filter(|l| only.is_none_or(|u| crate::auth::acl::norm_id(l.asker.trim()) == u))
         .collect();
     logged.reverse();

@@ -384,6 +384,55 @@ pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, 
     put(store, scope, who.user(), l.clone());
 }
 
+/// Ends `empty` the sessions in `scope` that ended with nothing asked and nothing kept (before ending them so
+/// was what [`end`] did), as they would end now: out of the activity, the day's count and advice. A session with a
+/// task or a transcript is never touched. With `dry_run`, only counts them. The rows are written as `actor`'s (the
+/// admin who asked). Their count per person.
+pub async fn clear_empty(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    dry_run: bool,
+) -> Result<BTreeMap<String, usize>> {
+    let empty = |l: &Logged| {
+        l.session.as_ref().is_some_and(|s| {
+            s.ended_at.is_some()
+                && !matches!(s.ended_by.as_deref(), Some("discarded" | "empty"))
+                && s.conversation.is_none()
+        }) && l.question.trim().is_empty()
+            && l.episodes.is_empty()
+            && l.answer.is_none()
+            && l.reward.is_none()
+            && l.rating.is_none()
+            && l.cited.is_empty()
+    };
+    // As [`list`] reads: the log and the held rows under one settling read, so no row leaves the buffer for the
+    // log unseen in between. A session's held row is its newest (reopened, ended, its task named since the log's):
+    // that is the one checked and replaced, under the buffer's lock, so a newer row is never overwritten.
+    let settling = SETTLING.read().await;
+    let logged = crate::qa_log::list(store, scope, None).await?;
+    let ns = scope.namespace();
+    let mut counts = BTreeMap::new();
+    let mut buffer = BUFFER.lock().unwrap();
+    for l in logged {
+        let mut l = match buffer.get(&(ns.clone(), l.answer_id.clone())) {
+            Some(h) => h.l.clone(),
+            None => l,
+        };
+        if !empty(&l) {
+            continue;
+        }
+        *counts.entry(l.asker.clone()).or_insert(0) += 1;
+        if !dry_run {
+            l.session.as_mut().expect("a session").ended_by = Some("empty".into());
+            hold(&mut buffer, store, scope, actor, l);
+        }
+    }
+    drop(buffer);
+    drop(settling);
+    Ok(counts)
+}
+
 /// How often held session rows are committed: `MEMSTORE_SESSION_FLUSH_SECS`, default 60.
 pub fn flush_interval() -> Duration {
     Duration::from_secs(
@@ -897,7 +946,8 @@ async fn write_conversation(
 /// ended otherwise stays ended.
 fn reopen_idle(l: &mut Logged) -> bool {
     let s = l.session.as_mut().expect("a session");
-    if s.ended_at.is_none() || s.ended_by.as_deref() != Some("idle") {
+    // An empty session ended so reopens as an idle one does: its owner came back to it.
+    if s.ended_at.is_none() || !matches!(s.ended_by.as_deref(), Some("idle" | "empty")) {
         return false;
     }
     s.ended_at = None;
@@ -1536,11 +1586,12 @@ fn one_line(s: &str) -> String {
     head(&s.split_whitespace().collect::<Vec<_>>().join(" "), 120)
 }
 
-/// Whether session `l` was ended discarded: its run kept no transcript, so it isn't one of the day's sessions.
-fn discarded(l: &Logged) -> bool {
+/// Whether session `l` was ended discarded (its run kept no transcript) or empty (nothing was asked in it), so it
+/// isn't one of the day's sessions.
+pub fn discarded(l: &Logged) -> bool {
     l.session
         .as_ref()
-        .is_some_and(|s| s.ended_by.as_deref() == Some("discarded"))
+        .is_some_and(|s| matches!(s.ended_by.as_deref(), Some("discarded" | "empty")))
 }
 
 /// Ends open session `l` of `asker`: its transcript (given, else the conversation so far) kept as an episode
@@ -1600,13 +1651,22 @@ pub async fn end(
     {
         l.question = crate::hook::redact(&head(t, MAX_CONTEXT));
     }
+    // Nothing asked and nothing kept (a session opened and closed, or left, before its first prompt): nothing to
+    // show or learn from: it ends `empty`, out of the day's count, the activity and the judge's work.
+    let empty = !discard
+        && transcript.is_none()
+        && outcome.is_none()
+        && reward.is_none()
+        && l.question.trim().is_empty();
     let s = l.session.as_mut().expect("a session");
     // The sweep ends a session with no arguments; an agent (or its hook) with its own.
     s.ended_by = Some(
-        if args.is_null() {
-            "idle"
-        } else if discard {
+        if discard {
             "discarded"
+        } else if empty {
+            "empty"
+        } else if args.is_null() {
+            "idle"
         } else {
             "agent"
         }
@@ -1838,7 +1898,11 @@ pub async fn sweep(
         // Where advice learns, every ended session is judged: how it turned out is what advice learns from. Where
         // an admin turned learning off, only the sessions that were routed advice are (the evidence for that
         // advice), so a transcript goes to no model for a team that opted out.
-        if s.verdicts.is_some() || (!learning && s.served.is_empty() && s.withheld.is_empty()) {
+        // One that kept nothing has nothing to judge.
+        if discarded(&l)
+            || s.verdicts.is_some()
+            || (!learning && s.served.is_empty() && s.withheld.is_empty())
+        {
             continue;
         }
         if let Some(cx) = cx {
