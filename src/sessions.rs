@@ -644,7 +644,8 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
         .collect();
     let agent_ended = |l: &Logged| {
         l.session.as_ref().is_some_and(|s| {
-            s.ended_at.is_some() && matches!(s.ended_by.as_deref(), Some("agent" | "discarded"))
+            s.ended_at.is_some()
+                && matches!(s.ended_by.as_deref(), Some("agent" | "discarded" | "empty"))
         })
     };
     for h in held {
@@ -961,8 +962,9 @@ async fn write_conversation(
 /// ended otherwise stays ended.
 fn reopen_idle(l: &mut Logged) -> bool {
     let s = l.session.as_mut().expect("a session");
-    // An empty session ended so reopens as an idle one does: its owner came back to it.
-    if s.ended_at.is_none() || !matches!(s.ended_by.as_deref(), Some("idle" | "empty")) {
+    // An empty end is final, as an agent's is (the log ranks it over later rows): a harness that comes back to one
+    // starts a new session.
+    if s.ended_at.is_none() || s.ended_by.as_deref() != Some("idle") {
         return false;
     }
     s.ended_at = None;

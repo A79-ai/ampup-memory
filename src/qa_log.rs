@@ -605,10 +605,14 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                 continue;
             }
             let at = at[i].unwrap_or_default();
+            // A session's final end (an agent's, discarded, empty) outranks a later row that isn't one.
             let rank = (
                 kind[i].as_deref() == Some("session")
                     && ended[i].is_some()
-                    && matches!(ended_by[i].as_deref(), Some("agent" | "discarded")),
+                    && matches!(
+                        ended_by[i].as_deref(),
+                        Some("agent" | "discarded" | "empty")
+                    ),
                 at,
             );
             if newest.get(&id[i]).is_some_and(|(r, _)| *r >= rank) {
