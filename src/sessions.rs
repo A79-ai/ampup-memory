@@ -41,8 +41,9 @@ const MAX_CONTEXT: usize = 4_000;
 const MAX_TRANSCRIPT: usize = 20_000;
 /// Longest outcome kept, in characters.
 const MAX_OUTCOME: usize = 2_000;
-/// The end of a transcript the judge reads, and the start of each note.
+/// The most of a transcript the judge reads (its start, with the task, and its end), and the start of each note.
 const JUDGE_TRANSCRIPT: usize = 12_000;
+const JUDGE_START: usize = 4_000;
 const JUDGE_NOTE: usize = 3_000;
 
 fn refuse(m: String) -> anyhow::Error {
@@ -121,6 +122,19 @@ fn head(s: &str, n: usize) -> String {
 fn tail(s: &str, n: usize) -> String {
     let count = s.chars().count();
     s.chars().skip(count.saturating_sub(n)).collect()
+}
+
+/// What the judge reads of a transcript: all of it, or past [`JUDGE_TRANSCRIPT`] its start (what was asked, and
+/// what the harness said first) and its end (how it turned out). The end alone left the judge guessing the task.
+fn both_ends(s: &str) -> String {
+    if s.chars().count() <= JUDGE_TRANSCRIPT {
+        return s.to_string();
+    }
+    format!(
+        "{}\n[… the middle of the transcript is left out …]\n{}",
+        head(s, JUDGE_START),
+        tail(s, JUDGE_TRANSCRIPT - JUDGE_START)
+    )
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -1765,8 +1779,10 @@ advice notes the agent was served during the session (none, if it was given none
 transcript.
 
 For each note, say whether the agent applied it (its steps or pitfalls visibly shaped what the agent did) and \
-whether it helped (the session went better for it; null when the transcript can't tell). Then say how the \
-session turned out for the user: succeeded, failed, or unclear.
+whether it helped (the session went better for it; null when the transcript can't tell). A note whose situation \
+never came up in the session (its When doesn't describe what the user asked) was not applied, and its helped is \
+null: never credit or blame a note for a session it doesn't fit. Then say how the session turned out for the \
+user: succeeded, failed, or unclear. Read what the user asked from the transcript's start.
 
 Answer with one JSON object, and nothing else:
 {\"outcome\": \"succeeded|failed|unclear\", \"reason\": \"one sentence: what the user wanted, and whether they \
@@ -1811,7 +1827,7 @@ pub async fn judge(
             .episode_bodies(scope, vec![e.clone()])
             .await?
             .remove(e)
-            .map(|b| tail(&String::from_utf8_lossy(&b), JUDGE_TRANSCRIPT))
+            .map(|b| both_ends(&String::from_utf8_lossy(&b)))
             .unwrap_or_default(),
         None => String::new(),
     };
