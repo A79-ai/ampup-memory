@@ -2650,6 +2650,11 @@ pub fn triggers(note: &str) -> Vec<Trigger> {
     body.lines()
         .filter_map(|l| {
             let l = l.trim().trim_start_matches(['-', '*', ' ']).trim();
+            // Learned notes write a trigger in code: the whole line (`tool: X — then`) or its head (`tool: X` — then).
+            let l = match l.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                Some(inner) if !inner.contains('`') => inner,
+                _ => l.strip_prefix('`').unwrap_or(l),
+            };
             let (kind, rest) = l.split_once(':')?;
             let rest = rest.trim();
             let (on, then) = rest
