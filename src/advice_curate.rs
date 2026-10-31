@@ -622,7 +622,9 @@ outcome was. A run marked new came in after the note was last updated.
 Change the note only where the runs show it is wrong or missing something: the fewest, smallest edits that make \
 it explain what separates the right runs from the wrong ones. Keep every item the runs don't contradict exactly as \
 it is: never restate, merge, shorten or reorder items that still hold. Write general procedure: never a particular \
-record's id, name or answer. Each edit is one of:
+record's id, name or answer.
+{kinds}
+Each edit is one of:
 - {\"op\": \"add\", \"section\": \"<When|Steps|Pitfalls|Triggers|Withhold when|Freshness|Verification|Evidence>\", \
 \"text\": \"<the new item>\", \"after\": \"<an item id, optional: where a new step goes>\"}
 - {\"op\": \"modify\", \"id\": \"<item id>\", \"text\": \"<the item's new text>\"}

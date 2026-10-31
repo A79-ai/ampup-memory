@@ -285,7 +285,7 @@ async fn advice_routes_over_the_scopes_a_scope_reads_as_the_caller_may_read_them
                 doc(
                     "advice:learn",
                     "advice/alerts/triage-an-alert",
-                    "# Advice: triage an alert\n\n## When\nan alert fires\n\n## Steps\n1. ENG-NOTE-TEXT\n",
+                    "# Advice: triage an alert\n\n## When\nan alert fires\n\n## Steps\n1. [fact] ENG-NOTE-TEXT\n",
                     &["*"],
                 ),
             ],
