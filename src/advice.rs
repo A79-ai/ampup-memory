@@ -16,7 +16,8 @@
 //! 2. **Procedures linked.** Each situation is linked to the AIP skills that serve it (usually one or two), by
 //!    the advice model reading the situations and the scope's skill index. Links are made again only when the
 //!    situations or the skills change.
-//! 3. **A note per situation.** For each situation with enough runs that went wrong, the advisor model reads
+//! 3. **A note per situation.** For each situation with enough runs that went wrong (or, none or few going wrong,
+//!    enough that went right: how it's done here), the advisor model reads
 //!    its runs, right and wrong (the right ones are never all crowded out), with their traces and reward reasons,
 //!    and the procedures linked to it, and writes one note: when it applies, the steps that get the rewarded
 //!    outcome, the pitfalls the wrong runs fell into, including where a linked procedure is wrong or trusted too
@@ -253,7 +254,8 @@ situation, {situation} (when: {when}). Each run has its task, what the agent did
 what it answered, and how it was rewarded: a right run got the expected outcome, a wrong one didn't, and \
 the reward reason may say what the right outcome was.
 {procedures}
-Find what separates the right runs from the wrong ones. Write the procedure that gets the rewarded outcome, \
+Find what separates the right runs from the wrong ones (where none went wrong, what the right ones do alike that \
+an agent new to this organization wouldn't). Write the procedure that gets the rewarded outcome, \
 concretely (which records, fields, joins, filters, periods, tie-breaks and edge cases), and the pitfalls the \
 wrong runs fell into. Write a general procedure: never a particular record's id, name or answer.
 
@@ -350,6 +352,16 @@ fn note_min_new() -> usize {
 }
 const NOTE_MIN_WRONG: usize = 2;
 
+/// Right runs a situation without enough wrong ones needs for a note of how it's done
+/// (`MEMSTORE_ADVICE_MIN_RIGHT`, default 4): a procedure seen working that often, never one run's.
+fn min_right() -> usize {
+    std::env::var("MEMSTORE_ADVICE_MIN_RIGHT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(4)
+        .max(2)
+}
+
 /// Whether a written note is rewritten now: its procedures changed, or it has enough new runs or new wrong runs
 /// since it was last written.
 fn rewrite(was: &Written, runs: usize, wrong: usize, context: &str) -> bool {
@@ -445,7 +457,7 @@ pub struct Learned {
     /// Which notes those were, by key, and what each cost. A note not here was left as it was, unread by the
     /// model: its runs didn't change, or not yet enough (`waiting`).
     pub written: Vec<Wrote>,
-    /// Situations without enough wrong runs for a note.
+    /// Situations without enough wrong runs, or right ones, for a note.
     pub too_few: usize,
     /// Situations whose runs come from fewer people than the scope's evidence bar: a team note is written only
     /// from what at least that many people did, so no note holds one person's private traces. A note written
@@ -676,16 +688,7 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
     let mut logged: Vec<_> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
-        .filter(|l| l.reward.is_some() || l.rating.is_some() || graded(l).is_some())
-        // A session with no task or no transcript (one ended before its task was kept, or with nothing asked)
-        // would be sorted by nothing and teach nothing; an automated one (a `claude -p` reviewer, a probe, an
-        // eval's generator) is no person's work.
-        .filter(|l| {
-            (l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
-                || ((!l.question.trim().is_empty() || graded(l).is_some())
-                    && !l.episodes.is_empty()
-                    && !crate::sessions::automated(l))
-        })
+        .filter(sorts)
         .filter(|l| only.is_none_or(|u| crate::auth::acl::norm_id(l.asker.trim()) == u))
         .collect();
     logged.reverse();
@@ -753,6 +756,28 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
             }]
         })
         .collect())
+}
+
+/// Whether a learn sorts `l` ([`runs`]): rewarded, rated or graded request by request, and not a session with no
+/// task or no transcript (one ended before its task was kept, or with nothing asked), which would be sorted by
+/// nothing and teach nothing, or an automated one (a `claude -p` reviewer, a probe, an eval's generator), no
+/// person's work.
+pub(crate) fn sorts(l: &crate::qa_log::Logged) -> bool {
+    (l.reward.is_some() || l.rating.is_some() || graded(l).is_some())
+        && ((l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
+            || ((!l.question.trim().is_empty() || graded(l).is_some())
+                && !l.episodes.is_empty()
+                && !crate::sessions::automated(l)))
+}
+
+/// The run ids a map's `assign` names, a session's graded requests (`<id>#<offset>`, [`task_runs`]) under the
+/// session's id too: a session with any of them sorted is sorted.
+pub(crate) fn assigned_ids(assign: Option<&serde_json::Map<String, Value>>) -> BTreeSet<&str> {
+    assign
+        .into_iter()
+        .flat_map(|a| a.keys())
+        .flat_map(|k| [k.as_str(), k.split('#').next().unwrap_or(k)])
+        .collect()
 }
 
 /// Session `l`'s requests graded by the person's next move ([`crate::sessions::grade_tasks`]), when at least one
@@ -1530,7 +1555,7 @@ fn index(map: &Map, with_note: &BTreeSet<String>) -> String {
 }
 
 /// Learns the scope's advice from its rewarded runs, for the audience `acl`; a situation gets a note once at
-/// least `min_wrong` of its runs went wrong.
+/// least `min_wrong` of its runs went wrong, or [`min_right`] went right.
 pub async fn learn(
     store: &Store,
     scope: &Scope,
@@ -1649,10 +1674,12 @@ async fn learn_space(
     } else {
         crate::sessions::evidence_bar(store, scope).await?.max(1)
     };
-    // The situations that may hold a note now: enough wrong runs, from enough people.
+    // The situations that may hold a note now: enough wrong runs, or enough right ones (how it's done here, where
+    // people's sessions rarely go wrong), from enough people.
     let mut eligible: BTreeSet<String> = BTreeSet::new();
     for ((c, s), rs) in &groups {
-        if rs.iter().filter(|r| !r.right).count() < min_wrong.max(1) {
+        let wrong = rs.iter().filter(|r| !r.right).count();
+        if wrong < min_wrong.max(1) && rs.len() - wrong < min_right() {
             done.too_few += 1;
             continue;
         }
@@ -1693,7 +1720,6 @@ async fn learn_space(
             continue;
         }
         // Something changed; for a note written before, whether it's enough to spend a rewrite on.
-        let wrong = rs.iter().filter(|r| !r.right).count();
         let context = short_hash(&[&procedures]);
         if map.notes.contains_key(&k)
             && let Some(was) = map.written.get(&k)
@@ -1735,7 +1761,7 @@ async fn learn_space(
             old,
         ));
     }
-    // A note kept only while its situation may hold one: a situation that lost its wrong runs or its people
+    // A note kept only while its situation may hold one: a situation that lost its runs or its people
     // (forgotten, retracted), or has none left, is taken out of the map, so no note outlives what it was written from.
     map.notes.retain(|k, _| eligible.contains(k));
     map.written.retain(|k, _| eligible.contains(k));

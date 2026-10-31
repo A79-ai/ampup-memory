@@ -237,7 +237,7 @@ async fn personal(
     for l in crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
-        .filter(|l| l.reward.is_some() || l.rating.is_some())
+        .filter(crate::advice::sorts)
     {
         by_person
             .entry(crate::auth::acl::norm_id(l.asker.trim()))
@@ -259,10 +259,10 @@ async fn personal(
             Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
             None => Value::Null,
         };
-        let sorted = map["assign"].as_object();
+        let sorted = crate::advice::assigned_ids(map["assign"].as_object());
         let new: Vec<String> = ids
             .into_iter()
-            .filter(|id| !sorted.is_some_and(|a| a.contains_key(id)))
+            .filter(|id| !sorted.contains(id.as_str()))
             .collect();
         // Apart from the team's: its learn marks every run it saw as tried, and these are tried per person.
         let mine = |id: &String| format!("mine:{id}");
@@ -288,12 +288,13 @@ async fn personal(
 }
 
 /// The scope's rewarded runs (and rated answers, which advice learns from too) that the advice map doesn't
-/// hold yet, and the audience the map was learned for (none before the first learn).
+/// hold yet, and the audience the map was learned for (none before the first learn). Only what a learn sorts
+/// ([`crate::advice::sorts`]): counted as new, one it never sorts would start a learn every round that sorts nothing.
 async fn unsorted(store: &Store, scope: &Scope) -> Result<(Vec<String>, Vec<String>)> {
     let rewarded: Vec<String> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
-        .filter(|l| l.reward.is_some() || l.rating.is_some())
+        .filter(crate::advice::sorts)
         .map(|l| l.answer_id)
         .collect();
     let session = store.pin(scope, MAIN).await?;
@@ -301,10 +302,10 @@ async fn unsorted(store: &Store, scope: &Scope) -> Result<(Vec<String>, Vec<Stri
         Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
         None => Value::Null,
     };
-    let sorted = map["assign"].as_object();
+    let sorted = crate::advice::assigned_ids(map["assign"].as_object());
     let new = rewarded
         .into_iter()
-        .filter(|id| !sorted.is_some_and(|a| a.contains_key(id)))
+        .filter(|id| !sorted.contains(id.as_str()))
         .collect();
     let audience = map["acl"]
         .as_array()

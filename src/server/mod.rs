@@ -7062,10 +7062,14 @@ async fn directory_change(
             json!({"org": org, "scope": scope.to_string(), "branch": branch, "merged": commit}),
         );
     }
-    if req["op"] == "clear_empty_sessions" || req["op"] == "mark_automated_sessions" {
+    if req["op"] == "clear_empty_sessions"
+        || req["op"] == "mark_automated_sessions"
+        || req["op"] == "name_session_tasks"
+    {
         // Sessions that ended with nothing asked and nothing kept, ended `empty` as they would end now
-        // (`crate::sessions::clear_empty`), or the sessions `ids` names marked automated, out of advice
-        // (`crate::sessions::mark_automated`): the org's admins (or the operator). A dry run (the default) counts them.
+        // (`crate::sessions::clear_empty`), the sessions `ids` names marked automated, out of advice
+        // (`crate::sessions::mark_automated`), or taskless ones named by their transcript's first ask, into advice
+        // (`crate::sessions::name_tasks`): the org's admins (or the operator). A dry run (the default) counts them.
         let org = req["org"].as_str().unwrap_or_default();
         crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
         let dir = Directory::load(&store).await?;
@@ -7100,6 +7104,8 @@ async fn directory_change(
         let dry_run = req["dry_run"].as_bool() != Some(false);
         let counts = if req["op"] == "clear_empty_sessions" {
             crate::sessions::clear_empty(&store, &scope, who.user(), dry_run).await?
+        } else if req["op"] == "name_session_tasks" {
+            crate::sessions::name_tasks(&store, &scope, who.user(), dry_run).await?
         } else {
             let ids: std::collections::BTreeSet<String> =
                 serde_json::from_value(req["ids"].clone())

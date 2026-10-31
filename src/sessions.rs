@@ -592,6 +592,70 @@ pub async fn clear_empty(
     Ok(counts)
 }
 
+/// Names the task of the sessions in `scope` that ended with a transcript and no task (ended idle before [`end`]
+/// named one from it): their transcript's first ask, as [`end`] names it now, so advice learns from them. A session
+/// with a task, or whose transcript asks nothing, is never touched. Under the same reads and lock as
+/// [`clear_empty`], so a newer row is never overwritten. With `dry_run`, only counts them. Their count per person.
+pub async fn name_tasks(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    dry_run: bool,
+) -> Result<BTreeMap<String, usize>> {
+    let taskless = |l: &Logged| {
+        l.session
+            .as_ref()
+            .is_some_and(|s| s.ended_at.is_some() && !discarded(l))
+            && l.question.trim().is_empty()
+            && !l.episodes.is_empty()
+    };
+    let settling = SETTLING.read().await;
+    let logged: Vec<Logged> = crate::qa_log::list(store, scope, None)
+        .await?
+        .into_iter()
+        .filter(taskless)
+        .collect();
+    // A session's transcript is its only episode (`end`).
+    let bodies = store
+        .episode_bodies(
+            scope,
+            logged
+                .iter()
+                .filter_map(|l| l.episodes.last().cloned())
+                .collect(),
+        )
+        .await?;
+    let ns = scope.namespace();
+    let mut counts = BTreeMap::new();
+    let mut buffer = BUFFER.lock().unwrap();
+    for l in logged {
+        let mut l = match buffer.get(&(ns.clone(), l.answer_id.clone())) {
+            Some(h) => h.l.clone(),
+            None => l,
+        };
+        let Some(ask) = l
+            .episodes
+            .last()
+            .and_then(|e| bodies.get(e))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .and_then(|t| first_said(&t).map(String::from))
+        else {
+            continue;
+        };
+        if !taskless(&l) {
+            continue;
+        }
+        *counts.entry(l.asker.clone()).or_insert(0) += 1;
+        if !dry_run {
+            l.question = crate::hook::redact(&head(&ask, MAX_CONTEXT));
+            hold(&mut buffer, store, scope, actor, l);
+        }
+    }
+    drop(buffer);
+    drop(settling);
+    Ok(counts)
+}
+
 /// How often held session rows are committed: `MEMSTORE_SESSION_FLUSH_SECS`, default 60.
 pub fn flush_interval() -> Duration {
     Duration::from_secs(
