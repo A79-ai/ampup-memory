@@ -1780,7 +1780,15 @@ async fn decide_advice(client: &Client, input: &Value, harness: Harness) -> Resu
         return Ok(None);
     };
     let seen = trace_since(input, harness);
-    let Some(task) = seen.prompts.last().cloned() else {
+    // The person's last ask, not what the harness said in their place: a `Tool loaded.` routed as the task got
+    // the step the note for empty messages, in place of the task's.
+    let Some(task) = seen
+        .prompts
+        .iter()
+        .rev()
+        .find(|p| !said_for_user(p))
+        .cloned()
+    else {
         return Ok(None);
     };
     let n = seen.trace.chars().count();
@@ -2265,7 +2273,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
         if let Some(o) = seg.outcome {
             args["outcome"] = json!(o);
         }
-        if let Some(t) = seg.prompts.first() {
+        if let Some(t) = seg.prompts.iter().find(|p| !said_for_user(p)) {
             args["task"] = json!(t);
         }
     }
@@ -2792,6 +2800,15 @@ fn injected(text: &str) -> bool {
         || text.starts_with(">>> ")
         || text.starts_with("The following is the Codex agent history")
         || text.starts_with(RECALL_LEAD)
+}
+
+/// A user turn the harness wrote for the person: a resumed session's summary, an interrupt, a deferred tool's
+/// `Tool loaded.` (the server's `sessions::an_ask` reads them the same way).
+fn said_for_user(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("This session is being continued")
+        || t.starts_with("[Request interrupted")
+        || t.starts_with("Tool loaded.")
 }
 
 /// Another harness's line in the shape [`message_of`] reads: Copilot's `{type: "user.message", data: {content}}`,
