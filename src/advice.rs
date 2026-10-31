@@ -12,7 +12,9 @@
 //!    kind of work their task needs (corpus-to-skill style): tasks in batches, in the order they arrived, each
 //!    matched against the map so far, which grows when nothing fits. Only the task is shown, so the map is
 //!    the scope's own, never a label set given to it. A batch's tasks the model put under a name the map
-//!    doesn't hold are sorted once more.
+//!    doesn't hold are sorted once more. Where there is a decisions model ([`crate::decide`]), a run it is sure is
+//!    a situation the map holds already (of the few its task ranks best for) is filed there first, and only the
+//!    rest go to the learning model, the one that may add situations ([`sort_decided`]).
 //! 2. **Procedures linked.** Each situation is linked to the AIP skills that serve it (usually one or two), by
 //!    the advice model reading the situations and the scope's skill index. Links are made again only when the
 //!    situations or the skills change.
@@ -28,7 +30,10 @@
 //! statement: no prompt here (sorting, linking, writing a note) is shown the scope's goals. On τ²-bench banking,
 //! ORCA-bench, SWE-ContextBench and LongMemEval, advice learned under each task's own goal scored no better than
 //! advice learned under a neutral one, pooled −1.6 points [−4.9, +1.7] (benchmarks
-//! `evals/advice/GOAL-EXPERIMENTS.md`): the rewards already say what the goal would.
+//! `evals/advice/GOAL-EXPERIMENTS.md`): the rewards already say what the goal would. The one exception is the
+//! decisions model's judgements of what is the same kind of task (filing a run, confirming a merge): their state
+//! holds what the scope's memory is for (its schema's description, [`Deciding`]), so how finely work is told
+//! apart follows what this organization keeps memory for.
 //!
 //! All are documents kept in versions: `advice/index` (markdown), `advice/map` (JSON: the map, which run went
 //! where, the links, and what each note was written from) and `advice/<category>/<situation>` (each note).
@@ -80,7 +85,8 @@
 //! **Curation** ([`crate::advice_curate`], where a scope turns on `advice_curation`; off by default). Each learn
 //! then also withholds a note whose served runs did worse than the rest of its situation's (by the rewards somebody
 //! gave, not the judge's), changes an existing note by small edits instead of writing it whole again (refusing one
-//! that would drop more than a quarter of it), and merges situations that are the same task. A withheld note stays
+//! that would drop more than a quarter of it), and merges situations that are the same task (where there is a
+//! decisions model, only those it is sure of: [`confirmed_merges`]). A withheld note stays
 //! in the map and its documents, listed with why; [`get`] doesn't offer it.
 //!
 //! Learning uses a strong model: `MEMSTORE_ADVICE_MODEL`, else Claude Opus 5.5, on the backend `MEMSTORE_ADVICE`
@@ -186,6 +192,60 @@ impl Space {
 const SORT_BATCH: usize = 60;
 /// Longest task shown when sorting, in characters.
 const SORT_TASK: usize = 600;
+/// Of the situations a run's task ranks best for (keyword and embedding), how many a decisions model is asked
+/// whether the run is ([`sort_decided`]).
+const SORT_DECIDE: usize = 8;
+/// How likely the decisions model must find a run to be a situation's task for it to be filed there without the chat
+/// sort, and by how much more than the next likeliest.
+const SORT_SURE: f64 = 0.8;
+const SORT_MARGIN: f64 = 0.2;
+/// What the decisions model is asked of a run's task (the state's `task`) for each situation; `{situation}` is
+/// filled in.
+const SORT_QUESTION: &str = "The state's task is one an organization's AI agent was given; its goal, when there is \
+one, is what the organization's memory is for. How likely is it that this task is this kind of task, so that the one \
+procedure that does that kind does this task too, judged as that goal would: {situation}? Answer low when the work \
+differs: another metric, another kind of record, another step, another tool.";
+
+/// A decisions model ([`crate::decide`]) for the judgements learning makes ([`sort_decided`], [`dedupe`]), with
+/// what the scope's memory is for: its schema's description, when it has one. That goal is in every question's
+/// state, so what counts as the same kind of task is judged by what this organization keeps memory for.
+struct Deciding {
+    d: crate::decide::Decider,
+    goal: Option<String>,
+}
+
+impl Deciding {
+    /// The decisions model the environment configures, with `scope`'s goal; none without one.
+    async fn new(store: &Store, scope: &Scope) -> Option<Self> {
+        let d = crate::decide::Decider::from_env().unwrap_or_else(|e| {
+            eprintln!(
+                "advice: no decisions model ({e:#}): the learning model sorts and merges alone"
+            );
+            None
+        })?;
+        let goal = match store.schema_history(scope, crate::MAIN).await {
+            Ok(h) => h
+                .last()
+                .map(|s| s.description.trim().to_string())
+                .filter(|g| !g.is_empty()),
+            Err(e) => {
+                eprintln!("advice: the schema wasn't read, its goal isn't asked with: {e:#}");
+                None
+            }
+        };
+        Some(Deciding { d, goal })
+    }
+
+    /// `state` (a JSON object) with the goal in it.
+    fn state(&self, mut state: Value) -> Value {
+        if let Some(g) = &self.goal {
+            state["goal"] = json!(g);
+        }
+        state
+    }
+}
+/// Runs asked about at once.
+const SORT_DECIDE_PARALLEL: usize = 8;
 /// Runs a note is written from.
 const NOTE_RUNS: usize = 40;
 /// Of those, at least this many are right runs when the situation has them: the advisor learns what works from
@@ -1132,6 +1192,7 @@ fn sort_view(map: &Map) -> Value {
 /// sorted once more; what's left after that is returned as unsorted.
 async fn sort(
     cx: &Extractor,
+    d: Option<&Deciding>,
     scope: &Scope,
     map: &mut Map,
     todo: &[&Run],
@@ -1141,6 +1202,19 @@ async fn sort(
     for pass in 0..2 {
         let mut missed = vec![];
         for batch in todo.chunks(SORT_BATCH) {
+            // A run the decisions model is sure is a situation the map holds is filed there; the chat sort sees
+            // the rest, against the map as it is by then.
+            let batch = match d {
+                Some(d) => {
+                    let (rest, filed) = sort_decided(d, scope, map, batch).await;
+                    sorted += filed;
+                    rest
+                }
+                None => batch.to_vec(),
+            };
+            if batch.is_empty() {
+                continue;
+            }
             let tasks: Vec<String> = batch
                 .iter()
                 .enumerate()
@@ -1240,6 +1314,124 @@ async fn sort(
         todo = missed;
     }
     Ok((sorted, 0))
+}
+
+/// Files each of `batch`'s runs a decisions model is sure is a situation the map holds already: of the
+/// [`SORT_DECIDE`] its task ranks best for by keyword and embedding, one at least [`SORT_SURE`] likely and
+/// [`SORT_MARGIN`] ahead of the next. Two both likely is a doubt about the map, not the run: the chat sort files it.
+/// Returns the runs left to the chat sort and how many were filed. A model that fails files none (logged as work,
+/// role `advice_sort_decide`).
+async fn sort_decided<'a>(
+    d: &Deciding,
+    scope: &Scope,
+    map: &mut Map,
+    batch: &[&'a Run],
+) -> (Vec<&'a Run>, usize) {
+    let situations: Vec<((String, String), String)> = map
+        .categories
+        .iter()
+        .flat_map(|(c, cat)| {
+            cat.situations.iter().map(move |(s, sit)| {
+                (
+                    (c.clone(), s.clone()),
+                    format!("{c} / {s}: {}", sit.when.replace('\n', " ")),
+                )
+            })
+        })
+        .collect();
+    if situations.is_empty() {
+        return (batch.to_vec(), 0);
+    }
+    let texts: Vec<String> = situations.iter().map(|(_, t)| t.clone()).collect();
+    let ids: Vec<&str> = batch.iter().map(|r| r.id.as_str()).collect();
+    let log = train_log::Ctx::new(
+        "advice_sort_decide",
+        scope,
+        json!({"run_ids": ids, "situations": texts.len()}),
+    );
+    // Made first, so the stream holds futures, not a closure a background task can't prove is `Send`.
+    let asks: Vec<_> = batch
+        .iter()
+        .map(|r| decided_situation(d, &r.task, &texts))
+        .collect();
+    let picks: Vec<Result<Option<(usize, f64)>>> = log
+        .run(
+            futures::stream::iter(asks)
+                .buffered(SORT_DECIDE_PARALLEL)
+                .collect(),
+        )
+        .await;
+    let (mut rest, mut filed, mut verdict) = (vec![], 0, serde_json::Map::new());
+    for (r, pick) in batch.iter().zip(picks) {
+        match pick {
+            Ok(Some((i, p))) => {
+                let (cs, _) = &situations[i];
+                verdict.insert(
+                    r.id.clone(),
+                    json!({"situation": key(&cs.0, &cs.1), "likely": p}),
+                );
+                map.assign.insert(r.id.clone(), cs.clone());
+                filed += 1;
+            }
+            Ok(None) => rest.push(*r),
+            Err(e) => {
+                eprintln!(
+                    "advice: the decisions model didn't sort run {}, the learning model will: {e:#}",
+                    r.id
+                );
+                rest.push(*r);
+            }
+        }
+    }
+    log.verdict(json!({"filed": verdict})).await;
+    if filed > 0 {
+        eprintln!(
+            "advice: the decisions model ({}) filed {filed} of {} runs under situations the map holds",
+            d.d.model(),
+            batch.len()
+        );
+    }
+    (rest, filed)
+}
+
+/// The situation (by its index in `texts`) the decisions model is sure `task` is, with how likely, if one is
+/// ([`sort_decided`]).
+async fn decided_situation(
+    d: &Deciding,
+    task: &str,
+    texts: &[String],
+) -> Result<Option<(usize, f64)>> {
+    let task = cut(task, SORT_TASK);
+    let top: Vec<usize> = if texts.len() <= SORT_DECIDE {
+        (0..texts.len()).collect()
+    } else {
+        let (mut order, _) = crate::advice_route::ranked(task, texts).await;
+        order.truncate(SORT_DECIDE);
+        order
+    };
+    let questions = top
+        .iter()
+        .map(|&i| {
+            (
+                format!("s{i}"),
+                crate::decide::Question::Likely(SORT_QUESTION.replace("{situation}", &texts[i])),
+            )
+        })
+        .collect();
+    let answers =
+        d.d.decide(&d.state(json!({"task": task})), questions)
+            .await?;
+    let mut likely: Vec<(usize, f64)> = top
+        .iter()
+        .filter_map(|&i| Some((i, answers.get(&format!("s{i}"))?.likely())))
+        .collect();
+    // The likeliest first, the better ranked on a tie.
+    likely.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let next = likely.get(1).map_or(0.0, |n| n.1);
+    Ok(likely
+        .first()
+        .copied()
+        .filter(|&(_, p)| p >= SORT_SURE && p - next >= SORT_MARGIN))
 }
 
 /// A sort assignment as (category, situation), in the shapes models write it: `["c", "s"]`,
@@ -1639,10 +1831,12 @@ async fn learn_space(
         .iter()
         .filter(|r| !map.assign.contains_key(&r.id))
         .collect();
-    (done.sorted, done.unsorted) = sort(cx, scope, &mut map, &todo).await?;
+    // The decisions model files runs and confirms merges where there is one ([`Deciding`]).
+    let deciding = Deciding::new(store, scope).await;
+    (done.sorted, done.unsorted) = sort(cx, deciding.as_ref(), scope, &mut map, &todo).await?;
     let by_id: HashMap<&str, &Run> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
     if let Some(cur) = done.curation.as_mut() {
-        cur.merged = dedupe(cx, scope, &mut map, &by_id).await?;
+        cur.merged = dedupe(cx, deciding.as_ref(), scope, &mut map, &by_id).await?;
     }
     link(cx, scope, &mut map, &catalog).await?;
     // Each situation's runs.
@@ -1963,14 +2157,17 @@ fn retire(
     }
 }
 
-/// Merges the situations of `map` the learning model finds are the same task ([`curate::MERGE_PROMPT`]), when the
-/// situations changed since it last looked. Each group goes into one of its situations: the one with a note that is
-/// served, else the one with the most runs. The others' runs move with them, their names stay as aliases of it
-/// ([`Map::merged`], so [`sort`] files a task under one of them in the one it went into), and their notes leave the
-/// map (their documents stay). Returns `[from, into]` per merge. A reply with no list merges nothing and asks again
-/// next time.
+/// Merges the situations of `map` that are the same task, when the situations changed since it last looked. The
+/// learning model names groups ([`curate::MERGE_PROMPT`]); with a decisions model, each pair it named, and each
+/// situation's [`curate::MERGE_NEAR`] nearest, merge only where that model is sure they are one task
+/// ([`confirmed_merges`]). Each group goes into one of its situations: the one with a note that is served, else the
+/// one with the most runs. The others' runs move with them, their names stay as aliases of it ([`Map::merged`], so
+/// [`sort`] files a task under one of them in the one it went into), and their notes leave the map (their documents
+/// stay). Returns `[from, into]` per merge. Without a decisions model, a reply with no list merges nothing and asks
+/// again next time, as does a decisions model that fails.
 async fn dedupe(
     cx: &Extractor,
+    d: Option<&Deciding>,
     scope: &Scope,
     map: &mut Map,
     by_id: &HashMap<&str, &Run>,
@@ -1997,20 +2194,34 @@ async fn dedupe(
         .replace("{fence}", &f)
         .replace("{situations}", &situations);
     let log = train_log::Ctx::new("advice_merge", scope, json!({"situations": n}));
-    let reply = match log
+    let proposed = match log
         .run(cx.complete_if(&prompt, 4_000, |r| curate::same_groups(r).is_some()))
         .await
     {
-        Ok(r) => r,
+        Ok(r) => curate::same_groups(&r),
         Err(e) if e.downcast_ref::<Refused>().is_some() => {
             eprintln!("advice: the merge of duplicate situations was refused: {e:#}");
-            return Ok(vec![]);
+            None
         }
         Err(e) => return Err(e),
     };
-    let Some(groups) = curate::same_groups(&reply) else {
+    if proposed.is_none() {
         eprintln!("advice: the merge reply named no list of duplicate situations");
-        return Ok(vec![]);
+    }
+    let groups = match (d, proposed) {
+        (None, Some(g)) => g,
+        (None, None) => return Ok(vec![]),
+        (Some(d), proposed) => {
+            match confirmed_merges(d, scope, map, proposed.unwrap_or_default()).await {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!(
+                        "advice: the decisions model didn't confirm merges, none made: {e:#}"
+                    );
+                    return Ok(vec![]);
+                }
+            }
+        }
     };
     let mut merged = vec![];
     for group in groups {
@@ -2098,6 +2309,146 @@ async fn dedupe(
     // Looked over as they are now, merges and all: asked again only once new situations come.
     map.deduped = short_hash(&[&lines(map).1]);
     Ok(merged)
+}
+
+/// The pairs of `map`'s situations to merge, surest first: of those the learning model named as one task
+/// (`proposed`) and each situation's [`curate::MERGE_NEAR`] nearest by keyword and embedding, the ones the decisions
+/// model finds at least [`curate::MERGE_SURE`] likely the same task ([`curate::MERGE_QUESTION`]). One request per
+/// situation, its candidates the questions. Logged as work (role `advice_merge_decide`).
+async fn confirmed_merges(
+    d: &Deciding,
+    scope: &Scope,
+    map: &Map,
+    proposed: Vec<Vec<String>>,
+) -> Result<Vec<Vec<String>>> {
+    let lines: Vec<(String, String)> = map
+        .categories
+        .iter()
+        .flat_map(|(c, cat)| {
+            cat.situations.iter().map(move |(s, sit)| {
+                let k = key(c, s);
+                let text = format!("`{k}`: {}", sit.when.replace('\n', " "));
+                (k, text)
+            })
+        })
+        .collect();
+    let texts: Vec<String> = lines.iter().map(|(_, t)| t.clone()).collect();
+    let at: HashMap<&str, usize> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (k, _))| (k.as_str(), i))
+        .collect();
+    // Each pair once, under its first situation.
+    let named: BTreeSet<(usize, usize)> = proposed
+        .iter()
+        .flat_map(|g| {
+            let idx: Vec<usize> = g
+                .iter()
+                .filter_map(|k| {
+                    at.get(map.merged.get(k).map_or(k.as_str(), |m| m.into.as_str()))
+                        .copied()
+                })
+                .collect();
+            idx.iter()
+                .flat_map(|&a| idx.iter().map(move |&b| (a.min(b), a.max(b))))
+                .filter(|(a, b)| a != b)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // Futures made first, as in [`sort_decided`].
+    let ranks: Vec<_> = texts
+        .iter()
+        .map(|t| crate::advice_route::ranked(t, &texts))
+        .collect();
+    let near: Vec<Vec<usize>> = futures::stream::iter(ranks)
+        .buffered(SORT_DECIDE_PARALLEL)
+        .map(|(order, _)| order)
+        .collect()
+        .await;
+    let mut asks: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let nearest = near.iter().enumerate().flat_map(|(a, order)| {
+        order
+            .iter()
+            .filter(move |&&b| b != a)
+            .take(curate::MERGE_NEAR)
+            .map(move |&b| (a.min(b), a.max(b)))
+    });
+    for (a, b) in named.iter().copied().chain(nearest) {
+        asks.entry(a).or_default().insert(b);
+    }
+    let log = train_log::Ctx::new(
+        "advice_merge_decide",
+        scope,
+        json!({"situations": lines.len(), "named": named.len()}),
+    );
+    let requests: Vec<_> = asks
+        .into_iter()
+        .map(|(a, bs)| same_task(d, &texts, a, bs))
+        .collect();
+    let asked: Vec<Result<Vec<(usize, usize, f64)>>> = log
+        .run(
+            futures::stream::iter(requests)
+                .buffered(SORT_DECIDE_PARALLEL)
+                .collect(),
+        )
+        .await;
+    let mut likely = vec![];
+    for a in asked {
+        likely.extend(a?);
+    }
+    log.verdict(json!({"pairs": likely.iter().map(|&(a, b, p)| json!({
+        "a": lines[a].0, "b": lines[b].0, "likely": p, "named": named.contains(&(a, b)),
+    })).collect::<Vec<_>>()}))
+        .await;
+    for &(a, b, p) in &likely {
+        if p >= curate::MERGE_SURE {
+            eprintln!(
+                "advice: the decisions model ({}) finds {} and {} one task ({p:.2})",
+                d.d.model(),
+                lines[a].0,
+                lines[b].0
+            );
+        } else if named.contains(&(a, b)) {
+            eprintln!(
+                "advice: {} and {} stay apart: the learning model named them one task, the decisions model {p:.2}",
+                lines[a].0, lines[b].0
+            );
+        }
+    }
+    likely.retain(|&(_, _, p)| p >= curate::MERGE_SURE);
+    likely.sort_by(|x, y| y.2.total_cmp(&x.2));
+    Ok(likely
+        .into_iter()
+        .map(|(a, b, _)| vec![lines[a].0.clone(), lines[b].0.clone()])
+        .collect())
+}
+
+/// How likely the decisions model finds situation `a` (of `texts`) the same task as each of `bs`, in one request
+/// ([`confirmed_merges`]).
+async fn same_task(
+    d: &Deciding,
+    texts: &[String],
+    a: usize,
+    bs: BTreeSet<usize>,
+) -> Result<Vec<(usize, usize, f64)>> {
+    let questions = bs
+        .iter()
+        .map(|&b| {
+            (
+                format!("s{b}"),
+                crate::decide::Question::Likely(
+                    curate::MERGE_QUESTION.replace("{other}", &texts[b]),
+                ),
+            )
+        })
+        .collect();
+    let answers =
+        d.d.decide(&d.state(json!({"situation": texts[a]})), questions)
+            .await?;
+    Ok(bs
+        .into_iter()
+        .filter_map(|b| Some((a, b, answers.get(&format!("s{b}"))?.likely())))
+        .collect())
 }
 
 /// One kind of task [`get`] may route a question to.

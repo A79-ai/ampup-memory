@@ -684,6 +684,17 @@ pub fn same_groups(reply: &str) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// What a decisions model is asked of two situations before they merge (the state: one of them, `<key>`: when it
+/// applies); `{other}` is the other, the same way.
+pub const MERGE_QUESTION: &str = "The state is one kind of task an organization's agents do. How likely is it that \
+this other kind is the same task, so that one procedure, with the same steps, does both: {other}? Answer low when the \
+work differs, however alike their words: another metric, another kind of record, another step, another tool.";
+/// How likely the decisions model must find two situations the same task for them to merge: a merge isn't undone
+/// (no situation splits, and the alias keeps drawing tasks in), so only a sure one.
+pub const MERGE_SURE: f64 = 0.8;
+/// Situations each one is asked about besides those the learning model named: its nearest by keyword and embedding.
+pub const MERGE_NEAR: usize = 3;
+
 /// What curation did in one learn ([`crate::advice::Learned::curation`]).
 #[derive(Debug, Default, Serialize)]
 pub struct Curated {
