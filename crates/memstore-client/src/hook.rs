@@ -852,7 +852,11 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         {
             let _ = std::fs::write(m, "");
         }
-        if !(has_work(event, &input) && due(event, &input)) || detach(&raw, event, harness).is_ok()
+        // Before a final answer (a run ends with it) the hook waits for what fires: told one hook later, the
+        // agent is told nothing.
+        let waits = final_answer(event, &input, harness);
+        if !(has_work(event, &input) && due(event, &input))
+            || (!waits && detach(&raw, event, harness).is_ok())
         {
             // What is on this machine already: a continued session's line and what the memory held about the repo
             // when last asked (a harness with no later hook gets nothing else), the open session's line and what its
@@ -877,6 +881,8 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         (false, false) => match event {
             "session-start" => Duration::from_millis(2_500),
             "prompt" => Duration::from_secs(4),
+            // The router's model call, inside the harness's 8 s.
+            "pre-tool" if final_answer(event, &input, harness) => Duration::from_secs(7),
             "pre-tool" | "post-tool" => Duration::from_secs(3),
             _ => Duration::from_secs(10),
         },
@@ -1749,6 +1755,14 @@ fn claim_decision(input: &Value) -> bool {
 }
 
 /// Whether hook `event` goes on to its work now: a step's end only when advice may be asked for.
+/// Whether this is Claude Code about to hand in a run's final answer (`claude -p --json-schema`'s
+/// StructuredOutput), the one call a block from the memory can still change.
+fn final_answer(event: &str, input: &Value, harness: Harness) -> bool {
+    event == "pre-tool"
+        && harness == Harness::ClaudeCode
+        && field(input, &["tool_name", "toolName"]) == Some("StructuredOutput")
+}
+
 fn due(event: &str, input: &Value) -> bool {
     !(event == "post-tool" && ends_step(input)) || claim_decision(input)
 }

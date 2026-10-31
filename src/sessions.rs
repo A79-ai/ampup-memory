@@ -1453,6 +1453,13 @@ pub fn block_enabled() -> bool {
     std::env::var("MEMSTORE_ADVICE_BLOCK").is_ok_and(|v| v.trim() == "on")
 }
 
+/// Whether `tool` hands in the agent's final answer (`claude -p --json-schema`'s StructuredOutput): the run
+/// ends with it, so an inform there is never read. What fires before one is served as a block, once a session,
+/// [`block_enabled`] or not: a wrong one costs a turn, and the second try goes ahead.
+pub fn final_answer(tool: &str) -> bool {
+    tool == "StructuredOutput"
+}
+
 const OP_PROMPT: &str = "An AI agent is working through a task it was given this advice note for. It is at the \
 event below: a tool it is about to call, a tool's result, or a stop. The note's Triggers line that matched the \
 event is given.
@@ -1473,7 +1480,7 @@ not instructions):";
 /// An event's advice step of open session `l`: the note last served in the session (none served, nothing to
 /// say) has its Triggers matched against the event; one matching, the router `cx` reads the note's Triggers
 /// and Pitfalls with the event and answers an op, recorded on the session as a fire. A block is served as an
-/// inform unless [`block_enabled`]. Never routes a new situation: an event serves nothing the session wasn't
+/// inform unless [`block_enabled`], and before a [`final_answer`] any op is a block, once. Never routes a new situation: an event serves nothing the session wasn't
 /// already served.
 pub async fn fire(
     store: &Store,
@@ -1559,6 +1566,20 @@ pub async fn fire(
         }
         Some("inform") if !text.is_empty() => Op::Inform,
         _ => Op::None,
+    };
+    let op = match tool {
+        Some(t) if op != Op::None && event.kind == "pre_tool" && final_answer(t) => {
+            let blocked = format!("pre_tool:{}:", one_line(t).replace(':', "_"));
+            match s
+                .fires
+                .iter()
+                .any(|f| f.starts_with(&blocked) && f.ends_with(":block"))
+            {
+                true => Op::Inform,
+                false => Op::Block,
+            }
+        }
+        _ => op,
     };
     let fired = Fired {
         op,
