@@ -7,6 +7,7 @@
 
 mod access_flow;
 mod advice_files;
+mod advice_fit;
 mod advice_hold;
 mod advice_never_blocks_agents;
 mod advice_reads;

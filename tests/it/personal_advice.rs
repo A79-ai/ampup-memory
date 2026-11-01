@@ -56,6 +56,9 @@ pub(crate) async fn model() -> String {
                     .to_string()
                 } else if prompt.starts_with("You write advice") {
                     "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check first\n\n## Pitfalls\nskipping the check\n".to_string()
+                } else if prompt.contains("Is the advice for this very task") {
+                    // Whether routed advice fits the request: it does.
+                    "yes".to_string()
                 } else if prompt.contains("Which one line is the kind of task") {
                     "`work/do-it`".to_string()
                 } else {

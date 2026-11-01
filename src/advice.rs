@@ -2895,8 +2895,9 @@ pub async fn get_in(
     .await
 }
 
-/// The lines `space` offers in `session`'s scope, with its map: each situation with a note `notes` lets it serve or
-/// with linked skills, then each compiled skill no such situation links (a personal space offers no skills).
+/// The lines `space` offers in `session`'s scope, with its map: each situation, with its note if `notes` lets it
+/// serve one and its linked skills (one with neither is a kind of task known to have no advice), then each compiled
+/// skill no situation links (a personal space offers no skills).
 async fn offered(
     session: &Session,
     store: &Store,
@@ -2927,12 +2928,12 @@ async fn offered(
                     .filter(|p| known.contains(*p))
                     .cloned()
                     .collect();
+                // A situation with nothing to serve (no note yet, or one held or withheld) stays on the list: a
+                // question that is this kind of task is routed to it and served nothing, rather than to a
+                // neighbouring kind of task's note.
                 let note = map.notes.contains_key(&k)
                     && !held.contains(&k)
                     && notes.is_none_or(|n| n.contains(&k));
-                if !note && skills.is_empty() {
-                    continue;
-                }
                 linked.extend(skills.iter().cloned());
                 candidates.push(Candidate::Situation {
                     line: format!("{c}: {s}: {}", sit.when),
@@ -3054,11 +3055,11 @@ async fn route(
         }
         None => None,
     };
-    // What the decisions model routed is served only if, read whole, it is for this very task
-    // (`crate::advice_route::fits`).
-    let check_fit = decider
-        .as_ref()
-        .filter(|_| matches!(decided, Some(Some(_))));
+    // What either router routed is served only if, read whole, it is for this very task. Where there is a decisions
+    // model it judges that (`crate::advice_route::fits`), even when it failed to route and the chat router routed:
+    // judging is its job, and the fit question is small. Only without one does the chat router judge
+    // (`crate::advice_route::fits_chat`).
+    let check_fit = decider.as_ref();
     let (i, shortlist) = match decided {
         Some(Some(i)) => {
             crate::phases::mark("routed");
@@ -3216,13 +3217,21 @@ async fn route(
         }
     }
     if note.is_none() && procedures.is_empty() {
+        // A kind of task the map knows, with no advice to serve for it: none, and not a neighbour's.
+        eprintln!(
+            "advice: the question is {}{}, which has no advice to serve",
+            space.tag(),
+            lines[i].0
+        );
         return Ok(None);
     }
     let noted = note.is_some();
     let (text, dropped) = fit(note, procedures, more, format, max_chars);
-    if let Some(d) = check_fit
-        && !crate::advice_route::fits(d, question, &text).await
-    {
+    let fits = match check_fit {
+        Some(d) => crate::advice_route::fits(d, question, &text).await,
+        None => crate::advice_route::fits_chat(router, question, &text).await,
+    };
+    if !fits {
         return Ok(None);
     }
     // A procedure left out to fit is named in the text, not served.

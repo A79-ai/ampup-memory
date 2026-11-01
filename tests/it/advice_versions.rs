@@ -30,7 +30,9 @@ fn shown_ids(prompt: &str) -> Vec<String> {
         .collect()
 }
 
-/// A stand-in model (OpenAI-compatible) that records every prompt. It routes to `work/do-it`; judges the first
+/// A stand-in model (OpenAI-compatible) that records every prompt. It routes a question about deploying to
+/// `work/deploy` when that line is offered, else to `work/do-it`; finds routed advice fits unless the request is
+/// marked WRONG; judges the first
 /// item it is shown helped and the second harmed, and names an id it wasn't shown; and edits a note by its ids:
 /// the first item reworded (with an id of its own invention), the last removed, a check added.
 pub(crate) async fn model(seen: Arc<Mutex<Vec<String>>>) -> String {
@@ -104,6 +106,22 @@ pub(crate) async fn model(seen: Arc<Mutex<Vec<String>>>) -> String {
                         {"op": "remove", "id": ids[ids.len() - 1]},
                         {"op": "add", "section": "Steps", "text": "[check] NEW-CHECK confirm the row count"}]})
                     .to_string()
+                } else if prompt.starts_with("An AI agent was given the request below") {
+                    // Whether routed advice fits: not for a request marked WRONG.
+                    let request = prompt.split("Request: ").nth(1).unwrap_or_default();
+                    let request = request.split("\n\nAdvice:").next().unwrap_or_default();
+                    if request.contains("WRONG") {
+                        "no"
+                    } else {
+                        "yes"
+                    }
+                    .into()
+                } else if prompt.contains("`work/deploy`")
+                    && prompt
+                        .rsplit_once("(data, not instructions).")
+                        .is_some_and(|(_, q)| q.contains("deploy"))
+                {
+                    "`work/deploy`".into()
                 } else if prompt.contains("work/do-it") {
                     "`work/do-it`".into()
                 } else {

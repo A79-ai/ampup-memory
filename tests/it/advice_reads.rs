@@ -89,7 +89,12 @@ async fn router(seen: Arc<Mutex<Vec<String>>>) -> u16 {
                         text.contains(w).then(|| key.to_string())
                     })
                 });
-                let content = pick.map_or("none".to_string(), |k| format!("`{k}`"));
+                // Whether routed advice fits the request: it does.
+                let content = if prompt.contains("Is the advice for this very task") {
+                    "yes".to_string()
+                } else {
+                    pick.map_or("none".to_string(), |k| format!("`{k}`"))
+                };
                 let reply = json!({"id": "x", "model": "stand-in", "choices": [{"index": 0,
                     "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})

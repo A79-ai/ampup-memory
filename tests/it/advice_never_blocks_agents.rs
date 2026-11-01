@@ -10,7 +10,8 @@ use memstore::{Episode, Scope, Store, platform};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// A chat model that takes `delay` and answers with the first line's key it was shown (`- \`key\`: …`).
+/// A chat model that takes `delay` to route, answering with the first line's key it was shown (`- \`key\`: …`),
+/// and finds at once that the routed advice fits.
 async fn slow_router(delay: Duration) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -44,15 +45,23 @@ async fn slow_router(delay: Duration) -> u16 {
                         break body.to_string();
                     }
                 };
-                tokio::time::sleep(delay).await;
                 let asked: Value = serde_json::from_str(&body).unwrap_or_default();
                 let prompt = asked["messages"].to_string();
-                let key = prompt
-                    .split("- `")
-                    .nth(1)
-                    .and_then(|r| r.split('`').next())
-                    .unwrap_or("none")
-                    .to_string();
+                // Routing is what's slow; whether the routed advice fits is answered at once.
+                if !prompt.contains("Is the advice for this very task") {
+                    tokio::time::sleep(delay).await;
+                }
+                // Whether routed advice fits the request: it does.
+                let key = if prompt.contains("Is the advice for this very task") {
+                    "yes".to_string()
+                } else {
+                    prompt
+                        .split("- `")
+                        .nth(1)
+                        .and_then(|r| r.split('`').next())
+                        .unwrap_or("none")
+                        .to_string()
+                };
                 let reply = json!({"id": "x", "model": "stand-in", "choices": [{"index": 0,
                     "finish_reason": "stop", "message": {"role": "assistant", "content": key}}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
