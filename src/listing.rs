@@ -330,6 +330,10 @@ pub async fn advice(
             "when": l.when, "skills": l.skills, "learned_at": l.note.as_ref().map(|(_, at, _)| at),
             "note_id": l.note.as_ref().map(|(id, _, _)| id), "note_chars": note.chars().count(),
             "runs": l.runs, "wrong": l.wrong, "ratified": ratified_now, "evidence": evidence});
+        // Whether the holdout proves it by outcomes people gave (reported only; null until there are enough).
+        if let Some(e) = evidence {
+            v["proven"] = json!(e.proven());
+        }
         // Where the scope curates advice: a note withheld by reward (and why), or a situation merged into another.
         if let Some(w) = &l.withheld {
             v["withheld"] = json!(w);

@@ -17,6 +17,11 @@
 //! sessions in each arm. A note is served only once its tally ratifies it ([`Tally::ratified`]) against the
 //! scope's evidence bar ([`min_evidence`]: its org's or team's `advice_evidence`, else the server's), except in the
 //! trial arm (`MEMSTORE_ADVICE_TRIAL`, default 0.2 of sessions), whose sessions are where a candidate is tried.
+//!
+//! Apart from the judge, each tally also counts the outcomes people gave the same sessions ([`checked_outcome`]:
+//! their rating, or whether they accepted or corrected each request), and reports whether the holdout proves the
+//! note by those ([`Tally::proven`]). That is reported only (the advice listing, the server's status, the line an
+//! agent is shown); what is served still follows [`Tally::ratified`].
 
 use crate::qa_log::StoreQaLog as _;
 use std::collections::BTreeMap;
@@ -2462,6 +2467,12 @@ pub struct Tally {
     pub withheld: usize,
     pub withheld_succeeded: usize,
     pub withheld_failed: usize,
+    /// The same sessions by the outcome a person gave them, apart from the judge ([`checked_outcome`]): served in
+    /// and succeeded or failed, withheld from (the holdout) and succeeded or failed.
+    pub checked_served_succeeded: usize,
+    pub checked_served_failed: usize,
+    pub checked_withheld_succeeded: usize,
+    pub checked_withheld_failed: usize,
 }
 
 impl Tally {
@@ -2497,6 +2508,33 @@ impl Tally {
         }
     }
 
+    /// The note's value by the outcomes people gave ([`checked_outcome`]): the success rate of the sessions it was
+    /// served in less that of the sessions it was withheld from, once each side has [`proof_sessions`] of them.
+    /// None until then.
+    pub fn checked_value(&self) -> Option<f64> {
+        let n = proof_sessions();
+        let (served, withheld) = (
+            self.checked_served_succeeded + self.checked_served_failed,
+            self.checked_withheld_succeeded + self.checked_withheld_failed,
+        );
+        if served < n || withheld < n {
+            return None;
+        }
+        Some(
+            self.checked_served_succeeded as f64 / served as f64
+                - self.checked_withheld_succeeded as f64 / withheld as f64,
+        )
+    }
+
+    /// Whether the holdout proves the note, by outcomes people gave rather than the judge's reading: the sessions
+    /// it was served in succeeded more often than those it was withheld from ([`checked_value`](Self::checked_value)),
+    /// and the judge, as supporting evidence only, didn't find it unhelpful more often than helpful. None until
+    /// both sides have enough such sessions. Reported only: what is served still follows [`ratified`](Self::ratified).
+    pub fn proven(&self) -> Option<bool> {
+        self.checked_value()
+            .map(|v| v > 0.0 && self.helped >= self.not_helped)
+    }
+
     /// The tally in a line, as an agent is shown it with the note, judged by `bar` ([`min_evidence`]).
     pub fn line(&self, bar: usize) -> String {
         if self.served + self.withheld == 0 {
@@ -2527,6 +2565,27 @@ impl Tally {
             self.withheld,
             self.withheld_succeeded,
             self.withheld_failed
+        ) + &self.proof_line()
+    }
+
+    /// What the holdout proves by outcomes people gave ([`Tally::proven`]), as a sentence after [`Tally::line`]'s.
+    fn proof_line(&self) -> String {
+        let (s, w) = (
+            self.checked_served_succeeded + self.checked_served_failed,
+            self.checked_withheld_succeeded + self.checked_withheld_failed,
+        );
+        if s + w == 0 {
+            return String::new();
+        }
+        let verdict = match self.proven() {
+            Some(true) => "proven",
+            Some(false) => "not proven",
+            None => "not enough yet",
+        };
+        format!(
+            " By outcomes people gave (their ratings, and whether they accepted or corrected the work): served in \
+             {} succeeded of {s}, withheld from {} of {w}: {verdict}.",
+            self.checked_served_succeeded, self.checked_withheld_succeeded
         )
     }
 }
@@ -2637,6 +2696,32 @@ pub async fn notes_for(
     ))
 }
 
+/// Sessions each side of a note's holdout comparison needs, by outcomes people gave, before it can prove the note
+/// ([`Tally::proven`]): `MEMSTORE_ADVICE_PROOF_SESSIONS`, default 5, at least 1.
+pub fn proof_sessions() -> usize {
+    std::env::var("MEMSTORE_ADVICE_PROOF_SESSIONS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(5)
+        .max(1)
+}
+
+/// How session `l` turned out by what a person did, not by the judge's reading of it: the person's rating of it,
+/// else their next moves ([`graded_tasks`]): failed when they corrected any request, succeeded when they accepted
+/// one and corrected none. None when they did neither (a reward the agent gave itself at the end isn't a person's).
+pub(crate) fn checked_outcome(l: &Logged) -> Option<bool> {
+    match l.rating.as_deref() {
+        Some("helpful") => return Some(true),
+        Some("not_helpful") => return Some(false),
+        _ => {}
+    }
+    let (_, graded) = graded_tasks(l)?;
+    if graded.iter().any(|(_, _, ok)| !ok) {
+        return Some(false);
+    }
+    graded.iter().any(|(_, _, ok)| *ok).then_some(true)
+}
+
 /// Each situation's evidence from the scope's judged sessions: each person's latest judged session with it
 /// only, so no one person's sessions make a tally.
 pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, Tally>> {
@@ -2658,12 +2743,18 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
             continue;
         }
         let outcome = v["outcome"].as_str().unwrap_or("unclear");
+        let checked = checked_outcome(&l);
         let first = |k: &String, counted: &mut std::collections::BTreeSet<(String, String)>| {
             counted.insert((k.clone(), l.asker.clone()))
         };
         for k in s.served.iter().filter(|k| first(k, &mut counted)) {
             let t = out.entry(k.clone()).or_default();
             t.served += 1;
+            match checked {
+                Some(true) => t.checked_served_succeeded += 1,
+                Some(false) => t.checked_served_failed += 1,
+                None => {}
+            }
             let n = &v["notes"][k];
             if n["applied"].as_bool() == Some(true) {
                 t.applied += 1;
@@ -2686,6 +2777,11 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
                 "succeeded" => t.withheld_succeeded += 1,
                 "failed" => t.withheld_failed += 1,
                 _ => {}
+            }
+            match checked {
+                Some(true) => t.checked_withheld_succeeded += 1,
+                Some(false) => t.checked_withheld_failed += 1,
+                None => {}
             }
         }
     }

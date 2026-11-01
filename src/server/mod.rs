@@ -9993,6 +9993,14 @@ async fn doctor_report(
         None => notes.len(),
         Some(r) => notes.iter().filter(|k| r.contains(*k)).count(),
     };
+    // The team's notes the holdout proves by outcomes people gave, and those it shows don't help (reported only).
+    let tallies = crate::sessions::evidence(&store, scope).await?;
+    let proof = |want: bool| {
+        notes
+            .iter()
+            .filter(|k| tallies.get(*k).and_then(|t| t.proven()) == Some(want))
+            .count()
+    };
     let learning = crate::advice_loop::enabled()
         && set(Extractor::advice_from_env())
         && ((state.fixed() && *scope == state.scope)
@@ -10026,6 +10034,9 @@ async fn doctor_report(
             "learning": learning,
             "notes": notes.len(),
             "ratified": ratified,
+            "proven": proof(true),
+            "not_proven": proof(false),
+            "proof_sessions": crate::sessions::proof_sessions(),
             "evidence_bar": crate::sessions::min_evidence(dir.as_ref(), scope),
             "trial": crate::sessions::trial_share(),
             "holdout": crate::sessions::holdout_share(),
