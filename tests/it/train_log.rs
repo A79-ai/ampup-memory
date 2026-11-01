@@ -62,7 +62,14 @@ async fn model() -> String {
                         "assign": tasks.iter().map(|t| (t.to_string(), serde_json::json!(["work", "do-it"]))).collect::<serde_json::Map<_, _>>()})
                     .to_string()
                 } else if prompt.starts_with("You write advice") {
-                    "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check first\n\n## Pitfalls\nskipping the check\n".to_string()
+                    format!(
+                        "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check first (runs: {})\n\n## Pitfalls\nskipping the check\n",
+                        // Every run shown cited: the lesson rests on all of their people.
+                        (1..=40)
+                            .map(|n| format!("R{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
                 } else if prompt.contains("Is the advice for this very task") {
                     // Whether routed advice fits the request: it does.
                     "yes".to_string()
@@ -307,9 +314,16 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
     let first: Vec<_> = (0..9)
         .map(|n| run(n, Some(if n % 3 == 0 { 1 } else { -1 }), None))
         .collect();
-    let ids = memstore::runs::load(&store, &scope, None, &groups, &first)
-        .await
-        .unwrap();
+    // Three people's runs: a team note is learned from no fewer.
+    let mut ids = vec![];
+    for (i, part) in first.chunks(3).enumerate() {
+        let p = memstore::Principal::new(["alice", "bob", "carol"][i], &[]);
+        ids.extend(
+            memstore::runs::load(&store, &scope, Some(&p), &[], part)
+                .await
+                .unwrap(),
+        );
+    }
     memstore::runs::load(&store, &scope, None, &groups, &[run(20, None, None)])
         .await
         .unwrap();

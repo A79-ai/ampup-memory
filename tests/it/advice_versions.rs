@@ -100,11 +100,23 @@ pub(crate) async fn model(seen: Arc<Mutex<Vec<String>>>) -> String {
                     .to_string()
                 } else if prompt.starts_with("You keep an advice note") {
                     let ids = shown_ids(&prompt);
+                    // Every run cited, so the lessons rest on both people's; one resting on a single run, or
+                    // citing none, is one person's at most.
+                    let all = "(runs: R1, R2, R3, R4, R5, R6, R7, R8, R9)";
                     json!({"edits": [
                         {"op": "modify", "id": format!("[{}]", ids[0]),
-                         "text": "[how-to] KEEP-STEP query the warehouse table <!--i:deadbeef-->"},
+                         "text": format!("[how-to] KEEP-STEP query the warehouse table <!--i:deadbeef--> {all}")},
                         {"op": "remove", "id": ids[ids.len() - 1]},
-                        {"op": "add", "section": "Steps", "text": "[check] NEW-CHECK confirm the row count"}]})
+                        {"op": "add", "section": "Steps", "text": format!("[check] NEW-CHECK confirm the row count {all}")},
+                        {"op": "add", "section": "Pitfalls", "text": "[preference] SOLO-PREF answer in French (runs: R1)"},
+                        {"op": "add", "section": "Pitfalls", "text": "[fact] NO-CITE the export runs nightly"},
+                        // Named for an ungated section, but placed after a step: it lands in Steps.
+                        {"op": "add", "section": "Withhold when", "after": ids[0],
+                         "text": "[preference] ANCHORED-PREF use dark mode (runs: R1)"},
+                        // A trigger acts on every agent's tool calls: one person's isn't the team's either.
+                        {"op": "add", "section": "Triggers", "text": "tool: Bash — TRIG-SOLO ask before deploying (runs: R1)"},
+                        // Citing procedures where none were shown.
+                        {"op": "add", "section": "Pitfalls", "text": "[fact] PROC-CITE the export is cached (runs: procedures)"}]})
                     .to_string()
                 } else if prompt.starts_with("An AI agent was given the request below") {
                     // Whether routed advice fits: not for a request marked WRONG.
@@ -166,6 +178,28 @@ async fn trail(admin_url: &str) -> Value {
         .find(|n| n["key"] == "work/do-it")
         .cloned()
         .unwrap_or_default()
+}
+
+/// Loads `runs`, the first half as alice's and the rest as bob's: a team note needs runs from two people here.
+pub(crate) async fn two_people(
+    store: &memstore::Store,
+    scope: &Scope,
+    runs: &[Value],
+) -> Vec<String> {
+    let half = runs.len() / 2;
+    let mut ids = vec![];
+    for (who, part) in [
+        ("alice@acme.com", &runs[..half]),
+        ("bob@acme.com", &runs[half..]),
+    ] {
+        let p = memstore::Principal::new(who, &[]);
+        ids.extend(
+            memstore::runs::load(store, scope, Some(&p), &[], part)
+                .await
+                .unwrap(),
+        );
+    }
+    ids
 }
 
 /// Waits until the trail's entry passes `done`, and returns it.
@@ -267,7 +301,7 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     .await;
     admin(
         s,
-        json!({"op": "set_settings", "org": "acme", "settings": {"advice_evidence": 0}}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"advice_evidence": 0, "advice_learn_people": 2}}),
     )
     .await;
     let bob = id_token(&issuer, "bob@acme.com");
@@ -281,9 +315,7 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
                    "outcome": "done", "reward": 1, "reason": "checked"})
         })
         .collect();
-    let ids = memstore::runs::load(&store, &acme, None, &["local".to_string()], &runs)
-        .await
-        .unwrap();
+    let ids = two_people(&store, &acme, &runs).await;
     let assign: serde_json::Map<String, Value> = ids
         .iter()
         .map(|i| (i.clone(), json!(["work", "do-it"])))
@@ -291,7 +323,7 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     let map = json!({"categories": {"work": {"description": "d", "situations": {
             "do-it": {"when": "rank accounts by churn", "skills": []}}}},
         "assign": assign, "notes": {"work/do-it": "h"}, "held": ["work/do-it"], "acl": ["*"], "linked": "",
-        "written": {"work/do-it": {"runs": 4, "wrong": 0, "context": "", "format": "kinds-1"}}});
+        "written": {"work/do-it": {"runs": 4, "wrong": 0, "context": "", "format": "kinds-2-cited"}}});
     let old = "# Advice: do it\n\n## When\nrank accounts by churn\n\n## Steps\n\
                1. [how-to] KEEP-STEP query the table\n2. [fact] OLD-FACT churn lives in billing\n\n\
                ## Pitfalls\n- [pitfall] OLD-PITFALL skipping the check of the export\n";
@@ -476,9 +508,7 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
                    "outcome": "done", "reward": 1, "reason": "checked"})
         })
         .collect();
-    let new_ids = memstore::runs::load(&store, &acme, None, &["local".to_string()], &more)
-        .await
-        .unwrap();
+    let new_ids = two_people(&store, &acme, &more).await;
     // The new runs are filed under the situation as a sort would file them.
     let mut map: Value = serde_json::from_str(
         &String::from_utf8(
@@ -547,6 +577,20 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     );
     assert!(
         !note.contains("deadbeef") && !note.contains("OLD-PITFALL"),
+        "{note}"
+    );
+    // A lesson resting on one person's run, or on none it names, isn't the team's; no citation is kept.
+    assert!(
+        ![
+            "SOLO-PREF",
+            "NO-CITE",
+            "ANCHORED-PREF",
+            "PROC-CITE",
+            "TRIG-SOLO",
+            "(runs:"
+        ]
+        .iter()
+        .any(|w| note.contains(w)),
         "{note}"
     );
     let step = item(&n, "KEEP-STEP");

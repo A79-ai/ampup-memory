@@ -97,6 +97,29 @@ pub fn min_evidence(dir: Option<&Directory>, scope: &Scope) -> usize {
         })
 }
 
+/// The people whose runs a team note, and each of its items, is learned from in `scope`
+/// ([`crate::advice`]): its team's or org's `advice_learn_people` setting, else the server's
+/// `MEMSTORE_ADVICE_LEARN_PEOPLE`, default 3, never below 2. Apart from [`min_evidence`]: an org that serves every
+/// note (0 there) still learns no team note from one person's traces.
+pub fn min_learn_people(dir: Option<&Directory>, scope: &Scope) -> usize {
+    dir.and_then(|d| d.advice_learn_people(scope))
+        .unwrap_or_else(|| {
+            std::env::var("MEMSTORE_ADVICE_LEARN_PEOPLE")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(3)
+        })
+        .max(2)
+}
+
+/// [`min_learn_people`] in `scope`, as the directory has it now.
+pub async fn learn_people_bar(store: &Store, scope: &Scope) -> Result<usize> {
+    Ok(min_learn_people(
+        Some(&Directory::load(store).await?),
+        scope,
+    ))
+}
+
 /// [`min_evidence`] in `scope`, as the directory has it now.
 pub async fn evidence_bar(store: &Store, scope: &Scope) -> Result<usize> {
     Ok(min_evidence(Some(&Directory::load(store).await?), scope))

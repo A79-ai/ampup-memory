@@ -360,6 +360,11 @@ brackets, one of:
 - [state] what the runs show is true right now (work in flight, something broken); it goes stale
 An item an agent new to this organization would do anyway (read the code, run the tests, ask when unsure) has no \
 kind: leave it out, and leave a section empty rather than fill it with such items.
+Every item of Steps, Pitfalls, Verification and Triggers you write ends with the runs it rests on, as \
+`(runs: R2, R5)`, or \
+`(runs: procedures)` for one taken from the procedures above. Each run names the person who asked it (P1, P2, ...): \
+an item resting on one person's runs alone, such as how that person likes the work done, is theirs, not the \
+team's, unless their runs show it is how the work must be done here.
 ";
 
 /// The kinds an item of a note's Steps, Pitfalls and Verification is tagged with ([`NOTE_KINDS`]).
@@ -376,7 +381,7 @@ const KINDS: [&str; 9] = [
 ];
 
 /// What notes are written as: a note written as another is written again whole, not edited.
-const NOTE_FORMAT: &str = "kinds-1";
+const NOTE_FORMAT: &str = "kinds-2-cited";
 
 /// Days a `[state]` item is served after it was written (`MEMSTORE_ADVICE_STATE_DAYS`, default 7).
 fn state_days() -> i64 {
@@ -580,6 +585,9 @@ pub struct Learned {
     /// Notes written before their items had ids, written again as they were with ids added (no model call).
     #[serde(skip_serializing_if = "is_zero")]
     pub stamped: usize,
+    /// Situations whose note, written again, held no lesson resting on enough people: they have none now.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unbacked: usize,
     /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curation: Option<curate::Curated>,
@@ -1668,6 +1676,31 @@ fn note_hash(runs: &[&Run], context: &[&str]) -> String {
     short_hash(&parts)
 }
 
+/// A situation's runs, oldest first, with a request one person asked again (the same words, whatever their case and
+/// spacing) counted once: the newest of its runs that went wrong, else its newest. A retried request is one piece of
+/// evidence, not several.
+fn once_each<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
+    let mut by: HashMap<(&str, String), &'a Run> = HashMap::new();
+    for r in runs {
+        let words = r
+            .task
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        by.entry((r.asker.as_str(), words))
+            .and_modify(|k| {
+                if (k.right && !r.right) || (k.right == r.right && r.at > k.at) {
+                    *k = r;
+                }
+            })
+            .or_insert(r);
+    }
+    let mut out: Vec<&Run> = by.into_values().collect();
+    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
 /// The runs a note is written from: the newest wrong ones, and the newest right ones, at least [`NOTE_RIGHT`] of
 /// them when there are that many.
 fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
@@ -1677,6 +1710,31 @@ fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
     let take_right = right.len().min(NOTE_RUNS - take_wrong);
     let mut shown: Vec<&Run> = wrong.into_iter().take(take_wrong).collect();
     shown.extend(right.into_iter().take(take_right));
+    // Everyone who asked is shown at least once (their newest run), in place of the oldest shown run of whoever is
+    // shown most: a lesson rests on several people only where the writer sees their runs ([`backed_only`]).
+    let mut unseen: Vec<&Run> = vec![];
+    for r in runs.iter().rev() {
+        if !shown.iter().chain(&unseen).any(|s| s.asker == r.asker) {
+            unseen.push(r);
+        }
+    }
+    for r in unseen {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for s in &shown {
+            *counts.entry(s.asker.as_str()).or_default() += 1;
+        }
+        let Some((top, n)) = counts.into_iter().max_by_key(|(_, n)| *n) else {
+            break;
+        };
+        if n < 2 {
+            break;
+        }
+        let top = top.to_string();
+        if let Some(i) = shown.iter().rposition(|s| s.asker == top) {
+            shown.remove(i);
+        }
+        shown.push(r);
+    }
     shown
 }
 
@@ -1695,13 +1753,22 @@ fn judged(r: &Run) -> bool {
 /// Runs `shown` as the advisor reads them, for situation `this`'s note; with `seen` (the runs the note was last
 /// written from, [`run_tag`]s), each run it doesn't hold is marked new.
 fn runs_text(this: &str, shown: &[&Run], seen: Option<&BTreeSet<String>>) -> String {
+    // Who asked each run, as P1, P2, ... in the order they first appear: whether a lesson is one person's or the
+    // team's, without their names.
+    let mut people: Vec<&str> = vec![];
+    for r in shown {
+        if !people.contains(&r.asker.as_str()) {
+            people.push(&r.asker);
+        }
+    }
     let text: Vec<String> = shown
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let new = seen.is_some_and(|s| !s.is_empty() && !s.contains(&run_tag(&r.id)));
+            let person = people.iter().position(|p| *p == r.asker).unwrap_or(0) + 1;
             let mut t = format!(
-                "### R{} (went {}, reward {}{}{})\nTask: {}\n",
+                "### R{} (asked by P{person}, went {}, reward {}{}{})\nTask: {}\n",
                 i + 1,
                 if r.right { "right" } else { "wrong" },
                 r.reward,
@@ -1737,7 +1804,9 @@ fn runs_text(this: &str, shown: &[&Run], seen: Option<&BTreeSet<String>>) -> Str
     text.join("\n")
 }
 
-/// A situation's note, from its runs, or none when the advisor's answer isn't one.
+/// A situation's note, from its runs, or none when the advisor's answer isn't one; empty when every item it wrote
+/// rests on fewer than `min_people` people ([`backed_only`]).
+#[allow(clippy::too_many_arguments)]
 async fn note(
     cx: &Extractor,
     scope: &Scope,
@@ -1746,9 +1815,12 @@ async fn note(
     when: &str,
     procedures: &str,
     runs: &[&Run],
+    min_people: usize,
 ) -> Result<Option<String>> {
     let this = key(category, situation);
-    let text = runs_text(&this, &note_runs(runs), None);
+    let shown = note_runs(runs);
+    let text = runs_text(&this, &shown, None);
+    let had_procedures = !procedures.is_empty();
     let f = fence(&[&text, procedures]);
     let procedures = if procedures.is_empty() {
         String::new()
@@ -1765,7 +1837,6 @@ async fn note(
         .replace("{fence}", &f)
         .replace("{runs}", &text);
     // An answer that isn't a note is dropped, and the next learn asks again: the cache keeps only a note.
-    let shown = note_runs(runs);
     let log = train_log::Ctx::new(
         "advice_note",
         scope,
@@ -1777,11 +1848,81 @@ async fn note(
         .run(cx.complete_if(&prompt, 16_000, |r| as_note(r).is_some()))
         .await?;
     let today = chrono::Utc::now().date_naive();
-    let kept = as_note(&reply).map(|n| kinds_only(n, today));
+    let backed = as_note(&reply).map(|n| backed_only(n, &shown, min_people, had_procedures));
+    let kept = backed.as_ref().map(|(n, _)| kinds_only(n, today));
+    // Nothing the note says rests on enough people: an empty note, apart from an answer that isn't one.
+    let unbacked = matches!((&kept, &backed), (Some((None, _)), Some((_, d))) if *d > 0);
     log.verdict(json!({"well_formed": kept.is_some(),
-                       "untagged_dropped": kept.as_ref().map(|k| k.1)}))
+                       "untagged_dropped": kept.as_ref().map(|k| k.1),
+                       "unbacked_dropped": backed.as_ref().map(|b| b.1)}))
         .await;
+    if unbacked {
+        return Ok(Some(String::new()));
+    }
     Ok(kept.and_then(|k| k.0))
+}
+
+/// What an item cites as resting on ([`NOTE_KINDS`]): `(runs: R2, R5)` or `(runs: procedures)`. The item without
+/// it, and, when it cites, the runs it names (from 1) and whether it names the procedures.
+fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
+    let lower = item.to_ascii_lowercase();
+    let Some(at) = lower.rfind("(runs:") else {
+        return (item.to_string(), None);
+    };
+    let Some(len) = lower[at..].find(')') else {
+        return (item.to_string(), None);
+    };
+    let inner = &lower[at + "(runs:".len()..at + len];
+    let mut runs = vec![];
+    let mut procedures = false;
+    for t in inner
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        if let Some(n) = t.strip_prefix('r').and_then(|n| n.parse::<usize>().ok()) {
+            runs.push(n);
+        } else if t.starts_with("procedure") {
+            procedures = true;
+        }
+    }
+    let text = format!("{}{}", item[..at].trim_end(), &item[at + len + 1..]);
+    (text, Some((runs, procedures)))
+}
+
+/// `note`'s items of [`GATED`] sections, each without what it cites ([`cited`]), kept only where it rests on runs
+/// of at least `min_people` people of `shown` (its runs, as [`runs_text`] numbered them) or, where the writer was
+/// shown some (`procedures`), on the procedures: so a team note holds no lesson only one person's runs show, and
+/// none that cites nothing. With 1 (a person's own note), every item is kept. The note, and how many items were
+/// dropped.
+fn backed_only(note: &str, shown: &[&Run], min_people: usize, procedures: bool) -> (String, usize) {
+    let had_procedures = procedures;
+    let (text, dropped) = map_items_in(note, &GATED, |_, item| {
+        let (text, cites) = cited(item);
+        if min_people <= 1 {
+            return Some(text);
+        }
+        let (runs, procedures) = cites?;
+        let people: BTreeSet<&str> = runs
+            .iter()
+            .filter_map(|n| shown.get(n.checked_sub(1)?))
+            .map(|r| r.asker.as_str())
+            .collect();
+        ((procedures && had_procedures) || people.len() >= min_people).then_some(text)
+    });
+    // A citation anywhere else is taken out too: run numbers mean nothing past this learn.
+    let text = text
+        .lines()
+        .map(|l| {
+            let mut l = l.to_string();
+            while let (t, Some(_)) = cited(&l) {
+                l = t;
+            }
+            l
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, dropped)
 }
 
 /// Situation `this`'s note `old`, changed by small edits where the scope curates advice ([`crate::advice_curate`]):
@@ -1799,10 +1940,12 @@ async fn edit(
     runs: &[&Run],
     old: &str,
     seen: &BTreeSet<String>,
+    min_people: usize,
 ) -> Result<Option<(String, curate::Edits)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
     let text = runs_text(&this, &shown, Some(seen));
+    let had_procedures = !procedures.is_empty();
     let parsed = curate::Note::parse(old);
     let items = parsed.with_ids();
     let f = fence(&[&text, procedures, &items]);
@@ -1834,8 +1977,54 @@ async fn edit(
         log.verdict(json!({"well_formed": false})).await;
         return Ok(None);
     };
+    // An item added to or rewritten in Steps, Pitfalls, Verification or Triggers is kept only as a new note's would be
+    // ([`backed_only`]): the edit that doesn't rest on enough people is dropped, and the item stays as it was.
+    let kinded = |s: &str| GATED.iter().any(|k| curate::same_section(k, s));
+    let backed = |text: &str| {
+        let item = format!("- {text}");
+        let (kept, _) = backed_only(
+            &format!("## Steps\n{item}"),
+            &shown,
+            min_people,
+            had_procedures,
+        );
+        kept.lines().nth(1).and_then(item_text).map(String::from)
+    };
+    let mut unbacked = 0;
+    let edits: Vec<curate::Edit> = edits
+        .into_iter()
+        .filter_map(|e| {
+            // Where the edit lands, as `curate::apply` places it (an add after an item goes in that item's section).
+            let gated = match &e {
+                curate::Edit::Remove { .. } => return Some(e),
+                e => parsed.lands_in(e).is_some_and(kinded),
+            };
+            let (curate::Edit::Add { text, .. } | curate::Edit::Modify { text, .. }) = &e else {
+                return Some(e);
+            };
+            let text = match gated {
+                true => match backed(text) {
+                    Some(t) => t,
+                    None => {
+                        unbacked += 1;
+                        return None;
+                    }
+                },
+                false => cited(text).0,
+            };
+            Some(match e {
+                curate::Edit::Add { section, after, .. } => curate::Edit::Add {
+                    section,
+                    text,
+                    after,
+                },
+                curate::Edit::Modify { id, .. } => curate::Edit::Modify { id, text },
+                e => e,
+            })
+        })
+        .collect();
     let (edited, done) = curate::apply(&parsed, &edits);
-    log.verdict(json!({"well_formed": true, "edits": done}))
+    log.verdict(json!({"well_formed": true, "edits": done, "unbacked_dropped": unbacked}))
         .await;
     let text = if done.changed() {
         // An added or modified item without a kind is dropped as a new note's would be.
@@ -1852,10 +2041,23 @@ async fn edit(
 /// The sections whose items carry a kind ([`NOTE_KINDS`]).
 const KINDED: [&str; 3] = ["Steps", "Pitfalls", "Verification"];
 
+/// The sections whose items a team note keeps only where they rest on enough people ([`backed_only`]): those of
+/// [`KINDED`], and Triggers, which act on an agent's tool calls.
+const GATED: [&str; 4] = ["Steps", "Pitfalls", "Verification", "Triggers"];
+
 /// A note's items of [`KINDED`] sections, each with its section, as `keep` (given the section and the item's
 /// text, its marker and continuation lines included) answers: the item's new text, or none to drop it. Steps are
 /// numbered again. The note, and how many items were dropped.
 fn map_items(note: &str, keep: impl Fn(&str, &str) -> Option<String>) -> (String, usize) {
+    map_items_in(note, &KINDED, keep)
+}
+
+/// [`map_items`] over the items of `sections`.
+fn map_items_in(
+    note: &str,
+    sections: &[&'static str],
+    keep: impl Fn(&str, &str) -> Option<String>,
+) -> (String, usize) {
     let mut out: Vec<String> = vec![];
     let mut section = "";
     let mut item: Vec<&str> = vec![];
@@ -1884,7 +2086,7 @@ fn map_items(note: &str, keep: impl Fn(&str, &str) -> Option<String>) -> (String
     for line in note.lines() {
         if let Some(h) = line.strip_prefix("## ") {
             flush(&mut item, section, &mut out);
-            section = KINDED
+            section = sections
                 .iter()
                 .find(|k| **k == h.trim())
                 .copied()
@@ -2146,6 +2348,9 @@ async fn learn_space(
             groups.entry(cs.clone()).or_default().push(r);
         }
     }
+    for rs in groups.values_mut() {
+        *rs = once_each(rs);
+    }
     done.categories = map.categories.len();
     done.situations = map.categories.values().map(|c| c.situations.len()).sum();
     done.linked = map
@@ -2161,12 +2366,13 @@ async fn learn_space(
         None => map.withheld.clear(),
     }
     let mut jobs = vec![];
-    // The team's notes are written from what enough people did (the evidence bar, at least one); a person's own,
-    // from that person alone.
+    // The team's notes are written from what enough people did ([`crate::sessions::min_learn_people`], at least
+    // two, whatever the scope's serving bar), each item from runs of that many; a person's own, from that person
+    // alone.
     let min_people = if space.owner.is_some() {
         1
     } else {
-        crate::sessions::evidence_bar(store, scope).await?.max(1)
+        crate::sessions::learn_people_bar(store, scope).await?
     };
     // The situations that may hold a note now: enough wrong runs, or enough right ones (how it's done here, where
     // people's sessions rarely go wrong), from enough people.
@@ -2217,10 +2423,10 @@ async fn learn_space(
         if map.notes.get(&k) == Some(&h) {
             continue;
         }
-        // Something changed; for a note written before, whether it's enough to spend a rewrite on.
+        // Something changed; for a note written before (or a rewrite that left none: [`Learned::unbacked`]),
+        // whether it's enough to spend a rewrite on.
         let context = short_hash(&[NOTE_FORMAT, &procedures]);
-        if map.notes.contains_key(&k)
-            && let Some(was) = map.written.get(&k)
+        if let Some(was) = map.written.get(&k)
             && !rewrite(was, rs.len(), wrong, &context)
         {
             done.waiting += 1;
@@ -2260,6 +2466,7 @@ async fn learn_space(
             procedures,
             rs.clone(),
             old,
+            min_people,
         ));
     }
     // A note kept only while its situation may hold one: a situation that lost its runs or its people
@@ -2270,17 +2477,26 @@ async fn learn_space(
     // The futures are made here, not in a stream's closure: a closure over borrowed runs would keep the
     // server's spawned learning from being `Send`. Each counts its own call's tokens, apart from the others'.
     let mut calls = vec![];
-    for (k, h, w, c, s, when, procedures, rs, old) in jobs {
+    for (k, h, w, c, s, when, procedures, rs, old, min_people) in jobs {
         calls.push(async move {
             let (n, (input, output)) = crate::extract::CALL_TOKENS
                 .scope(std::cell::Cell::new((0, 0)), async {
                     let n = match &old {
-                        Some((text, seen)) => {
-                            edit(cx, scope, &c, &s, &when, &procedures, &rs, text, seen)
-                                .await
-                                .map(|n| n.map(|(t, e)| (t, Some(e))))
-                        }
-                        None => note(cx, scope, &c, &s, &when, &procedures, &rs)
+                        Some((text, seen)) => edit(
+                            cx,
+                            scope,
+                            &c,
+                            &s,
+                            &when,
+                            &procedures,
+                            &rs,
+                            text,
+                            seen,
+                            min_people,
+                        )
+                        .await
+                        .map(|n| n.map(|(t, e)| (t, Some(e)))),
+                        None => note(cx, scope, &c, &s, &when, &procedures, &rs, min_people)
                             .await
                             .map(|n| n.map(|t| (t, None))),
                     };
@@ -2334,6 +2550,17 @@ async fn learn_space(
                     .unwrap_or_default();
                 map.written.insert(k.clone(), Written { shown, ..w });
                 map.notes.insert(k, h);
+            }
+            // Nothing written rests on enough people: no note is served (not the one before either, written
+            // before items were gated or from runs since outweighed), and none is asked for again until enough new
+            // runs come in ([`rewrite`]).
+            Ok(Some((text, _))) if text.is_empty() => {
+                eprintln!(
+                    "advice {k}: no lesson rests on runs of enough people, so the situation has no note"
+                );
+                map.notes.remove(&k);
+                map.written.insert(k, w);
+                done.unbacked += 1;
             }
             Ok(Some((text, edits))) => {
                 // Each item keeps its id, and a new one gets its own.

@@ -757,6 +757,12 @@ pub struct Settings {
     /// every note: where agents ask outside sessions (a review bot's `POST /advice`), no session ever judges one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_evidence: Option<usize>,
+    /// The people whose runs a team note learned from runs must come from, and each of its items (by the runs it
+    /// cites), over the server's `MEMSTORE_ADVICE_LEARN_PEOPLE` (3): so no team note holds one person's private
+    /// traces, or one person's preference as the team's. Never below 2 (`crate::advice`); a person's own notes are
+    /// learned from that person alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_learn_people: Option<usize>,
     /// Whether advice asked about an error (a Sentry short ID or issue link, an exception and its message, or stack
     /// frames) also leads to up to 3 similar past errors and the PRs that fixed them (`crate::error_leads`), from
     /// the `sentry:` and `github:` episodes the caller may read here and in the scopes this one reads: matched by
@@ -857,6 +863,7 @@ impl Settings {
             && self.advice.is_none()
             && self.advice_procedures.is_none()
             && self.advice_evidence.is_none()
+            && self.advice_learn_people.is_none()
             && self.error_leads.is_none()
             && self.extract.is_none()
             && self.train_log.is_none()
@@ -906,6 +913,9 @@ impl Settings {
         }
         if other.advice_evidence.is_some() {
             self.advice_evidence = other.advice_evidence;
+        }
+        if other.advice_learn_people.is_some() {
+            self.advice_learn_people = other.advice_learn_people;
         }
         if other.error_leads.is_some() {
             self.error_leads = other.error_leads;
@@ -1883,6 +1893,20 @@ impl Directory {
             .or(org.settings.advice_evidence)
     }
 
+    /// The people a team note learned from runs, and each of its items, must come from in `scope`
+    /// (`crate::advice`): its team's `advice_learn_people` setting, else its org's; none (the server's) where
+    /// neither sets it, or in a scope the directory doesn't hold.
+    pub fn advice_learn_people(&self, scope: &crate::Scope) -> Option<usize> {
+        let org = scope.org_name().and_then(|o| self.orgs.get(o))?;
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(|s| s.advice_learn_people)
+            .or(org.settings.advice_learn_people)
+    }
+
     /// The model `scope` runs a job on (`pick`: [`Settings::extract_model`], `compile_model` or `aip_model`):
     /// its team's, else its org's; none (the server's own) where neither names one, or in a scope the
     /// directory doesn't hold.
@@ -2389,6 +2413,7 @@ impl Change {
                     && settings.advice.is_none()
                     && settings.advice_procedures.is_none()
                     && settings.advice_evidence.is_none()
+                    && settings.advice_learn_people.is_none()
                     && settings.extract.is_none()
                     && settings.classic_ranking.is_none()
                     && settings.freshness.is_none()
@@ -2918,7 +2943,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

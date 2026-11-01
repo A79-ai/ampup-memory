@@ -123,7 +123,7 @@ async fn an_admin_holds_a_note_and_a_harness_notice_is_never_a_task() {
     .await;
     admin(
         s,
-        json!({"op": "set_settings", "org": "acme", "settings": {"advice_evidence": 0}}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"advice_evidence": 0, "advice_learn_people": 2}}),
     )
     .await;
     let (alice, bob) = (
@@ -140,9 +140,7 @@ async fn an_admin_holds_a_note_and_a_harness_notice_is_never_a_task() {
                    "outcome": "done", "reward": 1, "reason": "checked"})
         })
         .collect();
-    let ids = memstore::runs::load(&store, &acme, None, &["local".to_string()], &runs)
-        .await
-        .unwrap();
+    let ids = crate::advice_versions::two_people(&store, &acme, &runs).await;
     let assign: serde_json::Map<String, Value> = ids
         .iter()
         .map(|i| (i.clone(), json!(["work", "do-it"])))
@@ -150,7 +148,7 @@ async fn an_admin_holds_a_note_and_a_harness_notice_is_never_a_task() {
     let map = json!({"categories": {"work": {"description": "d", "situations": {
             "do-it": {"when": "rank accounts by churn", "skills": []}}}},
         "assign": assign, "notes": {"work/do-it": "h"}, "acl": ["*"], "linked": "",
-        "written": {"work/do-it": {"runs": 4, "wrong": 0, "context": "", "format": "kinds-1"}}});
+        "written": {"work/do-it": {"runs": 4, "wrong": 0, "context": "", "format": "kinds-2-cited"}}});
     store
         .commit(
             &acme,

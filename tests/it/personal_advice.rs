@@ -55,7 +55,14 @@ pub(crate) async fn model() -> String {
                         "assign": tasks.iter().map(|t| (t.to_string(), serde_json::json!(["work", "do-it"]))).collect::<serde_json::Map<_, _>>()})
                     .to_string()
                 } else if prompt.starts_with("You write advice") {
-                    "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check first\n\n## Pitfalls\nskipping the check\n".to_string()
+                    format!(
+                        "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check first (runs: {})\n\n## Pitfalls\nskipping the check\n",
+                        // Every run shown cited: the lesson rests on all of their people.
+                        (1..=40)
+                            .map(|n| format!("R{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
                 } else if prompt.contains("Is the advice for this very task") {
                     // Whether routed advice fits the request: it does.
                     "yes".to_string()
@@ -282,8 +289,9 @@ async fn a_round_learns_the_team_and_each_person_apart() {
     );
 }
 
-/// A team note is written only from the runs of at least `advice_evidence` (default 3) people, so none holds one
-/// person's private traces; and a note whose people have since been forgotten is taken out of the map.
+/// A team note is written only from the runs of at least `advice_learn_people` (default 3, never below 2) people,
+/// whatever the serving bar, so none holds one person's private traces; and a note whose people have since been
+/// forgotten is taken out of the map.
 #[tokio::test]
 async fn a_team_note_needs_runs_from_enough_people() {
     use memstore::advice::{Format, Serving};
@@ -347,13 +355,22 @@ async fn a_team_note_needs_runs_from_enough_people() {
         }
     };
 
-    // One person's runs: no team note.
+    // One person's runs: no team note, even where every note is served (an evidence bar of 0) and learning is
+    // set to a single person: a team note never rests on fewer than two.
     record(&people[0], 0).await;
+    unsafe {
+        std::env::set_var("MEMSTORE_ADVICE_EVIDENCE", "0");
+        std::env::set_var("MEMSTORE_ADVICE_LEARN_PEOPLE", "1");
+    }
     let done = memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
         .await
         .unwrap();
     assert_eq!((done.notes, done.few_people), (0, 1), "{done:?}");
     assert!(asks(&dave).await.is_none());
+    unsafe {
+        std::env::remove_var("MEMSTORE_ADVICE_EVIDENCE");
+        std::env::remove_var("MEMSTORE_ADVICE_LEARN_PEOPLE");
+    }
 
     // Three people's: the note is written, and readable by the team.
     record(&people[1], 100).await;

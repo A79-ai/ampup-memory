@@ -342,6 +342,11 @@ pub(crate) fn ids_shown(text: &str) -> (String, Vec<String>) {
 }
 
 /// An id's part for a section: its heading, lowercase words joined by `-`.
+/// Whether two headings name the same section, as [`apply`] matches them.
+pub fn same_section(a: &str, b: &str) -> bool {
+    slug(a) == slug(b)
+}
+
 fn slug(heading: &str) -> String {
     heading
         .split(|c: char| !c.is_alphanumeric())
@@ -466,6 +471,27 @@ impl Note {
     fn section(&self, name: &str) -> Option<usize> {
         let want = slug(name);
         self.sections.iter().position(|s| slug(&s.heading) == want)
+    }
+
+    /// The heading of the section item `id` is in ([`Note::find`]).
+    pub fn section_of(&self, id: &str) -> Option<&str> {
+        self.find(id)
+            .map(|(s, _)| self.sections[s].heading.as_str())
+    }
+
+    /// The section an edit lands in, as [`apply`] places it: a modified item's own; an added one's anchor's
+    /// (`after`) where it names an item, else the section it names. None for a remove, or a modify naming no item.
+    pub fn lands_in<'a>(&'a self, e: &'a Edit) -> Option<&'a str> {
+        match e {
+            Edit::Modify { id, .. } => self.section_of(id),
+            Edit::Add { section, after, .. } => Some(
+                after
+                    .as_deref()
+                    .and_then(|a| self.section_of(a))
+                    .unwrap_or(section),
+            ),
+            Edit::Remove { .. } => None,
+        }
     }
 
     /// Where item `id` is: its section and index. `id` is an item's permanent id ([`item_id`]), or its place

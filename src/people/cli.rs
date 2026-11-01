@@ -270,6 +270,10 @@ pub enum OrgCmd {
         /// server's MEMSTORE_ADVICE_EVIDENCE, else 3; 0 serves every note)
         #[arg(long)]
         advice_evidence: Option<usize>,
+        /// The people a team note learned from runs, and each of its items, must come from (default: the server's
+        /// MEMSTORE_ADVICE_LEARN_PEOPLE, else 3; never below 2)
+        #[arg(long)]
+        advice_learn_people: Option<usize>,
         /// Lead advice asked about an error to similar past errors and the PRs that fixed them, from the sentry: and
         /// github: episodes the caller reads (default false)
         #[arg(long)]
@@ -1096,6 +1100,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice,
             advice_procedures,
             advice_evidence,
+            advice_learn_people,
             error_leads,
             extract,
             extract_model,
@@ -1122,6 +1127,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 advice: *advice,
                 advice_procedures: *advice_procedures,
                 advice_evidence: *advice_evidence,
+                advice_learn_people: *advice_learn_people,
                 error_leads: *error_leads,
                 extract: *extract,
                 extract_model: extract_model.clone(),
