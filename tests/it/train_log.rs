@@ -299,8 +299,13 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
     let scope = Scope::Org;
     store.ensure_scope(&scope).await.unwrap();
     let run = |n: usize, reward: Option<i32>, advice: Option<&str>| {
+        // The first run's trace is longer than a note's writer sees: learning reflects it first.
+        let trace = match n {
+            0 => format!("step {n}: queried the table\n").repeat(200),
+            _ => format!("step {n}: queried the table"),
+        };
         let mut r = serde_json::json!({"task": format!("Rank the top accounts by churn risk for week {n}"),
-            "trace": format!("step {n}: queried the table"), "outcome": "done"});
+            "trace": trace, "outcome": "done"});
         if let Some(w) = reward {
             r["reward"] = w.into();
             r["reason"] = "checked against the report".into();
@@ -372,6 +377,12 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
     );
     assert_eq!(note[0].verdicts[0]["well_formed"], true);
     assert_eq!(of("advice_sort").len(), 1);
+    let reflect = of("advice_reflect");
+    assert_eq!(reflect.len(), 1);
+    assert_eq!(
+        reflect[0].record["refs"]["run_ids"],
+        serde_json::json!([ids[0]])
+    );
     assert_eq!(of("advice_judge").len(), 1);
     assert_eq!(of("advice_route")[0].verdicts[0]["picked"], "work/do-it");
 
@@ -415,16 +426,20 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
     let calls = train_log::calls(&scope).await.unwrap();
     assert!(calls.iter().all(|c| c.record["role"] != "advice_route"));
     assert!(calls.iter().any(|c| c.record["role"] == "advice_note"));
-
-    // A run the memory loses takes every call that read it: the sort and the note read it, the judge didn't.
-    let gone = &ids[0];
-    assert!(train_log::purge_ref(&scope, "run", gone).await.unwrap() >= 2);
-    let calls = train_log::calls(&scope).await.unwrap();
     assert!(
-        calls
-            .iter()
-            .all(|c| c.record["role"] != "advice_note" && c.record["role"] != "advice_sort")
+        calls.iter().any(|c| c.record["role"] == "advice_reflect"),
+        "a reflection read its run: it is kept as long as the run is, no shorter and no longer"
     );
+
+    // A run the memory loses takes every call that read it: the sort, its reflection and the note read it, the
+    // judge didn't.
+    let gone = &ids[0];
+    assert!(train_log::purge_ref(&scope, "run", gone).await.unwrap() >= 3);
+    let calls = train_log::calls(&scope).await.unwrap();
+    assert!(calls.iter().all(|c| {
+        !["advice_note", "advice_sort", "advice_reflect"]
+            .contains(&c.record["role"].as_str().unwrap_or(""))
+    }));
     assert!(calls.iter().any(|c| c.record["role"] == "advice_judge"));
 }
 

@@ -737,7 +737,8 @@ pub fn apply(note: &Note, edits: &[Edit]) -> (Note, Edits) {
 /// What the editor is asked; `{situation}`, `{when}`, `{procedures}`, `{fence}`, `{note}` and `{runs}` are filled in.
 pub const EDIT_PROMPT: &str = "You keep an advice note for an organization's agents up to date. Below is the \
 note for one situation, {situation} (when: {when}), each item under its id in brackets, and past runs of the \
-situation. Each run has its task, what the agent did (the end of its trace), what it answered, and how it was \
+situation. Each run has its task, what the agent did (the end of its trace; for a long run, an account of its \
+whole trace and then its end), what it answered, and how it was \
 rewarded: a right run got the expected outcome, a wrong one didn't, and the reward reason may say what the right \
 outcome was. A run marked new came in after the note was last updated.
 {procedures}
