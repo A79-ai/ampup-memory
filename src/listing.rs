@@ -334,6 +334,9 @@ pub async fn advice(
         if let Some(w) = &l.withheld {
             v["withheld"] = json!(w);
         }
+        if l.held {
+            v["held"] = json!(true);
+        }
         if let Some(m) = &l.merged_into {
             v["merged_into"] = json!(m);
         }

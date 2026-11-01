@@ -153,7 +153,7 @@ fn first_said(transcript: &str) -> Option<&str> {
 
 /// Whether a user turn is something asked, not what the harness says in the user's place (a resumed session's
 /// summary, an interrupt, a deferred tool's `Tool loaded.`, a system reminder).
-fn an_ask(t: &str) -> bool {
+pub(crate) fn an_ask(t: &str) -> bool {
     let t = t.trim();
     !t.is_empty()
         && t != "-"
@@ -339,7 +339,10 @@ pub async fn start(
     crate::phases::mark("sessions today");
     let harness = text(args, "harness").map(|h| head(h, 40));
     // The log is the catalog owner's to read: secret-looking words never reach it.
+    // What a harness says in the user's place (an old client's `Tool loaded.`) is no task: the session takes its
+    // first ask later instead.
     let context = text(args, "context")
+        .filter(|c| an_ask(c))
         .map_or_else(String::new, |c| crate::hook::redact(&head(c, MAX_CONTEXT)));
     // A uniform draw from the server's random bits, never the id's: a caller naming its session can't pick its arm.
     let random = uuid::Uuid::new_v4();
@@ -536,7 +539,7 @@ fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
 /// before anything was asked, most of which are left open and end idle, with no end to name it.
 pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, question: &str) {
     let question = question.trim();
-    if !l.question.trim().is_empty() || !an_ask(question) {
+    if an_ask(&l.question) || !an_ask(question) {
         return;
     }
     l.question = crate::hook::redact(&head(question, MAX_CONTEXT));
@@ -606,7 +609,7 @@ pub async fn name_tasks(
         l.session
             .as_ref()
             .is_some_and(|s| s.ended_at.is_some() && !discarded(l))
-            && l.question.trim().is_empty()
+            && !an_ask(&l.question)
             && !l.episodes.is_empty()
     };
     let settling = SETTLING.read().await;
@@ -1942,7 +1945,9 @@ pub async fn end(
     // first prompt), so its transcript says what it was for.
     // One ended idle names none: the first thing its conversation has the user say stands in.
     if l.question.trim().is_empty()
-        && let Some(t) = text(args, "task").or_else(|| transcript.as_deref().and_then(first_said))
+        && let Some(t) = text(args, "task")
+            .filter(|t| an_ask(t))
+            .or_else(|| transcript.as_deref().and_then(first_said))
     {
         l.question = crate::hook::redact(&head(t, MAX_CONTEXT));
     }

@@ -7124,6 +7124,69 @@ async fn directory_change(
                          "sessions": total, "by_user": counts}),
         );
     }
+    if req["op"] == "hold_advice" {
+        // Team notes held back from everyone (`hold: true`, the default) or served again (`crate::advice::hold`):
+        // the org's admins (or the operator). It writes the advice map, as a learn does: the writer lease's holder,
+        // while no learn runs in the scope.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not hold advice in org {org} (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Refused(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
+        };
+        let keys: std::collections::BTreeSet<String> = serde_json::from_value(req["keys"].clone())
+            .ok()
+            .filter(|k: &std::collections::BTreeSet<String>| !k.is_empty())
+            .ok_or_else(|| Refused("keys is a list of note keys (category/situation)".into()))?;
+        let acl: Vec<String> = match &req["acl"] {
+            Value::Null => vec!["*".into()],
+            v => serde_json::from_value(v.clone())
+                .map_err(|_| Refused("acl is a list of ACL entries, such as group:sales".into()))?,
+        };
+        let hold = req["hold"].as_bool() != Some(false);
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to hold its advice"
+            ))
+            .into());
+        }
+        if !state.writer.holds() {
+            return Err(Refused(
+                "this server isn't the one doing the background writing on this catalog (another holds the writer lease, or it is starting or stopping): try again"
+                    .into(),
+            )
+            .into());
+        }
+        let Some(_claim) = crate::advice_loop::claim(&scope) else {
+            return Err(Refused(format!(
+                "advice is being learned in {scope}: try again when it is done"
+            ))
+            .into());
+        };
+        let held = crate::advice::hold(&state.writing_store(), &scope, &acl, &keys, hold)
+            .await
+            .map_err(|e| match e.downcast_ref::<crate::extract::Refused>() {
+                Some(r) => Refused(r.to_string()).into(),
+                None => e,
+            })?;
+        eprintln!(
+            "hold_advice: {} {} {keys:?} in {scope}",
+            who.user(),
+            if hold { "held" } else { "released" }
+        );
+        return Ok(json!({"org": org, "scope": scope.to_string(), "held": held}));
+    }
     if req["op"] == "learn_advice" {
         // Learning reads every rewarded run in the scope, traces kept to their recorders included, so only the
         // org's admins (or the operator) start it. It runs on: the reply says it started.

@@ -421,6 +421,11 @@ struct Map {
     /// while the scope curates; its documents stay.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     withheld: BTreeMap<String, curate::Utility>,
+    /// Notes an admin held back from everyone ([`hold`]): wrong in a way their rewards don't show (learned from test
+    /// traffic, one person's taste written as the team's). Served to no one, curating or not, until released; every
+    /// learn and resort keeps the hold, and the notes' documents stay.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    held: BTreeSet<String>,
     /// Situations merged into another as the same task ([`crate::advice_curate`]), by their key: a task sorted
     /// under one again lands in the one it went into, and its note's documents stay.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -870,7 +875,7 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
 pub(crate) fn sorts(l: &crate::qa_log::Logged) -> bool {
     (l.reward.is_some() || l.rating.is_some() || graded(l).is_some())
         && ((l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
-            || ((!l.question.trim().is_empty() || graded(l).is_some())
+            || ((crate::sessions::an_ask(&l.question) || graded(l).is_some())
                 && !l.episodes.is_empty()
                 && !crate::sessions::automated(l)))
 }
@@ -958,15 +963,59 @@ async fn read_map(
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
 
-/// The notes of `map` withheld by reward now ([`crate::advice_curate`]): none unless `scope` curates advice, so
-/// turning curation off serves them all again at once.
+/// The notes of `map` served to no one now: those an admin held ([`hold`]), and those withheld by reward
+/// ([`crate::advice_curate`]), which only while `scope` curates advice, so turning curation off serves them again.
 async fn withheld(store: &Store, scope: &Scope, map: Option<&Map>) -> BTreeSet<String> {
-    match map {
-        Some(m) if !m.withheld.is_empty() && curate::on(store, scope).await => {
-            m.withheld.keys().cloned().collect()
-        }
-        _ => BTreeSet::new(),
+    let Some(m) = map else {
+        return BTreeSet::new();
+    };
+    let mut out = m.held.clone();
+    if !m.withheld.is_empty() && curate::on(store, scope).await {
+        out.extend(m.withheld.keys().cloned());
     }
+    out
+}
+
+/// Holds the team notes `keys` of `scope` back from everyone (`hold`), or serves them again: for a note wrong in
+/// a way its rewards don't show. Read and written as the audience `acl` the notes were learned for; a key the map
+/// has no note for is refused. The caller holds the scope's learn claim, so no learn overwrites the map meanwhile.
+/// The notes held after.
+pub async fn hold(
+    store: &Store,
+    scope: &Scope,
+    acl: &[String],
+    keys: &BTreeSet<String>,
+    hold: bool,
+) -> Result<BTreeSet<String>> {
+    let space = Space::team();
+    let session = store.pin(scope, crate::MAIN).await?;
+    let Some(mut map) = read_map(&session, store, &reader(acl), &space).await? else {
+        return Err(Refused(format!("{scope} has no advice to hold")).into());
+    };
+    if let Some(k) = keys.iter().find(|k| !map.notes.contains_key(*k)) {
+        return Err(Refused(format!("{scope} has no note {k}")).into());
+    }
+    for k in keys {
+        match hold {
+            true => map.held.insert(k.clone()),
+            false => map.held.remove(k),
+        };
+    }
+    let entries: Vec<&str> = map.acl.iter().map(String::as_str).collect();
+    let with_note: BTreeSet<String> = map
+        .notes
+        .keys()
+        .filter(|k| !map.withheld.contains_key(*k) && !map.held.contains(*k))
+        .cloned()
+        .collect();
+    let docs = vec![
+        Episode::sourced(&space.source, index(&map, &with_note).as_bytes(), &entries)
+            .version_of(&space.index()),
+        Episode::sourced(&space.source, &serde_json::to_vec_pretty(&map)?, &entries)
+            .version_of(&space.map()),
+    ];
+    store.commit(scope, "advice:hold", &docs, &[]).await?;
+    Ok(map.held)
 }
 
 /// One situation of a space's map, as a listing shows it.
@@ -985,6 +1034,8 @@ pub(crate) struct Listed {
     pub wrong: usize,
     /// Why its note is served to no one, when it is withheld by reward ([`crate::advice_curate`]).
     pub withheld: Option<curate::Utility>,
+    /// Whether an admin held its note back from everyone ([`hold`]).
+    pub held: bool,
     /// The situation it was merged into as the same task, when it was ([`crate::advice_curate`]): listed for its
     /// note's history, which is served no more.
     pub merged_into: Option<String>,
@@ -1082,6 +1133,9 @@ pub async fn trail(
             if let Some(w) = m.written.get(k) {
                 v["written"] = json!({"runs": w.runs, "wrong": w.wrong});
             }
+            if m.held.contains(k) {
+                v["held"] = json!(true);
+            }
         }
     }
     for v in notes.values_mut() {
@@ -1143,6 +1197,7 @@ pub(crate) async fn listed(
                     .contains(&k)
                     .then(|| map.withheld.get(&k).cloned())
                     .flatten(),
+                held: map.held.contains(&k),
                 merged_into: None,
             });
         }
@@ -1162,6 +1217,7 @@ pub(crate) async fn listed(
             runs: 0,
             wrong: 0,
             withheld: None,
+            held: false,
             merged_into: Some(format!("{}{}", space.tag(), m.into)),
         });
     }
@@ -1974,6 +2030,7 @@ async fn learn_space(
         map = Map {
             acl: map.acl,
             withheld: map.withheld,
+            held: map.held,
             merged: map.merged,
             ..Map::default()
         };
@@ -2052,6 +2109,10 @@ async fn learn_space(
         }
         let k = key(c, s);
         eligible.insert(k.clone());
+        // A held note is served to no one: no model call is spent on it until an admin releases it.
+        if map.held.contains(&k) {
+            continue;
+        }
         // A withheld note is served to no one: no model call is spent on it until evidence brings it back.
         if map.withheld.contains_key(&k) {
             if let Some(cur) = done.curation.as_mut()
@@ -2223,12 +2284,12 @@ async fn learn_space(
             Err(e) => return Err(e),
         }
     }
-    // Notes of situations the map no longer has, and withheld ones, are left out of the index (their documents
-    // stay, unread).
+    // Notes of situations the map no longer has, and withheld or held ones, are left out of the index (their
+    // documents stay, unread).
     let with_note: BTreeSet<String> = map
         .notes
         .keys()
-        .filter(|k| !map.withheld.contains_key(*k))
+        .filter(|k| !map.withheld.contains_key(*k) && !map.held.contains(*k))
         .cloned()
         .collect();
     docs.push(
