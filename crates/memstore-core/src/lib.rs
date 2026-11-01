@@ -7075,6 +7075,9 @@ fn qa_log_schema() -> Result<Schema> {
         ("fires", false, PrimitiveType::String),
         // The branch its writes land on, where its org gives each session one (`session_branches`).
         ("branch", false, PrimitiveType::String),
+        // The version of each advice note it was served (JSON: note key → the note document's episode id), so its
+        // judge reads what the agent read.
+        ("served_versions", false, PrimitiveType::String),
     ])
 }
 

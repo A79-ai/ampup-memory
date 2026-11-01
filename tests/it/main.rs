@@ -7,8 +7,10 @@
 
 mod access_flow;
 mod advice_files;
+mod advice_hold;
 mod advice_never_blocks_agents;
 mod advice_reads;
+mod advice_versions;
 mod agent_cells;
 mod cache_budget;
 mod cells;

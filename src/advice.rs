@@ -577,9 +577,16 @@ pub struct Learned {
     pub waiting: usize,
     /// Notes the advisor model refused or answered without the sections.
     pub dropped: usize,
+    /// Notes written before their items had ids, written again as they were with ids added (no model call).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub stamped: usize,
     /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curation: Option<curate::Curated>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A note a [`learn`] wrote, and what it cost.
@@ -1097,6 +1104,9 @@ pub async fn trail(
                 }));
         }
     }
+    // Each item's tally by its id ([`curate::item_id`]), per note: the judged sessions whose served version held it,
+    // and those the judge found it helped or harmed in.
+    let mut tally: BTreeMap<(String, String), [usize; 3]> = BTreeMap::new();
     for l in &log {
         let Some(s) = &l.session else { continue };
         let verdicts = s
@@ -1109,6 +1119,16 @@ pub async fn trail(
                 continue;
             };
             let n = verdicts.as_ref().map(|v| &v["notes"][k]);
+            for id in n.and_then(|n| n["shown"].as_array()).into_iter().flatten() {
+                let Some(id) = id.as_str() else { continue };
+                let t = tally.entry((k.clone(), id.to_string())).or_default();
+                t[0] += 1;
+                match n.and_then(|n| n["items"][id].as_str()) {
+                    Some("helped") => t[1] += 1,
+                    Some("harmed") => t[2] += 1,
+                    _ => {}
+                }
+            }
             let helped = n.and_then(|n| n["helped"].as_bool());
             let e = json!({"id": l.answer_id, "user": l.asker,
                            "question": &l.question, "at": l.asked_at,
@@ -1129,7 +1149,24 @@ pub async fn trail(
             continue;
         }
         if let Some((_, _, body)) = session.document(store, who, &space.note(k), None).await? {
-            v["note"] = json!(String::from_utf8_lossy(&body));
+            let text = String::from_utf8_lossy(&body);
+            // Each item of the note as it is now, by its id, with its tally across the versions that held it.
+            let items = std::cell::RefCell::new(vec![]);
+            map_items(&text, |section, item| {
+                if let Some(id) = curate::item_id(item) {
+                    let [served, helped, harmed] = tally
+                        .get(&(k.clone(), id.to_string()))
+                        .copied()
+                        .unwrap_or_default();
+                    let first = curate::without_ids(item.lines().next().unwrap_or_default());
+                    items.borrow_mut().push(json!({"id": id, "section": section,
+                        "text": item_text(&first).unwrap_or(&first).trim(),
+                        "served": served, "helped": helped, "harmed": harmed}));
+                }
+                Some(item.to_string())
+            });
+            v["items"] = json!(items.into_inner());
+            v["note"] = json!(text);
             if let Some(w) = m.written.get(k) {
                 v["written"] = json!({"runs": w.runs, "wrong": w.wrong});
             }
@@ -1917,8 +1954,46 @@ fn kinds_only(note: &str, today: chrono::NaiveDate) -> (Option<String>, usize) {
     (any.then_some(text), dropped)
 }
 
-/// A note as served on `today`: without its `[state]` items older than [`state_days`].
-fn fresh(note: &str, today: chrono::NaiveDate) -> String {
+/// A note as an agent is served it on `today`: [`fresh`], without its items' ids ([`curate::item_id`]).
+pub(crate) fn served_text(note: &str, today: chrono::NaiveDate) -> String {
+    curate::without_ids(&fresh(note, today))
+}
+
+/// `note` (of situation `key`) with a permanent id on each item of a [`KINDED`] section: an item's own if it has
+/// one no item before it took, else one minted from its text ([`curate::mint_id`]).
+fn stamp_ids(note: &str, key: &str) -> String {
+    let taken = std::cell::RefCell::new(BTreeSet::<String>::new());
+    map_items(note, |_, item| {
+        let mut taken = taken.borrow_mut();
+        if let Some(id) = curate::item_id(item)
+            && taken.insert(id.to_string())
+        {
+            return Some(item.to_string());
+        }
+        let id = (0..)
+            .map(|salt| curate::mint_id(key, item, salt))
+            .find(|id| !taken.contains(id))
+            .expect("an id");
+        taken.insert(id.clone());
+        Some(curate::with_id(item, &id))
+    })
+    .0
+}
+
+/// Whether some item of a [`KINDED`] section of `note` has no id yet.
+fn unstamped(note: &str) -> bool {
+    let any = std::cell::Cell::new(false);
+    map_items(note, |_, item| {
+        if curate::item_id(item).is_none() {
+            any.set(true);
+        }
+        Some(item.to_string())
+    });
+    any.get()
+}
+
+/// A note as served on `today`: without its `[state]` items older than [`state_days`], its items' ids kept.
+pub(crate) fn fresh(note: &str, today: chrono::NaiveDate) -> String {
     map_items(note, |_, item| match kind_of(item) {
         Some(("state", Some(d))) if (today - d).num_days() > state_days() => None,
         _ => Some(item.to_string()),
@@ -2222,6 +2297,8 @@ async fn learn_space(
     written.sort_by(|a, b| a.0.cmp(&b.0));
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     let mut docs = vec![];
+    // The notes written whole or edited here, their items' ids stamped as they were.
+    let mut stamped = BTreeSet::new();
     for (k, h, w, n, tokens) in written {
         match n {
             // An edit that changed nothing: the note stands as it is, and waits for new runs again.
@@ -2259,10 +2336,13 @@ async fn learn_space(
                 map.notes.insert(k, h);
             }
             Ok(Some((text, edits))) => {
+                // Each item keeps its id, and a new one gets its own.
+                let text = stamp_ids(&text, &k);
                 docs.push(
                     Episode::sourced(&space.source, text.as_bytes(), &entries)
                         .version_of(&space.note(&k)),
                 );
+                stamped.insert(k.clone());
                 done.written.push(Wrote {
                     key: k.clone(),
                     new: !map.notes.contains_key(&k),
@@ -2282,6 +2362,21 @@ async fn learn_space(
                 done.dropped += 1;
             }
             Err(e) => return Err(e),
+        }
+    }
+    // A note written before items had ids, not written again here, gets them now: written again as it is, ids
+    // added, with no model call.
+    for k in map.notes.keys().filter(|k| !stamped.contains(*k)) {
+        let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await? else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&b);
+        if unstamped(&text) {
+            docs.push(
+                Episode::sourced(&space.source, stamp_ids(&text, k).as_bytes(), &entries)
+                    .version_of(&space.note(k)),
+            );
+            done.stamped += 1;
         }
     }
     // Notes of situations the map no longer has, and withheld or held ones, are left out of the index (their
@@ -2714,6 +2809,9 @@ pub struct Advised {
     pub shortlist: Option<crate::advice_route::Shortlist>,
     /// The scope it was served from, when that is another scope the caller reads ([`get_across`]).
     pub scope: Option<String>,
+    /// The version of the note the text holds: its document's episode id, so a session's judge reads what was
+    /// served ([`crate::qa_log::SessionPart::served_versions`]).
+    pub version: Option<String>,
 }
 
 /// The advice for `question`, if one kind of task the caller may be advised on fits; the routing model `router`
@@ -3058,6 +3156,7 @@ async fn route(
     let space = team.as_ref().unwrap_or(space);
     let map = &maps[from];
     let mut served = vec![];
+    let mut version = None;
     let (note, skills) = match &candidates[i].1 {
         Candidate::Situation {
             key, note, skills, ..
@@ -3066,8 +3165,9 @@ async fn route(
                 session
                     .document(store, who, &space.note(key), None)
                     .await?
-                    .map(|(_, _, b)| {
-                        fresh(
+                    .map(|(id, _, b)| {
+                        version = Some(id);
+                        served_text(
                             &String::from_utf8_lossy(&b),
                             chrono::Utc::now().date_naive(),
                         )
@@ -3135,6 +3235,7 @@ async fn route(
         skills: served,
         shortlist,
         scope: (from > 0).then(|| session.scope().to_string()),
+        version: version.filter(|_| noted),
     }))
 }
 
@@ -3237,8 +3338,15 @@ pub async fn learned_one(
     let Some((_, _, body)) = session.document(store, who, &space.note(key), None).await? else {
         return Ok(None);
     };
-    Ok(learned_skill(session, who, &map, key, &space)
-        .map(|s| (s, String::from_utf8_lossy(&body).into_owned())))
+    Ok(learned_skill(session, who, &map, key, &space).map(|s| {
+        (
+            s,
+            served_text(
+                &String::from_utf8_lossy(&body),
+                chrono::Utc::now().date_naive(),
+            ),
+        )
+    }))
 }
 
 /// A markdown section's text (after `heading`, up to the next heading of its level), on one line.

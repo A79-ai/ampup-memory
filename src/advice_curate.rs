@@ -270,6 +270,77 @@ fn marker(line: &str) -> (Option<Mark>, &str) {
     (None, line)
 }
 
+/// What opens an item's permanent id, kept at the end of the item's first line (`<!--i:3fa9c21b-->`): an HTML
+/// comment, so a rendered note doesn't show it. It names the lesson across versions of the note, which an item's
+/// place (`steps.2`) doesn't: the judge's verdict on an item, and an edit to it, follow it wherever it moves.
+const ID_OPEN: &str = "<!--i:";
+const ID_CLOSE: &str = "-->";
+
+/// The permanent id an item's text carries on its first line, if any.
+pub(crate) fn item_id(text: &str) -> Option<&str> {
+    let first = text.lines().next()?;
+    let (_, rest) = first.rsplit_once(ID_OPEN)?;
+    let id = rest.split_once(ID_CLOSE)?.0.trim();
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())).then_some(id)
+}
+
+/// `text` without any item id: as an agent is served it.
+pub(crate) fn without_ids(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(ID_OPEN) {
+        let Some(j) = rest[i..].find(ID_CLOSE) else {
+            break;
+        };
+        out.push_str(rest[..i].trim_end_matches(' '));
+        rest = &rest[i + j + ID_CLOSE.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Item text `text` carrying id `id` on its first line, in place of any id it had.
+pub(crate) fn with_id(text: &str, id: &str) -> String {
+    let t = without_ids(text);
+    match t.split_once('\n') {
+        Some((first, rest)) => format!("{first} {ID_OPEN}{id}{ID_CLOSE}\n{rest}"),
+        None => format!("{t} {ID_OPEN}{id}{ID_CLOSE}"),
+    }
+}
+
+/// A new id for an item of note `key` whose text is `text` (its id, case and spacing aside): a hash of both, so the
+/// same lesson written again in the same note gets the id it had. `salt` tells apart two items of the same text.
+pub(crate) fn mint_id(key: &str, text: &str, salt: usize) -> String {
+    use sha2::Digest as _;
+    let norm = without_ids(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let h = sha2::Sha256::digest(format!("{key}\0{norm}\0{salt}").as_bytes());
+    h[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `text` with each item id shown as `[item <id>]` where it stands (for a reader asked about items by id, such as
+/// the session judge), and the ids it shows, in order.
+pub(crate) fn ids_shown(text: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len());
+    let mut ids = vec![];
+    let mut rest = text;
+    while let Some(i) = rest.find(ID_OPEN) {
+        let Some(j) = rest[i..].find(ID_CLOSE) else {
+            break;
+        };
+        let id = rest[i + ID_OPEN.len()..i + j].trim();
+        out.push_str(&rest[..i]);
+        out.push_str(&format!("[item {id}]"));
+        ids.push(id.to_string());
+        rest = &rest[i + j + ID_CLOSE.len()..];
+    }
+    out.push_str(rest);
+    (out, ids)
+}
+
 /// An id's part for a section: its heading, lowercase words joined by `-`.
 fn slug(heading: &str) -> String {
     heading
@@ -283,7 +354,8 @@ fn slug(heading: &str) -> String {
 /// Text as the same item, whatever its case and spacing.
 fn same(a: &str, b: &str) -> bool {
     let norm = |t: &str| {
-        t.split_whitespace()
+        without_ids(t)
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase()
@@ -353,16 +425,25 @@ impl Note {
                 } else {
                     "\n"
                 };
-                if ids {
-                    out += &format!("[{}.{}] ", slug(&sec.heading), i + 1);
-                }
+                // The editor is shown an item's permanent id where it has one, else its place, and its text without
+                // the id, so an edit's text never carries one.
+                let text = match ids {
+                    true => {
+                        match item_id(&it.text) {
+                            Some(id) => out += &format!("[{id}] "),
+                            None => out += &format!("[{}.{}] ", slug(&sec.heading), i + 1),
+                        }
+                        without_ids(&it.text)
+                    }
+                    false => it.text.clone(),
+                };
                 match it.mark {
                     Mark::Numbered => {
                         n += 1;
-                        out += &format!("{n}. {}", it.text);
+                        out += &format!("{n}. {text}");
                     }
-                    Mark::Bullet => out += &format!("- {}", it.text),
-                    Mark::Plain => out += &it.text,
+                    Mark::Bullet => out += &format!("- {text}"),
+                    Mark::Plain => out += &text,
                 }
                 prev = Some(it.mark);
             }
@@ -387,9 +468,20 @@ impl Note {
         self.sections.iter().position(|s| slug(&s.heading) == want)
     }
 
-    /// Where item `id` (`<section>.<n>`) is: its section and index.
+    /// Where item `id` is: its section and index. `id` is an item's permanent id ([`item_id`]), or its place
+    /// (`<section>.<n>`) for an item that has none.
     fn find(&self, id: &str) -> Option<(usize, usize)> {
-        let (sec, n) = id.trim().trim_matches(['[', ']', '`']).rsplit_once('.')?;
+        let id = id.trim().trim_matches(['[', ']', '`']);
+        for (s, sec) in self.sections.iter().enumerate() {
+            if let Some(i) = sec
+                .items
+                .iter()
+                .position(|it| item_id(&it.text) == Some(id))
+            {
+                return Some((s, i));
+            }
+        }
+        let (sec, n) = id.rsplit_once('.')?;
         let n: usize = n.trim().parse().ok()?;
         let s = self.section(sec)?;
         (n >= 1 && n <= self.sections[s].items.len()).then_some((s, n - 1))
@@ -437,12 +529,12 @@ pub fn edits(reply: &str) -> Option<Vec<Edit>> {
             .filter_map(|e| match s(e, "op")? {
                 "add" => Some(Edit::Add {
                     section: s(e, "section")?.to_string(),
-                    text: item_text(s(e, "text")?),
+                    text: without_ids(&item_text(s(e, "text")?)).trim().to_string(),
                     after: s(e, "after").map(String::from),
                 }),
                 "modify" => Some(Edit::Modify {
                     id: s(e, "id")?.to_string(),
-                    text: item_text(s(e, "text")?),
+                    text: without_ids(&item_text(s(e, "text")?)).trim().to_string(),
                 }),
                 "remove" => Some(Edit::Remove {
                     id: s(e, "id")?.to_string(),
@@ -511,7 +603,11 @@ pub fn apply(note: &Note, edits: &[Edit]) -> (Note, Edits) {
                     if slot.2 || same(&slot.1.text, text) {
                         done.skipped += 1;
                     } else {
-                        slot.1.text = text.clone();
+                        // A modified item is the same lesson, refined: it keeps its id.
+                        slot.1.text = match item_id(&slot.1.text) {
+                            Some(id) => with_id(text, id),
+                            None => text.clone(),
+                        };
                         done.modified += 1;
                     }
                 }
