@@ -326,6 +326,10 @@ pub enum OrgCmd {
         /// false)
         #[arg(long)]
         session_branches: Option<bool>,
+        /// Whether a change that waits for an entity's owners is decided by a decisions model instead, each decision
+        /// recorded for the owners to review, who can still override it (default false)
+        #[arg(long)]
+        auto_review: Option<bool>,
         /// Replace payment card numbers, US social security numbers, IBANs and international phone numbers in text
         /// written from now on with [card], [ssn], [iban] and [phone] before it is stored (default false)
         #[arg(long)]
@@ -1115,6 +1119,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             purge,
             activity,
             session_branches,
+            auto_review,
             pii,
         }) => {
             let settings = directory::Settings {
@@ -1148,6 +1153,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 purge: *purge,
                 activity: *activity,
                 session_branches: *session_branches,
+                auto_review: *auto_review,
                 pii: *pii,
             };
             if settings.is_empty() {

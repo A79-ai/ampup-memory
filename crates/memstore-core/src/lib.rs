@@ -331,6 +331,17 @@ pub struct Closure {
     pub episode_id: String,
 }
 
+/// Refuses a write to a `held-` branch: what extraction holds for owners, proposed as extraction's own, so only
+/// extraction writes there (`governance::Store::stage_extracted`, `restage_held`), never a caller.
+fn not_held(branch: &str) -> Result<()> {
+    anyhow::ensure!(
+        !branch.starts_with(governance::HELD_PREFIX),
+        "branch names starting {:?} are memstore's own: nothing is written there but by extraction",
+        governance::HELD_PREFIX
+    );
+    Ok(())
+}
+
 /// The ACL of a forgotten episode ([`Store::forget`]): an entry no one holds (`.invalid` is a reserved
 /// domain), so no one reads it.
 pub const FORGOTTEN: &str = "user:forgotten@memstore.invalid";
@@ -2321,6 +2332,7 @@ impl Store {
         schema: &schema::Schema,
         allow_breaking: bool,
     ) -> Result<String> {
+        not_held(branch)?;
         schema.check()?;
         self.ensure_scope(scope).await?;
         self.check_schema(scope, branch, schema, allow_breaking)
@@ -2415,6 +2427,7 @@ impl Store {
         actor: &str,
         closures: &[(&str, i64, &Episode)],
     ) -> Result<String> {
+        not_held(branch)?;
         let id = self.write_closures(scope, branch, closures).await?;
         let branch_name = branch.to_string();
         self.append_ledger(&id, scope, branch, actor, &move |l: &Ledger| {
@@ -2779,6 +2792,7 @@ impl Store {
         facts: &[Fact],
     ) -> Result<String> {
         episode_types::check_stored(episodes)?;
+        not_held(branch)?;
         self.commit_full(scope, branch, actor, episodes, facts, &[], &[], None)
             .await
     }
@@ -2796,6 +2810,7 @@ impl Store {
         read: &[Extraction],
     ) -> Result<String> {
         anyhow::ensure!(!read.is_empty(), "nothing compiled");
+        not_held(branch)?;
         self.commit_full(scope, branch, actor, documents, &[], read, &[], None)
             .await
     }

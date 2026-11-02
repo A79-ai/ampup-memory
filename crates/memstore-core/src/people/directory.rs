@@ -845,6 +845,11 @@ pub struct Settings {
     /// on its own while one that conflicts waits for the key's owner. An org setting; off unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_branches: Option<bool>,
+    /// Whether a change that waits for its owners (`crate::governance`) is decided by a decisions model instead:
+    /// it approves or rejects each proposal on its evidence, recorded as `memstore:auto-review` with its model
+    /// and confidence, and an owner's own decision still overrides it. An org setting; off unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review: Option<bool>,
     /// Whether text written into the scope (ingest, `remember_memory`, a fact's closing reason) has its personal
     /// identifiers replaced before it is stored (`crate::pii`): payment card numbers, US social security numbers,
     /// IBANs and international phone numbers become `[card]`, `[ssn]`, `[iban]` and `[phone]`. Only text written
@@ -875,6 +880,7 @@ impl Settings {
             && self.purge.is_none()
             && self.activity.is_none()
             && self.session_branches.is_none()
+            && self.auto_review.is_none()
             && self.pii.is_none()
             && !self.sets_models()
     }
@@ -904,6 +910,9 @@ impl Settings {
         }
         if other.session_branches.is_some() {
             self.session_branches = other.session_branches;
+        }
+        if other.auto_review.is_some() {
+            self.auto_review = other.auto_review;
         }
         if other.pii.is_some() {
             self.pii = other.pii;
@@ -1857,6 +1866,15 @@ impl Directory {
             .unwrap_or(false)
     }
 
+    /// Whether `org`'s owner reviews are decided by a decisions model (its `auto_review` setting): off unless the org
+    /// set it true.
+    pub fn auto_review(&self, org: &str) -> bool {
+        self.orgs
+            .get(org)
+            .and_then(|o| o.settings.auto_review)
+            .unwrap_or(false)
+    }
+
     /// Whether `org`'s admins may read each person's activity (its `activity` setting): on unless the org set it
     /// false.
     pub fn shows_activity(&self, org: &str) -> bool {
@@ -2422,6 +2440,7 @@ impl Change {
                     && settings.profile.is_none()
                     && settings.activity.is_none()
                     && settings.session_branches.is_none()
+                    && settings.auto_review.is_none()
                     && settings.pii.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
@@ -2941,9 +2960,12 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                     "session_branches is the org's setting, not a team's: set it without a team"
                 );
             }
+            if team.is_some() && settings.auto_review.is_some() {
+                refuse!("auto_review is the org's setting, not a team's: set it without a team");
+            }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

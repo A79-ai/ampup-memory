@@ -13,6 +13,25 @@ pub const HELD_PREFIX: &str = "held-";
 /// Who proposes what extraction held back for its owners.
 pub const EXTRACT_PROPOSER: &str = "memstore:extract";
 
+/// Who decides a proposal in an org that has its reviews decided by a decisions model (its `auto_review`
+/// setting, [`Store::auto_review`]).
+pub const AUTO_REVIEWER: &str = "memstore:auto-review";
+
+/// A proposal waiting for a decision in an org whose reviews a model decides ([`Store::awaiting_auto_review`]).
+#[derive(Clone, Debug)]
+pub struct AutoCase {
+    pub id: String,
+    pub digest: String,
+    pub branch: String,
+    pub created_by: String,
+    /// What publishing it changes, as its owners would read it.
+    pub changes: Vec<serde_json::Value>,
+    /// The episodes it cites, those still readable on main (a forgotten one is left out).
+    pub evidence: Vec<String>,
+    /// When the latest of them happened (µs): when what it changes was said.
+    pub said_at: i64,
+}
+
 /// Main refused a commit: it changes what an owner holds, and no approved proposal publishes exactly it.
 #[derive(Debug)]
 pub struct OwnerApprovalRequired;
@@ -66,6 +85,10 @@ pub struct Proposal {
     /// When the proposal was recorded (the ledger's time for its row), µs since the epoch.
     #[serde(default)]
     pub created_at: i64,
+    /// The `held-` branch this one replaces: what it held, staged again on main as main is now
+    /// ([`Store::renew_held`]). That branch is retired: never proposed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
 }
 
 /// One owner's recorded decision on a proposal.
@@ -180,6 +203,15 @@ enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// A decisions model's decision, in an org that has them decide ([`Store::auto_review`]): it stands in for the
+    /// owners until one of them decides. `confidence` is how sure the model was of its decision.
+    AutoDecision {
+        proposal: String,
+        digest: String,
+        approve: bool,
+        model: String,
+        confidence: f64,
+    },
 }
 
 #[derive(Default)]
@@ -188,6 +220,8 @@ struct State {
     proposals: BTreeMap<String, Proposal>,
     approvals: BTreeMap<String, BTreeSet<String>>,
     rejected: BTreeSet<String>,
+    /// A decisions model's decision on each proposal ([`Event::AutoDecision`]): whether it approved.
+    auto: BTreeMap<String, bool>,
     /// Every decision on each proposal, in the order recorded.
     decisions: BTreeMap<String, Vec<Decision>>,
     /// The ledger time of the latest event about each proposal.
@@ -243,10 +277,17 @@ impl State {
 
     fn accepted(&self, p: &Proposal) -> bool {
         !self.rejected.contains(&p.id)
-            && self
+            && (self
                 .approvals
                 .get(&p.id)
                 .is_some_and(|a| p.required_owners.is_subset(a))
+                || self.auto.get(&p.id) == Some(&true))
+    }
+
+    /// Whether the decisions model rejected it and no owner has approved it since: an owner's approval overrides.
+    fn auto_rejected(&self, p: &Proposal) -> bool {
+        self.auto.get(&p.id) == Some(&false)
+            && self.approvals.get(&p.id).is_none_or(|a| a.is_empty())
     }
 }
 
@@ -381,6 +422,14 @@ pub(crate) fn names(body: &str) -> Option<Names> {
             user: Some(user),
             entity: None,
         },
+        // Goes with its proposal; it names no person.
+        Event::AutoDecision { proposal, .. } => Names {
+            proposal: Some(proposal),
+            is_proposal: false,
+            evidence: BTreeSet::new(),
+            user: None,
+            entity: None,
+        },
     })
 }
 
@@ -484,6 +533,38 @@ impl Store {
                             "governance: skipping a decision that doesn't fit proposal {proposal}"
                         );
                     }
+                }
+                Event::AutoDecision {
+                    proposal,
+                    digest,
+                    approve,
+                    model,
+                    confidence,
+                } => {
+                    let Some(p) = state.proposals.get(&proposal) else {
+                        continue;
+                    };
+                    if p.digest != digest {
+                        eprintln!(
+                            "governance: skipping a model's decision that doesn't fit proposal {proposal}"
+                        );
+                        continue;
+                    }
+                    state.updated.insert(proposal.clone(), row.recorded_at);
+                    state
+                        .decisions
+                        .entry(proposal.clone())
+                        .or_default()
+                        .push(Decision {
+                            user: AUTO_REVIEWER.into(),
+                            approve,
+                            at: row.recorded_at,
+                            note: Some(format!(
+                                "decided by {model}, {:.0}% sure",
+                                confidence * 100.0
+                            )),
+                        });
+                    state.auto.insert(proposal, approve);
                 }
             }
         }
@@ -1036,7 +1117,7 @@ impl Store {
         branch: &str,
         who: &Principal,
     ) -> Result<Review> {
-        self.propose_as(scope, branch, who, true)
+        self.propose_as(scope, branch, who, true, None)
             .await?
             .ok_or_else(|| anyhow::anyhow!("proposal made without a review"))
     }
@@ -1050,6 +1131,7 @@ impl Store {
         branch: &str,
         who: &Principal,
         readable: bool,
+        supersedes: Option<&str>,
     ) -> Result<Option<Review>> {
         anyhow::ensure!(
             !branch.is_empty() && branch != MAIN,
@@ -1066,7 +1148,12 @@ impl Store {
             .cloned()
             .collect();
         let impact = self.governance_impact(scope, &new, &main, &state).await?;
-        anyhow::ensure!(!impact.owners.is_empty(), "branch has no protected changes");
+        // A branch staged again in place of a held one is proposed even when nothing on it needs an owner now:
+        // its proposal is what retires the branch it replaces.
+        anyhow::ensure!(
+            !impact.owners.is_empty() || supersedes.is_some(),
+            "branch has no protected changes"
+        );
         let base = state.memory_heads(&ledger);
         let policy_revision = state.revision()?;
         let digest = auth::hex(&Sha256::digest(serde_json::to_vec(&(
@@ -1100,6 +1187,7 @@ impl Store {
             evidence: impact.evidence,
             created_by: who.user().into(),
             created_at: self.now(),
+            supersedes: supersedes.map(String::from),
         };
         // Readability first: what a conflict would say about the branch is for those who may read it.
         if readable {
@@ -1128,7 +1216,7 @@ impl Store {
     fn status_of(ledger: &Ledger, state: &State, p: &Proposal) -> Result<Standing> {
         let main = ledger.visible(MAIN);
         let published = p.heads.iter().all(|h| main.contains(h));
-        let rejected = state.rejected.contains(&p.id);
+        let rejected = state.rejected.contains(&p.id) || state.auto_rejected(p);
         let stale_reason = state.stale_reason(ledger, p)?;
         let status = if published {
             "published"
@@ -1600,6 +1688,446 @@ impl Store {
         self.proposal(scope, id, who).await
     }
 
+    /// Publishes what the decisions model approved but didn't reach main (its merge failed after the decision was
+    /// recorded), while it is still current and no owner rejected it. Returns how many published.
+    pub async fn publish_auto_approved(&self, scope: &Scope) -> Result<usize> {
+        let ledger = self.governance_ledger(scope).await?;
+        let state = self.governance_state(scope, &ledger).await?;
+        let main = ledger.visible(MAIN);
+        let mut n = 0;
+        for p in state.proposals.values() {
+            if state.auto.get(&p.id) != Some(&true)
+                || !state.accepted(p)
+                || p.heads.iter().all(|h| main.contains(h))
+                || !state.current(&ledger, p)?
+            {
+                continue;
+            }
+            match self.merge(scope, &p.branch, AUTO_REVIEWER).await {
+                Ok(_) => n += 1,
+                Err(e) => eprintln!(
+                    "governance: approved {} not published in {scope}: {e:#}",
+                    p.id
+                ),
+            }
+        }
+        Ok(n)
+    }
+
+    /// Proposes again what extraction holds for its owners on a `held-` branch whose proposal went stale (an
+    /// owner changed, or main moved over what it changes) before anyone decided it: no person proposed it, so no
+    /// one else would, and its change would wait unseen. A branch with a current or published proposal is left
+    /// alone, and so is one an owner or the model decided, or one a later branch superseded. A branch main now
+    /// conflicts with (another change to the same key published first) is staged again on main as it is
+    /// ([`Store::restage_held`]). Returns the branches proposed.
+    pub async fn renew_held(&self, scope: &Scope) -> Result<Vec<String>> {
+        let ledger = self.governance_ledger(scope).await?;
+        let state = self.governance_state(scope, &ledger).await?;
+        let main = ledger.visible(MAIN);
+        let retired: HashSet<&str> = state
+            .proposals
+            .values()
+            .filter_map(|p| p.supersedes.as_deref())
+            .collect();
+        let mut by_branch: BTreeMap<&str, Vec<&Proposal>> = BTreeMap::new();
+        for p in state.proposals.values() {
+            if p.created_by == EXTRACT_PROPOSER && p.branch.starts_with(HELD_PREFIX) {
+                by_branch.entry(&p.branch).or_default().push(p);
+            }
+        }
+        let mut renewed = Vec::new();
+        for (branch, ps) in by_branch {
+            // Settled: published, rejected, or still current. An approval whose merge never happened and that went
+            // stale is not: it is proposed again, for a new decision.
+            let settled = retired.contains(branch)
+                || ps.iter().any(|p| {
+                    p.heads.iter().all(|h| main.contains(h))
+                        || state.rejected.contains(&p.id)
+                        || state.auto_rejected(p)
+                        || state.current(&ledger, p).unwrap_or(true)
+                });
+            if settled || ledger.base(branch).is_none() {
+                continue;
+            }
+            let r = if self.branch_diff(scope, branch).await?.conflicts.is_empty() {
+                self.propose_held(scope, branch, None)
+                    .await
+                    .map(|_| Some(branch.to_string()))
+            } else {
+                self.restage_held(scope, branch).await
+            };
+            match r {
+                Ok(Some(b)) => renewed.push(b),
+                Ok(None) => {}
+                Err(e) => eprintln!("governance: {branch} not proposed again in {scope}: {e:#}"),
+            }
+        }
+        Ok(renewed)
+    }
+
+    /// Stages what `held` holds again on a new `held-` branch from main as it is now, for a branch main conflicts
+    /// with: for each key both changed, the later statement wins (when its evidence happened). Where `held`'s is
+    /// later, the new branch also ends what main holds for the key; where main's is, `held`'s facts for the key are
+    /// left out. Its closures of facts main no longer holds are left out too. The new branch is proposed as
+    /// superseding `held`, which retires it; when nothing is left, nothing is proposed and `held` stays as it is.
+    /// Returns the new branch.
+    async fn restage_held(&self, scope: &Scope, held: &str) -> Result<Option<String>> {
+        let ledger = self.governance_ledger(scope).await?;
+        let main = ledger.visible(MAIN);
+        let own: HashSet<String> = ledger
+            .reachable(&ledger.heads(held))
+            .difference(&main)
+            .cloned()
+            .collect();
+        let conflicts: HashSet<String> = self
+            .branch_diff(scope, held)
+            .await?
+            .conflicts
+            .into_iter()
+            .collect();
+        let key = |f: &Fact| format!("{}.{}", f.entity, f.predicate);
+        let now = self.now();
+        let decoded: Vec<(String, Fact)> = self
+            .governance_rows(scope, FACTS)
+            .await?
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .collect();
+        // Main's ends, by fact.
+        let mut ended: HashSet<String> = HashSet::new();
+        let mut branch_ends: Vec<Closure> = Vec::new();
+        let mut closure_commits: HashSet<String> = HashSet::new();
+        for b in self.governance_rows(scope, CLOSURES).await?.iter() {
+            let (commit, fid, ep) = (
+                strings(b, "commit_id"),
+                strings(b, "fact_id"),
+                strings(b, "episode_id"),
+            );
+            let end = timestamps(b, "valid_to");
+            for i in 0..b.num_rows() {
+                closure_commits.insert(commit[i].clone());
+                let Some(t) = end[i] else { continue };
+                if main.contains(&commit[i]) && t <= now {
+                    ended.insert(fid[i].clone());
+                } else if own.contains(&commit[i]) {
+                    branch_ends.push(Closure {
+                        fact_id: fid[i].clone(),
+                        valid_to: t,
+                        episode_id: ep[i].clone(),
+                    });
+                }
+            }
+        }
+        let vis = self.visibility(scope, MAIN).await?;
+        let current: Vec<&Fact> = decoded
+            .iter()
+            .filter(|(c, f)| {
+                main.contains(c)
+                    && !vis.retracted_facts.contains(&f.fact_id)
+                    && !ended.contains(&f.fact_id)
+                    && f.valid_to.is_none_or(|t| t > now)
+            })
+            .map(|(_, f)| f)
+            .collect();
+        let mut facts: Vec<Fact> = decoded
+            .iter()
+            .filter(|(c, _)| own.contains(c))
+            .map(|(_, f)| f.clone())
+            .collect();
+        // When each side's statement on a conflicting key happened: the latest evidence it cites.
+        let mut cited: Vec<String> = facts
+            .iter()
+            .flat_map(|f| f.source_episodes.clone())
+            .collect();
+        cited.extend(
+            current
+                .iter()
+                .filter(|f| conflicts.contains(&key(f)))
+                .flat_map(|f| f.source_episodes.clone()),
+        );
+        let times = self.said_at(scope, &cited).await?;
+        let said = |f: &Fact| {
+            f.source_episodes
+                .iter()
+                .filter_map(|e| times.get(e).copied())
+                .max()
+                .unwrap_or(f.valid_from)
+        };
+        let mut ends: Vec<Closure> = Vec::new();
+        for k in &conflicts {
+            let ours: Vec<&Fact> = facts.iter().filter(|f| key(f) == *k).collect();
+            let theirs: Vec<&&Fact> = current.iter().filter(|f| key(f) == *k).collect();
+            let (Some(ours_at), theirs_at) = (
+                ours.iter().map(|f| said(f)).max(),
+                theirs.iter().map(|f| said(f)).max().unwrap_or(i64::MIN),
+            ) else {
+                continue;
+            };
+            if ours_at > theirs_at {
+                let by = ours.iter().max_by_key(|f| said(f)).unwrap();
+                let (from, episode) = (
+                    by.valid_from,
+                    by.source_episodes.first().cloned().unwrap_or_default(),
+                );
+                ends.extend(theirs.iter().map(|f| Closure {
+                    fact_id: f.fact_id.clone(),
+                    valid_to: from,
+                    episode_id: episode.clone(),
+                }));
+            } else {
+                facts.retain(|f| key(f) != *k);
+            }
+        }
+        let current_ids: HashSet<&str> = current.iter().map(|f| f.fact_id.as_str()).collect();
+        let kept: HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+        ends.extend(
+            branch_ends
+                .into_iter()
+                .filter(|c| current_ids.contains(c.fact_id.as_str()) || kept.contains(&c.fact_id)),
+        );
+        if facts.is_empty() && ends.is_empty() {
+            return Ok(None);
+        }
+        let mut what: Vec<String> = facts
+            .iter()
+            .map(|f| format!("{}|{}|{}|{}", f.entity, f.predicate, f.value, f.valid_from))
+            .chain(
+                ends.iter()
+                    .map(|c| format!("{}|{}|{}", c.fact_id, c.valid_to, c.episode_id)),
+            )
+            .collect();
+        what.sort();
+        what.insert(0, held.to_string());
+        let branch = format!(
+            "{HELD_PREFIX}{}",
+            &auth::hex(&Sha256::digest(what.join(",")))[..12]
+        );
+        // The engine's extraction wrote it: so do its writes here, which a withdrawal of that extractor takes too.
+        let held_vis = self.visibility(scope, held).await?;
+        let actor = own
+            .iter()
+            .find_map(|c| held_vis.actors.get(c).cloned())
+            .unwrap_or_else(|| EXTRACT_PROPOSER.to_string());
+        if ledger.base(&branch).is_none() {
+            self.make_branch(scope, &branch, &actor).await?;
+        }
+        // Written once: a retry (after a failure between making the branch and writing it) finds it holding its
+        // rows, or writes them.
+        let ledger = self.governance_ledger(scope).await?;
+        let written: HashSet<String> = ledger
+            .reachable(&ledger.heads(&branch))
+            .difference(&main)
+            .cloned()
+            .collect();
+        // What the branch holds of its own must be what this staging writes, or nothing yet: anything else on it
+        // is not proposed as extraction's.
+        let on_branch: BTreeSet<&str> = decoded
+            .iter()
+            .filter(|(c, _)| written.contains(c))
+            .map(|(_, f)| f.fact_id.as_str())
+            .collect();
+        let wanted: BTreeSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+        let wrote = !on_branch.is_empty() || closure_commits.iter().any(|c| written.contains(c));
+        if !wrote {
+            self.commit_full(scope, &branch, &actor, &[], &facts, &[], &ends, None)
+                .await?;
+        } else {
+            anyhow::ensure!(
+                on_branch == wanted,
+                "{branch} holds other facts than {held} staged again: not proposed"
+            );
+        }
+        self.propose_held(scope, &branch, Some(held)).await?;
+        eprintln!("governance: {held} staged again on main as {branch} in {scope}");
+        Ok(Some(branch))
+    }
+
+    /// When each of `ids` (committed on main) was said: its `occurred_at`, but never later than the commit that
+    /// brought it in. `occurred_at` is the writer's to set, so a date in the future can't make an episode outrank
+    /// what was said after it was written.
+    async fn said_at(&self, scope: &Scope, ids: &[String]) -> Result<HashMap<String, i64>> {
+        let ledger = self.governance_ledger(scope).await?;
+        let times = ledger.times();
+        let main = ledger.visible(MAIN);
+        let mut out: HashMap<String, i64> = HashMap::new();
+        for b in self.governance_rows(scope, EPISODES).await?.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let at = timestamps(b, "occurred_at");
+            for i in 0..b.num_rows() {
+                if !main.contains(&commit[i]) || !ids.contains(&id[i]) {
+                    continue;
+                }
+                let Some(&written) = times.get(commit[i].as_str()) else {
+                    continue;
+                };
+                let t = at[i].unwrap_or(written).min(written);
+                out.entry(id[i].clone())
+                    .and_modify(|e| *e = (*e).min(t))
+                    .or_insert(t);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Proposes held branch `branch` as extraction, or, when nothing on it needs an owner any more (what it changed
+    /// of an owned entity main already changed the same way, or its owner left), merges it: extraction would have
+    /// landed it on main itself.
+    async fn propose_held(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        supersedes: Option<&str>,
+    ) -> Result<()> {
+        let ledger = self.governance_ledger(scope).await?;
+        let state = self.governance_state(scope, &ledger).await?;
+        let main = ledger.visible(MAIN);
+        let new: HashSet<String> = ledger
+            .reachable(&ledger.heads(branch))
+            .difference(&main)
+            .cloned()
+            .collect();
+        let unowned = self
+            .governance_impact(scope, &new, &main, &state)
+            .await?
+            .owners
+            .is_empty();
+        if unowned && supersedes.is_none() {
+            self.merge(scope, branch, EXTRACT_PROPOSER).await?;
+            eprintln!("governance: {branch} needs no owner now; merged in {scope}");
+            return Ok(());
+        }
+        let proposer = Principal::new(EXTRACT_PROPOSER, &[]);
+        self.propose_as(scope, branch, &proposer, false, supersedes)
+            .await?;
+        // Recorded to retire what it supersedes; nothing on it waits for anyone.
+        if unowned {
+            self.merge(scope, branch, EXTRACT_PROPOSER).await?;
+            eprintln!("governance: {branch} needs no owner now; merged in {scope}");
+        }
+        Ok(())
+    }
+
+    /// The proposals in `scope` a decisions model is to decide: where its org has `auto_review` on, those that are
+    /// current and that neither an owner nor the model has decided yet. Empty elsewhere.
+    pub async fn awaiting_auto_review(&self, scope: &Scope) -> Result<Vec<AutoCase>> {
+        let Some(org) = scope.org_name() else {
+            return Ok(vec![]);
+        };
+        if !self.directory().await?.dir.auto_review(org) {
+            return Ok(vec![]);
+        }
+        let ledger = self.governance_ledger(scope).await?;
+        let state = self.governance_state(scope, &ledger).await?;
+        let main = ledger.visible(MAIN);
+        let vis = self.visibility(scope, MAIN).await?;
+        let retired: HashSet<&str> = state
+            .proposals
+            .values()
+            .filter_map(|p| p.supersedes.as_deref())
+            .collect();
+        let mut out = Vec::new();
+        for p in state.proposals.values() {
+            if retired.contains(p.branch.as_str()) {
+                continue;
+            }
+            let decided = state.auto.contains_key(&p.id)
+                || state.rejected.contains(&p.id)
+                || state.approvals.get(&p.id).is_some_and(|a| !a.is_empty());
+            if decided || p.heads.iter().all(|h| main.contains(h)) || !state.current(&ledger, p)? {
+                continue;
+            }
+            out.push(AutoCase {
+                id: p.id.clone(),
+                digest: p.digest.clone(),
+                branch: p.branch.clone(),
+                created_by: p.created_by.clone(),
+                changes: p.changes.clone(),
+                evidence: p
+                    .evidence
+                    .iter()
+                    .filter(|e| !vis.is_gone(e))
+                    .cloned()
+                    .collect(),
+                said_at: 0,
+            });
+        }
+        let ids: Vec<String> = out.iter().flat_map(|c| c.evidence.clone()).collect();
+        let times = self.said_at(scope, &ids).await?;
+        for c in &mut out {
+            c.said_at = c
+                .evidence
+                .iter()
+                .filter_map(|e| times.get(e).copied())
+                .max()
+                .unwrap_or(0);
+        }
+        Ok(out)
+    }
+
+    /// Records a decisions model's decision on proposal `id` at `digest`, and publishes it at once when it approves.
+    /// Only where the org has `auto_review` on, on a current proposal nobody has decided. An owner may still approve
+    /// what the model rejected; what it approved is published, and an owner corrects it in memory like any other
+    /// fact. Called by the server's review loop alone: no request reaches it. Returns the proposal's status after.
+    pub async fn auto_review(
+        &self,
+        scope: &Scope,
+        id: &str,
+        digest: &str,
+        approve: bool,
+        model: &str,
+        confidence: f64,
+    ) -> Result<&'static str> {
+        let org = scope
+            .org_name()
+            .ok_or_else(|| anyhow::anyhow!("only an org's reviews are decided by a model"))?;
+        anyhow::ensure!(
+            self.directory().await?.dir.auto_review(org),
+            "{org} has its reviews decided by its owners, not a model"
+        );
+        let ledger = self.governance_ledger(scope).await?;
+        let state = self.governance_state(scope, &ledger).await?;
+        let p = state
+            .proposals
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("no such proposal"))?;
+        anyhow::ensure!(p.digest == digest, "proposal digest changed");
+        let main = ledger.visible(MAIN);
+        anyhow::ensure!(
+            !p.heads.iter().all(|h| main.contains(h)),
+            "proposal is published"
+        );
+        anyhow::ensure!(
+            state.current(&ledger, p)?,
+            "proposal is stale; propose the current revision"
+        );
+        anyhow::ensure!(
+            !state.auto.contains_key(id)
+                && !state.rejected.contains(id)
+                && state.approvals.get(id).is_none_or(|a| a.is_empty()),
+            "proposal is already decided"
+        );
+        let reviewer = Principal::new(AUTO_REVIEWER, &[]);
+        self.governance_event(
+            scope,
+            &reviewer,
+            Event::AutoDecision {
+                proposal: id.into(),
+                digest: digest.into(),
+                approve,
+                model: model.into(),
+                confidence,
+            },
+            sorted(ledger.heads(MAIN)),
+        )
+        .await?;
+        if !approve {
+            return Ok("rejected");
+        }
+        let branch = p.branch.clone();
+        self.merge(scope, &branch, AUTO_REVIEWER).await?;
+        Ok("published")
+    }
+
     /// Called inside both ledger CAS loops, after rows are staged but before they become visible.
     pub(crate) async fn authorize_publication(
         &self,
@@ -1749,7 +2277,10 @@ impl Store {
         // A proposal that can't be made now (a conflict with main, say) leaves the branch for an admin in Branches;
         // the read still lands, so the extractor moves on.
         let proposer = Principal::new(EXTRACT_PROPOSER, &[]);
-        if let Err(e) = self.propose_as(scope, &branch, &proposer, false).await {
+        if let Err(e) = self
+            .propose_as(scope, &branch, &proposer, false, None)
+            .await
+        {
             eprintln!("held {branch} in {scope} for its owners, without a proposal: {e:#}");
         }
         let id = match self
@@ -1781,7 +2312,10 @@ impl Store {
                     adds,
                 )
                 .await?;
-                if let Err(e) = self.propose_as(scope, &branch, &proposer, false).await {
+                if let Err(e) = self
+                    .propose_as(scope, &branch, &proposer, false, None)
+                    .await
+                {
                     eprintln!("held {branch} in {scope} for its owners, without a proposal: {e:#}");
                 }
                 self.commit_full(scope, MAIN, actor, &[], &[], extractions, &[], adds)

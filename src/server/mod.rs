@@ -1181,6 +1181,54 @@ pub async fn serve_with(
             }
         });
     }
+    // Owner reviews a decisions model decides (`crate::auto_review`), in orgs whose admins turned it on
+    // (`auto_review`). Without a decisions model nothing is decided: proposals wait for their owners.
+    match crate::decide::Decider::from_env() {
+        Ok(Some(d)) => {
+            let st = state.clone();
+            let every = crate::auto_review::every();
+            eprintln!(
+                "deciding owner reviews with {} every {}s where it's turned on",
+                d.model(),
+                every.as_secs()
+            );
+            let lst = state.clone();
+            lst.background(async move {
+                let mut walk = ScopeWalk::default();
+                let mut asked: HashMap<Scope, std::collections::HashSet<(String, String)>> =
+                    HashMap::new();
+                loop {
+                    tokio::time::sleep(every).await;
+                    if !st.writer.holds() {
+                        continue;
+                    }
+                    let store = st.writing_store();
+                    let Ok(dir) = crate::people::directory::Directory::load(&store).await else {
+                        continue;
+                    };
+                    let scopes = walk.next(&st, &store).await;
+                    for scope in scopes
+                        .into_iter()
+                        .filter(|s| s.org_name().is_some_and(|o| dir.auto_review(o)))
+                    {
+                        if !st.writer.holds() {
+                            break;
+                        }
+                        let asked = asked.entry(scope.clone()).or_default();
+                        match crate::auto_review::round(&store, &scope, &d, asked).await {
+                            Ok(r) if r.approved + r.rejected + r.unanswered + r.renewed > 0 => {
+                                eprintln!("auto review {scope}: {r:?}")
+                            }
+                            Ok(_) => {}
+                            Err(e) => eprintln!("auto review {scope}: failed: {e:#}"),
+                        }
+                    }
+                }
+            });
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("owner reviews aren't decided by a model: {e:#}"),
+    }
     // Table maintenance (`Store::maintain_over`): every commit adds an Iceberg snapshot to its table's
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `MEMSTORE_MAINTAIN_SECS`
