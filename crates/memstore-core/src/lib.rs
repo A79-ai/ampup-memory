@@ -20,6 +20,7 @@ pub mod auth;
 pub mod cell;
 pub mod episode_types;
 pub mod freshness;
+pub mod governance;
 pub mod log_org;
 pub mod metrics;
 pub mod offboard;
@@ -2254,6 +2255,7 @@ impl Store {
             (AGG_REQUESTS, agg_requests_schema()?),
             (QA_LOG, qa_log_schema()?),
             (FEEDBACK, feedback_schema()?),
+            (governance::TABLE, governance::table_schema()?),
         ];
         // Each boxed: a dozen table checks held inline overflowed a debug build's stack.
         futures::future::try_join_all(tables.iter().map(|(name, schema)| {
@@ -2274,6 +2276,7 @@ impl Store {
             absent.remove(&format!("{ns}.{AGG_REQUESTS}"));
             absent.remove(&format!("{ns}.{QA_LOG}"));
             absent.remove(&format!("{ns}.{FEEDBACK}"));
+            absent.remove(&format!("{ns}.{}", governance::TABLE));
         }
         let facts = facts_schema()?;
         with_retries(|| Box::pin(self.ensure_table(&ns, FACTS, facts.clone()))).await
@@ -3272,7 +3275,7 @@ impl Store {
             )
         }))
         .await?;
-        let entries: Vec<(&str, String, &str, &str)> = batch
+        let entries: Vec<(&str, String, &str, &str, &Scope)> = batch
             .iter()
             .zip(ids)
             .map(|(p, id)| {
@@ -3281,6 +3284,7 @@ impl Store {
                     p.scope.namespace(),
                     p.branch.as_str(),
                     p.actor.as_str(),
+                    &p.scope,
                 )
             })
             .collect();
@@ -3290,7 +3294,10 @@ impl Store {
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
     /// (scope, branch)'s rows form a chain: the first names the current heads, each next one
     /// the previous row.
-    async fn append_ledger_rows(&self, entries: &[(&str, String, &str, &str)]) -> Result<()> {
+    async fn append_ledger_rows(
+        &self,
+        entries: &[(&str, String, &str, &str, &Scope)],
+    ) -> Result<()> {
         let started = Instant::now();
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
@@ -3298,7 +3305,7 @@ impl Store {
             let mut chains: HashMap<(&str, &str), (String, i64)> = HashMap::new();
             let (mut ids, mut branches, mut actors, mut scopes, mut times, mut parents) =
                 (vec![], vec![], vec![], vec![], vec![], vec![]);
-            for (id, ns, branch, actor) in entries {
+            for (id, ns, branch, actor, scope) in entries {
                 let ledger = ledgers
                     .entry(ns.as_str())
                     .or_insert_with(|| Ledger::from_batches(&snap.rows, ns));
@@ -3315,6 +3322,16 @@ impl Store {
                     }
                 };
                 let recorded = latest.map_or(self.now(), |t| self.now().max(t + 1));
+                if *branch == MAIN {
+                    self.authorize_publication(scope, id, &ps, ledger).await?;
+                }
+                // Later rows in this atomic batch are checked against its earlier rows too.
+                ledger.rows.push(LedgerRow {
+                    commit_id: id.to_string(),
+                    branch: branch.to_string(),
+                    parents: ps.clone(),
+                    recorded_at: recorded,
+                });
                 chains.insert((ns.as_str(), *branch), (id.to_string(), recorded));
                 ids.push(id.to_string());
                 branches.push(branch.to_string());
@@ -3960,6 +3977,10 @@ impl Store {
             let snap = self.ledger_now().await?;
             let ledger = Ledger::from_batches(&snap.rows, &ns);
             let parents = parents_of(&ledger)?;
+            if branch == MAIN {
+                self.authorize_publication(scope, commit_id, &parents, &ledger)
+                    .await?;
+            }
             let latest_parent = parents
                 .iter()
                 .filter_map(|p| ledger.rows.iter().find(|r| &r.commit_id == p))
@@ -4159,6 +4180,7 @@ impl Store {
             AGG_REQUESTS,
             QA_LOG,
             FEEDBACK,
+            governance::TABLE,
         ]
         .map(|name| (ns.as_str(), name));
         out.extend(self.maintain_tables(&tables, keep, over).await?);
@@ -6232,6 +6254,7 @@ impl Store {
     ) -> Result<usize> {
         anyhow::ensure!(from != into, "merge two different subjects");
         self.ensure_scope(scope).await?;
+        self.check_owned_subject_merge(scope, from, into).await?;
         let vis = self.visibility(scope, MAIN).await?;
         let of = |id: &str| {
             search::Filter::Or(vec![

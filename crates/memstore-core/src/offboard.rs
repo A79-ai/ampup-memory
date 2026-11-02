@@ -64,7 +64,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 14] = [
+pub const SCOPE_TABLES: [&str; 15] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -78,6 +78,7 @@ pub const SCOPE_TABLES: [&str; 14] = [
     RETRACTIONS,
     crate::workspace::SNAPSHOTS,
     crate::pins::PINS,
+    crate::governance::TABLE,
     EPISODES,
 ];
 /// The system ledger's table name, in `memory_system`.
@@ -1887,6 +1888,10 @@ impl Store {
                     .collect())
             })
             .await?;
+        // Ownership they held, the reviews they decided, and the proposals they made are theirs: an owned
+        // entity is unowned afterwards (the admin assigns another), and a proposal of theirs goes with the
+        // decisions on it.
+        self.forget_governance(ns, user).await?;
         let prefix = format!("{}:{}:", crate::REMEMBER_SOURCE, user_id(user));
         // Their own learned advice is theirs too: its source names them (`advice:mine:<id>`).
         // The id as the ACL names them (`norm_id`), compared exactly: ids that differ in case are two people.
@@ -1928,6 +1933,62 @@ impl Store {
         out.answers += asked;
         out.feedback += voted;
         Ok(out)
+    }
+
+    /// Every governance row's body in `ns`, or none when the scope predates the table.
+    async fn governance_bodies(&self, ns: &str) -> Result<Vec<String>> {
+        let name = crate::governance::TABLE;
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+        if !self.catalog().table_exists(&ident).await? {
+            return Ok(vec![]);
+        }
+        let files = read_files(&self.table(ns, name).await?, HashMap::new()).await?;
+        Ok(files
+            .values()
+            .flat_map(|v| v.iter())
+            .flat_map(|b| strings(b, "body"))
+            .collect())
+    }
+
+    /// The ids of the review proposals of `ns` citing any of the episodes `gone`.
+    async fn proposals_citing(&self, ns: &str, gone: &HashSet<String>) -> Result<HashSet<String>> {
+        Ok(self
+            .governance_bodies(ns)
+            .await?
+            .iter()
+            .filter_map(|b| crate::governance::names(b))
+            .filter(|n| n.is_proposal && n.evidence.iter().any(|e| gone.contains(e)))
+            .filter_map(|n| n.proposal)
+            .collect())
+    }
+
+    /// Leave out of `ns`'s governance rows what names `user`: the ownership they hold, their decisions, and
+    /// the proposals they made with every decision on those.
+    async fn forget_governance(&self, ns: &str, user: &str) -> Result<()> {
+        let them = |u: &str| user_id(u) == user_id(user);
+        let bodies = self.governance_bodies(ns).await?;
+        if bodies.is_empty() {
+            return Ok(());
+        }
+        let theirs: HashSet<String> = bodies
+            .iter()
+            .filter_map(|b| crate::governance::names(b))
+            .filter(|n| n.is_proposal && n.user.as_deref().is_some_and(them))
+            .filter_map(|n| n.proposal)
+            .collect();
+        self.rewrite_table(ns, crate::governance::TABLE, &mut |b| {
+            Ok(strings(b, "body")
+                .iter()
+                .map(|body| {
+                    Some(!crate::governance::names(body).is_some_and(|n| {
+                        n.user.as_deref().is_some_and(them)
+                            || n.proposal.is_some_and(|p| theirs.contains(&p))
+                    }))
+                })
+                .collect())
+        })
+        .await?;
+        Ok(())
     }
 
     /// Delete for good the episodes retracted in one namespace (deleted at their source, `POST /retract`)
@@ -2171,6 +2232,14 @@ impl Store {
                     .collect(),
             );
         }
+        // The proposals citing what goes: read before the table is rewritten, so a decision's row goes with
+        // its proposal's whatever file either is in.
+        if erasing
+            && name == crate::governance::TABLE
+            && let Some(e) = erasure.as_mut()
+        {
+            e.gone_proposals = self.proposals_citing(ns, &e.gone).await?;
+        }
         let mut older_runs = match (compact, scope) {
             (true, Some(s)) if name == AGGREGATES => Some(self.aggregates_keep(s).await?),
             _ => None,
@@ -2233,14 +2302,23 @@ impl Store {
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
 
 /// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
-pub const ERASED_TABLES: [&str; 7] = [
-    FACTS, QUOTES, CLOSURES, AGGREGATES, QA_LOG, FEEDBACK, EPISODES,
+pub const ERASED_TABLES: [&str; 8] = [
+    FACTS,
+    QUOTES,
+    CLOSURES,
+    AGGREGATES,
+    QA_LOG,
+    FEEDBACK,
+    crate::governance::TABLE,
+    EPISODES,
 ];
 
 /// What a deletion takes out of one namespace: the episodes `gone` names and everything drawn from them. The facts
 /// citing any of them, those facts' backfilled quotes, the closures they are evidence for, the summaries drawing on
 /// any of them, the logged answers and the feedback citing any of them (or an episode no longer stored at all), the
-/// episodes' bodies and the namespace's search indexes, and the episode rows themselves (all of a gone episode's,
+/// review proposals citing any of them as evidence (their rows quote the proposed values) with the decisions on
+/// them, the episodes' bodies and the namespace's search indexes, and the episode rows themselves (all of a gone
+/// episode's,
 /// or those `rows` marks by id and source). A forget, a purge on request and the nightly window's scheduled purge
 /// each build one; each table's rewrite then leaves its rows out ([`Store::rewrite_in`]), in [`ERASED_TABLES`]'s
 /// order. The retraction and extraction rows stay (they hold only ids).
@@ -2251,6 +2329,9 @@ pub struct Erasure<'a> {
     dropped_facts: HashSet<String>,
     /// The episode ids stored when the answer log is rewritten.
     stored: Option<HashSet<String>>,
+    /// The review proposals citing a gone episode, read when the governance table is rewritten: they go, with
+    /// the decisions on them.
+    gone_proposals: HashSet<String>,
     /// What went, as the audit and `org purge` report it (`episodes` as the caller counts them).
     pub counts: Forgotten,
 }
@@ -2263,6 +2344,7 @@ impl<'a> Erasure<'a> {
             rows: None,
             dropped_facts: HashSet::new(),
             stored: None,
+            gone_proposals: HashSet::new(),
             counts: Forgotten::default(),
         }
     }
@@ -2340,6 +2422,21 @@ impl<'a> Erasure<'a> {
                     Ok(strings(b, "episodes")
                         .iter()
                         .map(|eps| Some(!cites(eps, stored)))
+                        .collect())
+                }))
+            }
+            // A proposal citing a gone episode goes (its rows quote what was proposed from it), and so does
+            // every decision on it.
+            crate::governance::TABLE => {
+                let gone_proposals = &self.gone_proposals;
+                Some(Box::new(move |b| {
+                    Ok(strings(b, "body")
+                        .iter()
+                        .map(|body| {
+                            Some(!crate::governance::names(body).is_some_and(|n| {
+                                n.proposal.is_some_and(|p| gone_proposals.contains(&p))
+                            }))
+                        })
                         .collect())
                 }))
             }

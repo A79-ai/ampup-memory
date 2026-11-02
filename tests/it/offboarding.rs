@@ -998,6 +998,52 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     assert!(!main.contains("xqcarolbranch"), "{main}");
+    // Owner review ahead of the forget. Alice makes Carol the owner of `deal:xqgov`; Bob drafts a change to it
+    // on a branch whose evidence is a note Carol wrote, and proposes it; Carol rejects it with a note. The
+    // proposal's row quotes the proposed value, the decision's row her note: the forget takes her ownership, her
+    // decision and the proposal (its evidence is hers) out of every file, and the entity publishes freely again.
+    let gov_note = remember(s, "?org=acme", &carol, "xqgovsource owner note").await;
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "set_entity_owner", "org": "acme", "entity": "deal:xqgov", "owner": "carol@acme.com"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    store
+        .create_branch(&acme, "govreview", "agent")
+        .await
+        .unwrap();
+    let mut gov_fact = Fact::new("deal:xqgov", "owner", "xqgovvalue");
+    gov_fact.source_episodes = vec![gov_note.clone()];
+    store
+        .commit_on(&acme, "govreview", "agent", &[], &[gov_fact])
+        .await
+        .unwrap();
+    let (status, body) = admin_as(
+        s,
+        &bob,
+        json!({"op": "propose_branch", "org": "acme", "branch": "govreview"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let proposed: Value = serde_json::from_str(&body).unwrap();
+    let gov_proposal = proposed["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = admin_as(
+        s,
+        &carol,
+        json!({"op": "review_proposal", "org": "acme", "proposal": gov_proposal, "decision": "reject",
+               "digest": proposed["result"]["proposal"]["digest"], "note": "xqgovnote: not our policy"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""status":"rejected""#), "{body}");
+    for t in ["xqgovsource", "xqgovvalue", "xqgovnote"] {
+        assert!(!in_files(t).is_empty(), "{t} is stored before the forget");
+    }
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -1007,8 +1053,28 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert_eq!(status, 200, "{body}");
     let done: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 3, "{body}");
-    assert_eq!(done["forgotten"]["acme"]["facts"], 2, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 4, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["facts"], 3, "{body}");
+    // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
+    // inbox doesn't list the proposal, and a change to the entity publishes without review.
+    for t in ["xqgovsource", "xqgovvalue", "xqgovnote"] {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} still stored");
+    }
+    let (status, body) = admin_as(s, &alice, json!({"op": "entity_owners", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("deal:xqgov"), "{body}");
+    let (status, body) = admin_as(s, &bob, json!({"op": "list_proposals", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains(&gov_proposal) && !body.contains("xqgov"),
+        "{body}"
+    );
+    let free = Episode::new("note:owner", b"xqgovfree owner note", &["group:acme.all"]);
+    let free_fact = Fact::new("deal:xqgov", "owner", "xqgovfree").from_episodes(&[&free]);
+    store
+        .commit(&acme, "test", &[free], &[free_fact])
+        .await
+        .unwrap();
     // Her activity is gone from what her admins read, her conversation too.
     let (status, body) = admin_as(s, &alice, conversation.clone()).await;
     assert_eq!(status, 403, "{body}");

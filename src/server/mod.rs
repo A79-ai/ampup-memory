@@ -30,6 +30,7 @@ mod cards;
 pub mod cell;
 pub mod compaction;
 mod episode_page;
+mod governance;
 mod join;
 mod lobby;
 pub mod maintenance;
@@ -6668,6 +6669,23 @@ async fn directory_change(
         return Err(Refused(msg).into());
     }
     let store = state.store.read().unwrap().clone();
+    if matches!(
+        req["op"].as_str(),
+        Some(
+            "set_entity_owner"
+                | "remove_entity_owner"
+                | "entity_owners"
+                | "list_proposals"
+                | "propose_branch"
+                | "get_proposal"
+                | "review_proposal"
+                | "entity_graph"
+        )
+    ) {
+        return governance::handle(&store, who, via, &req)
+            .await
+            .map_err(|e| Refused(format!("{e:#}")).into());
+    }
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
         let org = req["org"].as_str().unwrap_or_default();

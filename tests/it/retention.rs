@@ -344,6 +344,35 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     })
     .await;
 
+    // An owner review built on the old message, before any policy: Alice makes Bob the owner of `deal:xqgov`,
+    // and Carol proposes a change to it whose evidence is the old message. The proposal's row quotes the proposed
+    // value; the purge below, which removes the message, takes the proposal with it.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "set_entity_owner", "org": "acme", "entity": "deal:xqgov", "owner": "bob@acme.com"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    store
+        .create_branch(&acme, "govreview", "agent")
+        .await
+        .unwrap();
+    let mut gov_fact = Fact::new("deal:xqgov", "owner", "xqgovvalue");
+    gov_fact.source_episodes = vec![old.clone()];
+    store
+        .commit_on(&acme, "govreview", "agent", &[], &[gov_fact])
+        .await
+        .unwrap();
+    let (status, body) = admin_as(
+        s,
+        &carol,
+        json!({"op": "propose_branch", "org": "acme", "branch": "govreview"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!in_files("xqgovvalue").is_empty(), "the proposal is stored");
+
     // Bob pins acme's memory as it is now, as a long-running agent does (`POST /pin`): every message in it.
     let (status, body) = post(
         &format!("{s}/pin?org=acme"),
@@ -542,10 +571,15 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     assert!(ok, "{out}{err}");
     let done: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(done["purged"]["episodes"], 2, "{out}");
-    assert_eq!(done["purged"]["facts"], 2, "{out}");
-    for t in ["xqoldslack", "xqcuspslack"] {
+    assert_eq!(done["purged"]["facts"], 3, "{out}");
+    // The proposal built on the old message went with it: its quoted value is in no file, and the inbox
+    // doesn't list it.
+    for t in ["xqoldslack", "xqcuspslack", "xqgovvalue"] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
     }
+    let (status, body) = admin_as(s, &bob, json!({"op": "list_proposals", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("xqgov"), "{body}");
     for t in ["xqyoungslack", "xqlegalslack", "xqoldnote", "xqteamslack"] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }
