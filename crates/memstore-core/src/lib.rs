@@ -1090,6 +1090,16 @@ impl Vis {
         }
     }
 
+    /// Whether a merge set this version aside, whoever reads: a closure from a merge record ends it (the record is
+    /// readable by everyone who reads the version's sources). It never held on main, for anyone.
+    pub fn closed_by_merge(&self, fact_id: &str) -> bool {
+        self.closures
+            .get(fact_id)
+            .into_iter()
+            .flatten()
+            .any(|(_, episode)| self.merges.contains(episode))
+    }
+
     /// Whether, by `t`, a merge set this version aside for the other side's value of its key: a closure the
     /// reader can see comes from a merge record (any of them, so a later ordinary end doesn't undo it). Such a
     /// version never held on main once merged, so it supersedes nothing there (an ordinary end still leaves the
