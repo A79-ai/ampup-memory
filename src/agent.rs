@@ -207,6 +207,20 @@ pub struct Policy {
     #[serde(default)]
     pub windows: Vec<Window>,
     pub actions_enabled: bool,
+    /// Whether the customer allows break-glass support sessions at all. A control plane from before the
+    /// setting sends none: on request, as before.
+    #[serde(default)]
+    pub support: SupportMode,
+}
+
+/// The customer's support policy: `off`, no session runs anything here whatever the control plane sends;
+/// `on-request` (the default), a session an engineer asked for and one of the customer's own admins approved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SupportMode {
+    Off,
+    #[default]
+    OnRequest,
 }
 
 /// From `start` (UTC, `HH:MM`) on each of `days` (0 is Sunday), for `hours`.
@@ -972,6 +986,9 @@ pub struct Agent {
     http: reqwest::Client,
     /// From the last desired state that verified; no action runs before one says so.
     actions_enabled: bool,
+    /// From the same; none until one has verified in this process, and only a verified `OnRequest`
+    /// lets a support command run (fail closed).
+    support_mode: Option<SupportMode>,
     rounds: u64,
     /// The control plane's key changed under us: nothing more is acted on.
     halted: bool,
@@ -1110,6 +1127,7 @@ impl Agent {
             state,
             http,
             actions_enabled: false,
+            support_mode: None,
             rounds: 0,
             halted: false,
         })
@@ -1210,6 +1228,16 @@ impl Agent {
     async fn desired(&mut self, cred: &Credential) -> Result<()> {
         let d: Desired = self.fetch(cred, Kind::Desired).await?;
         self.actions_enabled = d.policy.actions_enabled;
+        if self.support_mode != Some(d.policy.support) {
+            eprintln!(
+                "agent: support policy is now {}",
+                match d.policy.support {
+                    SupportMode::Off => "off: support sessions run nothing here",
+                    SupportMode::OnRequest => "on request: a session your admins approve",
+                }
+            );
+        }
+        self.support_mode = Some(d.policy.support);
         if d.generation == 0 {
             return Ok(());
         }

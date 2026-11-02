@@ -44,8 +44,19 @@ its outcome:
 memstore audit --operator --kind support
 ```
 
-To end one, end it in the console, or stop the agent. To refuse
-support altogether, scale the agent to zero on GKE; a policy switch (`--support off`) is planned.
+A session exists only because one of your admins approved it: an engineer asks, the control plane refuses our
+own approval, and nothing runs until your admin says yes. To end one, end it in the console. To refuse support
+altogether:
+
+No session can then be asked for, and the agent answers anything it is sent with `refused` (`support_off`),
+audited in your engine. Back on with `on-request`.
+
+Instead of a session, you can make a **support bundle** yourself and attach it to a ticket: `memstore
+support-bundle` writes a directory on your machine with what a session's diagnostics would read (health,
+telemetry through the contract's types, metric families with labels dropped, index counts, config names) and a
+redacted summary of the engine's logs (counts by severity, the error and warning lines with emails, keys and URL
+queries blanked). Its `manifest.json` lists every file and how many spans were redacted. Nothing is sent: you
+read it, then send it if you choose ([operations.md](operations.md)).
 
 ## Revoking the vendor
 

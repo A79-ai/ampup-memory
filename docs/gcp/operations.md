@@ -13,6 +13,7 @@ plane signed, and only an image signed with the vendor's key you were given.
 | windows | `DAYS@HH:MM+HOURS`, several allowed | when an automatic upgrade may start (UTC, for example `sat,sun@02:00+4`); none means any time |
 | pinned | `on`, `off` | freeze the version; the console still shows what's available |
 | actions | `on`, `off` | whether the vendor may ask the agent to run its allowlisted actions (restart, reindex, drain) |
+| support | `on-request`, `off` | `on-request`: an engineer asks for a read-only session and one of your admins approves; `off`: none can be asked for, and the agent refuses anything sent |
 
 ## Upgrading
 
@@ -49,5 +50,18 @@ write `memstore-*` secrets (to roll a key it manages for you) and can't read any
 
 ## Support
 
-Read-only, time-boxed, written to your audit. What a support session may run, how to see one and how to end it:
-[vendor-access.md](vendor-access.md).
+Read-only, time-boxed, approved by your own admins, written to your audit. What a support session may run, how
+to see one, end one or turn them off: [vendor-access.md](vendor-access.md).
+
+For a ticket, make a bundle yourself and read it before you send it:
+
+```sh
+memstore support-bundle --engine <engine URL> --admin-key-file ops.key \
+  --project <project> --region <region> --service <name>-engine --since-minutes 120
+# or, on GKE: kubectl -n memstore logs deploy/memstore --since=2h > engine.log; … --logs-file engine.log
+```
+
+It writes `memstore-bundle-<time>/` here: `health.json`, `telemetry.json`, `metrics.json`, `index_status.json`,
+`config.json` (what a support session's diagnostics read, through the same views), `logs_summary.json` (counts by
+severity and by ten minutes), `logs_errors.txt` (the error and warning lines, at most 500, each redacted) and
+`manifest.json`. Without the admin key it holds health and logs only. Nothing is uploaded.

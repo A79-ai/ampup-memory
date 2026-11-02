@@ -28,7 +28,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{Agent, Kind, Outcome};
+use super::{Agent, Kind, Outcome, SupportMode};
 use crate::deployment::Credential;
 use crate::telemetry::{Envelope, Payload};
 
@@ -366,6 +366,10 @@ impl Agent {
             is_session_id(&session.id),
             "a support session id that isn't one; nothing run"
         );
+        // The customer's policy, from the last desired state that verified: off, or none verified yet in
+        // this process, means no session runs anything here, whatever the control plane sends. Each
+        // command is still answered (refused) and audited, so both sides see that it was asked and not run.
+        let off = self.support_mode != Some(SupportMode::OnRequest);
         if self.state.support.session.as_ref().map(|o| o.id.as_str()) != Some(&session.id) {
             if let Some(old) = self.state.support.session.take()
                 && !old.expired
@@ -373,14 +377,21 @@ impl Agent {
                 self.session_ended(&old, "closed").await;
             }
             eprintln!(
-                "agent: support session {} open: requested by {}, approved by {}, until {}",
+                "agent: support session {} {}: requested by {}, approved by {}, until {}",
                 session.id,
+                if off {
+                    "refused by policy (support is off)"
+                } else {
+                    "open"
+                },
                 crate::audit::escape(&session.requested_by),
                 crate::audit::escape(&session.approved_by),
                 session.expires_at.to_rfc3339()
             );
             self.audit_engine(json!({"kind": "support_session", "session": session.id,
-                                     "outcome": "open", "by": session.requested_by}))
+                                     "outcome": if off { "refused" } else { "open" },
+                                     "code": if off { Some("support_off") } else { None },
+                                     "by": session.requested_by}))
                 .await;
             self.state.support.session = Some(OpenSession {
                 id: session.id.clone(),
@@ -423,8 +434,11 @@ impl Agent {
                 .saturating_sub(SUPPORT_DONE_MAX);
             self.state.support.commands.drain(..over);
             self.state.save(&self.cfg.state)?;
-            // Checked as each command starts: nothing runs once the session is over.
-            let result = if Utc::now() >= session.expires_at {
+            // Checked as each command starts: nothing runs once the session is over, or while the policy
+            // says off.
+            let result = if off {
+                SupportResult::of(Outcome::Refused, "support_off")
+            } else if Utc::now() >= session.expires_at {
                 SupportResult::of(Outcome::Refused, "expired")
             } else {
                 self.diagnose(&c.diagnostic).await

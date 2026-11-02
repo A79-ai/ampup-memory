@@ -24,6 +24,7 @@ The failures seen in real installs, each with what you see, why, and what to do.
 ## Getting help
 
 Run the preflight with `--json` and attach the file to the ticket; it has no memory, names or secrets in it,
-only what each check found. For a running install, the vendor may ask to open a support session: what it can and
-can't read is in [vendor-access.md](vendor-access.md), and you see every command in `memstore audit --operator
---kind support`.
+only what each check found. For a running install, make a bundle (`memstore support-bundle`, see
+[operations.md](operations.md)), read it, and attach it. Or the vendor may ask to open a support session, which
+one of your admins approves: what it can and can't read is in [vendor-access.md](vendor-access.md), and you see
+every command in `memstore audit --operator --kind support`.

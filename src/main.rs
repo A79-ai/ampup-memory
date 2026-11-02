@@ -236,6 +236,35 @@ enum Cmd {
     /// with its fix. Exit 0 all pass, 1 warnings, 2 failures, 3 couldn't run
     #[command(subcommand)]
     Preflight(PreflightCmd),
+    /// A support bundle for a ticket, made here and written to a directory, never sent: the engine's health,
+    /// telemetry, metrics, index status and config as the agent's diagnostics read them (counts and closed
+    /// sets, no memory), and a redacted summary of its logs (counts by severity, the error and warning lines
+    /// with addresses, keys and emails blanked)
+    SupportBundle {
+        /// The engine (MEMSTORE_URL otherwise)
+        #[arg(long, env = "MEMSTORE_URL")]
+        engine: String,
+        /// The operator's admin key, in a file (the agent's MEMSTORE_AGENT_ADMIN_KEY_FILE)
+        #[arg(long, value_name = "FILE")]
+        admin_key_file: Option<PathBuf>,
+        /// Where to write it (default ./memstore-bundle-<time>)
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Read the engine's Cloud Run logs with gcloud: the project, with --region and --service
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "us-central1", requires = "project")]
+        region: String,
+        /// The Cloud Run service (default <name>-engine)
+        #[arg(long, default_value = "memstore-engine", requires = "project")]
+        service: String,
+        /// Or the engine's log lines from a file (`kubectl logs … > engine.log`)
+        #[arg(long, value_name = "FILE", conflicts_with = "project")]
+        logs_file: Option<PathBuf>,
+        /// How far back to read logs (minutes)
+        #[arg(long, default_value_t = 60)]
+        since_minutes: u32,
+    },
     /// Read the episodes the scope schema's `extract` section names that it hasn't read yet, and commit the
     /// facts found; with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend
     /// (default OpenRouter, Claude Haiku 5.5)
@@ -1832,6 +1861,36 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::Mcp => return memstore::hook::bridge().await,
         Cmd::Doctor => return memstore::hook::doctor().await,
+        Cmd::SupportBundle {
+            engine,
+            admin_key_file,
+            out,
+            project,
+            region,
+            service,
+            logs_file,
+            since_minutes,
+        } => {
+            let logs = match (project, logs_file) {
+                (Some(p), _) => memstore::support_bundle::Logs::CloudRun {
+                    project: p.clone(),
+                    region: region.clone(),
+                    service: service.clone(),
+                },
+                (None, Some(f)) => memstore::support_bundle::Logs::File(f.clone()),
+                (None, None) => memstore::support_bundle::Logs::None,
+            };
+            let dir = memstore::support_bundle::make(
+                engine,
+                admin_key_file.as_deref(),
+                out.as_deref(),
+                logs,
+                *since_minutes,
+            )
+            .await?;
+            println!("{}", dir.display());
+            return Ok(());
+        }
         Cmd::Preflight(PreflightCmd::Gcp {
             project,
             region,
@@ -2457,6 +2516,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Mcp
         | Cmd::Doctor
         | Cmd::Preflight(_)
+        | Cmd::SupportBundle { .. }
         | Cmd::Hooks { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }

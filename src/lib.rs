@@ -68,5 +68,6 @@ pub mod report;
 pub mod runs;
 pub mod server;
 pub mod sessions;
+pub mod support_bundle;
 pub mod telemetry;
 pub mod train_data;
