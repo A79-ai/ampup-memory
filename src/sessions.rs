@@ -63,12 +63,12 @@ fn relay(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Most sessions one person may start in a scope in a day: `MEMSTORE_SESSIONS_PER_DAY`, default 200.
+/// Most sessions one person may start in a scope in a day: `MEMSTORE_SESSIONS_PER_DAY`, default 1000.
 fn max_per_day() -> usize {
     std::env::var("MEMSTORE_SESSIONS_PER_DAY")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(200)
+        .unwrap_or(1000)
 }
 
 /// The share of new sessions in the holdout arm: `MEMSTORE_ADVICE_HOLDOUT`, 0 to 1, default 0.
