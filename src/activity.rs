@@ -113,7 +113,7 @@ pub(crate) fn entry(l: &Logged) -> Value {
     }
     if let Some(s) = &l.session {
         v["session"] = json!({"harness": s.harness, "arm": s.arm, "served": s.served,
-                              "withheld": s.withheld, "ended_at": s.ended_at, "ended_by": s.ended_by,
+                              "served_versions": s.served_versions, "withheld": s.withheld, "ended_at": s.ended_at, "ended_by": s.ended_by,
                               "fires": s.fires, "verdicts": s.verdicts.as_deref()
                                   .and_then(|v| serde_json::from_str::<Value>(v).ok())});
     }
