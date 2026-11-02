@@ -2154,6 +2154,55 @@ struct FactRow {
     vec: Option<Vec<f32>>,
 }
 
+struct PreparedRow {
+    // Keep the allocation alive: a later row must never reuse this cache key's address.
+    _row: Arc<FactRow>,
+    matched: Option<usize>,
+    keyword_distance: Option<Option<f32>>,
+}
+
+/// One ranking pass's preparation, shared across its lists. Fact IDs alone are not row identities:
+/// different physical rows with the same ID may carry different commits or contents.
+#[derive(Default)]
+struct PreparedCandidates(HashMap<usize, PreparedRow>);
+
+impl PreparedCandidates {
+    fn for_list(
+        &mut self,
+        row: &Arc<FactRow>,
+        query: &[f32],
+        keyword: bool,
+        distance: Option<f32>,
+        prepare: impl FnOnce(&Fact, &str) -> Option<usize>,
+    ) -> Option<(usize, Option<f32>)> {
+        let cached = self
+            .0
+            .entry(Arc::as_ptr(row) as usize)
+            .or_insert_with(|| PreparedRow {
+                _row: row.clone(),
+                matched: prepare(&row.fact, &row.commit),
+                keyword_distance: None,
+            });
+        let matched = cached.matched?;
+        let distance = if keyword {
+            *cached.keyword_distance.get_or_insert_with(|| {
+                row.vec.as_ref().map(|e| {
+                    e.iter()
+                        .zip(query.iter())
+                        .map(|(a, b)| (a - b) * (a - b))
+                        .sum()
+                })
+            })
+        } else {
+            distance
+        };
+        Some((matched, distance))
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests;
+
 /// Fact rows read from index parts (see [`rows`]): about 2.5 KB each with the embedding, so at most a few
 /// hundred MB.
 const FACT_ROWS_MAX: usize = 100_000;
@@ -2781,25 +2830,29 @@ async fn ranked(
     let keyword = keyword_queries(&ordered, rank.classic)?;
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
     let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
+    let prepare = |fact: &Fact, commit: &str| {
+        if !vis.allows(commit, fact, who, valid_at) || filter.is_some_and(|flt| !flt.matches(fact))
+        {
+            return None;
+        }
+        Some(
+            stems(&format!(
+                "{} {}",
+                fact_text(&fact.entity, &fact.predicate, &fact.value),
+                fact.quote.as_deref().unwrap_or_default()
+            ))
+            .intersection(&q_stems)
+            .count(),
+        )
+    };
     // A fact the principal may see, found by a keyword ranking (with its score there, and which one) or by
-    // vector (with its distance), or both.
-    let consider = |fact: Fact,
+    // vector (with its distance), or both. Preparation is shared across lists for the same physical row.
+    let consider = |fact: std::borrow::Cow<'_, Fact>,
                     commit: &str,
+                    matched: usize,
                     kw: Option<(usize, f32)>,
                     distance: Option<f32>,
                     from_tail: bool| {
-        if !vis.allows(commit, &fact, who, valid_at)
-            || filter.is_some_and(|flt| !flt.matches(&fact))
-        {
-            return;
-        }
-        let matched = stems(&format!(
-            "{} {}",
-            fact_text(&fact.entity, &fact.predicate, &fact.value),
-            fact.quote.as_deref().unwrap_or_default()
-        ))
-        .intersection(&q_stems)
-        .count();
         let kw = kw.filter(|_| matched > 0);
         if kw.is_none() && distance.is_none() {
             return;
@@ -2807,13 +2860,12 @@ async fn ranked(
         let mut hits = hits.lock().unwrap();
         // The engine's extraction by model; anyone else only as "posted": a reader learns where a fact
         // came from, not who (an email, a service key's name) wrote it.
-        let written_by = vis.actor(commit).map(|a| match a.starts_with("extract:") {
-            true => a.to_string(),
-            false => "posted".to_string(),
-        });
-        let h = hits.entry(fact.fact_id.clone()).or_insert(Hit {
-            written_by,
-            fact: vis.annotate(fact, who),
+        let h = hits.entry(fact.fact_id.clone()).or_insert_with(|| Hit {
+            written_by: vis.actor(commit).map(|a| match a.starts_with("extract:") {
+                true => a.to_string(),
+                false => "posted".to_string(),
+            }),
+            fact: vis.annotate(fact.into_owned(), who),
             terms_matched: matched,
             bm25: 0.0,
             distance: None,
@@ -2923,22 +2975,29 @@ async fn ranked(
     // every candidate has both signals: otherwise a fact that only keywords find (outside the nearest pool,
     // say behind hundreds of near-duplicates of one entity) is outvoted by any fact both lists happen to hold.
     let q = q_vec.values();
+    // Never share preparation across requests: visibility and matches depend on the principal and query.
+    let prepared: std::sync::Mutex<PreparedCandidates> = Default::default();
     // `signal`: which keyword ranking the rows are (see `keyword_queries`), none for the vector one; each row
     // with its score in that ranking, or its distance.
     let take = |rows: &[(Arc<FactRow>, Option<f32>)], signal: Option<usize>| {
+        let mut prepared = prepared.lock().unwrap();
         for (row, x) in rows {
             if !current.contains(&row.file) {
                 continue;
             }
-            let d = match signal {
-                None => *x,
-                Some(_) => row
-                    .vec
-                    .as_ref()
-                    .map(|e| e.iter().zip(q.iter()).map(|(a, b)| (a - b) * (a - b)).sum()),
+            let Some((matched, d)) = prepared.for_list(row, q, signal.is_some(), *x, prepare)
+            else {
+                continue;
             };
             let kw = signal.zip(*x);
-            consider(row.fact.clone(), &row.commit, kw, d, false);
+            consider(
+                std::borrow::Cow::Borrowed(&row.fact),
+                &row.commit,
+                matched,
+                kw,
+                d,
+                false,
+            );
         }
     };
     let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
@@ -3108,7 +3167,16 @@ async fn ranked(
                 .map(|(a, b)| (a - b) * (a - b))
                 .sum::<f32>()
         });
-        consider(fact, &commit, Some((0, 0.0)), d, true);
+        if let Some(matched) = prepare(&fact, &commit) {
+            consider(
+                std::borrow::Cow::Owned(fact),
+                &commit,
+                matched,
+                Some((0, 0.0)),
+                d,
+                true,
+            );
+        }
     }
     slow.mark("tail");
     settle(&mut newest, &mut looked_up).await?;
