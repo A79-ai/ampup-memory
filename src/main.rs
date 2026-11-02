@@ -463,6 +463,23 @@ enum PreflightCmd {
         /// The image registry host the nodes will pull from, for the egress check
         #[arg(long, value_name = "HOST")]
         image_registry: Option<String>,
+        /// Check the running install instead: the engine, its IAM, health, image signature, the data stores
+        /// and the enrollment
+        #[arg(long)]
+        installed: bool,
+        /// With --installed: the vendor's cosign public key (PEM), to verify the running image's signature
+        #[arg(long, value_name = "FILE", requires = "installed")]
+        cosign_key: Option<PathBuf>,
+        /// With --installed: the deployment credential (default ~/.memstore/deployment.json)
+        #[arg(long, value_name = "FILE", requires = "installed")]
+        credential: Option<PathBuf>,
+        /// With --installed: where the image signatures live when not beside the image (the agent's
+        /// MEMSTORE_AGENT_SIGNATURE_REPOSITORY)
+        #[arg(long, value_name = "REPOSITORY", requires = "cosign_key")]
+        signature_repository: Option<String>,
+        /// With --installed: verify this image (repository@sha256:…) instead of the one the engine runs
+        #[arg(long, value_name = "REPO@DIGEST", requires = "cosign_key")]
+        image: Option<String>,
         /// One JSON object on stdout instead of the report (commands aren't echoed)
         #[arg(long)]
         json: bool,
@@ -1825,6 +1842,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             vendor_customer_id,
             control_plane,
             image_registry,
+            installed,
+            cosign_key,
+            credential,
+            signature_repository,
+            image,
             json,
             explain,
         }) => {
@@ -1843,8 +1865,22 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 vendor_customer_id: vendor_customer_id.clone(),
                 control_plane: control_plane.clone(),
                 image_registry: image_registry.clone(),
+                signature_repository: signature_repository.clone(),
+                image: image.clone(),
             };
-            let report = match preflight::run(&t, &mut memstore::provision::Shell, *json).await {
+            let report = if *installed {
+                preflight::run_installed(
+                    &t,
+                    &mut memstore::provision::Shell,
+                    *json,
+                    cosign_key.as_deref(),
+                    credential.as_deref(),
+                )
+                .await
+            } else {
+                preflight::run(&t, &mut memstore::provision::Shell, *json).await
+            };
+            let report = match report {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("memstore preflight couldn't run: {e:#}");

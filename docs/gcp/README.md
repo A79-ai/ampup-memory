@@ -14,7 +14,7 @@ before it runs.
 |---|---|---|---|
 | 1 | `memstore preflight gcp --project …` | checks the project and names every blocker with its fix | nothing |
 | 2 | `terraform apply` in `deploy/iam/gcp/byoc` (or `byovpc`) | creates the vendor's management identity, the runtime identities, the bucket | yes, as you |
-| 5 | `memstore preflight gcp --installed` | the same checks against the running engine | nothing |
+| 5 | `memstore preflight gcp --installed --cosign-key …` | checks the running engine: Ready, private, healthy, its image signed by the vendor's key, the data stores private, the enrollment live | nothing |
 | 6 | policy, support, offboarding | see [operations](operations.md) | as you choose |
 
 ## What you need before step 1
@@ -49,6 +49,13 @@ prints what every check reads and when it fails ([preflight.md](preflight.md) is
 
 Exit codes: 0 all pass, 1 warnings only, 2 any failure, 3 the preflight itself couldn't run (no `gcloud`, nobody
 signed in, the project unreadable).
+
+## Step 5: verify
+
+```sh
+memstore preflight gcp --project <project> --installed --bucket <bucket> \
+  --cosign-key cosign.pub --signature-repository <from the vendor>
+```
 
 ## Steps 2 to 4
 

@@ -167,6 +167,8 @@ pub struct Registry {
     auth: RegistryAuth,
     /// The GCE metadata server's host (`GCE_METADATA_HOST`, else `metadata.google.internal`).
     metadata_host: String,
+    /// An access token to use in the metadata server's place (`memstore preflight --installed`, from gcloud).
+    token: Option<String>,
     client: reqwest::Client,
 }
 
@@ -201,6 +203,7 @@ impl Registry {
             metadata_host: metadata_host
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| "metadata.google.internal".into()),
+            token: None,
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(30))
@@ -210,6 +213,13 @@ impl Registry {
 
     pub fn auth(&self) -> RegistryAuth {
         self.auth
+    }
+
+    /// Reads the registry with this access token where [`RegistryAuth::GcpMetadata`] would ask the metadata
+    /// server: for a person's shell, with gcloud's token. `None` changes nothing.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     /// Whether the image `image_repository@digest` (`sha256:<hex>`) carries a signature by `key` among
@@ -279,6 +289,9 @@ impl Registry {
     }
 
     async fn metadata_token(&self) -> Result<String> {
+        if let Some(t) = &self.token {
+            return Ok(t.clone());
+        }
         let url = format!(
             "http://{}/computeMetadata/v1/instance/service-accounts/default/token",
             self.metadata_host

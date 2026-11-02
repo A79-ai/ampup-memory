@@ -16,6 +16,7 @@
 
 use std::fmt;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -57,6 +58,11 @@ pub struct Target {
     pub control_plane: Option<String>,
     /// The image repository's host (`us-docker.pkg.dev`).
     pub image_registry: Option<String>,
+    /// `--installed`: where the image signatures live when not beside the image (the agent's
+    /// `MEMSTORE_AGENT_SIGNATURE_REPOSITORY`).
+    pub signature_repository: Option<String>,
+    /// `--installed`: verify this image (`repository@sha256:…`) instead of the one the engine runs.
+    pub image: Option<String>,
 }
 
 impl Target {
@@ -1152,6 +1158,479 @@ pub async fn run(t: &Target, runner: &mut dyn Runner, quiet: bool) -> Result<Rep
     }
 
     Ok(report(t, account, findings))
+}
+
+/// `--installed`: the same report, against the running install (Cloud Run today; GKE rows are SKIP).
+pub async fn run_installed(
+    t: &Target,
+    runner: &mut dyn Runner,
+    quiet: bool,
+    cosign_key: Option<&Path>,
+    credential: Option<&Path>,
+) -> Result<Report> {
+    let mut r = ReadOnly {
+        inner: runner,
+        quiet,
+    };
+    let mut findings = vec![];
+    let account = match r.json(&gcloud(&[
+        "auth",
+        "list",
+        "--filter=status:ACTIVE",
+        "--format=json",
+    ]))? {
+        Ok(v) => v
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|a| a["account"].as_str())
+            .map(str::to_string),
+        Err(_) => None,
+    };
+    if account.is_none() {
+        findings.push(
+            Finding::new("auth", Outcome::Fail, "no account is signed in to gcloud")
+                .fix("gcloud auth login"),
+        );
+        return Ok(report(t, account, findings));
+    }
+    findings.push(Finding::new(
+        "auth",
+        Outcome::Pass,
+        format!("signed in as {}", account.as_deref().unwrap_or("")),
+    ));
+
+    // engine
+    let service = format!("{}-engine", t.name);
+    let sa = format!("{}-engine@{}.iam.gserviceaccount.com", t.name, t.project);
+    let mut url = None;
+    let mut digest = None;
+    if t.runtime == Runtime::Gke {
+        findings.push(Finding::new(
+            "engine",
+            Outcome::Skip,
+            "GKE: the installed checks read Cloud Run today",
+        ));
+    } else {
+        match r.json(&gcloud(&[
+            "run",
+            "services",
+            "describe",
+            &service,
+            "--project",
+            &t.project,
+            "--region",
+            &t.region,
+            "--format=json(metadata.annotations,spec.template.spec.serviceAccountName,spec.template.spec.containers,status.url,status.conditions,status.latestReadyRevisionName)",
+        ]))? {
+            Ok(v) => {
+                let ready = v["status"]["conditions"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|c| c["type"] == "Ready" && c["status"] == "True"));
+                let image = v["spec"]["template"]["spec"]["containers"][0]["image"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_string();
+                let runs_as = v["spec"]["template"]["spec"]["serviceAccountName"]
+                    .as_str()
+                    .unwrap_or("the default compute account");
+                let ingress = v["metadata"]["annotations"]["run.googleapis.com/ingress"]
+                    .as_str()
+                    .unwrap_or("all");
+                url = v["status"]["url"].as_str().map(str::to_string);
+                let found = format!("{service} in {} runs {image} as {runs_as}, ingress {ingress}", t.region);
+                if !ready {
+                    findings.push(
+                        Finding::new("engine", Outcome::Fail, format!("{found}: not Ready"))
+                            .fix(format!("gcloud run services logs read {service} --project {} --region {}", t.project, t.region)),
+                    );
+                } else if runs_as != sa || ingress != "internal" {
+                    findings.push(
+                        Finding::new("engine", Outcome::Warn, found)
+                            .required(format!("runs as {sa}, ingress internal"))
+                            .fix("apply deploy/gcp/terraform again, or memstore init --apply"),
+                    );
+                } else {
+                    findings.push(Finding::new("engine", Outcome::Pass, found));
+                }
+                if let Some(rev) = v["status"]["latestReadyRevisionName"].as_str()
+                    && let Ok(Ok(rv)) = r.json(&gcloud(&[
+                        "run",
+                        "revisions",
+                        "describe",
+                        rev,
+                        "--project",
+                        &t.project,
+                        "--region",
+                        &t.region,
+                        "--format=json(status.imageDigest)",
+                    ])) {
+                        digest = rv["status"]["imageDigest"].as_str().map(str::to_string);
+                    }
+            }
+            Err(e) => {
+                findings.push(
+                    Finding::new("engine", Outcome::Fail, format!("{service}: {e}"))
+                        .fix("memstore init --apply <session>, or terraform apply in deploy/gcp/terraform"),
+                );
+            }
+        }
+
+        // private
+        match r.json(&gcloud(&[
+            "run",
+            "services",
+            "get-iam-policy",
+            &service,
+            "--project",
+            &t.project,
+            "--region",
+            &t.region,
+            "--format=json",
+        ]))? {
+            Ok(v) => {
+                let invokers: Vec<String> = v["bindings"]
+                    .as_array()
+                    .map(|b| {
+                        b.iter()
+                            .filter(|b| b["role"] == "roles/run.invoker")
+                            .flat_map(|b| b["members"].as_array().cloned().unwrap_or_default())
+                            .filter_map(|m| m.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let public: Vec<&str> = invokers
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|m| *m == "allUsers" || *m == "allAuthenticatedUsers")
+                    .collect();
+                findings.push(if public.is_empty() {
+                    Finding::new(
+                        "private",
+                        Outcome::Pass,
+                        format!("{} invoker(s), none public: the engine refuses anyone else", invokers.len()),
+                    )
+                } else {
+                    Finding::new("private", Outcome::Fail, format!("{} may invoke the engine", public.join(" and ")))
+                        .fix(format!(
+                            "gcloud run services remove-iam-policy-binding {service} --member {} --role roles/run.invoker --project {} --region {}",
+                            public[0], t.project, t.region
+                        ))
+                });
+            }
+            Err(e) => findings.push(Finding::new(
+                "private",
+                Outcome::Skip,
+                format!("couldn't read the service's IAM policy: {e}"),
+            )),
+        }
+
+        // health
+        if let Some(u) = &url {
+            let token = r
+                .run(&gcloud(&["auth", "print-identity-token"]))
+                .ok()
+                .filter(|o| o.ok)
+                .map(|o| o.stdout.trim().to_string());
+            let health = format!("{u}/health");
+            if !quiet {
+                eprintln!("  GET {health}");
+            }
+            let resp = match token {
+                Some(tk) => {
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(30))
+                        .build()?
+                        .get(&health)
+                        .bearer_auth(tk)
+                        .send()
+                        .await
+                }
+                None => Err(reqwest::Client::new()
+                    .get("http://invalid")
+                    .build()
+                    .unwrap_err()),
+            };
+            findings.push(match resp {
+                Ok(x) if x.status().is_success() => Finding::new("health", Outcome::Pass, format!("{health} answered {}", x.status())),
+                Ok(x) if x.status().as_u16() == 403 || x.status().as_u16() == 401 => Finding::new(
+                    "health",
+                    Outcome::Skip,
+                    format!("{health} answered {}: you aren't an invoker of the engine", x.status()),
+                )
+                .required("roles/run.invoker on the service, or an invoker runs this"),
+                Ok(x) => Finding::new("health", Outcome::Fail, format!("{health} answered {}", x.status()))
+                    .fix(format!("gcloud run services logs read {service} --project {} --region {}", t.project, t.region)),
+                Err(e) => Finding::new("health", Outcome::Warn, format!("{health}: {e}"))
+                    .required("the engine's URL reachable from this shell (internal ingress needs a VPC path)"),
+            });
+        }
+
+        // signature
+        let digest = t.image.clone().or(digest);
+        match (cosign_key, &digest) {
+            (Some(key), Some(d)) => {
+                let key = crate::cosign::PublicKey::from_pem_file(key)?;
+                let (repo, dg) = d.split_once('@').unwrap_or((d, ""));
+                let sig_repo = t.signature_repository.as_deref().unwrap_or(repo);
+                // From this shell the registry is read with gcloud's token, where the agent uses the metadata server's.
+                let token = r
+                    .run(&gcloud(&["auth", "print-access-token"]))
+                    .ok()
+                    .filter(|o| o.ok)
+                    .map(|o| o.stdout.trim().to_string());
+                let reg =
+                    crate::cosign::Registry::new(sig_repo, None, None, None)?.with_token(token);
+                if !quiet {
+                    eprintln!(
+                        "  GET {sig_repo}:sha256-….sig (cosign signature, key {})",
+                        key.fingerprint()
+                    );
+                }
+                findings.push(match reg.verify(repo, dg, &key).await {
+                    Ok(()) => Finding::new("signature", Outcome::Pass, format!("{d} is signed by the key {}", key.fingerprint())),
+                    Err(crate::cosign::Refusal::Unreachable(e)) => Finding::new("signature", Outcome::Skip, format!("{sig_repo}: couldn't read its signatures ({e:#})"))
+                        .required("artifactregistry.repositories.downloadArtifacts on the repository"),
+                    Err(e) => Finding::new("signature", Outcome::Fail, format!("{d}: {}", e.code()))
+                        .required(format!("a cosign signature by the key {}", key.fingerprint()))
+                        .fix("the vendor rolls a signed image; the agent refuses to upgrade to an unsigned one too"),
+                });
+            }
+            (None, _) => findings.push(Finding::new(
+                "signature",
+                Outcome::Skip,
+                "no --cosign-key given: the running image's signature isn't checked",
+            )),
+            (_, None) => findings.push(Finding::new(
+                "signature",
+                Outcome::Skip,
+                "no revision digest to check",
+            )),
+        }
+    }
+
+    // data
+    let bucket = t.bucket();
+    match r.json(&gcloud(&[
+        "storage",
+        "buckets",
+        "describe",
+        &format!("gs://{bucket}"),
+        "--format=json(versioning,iamConfiguration)",
+    ]))? {
+        Ok(v) => {
+            let versioning = v["versioning"]["enabled"].as_bool() == Some(true);
+            let uniform = v["iamConfiguration"]["uniformBucketLevelAccess"]["enabled"].as_bool()
+                == Some(true);
+            let pap = v["iamConfiguration"]["publicAccessPrevention"].as_str() == Some("enforced");
+            let public = match r.json(&gcloud(&[
+                "storage",
+                "buckets",
+                "get-iam-policy",
+                &format!("gs://{bucket}"),
+                "--format=json",
+            ]))? {
+                Ok(p) => p["bindings"].as_array().is_some_and(|b| {
+                    b.iter().any(|b| {
+                        b["members"].as_array().is_some_and(|m| {
+                            m.iter()
+                                .any(|m| m == "allUsers" || m == "allAuthenticatedUsers")
+                        })
+                    })
+                }),
+                Err(_) => false,
+            };
+            let found = format!(
+                "bucket {bucket}: versioning {}, uniform access {}, public-access prevention {}",
+                if versioning { "on" } else { "off" },
+                if uniform { "on" } else { "off" },
+                if pap { "enforced" } else { "inherited" }
+            );
+            findings.push(if public || !uniform {
+                Finding::new("data", Outcome::Fail, format!("{found}{}", if public { ", public" } else { "" }))
+                    .fix(format!("gcloud storage buckets update gs://{bucket} --uniform-bucket-level-access --public-access-prevention, and remove any allUsers binding"))
+            } else if !versioning || !pap {
+                Finding::new("data", Outcome::Warn, found)
+                    .fix(format!("gcloud storage buckets update gs://{bucket} --versioning --public-access-prevention"))
+            } else {
+                Finding::new("data", Outcome::Pass, found)
+            });
+        }
+        Err(e) => findings.push(
+            Finding::new("data", Outcome::Fail, format!("bucket {bucket}: {e}"))
+                .fix("apply the IAM template, which creates it"),
+        ),
+    }
+    if t.runtime == Runtime::CloudRun {
+        let dataset = format!("{}_api", t.id());
+        match r.json(&Cmd::read(
+            "bq",
+            &["show", "--format=json", &format!("{}:{dataset}", t.project)],
+        ))? {
+            Ok(v) => {
+                let public = v["access"].as_array().is_some_and(|a| {
+                    a.iter().any(|e| {
+                        matches!(e["specialGroup"].as_str(), Some("allAuthenticatedUsers"))
+                            || e["iamMember"] == "allUsers"
+                    })
+                });
+                findings.push(if public {
+                    Finding::new("data", Outcome::Fail, format!("dataset {dataset} is readable by everyone"))
+                        .fix(format!("remove allAuthenticatedUsers from the access list of {}:{dataset} (console: BigQuery > Sharing)", t.project))
+                } else {
+                    Finding::new("data", Outcome::Pass, format!("dataset {dataset} has no public access entry"))
+                });
+            }
+            Err(e) => findings.push(
+                Finding::new("data", Outcome::Warn, format!("dataset {dataset}: {e}")).required(
+                    "the `<name>_api` dataset, from the IAM template with cloud_run = true",
+                ),
+            ),
+        }
+    }
+
+    // enrolled
+    let path = credential
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::deployment::Credential::default_path);
+    match crate::deployment::Credential::load(&path) {
+        Ok(c) => {
+            if !quiet {
+                eprintln!("  GET {}/v1/whoami (signed as {})", c.control_plane, c.deployment.as_str());
+            }
+            findings.push(match c.call("GET", "/v1/whoami", &Value::Null).await {
+                Ok((200, v)) => Finding::new(
+                    "enrolled",
+                    Outcome::Pass,
+                    format!(
+                        "deployment {} is enrolled with {}{}",
+                        c.deployment.as_str(),
+                        c.control_plane,
+                        v["org"].as_str().map(|o| format!(" for org {o}")).unwrap_or_default()
+                    ),
+                ),
+                Ok((status, v)) => Finding::new(
+                    "enrolled",
+                    Outcome::Fail,
+                    format!("{} answered {status} for deployment {}: {}", c.control_plane, c.deployment.as_str(), v["error"].as_str().unwrap_or("")),
+                )
+                .fix("memstore deployment enroll --token <a new enrollment token from the console>"),
+                Err(e) => Finding::new("enrolled", Outcome::Warn, format!("{}: {e:#}", c.control_plane))
+                    .required("outbound 443 to the control plane from here"),
+            });
+        }
+        Err(_) => findings.push(
+            Finding::new("enrolled", Outcome::Skip, format!("no deployment credential at {}", path.display()))
+                .required("the install enrolled: `memstore init`, or `memstore deployment enroll`; or --credential <file>"),
+        ),
+    }
+
+    Ok(report(t, account, findings))
+}
+
+/// The strict checks `memstore init --apply` runs before it creates anything: the project is readable and
+/// active, billing is on, the region is up. Prints each row; `Err` on a FAIL.
+pub fn gate(project: &str, region: &str, runner: &mut dyn Runner) -> Result<()> {
+    let mut r = ReadOnly {
+        inner: runner,
+        quiet: true,
+    };
+    let mut findings = vec![];
+    match r.json(&gcloud(&[
+        "projects",
+        "describe",
+        project,
+        "--format=json(lifecycleState)",
+    ]))? {
+        Ok(v) if v["lifecycleState"] == "ACTIVE" => findings.push(Finding::new(
+            "project",
+            Outcome::Pass,
+            format!("{project} is ACTIVE"),
+        )),
+        Ok(v) => findings.push(
+            Finding::new(
+                "project",
+                Outcome::Fail,
+                format!(
+                    "{project} is {}",
+                    v["lifecycleState"].as_str().unwrap_or("?")
+                ),
+            )
+            .fix("restore the project, or use another"),
+        ),
+        Err(e) => findings.push(Finding::new("project", Outcome::Fail, e).fix(format!(
+            "check the project id, or ask for roles/viewer on {project}"
+        ))),
+    }
+    match r.json(&gcloud(&[
+        "billing",
+        "projects",
+        "describe",
+        project,
+        "--format=json",
+    ]))? {
+        Ok(v) if v["billingEnabled"] == true => {
+            findings.push(Finding::new("billing", Outcome::Pass, "billing is on"))
+        }
+        Ok(_) => findings.push(
+            Finding::new(
+                "billing",
+                Outcome::Fail,
+                "no active billing account is linked",
+            )
+            .fix(format!(
+                "gcloud billing projects link {project} --billing-account <ACCOUNT_ID>"
+            )),
+        ),
+        Err(e) => findings.push(Finding::new(
+            "billing",
+            Outcome::Skip,
+            format!("couldn't read billing: {e}"),
+        )),
+    }
+    match r.json(&gcloud(&[
+        "compute",
+        "regions",
+        "describe",
+        region,
+        "--project",
+        project,
+        "--format=json(status)",
+    ]))? {
+        Ok(v) if v["status"] == "UP" => findings.push(Finding::new(
+            "region",
+            Outcome::Pass,
+            format!("{region} is UP"),
+        )),
+        Ok(v) => findings.push(
+            Finding::new(
+                "region",
+                Outcome::Fail,
+                format!("{region} is {}", v["status"].as_str().unwrap_or("?")),
+            )
+            .fix("choose another region in the wizard"),
+        ),
+        Err(e) => findings.push(Finding::new(
+            "region",
+            Outcome::Skip,
+            format!("couldn't read {region}: {e}"),
+        )),
+    }
+    let mut failed = vec![];
+    for f in &findings {
+        println!("  {} {:<8} {}", f.outcome, f.id, f.found);
+        if f.outcome == Outcome::Fail {
+            if let Some(fix) = &f.fix {
+                println!("                fix: {fix}");
+            }
+            failed.push(format!("{}: {}", f.id, f.found));
+        }
+    }
+    anyhow::ensure!(
+        failed.is_empty(),
+        "preflight failed: {} (memstore preflight gcp --project {project} --region {region} says more)",
+        failed.join("; ")
+    );
+    Ok(())
 }
 
 fn report(t: &Target, account: Option<String>, findings: Vec<Finding>) -> Report {
