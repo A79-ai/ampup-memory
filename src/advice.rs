@@ -1129,7 +1129,9 @@ pub(crate) struct Listed {
 /// sessions it was served in, and those whose judge found it helped (where it was validated). For the org's
 /// admins (`/admin {op: "advice_trail"}`): it names who ran what and what they asked, since an org's admins read
 /// all of its people's activity. `key` narrows it to one note. The runs come from the map as `who` may read it; a
-/// map they can't read leaves only the sessions.
+/// map they can't read leaves only the sessions. Each note also has the sessions it was withheld from (the holdout)
+/// and its `evidence`: the tally serving and ratification go by, whether it is ratified, and whether people's own
+/// outcomes prove it. Programs' sessions ([`crate::sessions::automated`]) are left out.
 pub async fn trail(
     store: &Store,
     scope: &Scope,
@@ -1158,7 +1160,7 @@ pub async fn trail(
         }
         Some(notes.entry(k.to_string()).or_insert_with(|| {
             json!({"key": k, "category": c, "situation": s, "learned_from": [], "served_in": [],
-                   "validated_in": []})
+                   "validated_in": [], "withheld_in": []})
         }))
     }
     for (c, cat) in &m.categories {
@@ -1185,11 +1187,31 @@ pub async fn trail(
     // and those the judge found it helped or harmed in.
     let mut tally: BTreeMap<(String, String), [usize; 3]> = BTreeMap::new();
     for l in &log {
-        let Some(s) = &l.session else { continue };
+        // A program's session (a `claude -p` grader, a probe) says nothing of what a note does for people.
+        let Some(s) = l
+            .session
+            .as_ref()
+            .filter(|_| !crate::sessions::automated(l))
+        else {
+            continue;
+        };
         let verdicts = s
             .verdicts
             .as_deref()
             .and_then(|v| serde_json::from_str::<Value>(v).ok());
+        // How the session turned out by what the person said, apart from the judge: their rating, or the grades
+        // of their requests by their next messages.
+        let checked = crate::sessions::checked_outcome(l);
+        // The holdout: the sessions a note was withheld from, to compare with those it was served in.
+        for k in &s.withheld {
+            if let Some(v) = notes.get_mut(k) {
+                v["withheld_in"].as_array_mut().expect("a list").push(
+                    json!({"id": l.answer_id, "user": l.asker, "question": &l.question,
+                                 "at": l.asked_at, "checked": checked,
+                                 "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())}),
+                );
+            }
+        }
         for k in &s.served {
             // Only the notes of the map the reader may read.
             let Some(v) = notes.get_mut(k) else {
@@ -1210,6 +1232,7 @@ pub async fn trail(
             let e = json!({"id": l.answer_id, "user": l.asker,
                            "question": &l.question, "at": l.asked_at,
                            "applied": n.and_then(|n| n["applied"].as_bool()), "helped": helped,
+                           "checked": checked,
                            "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())});
             if helped == Some(true) {
                 v["validated_in"]
@@ -1252,8 +1275,22 @@ pub async fn trail(
             }
         }
     }
+    // Whether each note helps or hurts, as serving and ratification read it ([`crate::sessions::evidence`]): each
+    // person's latest judged session with it, the holdout's comparison, and whether people's own outcomes prove it.
+    let bar = crate::sessions::evidence_bar(store, scope).await?;
+    let tallies = crate::sessions::evidence(store, scope).await?;
+    for (k, v) in notes.iter_mut() {
+        if let Some(t) = tallies.get(k) {
+            let mut e = json!(t);
+            e["value"] = json!(t.value(bar));
+            e["checked_value"] = json!(t.checked_value());
+            e["proven"] = json!(t.proven());
+            e["ratified"] = json!(t.ratified(bar));
+            v["evidence"] = e;
+        }
+    }
     for v in notes.values_mut() {
-        for k in ["learned_from", "served_in", "validated_in"] {
+        for k in ["learned_from", "served_in", "validated_in", "withheld_in"] {
             if let Some(a) = v[k].as_array_mut() {
                 a.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
             }
@@ -1267,7 +1304,10 @@ pub async fn trail(
         let n = users.len();
         v["people"] = json!(n);
     }
-    Ok(json!({"notes": notes.into_values().collect::<Vec<_>>(), "map": true}))
+    Ok(
+        json!({"notes": notes.into_values().collect::<Vec<_>>(), "map": true, "evidence_bar": bar,
+              "proof_sessions": crate::sessions::proof_sessions()}),
+    )
 }
 
 /// Every situation `space`'s map holds that `who` may read the map of, each with its note when `who` may read

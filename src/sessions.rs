@@ -2417,7 +2417,11 @@ pub async fn sweep(
         // an admin turned learning off, only the sessions that were routed advice are (the evidence for that
         // advice), so a transcript goes to no model for a team that opted out.
         // One that kept nothing has nothing to judge.
-        if discarded(&l) || (!learning && s.served.is_empty() && s.withheld.is_empty()) {
+        // A program's session teaches nothing and is no evidence ([`automated`]): its transcript goes to no model.
+        if discarded(&l)
+            || automated(&l)
+            || (!learning && s.served.is_empty() && s.withheld.is_empty())
+        {
             continue;
         }
         // A judged session of a person's, where advice learns, is graded request by request once.
@@ -2729,7 +2733,8 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
     let mut counted: std::collections::BTreeSet<(String, String)> = Default::default();
     // Newest first.
     for l in list(store, scope).await? {
-        let Some(s) = l.session.as_ref() else {
+        // A program's session (a `claude -p` grader, a probe) is no evidence of what a note does for people.
+        let Some(s) = l.session.as_ref().filter(|_| !automated(&l)) else {
             continue;
         };
         let Some(v) = s
