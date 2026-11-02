@@ -427,6 +427,38 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
         .await
         .unwrap();
 
+    // The admin's trace names the episode holding the version served, which still has the old fact.
+    let up = Instant::now();
+    let version = loop {
+        let (_, body) = post(
+            &admin_url,
+            ADMIN_KEY,
+            &json!({"op": "conversation", "org": "acme", "id": id}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap_or_default();
+        if let Some(e) = v["session"]["served_versions"]["work/do-it"].as_str() {
+            break e.to_string();
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{body}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    assert!(
+        version.len() == 64 && version.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{version}"
+    );
+    let text = store
+        .episode_bodies(&acme, vec![version.clone()])
+        .await
+        .unwrap()
+        .remove(&version)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    assert!(
+        text.contains("OLD-FACT") && !text.contains("NEW-FACT"),
+        "{text}"
+    );
+
     // Ended and judged: the judge reads the version served, each item by its id.
     let (_, raw) = mcp_call(
         s,
