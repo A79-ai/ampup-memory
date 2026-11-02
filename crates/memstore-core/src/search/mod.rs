@@ -2400,7 +2400,9 @@ pub async fn newest_versions(
     let mut out: HashMap<VersionKey, (i64, String)> = HashMap::new();
     for filter in filters {
         for (commit, f) in scan(store, scope, &filter, true).await? {
-            if f.valid_from > t || !vis.allows(&commit, &f, who, None) {
+            // A version a merge set aside by `t` lost to the kept side's value: it supersedes nothing.
+            if f.valid_from > t || !vis.allows(&commit, &f, who, None) || vis.lost_merge(&f, who, t)
+            {
                 continue;
             }
             // The type scan reads entities no key names.

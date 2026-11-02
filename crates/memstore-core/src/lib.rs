@@ -732,6 +732,8 @@ pub struct Vis {
     /// Committed closures by fact id, newest recorded first: (when it ended, the episode that
     /// shows it).
     closures: HashMap<String, Vec<(i64, String)>>,
+    /// The committed merge records ([`MERGE_SOURCE`]): a version one closes lost a merge's conflict.
+    merges: HashSet<String>,
     /// Which committed episodes are versions of a document.
     documents: Documents,
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), as its source names it.
@@ -1086,6 +1088,20 @@ impl Vis {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Whether, by `t`, a merge set this version aside for the other side's value of its key: a closure the
+    /// reader can see comes from a merge record (any of them, so a later ordinary end doesn't undo it). Such a
+    /// version never held on main once merged, so it supersedes nothing there (an ordinary end still leaves the
+    /// older version superseded).
+    pub fn lost_merge(&self, f: &Fact, who: &Principal, t: i64) -> bool {
+        self.closures
+            .get(&f.fact_id)
+            .into_iter()
+            .flatten()
+            .any(|(end, episode)| {
+                *end <= t && self.merges.contains(episode) && self.can_see_episode(episode, who)
+            })
     }
 
     /// Committed on this branch, valid at `valid_at`, cites at least one episode, and the
@@ -5210,6 +5226,7 @@ impl Store {
             acls.retain(|e, _| !retracted.contains(e));
             let documents = Documents::build(&episodes.rows, &committed);
             let mut kinds = HashMap::new();
+            let mut merges = HashSet::new();
             let replaced_sources: HashSet<&String> = superseded.values().collect();
             let mut source_acls: HashMap<String, Vec<Vec<String>>> = HashMap::new();
             for b in episodes.rows.iter() {
@@ -5224,6 +5241,9 @@ impl Store {
                     }
                     if let Some(t) = episode_types::name_of_source(&source[i]) {
                         kinds.insert(id[i].clone(), t);
+                    }
+                    if source[i].starts_with(MERGE_SOURCE) {
+                        merges.insert(id[i].clone());
                     }
                     if replaced_sources.contains(&source[i]) {
                         source_acls
@@ -5309,6 +5329,7 @@ impl Store {
                 schema,
                 schemas,
                 closures,
+                merges,
                 documents,
                 kinds,
                 retracted,
