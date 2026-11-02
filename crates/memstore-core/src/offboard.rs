@@ -1935,8 +1935,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Every governance row of `ns` as (body, recorded_at), or none when the scope predates the table.
-    async fn governance_bodies(&self, ns: &str) -> Result<Vec<(String, i64)>> {
+    /// Every governance row of `ns` as (commit id, body), or none when the scope predates the table.
+    async fn governance_bodies(&self, ns: &str) -> Result<Vec<(String, String)>> {
         let name = crate::governance::TABLE;
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
         if !self.catalog().table_exists(&ident).await? {
@@ -1946,12 +1946,7 @@ impl Store {
         Ok(files
             .values()
             .flat_map(|v| v.iter())
-            .flat_map(|b| {
-                strings(b, "body")
-                    .into_iter()
-                    .zip(timestamps(b, "recorded_at"))
-                    .map(|(body, at)| (body, at.unwrap_or_default()))
-            })
+            .flat_map(|b| strings(b, "commit_id").into_iter().zip(strings(b, "body")))
             .collect())
     }
 
@@ -1961,7 +1956,7 @@ impl Store {
             .governance_bodies(ns)
             .await?
             .iter()
-            .filter_map(|(b, _)| crate::governance::names(b))
+            .filter_map(|(_, b)| crate::governance::names(b))
             .filter(|n| n.is_proposal && n.evidence.iter().any(|e| gone.contains(e)))
             .filter_map(|n| n.proposal)
             .collect())
@@ -1972,25 +1967,33 @@ impl Store {
     /// (every owner and removal row of it), not their row alone: with only theirs gone, the owner before them
     /// would be the latest row again and own it once more. The entity is unowned until an admin assigns another.
     /// A row of theirs on an entity since transferred on is just left out: the later row wins as before.
+    /// Who owns what now is read as the engine reads it (`governance_state`): the rows whose commit is visible on
+    /// main, in the ledger's order, not the table's own clock.
     async fn forget_governance(&self, ns: &str, user: &str) -> Result<()> {
         let them = |u: &str| user_id(u) == user_id(user);
         let bodies = self.governance_bodies(ns).await?;
         if bodies.is_empty() {
             return Ok(());
         }
+        let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
+        let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
+        let ledger = Ledger::from_batches(&ledger, ns);
+        let (on_main, times) = (ledger.visible(MAIN), ledger.times());
         let named: Vec<_> = bodies
             .iter()
-            .filter_map(|(b, at)| crate::governance::names(b).map(|n| (n, *at)))
+            .filter_map(|(commit, b)| crate::governance::names(b).map(|n| (commit, n)))
             .collect();
         let theirs: HashSet<String> = named
             .iter()
-            .filter(|(n, _)| n.is_proposal && n.user.as_deref().is_some_and(them))
-            .filter_map(|(n, _)| n.proposal.clone())
+            .filter(|(_, n)| n.is_proposal && n.user.as_deref().is_some_and(them))
+            .filter_map(|(_, n)| n.proposal.clone())
             .collect();
-        // Each entity's latest ownership row: the entity is theirs when that row makes them its owner.
+        // Each entity's latest ownership row on main: the entity is theirs when that row makes them its owner.
         let mut latest: HashMap<&str, (i64, bool)> = HashMap::new();
-        for (n, at) in &named {
-            if let Some(entity) = n.entity.as_deref() {
+        for (commit, n) in &named {
+            if let (Some(entity), Some(at)) = (n.entity.as_deref(), times.get(commit.as_str()))
+                && on_main.contains(commit.as_str())
+            {
                 let e = latest.entry(entity).or_insert((i64::MIN, false));
                 if *at >= e.0 {
                     *e = (*at, n.user.as_deref().is_some_and(them));
