@@ -311,9 +311,10 @@ struct Size {
     addresses: f64,
 }
 
-/// The team size (`docs/gcp/sizing.md`): one always-on 2 vCPU engine and two 2 vCPU jobs, or three n2-standard-4 nodes.
+/// The team size (`docs/gcp/sizing.md`): a 2 vCPU engine, a 4 vCPU load job and a 1 vCPU ingest job, or three
+/// n2-standard-4 nodes.
 const SIZE: Size = Size {
-    run_vcpu: 6,
+    run_vcpu: 7,
     n2_cpus: 12.0,
     ssd_gb: 300.0,
     addresses: 2.0,

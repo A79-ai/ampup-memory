@@ -49,4 +49,4 @@ Every check is read-only: it runs `gcloud` as you, prints each command first, an
 
 ## Quota the team size needs
 
-Cloud Run: 6 vCPU of `run.googleapis.com/cpu_allocation` in the region. GKE: 12 `N2_CPUS`, 300 `SSD_TOTAL_GB`, 2 `IN_USE_ADDRESSES` in the region.
+Cloud Run: 7 vCPU of `run.googleapis.com/cpu_allocation` in the region. GKE: 12 `N2_CPUS`, 300 `SSD_TOTAL_GB`, 2 `IN_USE_ADDRESSES` in the region.

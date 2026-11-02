@@ -26,7 +26,7 @@ before it runs.
 | Who applies the IAM template (step 2) | a project Owner, or Editor plus Project IAM Admin, Role Administrator and Service Account Admin; once | it creates custom roles, service accounts and grants |
 | Who runs the preflight (step 1) | anyone with Viewer on the project | it only reads |
 | APIs | the template enables them (`iam`, `iamcredentials`, `storage`, `biglake`, `aiplatform`, `secretmanager`, `compute`, plus `run`, `bigquery`, `bigqueryconnection`, `cloudidentity`, `cloudscheduler` for Cloud Run or `container` for GKE); the preflight lists any that are off | a describe on a disabled API fails |
-| Quota in the region | Cloud Run: 6 vCPU of CPU allocation. GKE: 12 N2 vCPUs, 300 GB persistent SSD, 2 in-use addresses | the preflight reports limit, usage and gap by quota name |
+| Quota in the region | Cloud Run: 7 vCPU of CPU allocation. GKE: 12 N2 vCPUs, 300 GB persistent SSD, 2 in-use addresses | the preflight reports limit, usage and gap by quota name |
 | Org policies | domain-restricted sharing must allow the vendor's customer id (the preflight takes it as `--vendor-customer-id`); service-account key creation may stay disabled (memstore makes none); external IPs may stay forbidden (the template makes Cloud NAT) | the commonest reasons an install fails in an enterprise project |
 | Network | outbound 443 to the control plane and the image registry; BYOVPC: one subnet with Private Google Access, and Cloud NAT or a proxy | the engine's agent pulls; nothing of the vendor's connects in |
 | A model key | an extraction model key in Secret Manager under the `memstore-` prefix, or BigQuery `AI.GENERATE` (no key) | the engine reads it; it is never in Terraform state |
@@ -68,5 +68,14 @@ memstore preflight gcp --project <project> --installed --bucket <bucket> \
   (`memstore audit --operator --kind support`).
 - Be revoked: `terraform apply -var vendor_access_enabled=false`. The engine, its identities and the data stay.
 
-The rest of this directory (sizing, network, operations, offboarding, troubleshooting) is being written; until
-then the internal docs above cover each.
+## The rest of this directory
+
+| Page | Read it when |
+|---|---|
+| [preflight.md](preflight.md) | you want to know what each check reads and when it fails (generated from the code) |
+| [sizing.md](sizing.md) | choosing a size, filing a quota increase, estimating cost |
+| [network.md](network.md) | your network team asks what goes out, what comes in, and what a BYOVPC subnet needs |
+| [operations.md](operations.md) | upgrades, rollback, channels and windows, audit, monitoring, secrets |
+| [vendor-access.md](vendor-access.md) | a security review asks what the vendor can do, what leaves, and how to revoke |
+| [offboarding.md](offboarding.md) | taking memstore out, in order, and what stays |
+| [troubleshooting.md](troubleshooting.md) | something failed: what you see, why, what to do |
