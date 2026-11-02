@@ -998,18 +998,30 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     assert!(!main.contains("xqcarolbranch"), "{main}");
-    // Owner review ahead of the forget. Alice makes Carol the owner of `deal:xqgov`; Bob drafts a change to it
-    // on a branch whose evidence is a note Carol wrote, and proposes it; Carol rejects it with a note. The
-    // proposal's row quotes the proposed value, the decision's row her note: the forget takes her ownership, her
-    // decision and the proposal (its evidence is hers) out of every file, and the entity publishes freely again.
+    // Owner review ahead of the forget. Alice makes Bob the owner of `deal:xqgov` and Bob transfers it to Carol;
+    // Bob drafts a change to it on a branch whose evidence is a note Carol wrote, and proposes it; Carol rejects
+    // it with a note. The proposal's row quotes the proposed value, the decision's row her note: the forget takes
+    // her ownership, her decision and the proposal (its evidence is hers) out of every file, and the entity
+    // publishes freely again. Bob doesn't own it again: the forget takes the entity's whole ownership history,
+    // not her row alone (with hers alone gone, his would be the latest row once more).
     let gov_note = remember(s, "?org=acme", &carol, "xqgovsource owner note").await;
     let (status, body) = admin_as(
         s,
         &alice,
-        json!({"op": "set_entity_owner", "org": "acme", "entity": "deal:xqgov", "owner": "carol@acme.com"}),
+        json!({"op": "set_entity_owner", "org": "acme", "entity": "deal:xqgov", "owner": "bob@acme.com"}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    let owned: Value = serde_json::from_str(&body).unwrap();
+    let (status, body) = admin_as(
+        s,
+        &bob,
+        json!({"op": "set_entity_owner", "org": "acme", "entity": "deal:xqgov", "owner": "carol@acme.com",
+               "revision": owned["result"]["revision"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("carol@acme.com"), "{body}");
     store
         .create_branch(&acme, "govreview", "agent")
         .await

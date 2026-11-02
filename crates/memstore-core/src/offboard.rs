@@ -1935,8 +1935,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Every governance row's body in `ns`, or none when the scope predates the table.
-    async fn governance_bodies(&self, ns: &str) -> Result<Vec<String>> {
+    /// Every governance row of `ns` as (body, recorded_at), or none when the scope predates the table.
+    async fn governance_bodies(&self, ns: &str) -> Result<Vec<(String, i64)>> {
         let name = crate::governance::TABLE;
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
         if !self.catalog().table_exists(&ident).await? {
@@ -1946,7 +1946,12 @@ impl Store {
         Ok(files
             .values()
             .flat_map(|v| v.iter())
-            .flat_map(|b| strings(b, "body"))
+            .flat_map(|b| {
+                strings(b, "body")
+                    .into_iter()
+                    .zip(timestamps(b, "recorded_at"))
+                    .map(|(body, at)| (body, at.unwrap_or_default()))
+            })
             .collect())
     }
 
@@ -1956,25 +1961,46 @@ impl Store {
             .governance_bodies(ns)
             .await?
             .iter()
-            .filter_map(|b| crate::governance::names(b))
+            .filter_map(|(b, _)| crate::governance::names(b))
             .filter(|n| n.is_proposal && n.evidence.iter().any(|e| gone.contains(e)))
             .filter_map(|n| n.proposal)
             .collect())
     }
 
-    /// Leave out of `ns`'s governance rows what names `user`: the ownership they hold, their decisions, and
-    /// the proposals they made with every decision on those.
+    /// Leave out of `ns`'s governance rows what names `user`: their decisions, the proposals they made with every
+    /// decision on those, and the ownership they hold. An entity they own now loses its whole ownership history
+    /// (every owner and removal row of it), not their row alone: with only theirs gone, the owner before them
+    /// would be the latest row again and own it once more. The entity is unowned until an admin assigns another.
+    /// A row of theirs on an entity since transferred on is just left out: the later row wins as before.
     async fn forget_governance(&self, ns: &str, user: &str) -> Result<()> {
         let them = |u: &str| user_id(u) == user_id(user);
         let bodies = self.governance_bodies(ns).await?;
         if bodies.is_empty() {
             return Ok(());
         }
-        let theirs: HashSet<String> = bodies
+        let named: Vec<_> = bodies
             .iter()
-            .filter_map(|b| crate::governance::names(b))
-            .filter(|n| n.is_proposal && n.user.as_deref().is_some_and(them))
-            .filter_map(|n| n.proposal)
+            .filter_map(|(b, at)| crate::governance::names(b).map(|n| (n, *at)))
+            .collect();
+        let theirs: HashSet<String> = named
+            .iter()
+            .filter(|(n, _)| n.is_proposal && n.user.as_deref().is_some_and(them))
+            .filter_map(|(n, _)| n.proposal.clone())
+            .collect();
+        // Each entity's latest ownership row: the entity is theirs when that row makes them its owner.
+        let mut latest: HashMap<&str, (i64, bool)> = HashMap::new();
+        for (n, at) in &named {
+            if let Some(entity) = n.entity.as_deref() {
+                let e = latest.entry(entity).or_insert((i64::MIN, false));
+                if *at >= e.0 {
+                    *e = (*at, n.user.as_deref().is_some_and(them));
+                }
+            }
+        }
+        let unowned: HashSet<String> = latest
+            .into_iter()
+            .filter(|(_, (_, owned))| *owned)
+            .map(|(e, _)| e.to_string())
             .collect();
         self.rewrite_table(ns, crate::governance::TABLE, &mut |b| {
             Ok(strings(b, "body")
@@ -1983,6 +2009,7 @@ impl Store {
                     Some(!crate::governance::names(body).is_some_and(|n| {
                         n.user.as_deref().is_some_and(them)
                             || n.proposal.is_some_and(|p| theirs.contains(&p))
+                            || n.entity.is_some_and(|e| unowned.contains(&e))
                     }))
                 })
                 .collect())

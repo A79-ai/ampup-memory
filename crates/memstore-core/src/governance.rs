@@ -246,27 +246,31 @@ fn entities_of(p: &Proposal) -> Vec<String> {
 
 /// What a stored governance row names, for the erasures (`crate::offboard`): the proposal it is (`proposal`
 /// with `is_proposal`) or decides on, the episodes a proposal cites (its evidence and each fact row's), and the
-/// user it names (an owner, a decision's reviewer, a proposal's proposer). None where the body isn't an event.
+/// user it names (an owner, a decision's reviewer, a proposal's proposer), and the entity whose ownership it
+/// sets or removes. None where the body isn't an event.
 pub(crate) struct Names {
     pub proposal: Option<String>,
     pub is_proposal: bool,
     pub evidence: BTreeSet<String>,
     pub user: Option<String>,
+    pub entity: Option<String>,
 }
 
 pub(crate) fn names(body: &str) -> Option<Names> {
     Some(match serde_json::from_str::<Event>(body).ok()? {
-        Event::Owner { user, .. } => Names {
+        Event::Owner { user, entity } => Names {
             proposal: None,
             is_proposal: false,
             evidence: BTreeSet::new(),
             user: Some(user),
+            entity: Some(entity),
         },
-        Event::OwnerRemoved { .. } => Names {
+        Event::OwnerRemoved { entity } => Names {
             proposal: None,
             is_proposal: false,
             evidence: BTreeSet::new(),
             user: None,
+            entity: Some(entity),
         },
         Event::Proposal { proposal } => {
             let mut evidence = proposal.evidence.clone();
@@ -280,6 +284,7 @@ pub(crate) fn names(body: &str) -> Option<Names> {
                 is_proposal: true,
                 evidence,
                 user: Some(proposal.created_by),
+                entity: None,
             }
         }
         Event::Decision { proposal, user, .. } => Names {
@@ -287,6 +292,7 @@ pub(crate) fn names(body: &str) -> Option<Names> {
             is_proposal: false,
             evidence: BTreeSet::new(),
             user: Some(user),
+            entity: None,
         },
     })
 }
