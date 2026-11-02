@@ -3451,7 +3451,14 @@ struct Indexing;
 
 impl Indexing {
     fn claim() -> Option<Indexing> {
-        (!INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel)).then_some(Indexing)
+        // Made only when the turn was free: an `Indexing` made and dropped by a claim that found it taken would
+        // give back the turn its holder still has (`then_some` builds its value either way), and the next claim
+        // would start a second update beside the first.
+        if INDEXING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            None
+        } else {
+            Some(Indexing)
+        }
     }
 
     /// Wait for a turn until `deadline`; None if it didn't come.

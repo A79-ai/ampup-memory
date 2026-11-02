@@ -565,9 +565,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         if let Some(d) = open(u).await? {
             for keys in clear.chunks(500) {
                 search::retrying(&format!("clear {u}"), || {
-                    let mut d = d.clone();
+                    let d = d.clone();
                     let filter = search::in_list(keys);
-                    async move { Ok(d.delete(&filter).await?) }
+                    async move { Ok(search::at_newest(d).await?.delete(&filter).await?) }
                 })
                 .await?;
             }

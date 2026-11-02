@@ -1095,12 +1095,19 @@ pub(crate) fn index_knob(name: &str, default: usize) -> usize {
 /// Whether an index write failed for a reason trying again can clear: a storage request that broke off or
 /// timed out. Neither Lance nor object_store retries an upload part whose connection fails with an error
 /// they can't classify (a TLS record error mid-PUT, `BadRecordMac`, is one), so one such part used to fail
-/// a whole update. A missing object or a refused one is not transient.
+/// a whole update. A missing object or a refused one is not transient. A commit another writer's preempted
+/// (a Lance "retryable commit conflict": that commit changed the same files or indexes first) is, run again
+/// from the newest version ([`at_newest`]): a server updates a scope's index one update at a time, but
+/// `memstore index` by hand can still commit beside it, and the nightly reindex lost to one was left to the
+/// next refresh.
 fn transient(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{AlreadyExists, InvalidInput, NotFound, PermissionDenied};
     let mut io = false;
     for c in e.chain() {
         if let Some(l) = c.downcast_ref::<lance::Error>() {
+            if matches!(l, lance::Error::RetryableCommitConflict { .. }) {
+                return true;
+            }
             io |= matches!(l, lance::Error::IO { .. } | lance::Error::Timeout { .. });
         }
         if let Some(i) = c.downcast_ref::<std::io::Error>() {
@@ -1143,6 +1150,13 @@ where
             Err(e) => return Err(e),
         }
     }
+}
+
+/// `ds` checked out at its newest version, where a write [`retrying`] runs starts: after another writer's
+/// commit preempted the last try, the version that try read is no longer one a commit can follow.
+pub(crate) async fn at_newest(mut ds: Dataset) -> Result<Dataset> {
+    ds.checkout_latest().await?;
+    Ok(ds)
 }
 
 /// Append `batches` to the Lance dataset at `uri`, creating it if there is none, trying again on a
@@ -1230,8 +1244,9 @@ pub(crate) async fn build_index(
         // for staging's ampup passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
         // Deltas accumulate, one per update, until `tidy` merges them.
         return retrying(&format!("index {name} of {uri} (new rows)"), || {
-            let mut ds = ds.clone();
+            let ds = ds.clone();
             async move {
+                let mut ds = at_newest(ds).await?;
                 ds.optimize_indices(
                     &lance_index::optimize::OptimizeOptions::append()
                         .index_names(vec![name.into()]),
@@ -1244,8 +1259,9 @@ pub(crate) async fn build_index(
         .map(|d| *ds = d);
     }
     retrying(&format!("index {name} of {uri}"), || {
-        let mut ds = ds.clone();
+        let ds = ds.clone();
         async move {
+            let mut ds = at_newest(ds).await?;
             ds.create_index(cols, index_type, Some(name.into()), params, true)
                 .await?;
             Ok(ds)
@@ -1267,8 +1283,9 @@ pub(crate) async fn tidy(ds: &mut Dataset) -> Result<()> {
     if fragments > index_knob("MAX_FRAGMENTS", 32) {
         let t0 = std::time::Instant::now();
         retrying(&format!("compact {uri}"), || {
-            let mut ds = ds.clone();
+            let ds = ds.clone();
             async move {
+                let mut ds = at_newest(ds).await?;
                 let options = lance::dataset::optimize::CompactionOptions {
                     num_threads: Some(1),
                     ..Default::default()
@@ -1294,9 +1311,10 @@ pub(crate) async fn tidy(ds: &mut Dataset) -> Result<()> {
     for (name, n) in deltas.into_iter().filter(|(_, n)| *n > most) {
         let t0 = std::time::Instant::now();
         retrying(&format!("merge index {name} of {uri}"), || {
-            let mut ds = ds.clone();
+            let ds = ds.clone();
             let name = name.clone();
             async move {
+                let mut ds = at_newest(ds).await?;
                 ds.optimize_indices(
                     &lance_index::optimize::OptimizeOptions::merge(n).index_names(vec![name]),
                 )
@@ -1539,8 +1557,8 @@ impl Progress {
     pub(crate) async fn clear(&self) -> Result<()> {
         if let Ok(d) = crate::search::open_ds(&self.uri).await {
             retrying(&format!("clear {}", self.uri), || {
-                let mut d = d.clone();
-                async move { Ok(d.delete("true").await?) }
+                let d = d.clone();
+                async move { Ok(at_newest(d).await?.delete("true").await?) }
             })
             .await?;
         }
@@ -1687,9 +1705,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         for part in PARTS {
             if let Some(d) = open_part(base, scope, part).await? {
                 retrying(&format!("clear {}", part.uri(base, scope)), || {
-                    let mut d = d.clone();
+                    let d = d.clone();
                     let filter = in_list(&clear);
-                    async move { Ok(d.delete(&filter).await?) }
+                    async move { Ok(at_newest(d).await?.delete(&filter).await?) }
                 })
                 .await?;
             }
