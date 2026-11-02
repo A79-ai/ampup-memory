@@ -10,6 +10,7 @@
 //! erasure) is scanned directly. So the index can be stale but never serves a deleted row, and
 //! freshness never waits on indexing (NFR-3). Every hit is post-filtered like a read.
 
+mod cache;
 pub mod embed;
 pub mod embed_cache;
 pub mod manage;
@@ -877,6 +878,15 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         Some(_) => (open, closed),
         None => (None, None),
     };
+    let t0 = std::time::Instant::now();
+    futures::future::join_all(open.iter().chain(&closed).map(warm_keywords)).await;
+    if t0.elapsed() > std::time::Duration::from_secs(1) {
+        eprintln!(
+            "memstore: keyword index of {} loaded in {} ms before reads use it",
+            scope.namespace(),
+            t0.elapsed().as_millis()
+        );
+    }
     Ok(OpenIndex {
         checked: std::time::Instant::now(),
         files_version: files.as_ref().map(|f| f.version().version),
@@ -885,6 +895,38 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         held: Arc::new(held),
         multi: Arc::default(),
     })
+}
+
+/// Load a part's keyword postings into the index cache, as one read of every file at once
+/// (`MEMSTORE_INDEX_PREWARM=0` leaves them to the searches). A keyword search loads the postings it needs a
+/// term, field and file at a time, so on a part an update or merge just rewrote a long query waited for one
+/// object-storage round trip after another (ampup's facts: 10 to 30 s); loaded here, while reads still use the
+/// index they have, it takes 20 to 40 ms. Parts already loaded return at once. Best effort: what doesn't load is
+/// loaded by the searches that need it.
+async fn warm_keywords(ds: &Dataset) {
+    use lance_index::traits::{FtsPrewarmMode, FtsPrewarmOptions, PrewarmOptions};
+    if index_knob("PREWARM", 1) == 0 {
+        return;
+    }
+    let options = PrewarmOptions::Fts(
+        FtsPrewarmOptions::new()
+            .with_position(knob("PHRASE", 0.0) > 0.0)
+            .with_mode(FtsPrewarmMode::BestEffort),
+    );
+    let warmed = futures::future::join_all(
+        FTS_FIELDS
+            .iter()
+            .map(|(col, _, _)| ds.prewarm_index_with_options(col, &options)),
+    )
+    .await;
+    for ((col, _, _), r) in FTS_FIELDS.iter().zip(warmed) {
+        if let Err(e) = r {
+            eprintln!(
+                "memstore: keyword index {col} of {} left to load on use: {e}",
+                ds.uri()
+            );
+        }
+    }
 }
 
 /// The scope's current index, opened once per process. Past the store's staleness window the next read
@@ -1000,7 +1042,8 @@ pub fn in_list(keys: &[String]) -> String {
 /// are bounded once: `MEMSTORE_INDEX_CACHE_BYTES` (default 1 GiB) and `MEMSTORE_INDEX_METADATA_BYTES`
 /// (default 256 MiB). Opened on its own, each dataset got a session of its own, of up to 6 GiB and 1 GiB:
 /// with every scope's index held open, a server's memory had no bound, and staging's 8 GiB pod was
-/// OOM-killed once ampup's indexes grew.
+/// OOM-killed once ampup's indexes grew. The index cache keeps half its room for what was just read
+/// ([`cache`]).
 pub(crate) fn session() -> Arc<lance::session::Session> {
     SESSION.read().unwrap().clone()
 }
@@ -1010,8 +1053,9 @@ static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Sessio
 
 fn new_session() -> Arc<lance::session::Session> {
     let (cache, metadata) = session_budget();
-    Arc::new(lance::session::Session::new(
-        cache,
+    let hot = index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0;
+    Arc::new(lance::session::Session::with_index_cache_backend(
+        Arc::new(cache::IndexCache::new(cache, hot)),
         metadata,
         Default::default(),
     ))
@@ -2754,6 +2798,8 @@ struct SlowLog {
     t0: std::time::Instant,
     took: std::sync::Mutex<Vec<(&'static str, f64)>>,
     lists: std::sync::Mutex<Vec<String>>,
+    /// The query's distinct keyword terms: a keyword list's time grows with them.
+    terms: std::sync::atomic::AtomicUsize,
 }
 
 impl SlowLog {
@@ -2778,11 +2824,12 @@ impl Drop for SlowLog {
             .map(|(w, ms)| format!("{w} {ms:.0}"))
             .collect();
         eprintln!(
-            "slow fact search in {}: {} ms (ms since start: {}; lists: {})",
+            "slow fact search in {}: {} ms (ms since start: {}; lists: {}; {} keyword terms)",
             self.scope,
             self.t0.elapsed().as_millis(),
             phases.join(", "),
             self.lists.lock().map(|l| l.join(", ")).unwrap_or_default(),
+            self.terms.load(std::sync::atomic::Ordering::Relaxed),
         );
     }
 }
@@ -2814,6 +2861,7 @@ async fn ranked(
         t0: std::time::Instant::now(),
         took: Default::default(),
         lists: Default::default(),
+        terms: Default::default(),
     };
     // The time the query names, its relative words ("last year") read as of the day it was asked, else the
     // search's date (`as_of`), else today. `MEMSTORE_RANK_TIME=0` ignores it.
@@ -2844,6 +2892,10 @@ async fn ranked(
         });
     }
     let q_terms: HashSet<String> = ordered.iter().cloned().collect();
+    slow.terms.store(
+        q_terms.len().min(MAX_TERMS),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // The query's words as the full-text index holds them (stemmed, stop words out), to tell which facts the
     // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
     let q_stems: HashSet<String> = stems(&ordered.join(" "));

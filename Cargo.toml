@@ -57,6 +57,8 @@ roaring = "0.11.5"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 rand = "0.8"
 parking_lot = "0.12"
+# The index cache every index dataset shares (crates/memstore-core/src/search/cache.rs): the version Lance already builds.
+quick_cache = "0.6"
 # statvfs, for the disk_usage alert (src/alerts.rs).
 libc = "0.2"
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }

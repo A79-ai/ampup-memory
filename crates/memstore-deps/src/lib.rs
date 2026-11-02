@@ -32,6 +32,7 @@ pub use opendal;
 pub use p256;
 pub use parking_lot;
 pub use prometheus;
+pub use quick_cache;
 pub use rand;
 pub use reqwest;
 pub use roaring;

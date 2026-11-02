@@ -52,6 +52,7 @@ roaring.workspace = true
 jsonwebtoken.workspace = true
 rand.workspace = true
 parking_lot.workspace = true
+quick_cache.workspace = true
 libc.workspace = true
 prometheus.workspace = true
 schemars.workspace = true
