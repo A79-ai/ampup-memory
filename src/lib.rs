@@ -60,6 +60,7 @@ pub mod mail;
 pub mod people;
 pub mod phases;
 pub mod pii;
+pub mod preflight;
 pub mod profile;
 pub mod provision;
 pub mod qa_log;

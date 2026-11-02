@@ -231,6 +231,11 @@ enum Cmd {
     /// org, what the memory runs there (extraction, compiling, advice and its evidence bar), and how the last hook
     /// went. Exits non-zero when the server can't be used
     Doctor,
+    /// Whether a cloud project is ready for memstore, before anything is created in it: read-only checks of
+    /// tools, sign-in, billing, APIs, org policies, quotas, names, egress and permissions, each PASS, WARN or FAIL
+    /// with its fix. Exit 0 all pass, 1 warnings, 2 failures, 3 couldn't run
+    #[command(subcommand)]
+    Preflight(PreflightCmd),
     /// Read the episodes the scope schema's `extract` section names that it hasn't read yet, and commit the
     /// facts found; with MEMSTORE_EXTRACT_GOAL_BLIND=1, the rest too. MEMSTORE_EXTRACT picks the backend
     /// (default OpenRouter, Claude Haiku 5.5)
@@ -425,6 +430,46 @@ enum Cmd {
     Workspace(WorkspaceCmd),
     #[command(flatten)]
     People(memstore::people::cli::PeopleCmd),
+}
+
+#[derive(Subcommand)]
+enum PreflightCmd {
+    /// A GCP project: run it as the project's admin, from Cloud Shell or any shell with gcloud signed in
+    Gcp {
+        /// The project memstore will run in
+        #[arg(long)]
+        project: String,
+        /// The region
+        #[arg(long, default_value = "us-central1")]
+        region: String,
+        /// Which IAM template you will apply: byoc (the vendor builds the network) or byovpc (you bring a subnet)
+        #[arg(long, value_enum, default_value = "byoc")]
+        variant: memstore::preflight::Variant,
+        /// Where the engine runs
+        #[arg(long, value_enum, default_value = "cloud-run")]
+        runtime: memstore::preflight::Runtime,
+        /// The templates' `name`: the prefix of every resource
+        #[arg(long, default_value = memstore::provision::NAME)]
+        name: String,
+        /// The memory bucket the template will create (default <project>-memstore)
+        #[arg(long)]
+        bucket: Option<String>,
+        /// The vendor's GCP customer id (C0…), from the guide, for the domain-restricted-sharing check
+        #[arg(long, value_name = "C0...")]
+        vendor_customer_id: Option<String>,
+        /// The control plane the agent will reach, for the egress check
+        #[arg(long, env = "MEMSTORE_CONTROL_PLANE_URL")]
+        control_plane: Option<String>,
+        /// The image registry host the nodes will pull from, for the egress check
+        #[arg(long, value_name = "HOST")]
+        image_registry: Option<String>,
+        /// One JSON object on stdout instead of the report (commands aren't echoed)
+        #[arg(long)]
+        json: bool,
+        /// Print what each check reads, when it fails and its fix, as Markdown, and check nothing
+        #[arg(long)]
+        explain: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1770,6 +1815,49 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::Mcp => return memstore::hook::bridge().await,
         Cmd::Doctor => return memstore::hook::doctor().await,
+        Cmd::Preflight(PreflightCmd::Gcp {
+            project,
+            region,
+            variant,
+            runtime,
+            name,
+            bucket,
+            vendor_customer_id,
+            control_plane,
+            image_registry,
+            json,
+            explain,
+        }) => {
+            use memstore::preflight;
+            if *explain {
+                print!("{}", preflight::explain());
+                return Ok(());
+            }
+            let t = preflight::Target {
+                project: project.clone(),
+                region: region.clone(),
+                variant: *variant,
+                runtime: *runtime,
+                name: name.clone(),
+                bucket: bucket.clone(),
+                vendor_customer_id: vendor_customer_id.clone(),
+                control_plane: control_plane.clone(),
+                image_registry: image_registry.clone(),
+            };
+            let report = match preflight::run(&t, &mut memstore::provision::Shell, *json).await {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("memstore preflight couldn't run: {e:#}");
+                    std::process::exit(3);
+                }
+            };
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                report.print(VERSION);
+            }
+            std::process::exit(report.exit_code());
+        }
         Cmd::People(p) if !memstore::people::cli::needs_catalog(p, direct)? => {
             return memstore::people::cli::run(p, None).await;
         }
@@ -2332,6 +2420,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Hook { .. }
         | Cmd::Mcp
         | Cmd::Doctor
+        | Cmd::Preflight(_)
         | Cmd::Hooks { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }

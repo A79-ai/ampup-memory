@@ -36,6 +36,11 @@ pub struct Cmd {
 }
 
 impl Cmd {
+    /// A command that changes nothing (a describe, a list, a policy read), for `memstore preflight`.
+    pub fn read(program: &str, args: &[&str]) -> Self {
+        Cmd::new(program, false, args)
+    }
+
     fn new(program: &str, mutates: bool, args: &[&str]) -> Self {
         Cmd {
             program: program.into(),
