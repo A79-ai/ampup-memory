@@ -3310,7 +3310,15 @@ impl Store {
                 }
                 r => vec![r.clone(); batch.len()],
             };
-            let failed = results.iter().filter(|r| r.is_err()).count();
+            // A commit refused for its own content (it needs owner approval: extraction then holds it for the
+            // owners) is the writer's refusal, not the store failing to commit: it isn't counted as a failure.
+            let failed = results
+                .iter()
+                .filter(|r| {
+                    r.as_ref()
+                        .is_err_and(|e| !governance::OwnerApprovalRequired::is_message(e))
+                })
+                .count();
             if failed > 0 {
                 crate::metrics::STORE_COMMIT_FAILURES.inc_by(failed as u64);
             }
