@@ -91,6 +91,10 @@ pub struct ProposalSummary {
     /// The entities its changes name.
     pub entities: Vec<String>,
     pub changes: usize,
+    /// Its first fact change (entity, predicate, value), so two proposals on one entity read apart in a list.
+    /// The reader may read it: a proposal is listed only to someone who may read all of its evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_reason: Option<&'static str>,
 }
@@ -987,7 +991,7 @@ impl Store {
     ) -> Result<Review> {
         let s = Self::status_of(ledger, state, p)?;
         Ok(Review {
-            proposal: self.with_before(scope, who, p.clone()).await?,
+            proposal: self.with_before(scope, ledger, who, p.clone()).await?,
             approvals: state.approvals.get(&p.id).cloned().unwrap_or_default(),
             rejected: s.rejected,
             status: s.status.into(),
@@ -999,12 +1003,17 @@ impl Store {
         })
     }
 
-    /// Each fact row with `before`: what main says now for its entity and predicate, as this reader may
-    /// read it (null when nothing is there, or when its sources are closed to them). Computed per reader,
-    /// never stored: the proposal's rows are the same for everyone, what main holds is not.
+    /// Each fact row with `before`: what main said for its entity and predicate when the owners reviewed it, as
+    /// this reader may read it (null when nothing was there, or when its sources are closed to them). That is main
+    /// at the proposal's base: a decision needs the base to still be main's, so a pending proposal reads main as
+    /// it is now, and a decided one keeps reading what it was decided against, not what it changed main to.
+    /// A predicate that holds several values (`many`) is added to, never replaced: `before` is the value itself
+    /// when main held it already (unchanged), else null (new), and `held` lists the other values main held.
+    /// Computed per reader, never stored: the proposal's rows are the same for everyone, what main holds is not.
     async fn with_before(
         &self,
         scope: &Scope,
+        ledger: &Ledger,
         who: &Principal,
         mut p: Proposal,
     ) -> Result<Proposal> {
@@ -1023,20 +1032,87 @@ impl Store {
             return Ok(p);
         }
         let ns = scope.namespace();
-        let (vis, rows) = tokio::try_join!(self.visibility(scope, MAIN), self.rows(&ns, FACTS))?;
-        let now = self.now();
-        let mut before: HashMap<(String, String), (i64, String)> = HashMap::new();
+        let (vis, rows, closure_rows) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.rows(&ns, FACTS),
+            self.side_rows(&ns, CLOSURES)
+        )?;
+        // Main at the base: the commits it reached, and its time, past which nothing had ended yet.
+        let at_base = ledger.reachable(&p.base);
+        let times = ledger.times();
+        let base_at = p
+            .base
+            .iter()
+            .filter_map(|c| times.get(c.as_str()).copied())
+            .max()
+            .unwrap_or(i64::MIN);
+        // The closures main had at the base, newest recorded first. One committed later, even with an earlier
+        // end, wasn't there when the owners reviewed.
+        let mut closed: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
+        for b in closure_rows.iter() {
+            let (commit, fid, ep) = (
+                strings(b, "commit_id"),
+                strings(b, "fact_id"),
+                strings(b, "episode_id"),
+            );
+            let (end, recorded) = (timestamps(b, "valid_to"), timestamps(b, "recorded_at"));
+            for i in 0..b.num_rows() {
+                if at_base.contains(&commit[i])
+                    && let Some(t) = end[i]
+                {
+                    closed.entry(fid[i].clone()).or_default().push((
+                        recorded[i].unwrap_or(i64::MIN),
+                        t,
+                        ep[i].clone(),
+                    ));
+                }
+            }
+        }
+        for v in closed.values_mut() {
+            v.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        // Whether the fact no longer held on main at the base, for this reader: a merge set it aside (it never
+        // held, whoever reads), or its stated end or the newest closure they can see came by then (as
+        // `Vis::valid_to`, over the closures at the base).
+        let ended = |f: &Fact| {
+            let list = closed
+                .get(&f.fact_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if list.iter().any(|(_, _, e)| vis.merges.contains(e)) {
+                return true;
+            }
+            let end = list
+                .iter()
+                .find(|(_, _, e)| vis.can_see_episode(e, who))
+                .map(|(_, t, _)| *t);
+            match (f.valid_to, end) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+            .is_some_and(|t| t <= base_at)
+        };
+        let schema = vis.schema.clone();
+        let many = |entity: &str, predicate: &str| {
+            schema.as_deref().is_none_or(|s| {
+                s.card(s.entity_type(entity), predicate) == crate::query::schema::Card::Many
+            })
+        };
+        let mut newest: HashMap<(String, String), (i64, String)> = HashMap::new();
+        let mut held: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
         for b in rows.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
                 let key = (f.entity.clone(), f.predicate.clone());
+                // `allows` is read now on purpose: what was retracted or forgotten since stays gone, even here.
                 if !wanted.contains(&key)
-                    || !vis.committed.contains(&commit)
+                    || !at_base.contains(&commit)
                     || !vis.allows(&commit, &f, who, None)
-                    || vis.valid_to(&f, who).is_some_and(|t| t <= now)
+                    || ended(&f)
                 {
                     continue;
                 }
-                let e = before.entry(key).or_insert((i64::MIN, String::new()));
+                held.entry(key.clone()).or_default().insert(f.value.clone());
+                let e = newest.entry(key).or_insert((i64::MIN, String::new()));
                 if f.valid_from >= e.0 {
                     *e = (f.valid_from, f.value.clone());
                 }
@@ -1047,10 +1123,27 @@ impl Store {
                 c["entity"].as_str().unwrap_or_default().to_string(),
                 c["predicate"].as_str().unwrap_or_default().to_string(),
             );
-            c["before"] = before
-                .get(&key)
-                .map(|(_, v)| serde_json::Value::String(v.clone()))
-                .unwrap_or(serde_json::Value::Null);
+            if many(&key.0, &key.1) {
+                let value = c["value"].as_str().unwrap_or_default().to_string();
+                let had = held.get(&key);
+                c["before"] = if had.is_some_and(|h| h.contains(&value)) {
+                    serde_json::Value::String(value.clone())
+                } else {
+                    serde_json::Value::Null
+                };
+                c["many"] = serde_json::Value::Bool(true);
+                c["held"] = serde_json::json!(
+                    had.into_iter()
+                        .flatten()
+                        .filter(|v| **v != value)
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                c["before"] = newest
+                    .get(&key)
+                    .map(|(_, v)| serde_json::Value::String(v.clone()))
+                    .unwrap_or(serde_json::Value::Null);
+            }
         }
         Ok(p)
     }
@@ -1130,6 +1223,10 @@ impl Store {
                 updated_at: s.updated_at,
                 entities,
                 changes: p.changes.len(),
+                first: p.changes.iter().find(|c| c["kind"] == "fact").map(|c| {
+                    serde_json::json!({"entity": c["entity"], "predicate": c["predicate"],
+                        "value": c["value"]})
+                }),
                 stale_reason: s.stale_reason,
             });
         }
