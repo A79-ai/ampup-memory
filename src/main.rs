@@ -1635,12 +1635,24 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Index(IndexArgs {
             cmd: None,
             scope: Some(scope),
-            wait: false,
+            wait,
+            branch,
+            timeout,
             local: Some(dir),
-            ..
         }) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
-            return index_scope(&store, &Scope::parse(scope)?).await;
+            let store = local_store(dir).await?;
+            if !*wait {
+                return index_scope(&store, &Scope::parse(scope)?).await;
+            }
+            let s = memstore::search::manage::wait(
+                &store,
+                &Scope::parse(scope)?,
+                branch.as_deref(),
+                std::time::Duration::from_secs(*timeout),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&s)?);
+            return Ok(());
         }
         Cmd::Check(
             c @ CheckCmd::Collisions {
@@ -1648,7 +1660,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             },
         ) => {
             let catalog = memstore::platform::local_dir(dir).await?;
-            let store = Store::new(catalog.clone());
+            let store = on_local(dir, catalog.clone());
             println!("{}", check(c.clone(), catalog, &store).await?);
             return Ok(());
         }
@@ -1659,7 +1671,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return extract(&store, scope, branch, *limit, *dry_run).await;
         }
         Cmd::Dream {
@@ -1668,7 +1680,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             calls,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return dream(&store, scope, *dry_run, *calls).await;
         }
         Cmd::Load {
@@ -1680,7 +1692,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             fresh,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             if let Some(ws) = &workspace {
                 memstore::workspace::get(&store, ws).await?;
             }
@@ -1704,7 +1716,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             local: Some(dir),
         }) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return schema_get(&store, scope, branch).await;
         }
         Cmd::Schema(SchemaCmd::Set {
@@ -1715,7 +1727,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             dry_run,
             local: Some(dir),
         }) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return schema_set(&store, scope, schema, branch, *breaking, *dry_run).await;
         }
         Cmd::Backfill {
@@ -1725,7 +1737,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             max_usd,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return backfill(&store, scope, *dry_run, *max_episodes, *max_usd).await;
         }
         Cmd::Compile {
@@ -1735,7 +1747,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             limit,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return compile(&store, scope, sources.as_deref(), branch, *limit).await;
         }
         Cmd::Advice {
@@ -1744,7 +1756,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             min_wrong,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return advice(&store, scope, acl, *min_wrong).await;
         }
         Cmd::Runs(
@@ -1752,7 +1764,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 local: Some(dir), ..
             },
         ) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return runs(&store, r.clone()).await;
         }
         Cmd::TrainLog(
@@ -1763,14 +1775,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 local: Some(dir), ..
             }),
         ) => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return train_log(&store, c.clone()).await;
         }
         Cmd::QaLog {
             scope,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return qa_log(&store, scope).await;
         }
         Cmd::Maintain {
@@ -1778,7 +1790,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             keep,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return maintain(&store, scope, *keep).await;
         }
         Cmd::Brief {
@@ -1787,7 +1799,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             subject,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             let session = store.pin(&Scope::parse(scope)?, memstore::MAIN).await?;
             let v = memstore::brief::brief(&session, &store, &principal(user), subject).await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1801,7 +1813,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             show,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return aggregate(&store, scope, *now, subject.as_deref(), *dry_run, *show).await;
         }
         Cmd::Hooks {
@@ -2169,7 +2181,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             extractor,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return retract_facts(&store, scope, fact.as_deref(), extractor.as_deref()).await;
         }
         Cmd::CompactLedger {
@@ -2177,7 +2189,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             aggregates,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return compact_ledger(&store, *dry_run, aggregates.as_deref()).await;
         }
         Cmd::MergeSubjects {
@@ -2187,7 +2199,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             plan,
             local: Some(dir),
         } => {
-            let store = Store::new(memstore::platform::local_dir(dir).await?);
+            let store = local_store(dir).await?;
             return merge_subjects(
                 &store,
                 scope,
@@ -3038,6 +3050,20 @@ async fn search_batch(
         )?;
     }
     Ok(())
+}
+
+/// The store of a `serve --local` directory, opened where `serve --local` keeps its parts: the search index under
+/// `DIR/index` and the vectors an index update computes in `DIR/embeddings` (unless MEMSTORE_EMBED_CACHE says
+/// otherwise). Not the default index location (`~/.cache/memstore/index`), which every local store would share:
+/// an index built there for one store was read, and overwritten, as another's.
+async fn local_store(dir: &std::path::Path) -> Result<Store> {
+    Ok(on_local(dir, memstore::platform::local_dir(dir).await?))
+}
+
+/// [`local_store`] on the catalog of `dir` already opened.
+fn on_local(dir: &std::path::Path, catalog: std::sync::Arc<dyn iceberg::Catalog>) -> Store {
+    memstore::search::embed_cache::default_to(dir.join("embeddings").display().to_string());
+    Store::new(catalog).with_index_base(dir.join("index").display().to_string())
 }
 
 /// `memstore serve --local [DIR]`: everything under one directory on this machine. The one caller reads as
