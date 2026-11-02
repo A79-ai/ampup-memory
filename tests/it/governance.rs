@@ -460,7 +460,7 @@ async fn protected_side_writes_and_multi_owner_changes_are_gated() {
 async fn changed_bases_and_private_evidence_require_a_new_review() {
     let e = Env::start().await;
     let entity = "policy:refund-window";
-    e.seed(entity, "thirty").await;
+    let (before, _) = e.seed(entity, "thirty").await;
     e.ok(
         &e.alice,
         json!({"op":"set_entity_owner","entity":entity,"owner":"bob@acme.com"}),
@@ -468,7 +468,25 @@ async fn changed_bases_and_private_evidence_require_a_new_review() {
     .await;
     e.draft("stale-base", entity, "fourteen").await;
     let p = e.proposed("stale-base").await;
+    // Main moving on elsewhere (a busy main: extraction commits every few seconds) leaves the review current.
     e.seed("policy:shipping", "five").await;
+    let still = e
+        .ok(
+            &e.bob,
+            json!({"op":"get_proposal","proposal":p["proposal"]["id"]}),
+        )
+        .await;
+    assert_eq!(still["status"], "pending_review", "{still}");
+    // Changing who reads what the owner reviewed as "before" voids it.
+    e.store
+        .change_acl(
+            &e.scope,
+            "source",
+            &memstore::AclTarget::Episode(before.episode_id.clone()),
+            &["user:bob@acme.com".into(), "user:alice@acme.com".into()],
+        )
+        .await
+        .unwrap();
     assert_eq!(e.decide(&e.bob, &p, "approve").await.0, 403);
     let fresh = e.proposed("stale-base").await;
     assert_ne!(fresh["proposal"]["digest"], p["proposal"]["digest"]);

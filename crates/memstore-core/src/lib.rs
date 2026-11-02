@@ -2856,17 +2856,26 @@ impl Store {
         adds: Option<&schema::Schema>,
     ) -> Result<String> {
         anyhow::ensure!(!extractions.is_empty(), "nothing extracted");
-        self.commit_full(
-            scope,
-            branch,
-            actor,
-            &[],
-            facts,
-            extractions,
-            closures,
-            adds,
-        )
-        .await
+        match self
+            .commit_full(
+                scope,
+                branch,
+                actor,
+                &[],
+                facts,
+                extractions,
+                closures,
+                adds,
+            )
+            .await
+        {
+            // What it read about owned entities waits for their owners; the rest lands.
+            Err(e) if branch == MAIN && governance::OwnerApprovalRequired::caused(&e) => {
+                Box::pin(self.stage_extracted(scope, actor, facts, extractions, closures, adds))
+                    .await
+            }
+            r => r,
+        }
     }
 
     /// The episodes `extractor` has already read on main, or given up on.
@@ -3221,7 +3230,14 @@ impl Store {
         }
         wait.await
             .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))?
-            .map_err(|e| anyhow::anyhow!(e))
+            // The leader hands each commit its outcome as text (one failure can be several commits'); an owner's
+            // refusal is typed again here, so a caller can tell it apart (`commit_extracted_on`).
+            .map_err(
+                |e| match governance::OwnerApprovalRequired::is_message(&e) {
+                    true => governance::OwnerApprovalRequired.into(),
+                    false => anyhow::anyhow!(e),
+                },
+            )
     }
 
     /// Commit whatever is queued, batch after batch, until the queue is empty.
@@ -3260,17 +3276,37 @@ impl Store {
                 .commit_batch(&batch, &ids)
                 .await
                 .map_err(|e| format!("{e:#}"));
-            if result.is_err() {
-                crate::metrics::STORE_COMMIT_FAILURES.inc_by(batch.len() as u64);
+            // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
+            // committed again one at a time, and only what the owner holds is refused. Each under a new id: the
+            // refused attempt's rows are in the tables under the old ones, which no ledger row names.
+            let mut ids = ids;
+            let results: Vec<std::result::Result<(), String>> = match &result {
+                Err(e) if batch.len() > 1 && governance::OwnerApprovalRequired::is_message(e) => {
+                    let mut each = Vec::with_capacity(batch.len());
+                    for (p, id) in batch.iter().zip(ids.iter_mut()) {
+                        *id = uuid::Uuid::new_v4().to_string();
+                        each.push(
+                            self.commit_batch(std::slice::from_ref(p), std::slice::from_ref(id))
+                                .await
+                                .map_err(|e| format!("{e:#}")),
+                        );
+                    }
+                    each
+                }
+                r => vec![r.clone(); batch.len()],
+            };
+            let failed = results.iter().filter(|r| r.is_err()).count();
+            if failed > 0 {
+                crate::metrics::STORE_COMMIT_FAILURES.inc_by(failed as u64);
             }
-            for (mut p, id) in batch.into_iter().zip(ids) {
+            for ((mut p, id), result) in batch.into_iter().zip(ids).zip(results) {
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
                     r.landed();
                 }
                 // Given back before the caller hears, so its next write isn't counted against the cap twice
                 // (once in the catalog, once still held).
                 drop(p._workspace.take());
-                let _ = p.done.send(result.clone().map(|_| id));
+                let _ = p.done.send(result.map(|_| id));
             }
         }
     }
@@ -3398,6 +3434,18 @@ impl Store {
 
     /// A branch is a ledger row whose parents are main's heads; it sees main as of then.
     pub async fn create_branch(&self, scope: &Scope, branch: &str, actor: &str) -> Result<()> {
+        // The engine's own: what extraction holds for owners is proposed by the engine, which reads none of it,
+        // so no one else may make a branch it would take for its own.
+        anyhow::ensure!(
+            !branch.starts_with(governance::HELD_PREFIX),
+            "branch names starting {:?} are memstore's own",
+            governance::HELD_PREFIX
+        );
+        self.make_branch(scope, branch, actor).await
+    }
+
+    /// [`Store::create_branch`] for any name, the engine's reserved ones included.
+    pub(crate) async fn make_branch(&self, scope: &Scope, branch: &str, actor: &str) -> Result<()> {
         // '@' separates a branch from a snapshot in a pinned read ([`Store::pin_at`]).
         anyhow::ensure!(
             !branch.is_empty()

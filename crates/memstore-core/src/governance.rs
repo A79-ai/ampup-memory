@@ -7,6 +7,40 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const TABLE: &str = "governance";
 
+/// The prefix of the branches main's extraction holds owned changes on ([`Store::stage_extracted`]).
+pub const HELD_PREFIX: &str = "held-";
+
+/// Who proposes what extraction held back for its owners.
+pub const EXTRACT_PROPOSER: &str = "memstore:extract";
+
+/// Main refused a commit: it changes what an owner holds, and no approved proposal publishes exactly it.
+#[derive(Debug)]
+pub struct OwnerApprovalRequired;
+
+impl std::fmt::Display for OwnerApprovalRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "owner approval required: stage protected changes on a branch and submit a proposal",
+        )
+    }
+}
+
+impl std::error::Error for OwnerApprovalRequired {}
+
+impl OwnerApprovalRequired {
+    /// Whether `e`, or what it wraps, is this refusal.
+    pub fn caused(e: &anyhow::Error) -> bool {
+        e.chain().any(|c| c.is::<Self>())
+    }
+
+    /// Whether an error's text (`{e:#}`, its context chain included) ends in this refusal: the group commit hands
+    /// each caller its outcome as text.
+    pub(crate) fn is_message(e: &str) -> bool {
+        let m = Self.to_string();
+        e == m || e.ends_with(&format!(": {m}"))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Owner {
     pub entity: String,
@@ -159,6 +193,8 @@ struct State {
     /// The ledger time of the latest event about each proposal.
     updated: BTreeMap<String, i64>,
     metadata: HashSet<String>,
+    /// Open proposals main has moved past without touching what they change ([`Store::moved_past`]).
+    clear: HashSet<String>,
 }
 
 impl State {
@@ -196,7 +232,7 @@ impl State {
     fn stale_reason(&self, ledger: &Ledger, p: &Proposal) -> Result<Option<&'static str>> {
         Ok(if p.policy_revision != self.revision()? {
             Some("ownership_changed")
-        } else if p.base != self.memory_heads(ledger) {
+        } else if p.base != self.memory_heads(ledger) && !self.clear.contains(&p.id) {
             Some("base_changed")
         } else if p.heads != sorted(ledger.heads(&p.branch)) {
             Some("draft_changed")
@@ -219,6 +255,53 @@ struct Impact {
     owners: BTreeSet<String>,
     evidence: BTreeSet<String>,
     changes: Vec<serde_json::Value>,
+}
+
+/// The owners of the entities a fact version names: its subject, and its value where that is an entity.
+fn owners_of(state: &State, f: &Fact) -> BTreeSet<String> {
+    [
+        Some(f.entity.as_str()),
+        Some(f.value.as_str()),
+        f.value_ref.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|id| state.owners.get(id).map(|o| o.user.clone()))
+    .collect()
+}
+
+/// Per episode, the owners of the facts among `facts` that cite it. Until producers carry explicit lineage,
+/// shared evidence conservatively carries ownership. This also covers copies made by a subject merge racing
+/// the first owner assignment.
+fn evidence_owners<'a>(
+    state: &State,
+    facts: impl Iterator<Item = &'a Fact>,
+) -> HashMap<String, BTreeSet<String>> {
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for f in facts {
+        let required = owners_of(state, f);
+        for source in &f.source_episodes {
+            out.entry(source.clone())
+                .or_default()
+                .extend(required.clone());
+        }
+    }
+    out
+}
+
+/// Who must approve fact version `f`: the owners it names, and those of every fact sharing its evidence.
+fn required_for(
+    state: &State,
+    evidence: &HashMap<String, BTreeSet<String>>,
+    f: &Fact,
+) -> BTreeSet<String> {
+    let mut required = owners_of(state, f);
+    for source in &f.source_episodes {
+        if let Some(owners) = evidence.get(source) {
+            required.extend(owners.clone());
+        }
+    }
+    required
 }
 
 fn sorted(mut ids: Vec<String>) -> Vec<String> {
@@ -404,7 +487,115 @@ impl Store {
                 }
             }
         }
+        state.clear = self.moved_past(scope, ledger, &state).await?;
         Ok(state)
+    }
+
+    /// The open proposals main has moved past since their base without touching what they change: no commit
+    /// since then writes a fact on one of their keys, a version, closure, quote or retraction of one of their
+    /// facts, or anything about their evidence, and none changes the schema or withdraws an extractor's facts.
+    /// Such a proposal still describes what publishing it changes, so a busy main (extraction commits every few
+    /// seconds) doesn't void it. Anything else that moved main since its base makes it stale, as before.
+    async fn moved_past(
+        &self,
+        scope: &Scope,
+        ledger: &Ledger,
+        state: &State,
+    ) -> Result<HashSet<String>> {
+        let heads = state.memory_heads(ledger);
+        let main = ledger.visible(MAIN);
+        let open: Vec<&Proposal> = state
+            .proposals
+            .values()
+            .filter(|p| {
+                p.base != heads
+                    && !state.rejected.contains(&p.id)
+                    && !p.heads.iter().all(|h| main.contains(h))
+            })
+            .collect();
+        let mut out = HashSet::new();
+        if open.is_empty() {
+            return Ok(out);
+        }
+        let col = |b: &RecordBatch, name: &str, i: usize| -> Option<String> {
+            b.column_by_name(name)
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .filter(|c| !c.is_null(i))
+                .map(|c| c.value(i).to_string())
+        };
+        let facts: Vec<(String, Fact)> = self
+            .governance_rows(scope, FACTS)
+            .await?
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .collect();
+        let mut side = Vec::new();
+        for table in [CLOSURES, QUOTES, RETRACTIONS, EPISODES, SCHEMAS] {
+            side.push((table, self.governance_rows(scope, table).await?));
+        }
+        for p in open {
+            let before = ledger.reachable(&p.base);
+            let since: HashSet<&String> = main
+                .iter()
+                .filter(|c| !before.contains(*c) && !state.metadata.contains(*c))
+                .collect();
+            let keys: HashSet<(&str, &str)> = p
+                .changes
+                .iter()
+                .filter(|c| c["kind"] == "fact")
+                .filter_map(|c| Some((c["entity"].as_str()?, c["predicate"].as_str()?)))
+                .collect();
+            let ids: HashSet<&str> = p
+                .changes
+                .iter()
+                .filter_map(|c| c["id"].as_str().or(c["fact_id"].as_str()))
+                .collect();
+            // Its evidence, and what the values on its keys cite (what its owners reviewed as "before"): an ACL
+            // change or a delete of one of those changes what they read.
+            let evidence: HashSet<&str> = p
+                .evidence
+                .iter()
+                .map(String::as_str)
+                .chain(
+                    facts
+                        .iter()
+                        .filter(|(_, f)| keys.contains(&(f.entity.as_str(), f.predicate.as_str())))
+                        .flat_map(|(_, f)| f.source_episodes.iter().map(String::as_str)),
+                )
+                .collect();
+            let touched_fact = facts.iter().any(|(c, f)| {
+                since.contains(c)
+                    && (keys.contains(&(f.entity.as_str(), f.predicate.as_str()))
+                        || ids.contains(f.fact_id.as_str())
+                        || f.source_episodes
+                            .iter()
+                            .any(|e| evidence.contains(e.as_str())))
+            });
+            let touched_side = side.iter().any(|(table, rows)| {
+                rows.iter().any(|b| {
+                    let commits = strings(b, "commit_id");
+                    (0..b.num_rows()).any(|i| {
+                        since.contains(&commits[i])
+                            && match *table {
+                                SCHEMAS => true,
+                                EPISODES => col(b, "episode_id", i)
+                                    .is_some_and(|e| evidence.contains(e.as_str())),
+                                _ => {
+                                    col(b, "actor_prefix", i).is_some()
+                                        || col(b, "fact_id", i)
+                                            .is_some_and(|f| ids.contains(f.as_str()))
+                                        || col(b, "episode_id", i)
+                                            .is_some_and(|e| evidence.contains(e.as_str()))
+                                }
+                            }
+                    })
+                })
+            });
+            if !touched_fact && !touched_side {
+                out.insert(p.id.clone());
+            }
+        }
+        Ok(out)
     }
 
     async fn governance_ledger(&self, scope: &Scope) -> Result<Ledger> {
@@ -601,17 +792,6 @@ impl Store {
         let all_owners: BTreeSet<_> = state.owners.values().map(|o| o.user.clone()).collect();
         let fact_rows = self.governance_rows(scope, FACTS).await?;
         let mut facts: HashMap<String, Vec<Fact>> = HashMap::new();
-        let owners_of = |f: &Fact| -> BTreeSet<String> {
-            [
-                Some(f.entity.as_str()),
-                Some(f.value.as_str()),
-                f.value_ref.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .filter_map(|id| state.owners.get(id).map(|o| o.user.clone()))
-            .collect()
-        };
         let decoded: Vec<_> = fact_rows
             .iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
@@ -619,29 +799,14 @@ impl Store {
         for (_, f) in &decoded {
             facts.entry(f.fact_id.clone()).or_default().push(f.clone());
         }
-        // Until producers carry explicit lineage, shared evidence conservatively carries ownership.
-        // This also covers copies made by a subject merge racing the first owner assignment.
-        let mut evidence_owners: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for (commit, f) in &decoded {
-            if published.contains(commit) || commits.contains(commit) {
-                let required = owners_of(f);
-                for source in &f.source_episodes {
-                    evidence_owners
-                        .entry(source.clone())
-                        .or_default()
-                        .extend(required.clone());
-                }
-            }
-        }
-        let required_for = |f: &Fact| {
-            let mut required = owners_of(f);
-            for source in &f.source_episodes {
-                if let Some(owners) = evidence_owners.get(source) {
-                    required.extend(owners.clone());
-                }
-            }
-            required
-        };
+        let evidence_owners = evidence_owners(
+            state,
+            decoded
+                .iter()
+                .filter(|(c, _)| published.contains(c) || commits.contains(c))
+                .map(|(_, f)| f),
+        );
+        let required_for = |f: &Fact| required_for(state, &evidence_owners, f);
         for (commit, f) in decoded {
             if commits.contains(&commit) {
                 // Reusing an id under another subject must not hide its protected identity.
@@ -871,6 +1036,21 @@ impl Store {
         branch: &str,
         who: &Principal,
     ) -> Result<Review> {
+        self.propose_as(scope, branch, who, true)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("proposal made without a review"))
+    }
+
+    /// [`Store::propose_branch`]; `readable`: whether the proposer must read its evidence. Only the engine skips
+    /// it, proposing what it held back ([`Store::stage_extracted`]) as [`EXTRACT_PROPOSER`], which reads
+    /// nothing: every reader of the proposal, its owners included, is still checked on reading it.
+    async fn propose_as(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        who: &Principal,
+        readable: bool,
+    ) -> Result<Option<Review>> {
         anyhow::ensure!(
             !branch.is_empty() && branch != MAIN,
             "proposal requires a draft branch"
@@ -899,8 +1079,14 @@ impl Store {
             &impact.owners,
         ))?));
         if let Some(p) = state.proposals.values().find(|p| p.digest == digest) {
+            if !readable {
+                return Ok(None);
+            }
             self.governance_readable(scope, p, who).await?;
-            return self.review_from(scope, &ledger, &state, p, who).await;
+            return self
+                .review_from(scope, &ledger, &state, p, who)
+                .await
+                .map(Some);
         }
         let p = Proposal {
             id: uuid::Uuid::new_v4().to_string(),
@@ -916,7 +1102,9 @@ impl Store {
             created_at: self.now(),
         };
         // Readability first: what a conflict would say about the branch is for those who may read it.
-        self.governance_readable(scope, &p, who).await?;
+        if readable {
+            self.governance_readable(scope, &p, who).await?;
+        }
         anyhow::ensure!(
             self.branch_diff(scope, branch).await?.conflicts.is_empty(),
             "resolve branch conflicts before proposing"
@@ -930,7 +1118,10 @@ impl Store {
             sorted(ledger.heads(MAIN)),
         )
         .await?;
-        self.proposal(scope, &p.id, who).await
+        if !readable {
+            return Ok(None);
+        }
+        self.proposal(scope, &p.id, who).await.map(Some)
     }
 
     /// Where a proposal stands, from the ledger and the stored events alone: no table is read.
@@ -1454,8 +1645,156 @@ impl Store {
                 return Ok(());
             }
         }
-        anyhow::bail!(
-            "owner approval required: stage protected changes on a branch and submit a proposal"
-        )
+        Err(OwnerApprovalRequired.into())
+    }
+
+    /// An extraction main refused ([`OwnerApprovalRequired`]): what it read about owned entities waits for their
+    /// owners, and the rest lands. The facts and closures of each episode a protected fact cites (shared evidence
+    /// carries ownership, as [`Store::authorize_publication`] counts it) go to a branch named for those
+    /// episodes, with a proposal for its owners made by [`EXTRACT_PROPOSER`]; the other facts, and every
+    /// episode's read, commit to main, so the extractor doesn't read the batch again. The branch is written
+    /// first: a failure before main's commit leaves the episodes unread, and the next run lands on the same
+    /// branch (and the same proposal) instead of a new one.
+    pub(crate) async fn stage_extracted(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        facts: &[Fact],
+        extractions: &[Extraction],
+        closures: &[Closure],
+        adds: Option<&schema::Schema>,
+    ) -> Result<String> {
+        let ledger = self.governance_ledger(scope).await?;
+        let state = self.governance_state(scope, &ledger).await?;
+        let main = ledger.visible(MAIN);
+        let decoded: Vec<_> = self
+            .governance_rows(scope, FACTS)
+            .await?
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .collect();
+        let mut versions: HashMap<&str, Vec<&Fact>> = HashMap::new();
+        for f in decoded.iter().map(|(_, f)| f).chain(facts) {
+            versions.entry(f.fact_id.as_str()).or_default().push(f);
+        }
+        let evidence = evidence_owners(
+            &state,
+            decoded
+                .iter()
+                .filter(|(c, _)| main.contains(c))
+                .map(|(_, f)| f)
+                .chain(facts),
+        );
+        let protected = |id: &str| {
+            versions.get(id).is_some_and(|vs| {
+                vs.iter()
+                    .any(|f| !required_for(&state, &evidence, f).is_empty())
+            })
+        };
+        // The episodes held back: every one a protected fact or closure cites.
+        let mut held: BTreeSet<String> = BTreeSet::new();
+        for f in facts.iter().filter(|f| protected(&f.fact_id)) {
+            held.extend(f.source_episodes.iter().cloned());
+        }
+        for c in closures.iter().filter(|c| protected(&c.fact_id)) {
+            held.insert(c.episode_id.clone());
+        }
+        let waits =
+            |f: &Fact| protected(&f.fact_id) || f.source_episodes.iter().any(|e| held.contains(e));
+        let ends = |c: &Closure| protected(&c.fact_id) || held.contains(&c.episode_id);
+        let (staged, landed): (Vec<Fact>, Vec<Fact>) =
+            facts.iter().cloned().partition(|f| waits(f));
+        let (staged_ends, landed_ends): (Vec<Closure>, Vec<Closure>) =
+            closures.iter().cloned().partition(|c| ends(c));
+        anyhow::ensure!(
+            !staged.is_empty() || !staged_ends.is_empty(),
+            "owner approval required, though no fact of this extraction is protected"
+        );
+        // Named for what it holds (the episodes, and the facts and closures read from them), so a retry of this
+        // write finds it again, and a later read of the same episodes that says something else gets its own.
+        let mut what: Vec<String> = held.iter().cloned().collect();
+        what.extend(
+            staged
+                .iter()
+                .map(|f| format!("{}|{}|{}|{}", f.entity, f.predicate, f.value, f.valid_from)),
+        );
+        what.extend(
+            staged_ends
+                .iter()
+                .map(|c| format!("{}|{}|{}", c.fact_id, c.valid_to, c.episode_id)),
+        );
+        let branch = format!(
+            "{HELD_PREFIX}{}",
+            &auth::hex(&Sha256::digest(what.join(",")))[..12]
+        );
+        let mut reads: Vec<Extraction> = extractions
+            .iter()
+            .filter(|x| held.contains(&x.episode_id))
+            .cloned()
+            .collect();
+        if reads.is_empty() {
+            reads = extractions.to_vec();
+        }
+        if ledger.base(&branch).is_none() {
+            self.make_branch(scope, &branch, actor).await?;
+        }
+        // Written once (a second commit would void the proposal made for the first): a retry finds the branch
+        // already holding these reads.
+        let extractor = &reads[0].extractor;
+        let written = self.extracted_on(scope, &branch, extractor).await?;
+        if !reads.iter().all(|x| written.contains(&x.episode_id)) {
+            self.commit_extracted_on(scope, &branch, actor, &staged, &reads, &staged_ends, adds)
+                .await?;
+        }
+        // A proposal that can't be made now (a conflict with main, say) leaves the branch for an admin in Branches;
+        // the read still lands, so the extractor moves on.
+        let proposer = Principal::new(EXTRACT_PROPOSER, &[]);
+        if let Err(e) = self.propose_as(scope, &branch, &proposer, false).await {
+            eprintln!("held {branch} in {scope} for its owners, without a proposal: {e:#}");
+        }
+        let id = match self
+            .commit_full(
+                scope,
+                MAIN,
+                actor,
+                &[],
+                &landed,
+                extractions,
+                &landed_ends,
+                adds,
+            )
+            .await
+        {
+            // The guard holds more than this split counted: the rest waits on the branch too (its proposal made
+            // again, the first one stale), and main takes the reads alone, which no owner holds.
+            Err(e)
+                if OwnerApprovalRequired::caused(&e)
+                    && !(landed.is_empty() && landed_ends.is_empty()) =>
+            {
+                self.commit_extracted_on(
+                    scope,
+                    &branch,
+                    actor,
+                    &landed,
+                    extractions,
+                    &landed_ends,
+                    adds,
+                )
+                .await?;
+                if let Err(e) = self.propose_as(scope, &branch, &proposer, false).await {
+                    eprintln!("held {branch} in {scope} for its owners, without a proposal: {e:#}");
+                }
+                self.commit_full(scope, MAIN, actor, &[], &[], extractions, &[], adds)
+                    .await?
+            }
+            r => r?,
+        };
+        eprintln!(
+            "held {} facts and {} closures of {} episodes in {scope} on {branch} for their owners",
+            staged.len(),
+            staged_ends.len(),
+            held.len()
+        );
+        Ok(id)
     }
 }
