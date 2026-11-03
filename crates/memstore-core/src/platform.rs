@@ -218,7 +218,7 @@ async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration
         "gcp" => {
             let (token, ttl) = gcp_token_lasting()?;
             lasts = ttl;
-            gcp_props_with(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?, token)
+            gcp_props_with(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?, token, ttl)
         }
         // A service user's PAT wins (Native Apps: Horizon REST doesn't accept the app's own identity).
         "snowflake" if snowflake_pat().is_some() => {
@@ -428,11 +428,23 @@ impl FileWrite for BoundedWrite {
 
 /// GCP: BigLake metastore Iceberg REST catalog over a Cloud Storage bucket (end-user credentials).
 pub fn gcp_props(project: &str, bucket: &str) -> Result<HashMap<String, String>> {
-    Ok(gcp_props_with(project, bucket, gcp_token()?))
+    let (token, lasts) = gcp_token_lasting()?;
+    Ok(gcp_props_with(project, bucket, token, lasts))
 }
 
-fn gcp_props_with(project: &str, bucket: &str, token: String) -> HashMap<String, String> {
-    HashMap::from([
+/// When a storage token in a catalog's file IO properties runs out, in ms since the epoch: the name the Iceberg
+/// REST spec gives a vended GCS token's expiry. Set beside our own token where its source says how long it lasts
+/// (the metadata server), so what takes the token from a table's file IO (the writer lease, the reports) takes
+/// it again before then ([`token_expires_at`]).
+pub const GCS_TOKEN_EXPIRES_AT: &str = "gcs.oauth2.token-expires-at";
+
+fn gcp_props_with(
+    project: &str,
+    bucket: &str,
+    token: String,
+    lasts: Option<std::time::Duration>,
+) -> HashMap<String, String> {
+    let mut props = HashMap::from([
         (
             "uri".into(),
             "https://biglake.googleapis.com/iceberg/v1/restcatalog".into(),
@@ -441,7 +453,30 @@ fn gcp_props_with(project: &str, bucket: &str, token: String) -> HashMap<String,
         ("token".into(), token.clone()),
         ("header.x-goog-user-project".into(), project.into()),
         (iceberg::io::GCS_TOKEN.into(), token),
-    ])
+    ]);
+    if let Some(t) = lasts {
+        let at = chrono::Utc::now() + t;
+        props.insert(
+            GCS_TOKEN_EXPIRES_AT.into(),
+            at.timestamp_millis().to_string(),
+        );
+    }
+    props
+}
+
+/// When the earliest storage token in file IO properties `props` runs out, where they say: a GCS token's
+/// ([`GCS_TOKEN_EXPIRES_AT`]), an S3 session token's or an ADLS SAS token's, by the Iceberg REST spec's names.
+pub fn token_expires_at(props: &HashMap<String, String>) -> Option<chrono::DateTime<chrono::Utc>> {
+    props
+        .iter()
+        .filter(|(k, _)| {
+            *k == GCS_TOKEN_EXPIRES_AT
+                || *k == "s3.session-token-expires-at-ms"
+                || k.starts_with("adls.sas-token-expires-at-ms.")
+        })
+        .filter_map(|(_, v)| v.trim().parse::<i64>().ok())
+        .min()
+        .and_then(chrono::DateTime::from_timestamp_millis)
 }
 
 /// Snowflake: Horizon Catalog Iceberg REST endpoint. The PAT is exchanged for a session token

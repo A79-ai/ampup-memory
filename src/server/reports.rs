@@ -27,8 +27,9 @@ const DIR: &str = "_reports";
 const DELIVERED: &str = "_delivered.json";
 /// A report written longer ago than this is a stopped process's: its usage counts, its readings don't.
 const FRESH: TimeDelta = TimeDelta::minutes(3);
-/// How often the place is found again (its credentials taken again), and stopped processes' reports read
-/// again (they are kept otherwise: a stopped process never writes again).
+/// How often the place is found again (its credentials taken again; sooner where they run out sooner, as the
+/// lease's do), and stopped processes' reports read again (they are kept otherwise: a stopped process never
+/// writes again).
 const AGAIN: Duration = Duration::from_secs(300);
 
 /// One process's counts as it last wrote them.
@@ -68,7 +69,8 @@ pub fn holder() -> &'static str {
 
 struct Place {
     op: opendal::Operator,
-    built: Instant,
+    /// When the place is found again: after [`AGAIN`], or before its credentials run out.
+    until: Instant,
 }
 
 static PLACE: LazyLock<tokio::sync::Mutex<Option<Place>>> = LazyLock::new(Default::default);
@@ -77,18 +79,18 @@ static PLACE: LazyLock<tokio::sync::Mutex<Option<Place>>> = LazyLock::new(Defaul
 /// can't keep it.
 async fn place(state: &State) -> Result<Option<opendal::Operator>> {
     let mut p = PLACE.lock().await;
-    if let Some(p) = p.as_ref().filter(|p| p.built.elapsed() < AGAIN) {
+    if let Some(p) = p.as_ref().filter(|p| Instant::now() < p.until) {
         return Ok(Some(p.op.clone()));
     }
     let store = state.store.read().unwrap().clone();
     let found = tokio::time::timeout(Duration::from_secs(30), super::writer::beside(&store, DIR))
         .await
         .context("finding the reports' place took over 30s")??;
-    *p = found.clone().map(|op| Place {
+    *p = found.clone().map(|(op, until)| Place {
         op,
-        built: Instant::now(),
+        until: until.min(Instant::now() + AGAIN),
     });
-    Ok(found)
+    Ok(found.map(|(op, _)| op))
 }
 
 /// Forget the place after a failure: it is found again (fresh credentials) next time.
@@ -131,7 +133,18 @@ pub async fn run(state: Arc<State>, every: Duration) {
     }
 }
 
+/// Write `report`; a store that refused it is asked once more with the place found again (fresh credentials).
 async fn write(state: &State, report: &Report) -> Result<()> {
+    match write_once(state, report).await {
+        Err(e) if super::writer::answered(&e) => {
+            forget().await;
+            write_once(state, report).await
+        }
+        r => r,
+    }
+}
+
+async fn write_once(state: &State, report: &Report) -> Result<()> {
     let Some(op) = place(state).await? else {
         return Ok(());
     };
@@ -143,8 +156,19 @@ async fn write(state: &State, report: &Report) -> Result<()> {
 }
 
 /// Every other process's report, as last written. Stopped processes' reports are read once and kept (and
-/// read again every [`AGAIN`]); one whose newest hour is past [`crate::usage::KEEP_DAYS`] is deleted.
+/// read again every [`AGAIN`]); one whose newest hour is past [`crate::usage::KEEP_DAYS`] is deleted. A store
+/// that refused a read is asked once more with the place found again (fresh credentials).
 pub async fn others(state: &State) -> Result<Vec<Arc<Report>>> {
+    match others_once(state).await {
+        Err(e) if super::writer::answered(&e) => {
+            forget().await;
+            others_once(state).await
+        }
+        r => r,
+    }
+}
+
+async fn others_once(state: &State) -> Result<Vec<Arc<Report>>> {
     /// Stopped processes' reports by name, and since when they are kept.
     type Kept = (Instant, HashMap<String, Arc<Report>>);
     static KEPT: LazyLock<tokio::sync::Mutex<Kept>> =

@@ -53,8 +53,12 @@ pub const BEAT: Duration = Duration::from_secs(10);
 pub const TTL: Duration = Duration::from_secs(60);
 /// A holder whose last heartbeat is this old stops writing, before anyone may take over.
 pub const FENCE: Duration = Duration::from_secs(40);
-/// How often the lease's storage credentials are taken again from the catalog (and after a failed beat).
+/// How often the lease's storage credentials are taken again from the catalog (and after a failed beat), at the
+/// longest: sooner, [`BEFORE_EXPIRY`] before they run out, where they say when ([`credentials_until`]).
 const RECREDENTIAL: Duration = Duration::from_secs(300);
+/// How long before the storage token it holds runs out the lease takes credentials again: after the catalog has
+/// taken its next token (two minutes before, `platform`), well before a beat could be sent with this one.
+const BEFORE_EXPIRY: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 struct Beat {
@@ -70,8 +74,8 @@ struct Place {
     /// `<location>/_writer`, for the logs and `/ready`.
     dir: String,
     op: opendal::Operator,
-    /// When `op`'s credentials were taken.
-    built: Instant,
+    /// When `op`'s credentials are to be taken again ([`credentials_until`]).
+    until: Instant,
     /// Not the first place tried (the ledger's own directory): before taking an epoch here, the earlier
     /// places are tried again, so this server never takes one beside a peer that holds the lease there.
     fallback: bool,
@@ -285,8 +289,7 @@ impl Lease {
             let stale = {
                 let place = self.place.lock().unwrap();
                 place.as_ref().is_none_or(|p| {
-                    p.built.elapsed() >= RECREDENTIAL
-                        || (p.fallback && !self.held.load(Ordering::Acquire))
+                    Instant::now() >= p.until || (p.fallback && !self.held.load(Ordering::Acquire))
                 })
             } || self.failing.lock().unwrap().is_some();
             if stale {
@@ -296,11 +299,21 @@ impl Lease {
                 self.report();
                 return;
             }
-            // A heartbeat that hangs is a failed one: the fence holds whatever the store does.
-            let r = match tokio::time::timeout(BEAT, self.tick()).await {
-                Ok(r) => r,
-                Err(_) => Err(anyhow::anyhow!("the lease took over {}s", BEAT.as_secs())),
-            };
+            let mut r = self.beat_once().await;
+            // A store that answered with a refusal (credentials that ran out before they were taken again: the
+            // token cut short or revoked) is asked once more with credentials taken again now, rather than this
+            // server missing a beat.
+            if let Err(e) = &r
+                && answered(e)
+                && !self.stopped.load(Ordering::Acquire)
+            {
+                eprintln!(
+                    "writer lease: a beat failed, tried again with fresh credentials: {}",
+                    redacted(e)
+                );
+                self.relocate(&store()).await;
+                r = self.beat_once().await;
+            }
             match r {
                 Ok(()) => *self.failing.lock().unwrap() = None,
                 Err(e) => {
@@ -324,6 +337,14 @@ impl Lease {
             }
             self.report();
             tokio::time::sleep(BEAT).await;
+        }
+    }
+
+    /// One beat, bounded: a heartbeat that hangs is a failed one (the fence holds whatever the store does).
+    async fn beat_once(&self) -> Result<()> {
+        match tokio::time::timeout(BEAT, self.tick()).await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("the lease took over {}s", BEAT.as_secs())),
         }
     }
 
@@ -567,12 +588,36 @@ enum Located {
 
 /// Where `leaf` (a directory kept beside the lease's) lives on `store`'s catalog, and how it is reached
 /// now: where the lease would be found, with `leaf` in place of the lease's own directory. An error: not
-/// known yet (try again); none: it can't be kept on this catalog.
-pub(super) async fn beside(store: &Store, leaf: &str) -> Result<Option<opendal::Operator>> {
+/// known yet (try again); none: it can't be kept on this catalog. With it, when its credentials are to be taken
+/// again ([`credentials_until`]).
+pub(super) async fn beside(
+    store: &Store,
+    leaf: &str,
+) -> Result<Option<(opendal::Operator, Instant)>> {
     Ok(match locate(store, leaf).await? {
-        Located::At(p) => Some(p.op),
+        Located::At(p) => Some((p.op, p.until)),
         Located::Never(_) => None,
     })
+}
+
+/// When credentials taken now from file IO properties `props` are to be taken again: after [`RECREDENTIAL`], or
+/// [`BEFORE_EXPIRY`] before their token runs out where they say when (`platform::token_expires_at`; the metadata
+/// server hands out its cached token with what life it has left, and the catalog takes its next one two minutes
+/// before then, so held five minutes a token ran out under the lease and the reports about once an hour).
+fn credentials_until(props: &HashMap<String, String>) -> Instant {
+    let left = crate::platform::token_expires_at(props).map(|at| {
+        (at - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            .saturating_sub(BEFORE_EXPIRY)
+    });
+    Instant::now() + left.map_or(RECREDENTIAL, |t| t.min(RECREDENTIAL))
+}
+
+/// Whether `e` is the store's answer (an error from the object store's client), not a timeout of ours.
+pub(super) fn answered(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<opendal::Error>().is_some())
 }
 
 /// Where the lease lives on `store`'s catalog: `<memory_system>/<leaf>`, or inside the ledger's own
@@ -585,16 +630,21 @@ async fn locate(store: &Store, leaf: &str) -> Result<Located> {
         .map_or("file", |(scheme, _)| scheme)
         .to_ascii_lowercase();
     let at = |location: &str| format!("{}/{leaf}", location.trim_end_matches('/'));
-    let place = |dir: String, op| Place {
+    let until = credentials_until(&s.props);
+    let place = |dir: String, op, until| Place {
         dir,
         op,
-        built: Instant::now(),
+        until,
         fallback: false,
     };
     match scheme.as_str() {
         "file" => {
             let dir = at(&s.system);
-            Ok(Located::At(place(dir.clone(), operator(&dir, &s.props)?)))
+            Ok(Located::At(place(
+                dir.clone(),
+                operator(&dir, &s.props)?,
+                until,
+            )))
         }
         "gs" | "gcs" | "s3" | "s3a" | "s3n" | "abfs" | "abfss" => {
             // Decided by what the lease needs, a write and a list there, not a list alone: a place this
@@ -618,16 +668,23 @@ async fn locate(store: &Store, leaf: &str) -> Result<Located> {
             // 1. The system tables' directory, with the catalog's credentials for them.
             let op = operator(&system, &s.props)?;
             match probe(&op).await {
-                Ok(()) => return Ok(Located::At(place(system, op))),
+                Ok(()) => return Ok(Located::At(place(system, op, until))),
                 Err(e) => refused(e, &system, "the catalog's")?,
             }
             // 2. The same, with this server's own identity (a GKE workload's), only where the operator named
             // that bucket for it (`MEMSTORE_WRITER_LEASE_IDENTITY_BUCKET`): built from the location alone, never
             // the catalog's endpoints or identity settings, so a catalog can't send this server's own tokens
             // anywhere but the bucket the operator named.
+            // Its tokens are the client's own, which takes them again itself.
             if let Some(op) = identity_operator(&system)? {
                 match probe(&op).await {
-                    Ok(()) => return Ok(Located::At(place(system, op))),
+                    Ok(()) => {
+                        return Ok(Located::At(place(
+                            system,
+                            op,
+                            Instant::now() + RECREDENTIAL,
+                        )));
+                    }
                     Err(e) => refused(e, &system, "this server's own")?,
                 }
             }
@@ -640,7 +697,7 @@ async fn locate(store: &Store, leaf: &str) -> Result<Located> {
             })?;
             Ok(Located::At(Place {
                 fallback: true,
-                ..place(ledger, op)
+                ..place(ledger, op, until)
             }))
         }
         other => Ok(Located::Never(format!(
