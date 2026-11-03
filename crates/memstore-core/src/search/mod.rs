@@ -902,6 +902,12 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
 /// index they have, it takes 20 to 40 ms. Parts already loaded return at once. Best effort: what doesn't load is
 /// loaded by the searches that need it.
 async fn warm_keywords(ds: &Dataset) {
+    let names: Vec<&str> = FTS_FIELDS.iter().map(|(col, _, _)| *col).collect();
+    warm_keyword_indexes(ds, &names).await;
+}
+
+/// [`warm_keywords`] for the keyword indexes `names` of `ds` (a passage index has one, `passages_text`).
+pub(crate) async fn warm_keyword_indexes(ds: &Dataset, names: &[&str]) {
     use lance_index::traits::{FtsPrewarmMode, FtsPrewarmOptions, PrewarmOptions};
     if index_knob("PREWARM", 1) == 0 {
         return;
@@ -912,15 +918,15 @@ async fn warm_keywords(ds: &Dataset) {
             .with_mode(FtsPrewarmMode::BestEffort),
     );
     let warmed = futures::future::join_all(
-        FTS_FIELDS
+        names
             .iter()
-            .map(|(col, _, _)| ds.prewarm_index_with_options(col, &options)),
+            .map(|name| ds.prewarm_index_with_options(name, &options)),
     )
     .await;
-    for ((col, _, _), r) in FTS_FIELDS.iter().zip(warmed) {
+    for (name, r) in names.iter().zip(warmed) {
         if let Err(e) = r {
             eprintln!(
-                "memstore: keyword index {col} of {} left to load on use: {e}",
+                "memstore: keyword index {name} of {} left to load on use: {e}",
                 ds.uri()
             );
         }

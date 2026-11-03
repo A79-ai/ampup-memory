@@ -862,7 +862,23 @@ async fn recheck(
             // dropped the index) is still under way: `passages` may exist with no full-text index yet, and a keyword
             // query on it fails. Nothing is trusted from it until `files` lands; episodes are read directly.
             passages: match &files {
-                Some(_) => open(&p_uri).await?,
+                Some(_) => {
+                    let ds = open(&p_uri).await?;
+                    // Its keyword postings first, as for the facts index (`search::warm_keywords`): left to the
+                    // searches, a cold keyword list read them a term at a time from object storage, 0.6 s at the
+                    // median and up to 5.7 s for a trimmed prompt on ampup's passages, against 25 ms loaded.
+                    if let Some(ds) = &ds {
+                        let t0 = std::time::Instant::now();
+                        search::warm_keyword_indexes(ds, &["passages_text"]).await;
+                        if t0.elapsed() > std::time::Duration::from_secs(1) {
+                            eprintln!(
+                                "memstore: passage keyword index of {scope} loaded in {} ms before reads use it",
+                                t0.elapsed().as_millis()
+                            );
+                        }
+                    }
+                    ds
+                }
                 None => None,
             },
             held: Arc::new(match &files {

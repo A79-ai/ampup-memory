@@ -975,6 +975,17 @@ fn jemalloc_stats() -> String {
 }
 
 fn main() -> Result<()> {
+    // Lance scores every index search (keyword, vector, fact and passage lists) on one pool of the CPUs it counts
+    // less 2 it holds back for I/O (`LANCE_IO_CORE_RESERVATION`), which memstore's I/O, on its own runtime, doesn't
+    // use: 2 threads in a 3.5-CPU pod, 1 in a smaller one. A search's four to six lists
+    // queued for them, so its vector lists took as long as its slowest keyword list, about 2 s, while the pod used
+    // 2 of its CPUs, unthrottled (11-03). The pool gets every CPU the process may use, unless either is set.
+    if std::env::var_os("LANCE_CPU_THREADS").is_none()
+        && std::env::var_os("LANCE_IO_CORE_RESERVATION").is_none()
+    {
+        // SAFETY: nothing else runs yet (the runtime and every thread start below), so no read races this write.
+        unsafe { std::env::set_var("LANCE_IO_CORE_RESERVATION", "0") };
+    }
     #[cfg(not(feature = "dylib"))]
     let _ = memstore::metrics::ALLOCATOR_STATS.set(jemalloc_stats);
     let cli = Cli::parse();
