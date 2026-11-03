@@ -628,6 +628,14 @@ struct AgentArgs {
     /// openrouter). None by default: a switch to an API sends the deployment's text to that vendor
     #[arg(long, env = "MEMSTORE_AGENT_EMBED_PROVIDERS", value_delimiter = ',')]
     embed_providers: Vec<String>,
+    /// Report workload drift, or repair it within maintenance windows (a local operator choice)
+    #[arg(
+        long,
+        env = "MEMSTORE_AGENT_DRIFT_MODE",
+        value_enum,
+        default_value = "report"
+    )]
+    drift_mode: memstore::agent::DriftMode,
     /// The engine's namespace (default: the agent's own)
     #[arg(long, env = "MEMSTORE_AGENT_NAMESPACE")]
     namespace: Option<String>,
@@ -2120,6 +2128,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 control_plane_key: a.control_plane_key.clone(),
                 trust_on_first_use: a.trust_control_plane_key_on_first_use,
                 image_repository: a.image_repository.clone(),
+                drift_mode: a.drift_mode,
                 embed_providers: a
                     .embed_providers
                     .iter()

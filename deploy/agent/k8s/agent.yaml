@@ -102,6 +102,10 @@ spec:
             - {name: MEMSTORE_AGENT_IMAGE_REPOSITORY, value: us-docker.pkg.dev/YOUR-PROJECT/memstore/engine}
             - {name: MEMSTORE_AGENT_DEPLOYMENT, value: memstore}
             - {name: MEMSTORE_AGENT_CONTAINER, value: memstore}
+            # report detects drift without changing workloads; repair restores the accepted spec in its windows.
+            - {name: MEMSTORE_AGENT_DRIFT_MODE, value: report}
+            # To allow embedding changes, set both this list and embedProviders in the admission policy below.
+            # - {name: MEMSTORE_AGENT_EMBED_PROVIDERS, value: "local,openai"}
             - {name: MEMSTORE_AGENT_HEALTH_URL, value: "http://memstore.memstore.svc:8080/healthz"}
             # An image runs only with a cosign signature by this key for its digest.
             - {name: MEMSTORE_AGENT_COSIGN_KEY, value: /etc/memstore-cosign/cosign.pub}
@@ -136,7 +140,8 @@ spec:
 # What the agent may change, enforced by the API server, not by trusting the agent: RBAC lets it
 # patch the engine's Deployment, and this policy refuses any request from its service account that
 # changes anything but the memstore container's image (from the approved repository, by digest),
-# its MEMSTORE_FLAG_* variables (literal 0 or 1) and the pod template's restartedAt annotation. A
+# its MEMSTORE_FLAG_* variables (literal 0 or 1), explicitly allowed embedding settings, and the
+# pod template's restartedAt annotation. A
 # compromised agent can't run another image, command, volume or service account in the pod.
 #
 # CEL can't iterate a typed object's fields (`all()` over one sees none, so it would pass anything),
@@ -161,6 +166,13 @@ spec:
     - name: from-the-agent
       expression: request.userInfo.username == "system:serviceaccount:memstore:memstore-agent"
   variables:
+    # Keep empty to forbid embedding changes. To allow them, list the same providers as
+    # MEMSTORE_AGENT_EMBED_PROVIDERS, including the original provider needed for rollback.
+    # Example: '["local", "openai"]'. Changing this policy requires the customer's administrator.
+    - name: embedProviders
+      expression: '[]'
+    - name: embedVars
+      expression: '["MEMSTORE_EMBED", "MEMSTORE_EMBED_MODEL", "MEMSTORE_EMBED_DIMS"]'
     - name: newPod
       expression: object.spec.template.spec
     - name: oldPod
@@ -169,6 +181,14 @@ spec:
       expression: object.spec.template.spec.containers.filter(c, c.name == "memstore")
     - name: was
       expression: oldObject.spec.template.spec.containers.filter(c, c.name == "memstore")
+    - name: newEnv
+      expression: 'has(variables.engine[0].env) ? variables.engine[0].env : []'
+    - name: oldEnv
+      expression: 'has(variables.was[0].env) ? variables.was[0].env : []'
+    - name: newEmbed
+      expression: 'variables.newEnv.filter(v, v.name in variables.embedVars)'
+    - name: oldEmbed
+      expression: 'variables.oldEnv.filter(v, v.name in variables.embedVars)'
     - name: newAnn
       expression: 'has(object.spec.template.metadata.annotations) ? object.spec.template.metadata.annotations : {}'
     - name: oldAnn
@@ -228,11 +248,20 @@ spec:
          "volumeDevices", "volumeMounts", "workingDir"].all(f,
           (f in variables.engine[0]) == (f in variables.was[0]) &&
           (!(f in variables.engine[0]) || variables.engine[0][f] == variables.was[0][f]))
-      message: of the memstore container the agent may change only its image and MEMSTORE_FLAG_* variables
+      message: of the memstore container the agent may change only its image and allowed environment settings
     - expression: >-
-        ("env" in variables.engine[0] ? variables.engine[0].env : []).filter(v, !v.name.startsWith("MEMSTORE_FLAG_")) ==
-        ("env" in variables.was[0] ? variables.was[0].env : []).filter(v, !v.name.startsWith("MEMSTORE_FLAG_"))
-      message: the agent may change only MEMSTORE_FLAG_* variables
+        variables.newEnv.filter(v, !v.name.startsWith("MEMSTORE_FLAG_") && !(v.name in variables.embedVars)) ==
+        variables.oldEnv.filter(v, !v.name.startsWith("MEMSTORE_FLAG_") && !(v.name in variables.embedVars))
+      message: the agent may change only feature flags and explicitly allowed embedding settings
+    - expression: >-
+        variables.newEmbed == variables.oldEmbed ||
+        (size(variables.embedProviders) > 0 &&
+         variables.newEmbed.all(v, has(v.value) && !has(v.valueFrom) &&
+           ((v.name == "MEMSTORE_EMBED" && v.value in variables.embedProviders && v.value in ["local", "openai", "openrouter"]) ||
+            (v.name == "MEMSTORE_EMBED_MODEL" && v.value.matches("^[A-Za-z0-9/._:-]{1,128}$")) ||
+            (v.name == "MEMSTORE_EMBED_DIMS" && v.value.matches("^[0-9]{1,4}$") && int(v.value) >= 1 && int(v.value) <= 8192))) &&
+         (size(variables.newEmbed) == 0 || variables.newEmbed.exists(v, v.name == "MEMSTORE_EMBED")))
+      message: embedding changes require an allowed literal provider, a bounded model and dimensions, with no secret references
     - expression: >-
         ("env" in variables.engine[0] ? variables.engine[0].env : []).all(v, !v.name.startsWith("MEMSTORE_FLAG_") ||
           (v.name.matches("^MEMSTORE_FLAG_[A-Z][A-Z0-9_]{0,47}$") && "value" in v && v.value in ["0", "1"] && !("valueFrom" in v)))

@@ -33,7 +33,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cosign::{self, Refusal, Registry, RegistryAuth};
+use crate::cosign::{self, Registry, RegistryAuth};
 use crate::deployment::{self, Credential};
 use crate::telemetry::{DeploymentId, Outbox};
 
@@ -468,6 +468,82 @@ pub struct InFlight {
     pub version: String,
     pub previous: Snapshot,
     pub started: DateTime<Utc>,
+    /// Kept before patching, so a restart can distinguish the old healthy workload from the target.
+    #[serde(default)]
+    pub desired: Option<ManagedState>,
+    #[serde(default)]
+    pub rollback: Option<Rollback>,
+    /// A drift repair must never roll back to the unapproved state it found.
+    #[serde(default)]
+    pub repair: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rollback {
+    pub started: DateTime<Utc>,
+    pub code: String,
+}
+
+/// Fields this generation owns. Embedding settings omitted by it remain the operator's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedState {
+    pub image: String,
+    pub env: BTreeMap<String, Option<String>>,
+}
+
+impl ManagedState {
+    fn matches(&self, actual: &Snapshot) -> bool {
+        self.image == actual.image
+            && self
+                .env
+                .iter()
+                .all(|(k, v)| actual.flags.get(k) == v.as_ref())
+            && actual
+                .flags
+                .keys()
+                .filter(|k| k.starts_with(FLAG_PREFIX))
+                .all(|k| self.env.get(k).is_some_and(Option::is_some))
+    }
+
+    fn patch_env(&self, actual: &Snapshot) -> BTreeMap<String, Option<String>> {
+        let mut env: BTreeMap<_, _> = actual
+            .flags
+            .keys()
+            .filter(|k| k.starts_with(FLAG_PREFIX))
+            .map(|k| (k.clone(), None))
+            .collect();
+        env.extend(self.env.clone());
+        env
+    }
+
+    fn restore(previous: &Snapshot, changed: Option<&Self>) -> Self {
+        let owns =
+            |k: &str| k.starts_with(FLAG_PREFIX) || changed.is_none_or(|s| s.env.contains_key(k));
+        let mut env: BTreeMap<_, _> = EMBED_VARS
+            .iter()
+            .filter(|k| owns(k))
+            .map(|k| (k.to_string(), None))
+            .collect();
+        env.extend(
+            previous
+                .flags
+                .iter()
+                .filter(|(k, _)| owns(k))
+                .map(|(k, v)| (k.clone(), Some(v.clone()))),
+        );
+        Self {
+            image: previous.image.clone(),
+            env,
+        }
+    }
+}
+
+/// Drift repair is a local grant; the control plane cannot enable it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DriftMode {
+    #[default]
+    Report,
+    Repair,
 }
 
 /// What the agent keeps between rounds, beside the telemetry spool.
@@ -479,6 +555,9 @@ pub struct AgentState {
     /// What was said of it, said again each round.
     #[serde(default)]
     pub status: Option<Status>,
+    /// The accepted fields of a healthy generation, never replaced by a different same-generation payload.
+    #[serde(default)]
+    pub applied: Option<ManagedState>,
     #[serde(default)]
     pub in_flight: Option<InFlight>,
     /// The control plane's key, when neither the credential nor the environment pinned it.
@@ -556,8 +635,17 @@ impl Rollout {
 #[async_trait::async_trait]
 pub trait Target: Send + Sync {
     async fn snapshot(&self) -> Result<Snapshot>;
+    /// Check every workload this target owns, including cells.
+    async fn matches(&self, desired: &ManagedState) -> Result<bool> {
+        Ok(desired.matches(&self.snapshot().await?))
+    }
     /// Run `image`, setting each variable to its value or removing it (None), in one change.
     async fn set(&self, image: &str, env: &BTreeMap<String, Option<String>>) -> Result<()>;
+    /// Apply only this specification's fields; clear extra flags independently on every workload.
+    async fn set_managed(&self, desired: &ManagedState) -> Result<()> {
+        self.set(&desired.image, &desired.patch_env(&self.snapshot().await?))
+            .await
+    }
     async fn rollout(&self) -> Result<Rollout>;
     /// Replace every replica, keeping the template.
     async fn restart(&self) -> Result<()>;
@@ -778,6 +866,18 @@ impl Target for Kubernetes {
         self.snapshot_of(&self.get().await?)
     }
 
+    async fn matches(&self, desired: &ManagedState) -> Result<bool> {
+        if !desired.matches(&self.snapshot().await?) {
+            return Ok(false);
+        }
+        for name in &self.also {
+            if !desired.matches(&self.snapshot_of(&self.get_of(name).await?)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn sync_also(&self) -> Result<()> {
         if self.also.is_empty() {
             return Ok(());
@@ -808,6 +908,20 @@ impl Target for Kubernetes {
         self.patch(&self.deployment, &patch).await?;
         for d in &self.also {
             self.patch(d, &patch).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_managed(&self, desired: &ManagedState) -> Result<()> {
+        for name in std::iter::once(&self.deployment).chain(self.also.iter()) {
+            let actual = self.snapshot_of(&self.get_of(name).await?)?;
+            if !desired.matches(&actual) {
+                self.patch(
+                    name,
+                    &self.image_patch(&desired.image, &desired.patch_env(&actual)),
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -929,6 +1043,8 @@ pub struct Config {
     /// default: it may choose none, since a switch to an API sends the deployment's text to that vendor (and
     /// `MEMSTORE_EMBED_KEY`, which names no vendor, with it).
     pub embed_providers: Vec<String>,
+    /// Report drift by default; repair only when the deployment's operator opts in.
+    pub drift_mode: DriftMode,
     /// The engine's health: `{"ok": true}` (`/healthz`), or what `/telemetry` would send, whose state
     /// must say `ok` (with `health_token`, an admin key).
     pub health_url: String,
@@ -1185,8 +1301,10 @@ impl Agent {
         if let Err(e) = self.desired(&cred).await {
             eprintln!("agent: desired state: {e:#}");
         }
-        // Not while a change is in flight: its rollback would be undone here.
-        if self.state.in_flight.is_none()
+        // Before any generation has been accepted, retain the bootstrap behavior for cells. Once
+        // enrolled in desired state, reconciliation must never copy a drifted engine to its cells.
+        if self.state.generation == 0
+            && self.state.in_flight.is_none()
             && let Err(e) = self.target.sync_also().await
         {
             eprintln!("agent: cells: {e:#}");
@@ -1241,16 +1359,27 @@ impl Agent {
         if d.generation == 0 {
             return Ok(());
         }
+        let same = d.generation == self.state.generation;
         if !should_apply(self.state.generation, d.generation) {
             if d.generation < self.state.generation {
                 eprintln!(
                     "agent: generation {} is older than {}, ignored",
                     d.generation, self.state.generation
                 );
-            } else if let Some(s) = &self.state.status {
-                self.report(cred, s).await;
+                return Ok(());
             }
-            return Ok(());
+            let Some(s) = self.state.status.clone() else {
+                return Ok(());
+            };
+            if s.phase != Phase::Healthy {
+                self.report(cred, &s).await;
+                return Ok(());
+            }
+            if let Some(applied) = self.state.applied.clone() {
+                return self.reconcile(cred, &d.policy, s, applied).await;
+            }
+            // An older state file has no accepted spec. Bootstrap it from this signed generation,
+            // with the same field validation and local embedding policy as a new generation.
         }
         let status = |phase, code: Option<&str>| Status {
             generation: d.generation,
@@ -1313,60 +1442,28 @@ impl Agent {
                 .conclude(cred, status(Phase::Failed, Some("bad_policy")))
                 .await;
         }
+        let managed = ManagedState {
+            image: image.clone(),
+            env: wanted.clone(),
+        };
+        if same {
+            self.state.applied = Some(managed.clone());
+            self.state.save(&self.cfg.state)?;
+            return self
+                .reconcile(cred, &d.policy, status(Phase::Healthy, None), managed)
+                .await;
+        }
         if !d.apply_now && !in_window(&d.policy.windows, Utc::now()) {
             self.report(cred, &status(Phase::WaitingWindow, None)).await;
             return Ok(());
         }
-        // The image must be ours: signed for exactly this digest by the pinned key.
-        let digest = d
-            .image
-            .as_ref()
-            .map(|i| i.digest.as_str())
-            .unwrap_or_default();
-        match &self.cfg.cosign_key {
-            Some(key) => match self
-                .registry
-                .verify(&self.cfg.image_repository, digest, key)
-                .await
-            {
-                Ok(()) => {}
-                Err(Refusal::Unreachable(e)) => {
-                    // Nothing known either way: said, not kept, so the next round looks again.
-                    eprintln!(
-                        "agent: generation {}: reading the signatures of {image}: {e:#}",
-                        d.generation
-                    );
-                    self.report(cred, &status(Phase::Failed, Some("registry_unreachable")))
-                        .await;
-                    return Ok(());
-                }
-                Err(r) => {
-                    // Kept like a rollback: this generation is never tried again.
-                    eprintln!(
-                        "agent: generation {}: {image} {}; nothing applied",
-                        d.generation,
-                        r.code()
-                    );
-                    return self
-                        .conclude(cred, status(Phase::Failed, Some(r.code())))
-                        .await;
-                }
-            },
-            None if self.cfg.allow_unsigned_images => eprintln!(
-                "agent: WARNING: applying generation {} ({image}) WITHOUT a signature check \
-                 (MEMSTORE_AGENT_ALLOW_UNSIGNED=1)",
-                d.generation
-            ),
-            None => {
-                // Said each round, not kept: once a key is pinned the generation is checked and applied.
-                eprintln!(
-                    "agent: generation {}: no cosign key pinned (MEMSTORE_AGENT_COSIGN_KEY); nothing applied",
-                    d.generation
-                );
-                self.report(cred, &status(Phase::Failed, Some("signature_unverifiable")))
-                    .await;
-                return Ok(());
+        if let Err(code) = self.check_image(&image).await {
+            let s = status(Phase::Failed, Some(code));
+            if matches!(code, "signature_missing" | "signature_invalid") {
+                return self.conclude(cred, s).await;
             }
+            self.report(cred, &s).await;
+            return Ok(());
         }
         let previous = match self.target.snapshot().await {
             Ok(s) => s,
@@ -1378,68 +1475,215 @@ impl Agent {
                 return Ok(());
             }
         };
-        // A flag the new generation no longer names is removed; embeddings it doesn't name stay as they are.
-        for old in previous.flags.keys().filter(|k| k.starts_with(FLAG_PREFIX)) {
-            wanted.entry(old.clone()).or_insert(None);
-        }
         self.report(cred, &status(Phase::Applying, None)).await;
         let f = InFlight {
             generation: d.generation,
             version: d.image.as_ref().map(|i| i.tag.clone()).unwrap_or_default(),
             previous,
             started: Utc::now(),
+            desired: Some(managed),
+            rollback: None,
+            repair: false,
         };
-        // Kept before the change, so an agent stopped part way finishes or rolls back this one.
         self.state.in_flight = Some(f.clone());
         self.state.save(&self.cfg.state)?;
-        if let Err(e) = self.target.set(&image, &wanted).await {
-            eprintln!("agent: applying generation {}: {e:#}", d.generation);
-            self.state.in_flight = None;
-            return self
-                .conclude(cred, status(Phase::Failed, Some("patch_failed")))
-                .await;
-        }
         self.finish(cred, f).await
     }
 
-    /// Wait out an upgrade's rollout and the engine's health; roll back on either failing.
-    async fn finish(&mut self, cred: &Credential, f: InFlight) -> Result<()> {
+    async fn check_image(&self, image: &str) -> std::result::Result<(), &'static str> {
+        let digest = image.rsplit_once('@').map(|(_, d)| d).ok_or("bad_image")?;
+        match &self.cfg.cosign_key {
+            Some(key) => self
+                .registry
+                .verify(&self.cfg.image_repository, digest, key)
+                .await
+                .map_err(|r| {
+                    eprintln!("agent: image signature: {r:?}");
+                    r.code()
+                }),
+            None if self.cfg.allow_unsigned_images => {
+                eprintln!(
+                    "agent: WARNING: applying {image} WITHOUT a signature check (MEMSTORE_AGENT_ALLOW_UNSIGNED=1)"
+                );
+                Ok(())
+            }
+            None => Err("signature_unverifiable"),
+        }
+    }
+
+    /// Compare actual state on every round, without reinterpreting an accepted generation's fields.
+    async fn reconcile(
+        &mut self,
+        cred: &Credential,
+        policy: &Policy,
+        mut status: Status,
+        desired: ManagedState,
+    ) -> Result<()> {
+        let matches = match self.target.matches(&desired).await {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("agent: checking drift: {e:#}");
+                status.phase = Phase::Failed;
+                status.code = Some("target_unreadable".into());
+                self.report(cred, &status).await;
+                return Ok(());
+            }
+        };
+        if matches {
+            match self.target.rollout().await {
+                Ok(r) if r.complete() && self.healthy().await => {}
+                Ok(r) if r.complete() => {
+                    status.phase = Phase::Failed;
+                    status.code = Some("health_failed".into());
+                }
+                Ok(r) if r.stalled => {
+                    status.phase = Phase::Failed;
+                    status.code = Some("rollout_stalled".into());
+                }
+                Ok(_) => {
+                    status.phase = Phase::Applying;
+                    status.code = Some("rollout_pending".into());
+                }
+                Err(_) => {
+                    status.phase = Phase::Failed;
+                    status.code = Some("target_unreadable".into());
+                }
+            }
+            self.report(cred, &status).await;
+            return Ok(());
+        }
+        status.phase = Phase::Failed;
+        status.code = Some("drift_detected".into());
+        if self.cfg.drift_mode == DriftMode::Report {
+            self.report(cred, &status).await;
+            return Ok(());
+        }
+        // A past install-now request does not grant future repairs a maintenance-window exemption.
+        if !policy.windows.iter().all(Window::valid) {
+            status.code = Some("bad_policy".into());
+            self.report(cred, &status).await;
+            return Ok(());
+        }
+        if !in_window(&policy.windows, Utc::now()) {
+            status.phase = Phase::WaitingWindow;
+            self.report(cred, &status).await;
+            return Ok(());
+        }
+        // An operator may have narrowed this local grant since the generation was installed.
+        if let Some(Some(provider)) = desired.env.get("MEMSTORE_EMBED")
+            && !self.cfg.embed_providers.contains(provider)
+        {
+            status.code = Some("embedding_not_allowed".into());
+            self.report(cred, &status).await;
+            return Ok(());
+        }
+        if let Err(code) = self.check_image(&desired.image).await {
+            status.code = Some(code.into());
+            self.report(cred, &status).await;
+            return Ok(());
+        }
+        let f = InFlight {
+            generation: status.generation,
+            version: status.version.clone().unwrap_or_default(),
+            previous: self.target.snapshot().await?,
+            desired: Some(desired),
+            started: Utc::now(),
+            rollback: None,
+            repair: true,
+        };
+        self.state.in_flight = Some(f.clone());
+        self.state.save(&self.cfg.state)?;
+        status.phase = Phase::Applying;
+        status.code = Some("drift_repair".into());
+        self.report(cred, &status).await;
+        self.finish(cred, f).await
+    }
+
+    /// Resume the persisted phase, including a crash before its first patch or during rollback.
+    async fn finish(&mut self, cred: &Credential, mut f: InFlight) -> Result<()> {
         let status = |phase, code: Option<&str>| Status {
             generation: f.generation,
             phase,
             version: Some(f.version.clone()).filter(|t| is_tag(t)),
             code: code.map(String::from),
         };
-        let deadline = f.started
-            + chrono::Duration::from_std(self.cfg.rollout_timeout)
-                .unwrap_or(chrono::Duration::days(1));
-        let failure = match self.wait_rollout(deadline).await {
-            Err(code) => Some(code),
-            Ok(()) if self.wait_healthy().await => None,
-            Ok(()) => Some("health_failed"),
-        };
-        let Some(code) = failure else {
+        if f.repair && self.cfg.drift_mode != DriftMode::Repair {
             self.state.in_flight = None;
-            return self.conclude(cred, status(Phase::Healthy, None)).await;
-        };
-        eprintln!(
-            "agent: generation {} {code}; rolling back to {}",
-            f.generation, f.previous.image
-        );
-        let current = self.target.snapshot().await.unwrap_or_default();
-        let mut env: BTreeMap<String, Option<String>> =
-            current.flags.keys().map(|k| (k.clone(), None)).collect();
-        for (k, v) in &f.previous.flags {
-            env.insert(k.clone(), Some(v.clone()));
+            return self
+                .conclude(cred, status(Phase::Failed, Some("repair_disabled")))
+                .await;
         }
-        let back = self.target.set(&f.previous.image, &env).await;
-        self.state.in_flight = None;
-        let s = match back {
-            Ok(()) => status(Phase::RolledBack, Some(code)),
-            Err(e) => {
-                eprintln!("agent: rolling back: {e:#}");
-                status(Phase::Failed, Some("rollback_failed"))
+        if f.rollback.is_none() {
+            let failure = if let Some(desired) = &f.desired {
+                let applied = match self.target.matches(desired).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.target.set_managed(desired).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = applied {
+                    eprintln!("agent: applying generation {}: {e:#}", f.generation);
+                    Some("patch_failed")
+                } else {
+                    let deadline =
+                        f.started + chrono::Duration::from_std(self.cfg.rollout_timeout)?;
+                    match self.wait_rollout(deadline).await {
+                        Err(code) => Some(code),
+                        Ok(()) if !self.wait_healthy().await => Some("health_failed"),
+                        Ok(()) if !self.target.matches(desired).await.unwrap_or(false) => {
+                            Some("drift_detected")
+                        }
+                        Ok(()) => None,
+                    }
+                }
+            } else {
+                // Old state files did not keep the intended image. Never certify the old healthy
+                // workload as the new version after a crash before the patch.
+                Some("interrupted")
+            };
+            let Some(code) = failure else {
+                self.state.applied = f.desired.clone();
+                self.state.in_flight = None;
+                return self.conclude(cred, status(Phase::Healthy, None)).await;
+            };
+            if f.repair {
+                self.state.in_flight = None;
+                return self.conclude(cred, status(Phase::Failed, Some(code))).await;
             }
+            f.rollback = Some(Rollback {
+                started: Utc::now(),
+                code: code.into(),
+            });
+            self.state.in_flight = Some(f.clone());
+            self.state.save(&self.cfg.state)?;
+        }
+        let rollback = f.rollback.as_ref().expect("rollback phase recorded");
+        self.report(cred, &status(Phase::Applying, Some("rollback_in_progress")))
+            .await;
+        let previous = ManagedState::restore(&f.previous, f.desired.as_ref());
+        let restored = match self.target.matches(&previous).await {
+            Ok(true) => Ok(()),
+            Ok(false) => self.target.set_managed(&previous).await,
+            Err(e) => Err(e),
+        };
+        let code = if let Err(e) = restored {
+            eprintln!("agent: rolling back: {e:#}");
+            Some("rollback_failed")
+        } else {
+            let deadline = rollback.started + chrono::Duration::from_std(self.cfg.rollout_timeout)?;
+            match self.wait_rollout(deadline).await {
+                Err("rollout_timeout") => Some("rollback_timeout"),
+                Err(_) => Some("rollback_stalled"),
+                Ok(()) if !self.wait_healthy().await => Some("rollback_unhealthy"),
+                Ok(()) if !self.target.matches(&previous).await.unwrap_or(false) => {
+                    Some("rollback_drift")
+                }
+                Ok(()) => None,
+            }
+        };
+        self.state.in_flight = None;
+        let s = match code {
+            Some(code) => status(Phase::Failed, Some(code)),
+            None => status(Phase::RolledBack, Some(&rollback.code)),
         };
         self.conclude(cred, s).await
     }
@@ -1498,6 +1742,9 @@ impl Agent {
     async fn conclude(&mut self, cred: &Credential, s: Status) -> Result<()> {
         self.state.generation = self.state.generation.max(s.generation);
         self.state.status = Some(s.clone());
+        if s.phase != Phase::Healthy {
+            self.state.applied = None;
+        }
         self.state.save(&self.cfg.state)?;
         self.report(cred, &s).await;
         Ok(())

@@ -135,6 +135,8 @@ agents never run at once.
 | `MEMSTORE_AGENT_STATE` | The agent's state (default: `agent.state.json` beside the telemetry spool) |
 | `MEMSTORE_TELEMETRY_MIRROR` | The engine's telemetry mirror on a volume the agent shares. This lets `drain_spool` and `clear_spool` act |
 | `MEMSTORE_AGENT_POLL_SECONDS`, `_ROLLOUT_TIMEOUT_SECONDS`, `_HEALTH_TIMEOUT_SECONDS` | 30, 600, 120 |
+| `MEMSTORE_AGENT_DRIFT_MODE` | `report` (default) or `repair`: report drift, or restore the accepted generation inside its maintenance windows |
+| `MEMSTORE_AGENT_EMBED_PROVIDERS` | Comma-separated providers the agent may choose; empty by default. Match the admission policy's `embedProviders` list, including the original provider for rollback |
 | `MEMSTORE_AGENT_TARGET` | `kubernetes`. `cloud-run` and `snowflake` are not built yet |
 | `MEMSTORE_AGENT_COSIGN_KEY` | A PEM P-256 public key: images must carry a cosign signature by it (see above) |
 | `MEMSTORE_AGENT_ALLOW_UNSIGNED` | `1`: with no key, apply images with no signature check (warned of) |
@@ -154,6 +156,8 @@ other than an update of the engine's Deployment itself that changes only these:
 
 - the `memstore` container's image, from your repository and pinned by digest;
 - its `MEMSTORE_FLAG_*` variables, with the literal value `0` or `1`;
+- `MEMSTORE_EMBED`, `MEMSTORE_EMBED_MODEL` and `MEMSTORE_EMBED_DIMS`, only when the operator allows
+  embedding changes in both the agent and admission policy, with literal, bounded values;
 - the pod template's `kubectl.kubernetes.io/restartedAt` annotation.
 
 The policy names every field of DeploymentSpec, ObjectMeta, PodSpec and Container as of Kubernetes
@@ -170,6 +174,14 @@ repository in its image pattern to yours, as in the rest of the manifest. Three 
   itself, so reading it without `has()` is an error, and with `failurePolicy: Fail` that error
   refuses every patch.
 
+Embedding changes are off by default. To allow them, set `MEMSTORE_AGENT_EMBED_PROVIDERS` on the agent
+and the policy's `embedProviders` list to the same providers (`local`, `openai`, `openrouter`). Include
+the existing provider so rollback can restore it. The policy accepts a model of 1–128 letters, digits
+or `/ . _ : -`, and dimensions from 1 to 8192. Secret references, API URLs, keys and every other
+variable remain immutable. Removing all embedding variables restores the deployment's implicit default;
+when allowing embedding changes, that default must also be acceptable to the customer. The agent's
+service account cannot change this policy.
+
 ## An upgrade
 
 1. Outside the customer's windows (UTC, Sunday is day 0, and a window may run past midnight or into
@@ -184,11 +196,41 @@ repository in its image pattern to yours, as in the rest of the manifest. Three 
    is updated and available, with no old one left. Then the engine must answer healthy.
 5. Then it reports `healthy`. If the rollout times out or stalls (`rollout_timeout`, `rollout_stalled`),
    or the engine isn't healthy (`health_failed`), it patches the previous image and flags back and
-   reports `rolled_back` with that code. It doesn't try that generation again; each round it says
-   `rolled_back` again until a newer generation comes.
+   reports `applying` with `rollback_in_progress` while it restores the previous image and settings.
+   It reports `rolled_back` with the original failure code only after the engine and every configured
+   cell have rolled out, match the restored settings, and the engine answers healthy. A failed rollback
+   reports `failed` with `rollback_failed`, `rollback_timeout`, `rollback_stalled`, `rollback_unhealthy`
+   or `rollback_drift`. It does not try a failed or rolled-back generation again; a newer generation
+   is required.
 
-The agent records an upgrade under way before it patches. An agent that restarts part way finishes it
-or rolls it back.
+The agent records the intended configuration before it patches, and records the rollback phase before
+restoring anything. A restart resumes that phase. A partial patch across the engine and cells also
+enters rollback. An in-flight record written by an older agent lacks the intended configuration, so
+it is conservatively rolled back with `interrupted` rather than certifying whatever happens to run.
+
+## Continuous reconciliation
+
+After a generation becomes healthy, each signed poll compares its accepted image and managed settings
+with the engine and every configured cell. A changed payload with the same generation cannot replace
+the accepted configuration. An older healthy state file is initialized from the signed desired state.
+Flags are authoritative: extra flags count as drift. Embeddings omitted from the accepted specification
+remain operator-managed.
+
+`MEMSTORE_AGENT_DRIFT_MODE` (`--drift-mode`) is local to the agent:
+
+- `report` (default): report `failed` / `drift_detected` without patching any workload.
+- `repair`: restore the accepted specification inside the current maintenance windows. Outside them,
+  report `waiting_window` / `drift_detected`. A past `apply_now` does not bypass windows for later
+  repairs. Before repairing, recheck the image signature and the local embedding-provider allowlist.
+
+A repair reports `applying` / `drift_repair`, then `healthy` only after rollout, health and configuration
+checks pass. A failed repair stops that generation until a newer one arrives; it never rolls back to
+the drifted configuration. If the configuration matches but the deployment is still rolling out or the
+engine is unhealthy, its reported status reflects that observation instead of repeating an old healthy
+status. Report-only drift clears when the operator restores the accepted configuration.
+
+The status wire format is unchanged: recovery uses the existing `applying` phase with a bounded code,
+so this agent can run against the existing control plane.
 
 ## Actions
 
