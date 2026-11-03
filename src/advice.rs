@@ -2337,7 +2337,9 @@ fn map_items_in(
         }
         item.clear();
     };
-    for line in note.lines() {
+    let lines: Vec<&str> = note.lines().collect();
+    let indented = |l: &str| !l.trim().is_empty() && l.starts_with([' ', '\t']);
+    for (i, &line) in lines.iter().enumerate() {
         if let Some(h) = line.strip_prefix("## ") {
             flush(&mut item, section, &mut out);
             section = sections
@@ -2349,8 +2351,16 @@ fn map_items_in(
             continue;
         }
         let starts = item_text(line).is_some();
-        let continues =
-            !item.is_empty() && !line.trim().is_empty() && line.starts_with([' ', '\t']);
+        // A blank line inside an item, one whose next non-blank line is indented, keeps the item going: a lesson can
+        // run to a second paragraph with its citation at the end, and splitting it there would drop the first part
+        // as uncited and leave the rest in the note unchecked.
+        let continues = !item.is_empty()
+            && (indented(line)
+                || (line.trim().is_empty()
+                    && lines[i + 1..]
+                        .iter()
+                        .find(|l| !l.trim().is_empty())
+                        .is_some_and(|l| indented(l))));
         match (section.is_empty(), starts, continues) {
             (true, _, _) => out.push(line.to_string()),
             (false, true, _) => {
