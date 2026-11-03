@@ -8,8 +8,8 @@
 //!
 //! | alert | condition | warning | critical |
 //! |---|---|---|---|
-//! | `http_5xx_rate` | share of 5xx answers over the last 5 min, with at least 20 requests | above 5% | above 20% |
-//! | `p99_latency` | p99 duration of reads (every route but [`UNTIMED_ROUTES`]) over the last 5 min, with at least 100 of them | above 2 s | above 5 s |
+//! | `http_5xx_rate` | share of 5xx answers over the last 5 min, with at least 20 requests (the probes' left out) | above 5% | above 20% |
+//! | `p99_latency` | p99 duration of reads (every route but [`UNTIMED_ROUTES`] and the probes') over the last 5 min, with at least 100 of them | above 2 s | above 5 s |
 //! | `disk_usage` | the fullest of the disks the server writes (warehouse, index, telemetry, temp) | above 85% | above 95% |
 //! | `directory_blocked` | the directory log holds a change newer than this engine reads | | while it holds |
 //! | `extraction_backlog` | episodes the extraction round finds waiting, above 100 for 15 min | while it holds | |
@@ -88,12 +88,14 @@ pub const KEY_REFUSAL_WINDOW: TimeDelta = TimeDelta::minutes(10);
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Readings {
-    /// Requests answered.
+    /// Requests answered, but the probes' ([`crate::audit::PROBES`]): a warming server's readiness probe is
+    /// answered 503 every few seconds, which no caller sees, and counted here it made each deploy's warm-ups
+    /// a 5xx rate (and padded `p99_latency`'s minimum with answers that aren't reads).
     pub requests: u64,
     /// Of those, answered with a 5xx.
     pub requests_5xx: u64,
-    /// The request-duration histogram over every route but [`UNTIMED_ROUTES`]: (upper bound in seconds,
-    /// requests at or under it), bounds ascending, the last one infinite.
+    /// The request-duration histogram over every route but [`UNTIMED_ROUTES`] and the probes': (upper bound
+    /// in seconds, requests at or under it), bounds ascending, the last one infinite.
     #[serde(with = "bounds")]
     pub latency: Vec<(f64, u64)>,
     /// The fullest disk the server writes, as the share used (0 to 1); none when none could be read.
@@ -192,13 +194,21 @@ impl Combined {
 }
 
 impl Readings {
-    /// The request counts from a server's metrics, over every route, and the duration histogram, over its
-    /// reads.
+    /// The request counts from a server's metrics, over every route but the probes', and the duration
+    /// histogram, over its reads.
     pub fn from_metrics(&mut self, m: &crate::metrics::Metrics) {
         use prometheus::core::Collector;
+        let probe = |labels: &[prometheus::proto::LabelPair]| {
+            labels
+                .iter()
+                .any(|l| l.name() == "route" && crate::audit::PROBES.contains(&l.value()))
+        };
         let (mut all, mut bad) = (0, 0);
         for f in m.requests.collect() {
             for c in f.get_metric() {
+                if probe(c.get_label()) {
+                    continue;
+                }
                 let n = c.get_counter().get_value() as u64;
                 all += n;
                 if c.get_label()
@@ -213,9 +223,10 @@ impl Readings {
         let mut total = 0;
         for f in m.request_seconds.collect() {
             for h in f.get_metric() {
-                if h.get_label()
-                    .iter()
-                    .any(|l| l.name() == "route" && UNTIMED_ROUTES.contains(&l.value()))
+                if probe(h.get_label())
+                    || h.get_label()
+                        .iter()
+                        .any(|l| l.name() == "route" && UNTIMED_ROUTES.contains(&l.value()))
                 {
                     continue;
                 }

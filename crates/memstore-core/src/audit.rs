@@ -238,8 +238,12 @@ impl Reason {
     }
 }
 
-/// The routes the server answers on (`other`: anything else).
-const ROUTES: [&str; 24] = [
+/// The routes the server answers on (`other`: anything else). The probes' ([`PROBES`]) among them, so their
+/// answers are counted apart from callers'.
+const ROUTES: [&str; 27] = [
+    "/ready",
+    "/health",
+    "/healthz",
     "/search",
     "/agent/run",
     "/query",
@@ -265,6 +269,10 @@ const ROUTES: [&str; 24] = [
     "/sessions",
     "/sessions/end",
 ];
+
+/// The routes the kubelet's probes ask: readiness (`/ready`, 503 while the server warms up or stops: the
+/// answer the probe is for, never sent to a caller, who is routed only to a ready server) and liveness.
+pub const PROBES: [&str; 3] = ["/ready", "/health", "/healthz"];
 
 /// A request path as it may be stored: one of the server's routes, never the caller's own text.
 pub fn route(path: &str) -> &'static str {
