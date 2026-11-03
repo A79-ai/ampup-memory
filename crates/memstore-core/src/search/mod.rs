@@ -933,7 +933,8 @@ async fn warm_keywords(ds: &Dataset) {
 /// still gets it at once and starts a check for a newer one in the background (one at a time per index),
 /// as cached tables are refreshed: opening `files` is a few object-store round trips, which every read
 /// would otherwise wait for. A reader waits only for the first open, or once the copy is older than the
-/// hard staleness limit. This process's own updates drop the copy, so it reads them at once.
+/// hard staleness limit, and then for the check under way ([`recheck`] runs one at a time). This
+/// process's own updates drop the copy, so it reads them at once.
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     let base = store.index_base();
     let uri = base_uri(base, scope);
@@ -943,18 +944,18 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
         if age < store.max_staleness() {
             return Ok(o.clone());
         }
+        if RECHECKING.lock().unwrap().insert(uri.clone()) {
+            let (base, scope, o) = (base.to_string(), scope.clone(), o.clone());
+            tokio::spawn(async move {
+                if let Err(e) = recheck(&base, &scope, Some(o)).await {
+                    eprintln!(
+                        "memstore: checking the search index of {scope} failed (searching the one open): {e:#}"
+                    );
+                }
+                RECHECKING.lock().unwrap().remove(&base_uri(&base, &scope));
+            });
+        }
         if age < store.hard_staleness() {
-            if RECHECKING.lock().unwrap().insert(uri.clone()) {
-                let (base, scope, o) = (base.to_string(), scope.clone(), o.clone());
-                tokio::spawn(async move {
-                    if let Err(e) = recheck(&base, &scope, Some(o)).await {
-                        eprintln!(
-                            "memstore: checking the search index of {scope} failed (searching the one open): {e:#}"
-                        );
-                    }
-                    RECHECKING.lock().unwrap().remove(&base_uri(&base, &scope));
-                });
-            }
             return Ok(o.clone());
         }
     }
@@ -963,6 +964,10 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
 
 /// Indexes whose re-check is under way (see [`open_cached`]).
 static RECHECKING: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One re-check of an index at a time (see [`recheck`]).
+static TURNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Bumped whenever open indexes are dropped (an update wrote, an index was deleted): a re-check that began
@@ -976,12 +981,33 @@ fn drop_open(drop: impl Fn(&str) -> bool) {
 }
 
 /// The scope's index as it is now: `cached`'s handles when `files` hasn't changed since, else opened again.
+/// One at a time per index: one that waited for its turn takes what the one before it opened, if that one
+/// finished after it asked, rather than open the same version again. Opening a new version loads its keyword
+/// postings first ([`warm_keywords`]), and readers past the hard staleness limit each ran a check of their
+/// own: on ampup on Nov 3, with agent sessions searching it ~20 times a minute, 70 such loads overlapped,
+/// took a median 68 s and up to 20 minutes, and every search of the org waited on one until its caller gave
+/// up.
 async fn recheck(
     base: &str,
     scope: &Scope,
     cached: Option<Arc<OpenIndex>>,
 ) -> Result<Arc<OpenIndex>> {
     let uri = base_uri(base, scope);
+    let asked = std::time::Instant::now();
+    let turn = TURNS
+        .lock()
+        .unwrap()
+        .entry(uri.clone())
+        .or_default()
+        .clone();
+    let _turn = turn.lock().await;
+    let current = OPEN.lock().unwrap().get(&uri).cloned();
+    if let Some(o) = &current
+        && o.checked >= asked
+    {
+        return Ok(o.clone());
+    }
+    let cached = current.or(cached);
     let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     let unchanged = match &cached {
         Some(o) => match open_part(base, scope, Part::Files).await? {
@@ -2834,8 +2860,91 @@ pub fn fact_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Distinct terms a keyword query keeps at most.
-const MAX_TERMS: usize = 256;
+/// Distinct terms a fact search's keyword query keeps at most (`MEMSTORE_RANK_MAX_TERMS`, default 64): of a
+/// longer query, the ones the fewest facts hold ([`fewest`]).
+fn max_terms() -> usize {
+    (knob("MAX_TERMS", 64.0) as usize).max(1)
+}
+
+/// Of a query with more than `max` distinct keyword terms, the `max` the fewest rows of `ds` hold
+/// ([`term_rows`]); None for a shorter one. A keyword list scores every row holding any of its terms (Lance's
+/// combined-fields search prunes none), so its time is in the rows its terms reach: a session's whole first
+/// prompt, which the memstore plugin's hook searches for (95 distinct words at the median in ampup's
+/// qa_log, cut at 256), took 6-10 s a list on ampup's facts, and a burst of agent sessions held every core
+/// of the pod with them, so that searches of the org waited until their callers gave up. A long prompt's
+/// commonest words weigh least in BM25 and cost most; its rarest (names, paths, ids) are what a keyword
+/// match is for. A term no row holds finds nothing and is left out; when the counts can't be read, the
+/// first `max` terms are searched.
+async fn fewest(ds: Option<&Dataset>, terms: &[String], max: usize) -> Option<HashSet<String>> {
+    let mut seen = HashSet::new();
+    let distinct: Vec<String> = terms.iter().filter(|t| seen.insert(*t)).cloned().collect();
+    if distinct.len() <= max {
+        return None;
+    }
+    let first = || Some(distinct.iter().take(max).cloned().collect());
+    let Some(ds) = ds else {
+        return first();
+    };
+    let rows = match term_rows(ds, &distinct).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("memstore: a long query's terms read in order (no term counts: {e:#})");
+            return first();
+        }
+    };
+    let mut by_rows: Vec<(usize, usize)> = rows
+        .into_iter()
+        .enumerate()
+        .filter(|(_, n)| *n > 0)
+        .map(|(i, n)| (n, i))
+        .collect();
+    by_rows.sort_unstable();
+    Some(
+        by_rows
+            .into_iter()
+            .take(max)
+            .map(|(_, i)| distinct[i].clone())
+            .collect(),
+    )
+}
+
+/// How many rows of `ds` each of `terms` is in, summed over the keyword fields ([`FTS_FIELDS`]) and each
+/// field's index segments: the postings a keyword query scores for it. Read from the index's posting lengths,
+/// which a reader loads with its postings ([`warm_keywords`]).
+async fn term_rows(ds: &Dataset, terms: &[String]) -> Result<Vec<usize>> {
+    use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
+    use lance_index::scalar::inverted::InvertedIndex;
+    use lance_tokenizer::TokenStream;
+    let mut rows = vec![0usize; terms.len()];
+    for (col, _, _) in FTS_FIELDS {
+        for meta in ds.load_indices_by_name(col).await? {
+            let index = ds
+                .open_generic_index(col, &meta.uuid, &lance_index::metrics::NoOpMetricsCollector)
+                .await?;
+            let Some(inverted) = index.as_any().downcast_ref::<InvertedIndex>() else {
+                continue;
+            };
+            // Each term as the index holds it (its analyzer stems it); one it reads as no token is in no row.
+            let mut analyzer = inverted.tokenizer();
+            let tokens: Vec<Option<String>> = terms
+                .iter()
+                .map(|t| {
+                    let mut stream = analyzer.token_stream_for_search(t);
+                    stream.advance().then(|| stream.token().text.clone())
+                })
+                .collect();
+            let asked: Vec<String> = tokens.iter().flatten().cloned().collect();
+            let (_, _, docs) = inverted.bm25_stats_for_terms(&asked, None).await?;
+            let mut docs = docs.into_iter();
+            for (n, t) in rows.iter_mut().zip(&tokens) {
+                if t.is_some() {
+                    *n += docs.next().unwrap_or(0);
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
 
 /// The keyword queries a fact search runs, each its own ranked list, and how much it weighs in a fact's
 /// keyword score: BM25F over the fields ([`FTS_FIELDS`]) with any of the terms, the same with all of them
@@ -2845,17 +2954,20 @@ const MAX_TERMS: usize = 256;
 fn keyword_queries(
     terms: &[String],
     classic: bool,
+    keep: Option<&HashSet<String>>,
 ) -> Result<Vec<(lance_index::scalar::inverted::query::FtsQuery, f32)>> {
     use lance_index::scalar::inverted::query::{
         BooleanQuery, CombinedFieldsQuery, FtsQuery, Occur, Operator, PhraseQuery,
     };
-    // The first MAX_TERMS distinct terms, in order: a query is any caller's text, up to a whole request body.
+    // The distinct terms in order, those `keep` names of a long query ([`fewest`]), else the first
+    // `max_terms()`: a query is any caller's text, up to a whole request body.
+    let kept = |t: &str| keep.is_none_or(|k| k.contains(t));
     let mut seen = HashSet::new();
     let distinct: Vec<&str> = terms
         .iter()
         .map(String::as_str)
-        .filter(|t| seen.insert(*t))
-        .take(MAX_TERMS)
+        .filter(|t| kept(t) && seen.insert(*t))
+        .take(max_terms())
         .collect();
     if distinct.is_empty() {
         return Ok(vec![]);
@@ -2891,9 +3003,9 @@ fn keyword_queries(
     // Off by default: on the relevance set, phrase matches (at 5x, and even 1x) pushed facts that repeat the
     // query's words ahead of the ones that answer it.
     let phrase = knob("PHRASE", 0.0);
-    let mut pairs: Vec<String> = terms[..terms.len().min(MAX_TERMS)]
+    let mut pairs: Vec<String> = terms
         .windows(2)
-        .filter(|w| w[0] != w[1])
+        .filter(|w| w[0] != w[1] && kept(&w[0]) && kept(&w[1]))
         .map(|w| format!("{} {}", w[0], w[1]))
         .collect();
     pairs.dedup();
@@ -2950,7 +3062,7 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
     let q = Float32Array::from(embed_text(query).await?);
     let index = open_cached(store, scope).await?;
     store.fact_files(scope, &index.held).await?;
-    let keyword = keyword_queries(&fact_terms(query), false)?;
+    let keyword = keyword_queries(&fact_terms(query), false, None)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
         for (k, _) in &keyword {
             let mut scan = ds.scan();
@@ -3050,6 +3162,8 @@ struct SlowLog {
     lists: std::sync::Mutex<Vec<String>>,
     /// The query's distinct keyword terms: a keyword list's time grows with them.
     terms: std::sync::atomic::AtomicUsize,
+    /// Of a long query's, how many were searched ([`fewest`]); 0: all of them.
+    searched: std::sync::atomic::AtomicUsize,
 }
 
 impl SlowLog {
@@ -3073,8 +3187,12 @@ impl Drop for SlowLog {
             .iter()
             .map(|(w, ms)| format!("{w} {ms:.0}"))
             .collect();
+        let searched = match self.searched.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => String::new(),
+            n => format!(", the {n} fewest facts hold searched"),
+        };
         eprintln!(
-            "slow fact search in {}: {} ms (ms since start: {}; lists: {}; {} keyword terms)",
+            "slow fact search in {}: {} ms (ms since start: {}; lists: {}; {} keyword terms{searched})",
             self.scope,
             self.t0.elapsed().as_millis(),
             phases.join(", "),
@@ -3112,6 +3230,7 @@ async fn ranked(
         took: Default::default(),
         lists: Default::default(),
         terms: Default::default(),
+        searched: Default::default(),
     };
     // The time the query names, its relative words ("last year") read as of the day it was asked, else the
     // search's date (`as_of`), else today. `MEMSTORE_RANK_TIME=0` ignores it.
@@ -3142,14 +3261,11 @@ async fn ranked(
         });
     }
     let q_terms: HashSet<String> = ordered.iter().cloned().collect();
-    slow.terms.store(
-        q_terms.len().min(MAX_TERMS),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    slow.terms
+        .store(q_terms.len(), std::sync::atomic::Ordering::Relaxed);
     // The query's words as the full-text index holds them (stemmed, stop words out), to tell which facts the
     // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
     let q_stems: HashSet<String> = stems(&ordered.join(" "));
-    let keyword = keyword_queries(&ordered, rank.classic)?;
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
     let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
     let prepare = |fact: &Fact, commit: &str| {
@@ -3227,6 +3343,12 @@ async fn ranked(
     let q_vec = q_vec?;
     let (index, current, tail) = found?;
     let current = index.trusted(current);
+    let keep = fewest(index.open.as_ref(), &ordered, max_terms()).await;
+    if let Some(k) = &keep {
+        slow.searched
+            .store(k.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+    let keyword = keyword_queries(&ordered, rank.classic, keep.as_ref())?;
     // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
     // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
     // be, so that part is skipped.
