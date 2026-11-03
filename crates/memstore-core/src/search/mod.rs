@@ -1264,11 +1264,12 @@ pub fn memory_report() -> String {
     let (passage_open, passage_rows) = passages::held();
     let (flat_parts, flat_bytes) = rows::flat_held();
     format!(
-        "lance caches {} MB, open indexes {} fact + {passage_open} passage, index rows {} fact + \
+        "lance caches {} MB, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
          {passage_rows} passage, flat vectors {flat_parts} parts {} MB, query vectors {}",
         session().size_bytes() >> 20,
         OPEN.lock().unwrap().len(),
         FACT_ROWS.len(),
+        KEYED_ROWS.len(),
         flat_bytes >> 20,
         TAIL_CACHE.lock().unwrap().len(),
     )
@@ -2667,6 +2668,21 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
         .collect())
 }
 
+/// Fact rows read by an entity's, a key's or some facts' ids ([`keyed`] scans, [`key_lookup`]), without the
+/// embedding: a search's groups read every fact of their entities, thousands for a big deal, and the embedding,
+/// which only ranking uses, is most of a row (a few KB of about 4). About 1 KB each, so at most a few hundred MB.
+/// `MEMSTORE_INDEX_KEYED_ROWS` overrides.
+const KEYED_ROWS_MAX: usize = 200_000;
+
+static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
+    std::sync::LazyLock::new(|| rows::RowCache::new(index_knob("KEYED_ROWS", KEYED_ROWS_MAX)));
+
+/// The rows `ids` of index part `ds` without their embeddings (see [`KEYED_ROWS`]), by id.
+async fn keyed_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
+    let rows = KEYED_ROWS.get(ds, &ids, FACT_COLUMNS, decode_rows).await?;
+    Ok(ids.into_iter().zip(rows).collect())
+}
+
 /// The rows `ids` of index part `ds`, by id: from the row cache, the missing ones in one read.
 async fn fact_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
     Ok(fact_rows_counted(ds, ids).await?.0)
@@ -2720,7 +2736,7 @@ pub async fn scan(
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect();
-            let rows = fact_rows(ds, ids.clone()).await?;
+            let rows = keyed_rows(ds, ids.clone()).await?;
             for id in &ids {
                 let r = &rows[id];
                 if current.contains(&r.file) && filter.matches(&r.fact) {
@@ -4093,7 +4109,7 @@ pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Ve
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        let rows = fact_rows(ds, ids.clone()).await?;
+        let rows = keyed_rows(ds, ids.clone()).await?;
         for id in &ids {
             let r = &rows[id];
             // Re-check the real fields: a value containing the separator could otherwise
@@ -4216,6 +4232,7 @@ pub async fn remove_dir(dir: &str) -> Result<()> {
 fn forget_cached() {
     drop_open(|_| true);
     FACT_ROWS.clear();
+    KEYED_ROWS.clear();
     rows::clear_flat();
     passages::forget_open("");
     new_caches();
