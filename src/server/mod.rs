@@ -1181,7 +1181,7 @@ pub async fn serve_with(
             }
         });
     }
-    // Owner reviews a decisions model decides (`crate::auto_review`), in orgs whose admins turned it on
+    // Owner reviews a decisions model decides (`crate::auto_review`), in every org unless its admins turned it off
     // (`auto_review`). Without a decisions model nothing is decided: proposals wait for their owners.
     match crate::decide::Decider::from_env() {
         Ok(Some(d)) => {

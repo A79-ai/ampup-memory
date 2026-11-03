@@ -847,7 +847,8 @@ pub struct Settings {
     pub session_branches: Option<bool>,
     /// Whether a change that waits for its owners (`crate::governance`) is decided by a decisions model instead:
     /// it approves or rejects each proposal on its evidence, recorded as `memstore:auto-review` with its model
-    /// and confidence, and an owner's own decision still overrides it. An org setting; off unless set true.
+    /// and confidence for the owners to audit; an owner may still approve what it rejected. An org setting; on
+    /// unless set false (where a decisions model is configured: without one, every proposal waits for its owners).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review: Option<bool>,
     /// Whether text written into the scope (ingest, `remember_memory`, a fact's closing reason) has its personal
@@ -1866,13 +1867,13 @@ impl Directory {
             .unwrap_or(false)
     }
 
-    /// Whether `org`'s owner reviews are decided by a decisions model (its `auto_review` setting): off unless the org
-    /// set it true.
+    /// Whether `org`'s owner reviews are decided by a decisions model (its `auto_review` setting): on unless the org
+    /// set it false.
     pub fn auto_review(&self, org: &str) -> bool {
         self.orgs
             .get(org)
             .and_then(|o| o.settings.auto_review)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Whether `org`'s admins may read each person's activity (its `activity` setting): on unless the org set it

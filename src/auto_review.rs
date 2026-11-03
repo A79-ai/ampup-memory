@@ -1,4 +1,5 @@
-//! Owner reviews a decisions model decides (`crate::decide`), in orgs that ask for it (their `auto_review` setting).
+//! Owner reviews a decisions model decides (`crate::decide`), in every org unless it turns it off (its `auto_review`
+//! setting).
 //! A change to an owned entity waits as a proposal (`memstore_core::governance`); here a model reads each one that
 //! nobody has decided, with what it changes and the text of its evidence, and approves (it publishes at once) or
 //! rejects it. Its answer binds either way, so nothing waits on a person; each decision is recorded as
@@ -40,7 +41,7 @@ pub fn every() -> std::time::Duration {
 /// The text of each piece of evidence the model reads, at most this many characters.
 const EVIDENCE_CHARS: usize = 4_000;
 
-/// Decides what waits for a decision in `scope`, when its org has `auto_review` on.
+/// Decides what waits for a decision in `scope`, unless its org turned `auto_review` off.
 /// `asked` holds the proposals (id and digest) already put to the model that it left undecided: they aren't
 /// asked again.
 pub async fn round(

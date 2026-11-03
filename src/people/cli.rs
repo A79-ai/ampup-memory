@@ -327,7 +327,7 @@ pub enum OrgCmd {
         #[arg(long)]
         session_branches: Option<bool>,
         /// Whether a change that waits for an entity's owners is decided by a decisions model instead, each decision
-        /// recorded for the owners to review, who can still override it (default false)
+        /// recorded for the owners to review, who may still approve what it rejected (default true)
         #[arg(long)]
         auto_review: Option<bool>,
         /// Replace payment card numbers, US social security numbers, IBANs and international phone numbers in text
