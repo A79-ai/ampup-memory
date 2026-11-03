@@ -1,18 +1,12 @@
-//! An index update after a scope's fact files were all rewritten clears every indexed row, and reuses their
-//! vectors only up to `MEMSTORE_INDEX_KNOWN_BYTES`: past it, the rows are embedded again, and the index
-//! still holds every fact with its vector.
+//! An index update after a scope's fact files were all rewritten clears every indexed row and writes them again
+//! with the vectors they had (`search::Reuse`), and the index still holds every fact with its vector.
 
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
 use memstore::{Episode, Fact, Principal, Scope};
 
 #[tokio::test]
-async fn a_rewritten_scope_is_indexed_again_past_the_known_vectors_cap() {
-    if !crate::own_process(
-        "index_known_cap::a_rewritten_scope_is_indexed_again_past_the_known_vectors_cap",
-    ) {
-        return;
-    }
+async fn a_rewritten_scope_is_indexed_again_with_its_vectors() {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::local_store(dir.path()).await;
     let scope = Scope::Team("t".into());
@@ -40,8 +34,6 @@ async fn a_rewritten_scope_is_indexed_again_past_the_known_vectors_cap() {
     drop(store);
     let store = crate::local_store(dir.path()).await;
 
-    // SAFETY: this test runs alone in its process (`own_process`).
-    unsafe { std::env::set_var("MEMSTORE_INDEX_KNOWN_BYTES", "1") };
     assert_eq!(memstore::search::update(&store, &scope).await.unwrap().0, 2);
     let who = Principal::new("alice", &["all"]);
     let hits = memstore::search::search(&store, &scope, memstore::MAIN, &who, "blocked", 5, None)
@@ -51,5 +43,5 @@ async fn a_rewritten_scope_is_indexed_again_past_the_known_vectors_cap() {
         .iter()
         .find(|h| h.fact.value == "blocked")
         .expect("the fact is indexed again");
-    assert!(hit.distance.is_some(), "its vector was embedded again");
+    assert!(hit.distance.is_some(), "it has its vector");
 }

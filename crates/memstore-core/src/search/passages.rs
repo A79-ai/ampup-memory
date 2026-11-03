@@ -554,44 +554,13 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             .filter(|(k, _)| progress.written(k) == 0)
             .map(|(k, _)| (*k).clone()),
     );
-    // Vectors of the rows about to be cleared, by text: a rewritten file (compaction, a new
-    // delete) mostly carries the same chunks, and embedding is the slow part of an update.
-    // Streamed a batch at a time and capped, as the fact index's are (`search::known_budget`): a scope
-    // whose episode files were all rewritten clears every passage, and ampup's hold 1.2 GiB of vectors.
-    let mut known: HashMap<String, Vec<f32>> = HashMap::new();
-    let (cap, mut held_bytes) = (search::known_budget(), 0);
-    if let Some(d) = open(&p_uri).await? {
-        'keys: for keys in clear.chunks(500) {
-            let mut batches = d
-                .scan()
-                .filter(&search::in_list(keys))?
-                .project(&["text", "vec"])?
-                .try_into_stream()
-                .await?;
-            while let Some(b) = batches.try_next().await? {
-                let (t, v) = (
-                    b.column(0).as_string::<i32>(),
-                    b.column(1).as_fixed_size_list(),
-                );
-                for i in 0..b.num_rows() {
-                    if held_bytes >= cap {
-                        eprintln!(
-                            "memstore: passage index of {}: {} known vectors kept ({} MB), the rest embedded again",
-                            scope.namespace(),
-                            known.len(),
-                            held_bytes >> 20
-                        );
-                        break 'keys;
-                    }
-                    let row = v.value(i);
-                    let f = row.as_primitive::<arrow_array::types::Float32Type>();
-                    let text = t.value(i);
-                    held_bytes += text.len() + f.len() * 4;
-                    known.insert(text.to_string(), f.values().to_vec());
-                }
-            }
-        }
+    // Where the vectors of the rows about to be cleared are (`search::Reuse`): a rewritten file (compaction, a
+    // new delete) mostly carries the same chunks. Only needed when there are files to write.
+    let mut before = vec![];
+    if !fresh.is_empty() {
+        before.extend(open(&p_uri).await?);
     }
+    let reuse = search::Reuse::of(before, &clear).await?;
     for u in [&p_uri, &f_uri] {
         if let Some(d) = open(u).await? {
             for keys in clear.chunks(500) {
@@ -679,6 +648,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
                 out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
             }
         }
+        let known = reuse.vectors(out.iter().map(|r| &r.2.text)).await;
         let missing: Vec<String> = out
             .iter()
             .map(|r| &r.2.text)
@@ -687,8 +657,6 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        // This chunk's new vectors stay apart from `known`: added to it, every passage embedded again
-        // would be held to the end and the cap would bound nothing.
         let mut embedded: HashMap<String, Vec<f32>> = HashMap::new();
         for part in missing.chunks(4096) {
             embedded.extend(

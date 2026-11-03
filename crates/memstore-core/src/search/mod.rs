@@ -636,14 +636,10 @@ fn fact_text(entity: &str, predicate: &str, value: &str) -> String {
     format!("{entity} {} {value}", predicate.replace('_', " "))
 }
 
-/// Facts table rows of one Iceberg data file, as Lance rows.
-/// `known` holds vectors already computed for a fact text; only other texts are embedded (or found in the
+/// Facts table rows of one Iceberg data file, as Lance rows, and how many of their texts had a vector to reuse.
+/// `reuse` holds vectors already computed for fact texts; only other texts are embedded (or found in the
 /// embedding cache, `embed_cache`).
-async fn to_lance(
-    data_file: &str,
-    b: &RecordBatch,
-    known: &HashMap<String, Vec<f32>>,
-) -> Result<RecordBatch> {
+async fn to_lance(data_file: &str, b: &RecordBatch, reuse: &Reuse) -> Result<(RecordBatch, usize)> {
     let col = |n: &str| crate::strings(b, n);
     let (ent, pred, val) = (col("entity"), col("predicate"), col("value"));
     let n = b.num_rows();
@@ -659,6 +655,7 @@ async fn to_lance(
     let vkey: Vec<String> = (0..n)
         .map(|i| Key::Value(&pred[i], &val[i]).text())
         .collect();
+    let known = reuse.vectors(&text).await;
     let missing: Vec<String> = text
         .iter()
         .filter(|t| !known.contains_key(*t))
@@ -683,7 +680,7 @@ async fn to_lance(
     )?);
     let ts = |n: &str| -> ArrayRef { Arc::new(Int64Array::from(crate::timestamps(b, n))) };
     let st = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
-    Ok(RecordBatch::try_new(
+    let batch = RecordBatch::try_new(
         lance_schema(),
         vec![
             st(vec![data_file.to_string(); b.num_rows()]),
@@ -724,7 +721,8 @@ async fn to_lance(
                 .map(|t| date_text(t.unwrap_or(0)))
                 .collect()),
         ],
-    )?)
+    )?;
+    Ok((batch, known.len()))
 }
 
 async fn open_part(base: &str, scope: &Scope, part: Part) -> Result<Option<Dataset>> {
@@ -1097,10 +1095,136 @@ pub fn session_budget() -> (usize, usize) {
     )
 }
 
-/// The most bytes of known vectors an index update keeps (`MEMSTORE_INDEX_KNOWN_BYTES`): 1 GiB, or a tenth of
-/// the container's memory if that is less. Rows past it are embedded again.
-pub fn known_budget() -> usize {
-    index_knob("KNOWN_BYTES", crate::metrics::sized(1 << 30, 0.1))
+/// The vectors an index update may reuse: those of the rows it is about to clear (files rewritten, re-added or
+/// gone), by text, read from the index as it was before the clear. A rewrite mostly carries the same texts, and
+/// embedding is the slow part of an update. Only where each text's row is is held (a hash of the text and the
+/// row's id, under 40 bytes a row); each chunk of the update takes the vectors it needs as it is written.
+/// Holding the vectors themselves OOM-killed the 8 GiB server (#313), and capping them at 1 GiB had ampup's
+/// facts index, 432k rows, embed 285k of them again after each nightly rewrite: 20 minutes of model calls, the
+/// index's turn held throughout.
+pub(crate) struct Reuse {
+    /// The parts as they were before the clear: their rows stay readable there for the whole update (old
+    /// versions go only once an update is done, `drop_old_versions`).
+    parts: Vec<Dataset>,
+    /// Per text (the first 16 bytes of its SHA-256), its part and row id.
+    at: HashMap<[u8; 16], (usize, u64)>,
+}
+
+impl Reuse {
+    /// Where the texts of `parts`' rows of the files `clear` are, before they are cleared.
+    pub(crate) async fn of(parts: Vec<Dataset>, clear: &[String]) -> Result<Reuse> {
+        let mut at = HashMap::new();
+        if !clear.is_empty() {
+            for (p, d) in parts.iter().enumerate() {
+                for keys in clear.chunks(500) {
+                    let mut scan = d.scan();
+                    scan.filter(&in_list(keys))?
+                        .project(&["text"])?
+                        .with_row_id();
+                    let mut batches = scan.try_into_stream().await?;
+                    while let Some(b) = batches.try_next().await? {
+                        let t = b
+                            .column_by_name("text")
+                            .context("no text")?
+                            .as_string::<i32>();
+                        let ids = b
+                            .column_by_name("_rowid")
+                            .context("no _rowid")?
+                            .as_primitive::<arrow_array::types::UInt64Type>();
+                        for i in 0..b.num_rows() {
+                            at.entry(text_hash(t.value(i))).or_insert((p, ids.value(i)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Reuse { parts, at })
+    }
+
+    /// The vectors it holds of `texts`, by text. A read that fails leaves its texts out (they are embedded): reuse
+    /// saves model calls, it never fails an update.
+    pub(crate) async fn vectors<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a String>,
+    ) -> HashMap<String, Vec<f32>> {
+        let mut wanted: Vec<Vec<(u64, String)>> = vec![vec![]; self.parts.len()];
+        let mut seen = HashSet::new();
+        for t in texts {
+            if seen.insert(t)
+                && let Some(&(p, id)) = self.at.get(&text_hash(t))
+            {
+                wanted[p].push((id, t.clone()));
+            }
+        }
+        // In row order, a run of nearby rows a take, several takes at once: a take of rows spread over the part
+        // waits on one object-store read after another (5,000 of ampup's from GCS: 13 s alone, 4 s as 16 at once).
+        let mut takes: Vec<(Dataset, Vec<(u64, String)>)> = vec![];
+        for (d, mut rows) in self.parts.iter().zip(wanted) {
+            rows.sort_unstable_by_key(|r| r.0);
+            while !rows.is_empty() {
+                let rest = rows.split_off(rows.len().min(512));
+                takes.push((d.clone(), std::mem::replace(&mut rows, rest)));
+            }
+        }
+        use futures::StreamExt;
+        let taken: Vec<_> = futures::stream::iter(takes)
+            .map(|(d, rows)| async move {
+                let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+                let got = d
+                    .take_rows(
+                        &ids,
+                        lance::dataset::ProjectionRequest::from_columns(
+                            ["text", "vec"],
+                            d.schema(),
+                        ),
+                    )
+                    .await;
+                (d, rows, got)
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        let mut out = HashMap::new();
+        for (d, rows, got) in taken {
+            let b = match got {
+                Ok(b) if b.num_rows() == rows.len() => b,
+                Ok(b) => {
+                    eprintln!(
+                        "memstore: {}: took {} rows for {} known vectors; embedding those texts",
+                        d.uri(),
+                        b.num_rows(),
+                        rows.len()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "memstore: {}: known vectors not read ({e}); embedding those texts",
+                        d.uri()
+                    );
+                    continue;
+                }
+            };
+            let (t, v) = (
+                b.column(0).as_string::<i32>(),
+                b.column(1).as_fixed_size_list(),
+            );
+            for (i, (_, text)) in rows.iter().enumerate() {
+                // A hash shared by two texts: the other's vector is no use.
+                if t.value(i) == text.as_str() {
+                    let row = v.value(i);
+                    let f = row.as_primitive::<arrow_array::types::Float32Type>();
+                    out.insert(text.clone(), f.values().to_vec());
+                }
+            }
+        }
+        out
+    }
+}
+
+fn text_hash(text: &str) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())[..16].try_into().unwrap()
 }
 
 /// The most bytes of embeddings searched without a vector index that reads keep (`MEMSTORE_INDEX_FLAT_BYTES`,
@@ -1925,49 +2049,15 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             .filter(|(k, _)| progress.written(k) == 0)
             .map(|(k, _)| k.clone()),
     );
-    // Vectors of the rows about to be cleared, by text: a rewritten or re-added file mostly
-    // carries the same facts, and embedding is the slow part of an update.
-    // Streamed a batch at a time and capped (`MEMSTORE_INDEX_KNOWN_BYTES`): a scope whose files were all
-    // rewritten clears every row, and holding all their vectors at once OOM-killed the server before the
-    // update's first chunk. Rows past the cap are embedded again.
-    let mut known: HashMap<String, Vec<f32>> = HashMap::new();
-    let cap = known_budget();
-    let mut held_bytes = 0;
-    if !clear.is_empty() {
-        'parts: for part in [Part::Open, Part::Closed] {
-            let Some(d) = open_part(base, scope, part).await? else {
-                continue;
-            };
-            let mut batches = d
-                .scan()
-                .filter(&in_list(&clear))?
-                .project(&["text", "vec"])?
-                .try_into_stream()
-                .await?;
-            while let Some(b) = batches.try_next().await? {
-                let (t, v) = (
-                    b.column(0).as_string::<i32>(),
-                    b.column(1).as_fixed_size_list(),
-                );
-                for i in 0..b.num_rows() {
-                    if held_bytes >= cap {
-                        eprintln!(
-                            "memstore: index of {}: {} known vectors kept ({} MB), the rest embedded again",
-                            scope.namespace(),
-                            known.len(),
-                            held_bytes >> 20
-                        );
-                        break 'parts;
-                    }
-                    let row = v.value(i);
-                    let f = row.as_primitive::<arrow_array::types::Float32Type>();
-                    let text = t.value(i);
-                    held_bytes += text.len() + f.len() * 4;
-                    known.insert(text.to_string(), f.values().to_vec());
-                }
-            }
+    // Where the vectors of the rows about to be cleared are (`Reuse`): a rewritten or re-added file mostly
+    // carries the same facts. Only needed when there are files to write.
+    let mut before = vec![];
+    if !files.is_empty() {
+        for part in [Part::Open, Part::Closed] {
+            before.extend(open_part(base, scope, part).await?);
         }
     }
+    let reuse = Reuse::of(before, &clear).await?;
     if !clear.is_empty() {
         store.check_fence()?;
         for part in PARTS {
@@ -2052,7 +2142,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         .flat_map(|(_, b)| b.iter())
         .map(|b| b.num_rows())
         .sum();
-    let mut n_rows = 0;
+    let (mut n_rows, mut reused) = (0, 0);
     for chunk in chunks(
         files.iter().map(|(k, b)| (k, b.as_slice())),
         |k| progress.written(k),
@@ -2064,7 +2154,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         // apply closures and supersession per reader.
         let (mut open_rows, mut closed_rows) = (vec![], vec![]);
         for (file, b) in &chunk {
-            let l = to_lance(file, b, &known).await?;
+            let (l, n) = to_lance(file, b, &reuse).await?;
+            reused += n;
             let is_open = arrow_array::BooleanArray::from_iter(
                 (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
             );
@@ -2079,7 +2170,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         let through = through(&chunk, |k| progress.written(k));
         progress.record(&through, &parts).await?;
         eprintln!(
-            "memstore: index of {}: wrote {} of {total} rows",
+            "memstore: index of {}: wrote {} of {total} rows ({reused} with the vectors they had)",
             scope.namespace(),
             resumed + n_rows
         );

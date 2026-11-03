@@ -1344,8 +1344,7 @@ pub async fn serve_with(
     let gib = |n: usize| format!("{:.2} GiB", n as f64 / (1u64 << 30) as f64);
     let (index_cache, index_metadata) = search::session_budget();
     eprintln!(
-        "memory budgets ({}): table cache {}, index cache {} and metadata {}, an index update's known vectors {}, \
-         unindexed parts' embeddings {}",
+        "memory budgets ({}): table cache {}, index cache {} and metadata {}, unindexed parts' embeddings {}",
         crate::metrics::memory_limit().map_or("no memory limit".into(), |l| format!(
             "memory limit {}",
             gib(l as usize)
@@ -1353,7 +1352,6 @@ pub async fn serve_with(
         gib(crate::cache_budget()),
         gib(index_cache),
         gib(index_metadata),
-        gib(search::known_budget()),
         gib(search::flat_budget()),
     );
     if memory_every > 0 {
