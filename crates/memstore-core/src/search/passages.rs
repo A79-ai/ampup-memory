@@ -1127,8 +1127,19 @@ pub async fn search(
     };
 
     let q_terms = query_terms(text, extra);
-    let mut fts: Vec<&str> = q_terms.iter().map(String::as_str).collect();
+    let mut fts: Vec<String> = q_terms.iter().cloned().collect();
     fts.sort_unstable();
+    // Of a longer query, the keyword list searches the `MEMSTORE_RANK_PASSAGE_MAX_TERMS` (default 256) terms
+    // the fewest passages hold ([`search::fewest`]), as a fact search does its 64: on ampup's busy pod, where
+    // agents searched with prompts of 900 words and more, passage lists took 1.4 s at the median and up to
+    // 11 s, and a 400-word query's took half as long at 256 terms. Fewer cost relevance: at 64, whole prompts
+    // of about 250 words found a relevant episode for 13 of 369 judged queries instead of 18. No budget of the
+    // rows reached, as a fact search has: a passage list costs little a row (a trimmed prompt's words, in 4
+    // times ampup's passages, 20 ms), and one changed which passages it found more than it saved.
+    let max = (search::knob("PASSAGE_MAX_TERMS", 256.0) as usize).max(1);
+    let keep = search::fewest(index.passages.as_ref(), &["text"], &fts, max, f64::INFINITY).await;
+    let searched = keep.as_ref().map_or(fts.len(), HashSet::len);
+    fts.retain(|t| keep.as_ref().is_none_or(|k| k.contains(t)));
     let fts = fts.join(" ");
     let q_vec = Float32Array::from(search::embed_text(text).await?);
     mark!("embed");
@@ -1145,7 +1156,7 @@ pub async fn search(
             // The keyword and the vector query run at once; their rows are taken in this order after.
             let mut queries = vec![];
             for by_vector in [false, true] {
-                if !by_vector && q_terms.is_empty() {
+                if !by_vector && fts.is_empty() {
                     continue;
                 }
                 let mut scan = ds.scan();
@@ -1266,11 +1277,13 @@ pub async fn search(
     if t0.elapsed() >= SLOW_SEARCH {
         let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
         eprintln!(
-            "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids; rounds: {})",
+            "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids; \
+             {searched} of {} keyword terms searched; rounds: {})",
             t0.elapsed().as_millis(),
             phases.join(", "),
             tail_len,
             narrow_len,
+            q_terms.len(),
             rounds.join(" | "),
         );
     }

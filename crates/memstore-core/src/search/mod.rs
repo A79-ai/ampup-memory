@@ -2951,70 +2951,111 @@ pub fn fact_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Distinct terms a fact search's keyword query keeps at most (`MEMSTORE_RANK_MAX_TERMS`, default 64): of a
+/// Distinct terms a fact search's keyword list searches at most (`MEMSTORE_RANK_MAX_TERMS`, default 64): of a
 /// longer query, the ones the fewest facts hold ([`fewest`]).
 fn max_terms() -> usize {
     (knob("MAX_TERMS", 64.0) as usize).max(1)
 }
 
-/// Of a query with more than `max` distinct keyword terms, the `max` the fewest rows of `ds` hold
-/// ([`term_rows`]); None for a shorter one. A keyword list scores every row holding any of its terms (Lance's
-/// combined-fields search prunes none), so its time is in the rows its terms reach: a session's whole first
-/// prompt, which the memstore plugin's hook searches for (95 distinct words at the median in ampup's
-/// qa_log, cut at 256), took 6-10 s a list on ampup's facts, and a burst of agent sessions held every core
-/// of the pod with them, so that searches of the org waited until their callers gave up. A long prompt's
-/// commonest words weigh least in BM25 and cost most; its rarest (names, paths, ids) are what a keyword
-/// match is for. A term no row holds finds nothing and is left out; when the counts can't be read, the
-/// first `max` terms are searched.
-async fn fewest(ds: Option<&Dataset>, terms: &[String], max: usize) -> Option<HashSet<String>> {
+/// The rows a fact search's keyword list may reach, as a multiple of the facts its index holds
+/// (`MEMSTORE_RANK_TERM_ROWS`, default 1.5): its terms' rows, summed over the terms and the fields ([`fewest`]).
+/// On the relevance set (126 judged queries as asked, and the same inside long prompts as the hook trims
+/// them), 2 and 1.5 changed no ranking of a query as asked, and 1.5 raised the trimmed prompts' R@8 from
+/// 0.290 to 0.295 and MRR from 0.361 to 0.376; 1 lowered R@8 to 0.286, and 0.5 to 0.245. On ampup's facts,
+/// 1.5 cut a trimmed prompt's list from 0.55-0.87 s to 0.45-0.6 s on an idle machine.
+fn term_rows_budget() -> f64 {
+    f64::from(knob("TERM_ROWS", 1.5).max(0.0))
+}
+
+/// The keyword terms a list over `cols` of `ds` searches, of `terms`: the rarest first by the rows holding them
+/// ([`term_rows`]), at most `max`, and past the rarest only while the rows they reach together stay within
+/// `budget` times the rows `ds` holds; None when that is every one of them. A fact search's keyword list
+/// scores every row holding any of its terms (Lance's combined-fields search prunes none), so its time is in
+/// the rows its terms reach, about half a second per index's worth on ampup's facts (441k) on an idle
+/// machine: a session's whole first prompt, which the memstore plugin's hook searched for (95 distinct words
+/// at the median in ampup's qa_log, cut at 256), took 6-10 s a list there, and a burst of agent sessions held
+/// every core of the pod with them, so that searches of the org waited until their callers gave up. Cut to
+/// its 64 rarest words (#536), such a list reaches a fourteenth of the index at the median (40 ms). Cut to
+/// its first and last characters by the hook instead (#539), a prompt keeps its common words, each in 5-12%
+/// of ampup's facts ("step", "agent", "issue"; "2026" is in every fact's date), and its list reached 1.3
+/// times the index at the median and 2.7 at most: 0.55-1.2 s idle, 1.3-2.6 s on the busy pod. The commonest
+/// words weigh least in BM25 and cost most; the rarest (names, paths, ids) are what a keyword match is for.
+/// When the counts can't be read, the first `max` terms are searched.
+pub(crate) async fn fewest(
+    ds: Option<&Dataset>,
+    cols: &[&str],
+    terms: &[String],
+    max: usize,
+    budget: f64,
+) -> Option<HashSet<String>> {
     let mut seen = HashSet::new();
     let distinct: Vec<String> = terms.iter().filter(|t| seen.insert(*t)).cloned().collect();
-    if distinct.len() <= max {
+    let first = || (distinct.len() > max).then(|| distinct.iter().take(max).cloned().collect());
+    if distinct.len() <= max && budget.is_infinite() {
         return None;
     }
-    let first = || Some(distinct.iter().take(max).cloned().collect());
     let Some(ds) = ds else {
         return first();
     };
-    let rows = match term_rows(ds, &distinct).await {
+    let counted = async {
+        anyhow::Ok((
+            term_rows(ds, cols, &distinct).await?,
+            ds.count_rows(None).await?,
+        ))
+    };
+    let (rows, held) = match counted.await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("memstore: a long query's terms read in order (no term counts: {e:#})");
+            eprintln!("memstore: a query's terms read in order (no term counts: {e:#})");
             return first();
         }
     };
+    // Of a query longer than `max`, a term no row holds finds nothing and is left out, rather than take the
+    // place of one that finds something; a shorter query keeps it (it costs nothing).
+    let long = distinct.len() > max;
     let mut by_rows: Vec<(usize, usize)> = rows
         .into_iter()
         .enumerate()
-        .filter(|(_, n)| *n > 0)
+        .filter(|(_, n)| *n > 0 || !long)
         .map(|(i, n)| (n, i))
         .collect();
     by_rows.sort_unstable();
-    Some(
-        by_rows
-            .into_iter()
-            .take(max)
-            .map(|(_, i)| distinct[i].clone())
-            .collect(),
-    )
+    let budget = budget * held as f64;
+    let mut reached = 0;
+    let kept: HashSet<String> = by_rows
+        .into_iter()
+        .take(max)
+        .take_while(|(n, _)| {
+            reached += n;
+            reached as f64 <= budget || reached == *n
+        })
+        .map(|(_, i)| distinct[i].clone())
+        .collect();
+    (kept.len() < distinct.len()).then_some(kept)
 }
 
-/// How many rows of `ds` each of `terms` is in, summed over the keyword fields ([`FTS_FIELDS`]) and each
-/// field's index segments: the postings a keyword query scores for it. Read from the index's posting lengths,
-/// which a reader loads with its postings ([`warm_keywords`]).
-async fn term_rows(ds: &Dataset, terms: &[String]) -> Result<Vec<usize>> {
+/// How many rows of `ds` each of `terms` is in, summed over the keyword-indexed columns `cols` and each one's
+/// index segments: the postings a keyword query scores for it. Read from the index's posting lengths, which a
+/// reader loads with its postings ([`warm_keywords`]).
+async fn term_rows(ds: &Dataset, cols: &[&str], terms: &[String]) -> Result<Vec<usize>> {
     use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
     use lance_index::scalar::inverted::InvertedIndex;
     use lance_tokenizer::TokenStream;
     let mut rows = vec![0usize; terms.len()];
-    for (col, _, _) in FTS_FIELDS {
-        for meta in ds.load_indices_by_name(col).await? {
+    let indices = ds.load_indices().await?;
+    let mut found = false;
+    for col in cols {
+        let Some(field) = ds.schema().field(col) else {
+            continue;
+        };
+        for meta in indices.iter().filter(|m| m.fields == [field.id]) {
             let index = ds
                 .open_generic_index(col, &meta.uuid, &lance_index::metrics::NoOpMetricsCollector)
                 .await?;
             let Some(inverted) = index.as_any().downcast_ref::<InvertedIndex>() else {
                 continue;
             };
+            found = true;
             // Each term as the index holds it (its analyzer stems it); one it reads as no token is in no row.
             let mut analyzer = inverted.tokenizer();
             let tokens: Vec<Option<String>> = terms
@@ -3034,6 +3075,8 @@ async fn term_rows(ds: &Dataset, terms: &[String]) -> Result<Vec<usize>> {
             }
         }
     }
+    // No keyword index to count by is no count at all, not every term in no row.
+    anyhow::ensure!(found, "no keyword index on {}", cols.join(", "));
     Ok(rows)
 }
 
@@ -3050,8 +3093,8 @@ fn keyword_queries(
     use lance_index::scalar::inverted::query::{
         BooleanQuery, CombinedFieldsQuery, FtsQuery, Occur, Operator, PhraseQuery,
     };
-    // The distinct terms in order, those `keep` names of a long query ([`fewest`]), else the first
-    // `max_terms()`: a query is any caller's text, up to a whole request body.
+    // The distinct terms in order, those `keep` names ([`fewest`]), else the first `max_terms()`: a query is
+    // any caller's text, up to a whole request body.
     let kept = |t: &str| keep.is_none_or(|k| k.contains(t));
     let mut seen = HashSet::new();
     let distinct: Vec<&str> = terms
@@ -3253,7 +3296,7 @@ struct SlowLog {
     lists: std::sync::Mutex<Vec<String>>,
     /// The query's distinct keyword terms: a keyword list's time grows with them.
     terms: std::sync::atomic::AtomicUsize,
-    /// Of a long query's, how many were searched ([`fewest`]); 0: all of them.
+    /// Of those, how many were searched ([`fewest`]); 0: all of them.
     searched: std::sync::atomic::AtomicUsize,
 }
 
@@ -3434,7 +3477,15 @@ async fn ranked(
     let q_vec = q_vec?;
     let (index, current, tail) = found?;
     let current = index.trusted(current);
-    let keep = fewest(index.open.as_ref(), &ordered, max_terms()).await;
+    let cols: Vec<&str> = FTS_FIELDS.iter().map(|f| f.0).collect();
+    let keep = fewest(
+        index.open.as_ref(),
+        &cols,
+        &ordered,
+        max_terms(),
+        term_rows_budget(),
+    )
+    .await;
     if let Some(k) = &keep {
         slow.searched
             .store(k.len(), std::sync::atomic::Ordering::Relaxed);
