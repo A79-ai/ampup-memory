@@ -52,6 +52,11 @@ impl OwnerApprovalRequired {
         e.chain().any(|c| c.is::<Self>())
     }
 
+    /// Whether `e` is this refusal, as itself or as the text the group commit hands a caller.
+    pub fn refused(e: &anyhow::Error) -> bool {
+        Self::caused(e) || Self::is_message(&format!("{e:#}"))
+    }
+
     /// Whether an error's text (`{e:#}`, its context chain included) ends in this refusal: the group commit hands
     /// each caller its outcome as text.
     pub(crate) fn is_message(e: &str) -> bool {
@@ -311,15 +316,89 @@ fn owners_of(state: &State, f: &Fact) -> BTreeSet<String> {
     .collect()
 }
 
+/// Each episode's ACL in every state the `EPISODES` rows of the commits `within` holds gave it, one per
+/// `recorded_at` (rows recorded at the same instant are one state, their ACLs a union, as
+/// [`Store::current_episodes`] reads them).
+fn acl_states(
+    rows: &[RecordBatch],
+    within: impl Fn(&str) -> bool,
+) -> HashMap<String, Vec<BTreeSet<String>>> {
+    let mut states: HashMap<(String, i64), BTreeSet<String>> = HashMap::new();
+    for b in rows {
+        let (commit, id, acl, at) = (
+            strings(b, "commit_id"),
+            strings(b, "episode_id"),
+            strings(b, "acl"),
+            timestamps(b, "recorded_at"),
+        );
+        for i in 0..b.num_rows() {
+            if !within(&commit[i]) {
+                continue;
+            }
+            states
+                .entry((id[i].clone(), at[i].unwrap_or(i64::MIN)))
+                .or_default()
+                .extend(split_list(&acl[i]).iter().map(|a| auth::norm_entry(a)));
+        }
+    }
+    let mut out: HashMap<String, Vec<BTreeSet<String>>> = HashMap::new();
+    for ((id, _), acl) in states {
+        out.entry(id).or_default().push(acl);
+    }
+    out
+}
+
+/// Who an ACL lets read: its entries but [`FORGOTTEN`], which no one holds.
+fn readers(acl: &BTreeSet<String>) -> BTreeSet<&str> {
+    acl.iter()
+        .map(String::as_str)
+        .filter(|a| *a != FORGOTTEN)
+        .collect()
+}
+
+/// Whether an ACL lets one person read at most: a single `user:`, or no one.
+fn at_most_one_reader(acl: &BTreeSet<String>) -> bool {
+    match readers(acl).into_iter().collect::<Vec<_>>().as_slice() {
+        [] => true,
+        [one] => one.starts_with("user:"),
+        _ => false,
+    }
+}
+
+/// The episodes among `states` ([`acl_states`]) that one and the same person at most may read, in every state
+/// they have had: whichever of those visibility resolves (a later state's commit withdrawn, say), no one else
+/// reads them, and handing one to another single reader isn't private (that reader didn't write it).
+/// A fact is read only by those who may read every episode it cites, and a closure ends a fact only for those
+/// who may read its episode: what cites one of these reaches one person alone, so it changes nothing the
+/// entity's owners or anyone else reads, and needs no owner (the owners couldn't read its evidence to review it
+/// either). Letting more than one person read such an episode later is what needs them
+/// ([`Store::governance_impact`]).
+fn private_episodes(states: &HashMap<String, Vec<BTreeSet<String>>>) -> HashSet<String> {
+    states
+        .iter()
+        .filter(|(_, acls)| {
+            let all: BTreeSet<String> = acls.iter().flat_map(|a| a.iter().cloned()).collect();
+            at_most_one_reader(&all)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Whether fact version `f` cites an episode only one person may read ([`private_episodes`]).
+fn private_fact(private: &HashSet<String>, f: &Fact) -> bool {
+    f.source_episodes.iter().any(|e| private.contains(e))
+}
+
 /// Per episode, the owners of the facts among `facts` that cite it. Until producers carry explicit lineage,
 /// shared evidence conservatively carries ownership. This also covers copies made by a subject merge racing
-/// the first owner assignment.
+/// the first owner assignment. A fact one person alone reads carries none ([`private_episodes`]).
 fn evidence_owners<'a>(
     state: &State,
+    private: &HashSet<String>,
     facts: impl Iterator<Item = &'a Fact>,
 ) -> HashMap<String, BTreeSet<String>> {
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for f in facts {
+    for f in facts.filter(|f| !private_fact(private, f)) {
         let required = owners_of(state, f);
         for source in &f.source_episodes {
             out.entry(source.clone())
@@ -330,12 +409,17 @@ fn evidence_owners<'a>(
     out
 }
 
-/// Who must approve fact version `f`: the owners it names, and those of every fact sharing its evidence.
+/// Who must approve fact version `f`: the owners it names, and those of every fact sharing its evidence. No one
+/// for a version only one person reads ([`private_episodes`]).
 fn required_for(
     state: &State,
+    private: &HashSet<String>,
     evidence: &HashMap<String, BTreeSet<String>>,
     f: &Fact,
 ) -> BTreeSet<String> {
+    if private_fact(private, f) {
+        return BTreeSet::new();
+    }
     let mut required = owners_of(state, f);
     for source in &f.source_episodes {
         if let Some(owners) = evidence.get(source) {
@@ -880,16 +964,24 @@ impl Store {
         for (_, f) in &decoded {
             facts.entry(f.fact_id.clone()).or_default().push(f.clone());
         }
+        let episode_rows = self.governance_rows(scope, EPISODES).await?;
+        // Who reads each episode as main stands, and once these commits land.
+        let private_before =
+            private_episodes(&acl_states(&episode_rows, |c| published.contains(c)));
+        let private = private_episodes(&acl_states(&episode_rows, |c| {
+            published.contains(c) || commits.contains(c)
+        }));
         let evidence_owners = evidence_owners(
             state,
+            &private,
             decoded
                 .iter()
                 .filter(|(c, _)| published.contains(c) || commits.contains(c))
                 .map(|(_, f)| f),
         );
-        let required_for = |f: &Fact| required_for(state, &evidence_owners, f);
-        for (commit, f) in decoded {
-            if commits.contains(&commit) {
+        let required_for = |f: &Fact| required_for(state, &private, &evidence_owners, f);
+        for (commit, f) in &decoded {
+            if commits.contains(commit) {
                 // Reusing an id under another subject must not hide its protected identity.
                 let owners: BTreeSet<_> =
                     facts[&f.fact_id].iter().flat_map(&required_for).collect();
@@ -902,8 +994,22 @@ impl Store {
                 }
             }
         }
+        let closure_rows = self.governance_rows(scope, CLOSURES).await?;
+        // Who must approve each version were none of it private: the owners a widening needs.
+        let shared_owners = crate::governance::evidence_owners(
+            state,
+            &HashSet::new(),
+            decoded
+                .iter()
+                .filter(|(c, _)| published.contains(c))
+                .map(|(_, f)| f),
+        );
         for table in [CLOSURES, QUOTES, RETRACTIONS, SCHEMAS, EPISODES, AGGREGATES] {
-            let rows = self.governance_rows(scope, table).await?;
+            let rows = match table {
+                EPISODES => episode_rows.clone(),
+                CLOSURES => closure_rows.clone(),
+                _ => self.governance_rows(scope, table).await?,
+            };
             // ACL-only changes to an existing episode remain immediate, including documents.
             // Compare every non-ACL metadata field; sharing a document key alone is insufficient.
             let signature = |b: &RecordBatch, i: usize| {
@@ -982,7 +1088,12 @@ impl Store {
                     let mut owners = BTreeSet::new();
                     match table {
                         CLOSURES | QUOTES | RETRACTIONS => {
-                            if let Some(fid) = value("fact_id") {
+                            // A closure from an episode one person alone reads ends the fact for them alone.
+                            let private_end = table == CLOSURES
+                                && value("episode_id").is_some_and(|e| private.contains(&e));
+                            if let Some(fid) = value("fact_id")
+                                && !private_end
+                            {
                                 let versions = facts
                                     .get(&fid)
                                     .ok_or_else(|| anyhow::anyhow!("unknown changed fact {fid}"))?;
@@ -1027,6 +1138,53 @@ impl Store {
                             {
                                 owners.extend(all_owners.clone());
                                 if let Some(e) = value("episode_id") {
+                                    out.evidence.insert(e);
+                                }
+                            }
+                            // Letting more than one person read an episode one person at most read: the facts
+                            // citing it and the facts it closed took no owner when they landed, as no one else
+                            // read that ([`private_episodes`]); now others would, so those facts' owners decide.
+                            // Narrowing it, handing it to another single reader, or forgetting it stays
+                            // immediate.
+                            if let Some(e) = value("episode_id")
+                                && private_before.contains(&e)
+                                && !private.contains(&e)
+                            {
+                                let raw = |f: &Fact| {
+                                    crate::governance::required_for(
+                                        state,
+                                        &HashSet::new(),
+                                        &shared_owners,
+                                        f,
+                                    )
+                                };
+                                let mut cited: BTreeSet<String> = decoded
+                                    .iter()
+                                    .filter(|(c, f)| {
+                                        published.contains(c) && f.source_episodes.contains(&e)
+                                    })
+                                    .flat_map(|(_, f)| raw(f))
+                                    .collect();
+                                for cb in closure_rows.iter() {
+                                    let (commit, fid, ep) = (
+                                        strings(cb, "commit_id"),
+                                        strings(cb, "fact_id"),
+                                        strings(cb, "episode_id"),
+                                    );
+                                    for k in 0..cb.num_rows() {
+                                        if published.contains(&commit[k]) && ep[k] == e {
+                                            cited.extend(
+                                                facts
+                                                    .get(&fid[k])
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .flat_map(raw),
+                                            );
+                                        }
+                                    }
+                                }
+                                if !cited.is_empty() {
+                                    owners.extend(cited);
                                     out.evidence.insert(e);
                                 }
                             }
@@ -2205,8 +2363,14 @@ impl Store {
         for f in decoded.iter().map(|(_, f)| f).chain(facts) {
             versions.entry(f.fact_id.as_str()).or_default().push(f);
         }
+        // The episodes one person alone reads: what only they read needs no owner ([`private_episodes`]).
+        let private = private_episodes(&acl_states(
+            &self.governance_rows(scope, EPISODES).await?,
+            |c| main.contains(c),
+        ));
         let evidence = evidence_owners(
             &state,
+            &private,
             decoded
                 .iter()
                 .filter(|(c, _)| main.contains(c))
@@ -2216,7 +2380,7 @@ impl Store {
         let protected = |id: &str| {
             versions.get(id).is_some_and(|vs| {
                 vs.iter()
-                    .any(|f| !required_for(&state, &evidence, f).is_empty())
+                    .any(|f| !required_for(&state, &private, &evidence, f).is_empty())
             })
         };
         // The episodes held back: every one a protected fact or closure cites.
@@ -2224,12 +2388,13 @@ impl Store {
         for f in facts.iter().filter(|f| protected(&f.fact_id)) {
             held.extend(f.source_episodes.iter().cloned());
         }
-        for c in closures.iter().filter(|c| protected(&c.fact_id)) {
+        let ends_shared = |c: &Closure| !private.contains(&c.episode_id) && protected(&c.fact_id);
+        for c in closures.iter().filter(|c| ends_shared(c)) {
             held.insert(c.episode_id.clone());
         }
         let waits =
             |f: &Fact| protected(&f.fact_id) || f.source_episodes.iter().any(|e| held.contains(e));
-        let ends = |c: &Closure| protected(&c.fact_id) || held.contains(&c.episode_id);
+        let ends = |c: &Closure| ends_shared(c) || held.contains(&c.episode_id);
         let (staged, landed): (Vec<Fact>, Vec<Fact>) =
             facts.iter().cloned().partition(|f| waits(f));
         let (staged_ends, landed_ends): (Vec<Closure>, Vec<Closure>) =

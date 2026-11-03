@@ -6015,6 +6015,44 @@ impl Store {
         Ok(newest.into_iter().map(|(id, (_, e))| (id, e)).collect())
     }
 
+    /// What of `held` (stored episodes under a new ACL, refused as letting others read what an entity's owners
+    /// must approve first, `governance::private_episodes`) takes readers away, now: each one's current readers
+    /// the new ACL drops lose it at once (under [`FORGOTTEN`] when none stay), and only the widening waits.
+    pub async fn revoke_held(&self, scope: &Scope, actor: &str, held: &[Episode]) -> Result<()> {
+        let current = self.current_episodes(scope).await?;
+        let norm = |acl: &[String]| -> BTreeSet<String> {
+            acl.iter()
+                .map(|a| auth::norm_entry(a))
+                .filter(|a| a != FORGOTTEN)
+                .collect()
+        };
+        let mut narrowed = Vec::new();
+        for e in held {
+            let Some(now) = current.get(&e.episode_id) else {
+                continue;
+            };
+            let (had, want) = (norm(&now.acl), norm(&e.acl));
+            let kept: Vec<String> = had.intersection(&want).cloned().collect();
+            if kept.len() == had.len() {
+                continue;
+            }
+            narrowed.push(Episode {
+                acl: match kept.is_empty() {
+                    true => vec![FORGOTTEN.to_string()],
+                    false => kept,
+                },
+                // Ranks past the row it narrows, as `change_acl_all`'s do.
+                recorded_at: Some(now_micros().max(now.recorded_at.unwrap_or(i64::MIN) + 1)),
+                ..e.clone()
+            });
+        }
+        if !narrowed.is_empty() {
+            self.commit_full(scope, MAIN, actor, &narrowed, &[], &[], &[], None)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// The source changed who may read some episodes (a Slack channel went private, a CRM record was
     /// reassigned): commit the new ACL for every committed episode `target` names, keeping each one's
     /// text, source, time and subjects. The newest ACL wins, so readers the new ACL leaves out lose the
@@ -6081,6 +6119,7 @@ impl Store {
         todo.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
         let table = self.rows(&ns, EPISODES).await?.table;
         let mut changed = 0;
+        let mut held: Vec<Episode> = Vec::new();
         for chunk in todo.chunks(500) {
             // Owned inputs per future, as in `write_episodes`: keeps the future `Send` for every lifetime.
             let reads: Vec<_> = chunk
@@ -6101,9 +6140,56 @@ impl Store {
             }
             // Not `commit_on`: these are stored episodes under a new ACL, typed or not (one written before
             // every write was typed must still be re-ACL'd).
-            self.commit_full(scope, MAIN, actor, &eps, &[], &[], &[], None)
-                .await?;
-            changed += eps.len();
+            match self
+                .commit_full(scope, MAIN, actor, &eps, &[], &[], &[], None)
+                .await
+            {
+                Ok(_) => changed += eps.len(),
+                // Some of them would let others read what an entity's owners must first approve
+                // (`governance::private_episodes`): those wait, and the rest (a revocation among them) can't.
+                Err(e) if governance::OwnerApprovalRequired::refused(&e) => {
+                    for ep in eps {
+                        match self
+                            .commit_full(
+                                scope,
+                                MAIN,
+                                actor,
+                                std::slice::from_ref(&ep),
+                                &[],
+                                &[],
+                                &[],
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(_) => changed += 1,
+                            Err(e) if governance::OwnerApprovalRequired::refused(&e) => {
+                                held.push(ep)
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !held.is_empty() {
+            self.revoke_held(scope, actor, &held).await?;
+            eprintln!(
+                "ACL change in {scope} by {actor}: {changed} episodes changed, {} wait for their facts' owners: {}",
+                held.len(),
+                held.iter()
+                    .map(|e| e.episode_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Err(
+                anyhow::Error::new(governance::OwnerApprovalRequired).context(format!(
+                    "{} episodes changed, {} left as they were",
+                    changed,
+                    held.len()
+                )),
+            );
         }
         Ok(changed)
     }

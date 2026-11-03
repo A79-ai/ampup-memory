@@ -2957,7 +2957,9 @@ async fn change_acl(state: &State, scope: &Scope, body: &[u8]) -> Result<Value> 
 /// admin API key writes into the org or team it selects (else the served scope); an org's `ingest` key
 /// into its own org's or team's memory. Body:
 /// `{"episodes": [{"source", "occurred_at" (micros), "acl": [...], "about"?: [...], "index_text"?, "document"?, "body"}]}`,
-/// at most 500. All of them commit together, or none do. Episode ids hash the source and the body
+/// at most 500. All of them commit together, or none do, but for one that would let others read what only one
+/// person did where facts on owned entities cite it: it waits for those owners, left out and named in
+/// `held_for_owners`. Episode ids hash the source and the body
 /// ([`Episode::sourced`]), so a retried batch commits the same episodes again and readers see each once,
 /// while the same text from two sources stays two episodes with their own ACLs. An org's key may not
 /// write a source or a document key the server owns ([`RESERVED_SOURCES`], [`RESERVED_DOCUMENTS`]): it would
@@ -3103,19 +3105,40 @@ async fn ingest_episodes(
     // An entry the engine doesn't accept (an ACL entry, an episode's type, an `about` id the scope's schema has
     // no type for) is the caller's mistake; anything else is ours. The episode cap (`workspace::check_write`) is
     // the commit's, on this scope.
-    store
-        .commit(scope, actor, &episodes, &[])
-        .await
-        .map_err(|e| {
-            let m = e.to_string();
-            match m.starts_with("invalid ACL entry")
-                || m.starts_with(crate::episode_types::REFUSED)
-                || e.is::<crate::AboutRefused>()
+    let refused = |e: anyhow::Error| {
+        let m = e.to_string();
+        match m.starts_with("invalid ACL entry")
+            || m.starts_with(crate::episode_types::REFUSED)
+            || e.is::<crate::AboutRefused>()
+        {
+            true => bad(m),
+            false => e,
+        }
+    };
+    // An episode recommitted so that others may read what only one person did, where facts on owned entities
+    // cite it, waits for those owners (`governance::private_episodes`): left out, and named in the answer, so
+    // the rest of the batch still lands (a connector drops a batch it gets a 4xx for).
+    let mut held: Vec<Episode> = Vec::new();
+    if let Err(e) = store.commit(scope, actor, &episodes, &[]).await {
+        if !crate::governance::OwnerApprovalRequired::refused(&e) {
+            return Err(refused(e));
+        }
+        let all = std::mem::take(&mut episodes);
+        for ep in all {
+            match store
+                .commit(scope, actor, std::slice::from_ref(&ep), &[])
+                .await
             {
-                true => bad(m),
-                false => e,
+                Ok(_) => episodes.push(ep),
+                Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => held.push(ep),
+                Err(e) => return Err(refused(e)),
             }
-        })?;
+        }
+        // The readers a held one drops lose it now; only the widening waits.
+        if !held.is_empty() {
+            store.revoke_held(scope, actor, &held).await?;
+        }
+    }
     eprintln!(
         "ingest by {actor} into {scope}: {} episodes",
         episodes.len()
@@ -3128,6 +3151,21 @@ async fn ingest_episodes(
     if redacted.total() > 0 {
         out["redacted"] = json!(redacted.0);
     }
+    if !held.is_empty() {
+        eprintln!(
+            "ingest by {actor} into {scope}: {} episodes wait for their facts' owners: {}",
+            held.len(),
+            held.iter()
+                .map(|e| e.episode_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        out["held_for_owners"] = json!(
+            held.iter()
+                .map(|e| e.episode_id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
     if !replaces.is_empty() {
         // Each source was checked above (the key's prefixes, the server's own families), and the scope is
         // the batch's: retiring its older versions retires nothing the batch couldn't have written. Every
@@ -3136,8 +3174,10 @@ async fn ingest_episodes(
         let targets: Vec<crate::AclTarget> = replaces
             .into_iter()
             .map(|source| crate::AclTarget::SourceExcept {
+                // A held version is current still: it is kept too, not retired by its own batch.
                 keep: episodes
                     .iter()
+                    .chain(&held)
                     .filter(|e| e.source == source)
                     .map(|e| e.episode_id.clone())
                     .collect(),
@@ -3694,6 +3734,12 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
         Err(ref e) if let Some(f) = e.downcast_ref::<Forbidden>() => {
             (StatusCode::FORBIDDEN, json!({"error": f.0}))
         }
+        // Widening who reads an episode that facts on owned entities cite waits for those owners: not retried,
+        // as the same batch gets the same answer until they approve.
+        Err(ref e) if crate::governance::OwnerApprovalRequired::caused(e) => (
+            StatusCode::CONFLICT,
+            json!({"error": format!("{e:#}"), "owner_approval_required": true}),
+        ),
         Err(e) => match e.downcast_ref::<BadRequest>() {
             Some(b) => (StatusCode::BAD_REQUEST, json!({"error": b.0})),
             None => {
@@ -4450,6 +4496,15 @@ async fn handle(
         };
         return Ok(match change_acl(&state, &scope, &body).await {
             Ok(v) => reply(StatusCode::OK, v),
+            // The rest changed; those that would let others read what an entity's owners must approve first
+            // stayed as they were.
+            Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => {
+                eprintln!("acl change in part: {e:#}");
+                reply(
+                    StatusCode::CONFLICT,
+                    json!({"error": format!("{e:#}"), "owner_approval_required": true}),
+                )
+            }
             Err(e) => {
                 eprintln!("acl change failed: {e:#}");
                 let msg = match e.downcast_ref::<BadRequest>() {

@@ -457,7 +457,7 @@ async fn protected_side_writes_and_multi_owner_changes_are_gated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn changed_bases_and_private_evidence_require_a_new_review() {
+async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shared() {
     let e = Env::start().await;
     let entity = "policy:refund-window";
     let (before, _) = e.seed(entity, "thirty").await;
@@ -501,45 +501,112 @@ async fn changed_bases_and_private_evidence_require_a_new_review() {
         b"private refund policy",
         &["user:carol@acme.com"],
     );
+    let private_id = private.episode_id.clone();
     let fact = Fact::new(entity, "refund_days", "xprivate-value").from_episodes(&[&private]);
     e.store
         .commit_on(&e.scope, "private", "agent", &[private], &[fact])
         .await
         .unwrap();
+    // Only Carol reads it, so it changes nothing Bob or anyone else reads: nothing for him to review (he couldn't
+    // read its evidence), and it merges as it is.
     let (status, body) = e
         .call(&e.bob, json!({"op":"propose_branch","branch":"private"}))
         .await;
-    assert_eq!(status, 403, "{body}");
+    assert_ne!(status, 200, "{body}");
     assert!(!body.to_string().contains("xprivate-value"), "{body}");
-    // Carol, who may read the private note, proposes it; the inbox and the graph show it to her alone.
-    let private_review = e
-        .ok(&e.carol, json!({"op":"propose_branch","branch":"private"}))
-        .await;
-    let mine = e.ok(&e.carol, json!({"op":"list_proposals"})).await;
-    assert!(
-        mine["proposals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == private_review["proposal"]["id"]),
-        "{mine}"
-    );
+    e.store.merge(&e.scope, "private", "agent").await.unwrap();
+    let read = |token: String| {
+        let url = format!("{}/browse", e.url);
+        async move {
+            post(
+                &url,
+                &token,
+                &json!({"org":"acme","op":"ls","path":["entities","policy","refund-window"]}),
+            )
+            .await
+            .1
+        }
+    };
+    // The server's reads catch up with a commit made beside it within a few seconds.
+    let start = Instant::now();
+    let mut hers = read(e.carol.clone()).await;
+    while !hers.contains("xprivate-value") && start.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        hers = read(e.carol.clone()).await;
+    }
+    assert!(hers.contains("xprivate-value"), "{hers}");
+    assert!(!read(e.bob.clone()).await.contains("xprivate-value"));
     let theirs = e.ok(&e.bob, json!({"op":"list_proposals"})).await;
     assert!(!theirs.to_string().contains("xprivate-value"), "{theirs}");
+    // Adding an entry no one holds lets no one else read it, so it stays immediate, and the note stays Carol's.
+    e.store
+        .change_acl(
+            &e.scope,
+            "source",
+            &memstore::AclTarget::Episode(private_id.clone()),
+            &["user:carol@acme.com".into(), memstore::FORGOTTEN.into()],
+        )
+        .await
+        .unwrap();
+    // Letting everyone read the note would publish that fact to them: it waits for Bob, refused here.
+    let widen = e
+        .store
+        .change_acl(
+            &e.scope,
+            "source",
+            &memstore::AclTarget::Episode(private_id.clone()),
+            &["group:acme.all".into()],
+        )
+        .await
+        .unwrap_err();
     assert!(
-        !theirs["proposals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == private_review["proposal"]["id"]),
-        "{theirs}"
+        memstore::governance::OwnerApprovalRequired::caused(&widen),
+        "{widen:#}"
     );
-    let graph = e.ok(&e.bob, json!({"op":"entity_graph"})).await;
+    assert!(!read(e.bob.clone()).await.contains("xprivate-value"));
+    // Handing it to another reader (a record reassigned at its source) would show Bob a fact no owner approved
+    // (here Bob is the owner, but he didn't write it): his read waits, while Carol loses it at once.
+    let handed = e
+        .store
+        .change_acl(
+            &e.scope,
+            "source",
+            &memstore::AclTarget::Episode(private_id.clone()),
+            &["user:bob@acme.com".into()],
+        )
+        .await
+        .unwrap_err();
     assert!(
-        !graph
-            .to_string()
-            .contains(private_review["proposal"]["id"].as_str().unwrap())
+        memstore::governance::OwnerApprovalRequired::caused(&handed),
+        "{handed:#}"
     );
+    let start = Instant::now();
+    while read(e.carol.clone()).await.contains("xprivate-value") {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "Carol still reads it once handed on"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!read(e.bob.clone()).await.contains("xprivate-value"));
+    // Forgetting it stays immediate.
+    e.store
+        .change_acl(
+            &e.scope,
+            "source",
+            &memstore::AclTarget::Episode(private_id),
+            &[memstore::FORGOTTEN.into()],
+        )
+        .await
+        .unwrap();
+    let start = Instant::now();
+    while read(e.carol.clone()).await.contains("xprivate-value") {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "still read after it was forgotten"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     // Team membership is required even when the caller administers its organization.
     admin(
@@ -622,6 +689,62 @@ async fn document_replacement_needs_review_but_source_revocation_does_not_wait()
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(e.decide(&e.bob, &proposal, "approve").await.0, 403);
+
+    // One source change over two episodes: a note only Carol reads, which a fact on the owned policy cites (it
+    // landed without Bob: no one else reads it), and a thread everyone reads. Moving the source to two readers
+    // would let Alice read Carol's note: that waits for Bob, and must not hold back Bob losing the thread.
+    let note = Episode::sourced(
+        "channel:x:1",
+        b"carol's refund note",
+        &["user:carol@acme.com"],
+    );
+    let noted =
+        Fact::new("policy:refund-window", "refund_days", "xcarol-note").from_episodes(&[&note]);
+    e.store
+        .commit(&e.scope, "agent", from_ref(&note), from_ref(&noted))
+        .await
+        .unwrap();
+    let thread = Episode::sourced("channel:x:2", b"shipping five days", &["group:acme.all"]);
+    let said = Fact::new("policy:shipping", "refund_days", "xthread").from_episodes(&[&thread]);
+    e.store
+        .commit(&e.scope, "agent", from_ref(&thread), from_ref(&said))
+        .await
+        .unwrap();
+    let moved = e
+        .store
+        .change_acl(
+            &e.scope,
+            "source",
+            &memstore::AclTarget::SourcePrefix("channel:x:".into()),
+            &["user:alice@acme.com".into(), "user:carol@acme.com".into()],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        memstore::governance::OwnerApprovalRequired::caused(&moved),
+        "{moved:#}"
+    );
+    let reads = |token: String| {
+        let url = format!("{}/query?org=acme", e.url);
+        async move {
+            post(
+                &url,
+                &token,
+                &json!({"data":[[0,{"find":"facts","limit":500}]]}),
+            )
+            .await
+            .1
+        }
+    };
+    let start = Instant::now();
+    while reads(e.bob.clone()).await.contains("xthread") {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "Bob still reads the thread"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!reads(e.alice.clone()).await.contains("xcarol-note"));
 }
 
 #[test]
