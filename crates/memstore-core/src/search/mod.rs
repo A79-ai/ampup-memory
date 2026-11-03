@@ -1492,8 +1492,10 @@ pub(crate) const PASSAGE_KEY: &[&str] = &["data_file", "episode_id", "chunk"];
 /// Drops every row of `ds` but the first that shares `key` with another: a copy written twice. Two updates
 /// of one index that once ran at once (before #526) both wrote the files new to them, and ampup's facts index
 /// held 743k rows for 413k facts, every posting list nearly twice as long and a search's candidates spent on
-/// copies. Read once, the keys hashed (16 bytes a row), and the copies deleted by row id in ranges. Returns
-/// how many went.
+/// copies. A passage update also once wrote an episode's passages for each of its rows in a file (an episode
+/// written again is another row), and the nightly rewrite puts every row in one file: ampup's reindex wrote
+/// 157k copies a night. Read once, the keys hashed (16 bytes a row), and the copies deleted by row id in
+/// ranges. Returns how many went.
 pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<usize> {
     use sha2::{Digest, Sha256};
     let mut scan = ds.scan();

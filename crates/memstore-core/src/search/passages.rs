@@ -341,6 +341,11 @@ fn episode_rows(b: &RecordBatch) -> Vec<EpisodeRow> {
 
 /// The rows of an episodes batch, with or without those left out of passage search.
 fn rows_of(b: &RecordBatch, unindexed: bool) -> Vec<EpisodeRow> {
+    rows_at(b, unindexed).into_iter().map(|(_, r)| r).collect()
+}
+
+/// [`rows_of`], each row with its position in the batch.
+fn rows_at(b: &RecordBatch, unindexed: bool) -> Vec<(usize, EpisodeRow)> {
     let (commit, id, source) = (
         crate::strings(b, "commit_id"),
         crate::strings(b, "episode_id"),
@@ -352,14 +357,40 @@ fn rows_of(b: &RecordBatch, unindexed: bool) -> Vec<EpisodeRow> {
     let indexed = crate::optional_bools(b, "index_text");
     (0..b.num_rows())
         .filter(|&i| unindexed || indexed[i] != Some(false))
-        .map(|i| EpisodeRow {
-            commit: commit[i].clone(),
-            id: id[i].clone(),
-            source: source[i].clone(),
-            occurred_at: at[i].unwrap_or_default(),
-            about: crate::split_list(about[i].as_deref().unwrap_or("")),
+        .map(|i| {
+            (
+                i,
+                EpisodeRow {
+                    commit: commit[i].clone(),
+                    id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: at[i].unwrap_or_default(),
+                    about: crate::split_list(about[i].as_deref().unwrap_or("")),
+                },
+            )
         })
         .collect()
+}
+
+/// The rows of an episodes data file (its batches, in the order the table reads them) that its passages are
+/// written from, by position among all its rows: each episode's newest indexed row there. An episode written
+/// again (ingested with a new ACL, or back after a newer version of its source superseded it) is another row
+/// with the same id and body, so the same passages: a file holding several of them, as a rewrite's one file
+/// holds every row of the scope (ampup's: 40,288 rows of 22,263 episodes, one 34 times), would otherwise
+/// write each of its passages as many times.
+fn passage_rows(batches: &[RecordBatch]) -> HashSet<usize> {
+    let mut newest: HashMap<String, (i64, usize)> = HashMap::new();
+    let mut start = 0;
+    for b in batches {
+        let recorded = crate::timestamps(b, "recorded_at");
+        for (i, r) in rows_at(b, false) {
+            let at = (recorded[i].unwrap_or(i64::MIN), start + i);
+            let e = newest.entry(r.id).or_insert(at);
+            *e = (*e).max(at);
+        }
+        start += b.num_rows();
+    }
+    newest.into_values().map(|(_, at)| at).collect()
 }
 
 fn source_kind(source: &str) -> String {
@@ -602,16 +633,33 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         .map(|b| b.num_rows())
         .sum();
     let (mut n_out, mut n_missing, mut n_episodes) = (0, 0, 0);
+    // Each file's passages once per episode, and where each file's rows resume (a chunk's rows are each file's
+    // next ones), so a resumed update writes from the same rows.
+    let keep: HashMap<&String, HashSet<usize>> =
+        fresh.iter().map(|(k, b)| (*k, passage_rows(b))).collect();
+    let mut at: HashMap<&String, usize> = fresh
+        .iter()
+        .map(|(k, _)| (*k, progress.written(k)))
+        .collect();
     // An episode makes a few passages: a chunk is a quarter as many episodes as facts.
     for chunk in search::chunks(
         fresh.iter().map(|(k, b)| (*k, b.as_slice())),
         |k| progress.written(k),
         (search::chunk_rows() / 4).max(1),
     ) {
-        let rows: Vec<(String, EpisodeRow)> = chunk
-            .iter()
-            .flat_map(|(k, b)| episode_rows(b).into_iter().map(|r| (k.clone(), r)))
-            .collect();
+        let mut rows: Vec<(String, EpisodeRow)> = vec![];
+        for (k, b) in &chunk {
+            let start = at
+                .get_mut(k)
+                .map_or(0, |n| std::mem::replace(n, *n + b.num_rows()));
+            let kept = &keep[k];
+            rows.extend(
+                rows_at(b, false)
+                    .into_iter()
+                    .filter(|(i, _)| kept.contains(&(start + i)))
+                    .map(|(_, r)| (k.clone(), r)),
+            );
+        }
         let ids: Vec<String> = rows
             .iter()
             .map(|(_, r)| r.id.clone())
