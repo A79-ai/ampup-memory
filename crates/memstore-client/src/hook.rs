@@ -7,8 +7,9 @@
 //!   facts; a session remembered again as it grows adds only what is new (reconcile on write).
 //! - `session-start` (SessionStart): what the memory holds about the repo is added to Claude's context, and a
 //!   memstore session is opened for it (`start_session`, memstore's `sessions`).
-//! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it are added, and
-//!   the advice for it (`get_advice` in the session).
+//! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it (a long one's start
+//!   and end, the person's own words before what they pasted) are added, and the advice for it (`get_advice` in
+//!   the session).
 //! - `pre-tool` (PreToolUse) and `post-tool` (PostToolUse, only when the result reads as an error): the event
 //!   goes to `get_advice` in the session, which answers from the note the session was served: an `inform` is
 //!   added to Claude's context, a `block` refuses the call with its reason (served only where the server has
@@ -50,6 +51,12 @@ const HEAD: usize = 10_000;
 /// Results added to a session's context, and the most characters they take.
 const RECALL: usize = 8;
 const RECALL_CHARS: usize = 4000;
+/// The most of a prompt its recall searches for ([`query_of`]), and of that its end's share. A whole first prompt
+/// (an eval's instructions and the rows it pasted, a pasted spec, log or meeting) was searched for everything in
+/// it at once: hundreds of keyword terms, seconds a list on a large memory, and one vector for all of it. Four in
+/// five first prompts a person types are shorter, and searched whole.
+const QUERY_CHARS: usize = 600;
+const QUERY_TAIL: usize = 150;
 /// The Stop hook remembers the session again once it has this many new prompts.
 const EVERY: usize = 5;
 /// Longest run trace sent, under the server's 20,000 characters: its start and (most of all) its end, which is
@@ -998,7 +1005,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let (advised, recalled) =
                 tokio::join!(advise(&client, &input, harness, prompt), async {
                     match recall_now {
-                        true => recall(&client, prompt, "that may bear on this").await,
+                        true => recall(&client, &query_of(prompt), "that may bear on this").await,
                         false => Ok(None),
                     }
                 });
@@ -2662,6 +2669,37 @@ fn clip(text: &str, n: usize) -> String {
         Some((i, _)) => format!("{}…", &text[..i]),
         None => text.to_string(),
     }
+}
+
+/// What a prompt's recall searches for: the prompt itself up to [`QUERY_CHARS`]; of a longer one, the start and
+/// the end ([`QUERY_TAIL`]) of its words, the person's own before what they pasted (fenced code, a
+/// `<pasted_content>` block). The ask opens a prompt, follows what was pasted, or is written around it.
+fn query_of(prompt: &str) -> String {
+    if prompt.chars().count() <= QUERY_CHARS {
+        return prompt.to_string();
+    }
+    let (mut own, mut pasted) = (vec![], vec![]);
+    let (mut fenced, mut pasting) = (false, false);
+    for line in prompt.lines() {
+        let l = line.trim_start();
+        if l.starts_with("```") || l.starts_with("~~~") {
+            fenced = !fenced;
+        } else if l.starts_with("<pasted_content") {
+            pasting = true;
+        } else if l.starts_with("</pasted_content") {
+            (pasting, fenced) = (false, false);
+        } else if fenced || pasting {
+            pasted.push(line);
+        } else {
+            own.push(line);
+        }
+    }
+    let words: Vec<&str> = own
+        .iter()
+        .chain(&pasted)
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    shorten_to(&words.join(" "), QUERY_CHARS, QUERY_CHARS - QUERY_TAIL)
 }
 
 /// The results best matching `query`, as context.
