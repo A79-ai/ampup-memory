@@ -5563,6 +5563,16 @@ impl Store {
         Ok((seq, tasks.iter().map(file_key).collect()))
     }
 
+    /// Rows of each of the facts table's current data files, by file key, as its metadata counts them (before
+    /// any rows a delete file drops); none if a file's count isn't recorded.
+    pub async fn fact_file_rows(&self, scope: &Scope) -> Result<Option<HashMap<String, u64>>> {
+        let (_, tasks) = self.facts_plan(&scope.namespace()).await?;
+        Ok(tasks
+            .iter()
+            .map(|t| t.record_count.map(|n| (file_key(t), n)))
+            .collect())
+    }
+
     /// The facts table's current data files, by file key (path plus delete files): the set of
     /// all current keys, and the decoded rows of those not in `skip`. A file that gained row
     /// deletes gets a new key, so anything derived from its old rows reads as stale. Metadata

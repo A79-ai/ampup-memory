@@ -573,6 +573,20 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             }
         }
     }
+    // Rows written twice (two updates that once ran at once both wrote a file) are looked for once a process
+    // and each night (`tidy_night`): the table counts no passages to tell a surplus by, as the facts index's
+    // update does.
+    static CHECKED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if CHECKED.lock().unwrap().insert(p_uri.clone())
+        && let Some(mut d) = open(&p_uri).await?
+    {
+        store.check_fence()?;
+        if search::drop_duplicates(&mut d, search::PASSAGE_KEY).await? > 0 {
+            DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            OPEN.lock().unwrap().remove(&p_uri);
+        }
+    }
     if fresh.is_empty() && stale == 0 {
         record_coverage(store, scope, heads).await?;
         for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
@@ -693,7 +707,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             )
             .await?;
         }
-        search::tidy(&mut ds).await?;
+        search::tidy(&mut ds, search::Tidy::Update).await?;
     }
     let marks = RecordBatch::try_new(
         search::files_schema(),
@@ -715,6 +729,30 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         }
     }
     Ok((n_out, fresh.len(), n_missing))
+}
+
+/// The nightly window's tidy of a scope's passage index, as [`search::tidy_night`] tidies its facts index.
+/// Returns (indexes merged, parts compacted, rows dropped).
+pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    store.check_fence()?;
+    if !search::Progress::load(&dir_uri(store, scope))
+        .await?
+        .files()
+        .is_empty()
+    {
+        return Ok((0, 0, 0));
+    }
+    let p_uri = uri(store, scope, "passages");
+    let Some(mut ds) = open(&p_uri).await? else {
+        return Ok((0, 0, 0));
+    };
+    let dropped = search::drop_duplicates(&mut ds, search::PASSAGE_KEY).await?;
+    let (merged, compacted) = search::tidy(&mut ds, search::Tidy::Night).await?;
+    if merged > 0 || compacted || dropped > 0 {
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        OPEN.lock().unwrap().remove(&p_uri);
+    }
+    Ok((merged, usize::from(compacted), dropped))
 }
 
 /// Record in the index's manifest that it now covers `heads` (read before its files were), with each

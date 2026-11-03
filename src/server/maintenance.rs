@@ -34,13 +34,16 @@
 //!    says how much went. A rewrite of the facts or the episodes makes every file new to the scope's
 //!    search indexes, which trust only the files they cover: they are brought up to date then and there
 //!    (`"reindex"`, one index update at a time on a server, reusing the vectors they hold), not left to scan the
-//!    whole table until the day's refresh;
+//!    whole table until the day's refresh. Then the indexes are tidied for the night (`"index_tidy"`,
+//!    `search::tidy_night`): the deltas the day's updates left beside each index merged into it, which an update
+//!    leaves alone (merging it every few updates rewrote ampup's whole vector index, 1.2 GB, for a dozen rows),
+//!    their files compacted once there are too many, and rows written twice dropped;
 //! 3. the sweep: every table's snapshots past the newest `MEMSTORE_MAINTAIN_KEEP` expired, and the manifest lists
 //!    and metadata files only they named deleted.
 //!
 //! Each scope's turn logs one line, counts only: `maintenance: {"night":...,"scope":...,"result":"done",
 //! "dream":{...},"rewrites":{"facts":{"result":"ok","data_files_before":...,"data_files_after":...,"rows":...},
-//! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"sweep":{"tables":13,
+//! "episodes":{"result":"not_due","data_files":12},...},"reindex":{...},"index_tidy":{...},"sweep":{"tables":13,
 //! "snapshots_before":...,"snapshots_after":...},"duration_ms":...}`,
 //! a scope the budget didn't reach `{"result":"skipped_for_budget"}`, and the night one more
 //! (`maintenance night: {...}`). The day's maintenance round (`MEMSTORE_MAINTAIN_SECS`) still expires snapshots of
@@ -502,9 +505,14 @@ async fn turn(
     }
     // Its facts or episodes rewritten, the scope's search indexes cover none of their files: searches would scan
     // them whole (keyword only past a few hundred facts) until the next index update. That runs now, in the
-    // window, reusing the vectors the indexes hold.
-    if let (Some(scope), true) = (scope, indexed_files_rewritten) {
-        o.insert("reindex".into(), reindex(store, scope, deadline).await);
+    // window, reusing the vectors the indexes hold. Then the indexes are tidied for the night: what the day's
+    // updates left beside each index merged into it.
+    if let Some(scope) = scope {
+        let (reindexed, tidied) = reindex(store, scope, deadline, indexed_files_rewritten).await;
+        if let Some(r) = reindexed {
+            o.insert("reindex".into(), r);
+        }
+        o.insert("index_tidy".into(), tidied);
     }
     // 3. The sweep: every table's snapshots past the newest `keep` expired, and the manifest lists and metadata files
     // only they named deleted. (What an interrupted rewrite left was finished in step 2: a table marked so is
@@ -563,26 +571,59 @@ fn summary(v: &Value) -> Value {
     v
 }
 
-/// Bring `scope`'s fact and passage indexes up to date after its facts or episodes were rewritten. One index update
-/// at a time on a server (two at once undo each other's work): this waits for the refresh's to finish, up to the
-/// night's deadline, and otherwise leaves it to the refresh's next round.
-async fn reindex(store: &Store, scope: &Scope, deadline: DateTime<Utc>) -> Value {
+/// Bring `scope`'s fact and passage indexes up to date after its facts or episodes were rewritten (`rewritten`),
+/// then tidy them for the night (`search::tidy_night`): every index merged into one, which updates leave to the
+/// night, and rows written twice dropped. One index update at a time on a server (two at once undo each other's
+/// work): this waits for the refresh's to finish, up to the night's deadline, and otherwise leaves the update to
+/// the refresh's next round and the tidy to the next night. Returns the reindex's line (when `rewritten`) and the
+/// tidy's.
+async fn reindex(
+    store: &Store,
+    scope: &Scope,
+    deadline: DateTime<Utc>,
+    rewritten: bool,
+) -> (Option<Value>, Value) {
     let started = Instant::now();
     let Some(_turn) = super::Indexing::wait(deadline).await else {
-        return json!({"result": "left_to_the_index_refresh"});
+        return (
+            rewritten.then(|| json!({"result": "left_to_the_index_refresh"})),
+            json!({"result": "left_for_the_next_night"}),
+        );
     };
+    let reindexed = if rewritten {
+        let r = async {
+            let (facts, _) = crate::search::update(store, scope).await?;
+            let (passages, _, _) = crate::search::passages::update(store, scope).await?;
+            anyhow::Ok((facts, passages))
+        }
+        .await;
+        Some(match r {
+            Ok((facts, passages)) => {
+                json!({"result": "ok", "fact_rows": facts, "passages": passages,
+                                           "duration_ms": started.elapsed().as_millis() as u64})
+            }
+            Err(e) => json!({"result": "failed", "error": super::writer::redacted(&e),
+                             "duration_ms": started.elapsed().as_millis() as u64}),
+        })
+    } else {
+        None
+    };
+    let started = Instant::now();
     let r = async {
-        let (facts, _) = crate::search::update(store, scope).await?;
-        let (passages, _, _) = crate::search::passages::update(store, scope).await?;
+        let facts = crate::search::tidy_night(store, scope).await?;
+        let passages = crate::search::passages::tidy_night(store, scope).await?;
         anyhow::Ok((facts, passages))
     }
     .await;
-    match r {
-        Ok((facts, passages)) => json!({"result": "ok", "fact_rows": facts, "passages": passages,
+    let counts = |(merged, compacted, duplicates): (usize, usize, usize)| json!({"merged": merged, "compacted": compacted, "duplicates_dropped": duplicates});
+    let tidied = match r {
+        Ok((facts, passages)) => json!({"result": "ok", "facts": counts(facts),
+                                       "passages": counts(passages),
                                        "duration_ms": started.elapsed().as_millis() as u64}),
         Err(e) => json!({"result": "failed", "error": super::writer::redacted(&e),
                          "duration_ms": started.elapsed().as_millis() as u64}),
-    }
+    };
+    (reindexed, tidied)
 }
 
 /// Start the window's loop: every `tick` (the maintenance round), on the writer lease's holder, a night's pass

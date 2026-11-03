@@ -1315,23 +1315,86 @@ pub(crate) async fn build_index(
     .map(|d| *ds = d)
 }
 
+/// How much [`tidy`] may rewrite: an update's, only what the updates since the last night added; the nightly
+/// window's, everything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tidy {
+    Update,
+    Night,
+}
+
 /// Keeps an index part quick to search as updates add to it. Every update appends a few small files and a
 /// delta to each of its indexes, and a search reads all of them (staging's ampup passages: 20 deltas over 247
 /// files, 15 s a search). Past `MEMSTORE_INDEX_MAX_FRAGMENTS` files (32) they are compacted into few, and an
-/// index past `MEMSTORE_INDEX_MAX_DELTAS` deltas (4) is merged into one. A merge keeps the vector index's
+/// index past `MEMSTORE_INDEX_MAX_DELTAS` deltas (4) has its deltas merged. A merge keeps the vector index's
 /// partitions (no training, unlike a rebuild) and compaction runs one task at a time, so neither needs the
 /// memory a rebuild does.
-pub(crate) async fn tidy(ds: &mut Dataset) -> Result<()> {
+///
+/// An update's tidy leaves each index's oldest segment, which the last night's merged everything into, and
+/// the files it covers alone: it merges the newer deltas into one beside it and compacts only files no oldest
+/// segment covers. Merging the oldest segment too rewrote the whole index every few updates (ampup's vector
+/// index of 405k facts: 1.2 GB, of its passages 1.4 GB, for a dozen new rows), and compaction then took every
+/// file the merged index covered, rows and indexes rewritten again (8 GB of passages). The nightly window's
+/// tidy ([`tidy_night`]) merges every index into one and compacts all its files once there are too many.
+/// Returns (indexes merged, whether files were compacted).
+pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
     let uri = ds.uri().to_string();
+    let most_files = index_knob("MAX_FRAGMENTS", 32);
+    let mut compacted = false;
+    let indices = ds.load_indices().await?;
+    // Each index's oldest segment (segments are listed oldest first, and a merge takes the newest).
+    let mut oldest = HashMap::new();
+    for i in indices.iter() {
+        oldest.entry(i.name.as_str()).or_insert(i);
+    }
+    let settled: HashSet<u32> = match how {
+        Tidy::Update => oldest
+            .values()
+            .filter_map(|i| i.fragment_bitmap.as_ref())
+            .flat_map(|b| b.iter())
+            .collect(),
+        Tidy::Night => HashSet::new(),
+    };
     let fragments = ds.fragments().len();
-    if fragments > index_knob("MAX_FRAGMENTS", 32) {
+    let loose = ds
+        .fragments()
+        .iter()
+        .filter(|f| !settled.contains(&(f.id as u32)))
+        .count();
+    // At night, files with many deleted rows are compacted too (a file a fifth gone is still read whole).
+    let deleted = how == Tidy::Night
+        && ds.fragments().iter().any(|f| {
+            let gone = f
+                .deletion_file
+                .as_ref()
+                .and_then(|d| d.num_deleted_rows)
+                .unwrap_or(0);
+            f.physical_rows.is_some_and(|n| n > 0 && gone * 10 > n)
+        });
+    // Of an index's `n` segments, the newest this many are merged.
+    let take = |n: usize| match how {
+        Tidy::Update => n.saturating_sub(1),
+        Tidy::Night => n,
+    };
+    // At night the merges come first: compaction can then join files every index covers alike.
+    let mut merged = 0;
+    if how == Tidy::Night {
+        for (name, n) in segments(ds).await?.into_iter().filter(|(_, n)| *n > 1) {
+            merge(ds, &uri, &name, n, take(n)).await?;
+            merged += 1;
+        }
+    }
+    if loose > most_files || (deleted && fragments > 1) {
         let t0 = std::time::Instant::now();
+        let excluded: Vec<u32> = settled.iter().copied().collect();
         retrying(&format!("compact {uri}"), || {
             let ds = ds.clone();
+            let excluded_fragment_ids = excluded.clone();
             async move {
                 let mut ds = at_newest(ds).await?;
                 let options = lance::dataset::optimize::CompactionOptions {
                     num_threads: Some(1),
+                    excluded_fragment_ids,
                     ..Default::default()
                 };
                 lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
@@ -1340,40 +1403,173 @@ pub(crate) async fn tidy(ds: &mut Dataset) -> Result<()> {
         })
         .await
         .map(|d| *ds = d)?;
+        compacted = true;
         eprintln!(
-            "memstore: compacted {uri}: {fragments} files to {} in {} ms",
+            "memstore: compacted {uri}: {fragments} files to {} in {} ms ({} settled files left as they were)",
             ds.fragments().len(),
-            t0.elapsed().as_millis()
+            t0.elapsed().as_millis(),
+            settled.len()
         );
     }
-    let indices = ds.load_indices().await?;
-    let mut deltas: BTreeMap<String, usize> = BTreeMap::new();
-    for i in indices.iter() {
-        *deltas.entry(i.name.clone()).or_default() += 1;
+    if how == Tidy::Update {
+        let most = index_knob("MAX_DELTAS", 4);
+        for (name, n) in segments(ds).await?.into_iter().filter(|(_, n)| *n > most) {
+            merge(ds, &uri, &name, n, take(n)).await?;
+            merged += 1;
+        }
     }
-    let most = index_knob("MAX_DELTAS", 4);
-    for (name, n) in deltas.into_iter().filter(|(_, n)| *n > most) {
-        let t0 = std::time::Instant::now();
-        retrying(&format!("merge index {name} of {uri}"), || {
-            let ds = ds.clone();
-            let name = name.clone();
-            async move {
-                let mut ds = at_newest(ds).await?;
-                ds.optimize_indices(
-                    &lance_index::optimize::OptimizeOptions::merge(n).index_names(vec![name]),
-                )
-                .await?;
-                Ok(ds)
-            }
-        })
-        .await
-        .map(|d| *ds = d)?;
-        eprintln!(
-            "memstore: merged index {name} of {uri}: {n} deltas in {} ms",
-            t0.elapsed().as_millis()
-        );
+    Ok((merged, compacted))
+}
+
+/// The nightly window's tidy of a scope's facts index: rows written twice dropped, every index merged into
+/// one and the files compacted once there are too many ([`Tidy::Night`]). Searches move to it as they do to
+/// an update's work, with the next change to the files the index holds. Left alone while an interrupted
+/// update's rows wait (the next update rolls back to its last recorded chunk). Returns (indexes merged,
+/// parts compacted, rows dropped).
+pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    store.check_fence()?;
+    let base = store.index_base();
+    let (mut merged, mut compacted, mut dropped) = (0, 0, 0);
+    if !Progress::load(&base_uri(base, scope))
+        .await?
+        .files()
+        .is_empty()
+    {
+        return Ok((merged, compacted, dropped));
     }
+    for part in [Part::Open, Part::Closed] {
+        let Some(mut ds) = open_part(base, scope, part).await? else {
+            continue;
+        };
+        dropped += drop_duplicates(&mut ds, FACT_KEY).await?;
+        let (m, c) = tidy(&mut ds, Tidy::Night).await?;
+        merged += m;
+        compacted += usize::from(c);
+    }
+    if merged + compacted + dropped > 0 {
+        drop_open(|k| k == base_uri(base, scope));
+    }
+    Ok((merged, compacted, dropped))
+}
+
+/// How many segments each index of `ds` has.
+async fn segments(ds: &Dataset) -> Result<BTreeMap<String, usize>> {
+    let mut segments: BTreeMap<String, usize> = BTreeMap::new();
+    for i in ds.load_indices().await?.iter() {
+        *segments.entry(i.name.clone()).or_default() += 1;
+    }
+    Ok(segments)
+}
+
+/// Merge the newest `take` of index `name`'s `n` segments into one.
+async fn merge(ds: &mut Dataset, uri: &str, name: &str, n: usize, take: usize) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    retrying(&format!("merge index {name} of {uri}"), || {
+        let ds = ds.clone();
+        let name = name.to_string();
+        async move {
+            let mut ds = at_newest(ds).await?;
+            ds.optimize_indices(
+                &lance_index::optimize::OptimizeOptions::merge(take).index_names(vec![name]),
+            )
+            .await?;
+            Ok(ds)
+        }
+    })
+    .await
+    .map(|d| *ds = d)?;
+    eprintln!(
+        "memstore: merged index {name} of {uri}: {take} of {n} segments in {} ms",
+        t0.elapsed().as_millis()
+    );
     Ok(())
+}
+
+/// The columns that tell one fact row of the index from another, and one passage row.
+pub(crate) const FACT_KEY: &[&str] = &["data_file", "commit_id", "fact_id"];
+pub(crate) const PASSAGE_KEY: &[&str] = &["data_file", "episode_id", "chunk"];
+
+/// Drops every row of `ds` but the first that shares `key` with another: a copy written twice. Two updates
+/// of one index that once ran at once (before #526) both wrote the files new to them, and ampup's facts index
+/// held 743k rows for 413k facts, every posting list nearly twice as long and a search's candidates spent on
+/// copies. Read once, the keys hashed (16 bytes a row), and the copies deleted by row id in ranges. Returns
+/// how many went.
+pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<usize> {
+    use sha2::{Digest, Sha256};
+    let mut scan = ds.scan();
+    scan.with_row_id().project(key)?;
+    let mut batches = scan.try_into_stream().await?;
+    // Per key, the lowest row id seen; every other row of it is a copy.
+    let mut first: HashMap<[u8; 16], u64> = HashMap::new();
+    let mut copies: Vec<u64> = vec![];
+    while let Some(b) = batches.try_next().await? {
+        let ids = b
+            .column_by_name("_rowid")
+            .context("no _rowid")?
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        let cols: Vec<&ArrayRef> = key
+            .iter()
+            .map(|k| b.column_by_name(k).context("no key column"))
+            .collect::<Result<_>>()?;
+        for i in 0..b.num_rows() {
+            let mut h = Sha256::new();
+            for c in &cols {
+                match c.data_type() {
+                    DataType::Int32 => h.update(
+                        c.as_primitive::<arrow_array::types::Int32Type>()
+                            .value(i)
+                            .to_le_bytes(),
+                    ),
+                    _ => h.update(c.as_string::<i32>().value(i).as_bytes()),
+                }
+                h.update([0u8]);
+            }
+            let k: [u8; 16] = h.finalize()[..16].try_into()?;
+            let id = ids.value(i);
+            match first.entry(k) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(id);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    copies.push(id.max(*e.get()));
+                    if id < *e.get() {
+                        e.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    if copies.is_empty() {
+        return Ok(0);
+    }
+    copies.sort_unstable();
+    let mut ranges: Vec<(u64, u64)> = vec![];
+    for id in &copies {
+        match ranges.last_mut() {
+            Some((_, end)) if *end + 1 == *id => *end = *id,
+            _ => ranges.push((*id, *id)),
+        }
+    }
+    let uri = ds.uri().to_string();
+    for part in ranges.chunks(256) {
+        let filter = part
+            .iter()
+            .map(|(a, b)| format!("(_rowid >= {a} AND _rowid <= {b})"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        // Row ids are where the rows are in the version read, so no retry from a newer one: a write beside
+        // this one (none on a server, which updates an index one update at a time) leaves the copies to the
+        // next check.
+        ds.delete(&filter)
+            .await
+            .with_context(|| format!("drop copies in {uri}"))?;
+    }
+    eprintln!(
+        "memstore: dropped {} rows of {uri} written twice ({} rows left)",
+        copies.len(),
+        ds.count_rows(None).await?
+    );
+    Ok(copies.len())
 }
 
 /// Deletes the versions of an index part that stopped being current more than
@@ -1757,6 +1953,58 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             }
         }
     }
+    // Rows written twice (two updates that once ran at once both wrote a file): the index holds more rows
+    // than the table's metadata counts for the files it covers and the rows an interrupted update wrote,
+    // and the copies go. The counts are free each round; only a surplus reads the keys.
+    if let Some(rows) = store.fact_file_rows(scope).await? {
+        let bound: Option<u64> = held
+            .iter()
+            .filter(|k| current.contains(*k))
+            .map(|k| rows.get(k).copied())
+            .sum::<Option<u64>>()
+            .map(|n| n + resumed as u64);
+        let mut indexed = 0;
+        for part in [Part::Open, Part::Closed] {
+            if let Some(d) = open_part(base, scope, part).await? {
+                indexed += d.count_rows(None).await? as u64;
+            }
+        }
+        // A surplus a look found no copies in (the table's counts can be short) isn't looked into again for a
+        // day: the keys of a large index take a while to read.
+        static NONE_FOUND: std::sync::LazyLock<
+            std::sync::Mutex<HashMap<String, std::time::Instant>>,
+        > = std::sync::LazyLock::new(Default::default);
+        let dir = base_uri(base, scope);
+        let looked = NONE_FOUND
+            .lock()
+            .unwrap()
+            .get(&dir)
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(86_400));
+        if let Some(bound) = bound
+            && indexed > bound
+            && !looked
+        {
+            eprintln!(
+                "memstore: index of {}: {indexed} rows for at most {bound} facts, looking for rows written twice",
+                scope.namespace()
+            );
+            store.check_fence()?;
+            let mut dropped = 0;
+            for part in [Part::Open, Part::Closed] {
+                if let Some(mut d) = open_part(base, scope, part).await? {
+                    dropped += drop_duplicates(&mut d, FACT_KEY).await?;
+                }
+            }
+            if dropped == 0 {
+                NONE_FOUND
+                    .lock()
+                    .unwrap()
+                    .insert(dir.clone(), std::time::Instant::now());
+            } else {
+                drop_open(|k| k == dir);
+            }
+        }
+    }
     if files.is_empty() && stale == 0 {
         record_facts_coverage(store, scope, heads).await?;
         let dir = base_uri(base, scope);
@@ -1872,7 +2120,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 .await?;
             }
         }
-        tidy(&mut ds).await?;
+        tidy(&mut ds, Tidy::Update).await?;
     }
     let marks = RecordBatch::try_new(
         files_schema(),
