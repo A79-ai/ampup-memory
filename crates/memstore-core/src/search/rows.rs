@@ -1,13 +1,20 @@
-//! Index rows by row id, decoded once per dataset version and kept in memory.
+//! Index rows by row id, decoded once and kept in memory.
 //!
 //! A ranked list or a keyed scan of an index part asks Lance for row ids only (and the score or distance the
 //! index gives them), which the full-text, vector and scalar indexes answer from their own (cached) files;
 //! the rows themselves come from here. Reading a row from object storage costs a ranged read per column, and
 //! a search reads hundreds of rows per list, so a warm search is now answered from memory, and a cold one
-//! reads its missing rows in one take per part. A dataset version never changes, so a cached row never goes
-//! stale: an update opens a new version, whose rows are read afresh.
+//! reads its missing rows in one take per part.
+//!
+//! A row id is a row's address: its fragment and its place there. A fragment's files are never rewritten (an
+//! append adds fragments, a delete only hides rows, a compaction writes new fragments), so a row read for one
+//! version of a part is the same row in every later version that keeps that fragment's files. Rows are kept
+//! per (part, fragment, the fragment's files): an index update every few minutes keeps every row read before,
+//! and a fragment written anew (or a part deleted and written again at its path) is read afresh.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -17,20 +24,64 @@ use lance::Dataset;
 use lance::dataset::ProjectionRequest;
 use lance::dataset::scanner::Scanner;
 
-/// Decoded rows of index parts, by (dataset, version) and row id: at most `max` rows, all dropped when a take
-/// would pass it (the next searches read theirs again).
+/// (part uri, fragment id, a hash of the fragment's files): whose rows are the same in every version holding it.
+type Frag = (String, u64, u64);
+
+/// One generation of [`RowCache`]: rows by fragment and row id, and how many.
+struct Gen<T> {
+    rows: usize,
+    by: HashMap<Frag, HashMap<u64, Arc<T>>>,
+}
+
+impl<T> Default for Gen<T> {
+    fn default() -> Self {
+        Gen {
+            rows: 0,
+            by: HashMap::new(),
+        }
+    }
+}
+
+/// Decoded rows of index parts, by fragment and row id: at most `max` rows, the least recently read dropped first.
+/// Two generations: rows are added to the newer, a row read from the older moves to the newer, and once the newer
+/// holds half of `max` it becomes the older and the older is dropped. A row read in the last `max / 2` reads stays.
 pub struct RowCache<T> {
     max: usize,
-    #[allow(clippy::type_complexity)]
-    held: Mutex<(usize, HashMap<(String, u64, u128), HashMap<u64, Arc<T>>>)>,
+    held: Mutex<(Gen<T>, Gen<T>)>,
     /// Bumped (under `held`) by [`RowCache::clear`]: a take that began before keeps its rows out of the cache.
-    cleared: std::sync::atomic::AtomicU64,
+    cleared: AtomicU64,
+}
+
+/// What a fragment's rows are: its data files and overlays (paths are never reused), so equal for every version
+/// holding that fragment unchanged. With stable row ids a row id names a row, not its place, and moves between
+/// fragments: rows are then kept per version, as the version and its commit time.
+fn frag_keys(ds: &Dataset, ids: &[u64]) -> HashMap<u64, Frag> {
+    let m = ds.manifest();
+    let uri = ds.uri().to_string();
+    let wanted: std::collections::HashSet<u64> = ids.iter().map(|id| id >> 32).collect();
+    let mut out = HashMap::new();
+    for f in m.fragments.iter().filter(|f| wanted.contains(&f.id)) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if m.uses_stable_row_ids() {
+            (ds.version().version, m.timestamp_nanos).hash(&mut h);
+        } else {
+            for d in &f.files {
+                d.path.hash(&mut h);
+            }
+            for o in &f.overlays {
+                (&o.data_file.path, o.committed_version).hash(&mut h);
+            }
+        }
+        out.insert(f.id, (uri.clone(), f.id, h.finish()));
+    }
+    out
 }
 
 impl<T> RowCache<T> {
     /// Rows held now (for the memory log).
     pub fn len(&self) -> usize {
-        self.held.lock().unwrap().0
+        let held = self.held.lock().unwrap();
+        held.0.rows + held.1.rows
     }
 
     pub fn is_empty(&self) -> bool {
@@ -40,7 +91,7 @@ impl<T> RowCache<T> {
     pub fn new(max: usize) -> Self {
         RowCache {
             max,
-            held: Mutex::new((0, HashMap::new())),
+            held: Mutex::new(Default::default()),
             cleared: Default::default(),
         }
     }
@@ -57,6 +108,13 @@ impl<T> RowCache<T> {
         Ok(self.get_counted(ds, ids, columns, decode).await?.0)
     }
 
+    /// Room in the newer generation for `n` more rows: once it holds half of `max`, it becomes the older one.
+    fn room(&self, held: &mut (Gen<T>, Gen<T>), n: usize) {
+        if held.0.rows + n > self.max / 2 {
+            held.1 = std::mem::take(&mut held.0);
+        }
+    }
+
     /// [`RowCache::get`], with how many distinct rows were not in memory and so taken from `ds`.
     pub async fn get_counted(
         &self,
@@ -65,31 +123,38 @@ impl<T> RowCache<T> {
         columns: &[&str],
         decode: impl Fn(&RecordBatch) -> Result<Vec<T>>,
     ) -> Result<(Vec<Arc<T>>, usize)> {
-        // The version's commit time too: a dataset deleted and written again at the same path starts its
-        // versions over, and none of its rows may be read for the old one's.
-        let key = (
-            ds.uri().to_string(),
-            ds.version().version,
-            ds.manifest().timestamp_nanos,
-        );
+        let frags = frag_keys(ds, ids);
         let mut have: HashMap<u64, Arc<T>> = HashMap::new();
         let mut missing: Vec<u64> = vec![];
         let cleared;
         {
-            let held = self.held.lock().unwrap();
-            cleared = self.cleared.load(std::sync::atomic::Ordering::SeqCst);
-            let part = held.1.get(&key);
+            let mut held = self.held.lock().unwrap();
+            cleared = self.cleared.load(Ordering::SeqCst);
             let mut seen = std::collections::HashSet::new();
+            let mut moved: Vec<(&Frag, u64, Arc<T>)> = vec![];
             for &id in ids {
                 if !seen.insert(id) {
                     continue;
                 }
-                match part.and_then(|p| p.get(&id)) {
-                    Some(r) => {
-                        have.insert(id, r.clone());
-                    }
-                    None => missing.push(id),
+                let Some(frag) = frags.get(&(id >> 32)) else {
+                    missing.push(id);
+                    continue;
+                };
+                if let Some(r) = held.0.by.get(frag).and_then(|p| p.get(&id)) {
+                    have.insert(id, r.clone());
+                } else if let Some(r) = held.1.by.get_mut(frag).and_then(|p| p.remove(&id)) {
+                    held.1.rows -= 1;
+                    have.insert(id, r.clone());
+                    moved.push((frag, id, r));
+                } else {
+                    missing.push(id);
                 }
+            }
+            // Read again: the rows move to the newer generation.
+            self.room(&mut held, moved.len());
+            held.0.rows += moved.len();
+            for (frag, id, r) in moved {
+                held.0.by.entry(frag.clone()).or_default().insert(id, r);
             }
         }
         let taken = missing.len();
@@ -113,14 +178,23 @@ impl<T> RowCache<T> {
                 .collect();
             let mut held = self.held.lock().unwrap();
             // Cleared meanwhile (an index was deleted): these rows answer this read only.
-            if self.cleared.load(std::sync::atomic::Ordering::SeqCst) == cleared {
-                if held.0 + rows.len() > self.max {
-                    *held = (0, HashMap::new());
-                }
-                held.0 += rows.len();
-                let part = held.1.entry(key).or_default();
-                for (id, row) in &rows {
-                    part.insert(*id, row.clone());
+            if self.cleared.load(Ordering::SeqCst) == cleared {
+                let keep: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(id, r)| frags.get(&(id >> 32)).map(|f| (f, *id, r.clone())))
+                    .collect();
+                self.room(&mut held, keep.len());
+                for (frag, id, r) in keep {
+                    if held
+                        .0
+                        .by
+                        .entry(frag.clone())
+                        .or_default()
+                        .insert(id, r)
+                        .is_none()
+                    {
+                        held.0.rows += 1;
+                    }
                 }
             }
             have.extend(rows);
@@ -132,9 +206,8 @@ impl<T> RowCache<T> {
     /// rows of takes under way.
     pub fn clear(&self) {
         let mut held = self.held.lock().unwrap();
-        self.cleared
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *held = (0, HashMap::new());
+        self.cleared.fetch_add(1, Ordering::SeqCst);
+        *held = Default::default();
     }
 }
 

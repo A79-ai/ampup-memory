@@ -2638,12 +2638,12 @@ impl PreparedCandidates {
 #[cfg(test)]
 mod candidate_tests;
 
-/// Fact rows read from index parts (see [`rows`]): about 2.5 KB each with the embedding, so at most a few
-/// hundred MB.
+/// Fact rows read from index parts (see [`rows`]): about 4 KB each with the embedding (ampup's on dev), so at
+/// most a few hundred MB. `MEMSTORE_INDEX_FACT_ROWS` overrides.
 const FACT_ROWS_MAX: usize = 100_000;
 
 static FACT_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
-    std::sync::LazyLock::new(|| rows::RowCache::new(FACT_ROWS_MAX));
+    std::sync::LazyLock::new(|| rows::RowCache::new(index_knob("FACT_ROWS", FACT_ROWS_MAX)));
 
 fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
     let file = crate::strings(b, "data_file");

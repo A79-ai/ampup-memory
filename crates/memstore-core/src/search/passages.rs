@@ -459,11 +459,13 @@ const COLUMNS: &[&str] = &[
 ];
 
 /// Passage rows read from the index (see `search::rows`), with their data file: a chunk of text each (about
-/// 1 KB), so at most some tens of MB.
+/// 1 KB), so at most some tens of MB. `MEMSTORE_INDEX_PASSAGE_ROWS` overrides.
 const ROWS_MAX: usize = 50_000;
 
 static ROWS: std::sync::LazyLock<search::rows::RowCache<(String, Passage)>> =
-    std::sync::LazyLock::new(|| search::rows::RowCache::new(ROWS_MAX));
+    std::sync::LazyLock::new(|| {
+        search::rows::RowCache::new(search::index_knob("PASSAGE_ROWS", ROWS_MAX))
+    });
 
 fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
     let s = |n: &str| crate::strings(b, n);
@@ -838,13 +840,35 @@ static RECHECKING: std::sync::LazyLock<Mutex<HashSet<String>>> =
 /// read then.
 static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The passage index as it is now: `cached`'s handles when `files` hasn't changed, else opened again.
+/// One re-check of a passage index at a time (see [`recheck`]).
+static TURNS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The passage index as it is now: `cached`'s handles when `files` hasn't changed, else opened again. One at a
+/// time per index, as for the facts index (`search::recheck`): one that waited for its turn takes what the one
+/// before it opened, if that one finished after it asked, rather than open and load the same version again (its
+/// keyword postings take a second or two, and every search of the scope after an idle spell asks at once).
 async fn recheck(
     store: &Store,
     scope: &Scope,
     cached: Option<Arc<OpenIndex>>,
 ) -> Result<Arc<OpenIndex>> {
     let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
+    let asked = std::time::Instant::now();
+    let turn = TURNS
+        .lock()
+        .unwrap()
+        .entry(p_uri.clone())
+        .or_default()
+        .clone();
+    let _turn = turn.lock().await;
+    let current = OPEN.lock().unwrap().get(&p_uri).cloned();
+    if let Some(o) = &current
+        && o.checked >= asked
+    {
+        return Ok(o.clone());
+    }
+    let cached = current.or(cached);
     let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     let files = open(&f_uri).await?;
     let version = files.as_ref().map(|f| f.version().version);
