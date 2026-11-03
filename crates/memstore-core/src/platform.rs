@@ -333,7 +333,115 @@ struct BoundedStorageFactory(OpenDalResolvingStorageFactory);
 #[typetag::serde(name = "memstore::BoundedStorageFactory")]
 impl StorageFactory for BoundedStorageFactory {
     fn build(&self, config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
-        Ok(Arc::new(BoundedStorage(self.0.build(config)?)))
+        let inner: Arc<dyn Storage> = if config.props().contains_key(GCS_OWN_TOKEN) {
+            Arc::new(OwnTokenStorage {
+                props: config.props().clone(),
+                built: Default::default(),
+            })
+        } else {
+            self.0.build(config)?
+        };
+        Ok(Arc::new(BoundedStorage(inner)))
+    }
+}
+
+/// A storage reached with the workload's own token: at each request, the token this process holds now
+/// ([`own_token`]), not the one its file IO was built with. A file IO lives as long as the table handle that
+/// carries it (a cached table, the table a commit is pinned to, a long job's), and with the token fixed, one used
+/// after its token ran out was refused (GCS 401 "Invalid Credentials", about once an hour on a pod serving many
+/// orgs, on reads of the ledger's manifests). Vended credentials (another platform's) are never replaced.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OwnTokenStorage {
+    /// The file IO's properties, the token it was built with among them.
+    props: HashMap<String, String>,
+    /// The storage built with the own token of a generation ([`OwnToken::generation`]; 0: the token in `props`),
+    /// shared by the input and output files handed out.
+    #[serde(skip, default)]
+    built: Arc<std::sync::RwLock<Option<Built>>>,
+}
+
+/// A storage, and the generation of the own token it was built with.
+type Built = (u64, Arc<dyn Storage>);
+
+impl OwnTokenStorage {
+    /// The storage for the own token held now, built again when a new one has been taken.
+    async fn current(&self) -> iceberg::Result<Arc<dyn Storage>> {
+        let own = match own_token_held() {
+            Some(t) => Some(t),
+            // The metadata server is asked off the async threads.
+            None => tokio::task::spawn_blocking(own_token)
+                .await
+                .ok()
+                .and_then(|r| {
+                    r.map_err(|e| eprintln!("memstore: no storage token taken: {e:#}"))
+                        .ok()
+                }),
+        };
+        let generation = own.as_ref().map_or(0, |t| t.generation);
+        if let Some((g, s)) = self.built.read().unwrap().as_ref()
+            && *g == generation
+        {
+            return Ok(s.clone());
+        }
+        let mut props = self.props.clone();
+        if let Some(t) = own {
+            props.insert(iceberg::io::GCS_TOKEN.into(), t.token);
+            props.insert(
+                GCS_TOKEN_EXPIRES_AT.into(),
+                t.expires.timestamp_millis().to_string(),
+            );
+        }
+        let s = OpenDalResolvingStorageFactory::new().build(&StorageConfig::from_props(props))?;
+        *self.built.write().unwrap() = Some((generation, s.clone()));
+        Ok(s)
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "memstore::OwnTokenStorage")]
+impl Storage for OwnTokenStorage {
+    async fn exists(&self, path: &str) -> iceberg::Result<bool> {
+        self.current().await?.exists(path).await
+    }
+
+    async fn metadata(&self, path: &str) -> iceberg::Result<FileMetadata> {
+        self.current().await?.metadata(path).await
+    }
+
+    async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
+        self.current().await?.read(path).await
+    }
+
+    async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        self.current().await?.reader(path).await
+    }
+
+    async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
+        self.current().await?.write(path, bs).await
+    }
+
+    async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
+        self.current().await?.writer(path).await
+    }
+
+    async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        self.current().await?.delete(path).await
+    }
+
+    async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        self.current().await?.delete_prefix(path).await
+    }
+
+    async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
+        self.current().await?.delete_stream(paths).await
+    }
+
+    fn new_input(&self, path: &str) -> iceberg::Result<InputFile> {
+        Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+
+    fn new_output(&self, path: &str) -> iceberg::Result<OutputFile> {
+        Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
     }
 }
 
@@ -438,6 +546,11 @@ pub fn gcp_props(project: &str, bucket: &str) -> Result<HashMap<String, String>>
 /// it again before then ([`token_expires_at`]).
 pub const GCS_TOKEN_EXPIRES_AT: &str = "gcs.oauth2.token-expires-at";
 
+/// Set in a catalog's file IO properties when their GCS token is the workload's own ([`own_token`], from the
+/// metadata server): a file IO built with them takes the token this process holds at each request
+/// ([`OwnTokenStorage`]), never only the one it was built with. Never set for a token vended for a table.
+const GCS_OWN_TOKEN: &str = "memstore.gcs.own-token";
+
 fn gcp_props_with(
     project: &str,
     bucket: &str,
@@ -454,12 +567,14 @@ fn gcp_props_with(
         ("header.x-goog-user-project".into(), project.into()),
         (iceberg::io::GCS_TOKEN.into(), token),
     ]);
+    // Only the metadata server says how long its token lasts: that token is the workload's own.
     if let Some(t) = lasts {
         let at = chrono::Utc::now() + t;
         props.insert(
             GCS_TOKEN_EXPIRES_AT.into(),
             at.timestamp_millis().to_string(),
         );
+        props.insert(GCS_OWN_TOKEN.into(), "true".into());
     }
     props
 }
@@ -837,12 +952,16 @@ fn gcp_token_lasting() -> Result<(String, Option<std::time::Duration>)> {
         return Ok((t, None));
     }
     // Cloud Run services and jobs, and GKE pods (workload identity), have no gcloud: the service account's token
-    // from the metadata server.
+    // from the metadata server, as this process holds it ([`own_token`]).
     if ["K_SERVICE", "CLOUD_RUN_JOB", "KUBERNETES_SERVICE_HOST"]
         .iter()
         .any(|k| std::env::var(k).is_ok())
     {
-        return metadata_token_lasting();
+        let t = own_token()?;
+        let left = (t.expires - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        return Ok((t.token, Some(left)));
     }
     let out = std::process::Command::new("gcloud")
         .args(["auth", "application-default", "print-access-token"])
@@ -890,6 +1009,96 @@ fn metadata_token_lasting() -> Result<(String, Option<std::time::Duration>)> {
         token,
         v["expires_in"].as_u64().map(std::time::Duration::from_secs),
     ))
+}
+
+/// The workload's own storage token, as this process holds it: one for the catalogs it opens and for every file IO
+/// that reads or writes with it ([`OwnTokenStorage`]), taken again from the metadata server shortly before it runs
+/// out ([`RENEW_BEFORE`]).
+#[derive(Clone, Debug)]
+struct OwnToken {
+    token: String,
+    expires: chrono::DateTime<chrono::Utc>,
+    /// Bumped each time a new token is taken: a storage built with an older one builds itself again.
+    generation: u64,
+}
+
+/// The own token, and when the metadata server was last asked for one.
+static OWN_TOKEN: std::sync::Mutex<Option<(OwnToken, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// How long before the own token runs out it is taken again. The metadata server hands out its cached token until
+/// it takes the next one, about five minutes before the old one runs out (5m11s and 5m43s on GKE, Nov 2026), so
+/// asked four minutes before, it has the next one.
+const RENEW_BEFORE: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// While the metadata server still hands out a token that runs out within [`RENEW_BEFORE`], it is asked again no
+/// sooner than this.
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The own token held now, if it needs no new one ([`RENEW_BEFORE`], [`ASK_AGAIN`]): no call to the metadata server.
+fn own_token_held() -> Option<OwnToken> {
+    fresh(&OWN_TOKEN.lock().unwrap())
+}
+
+fn fresh(held: &Option<(OwnToken, std::time::Instant)>) -> Option<OwnToken> {
+    let (t, asked) = held.as_ref()?;
+    let lasts = (t.expires - chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    (lasts > RENEW_BEFORE || asked.elapsed() < ASK_AGAIN).then(|| t.clone())
+}
+
+/// The own token: the one held while it lasts, else a new one from the metadata server.
+fn own_token() -> Result<OwnToken> {
+    own_token_from(metadata_token_lasting)
+}
+
+/// [`own_token`], with `fetch` for the metadata server.
+fn own_token_from(
+    fetch: impl FnOnce() -> Result<(String, Option<std::time::Duration>)>,
+) -> Result<OwnToken> {
+    {
+        let mut held = OWN_TOKEN.lock().unwrap();
+        if let Some(t) = fresh(&held) {
+            return Ok(t);
+        }
+        // This caller asks: the others take the token held meanwhile (for ASK_AGAIN), not ask too.
+        if let Some((_, asked)) = held.as_mut() {
+            *asked = std::time::Instant::now();
+        }
+    }
+    // Not under the lock: the call can take a moment.
+    let fetched = fetch();
+    let mut held = OWN_TOKEN.lock().unwrap();
+    let (token, lasts) = match fetched {
+        Ok(t) => t,
+        Err(e) => {
+            // The token held, while it lasts, rather than no storage at all; asked again after ASK_AGAIN.
+            if let Some((t, _)) = held.as_ref()
+                && t.expires > chrono::Utc::now()
+            {
+                eprintln!(
+                    "memstore: taking a new storage token failed (keeping the one held): {e:#}"
+                );
+                return Ok(t.clone());
+            }
+            return Err(e);
+        }
+    };
+    // The server's own life for it; an hour where it doesn't say.
+    let expires = chrono::Utc::now() + lasts.unwrap_or(std::time::Duration::from_secs(3600));
+    let generation = match held.as_ref() {
+        Some((t, _)) if t.token == token => t.generation,
+        Some((t, _)) => t.generation + 1,
+        None => 1,
+    };
+    let t = OwnToken {
+        token,
+        expires,
+        generation,
+    };
+    *held = Some((t.clone(), std::time::Instant::now()));
+    Ok(t)
 }
 
 /// Whether this Cloud Run service still makes Cloud Run IAM verify every caller's token (no `allUsers` invoker,
