@@ -162,6 +162,9 @@ struct State {
     /// Stopping (SIGTERM): `/ready` answers 503 so the server is taken out of rotation, while it goes on
     /// answering for a few seconds (`MEMSTORE_SHUTDOWN_DRAIN_SECS`).
     stopping: std::sync::atomic::AtomicBool,
+    /// Past the drain (true): each open connection answers the request it is on and closes, an idle one at
+    /// once. Every open connection holds a receiver, so the last one closing is seen here.
+    closing: tokio::sync::watch::Sender<bool>,
     /// Why the start's warm-up hasn't succeeded yet (the directory or the served scope failed to load), if
     /// it failed: `/ready` says so.
     warm_error: std::sync::Mutex<Option<String>>,
@@ -557,6 +560,7 @@ pub async fn serve_with(
         background: Default::default(),
         writing: Default::default(),
         stopping: Default::default(),
+        closing: Default::default(),
         warm_error: Default::default(),
         team_file,
     });
@@ -1442,8 +1446,8 @@ pub async fn serve_with(
             None => shutdown_signal().await,
         }
     };
-    let serving = listen(state.clone(), &bind, port, false, public);
-    tokio::pin!(serving);
+    // Boxed, not pinned in place: dropped once the drain is over, which stops taking connections.
+    let mut serving = Box::pin(listen(state.clone(), &bind, port, false, public));
     tokio::select! {
         r = &mut serving => {
             // The port stopped: no one is served here, so the next server takes the writing over.
@@ -1499,8 +1503,45 @@ pub async fn serve_with(
         r = &mut serving => r?,
         _ = async { tokio::join!(handover, tokio::time::sleep(drain)) } => {}
     }
+    // No new connections from here. The requests being answered are answered, up to
+    // MEMSTORE_SHUTDOWN_WAIT_SECS: a search 30 s into a loaded cell ends with its answer, not with a cut
+    // connection that the proxy in front (another cell, the ingress) turns into a 502 for its caller.
+    drop(serving);
+    state.closing.send_replace(true);
+    let open = state.closing.receiver_count();
+    if open > 0 {
+        let wait = shutdown_wait();
+        eprintln!(
+            "shutting down: {open} connections finishing their requests (at most {}s, MEMSTORE_SHUTDOWN_WAIT_SECS)",
+            wait.as_secs()
+        );
+        let started = Instant::now();
+        // What is buffered so far is written meanwhile: a request that outlasts the pod's grace period doesn't
+        // take it along. What the requests add is written after.
+        let (finished, ()) = tokio::join!(
+            tokio::time::timeout(wait, state.closing.closed()),
+            flush_buffers(&state)
+        );
+        match finished {
+            Ok(()) => eprintln!(
+                "shutting down: requests answered in {} ms",
+                started.elapsed().as_millis()
+            ),
+            Err(_) => eprintln!(
+                "shutting down: {} connections still answering after {}s: cut",
+                state.closing.receiver_count(),
+                wait.as_secs()
+            ),
+        }
+    }
+    flush_buffers(&state).await;
+    Ok(())
+}
+
+/// Writes the buffered audit events and the held session rows, each bounded: a catalog that doesn't answer
+/// doesn't keep the process from stopping.
+async fn flush_buffers(state: &State) {
     let store = state.store.read().unwrap().clone();
-    // Bounded: a catalog that doesn't answer doesn't keep the process from stopping.
     match tokio::time::timeout(Duration::from_secs(10), state.audit.flush(&store)).await {
         Ok(Ok(n)) => eprintln!("audit: wrote {n} buffered events"),
         Ok(Err(e)) => eprintln!("audit: buffered events lost at shutdown: {e:#}"),
@@ -1511,7 +1552,18 @@ pub async fn serve_with(
         Ok(Err(e)) => eprintln!("sessions: held rows lost at shutdown: {e:#}"),
         Err(_) => eprintln!("sessions: held rows lost at shutdown: the catalog took over 20s"),
     }
-    Ok(())
+}
+
+/// How long a stopping server, past its drain, waits for the requests it is answering:
+/// `MEMSTORE_SHUTDOWN_WAIT_SECS`, default 60 (a search on a loaded cell, an advice call). The wait ends when
+/// the last one is answered, so a server with none stops at once.
+fn shutdown_wait() -> Duration {
+    Duration::from_secs(
+        std::env::var("MEMSTORE_SHUTDOWN_WAIT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60),
+    )
 }
 
 /// How long a stopping server goes on answering while out of rotation (`/ready` 503):
@@ -1599,6 +1651,7 @@ async fn listen(
             }
         };
         let state = state.clone();
+        let mut closing = state.closing.subscribe();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let state = state.clone();
@@ -1667,9 +1720,17 @@ async fn listen(
                     .await
                 }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(conn), svc)
-                .await;
+            let conn = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(conn), svc);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                // Stopping: the request under way is answered, then the connection closes (no next one on it).
+                _ = async { drop(closing.wait_for(|c| *c).await) } => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
         });
     }
 }
