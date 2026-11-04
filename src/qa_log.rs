@@ -26,7 +26,18 @@ use crate::{
 };
 
 /// Longest question kept, in characters.
-const MAX_QUESTION: usize = 4_000;
+pub(crate) const MAX_QUESTION: usize = 4_000;
+
+/// `text` as an entry's question: whole when it fits [`MAX_QUESTION`], else its first characters and an ellipsis.
+pub(crate) fn as_question(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= MAX_QUESTION {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(MAX_QUESTION - 1).collect();
+    cut.push('…');
+    cut
+}
 /// Longest answer kept, in characters.
 const MAX_ANSWER: usize = 20_000;
 /// Most fact ids one answer may cite.

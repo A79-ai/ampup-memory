@@ -354,8 +354,10 @@ impl Recorder<'_> {
         } else {
             None
         };
-        // A `goal`, from before goals were retired, is accepted and no longer kept.
-        let entry = json!({"question": task, "cited": args["used"], "answer": outcome});
+        // A `goal`, from before goals were retired, is accepted and no longer kept. The answer log's question is the
+        // task cut to its length (a task can be a whole issue, logs included); the trace below keeps it whole, and
+        // that is what the advice learner reads.
+        let entry = json!({"question": crate::qa_log::as_question(task), "cited": args["used"], "answer": outcome});
         let used: Vec<&str> = args["used"]
             .as_array()
             .into_iter()
