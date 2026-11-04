@@ -671,11 +671,14 @@ struct AgentArgs {
     /// Seconds between rounds (each give or take a fifth)
     #[arg(long, env = "MEMSTORE_AGENT_POLL_SECONDS", default_value_t = 30)]
     poll_seconds: u64,
-    /// Seconds a rollout may take before it is rolled back
+    /// Seconds a rollout may take before it is rolled back. Longer than a rollout Kubernetes still counts as
+    /// progressing (`progressDeadlineSeconds`, 900 on staging): an engine is ready only once the ledger has
+    /// loaded (minutes cold) and the rest has warmed or `MEMSTORE_READY_TIMEOUT_SECS` (300) has passed, and
+    /// a stall is caught as `rollout_stalled` anyway
     #[arg(
         long,
         env = "MEMSTORE_AGENT_ROLLOUT_TIMEOUT_SECONDS",
-        default_value_t = 600
+        default_value_t = 1200
     )]
     rollout_timeout_seconds: u64,
     /// Seconds a rolled-out engine has to answer healthy before it is rolled back

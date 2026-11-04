@@ -134,7 +134,7 @@ agents never run at once.
 | `MEMSTORE_AGENT_TOFU` | `1`: with no key pinned, trust whoami's on first use (see above) |
 | `MEMSTORE_AGENT_STATE` | The agent's state (default: `agent.state.json` beside the telemetry spool) |
 | `MEMSTORE_TELEMETRY_MIRROR` | The engine's telemetry mirror on a volume the agent shares. This lets `drain_spool` and `clear_spool` act |
-| `MEMSTORE_AGENT_POLL_SECONDS`, `_ROLLOUT_TIMEOUT_SECONDS`, `_HEALTH_TIMEOUT_SECONDS` | 30, 600, 120 |
+| `MEMSTORE_AGENT_POLL_SECONDS`, `_ROLLOUT_TIMEOUT_SECONDS`, `_HEALTH_TIMEOUT_SECONDS` | 30, 1200, 120. Keep the rollout timeout above the deployments' `progressDeadlineSeconds` and the engine's warm-up |
 | `MEMSTORE_AGENT_DRIFT_MODE` | `report` (default) or `repair`: report drift, or restore the accepted generation inside its maintenance windows |
 | `MEMSTORE_AGENT_EMBED_PROVIDERS` | Comma-separated providers the agent may choose; empty by default. Match the admission policy's `embedProviders` list, including the original provider for rollback |
 | `MEMSTORE_AGENT_TARGET` | `kubernetes`. `cloud-run` and `snowflake` are not built yet |
