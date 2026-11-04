@@ -34,9 +34,12 @@
 //!   thing (the schema's item types, and the types that are part of another and that no other type refers to: in
 //!   `sales`, commitments, objections, tasks, and stakeholders, a contact's part in one deal), nor things named by an
 //!   id (`commitment:<episode>#<n>`). Two of those are two records however alike they read: two objections of one
-//!   meeting, one person's part in two deals. They are never put to the model. And a one-word name more names of its
-//!   type hold than a cluster shows (`onboarding`) is never given to another as its alias: it may mean any of them,
-//!   and as one thing's alias it would draw every name it is near into that thing.
+//!   meeting, one person's part in two deals. They are never put to the model, save one kind: a record with no text
+//!   of its own, named by the things it joins ([`edges`]: a stakeholder joins a deal and a contact). Two of those
+//!   that join the same things are one record written twice (`stakeholder:acme_jo_acme_com` and
+//!   `stakeholder:deal_acme_contact_jo_acme_com`), and only such are put to the model together ([`joins_same`]). And
+//!   a one-word name more names of its type hold than a cluster shows (`onboarding`) is never given to another as its
+//!   alias: it may mean any of them, and as one thing's alias it would draw every name it is near into that thing.
 //!
 //! References are never shown to the model (nothing of theirs can end or link), and neither is an older value of a
 //! one-valued predicate, which every read already reads as replaced.
@@ -49,8 +52,11 @@
 //! A decision stands while what it rests on does. Each pass first releases (re-ACLs to no one) every record whose
 //! facts its audience may no longer read: a source forgotten, aged out or retracted, a writer withdrawn. An ended
 //! fact whose replacement is forgotten is then current again, as it is under a reconcile closure citing a forgotten
-//! episode. The releases are one commit, however many: a source re-ACLing thousands of episodes can leave hundreds
-//! of records to release, and a commit each took a pass's whole time.
+//! episode. It releases too every name today's rules refuse, written before they did (aliases of items, records and
+//! things named by an id, save two records that join the same things): a rule is code, not the prompt, so it holds
+//! for what the dreamer wrote under it without weighing everything again. The releases are one commit, however
+//! many: a source re-ACLing thousands of episodes can leave hundreds of records to release, and a commit each took a
+//! pass's whole time.
 //!
 //! It picks up where the last pass left off. A thing is weighed in parts: one, all its facts, when they fit a page;
 //! else a predicate at a time, a predicate longer than a page in overlapping pages. Each pass records, per audience,
@@ -640,6 +646,95 @@ fn id_named(id: &str, name: &str) -> bool {
     item || (!name.is_empty() && name.split(' ').all(id_word))
 }
 
+/// What a thing of an edge type joins: its references, by predicate.
+type Joins = BTreeMap<String, BTreeSet<String>>;
+
+/// The record types ([`records`]) that are edges: none of the schema's items, no text of their own and a reference,
+/// so a thing of one is named by what it joins (in `sales`, a stakeholder: a deal and a contact, its id
+/// `stakeholder:<deal>:<contact>`). Each with the words that name what it joins, as its ids spell them (`deal`,
+/// `contact`).
+fn edges(
+    schema: Option<&crate::query::schema::Schema>,
+    records: &HashSet<String>,
+) -> HashMap<String, HashSet<String>> {
+    let Some(s) = schema else {
+        return HashMap::new();
+    };
+    let items: HashSet<&String> = s
+        .extract
+        .as_ref()
+        .and_then(|e| e.aggregates.as_ref())
+        .map(|a| a.items.keys().collect())
+        .unwrap_or_default();
+    s.types
+        .iter()
+        .filter(|(ty, d)| {
+            records.contains(*ty)
+                && !items.contains(ty)
+                && d.predicates.values().any(|p| p.value == ValueType::Ref)
+                && !d.predicates.values().any(|p| p.value == ValueType::Text)
+        })
+        .map(|(ty, d)| {
+            let words = d
+                .predicates
+                .iter()
+                .filter(|(_, p)| p.value == ValueType::Ref)
+                .flat_map(|(name, p)| std::iter::once(name).chain(&p.to))
+                .flat_map(|w| squash(w).split(' ').map(String::from).collect::<Vec<_>>())
+                .collect();
+            (ty.clone(), words)
+        })
+        .collect()
+}
+
+/// The references of each thing of an edge type among `facts`.
+fn joins<'a>(
+    schema: Option<&crate::query::schema::Schema>,
+    edges: &HashMap<String, HashSet<String>>,
+    facts: impl IntoIterator<Item = &'a Fact>,
+) -> HashMap<&'a str, Joins> {
+    let mut out: HashMap<&'a str, Joins> = HashMap::new();
+    let Some(s) = schema else {
+        return out;
+    };
+    for f in facts {
+        let ty = type_of(f);
+        if edges.contains_key(&ty)
+            && s.predicate(&ty, &f.predicate)
+                .is_some_and(|p| p.value == ValueType::Ref)
+        {
+            out.entry(f.entity.as_str())
+                .or_default()
+                .entry(f.predicate.clone())
+                .or_default()
+                .insert(f.value.trim().to_string());
+        }
+    }
+    out
+}
+
+/// Whether two things of an edge type join the same things, so are one record written twice. Where both hold
+/// references of the same predicates, all of them agree. Else none they both hold may differ, and their ids, which
+/// name what they join, are one once the words naming the joined types are dropped (`deal_acme_contact_jo_acme_com`
+/// is `acme_jo_acme_com`): one written with its references in its id only is still the other.
+fn joins_same(a: &str, ja: &Joins, b: &str, jb: &Joins, words: &HashSet<String>) -> bool {
+    if !ja.is_empty() && ja.keys().eq(jb.keys()) {
+        return ja == jb;
+    }
+    if ja.iter().any(|(p, v)| jb.get(p).is_some_and(|w| w != v)) {
+        return false;
+    }
+    let bare = |id: &str| -> Vec<String> {
+        id_words(id)
+            .split(' ')
+            .filter(|w| !w.is_empty() && !words.contains(*w))
+            .map(String::from)
+            .collect()
+    };
+    let x = bare(a);
+    !x.is_empty() && x == bare(b)
+}
+
 fn day(t: i64) -> String {
     chrono::DateTime::from_timestamp_micros(t)
         .map(|d| d.format("%Y-%m-%d").to_string())
@@ -984,13 +1079,25 @@ async fn run(
         ..Report::default()
     };
     let mut v = view(store, scope).await?;
-    if release(store, scope, &actor, &v, dry_run, &mut report).await? && !dry_run {
+    let schema = store.schema(scope, MAIN).await?;
+    if release(
+        store,
+        scope,
+        &actor,
+        &v,
+        schema.as_deref(),
+        dry_run,
+        &mut report,
+    )
+    .await?
+        && !dry_run
+    {
         v = view(store, scope).await?;
     }
     for d in &report.decisions {
         tell(d);
     }
-    let (schema, ledger) = tokio::try_join!(store.schema(scope, MAIN), store.ledger_rows(scope))?;
+    let ledger = store.ledger_rows(scope).await?;
     let marks = marks(store, scope, &actor, &v).await?;
     let committed_at: HashMap<&str, i64> =
         ledger.iter().map(|(c, _, _, t)| (c.as_str(), *t)).collect();
@@ -1106,7 +1213,7 @@ async fn run(
             .copied()
             .filter(|f| f.predicate == NAME || f.predicate == ALIAS)
             .collect();
-        let clusters = plan_names(&cx, &shown, &names, &mut named, &mut new_facts);
+        let clusters = plan_names(&cx, &shown, &names, open, &mut named, &mut new_facts);
         plans.push((cx, sweep, beyond, clusters));
     }
     report.new_facts = new_facts.len();
@@ -1169,24 +1276,28 @@ fn one_valued(schema: Option<&crate::query::schema::Schema>, f: &Fact) -> bool {
     schema.is_some_and(|s| s.card(f.entity_type.as_deref(), &f.predicate) == Card::One)
 }
 
-/// Release every record whose facts its audience may no longer read: re-ACL it to no one, so its closure, link or
-/// alias stops applying for everyone. All of them in one commit (one per 500 records), not a commit each: a source
-/// re-ACLing thousands of episodes left ampup's passes hundreds to release, at about 4 s a commit. Returns whether
-/// any was.
+/// Release every record whose facts its audience may no longer read, and every name today's rules refuse
+/// ([`refused_names`]): re-ACL it to no one, so its closure, link or alias stops applying for everyone. All of them in
+/// one commit (one per 500 records), not a commit each: a source re-ACLing thousands of episodes left ampup's passes
+/// hundreds to release, at about 4 s a commit. Returns whether any was.
 async fn release(
     store: &Store,
     scope: &Scope,
     actor: &str,
     v: &View,
+    schema: Option<&crate::query::schema::Schema>,
     dry_run: bool,
     report: &mut Report,
 ) -> Result<bool> {
+    const GONE: &str = "a fact it rests on is gone for its audience";
     let by_id: HashMap<&str, (&str, &Fact)> = v
         .facts
         .iter()
         .map(|(c, f)| (f.fact_id.as_str(), (c.as_str(), f)))
         .collect();
-    let mut gone: Vec<(&str, &str)> = vec![];
+    let mut gone: Vec<(&str, &str, &str)> = vec![];
+    // The aliases that stand on their facts, with their readers: weighed against today's rules next.
+    let mut names: Vec<(&str, &str, Vec<Principal>, &Fact)> = vec![];
     for (id, (source, _, doc)) in &v.eps {
         let (true, Some(key)) = (source.starts_with(SOURCE), doc) else {
             continue;
@@ -1201,7 +1312,7 @@ async fn release(
         // `WEIGHED_ACL`), which goes; the next pass weighs those parts again.
         if key.starts_with(WEIGHED) {
             if acl.iter().any(|a| a != WEIGHED_ACL) {
-                gone.push((id, key));
+                gone.push((id, key, "its audience may read what it hashed"));
             }
             continue;
         }
@@ -1215,15 +1326,20 @@ async fn release(
                     .is_some_and(|(c, f)| readers.iter().all(|w| v.vis.allows(c, f, w, None)))
             });
         if !stands {
-            gone.push((id, key));
+            gone.push((id, key, GONE));
+        } else if key.starts_with(ALIASES)
+            && let Some((_, f)) = by_id.get(rests[0])
+        {
+            names.push((id, key, readers, f));
         }
     }
+    gone.extend(
+        refused_names(schema, v, &names)
+            .into_iter()
+            .map(|(id, key)| (id, key, "today's rules refuse this name")),
+    );
     gone.sort();
-    for (id, key) in &gone {
-        let why = match key.starts_with(WEIGHED) {
-            true => "its audience may read what it hashed",
-            false => "a fact it rests on is gone for its audience",
-        };
+    for (id, key, why) in &gone {
         report
             .decisions
             .push(json!({"kind": "release", "record": key, "episode": id, "why": why}));
@@ -1232,7 +1348,7 @@ async fn release(
         let started = Instant::now();
         let targets: Vec<AclTarget> = gone
             .iter()
-            .map(|(id, _)| AclTarget::Episode(id.to_string()))
+            .map(|(id, _, _)| AclTarget::Episode(id.to_string()))
             .collect();
         let n = store
             .change_acl_all(
@@ -1249,6 +1365,94 @@ async fn release(
     }
     report.released = gone.len();
     Ok(!gone.is_empty())
+}
+
+/// The alias records among `names` (each with its readers and the `_alias` or `_name` fact it rests on) whose name
+/// today's rules refuse ([`plan_names`]), for those written before the rules did: a name of a thing named by an id,
+/// or of an item or a record, save an alias joining two records of an edge type that join the same things
+/// ([`joins_same`]); and a record's own display name (`_name`) once no such alias of it stands.
+fn refused_names<'a>(
+    schema: Option<&crate::query::schema::Schema>,
+    v: &'a View,
+    names: &[(&'a str, &'a str, Vec<Principal>, &'a Fact)],
+) -> Vec<(&'a str, &'a str)> {
+    let records = records(schema);
+    let edges = edges(schema, &records);
+    // Each thing's display name, as aliasing names it: its first `_name`, else its id's words. And the facts of each
+    // thing of an edge type, and the things of an edge type each name of theirs names.
+    let mut display: HashMap<&str, &str> = HashMap::new();
+    let mut of: HashMap<&str, Vec<(&str, &Fact)>> = HashMap::new();
+    let mut named: HashMap<(String, String), BTreeSet<&str>> = HashMap::new();
+    for (c, f) in &v.facts {
+        if f.predicate == NAME {
+            display.entry(f.entity.as_str()).or_insert(f.value.as_str());
+        }
+        let ty = type_of(f);
+        if edges.contains_key(&ty) {
+            of.entry(f.entity.as_str()).or_default().push((c, f));
+            if f.predicate == NAME {
+                named
+                    .entry((ty.clone(), squash(&f.value)))
+                    .or_default()
+                    .insert(f.entity.as_str());
+            }
+            named
+                .entry((ty, id_words(&f.entity)))
+                .or_default()
+                .insert(f.entity.as_str());
+        }
+    }
+    // What a thing of an edge type joins, as these readers read it now.
+    let joins_of = |e: &str, readers: &[Principal]| -> Joins {
+        let read = of.get(e).into_iter().flatten().filter(|(c, f)| {
+            readers
+                .iter()
+                .all(|w| v.vis.allows(c, f, w, None) && v.vis.valid_to(f, w).is_none())
+        });
+        joins(schema, &edges, read.map(|(_, f)| *f))
+            .remove(e)
+            .unwrap_or_default()
+    };
+    let by_id = |e: &str| {
+        let name = display
+            .get(e)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| id_words(e));
+        id_named(e, &name)
+    };
+    // Aliases first: a record's display name stands on them.
+    let mut order: Vec<&(&str, &str, Vec<Principal>, &Fact)> = names.iter().collect();
+    order.sort_by_key(|n| n.3.predicate == NAME);
+    let mut aliased: HashSet<&str> = HashSet::new();
+    let mut refused = vec![];
+    for (id, key, readers, f) in order {
+        let ty = type_of(f);
+        let stands = if f.predicate == NAME {
+            !id_named(&f.entity, &f.value)
+                && (!records.contains(&ty) || aliased.contains(f.entity.as_str()))
+        } else {
+            !by_id(&f.entity)
+                && !id_named("", &f.value)
+                && match edges.get(&ty) {
+                    None => !records.contains(&ty),
+                    Some(words) => {
+                        let mine = joins_of(&f.entity, readers);
+                        named
+                            .get(&(ty.clone(), squash(&f.value)))
+                            .into_iter()
+                            .flatten()
+                            .filter(|o| **o != f.entity)
+                            .any(|o| joins_same(&f.entity, &mine, o, &joins_of(o, readers), words))
+                    }
+                }
+        };
+        if !stands {
+            refused.push((*id, *key));
+        } else if f.predicate == ALIAS {
+            aliased.insert(f.entity.as_str());
+        }
+    }
+    refused
 }
 
 /// A shared audience as a pass weighs it: its ACL entry, a reader holding only that entry, the open facts that reader
@@ -1806,6 +2010,9 @@ struct Clusters<'a> {
     known: HashMap<&'a str, HashSet<String>>,
     /// Names never given to another as its alias: one word that more names of its type hold than a cluster shows.
     generic: HashSet<usize>,
+    /// The record types put to the model ([`edges`]), and what each of their things joins.
+    edges: HashMap<String, HashSet<String>>,
+    joins: HashMap<&'a str, Joins>,
     /// Calls of whole clusters, in the order a pass weighs them.
     calls: Vec<Vec<Vec<usize>>>,
 }
@@ -1822,11 +2029,13 @@ impl Clusters<'_> {
 
 /// Aliases' plan: clusters of near names of one type around each thing with a fact new since its names were weighed
 /// (least recently weighed first: never, then the oldest), in calls of up to [`NAMES_PER_CALL`] names. Items, records
-/// of another thing and things named by an id are in none ([`records`], [`id_named`]).
+/// of another thing and things named by an id are in none ([`records`], [`id_named`]), save records of an edge type,
+/// each only with those that join the same things ([`edges`], [`joins_same`]; their references are among `open`).
 fn plan_names<'a>(
     cx: &Audience<'a>,
     shown: &[&'a Fact],
     names: &[&'a Fact],
+    open: &[&'a Fact],
     named: &mut HashSet<Vec<&'a str>>,
     new_facts: &mut HashSet<&'a str>,
 ) -> Clusters<'a> {
@@ -1848,8 +2057,21 @@ fn plan_names<'a>(
     for f in shown {
         by_id.entry(f.entity.as_str()).or_default().push(f);
     }
-    // Items and records of another thing, and things named by an id, are never put to the model.
+    // Items and records of another thing, and things named by an id, are never put to the model: but for records of
+    // an edge type, each with those that join the same things.
     let records = records(cx.schema);
+    let edges = edges(cx.schema, &records);
+    let joins = joins(cx.schema, &edges, open.iter().copied());
+    let none = Joins::new();
+    let same = |a: &str, b: &str, words: &HashSet<String>| {
+        joins_same(
+            a,
+            joins.get(a).unwrap_or(&none),
+            b,
+            joins.get(b).unwrap_or(&none),
+            words,
+        )
+    };
     let mut all: Vec<Named<'a>> = by_id
         .into_iter()
         .map(|(id, mut facts)| {
@@ -1878,7 +2100,11 @@ fn plan_names<'a>(
                 new,
             }
         })
-        .filter(|n| !n.words.is_empty() && !records.contains(&n.ty) && !id_named(n.id, &n.name))
+        .filter(|n| {
+            !n.words.is_empty()
+                && (!records.contains(&n.ty) || edges.contains_key(&n.ty))
+                && !id_named(n.id, &n.name)
+        })
         .collect();
     all.sort_by(|a, b| b.facts.len().cmp(&a.facts.len()).then(a.id.cmp(b.id)));
     let mut index: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
@@ -1938,6 +2164,9 @@ fn plan_names<'a>(
         }
         // Already one thing by its names: nothing to ask.
         near_ones.retain(|j| !goes_by(n, &all[*j]) && !goes_by(&all[*j], n));
+        if let Some(words) = edges.get(&n.ty) {
+            near_ones.retain(|j| same(n.id, all[*j].id, words));
+        }
         if near_ones.is_empty() {
             continue;
         }
@@ -1969,6 +2198,8 @@ fn plan_names<'a>(
         all,
         known,
         generic,
+        edges,
+        joins,
         calls,
     }
 }
@@ -1987,6 +2218,8 @@ async fn run_names<'a>(
         all,
         known,
         generic,
+        edges,
+        joins,
         calls,
     } = plan;
     // What the cap leaves: in the next pass.
@@ -2106,6 +2339,14 @@ async fn run_names<'a>(
             // and as one thing's alias it would draw every later group it is in into that thing.
             let proposed = members.len();
             members.retain(|j| *j == main || !generic.contains(j));
+            // Two records join one only where they join the same things (whatever the model grouped them with).
+            if let Some(words) = edges.get(&all[main].ty) {
+                let none = Joins::new();
+                let of = |j: usize| joins.get(all[j].id).unwrap_or(&none);
+                members.retain(|j| {
+                    *j == main || joins_same(all[main].id, of(main), all[*j].id, of(*j), words)
+                });
+            }
             report.refused += proposed - members.len();
             if members.len() < 2 {
                 continue;
