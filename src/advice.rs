@@ -374,6 +374,11 @@ brackets, one of:
 - [state] what the runs show is true right now (work in flight, something broken); it goes stale
 An item an agent new to this organization would do anyway (read the code, run the tests, ask when unsure) has no \
 kind: leave it out, and leave a section empty rather than fill it with such items.
+Leave out, too, how the agent that made these runs was itself operated: the protocol its own instructions gave it \
+for answering or submitting (a submit command, a file it had to write its answer to), the scratch files it made, \
+and the steps it spent finding its way around its own sandbox (an empty working folder, where the code turned out \
+to be). The agent served this advice gets its own instructions for those, and they may differ; keep what the runs \
+show about the work itself.
 Every item of Steps, Pitfalls, Verification and Triggers you write ends with the runs it rests on, as \
 `(runs: R2, R5)`, or \
 `(runs: procedures)` for one taken from the procedures above. Each run names the person who asked it (P1, P2, ...): \
