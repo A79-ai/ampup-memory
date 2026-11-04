@@ -4042,6 +4042,30 @@ fn without_section(md: &str, heading: &str) -> String {
     out.join("\n")
 }
 
+/// `md` without its `## ` sections that hold nothing but blank lines. A note's sections are kept empty rather than
+/// filled with invented entries, and the items the people bar drops ([`backed_only`]) can leave a section with none:
+/// served as is, an agent reads an empty `## Steps` heading as advice with its procedure missing.
+fn without_empty_sections(md: &str) -> String {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut out: Vec<&str> = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].starts_with("## ") {
+            let end = lines[i + 1..]
+                .iter()
+                .position(|l| l.starts_with("## ") || l.starts_with("# "))
+                .map_or(lines.len(), |p| i + 1 + p);
+            if lines[i + 1..end].iter().all(|l| l.trim().is_empty()) {
+                i = end;
+                continue;
+            }
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    out.join("\n")
+}
+
 /// The answer's text: a line on what follows, the note, then the procedures.
 fn compose(note: Option<String>, procedures: &[String], more: &[String], format: Format) -> String {
     let mut out = match (&note, procedures.is_empty()) {
@@ -4067,6 +4091,7 @@ fn compose(note: Option<String>, procedures: &[String], more: &[String], format:
     }
     out += "\n\n";
     if let Some(n) = note {
+        let n = without_empty_sections(&n);
         out += &match format {
             Format::Notes => n.trim().to_string(),
             Format::Checklist => checklist(n.trim()),
