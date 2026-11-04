@@ -1257,6 +1257,23 @@ struct Read {
     repeats: usize,
 }
 
+static DIRECTORY_READERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says every caller of this process's server selects their org or team through the directory
+/// (`MEMSTORE_DIRECTORY=required`): the server calls it once it knows.
+pub fn readers_through_directory() {
+    DIRECTORY_READERS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether every reader of an org's or team's memory here was admitted by the directory, and so holds what the
+/// org shares with all of it (`group:<org>.all`, [`crate::auth::acl::org_wide`]). Not on a server that serves
+/// a scope to callers the directory never sees (a keys file, a fixed or gateway identity, `?scope=`): they read
+/// it with only the groups they bring.
+pub(crate) fn readers_hold_org_wide() -> bool {
+    DIRECTORY_READERS.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("MEMSTORE_DIRECTORY").is_ok_and(|v| v == "required")
+}
+
 /// Readers standing in for an ACL, one per entry, each holding only that entry: a fact all of them may
 /// read, every reader of the episode may read. (A real reader holds more, so may read more: the
 /// stand-ins only ever under-count.)

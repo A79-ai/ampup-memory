@@ -564,6 +564,9 @@ pub async fn serve_with(
         warm_error: Default::default(),
         team_file,
     });
+    if state.directory_only {
+        crate::extract::readers_through_directory();
+    }
     let st = state.clone();
     tokio::spawn(
         state

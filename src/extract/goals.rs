@@ -947,6 +947,10 @@ pub(super) struct Listing {
     vis: Arc<crate::Vis>,
     /// Each subject and the facts that name it (as their entity or their ref value), as (commit, fact).
     subjects: BTreeMap<String, Vec<(String, Fact)>>,
+    /// What the scope's org shares with all of it (`group:<org>.all`, [`crate::auth::acl::org_wide`]), where
+    /// every reader of the scope holds it ([`super::readers_hold_org_wide`]). None for a user's own scope, and
+    /// on a server whose callers may read a scope without the directory.
+    org_wide: Option<String>,
 }
 
 impl Listing {
@@ -990,6 +994,10 @@ impl Listing {
         Ok(Some(Listing {
             vis: session.vis_arc().clone(),
             subjects,
+            org_wide: scope
+                .org_name()
+                .filter(|_| super::readers_hold_org_wide())
+                .map(crate::auth::acl::org_wide),
         }))
     }
 
@@ -1033,9 +1041,19 @@ impl Listing {
     fn named_in(&self, offer: &Offer, ep: &Episode, text: &str) -> Vec<String> {
         // A forgotten episode lists nothing: its stand-in reader may read every other forgotten episode, and a
         // restore would widen what its facts show.
-        let readers = super::audience(&ep.acl);
+        let mut readers = super::audience(&ep.acl);
         if readers.is_empty() || ep.acl.iter().all(|a| a == crate::FORGOTTEN) {
             return vec![];
+        }
+        // Each reader as the scope reads them, where the directory admits every reader of it (its members and its
+        // keys alike), each holding what the org shares with all of it. Without it, an episode for everyone
+        // (`*`) or for one person (`user:`, a note they kept) is shown nothing the org shares, and the model
+        // coins a twin of a subject it was never shown: a fact on an owned policy lands on one nobody owns.
+        // Nothing narrower is assumed: a team's or a channel's facts list only for an episode those readers share.
+        if let Some(all) = &self.org_wide {
+            for r in &mut readers {
+                r.add_groups([all.clone()]);
+            }
         }
         let named = nameable(offer);
         let stems = crate::search::stems(text);
