@@ -10761,12 +10761,7 @@ async fn session_advice(
             crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
         );
     }
-    let mut l = crate::sessions::find(store, session.scope(), who, id).await?;
-    // An ended session is refused before any routing, as its step would be: an agent hears why at once, never
-    // "still being looked up" and a failure later.
-    if l.session.as_ref().is_some_and(|s| s.ended_at.is_some()) {
-        return Err(crate::runs::Refused(format!("session {} has ended", l.answer_id)).into());
-    }
+    let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
     // Named before routing, which may fail: the session's task is there whatever it is served. Not with `keep:
     // false` (MEMSTORE_CAPTURE=off), where nothing the user said is kept.
     if keep {
@@ -10838,6 +10833,7 @@ async fn session_moment(
             crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
         );
     }
+    let l = Box::pin(crate::sessions::active(store, session.scope(), who, id)).await?;
     // A hook's step (`decide`): the lines of the served notes that fit the step, not the note again.
     if let Some(step) = step {
         let end: String = {
@@ -10860,7 +10856,6 @@ async fn session_moment(
             },
         );
     }
-    let l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
     let signed = provenance(who, "");
     let cut = Box::pin(crate::sessions::revisit(
         store,
@@ -11152,9 +11147,9 @@ async fn session_fire(
         );
     }
     // The session first: a stranger to it is told no more than that, whatever the server runs.
-    let mut l = crate::sessions::find(store, session.scope(), who, id).await?;
+    let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
-    // call, and the row read again, as keeping it may have reopened a session the server ended idle.
+    // call, and the row read again so steps that landed while it was kept aren't lost.
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
         let signed = provenance(who, "");
         Box::pin(crate::sessions::keep(

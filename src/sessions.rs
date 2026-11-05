@@ -560,7 +560,21 @@ fn hold(buffer: &mut Buffer, store: &Store, scope: &Scope, actor: &str, mut l: L
 
 /// Holds session row `l` (written by `actor`) for the next flush.
 fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
-    hold(&mut BUFFER.lock().unwrap(), store, scope, actor, l);
+    let mut buffer = BUFFER.lock().unwrap();
+    if let Some(h) = buffer.get(&(scope.namespace(), l.answer_id.clone())) {
+        // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
+        // Neither completion may undo an explicit end, and an idle sweep must not undo newer activity.
+        if (ended_final(&h.l) && !ended_final(&l))
+            || (l
+                .session
+                .as_ref()
+                .is_some_and(|s| s.ended_by.as_deref() == Some("idle"))
+                && h.l.updated_at > l.updated_at)
+        {
+            return;
+        }
+    }
+    hold(&mut buffer, store, scope, actor, l);
 }
 
 /// Names session `l`'s task `question`, its first ask, if it has none: a session a harness's start hook opened
@@ -858,6 +872,14 @@ pub async fn flush_every() {
     }
 }
 
+/// An explicit or empty end is final; only an idle end can be resumed by its owner.
+fn ended_final(l: &Logged) -> bool {
+    l.session.as_ref().is_some_and(|s| {
+        s.ended_at.is_some()
+            && matches!(s.ended_by.as_deref(), Some("agent" | "discarded" | "empty"))
+    })
+}
+
 /// The scope's sessions as they stand: the log's, with the rows held for the next flush over them (an end its
 /// agent made is final, as in the log).
 pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
@@ -881,15 +903,9 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
         .into_iter()
         .filter(|l| !l.episodes.iter().any(|e| vis.is_gone(e)))
         .collect();
-    let agent_ended = |l: &Logged| {
-        l.session.as_ref().is_some_and(|s| {
-            s.ended_at.is_some()
-                && matches!(s.ended_by.as_deref(), Some("agent" | "discarded" | "empty"))
-        })
-    };
     for h in held {
         match all.iter_mut().find(|l| l.answer_id == h.answer_id) {
-            Some(l) if agent_ended(l) && !agent_ended(&h) => {}
+            Some(l) if ended_final(l) && !ended_final(&h) => {}
             Some(l) => *l = h,
             None => all.push(h),
         }
@@ -905,6 +921,26 @@ pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Re
         .into_iter()
         .find(|l| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND))
         .ok_or_else(|| refuse(format!("no session {id} that you started")))
+}
+
+/// A valid call from a session's owner is activity, even when it keeps no conversation or serves no new
+/// advice. Resume an idle end, leaving an explicit end final, and refresh the row before any model work.
+pub async fn active(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
+    let mut l = Box::pin(find(store, scope, who, id)).await?;
+    let mut buffer = BUFFER.lock().unwrap();
+    // A step or an end may have landed while find read the catalog. Keep that newer row, except that the
+    // catalog's explicit end always wins over an open row, as it does in list.
+    if !ended_final(&l)
+        && let Some(h) = buffer.get(&(scope.namespace(), id.to_string()))
+    {
+        l = h.l.clone();
+    }
+    reopen_idle(&mut l);
+    if l.session.as_ref().is_some_and(|s| s.ended_at.is_some()) {
+        return Err(refuse(format!("session {id} has ended")));
+    }
+    hold(&mut buffer, store, scope, who.user(), l.clone());
+    Ok(l)
 }
 
 /// The prefix of a session's branch: `s-` and 12 hex digits of its id.

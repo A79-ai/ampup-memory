@@ -2145,10 +2145,10 @@ fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
     // A citation written as its own sub-bullet (`   - (runs: R2, R5)`) leaves the bullet's marker behind: the line
     // goes with its citation, or the served note shows an empty `-`.
     let mut before = item[..at].trim_end();
-    if let Some((rest, last)) = before.rsplit_once('\n') {
-        if matches!(last.trim(), "-" | "*" | "+") {
-            before = rest.trim_end();
-        }
+    if let Some((rest, last)) = before.rsplit_once('\n')
+        && matches!(last.trim(), "-" | "*" | "+")
+    {
+        before = rest.trim_end();
     }
     let text = format!("{}{}", before, &item[at + len + 1..]);
     (text, Some((runs, procedures)))
