@@ -3032,8 +3032,10 @@ async fn change_acl(state: &State, scope: &Scope, body: &[u8]) -> Result<Value> 
 /// (403). An episode sent with `"replaces_source": true` retires its source's other versions once the batch
 /// commits ([`Store::supersede`]), every such source in one more commit. Retired isn't deleted: a version
 /// written again later (a record back to an earlier text) is current again, and retires what was current. A
-/// version a delete names (`/retract`) stays gone. Answers `{"committed": n, "episode_ids": [...]}` in request
-/// order, and `"retired": n` when an episode replaced its source.
+/// version a delete names (`/retract`) stays gone. Where retiring needs entity owners' approval, the older
+/// versions stay current and the sources are named in `supersede_held_for_owners`: the batch still committed, so
+/// the answer is still 200. Answers `{"committed": n, "episode_ids": [...]}` in request order, and
+/// `"retired": n` when an episode replaced its source.
 async fn ingest_episodes(
     state: &State,
     scope: &Scope,
@@ -3236,25 +3238,47 @@ async fn ingest_episodes(
         // version in the batch stays, so two sent together don't retire each other; one retired before is
         // current again from the batch's commit.
         let targets: Vec<crate::AclTarget> = replaces
-            .into_iter()
+            .iter()
             .map(|source| crate::AclTarget::SourceExcept {
                 // A held version is current still: it is kept too, not retired by its own batch.
                 keep: episodes
                     .iter()
                     .chain(&held)
-                    .filter(|e| e.source == source)
+                    .filter(|e| &e.source == source)
                     .map(|e| e.episode_id.clone())
                     .collect(),
-                source,
+                source: source.clone(),
             })
             .collect();
-        let retired = store.supersede(scope, actor, &targets).await?;
-        eprintln!(
-            "ingest by {actor} into {scope}: retired {} older versions of {} sources",
-            retired.len(),
-            targets.len()
-        );
-        out["retired"] = json!(retired.len());
+        // In a scope whose entities have owners, retiring a version needs every one of them (a replacement is
+        // semantic, not an erasure: `governance_impact`), so main refuses the retirement without their approved
+        // proposal. The batch has committed by then: a 409 told the connector it wasn't written, and it sent the
+        // same batch again, refused the same way each time. The older versions stay current, named in
+        // `supersede_held_for_owners`, and the source's next version tries again.
+        match store.supersede(scope, actor, &targets).await {
+            Ok(retired) => {
+                eprintln!(
+                    "ingest by {actor} into {scope}: retired {} older versions of {} sources",
+                    retired.len(),
+                    targets.len()
+                );
+                out["retired"] = json!(retired.len());
+            }
+            Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => {
+                eprintln!(
+                    "ingest by {actor} into {scope}: older versions of {} sources wait for the owners: {}",
+                    replaces.len(),
+                    replaces
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                out["retired"] = json!(0);
+                out["supersede_held_for_owners"] = json!(replaces);
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(out)
 }
