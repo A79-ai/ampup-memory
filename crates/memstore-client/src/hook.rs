@@ -994,7 +994,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             )
         }
         "prompt" => {
-            let prompt = prompt_of(&input);
+            // Masked before it leaves the machine (the server masks again): a key pasted as a prompt reached the
+            // search, the advice routing and the training log whole.
+            let masked = redact(prompt_of(&input));
+            let prompt = masked.as_str();
             let session = session_of(&input);
             // The first prompt of a session by default; every prompt with MEMSTORE_RECALL=every.
             let every = std::env::var("MEMSTORE_RECALL").is_ok_and(|v| v == "every");
@@ -1817,8 +1820,8 @@ async fn decide_advice(client: &Client, input: &Value, harness: Harness) -> Resu
     let text = in_session(
         client,
         input,
-        json!({"session_id": id, "question": task, "decide": true, "moment": "next",
-               "conversation_so_far": tail, "max_chars": MAX_ADVICE}),
+        json!({"session_id": id, "question": redact(&task), "decide": true, "moment": "next",
+               "conversation_so_far": redact(&tail), "max_chars": MAX_ADVICE}),
     )
     .await?;
     if !text.starts_with("Situation: ") {
@@ -1947,7 +1950,7 @@ async fn open_session(
         .tool(
             "start_session",
             kept_unless_off(
-                json!({"harness": harness.session_name(), "context": context, "max_chars": MAX_ADVICE}),
+                json!({"harness": harness.session_name(), "context": redact(context), "max_chars": MAX_ADVICE}),
             ),
         )
         .await?;
@@ -2237,7 +2240,7 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     }
     let n = trace.chars().count();
     let tail: String = trace.chars().skip(n.saturating_sub(KEEP_CHARS)).collect();
-    let args = json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": tail});
+    let args = json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": redact(&tail)});
     let call = tool_call("get_advice", &args);
     let kept = in_session(client, input, args).await;
     queue_if_unreached(
@@ -2295,7 +2298,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
             args["outcome"] = json!(o);
         }
         if let Some(t) = seg.prompts.iter().find(|p| !said_for_user(p)) {
-            args["task"] = json!(t);
+            args["task"] = json!(redact(t));
         }
     }
     // A run whose transcript never existed (`--no-session-persistence`, such as a summarizer's) had no

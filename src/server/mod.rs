@@ -5657,7 +5657,7 @@ async fn handle(
             ));
         }
         let store = state.store.read().unwrap().clone();
-        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
         let done = match path.as_str() {
             "/sessions/end" => end_session(&state, &store, &scope, &who, &via, &args).await,
             _ => start_session(&state, &session, &store, &who, &via, &args, false)
@@ -5752,7 +5752,7 @@ async fn handle(
     if advice_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
-        let args = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+        let args = said_redacted(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
         // `files`: review checks keyed by the files a change touches (`crate::advice_files`), not a routed answer.
         if !args["files"].is_null() {
             return Ok(match advice_files(&session, &store, &who, &args).await {
@@ -9188,9 +9188,12 @@ async fn mcp(
             ok(json!({"tools": tools}))
         }
         "tools/call" => {
-            let args = &req["params"]["arguments"];
-            let store = state.store.read().unwrap().clone();
             let name = req["params"]["name"].as_str().unwrap_or_default();
+            // The advice and session tools carry what a person typed: masked before anything reads it.
+            let said = matches!(name, "get_advice" | "start_session" | "end_session")
+                .then(|| said_redacted(req["params"]["arguments"].clone()));
+            let args = said.as_ref().unwrap_or(&req["params"]["arguments"]);
+            let store = state.store.read().unwrap().clone();
             if acting && !ACTING_TOOLS.contains(&name) {
                 eprintln!("mcp {name} refused for {}: acting for a member", who.user());
                 return ok(text(
@@ -12157,6 +12160,45 @@ async fn keep_said(
 
 fn kept_texts(kept: &[(crate::keep::Kept, String)]) -> Vec<String> {
     kept.iter().map(|(k, _)| k.text.clone()).collect()
+}
+
+/// What a person typed into an advice or session call (`question`, `context`, `conversation_so_far`, `task`,
+/// `transcript`, `outcome`, `reason`, and a tool event's text) with every word that looks like a credential masked
+/// ([`crate::hook::redact`]: known key prefixes such as `sk-`, `ghp_` and `AKIA`, JWTs, long random-looking words,
+/// and the values of `password=` and the like). Masked as the call arrives, so a key pasted into a prompt reaches
+/// none of what reads it: routing and its decisions and embedding calls, the fit and usefulness checks, what is kept
+/// of what the user said, the session's row and the training log. Before, only what was stored was masked, and a
+/// key pasted as a prompt went to every one of those models and was kept whole in the training log.
+fn said_redacted(mut args: Value) -> Value {
+    fn mask(v: &mut Value) {
+        if let Some(t) = v.as_str() {
+            let masked = crate::hook::redact(t);
+            if masked != t {
+                *v = json!(masked);
+            }
+        }
+    }
+    let Some(o) = args.as_object_mut() else {
+        return args;
+    };
+    for k in [
+        "question",
+        "context",
+        "conversation_so_far",
+        "task",
+        "transcript",
+        "outcome",
+        "reason",
+    ] {
+        if let Some(v) = o.get_mut(k) {
+            mask(v);
+        }
+    }
+    // A tool event's arguments and result: the hooks mask them before they send them, other callers may not.
+    if let Some(event) = o.get_mut("event").and_then(Value::as_object_mut) {
+        event.values_mut().for_each(mask);
+    }
+    args
 }
 
 /// [`keep_said`] for session `session_id`, run on after the session call answers: the call never waits for its
