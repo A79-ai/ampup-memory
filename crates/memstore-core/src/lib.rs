@@ -1682,6 +1682,23 @@ impl Session {
         Ok(out)
     }
 
+    /// The keys of the documents under `prefix` with a version that isn't gone, whoever may read them, in order: for
+    /// the engine's own reads ([`Session::engine_document`]).
+    pub fn engine_documents(&self, prefix: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .vis
+            .documents
+            .versions
+            .iter()
+            .filter(|(k, vs)| {
+                k.starts_with(prefix) && vs.iter().any(|(_, id)| !self.vis.is_gone(id))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// The newest version of document `key` that isn't gone, whoever may read it: for the engine's own
     /// documents (`advice/map`), which it reads whatever audience it last wrote them for.
     pub async fn engine_document(&self, store: &Store, key: &str) -> Result<Option<Vec<u8>>> {

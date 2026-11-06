@@ -4290,3 +4290,56 @@ pub fn served(found: Option<Advised>) -> Value {
         None => json!({"situation": null, "advice": null}),
     }
 }
+
+/// Embeds the lines advice routing ranks in `scope` now, so no lookup waits on them ([`crate::advice_route::warm`]);
+/// how many there are. A server warms them as it warms the scope's indexes, and again every few minutes for the lines
+/// learning and compiling add. Unwarmed, a new pod's first lookups ranked by keyword alone: on ampup (Nov 3-5 2026)
+/// 154 routing calls did, waiting on a cold library of 771 lines, most in a pod's first minutes. Read as the engine
+/// (only vectors are kept, in this process, by text): every map's situations (the team's and each person's) as
+/// `<category>: <situation>: <when>`, and every compiled skill as `<slug in words>: <when>`, as [`route`] shows them.
+/// A reader's lines are some of these.
+pub async fn warm_lines(store: &Store, scope: &Scope) -> Result<usize> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let mut texts = BTreeSet::new();
+    let mut maps = vec![Space::team().map()];
+    maps.extend(
+        session
+            .engine_documents(MINE)
+            .into_iter()
+            .filter(|k| k.ends_with("/map")),
+    );
+    for key in maps {
+        let Some(b) = session.engine_document(store, &key).await? else {
+            continue;
+        };
+        let Ok(map) = serde_json::from_slice::<Map>(&b) else {
+            continue;
+        };
+        for (c, cat) in &map.categories {
+            for (s, sit) in &cat.situations {
+                texts.insert(format!("{c}: {s}: {}", sit.when));
+            }
+        }
+    }
+    for key in session.engine_documents(crate::compile::SKILLS) {
+        if !crate::compile::is_index(&key) {
+            continue;
+        }
+        let Some(b) = session.engine_document(store, &key).await? else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&b).lines() {
+            let Some((slug, rest)) = line.strip_prefix("- `").and_then(|l| l.split_once("`: "))
+            else {
+                continue;
+            };
+            let when = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
+            texts.insert(format!("{}: {when}", slug.replace('-', " ")));
+        }
+    }
+    let texts: Vec<String> = texts.into_iter().collect();
+    if texts.len() > crate::advice_route::DECIDE_LINES {
+        crate::advice_route::warm(&texts).await?;
+    }
+    Ok(texts.len())
+}

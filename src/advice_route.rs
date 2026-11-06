@@ -413,6 +413,19 @@ async fn vectors(question: &str, texts: &[String]) -> Option<(Vec<f32>, Vec<Vec<
     }
 }
 
+/// Embeds those of `texts` not in [`LINE_VECTORS`] yet, ahead of the routing calls that rank them
+/// ([`crate::advice::warm_lines`]). Not while the embedder rests after a failure ([`EMBED_REST`]).
+pub async fn warm(texts: &[String]) -> anyhow::Result<()> {
+    if EMBED_FAILED
+        .lock()
+        .unwrap()
+        .is_some_and(|t| t.elapsed() < EMBED_REST)
+    {
+        return Ok(());
+    }
+    line_vectors(texts).await.map(|_| ())
+}
+
 /// Each of `texts`' vectors, from [`LINE_VECTORS`] where they are, the rest embedded and kept there.
 async fn line_vectors(texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
     let missing: Vec<String> = {

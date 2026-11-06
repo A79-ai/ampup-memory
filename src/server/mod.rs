@@ -3481,6 +3481,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                 writer::redacted(&e)
             ),
         }
+        warm_advice(&store, &st.scope).await;
     }
     if st.fixed() && !st.workspaces {
         return;
@@ -3525,6 +3526,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                         t.elapsed().as_millis(),
                         crate::metrics::process_memory()
                     );
+                    warm_advice(store, &scope).await;
                     warmed.lock().unwrap().insert(scope.clone());
                 }
                 Err(e) => eprintln!(
@@ -3553,10 +3555,13 @@ fn keep_warm_every() -> Option<Duration> {
 
 async fn keep_warm(st: Arc<State>) {
     const MOST: usize = 32;
+    // How often each scope's advice lines are embedded again, for the lines learning and compiling added.
+    const ADVICE_EVERY: Duration = Duration::from_secs(600);
     // A worker answers no reads, and a server that identifies no one serves one scope it already warmed.
     let Some(every) = keep_warm_every().filter(|_| st.role != Role::Worker) else {
         return;
     };
+    let mut advice_at: HashMap<Scope, Instant> = HashMap::new();
     loop {
         tokio::time::sleep(every).await;
         let store = st.store.read().unwrap().clone();
@@ -3576,7 +3581,28 @@ async fn keep_warm(st: Arc<State>) {
                 Ok(()) => {}
                 Err(e) => eprintln!("keep-warm of {scope} failed: {}", writer::redacted(&e)),
             }
+            if advice_at
+                .get(&scope)
+                .is_none_or(|at| at.elapsed() >= ADVICE_EVERY)
+            {
+                advice_at.insert(scope.clone(), Instant::now());
+                warm_advice(&store, &scope).await;
+            }
         }
+    }
+}
+
+/// Embeds the lines advice routing ranks in `scope` ([`crate::advice::warm_lines`]): logged when it took a while (it
+/// embedded lines) or failed. A scope with no advice has no lines.
+async fn warm_advice(store: &Store, scope: &Scope) {
+    let t = Instant::now();
+    match crate::advice::warm_lines(store, scope).await {
+        Ok(n) if t.elapsed() > Duration::from_millis(500) => eprintln!(
+            "warmed {scope}'s {n} advice lines in {} ms",
+            t.elapsed().as_millis()
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("warming {scope}'s advice lines failed (routing embeds them): {e:#}"),
     }
 }
 

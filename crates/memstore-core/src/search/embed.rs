@@ -57,6 +57,8 @@ const API_ATTEMPTS: u32 = 5;
 /// One input is split into pieces of at most this many bytes (about 6k tokens, under the
 /// 8,191-token limit of the OpenAI models), and the pieces' vectors are averaged.
 pub const MAX_INPUT_BYTES: usize = 24_000;
+/// The smallest pieces an input is cut into when the API says a piece is too long ([`embed_api`]).
+const MIN_INPUT_BYTES: usize = 3_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Provider {
@@ -511,11 +513,45 @@ fn floats(v: &serde_json::Value) -> Vec<f32> {
 
 /// `texts` through an embeddings API (OpenAI's or OpenRouter's): long texts in pieces, requests
 /// within the input and character budgets, a few requests in flight, replies matched by
-/// `index`, every vector checked against the layout width.
+/// `index`, every vector checked against the layout width. A piece of [`MAX_INPUT_BYTES`] is about 6k
+/// tokens of prose, but text that tokenizes densely (diffs, JSON, ids, hashes) passes the model's 8,192
+/// tokens in fewer bytes: when the API refuses a piece as too long, the texts are cut into pieces half
+/// as long and sent again, down to [`MIN_INPUT_BYTES`]. Texts it took whole are embedded as before.
 pub async fn embed_api(
     provider: &Provider,
     key: &str,
     texts: Vec<String>,
+) -> Result<Vec<Vec<f32>>> {
+    let mut max_bytes = MAX_INPUT_BYTES;
+    loop {
+        match embed_api_in(provider, key, &texts, max_bytes).await {
+            Err(e) if too_long(&e) && max_bytes / 2 >= MIN_INPUT_BYTES => {
+                let longest = texts.iter().map(String::len).max().unwrap_or_default();
+                eprintln!(
+                    "embeddings: a piece of at most {max_bytes} bytes was too long for the model (longest text \
+                     {longest} bytes): cutting into pieces of {} bytes",
+                    max_bytes / 2
+                );
+                max_bytes /= 2;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Whether the API refused an input as longer than the model takes: OpenRouter's `maximum input length`,
+/// OpenAI's `maximum context length`.
+fn too_long(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}");
+    m.contains("maximum input length") || m.contains("maximum context length")
+}
+
+/// [`embed_api`] with texts cut into pieces of at most `max_bytes`.
+async fn embed_api_in(
+    provider: &Provider,
+    key: &str,
+    texts: &[String],
+    max_bytes: usize,
 ) -> Result<Vec<Vec<f32>>> {
     let (model, dims, base_url, label, openrouter) = match provider {
         Provider::OpenAI {
@@ -534,7 +570,7 @@ pub async fn embed_api(
     let (counts, inputs): (Vec<usize>, Vec<String>) = texts
         .iter()
         .map(|t| {
-            let p = pieces(t, MAX_INPUT_BYTES);
+            let p = pieces(t, max_bytes);
             (p.len(), p.into_iter().map(String::from).collect::<Vec<_>>())
         })
         .fold((vec![], vec![]), |(mut c, mut i), (n, p)| {
