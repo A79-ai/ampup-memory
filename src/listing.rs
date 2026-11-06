@@ -344,6 +344,10 @@ pub async fn advice(
         if let Some(why) = &l.needs_backing {
             v["needs_backing"] = json!(why);
         }
+        // A team situation whose task is the conversation itself: the team serves it no note.
+        if l.conversation {
+            v["conversation"] = json!(true);
+        }
         if let Some(m) = &l.merged_into {
             v["merged_into"] = json!(m);
         }

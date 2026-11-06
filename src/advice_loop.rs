@@ -287,14 +287,20 @@ async fn personal(
     Ok(learned)
 }
 
-/// The scope's rewarded runs (and rated answers, which advice learns from too) that the advice map doesn't
+/// The scope's rewarded runs (and rated answers, which advice learns from too) that the team's advice map doesn't
 /// hold yet, and the audience the map was learned for (none before the first learn). Only what a learn sorts
 /// ([`crate::advice::sorts`]): counted as new, one it never sorts would start a learn every round that sorts nothing.
 async fn unsorted(store: &Store, scope: &Scope) -> Result<(Vec<String>, Vec<String>)> {
+    // Nor the runs of accounts set apart from the team's learning (`advice_learn_exclude`): never sorted there.
+    let apart: BTreeSet<String> = crate::advice::learn_excluded(store, scope)
+        .await
+        .into_iter()
+        .collect();
     let rewarded: Vec<String> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
         .filter(crate::advice::sorts)
+        .filter(|l| !apart.contains(&crate::auth::acl::norm_id(l.asker.trim())))
         .map(|l| l.answer_id)
         .collect();
     let session = store.pin(scope, MAIN).await?;

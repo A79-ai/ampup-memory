@@ -188,16 +188,30 @@ pub(crate) fn an_ask(t: &str) -> bool {
         && !t.starts_with("This session is being continued")
         && !t.starts_with("[Request interrupted")
         && !t.starts_with("Tool loaded.")
-        // The harness's own tags, not a prompt that starts with markup of the user's.
+        // The harness's own tags, not a prompt that starts with markup of the user's, and what a helper agent or
+        // another session sent in the person's place.
         && ![
             "<system-reminder",
             "<command-",
             "<local-command",
             "<task-notification",
             "<user-prompt-submit-hook",
+            "<agent-message",
+            "<cross-session-message",
+            "Another Claude session sent a message",
         ]
         .iter()
         .any(|p| t.starts_with(p))
+}
+
+/// Whether a hook's step asks with a message that steers the work under way rather than starting any: one the person
+/// sent mid-turn, or one the harness or a helper agent sent in their place (a task notification, a subagent's
+/// hand-back, another session's message). Such a step re-reads the note the session was served and never routes
+/// afresh (`get_advice`'s `decide`): alone, its words name no kind of task, and routed they found the team's notes
+/// about the conversation, not the work's.
+pub(crate) fn steers(question: &str) -> bool {
+    let t = question.trim();
+    t.starts_with(MIDTURN) || !an_ask(t)
 }
 
 /// What Claude Code says in the user's place around a message the person sent mid-turn.

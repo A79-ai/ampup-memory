@@ -11287,7 +11287,16 @@ async fn get_advice_step(
     {
         Ok(text)
     } else if let Some(id) = id {
-        // A hook's step that found no note to re-read routes the task afresh only when it is a new one.
+        // A hook's step that found no note to re-read routes the task afresh only when it is a new one, and never
+        // for a message that only steers the work under way: one sent mid-turn, or by the harness or a helper agent.
+        if decide && crate::sessions::steers(question) {
+            if writes == Writes::Scope {
+                let lookup =
+                    crate::advice_lookups::finish(crate::advice_lookups::outcome::FOLLOW_UP, None);
+                crate::sessions::note_lookup(store, scope, who, id, lookup).await;
+            }
+            return Ok(NO_NEW_ADVICE.into());
+        }
         if decide && !crate::sessions::new_question(scope, who, id, question) {
             return Ok(NO_NEW_ADVICE.into());
         }

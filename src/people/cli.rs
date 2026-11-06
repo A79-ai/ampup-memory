@@ -278,6 +278,10 @@ pub enum OrgCmd {
         /// task learned from runs fits), together (both on one list) or off ("" unsets it)
         #[arg(long)]
         advice_skills: Option<String>,
+        /// Accounts whose runs and sessions teach the team's notes nothing (a shared login, an eval harness's, a
+        /// bot's), comma-separated user ids; they still teach their own notes. "" unsets it
+        #[arg(long)]
+        advice_learn_exclude: Option<String>,
         /// Lead advice asked about an error to similar past errors and the PRs that fixed them, from the sentry: and
         /// github: episodes the caller reads (default false)
         #[arg(long)]
@@ -1114,6 +1118,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice_evidence,
             advice_learn_people,
             advice_skills,
+            advice_learn_exclude,
             error_leads,
             extract,
             extract_model,
@@ -1144,6 +1149,13 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 advice_evidence: *advice_evidence,
                 advice_learn_people: *advice_learn_people,
                 advice_skills: advice_skills.clone(),
+                advice_learn_exclude: advice_learn_exclude.as_deref().map(|r| {
+                    r.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                }),
                 error_leads: *error_leads,
                 extract: *extract,
                 extract_model: extract_model.clone(),

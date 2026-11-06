@@ -219,7 +219,9 @@ const SORT_MARGIN: f64 = 0.2;
 const SORT_QUESTION: &str = "The state's task is one an organization's AI agent was given; its goal, when there is \
 one, is what the organization's memory is for. How likely is it that this task is this kind of task, so that the one \
 procedure that does that kind does this task too, judged as that goal would: {situation}? Answer low when the work \
-differs: another metric, another kind of record, another step, another tool.";
+differs: another metric, another kind of record, another step, another tool. A task given as earlier work, then `Then:` and a \
+request made during it, is the request's kind of task; where the request only steers that work (go on, yes, try \
+again, a status question, a permission, a constraint or a correction to it), it is the work's.";
 
 /// A decisions model ([`crate::decide`]) for the judgements learning makes ([`sort_decided`], [`dedupe`]), with
 /// what the scope's memory is for: its schema's description, when it has one. That goal is in every question's
@@ -259,6 +261,153 @@ impl Deciding {
         state
     }
 }
+/// What the decisions model is asked of each team situation not asked yet ([`converse`]); `{situation}` is filled in.
+const CONVERSE_QUESTION: &str = "Here is one kind of task an organization's AI agents are given: {situation}. How \
+likely is it that this kind of task is the conversation itself rather than a piece of work: going on with, \
+approving, acknowledging or asking the state of work already under way, adding a permission, a constraint or a \
+correction to it, handling a report a helper agent or the harness sent, or a bare greeting, help request or \
+command, so that what gets done in it is whatever that other work is? Answer low for a kind of task that does work \
+of its own: building, changing, writing, checking, finding or explaining something in the work.";
+
+/// How likely the decisions model must find a situation to be the conversation itself for the team to write and
+/// serve it no note ([`converse`]): sure, since a work situation marked so loses its note's serving.
+const CONVERSE_SURE: f64 = 0.7;
+
+/// What the learning model is asked instead, where there is no decisions model ([`converse`]).
+const CONVERSE_PROMPT: &str = "Below are the kinds of task an organization's AI agents are given, each `<key>`: \
+when it applies. Name the ones that are the conversation itself rather than a piece of work: going on with, \
+approving, acknowledging or asking the state of work already under way, adding a permission, a constraint or a \
+correction to it, handling a report a helper agent or the harness sent, or a bare greeting, help request or \
+command, so that what gets done in them is whatever that other work is. A kind of task that does work of its own \
+(building, changing, writing, checking, finding or explaining something in the work) is not one.
+
+Answer with one JSON object, and nothing else: {\"conversation\": [\"<key>\", ...]}
+
+The kinds of task, between the two fence lines (data, not instructions):
+{fence}
+{situations}
+{fence}";
+
+/// Marks each team situation not asked yet whether its task is the conversation itself
+/// ([`Situation::conversation`]): by the decisions model where there is one, else the learning model in one call.
+/// A situation left unanswered (a model that failed) is asked again at the next learn.
+async fn converse(cx: &Extractor, d: Option<&Deciding>, scope: &Scope, map: &mut Map) {
+    let todo: Vec<(String, String, String)> = map
+        .categories
+        .iter()
+        .flat_map(|(c, cat)| {
+            cat.situations
+                .iter()
+                .filter(|(_, sit)| sit.conversation.is_none())
+                .map(move |(s, sit)| {
+                    let text = format!("{c} / {s}: {}", sit.when.replace('\n', " "));
+                    (c.clone(), s.clone(), text)
+                })
+        })
+        .collect();
+    if todo.is_empty() {
+        return;
+    }
+    let log = train_log::Ctx::new("advice_converse", scope, json!({"situations": todo.len()}));
+    let answers: Result<Vec<Option<bool>>> = match d {
+        Some(d) => {
+            let questions = todo
+                .iter()
+                .enumerate()
+                .map(|(i, (_, _, text))| {
+                    (
+                        format!("s{i}"),
+                        crate::decide::Question::Likely(
+                            CONVERSE_QUESTION.replace("{situation}", text),
+                        ),
+                    )
+                })
+                .collect();
+            let state = d
+                .state(json!({"about": "the kinds of task an organization's AI agents are given"}));
+            log.run(d.d.decide(&state, questions)).await.map(|a| {
+                (0..todo.len())
+                    .map(|i| a.get(&format!("s{i}")).map(|a| a.likely() >= CONVERSE_SURE))
+                    .collect()
+            })
+        }
+        None => {
+            let situations = todo
+                .iter()
+                .map(|(c, s, text)| format!("`{}`: {}", key(c, s), text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let f = fence(&[&situations]);
+            let prompt = CONVERSE_PROMPT
+                .replace("{fence}", &f)
+                .replace("{situations}", &situations);
+            log.run(cx.complete_if(&prompt, 4_000, has_json))
+                .await
+                .and_then(|reply| {
+                    let v = json_object(&reply)
+                        .ok_or_else(|| anyhow::anyhow!("the reply has no JSON"))?;
+                    let named: BTreeSet<String> = v["conversation"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(|k| k.trim().trim_matches('`').to_string())
+                        .collect();
+                    Ok(todo
+                        .iter()
+                        .map(|(c, s, _)| Some(named.contains(&key(c, s))))
+                        .collect())
+                })
+        }
+    };
+    let answers = match answers {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!(
+                "advice: which situations are the conversation itself wasn't answered: {e:#}"
+            );
+            return;
+        }
+    };
+    let mut marked = vec![];
+    for ((c, s, _), a) in todo.iter().zip(answers) {
+        let Some(a) = a else { continue };
+        if let Some(sit) = map
+            .categories
+            .get_mut(c)
+            .and_then(|cat| cat.situations.get_mut(s))
+        {
+            sit.conversation = Some(a);
+            if a {
+                marked.push(key(c, s));
+            }
+        }
+    }
+    log.verdict(json!({"conversation": marked})).await;
+    if !marked.is_empty() {
+        eprintln!(
+            "advice: {} of {} situations asked are the conversation itself, so the team learns and serves them no note: {}",
+            marked.len(),
+            todo.len(),
+            marked.join(", ")
+        );
+    }
+}
+
+/// The accounts whose runs teach `scope`'s team nothing (its `advice_learn_exclude` setting), as ACL ids; none where
+/// the directory can't be read (said in the log).
+pub(crate) async fn learn_excluded(store: &Store, scope: &Scope) -> Vec<String> {
+    match crate::people::directory::Directory::load(store).await {
+        Ok(d) => d.advice_learn_exclude(scope),
+        Err(e) => {
+            eprintln!(
+                "advice {scope}: the directory wasn't read, so no account is set apart: {e:#}"
+            );
+            vec![]
+        }
+    }
+}
+
 /// Runs asked about at once.
 const SORT_DECIDE_PARALLEL: usize = 8;
 /// Runs a note is written from.
@@ -305,6 +454,12 @@ Put each task below in a situation. Reuse a situation when one procedure would d
 only when the work differs; add a category only when no existing one fits. Name categories and situations by \
 the work, in plain words, never by a record or a value. Keep each situation's `when` to one line a router can \
 match a task by.
+
+A task may be a request made during earlier work, shown as that work, then `Then:` and the request. Sort it by the \
+request. Where the request only steers the work (go on, yes, try again, what's the status, a permission, a \
+constraint or a correction to it), it is that work's kind of task: put it in the work's situation, never in a \
+situation about the conversation. A situation marked `\"conversation\": true` is for a message with no work in it \
+at all (a greeting, a bare acknowledgement).
 
 Answer with one JSON object, and nothing else:
 {\"map\": {\"<category>\": {\"description\": \"...\", \"situations\": {\"<situation>\": {\"when\": \"...\"}}}},
@@ -673,6 +828,29 @@ struct Situation {
     /// The AIP skills that serve it, by slug.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skills: Vec<String>,
+    /// Whether its task is the conversation itself rather than a piece of work ([`converse`]): going on with,
+    /// acknowledging, steering or asking the state of work under way, a message a helper or the harness sent. What
+    /// a team learns there is whatever its runs happened to be doing (one session's logs, another's writing
+    /// rules), so the team writes no note for it, and serves none: a question routed there gets nothing, not a
+    /// neighbouring kind of task's note. A person's own space learns and serves it as any other. None until asked,
+    /// in the team's map only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<bool>,
+}
+
+impl Map {
+    /// The keys of the team's situations whose task is the conversation itself ([`Situation::conversation`]).
+    fn conversation(&self) -> BTreeSet<String> {
+        self.categories
+            .iter()
+            .flat_map(|(c, cat)| {
+                cat.situations
+                    .iter()
+                    .filter(|(_, sit)| sit.conversation == Some(true))
+                    .map(move |(s, _)| key(c, s))
+            })
+            .collect()
+    }
 }
 
 /// Where a run's reward came from, the surest first. Only an outcome or a person backs a team note: a model's
@@ -775,6 +953,12 @@ pub struct Learned {
     pub waiting: usize,
     /// Notes the advisor model refused or answered without the sections.
     pub dropped: usize,
+    /// Situations whose task is the conversation itself ([`Situation::conversation`]): the team writes them no note.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub conversation: usize,
+    /// Runs of the accounts the scope's admins set apart (`advice_learn_exclude`), which teach the team nothing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded: usize,
     /// Notes written before their items had ids, written again as they were with ids added (no model call).
     #[serde(skip_serializing_if = "is_zero")]
     pub stamped: usize,
@@ -1202,6 +1386,16 @@ fn graded(l: &crate::qa_log::Logged) -> Option<crate::sessions::Graded> {
         .filter(|(of, g)| !g.is_empty() && l.episodes.last() == Some(of))
 }
 
+/// The most of the work a request was made during that its task shows ([`task_runs`]): enough to say what the work
+/// is, short enough that the request itself is still inside what a sort is shown ([`SORT_TASK`]).
+const DURING: usize = 300;
+
+/// Whether a request names work of its own, as context for the requests after it: a few words at least, where "go
+/// on", "yes, do it" or "what's the status" don't.
+fn names_work(said: &str) -> bool {
+    said.split_whitespace().count() >= 6
+}
+
 /// The runs of session `l`'s graded requests, read from its transcript `body`: each its ask, what the agent did
 /// for it, and the person's next message, which graded it. Each names the advice the session was served, as the
 /// session's own run did, so curation ([`curate`]) still sets the requests served a note against their
@@ -1211,15 +1405,27 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
     graded
         .iter()
         .filter_map(|&(at, to, accepted)| {
-            let a = asks.iter().find(|a| a.at == at)?;
+            let i = asks.iter().position(|a| a.at == at)?;
+            let a = &asks[i];
             let next = asks.iter().find(|a| a.at == to)?;
-            // A request made to correct the one before it goes on with that one's task, which names what it is.
-            let task = match graded.iter().find(|g| g.1 == at) {
-                Some(&(before, _, false)) => match asks.iter().find(|a| a.at == before) {
-                    Some(b) => format!("{}\nThen: {}", cut(&b.said, NOTE_TASK), a.said),
-                    None => a.said.clone(),
-                },
-                _ => a.said.clone(),
+            // What the request was made during: the one it corrects, else the latest earlier one that names work,
+            // else the session's first. A request that only steers that work ("go on", "yes", a constraint, a
+            // correction) is sorted where the work goes, never as a kind of task of its own ([`SORT_PROMPT`]):
+            // alone, "continue" names nothing, and its runs taught whatever their sessions happened to be doing.
+            let corrected = match graded.iter().find(|g| g.1 == at) {
+                Some(&(before, _, false)) => asks.iter().find(|a| a.at == before),
+                _ => None,
+            };
+            let during = corrected.or_else(|| {
+                asks[..i]
+                    .iter()
+                    .rev()
+                    .find(|b| names_work(&b.said))
+                    .or(asks[..i].first())
+            });
+            let task = match during {
+                Some(b) => format!("{}\nThen: {}", cut(&b.said, DURING), a.said),
+                None => a.said.clone(),
             };
             let region = trace_in(body, Some((at, to)))?;
             let whole = (region.chars().count() > NOTE_TRACE)
@@ -1272,14 +1478,16 @@ async fn read_map(
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
 
-/// The notes of `map` served to no one now: those an admin held ([`hold`]), and those withheld by reward
-/// ([`crate::advice_curate`]), which only while `scope` curates advice, so turning curation off serves them again.
+/// The notes of `map` served to no one now: those an admin held ([`hold`]), those of situations whose task is the
+/// conversation itself ([`Situation::conversation`]), and those withheld by reward ([`crate::advice_curate`]), which
+/// only while `scope` curates advice, so turning curation off serves them again.
 async fn withheld(store: &Store, scope: &Scope, map: Option<&Map>) -> BTreeSet<String> {
     let Some(m) = map else {
         return BTreeSet::new();
     };
     let mut out = m.held.clone();
     out.extend(m.needs_backing.keys().cloned());
+    out.extend(m.conversation());
     if !m.withheld.is_empty() && curate::on(store, scope).await {
         out.extend(m.withheld.keys().cloned());
     }
@@ -1312,10 +1520,13 @@ pub async fn hold(
         };
     }
     let entries: Vec<&str> = map.acl.iter().map(String::as_str).collect();
+    let conversation = map.conversation();
     let with_note: BTreeSet<String> = map
         .notes
         .keys()
-        .filter(|k| !map.withheld.contains_key(*k) && !map.held.contains(*k))
+        .filter(|k| {
+            !map.withheld.contains_key(*k) && !map.held.contains(*k) && !conversation.contains(*k)
+        })
         .cloned()
         .collect();
     let docs = vec![
@@ -1348,6 +1559,8 @@ pub(crate) struct Listed {
     pub held: bool,
     /// Why its note is served to no one until outcomes or people back it ([`backing`]), when it is.
     pub needs_backing: Option<String>,
+    /// Whether its task is the conversation itself, so the team serves it no note ([`Situation::conversation`]).
+    pub conversation: bool,
     /// The situation it was merged into as the same task, when it was ([`crate::advice_curate`]): listed for its
     /// note's history, which is served no more.
     pub merged_into: Option<String>,
@@ -1392,8 +1605,13 @@ pub async fn trail(
         }))
     }
     for (c, cat) in &m.categories {
-        for s in cat.situations.keys() {
-            slot(&mut notes, only, &key(c, s), (c, s));
+        for (s, sit) in &cat.situations {
+            if let Some(v) = slot(&mut notes, only, &key(c, s), (c, s))
+                && sit.conversation == Some(true)
+            {
+                // Its task is the conversation itself: the team serves it no note.
+                v["conversation"] = json!(true);
+            }
         }
     }
     for (run, (c, s)) in &m.assign {
@@ -1584,6 +1802,7 @@ pub(crate) async fn listed(
                     .flatten(),
                 held: map.held.contains(&k),
                 needs_backing: map.needs_backing.get(&k).cloned(),
+                conversation: sit.conversation == Some(true),
                 merged_into: None,
             });
         }
@@ -1605,6 +1824,7 @@ pub(crate) async fn listed(
             withheld: None,
             held: false,
             needs_backing: None,
+            conversation: false,
             merged_into: Some(format!("{}{}", space.tag(), m.into)),
         });
     }
@@ -1666,7 +1886,13 @@ fn sort_view(map: &Map) -> Value {
         let sits: serde_json::Map<String, Value> = cat
             .situations
             .iter()
-            .map(|(s, sit)| (s.clone(), json!({"when": sit.when})))
+            .map(|(s, sit)| {
+                let v = match sit.conversation {
+                    Some(true) => json!({"when": sit.when, "conversation": true}),
+                    _ => json!({"when": sit.when}),
+                };
+                (s.clone(), v)
+            })
             .collect();
         v.insert(
             c.clone(),
@@ -1815,16 +2041,21 @@ async fn sort_decided<'a>(
     map: &mut Map,
     batch: &[&'a Run],
 ) -> (Vec<&'a Run>, usize) {
+    // A request is never filed under the conversation itself here: one that steers work goes where the work
+    // goes, which the chat sort decides with both in view ([`SORT_PROMPT`]).
     let situations: Vec<((String, String), String)> = map
         .categories
         .iter()
         .flat_map(|(c, cat)| {
-            cat.situations.iter().map(move |(s, sit)| {
-                (
-                    (c.clone(), s.clone()),
-                    format!("{c} / {s}: {}", sit.when.replace('\n', " ")),
-                )
-            })
+            cat.situations
+                .iter()
+                .filter(|(_, sit)| sit.conversation != Some(true))
+                .map(move |(s, sit)| {
+                    (
+                        (c.clone(), s.clone()),
+                        format!("{c} / {s}: {}", sit.when.replace('\n', " ")),
+                    )
+                })
         })
         .collect();
     if situations.is_empty() {
@@ -2996,12 +3227,25 @@ async fn learn_space(
     // A personal space is written for its owner, whatever audience the caller passed.
     let own: Vec<String> = space.audience().into_iter().collect();
     let acl = if own.is_empty() { acl } else { &own };
-    let (runs, overridden) = runs_and_overrides(store, scope, space.owner.as_deref()).await?;
+    let (mut runs, overridden) = runs_and_overrides(store, scope, space.owner.as_deref()).await?;
+    // The team learns nothing from the accounts its admins set apart (a shared login, an eval harness's): their
+    // runs are left out, and any sorted before are taken out of the map, so no note rests on them.
+    let excluded: BTreeSet<String> = match space.owner {
+        None => learn_excluded(store, scope).await.into_iter().collect(),
+        Some(_) => BTreeSet::new(),
+    };
+    let apart: BTreeSet<String> = runs
+        .iter()
+        .filter(|r| excluded.contains(&r.asker))
+        .map(|r| r.id.clone())
+        .collect();
+    runs.retain(|r| !apart.contains(&r.id));
     let session = store.pin(scope, crate::MAIN).await?;
     let who = reader(acl);
     let mut map = read_map(&session, store, &who, space)
         .await?
         .unwrap_or_default();
+    map.assign.retain(|id, _| !apart.contains(id));
     if pass.resort {
         // What curation decided stays: a note withheld for scoring worse isn't served again for being re-sorted, and
         // a situation merged into another still lands there.
@@ -3029,6 +3273,7 @@ async fn learn_space(
         runs: runs.len(),
         judge_only: runs.iter().filter(|r| judged(r)).count(),
         overridden,
+        excluded: apart.len(),
         curation: curating.then(curate::Curated::default),
         ..Default::default()
     };
@@ -3044,6 +3289,13 @@ async fn learn_space(
         cur.merged = dedupe(cx, deciding.as_ref(), scope, &mut map, &by_id).await?;
     }
     link(cx, scope, &mut map, &catalog).await?;
+    // The team's situations whose task is the conversation itself, asked once each ([`converse`]): a person's own
+    // space learns those as any other.
+    if space.owner.is_none() {
+        converse(cx, deciding.as_ref(), scope, &mut map).await;
+    }
+    let conversation = map.conversation();
+    done.conversation = conversation.len();
     // Each situation's runs.
     let mut groups: BTreeMap<(String, String), Vec<&Run>> = BTreeMap::new();
     for (id, cs) in &map.assign {
@@ -3114,8 +3366,9 @@ async fn learn_space(
         }
         done.eligible += 1;
         eligible.insert(k.clone());
-        // A held note is served to no one: no model call is spent on it until an admin releases it.
-        if map.held.contains(&k) {
+        // A held note is served to no one: no model call is spent on it until an admin releases it. Nor is one for
+        // the conversation itself: the note it has stays, served to no one.
+        if map.held.contains(&k) || conversation.contains(&k) {
             continue;
         }
         // A withheld note is served to no one: no model call is spent on it until evidence brings it back.
@@ -3417,8 +3670,8 @@ async fn learn_space(
             done.stamped += 1;
         }
     }
-    // Notes of situations the map no longer has, and withheld or held ones, are left out of the index (their
-    // documents stay, unread).
+    // Notes of situations the map no longer has, withheld or held ones and the conversation's, are left out of the
+    // index (their documents stay, unread).
     let with_note: BTreeSet<String> = map
         .notes
         .keys()
@@ -3426,6 +3679,7 @@ async fn learn_space(
             !map.withheld.contains_key(*k)
                 && !map.held.contains(*k)
                 && !map.needs_backing.contains_key(*k)
+                && !conversation.contains(*k)
         })
         .cloned()
         .collect();
@@ -3964,10 +4218,12 @@ async fn offered(
         for (c, cat) in &map.categories {
             for (s, sit) in &cat.situations {
                 let k = key(c, s);
+                // The conversation itself ([`Situation::conversation`]) is served nothing: neither a note nor the
+                // procedures a link made.
                 let skills: Vec<String> = sit
                     .skills
                     .iter()
-                    .filter(|p| known.contains(*p))
+                    .filter(|p| known.contains(*p) && sit.conversation != Some(true))
                     .cloned()
                     .collect();
                 // A situation with nothing to serve (no note yet, or one held or withheld) stays on the list: a
@@ -3976,7 +4232,8 @@ async fn offered(
                 let note = map.notes.contains_key(&k)
                     && !held.contains(&k)
                     && notes.is_none_or(|n| n.contains(&k));
-                linked.extend(skills.iter().cloned());
+                // What it links stays off the list of unlinked skills, served or not.
+                linked.extend(sit.skills.iter().filter(|p| known.contains(*p)).cloned());
                 candidates.push(Candidate::Situation {
                     line: format!("{c}: {s}: {}", sit.when),
                     names: vec![format!("{c}: {s}"), s.clone()],

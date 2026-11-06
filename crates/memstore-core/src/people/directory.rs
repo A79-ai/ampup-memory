@@ -773,6 +773,13 @@ pub struct Settings {
     /// where 118 notes and 32 skills had been.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_skills: Option<String>,
+    /// The accounts whose runs and sessions teach the scope's team notes nothing (`crate::advice`): a login people
+    /// share, an eval harness's or a bot's, whose sessions mix tests with work and whose one id would count as one
+    /// person for [`Self::advice_learn_people`] whoever was behind it. They still teach their own notes, and are
+    /// still served the team's. User ids (emails) as their sign-in gives them; an empty list unsets it, back to
+    /// the org's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_learn_exclude: Option<Vec<String>>,
     /// Whether advice asked about an error (a Sentry short ID or issue link, an exception and its message, or stack
     /// frames) also leads to up to 3 similar past errors and the PRs that fixed them (`crate::error_leads`), from
     /// the `sentry:` and `github:` episodes the caller may read here and in the scopes this one reads: matched by
@@ -887,6 +894,7 @@ impl Settings {
             && self.advice_evidence.is_none()
             && self.advice_learn_people.is_none()
             && self.advice_skills.is_none()
+            && self.advice_learn_exclude.is_none()
             && self.error_leads.is_none()
             && self.extract.is_none()
             && self.train_log.is_none()
@@ -947,6 +955,9 @@ impl Settings {
         }
         if other.advice_skills.is_some() {
             self.advice_skills = other.advice_skills.clone();
+        }
+        if other.advice_learn_exclude.is_some() {
+            self.advice_learn_exclude = other.advice_learn_exclude.clone();
         }
         if other.error_leads.is_some() {
             self.error_leads = other.error_leads;
@@ -1957,6 +1968,27 @@ impl Directory {
             .or(org.settings.advice_learn_people)
     }
 
+    /// The accounts whose runs teach `scope`'s team notes nothing (`Settings::advice_learn_exclude`), as ACL ids:
+    /// its team's list, else its org's; none where neither sets one (an empty list is unset), or in a scope the
+    /// directory doesn't hold.
+    pub fn advice_learn_exclude(&self, scope: &crate::Scope) -> Vec<String> {
+        let Some(org) = scope.org_name().and_then(|o| self.orgs.get(o)) else {
+            return vec![];
+        };
+        let set = |s: &Settings| s.advice_learn_exclude.clone().filter(|v| !v.is_empty());
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(set)
+            .or_else(|| set(&org.settings))
+            .unwrap_or_default()
+            .iter()
+            .map(|u| crate::auth::acl::norm_id(u.trim()))
+            .collect()
+    }
+
     /// The model `scope` runs a job on (`pick`: [`Settings::extract_model`], `compile_model` or `aip_model`):
     /// its team's, else its org's; none (the server's own) where neither names one, or in a scope the
     /// directory doesn't hold.
@@ -2471,6 +2503,7 @@ impl Change {
                     && settings.advice_evidence.is_none()
                     && settings.advice_learn_people.is_none()
                     && settings.advice_skills.is_none()
+                    && settings.advice_learn_exclude.is_none()
                     && settings.extract.is_none()
                     && settings.classic_ranking.is_none()
                     && settings.freshness.is_none()
@@ -3005,7 +3038,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -3016,6 +3049,18 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
                     if p.trim().is_empty() || p.trim() != p || p.len() > 200 {
                         refuse!(
                             "invalid compile source {p:?}: a source prefix (kb:, github:A79-ai/) or * for every source"
+                        );
+                    }
+                }
+            }
+            if let Some(users) = &settings.advice_learn_exclude {
+                if users.len() > 50 {
+                    refuse!("advice_learn_exclude names at most 50 accounts");
+                }
+                for u in users {
+                    if u.trim().is_empty() || u.trim() != u || u.len() > 254 {
+                        refuse!(
+                            "invalid account {u:?} in advice_learn_exclude: a user id as its sign-in gives it (dev@example.com)"
                         );
                     }
                 }

@@ -82,6 +82,9 @@ pub mod outcome {
     pub const STEP_NOTHING: &str = "step_nothing";
     /// A program's session (its harness named `:sdk`) in a scope whose `advice_automated` is off: nothing routed.
     pub const AUTOMATED: &str = "automated";
+    /// A hook's step asked with a message that steers the work under way (sent mid-turn, or by the harness or a
+    /// helper agent), in a session with no note to re-read: not routed afresh ([`crate::sessions::steers`]).
+    pub const FOLLOW_UP: &str = "follow_up";
     /// The lookup failed.
     pub const ERROR: &str = "error";
 
