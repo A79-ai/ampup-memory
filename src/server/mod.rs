@@ -11129,9 +11129,20 @@ async fn advise_tool(
         && args["decide"].as_bool() != Some(true)
         && args["event"].is_null()
         && writes == Writes::Scope;
+    // The session the call's id stands for, once resolved: a harness may name its session by its own id
+    // ([`open_named`]), and what follows (the step's lookup, the lines handed) is the session's, not the name's.
+    let mut resolved = None;
     let (text, notes) = tokio::join!(
         Box::pin(get_advice_step(
-            state, session, store, scope, who, via, writes, args,
+            state,
+            session,
+            store,
+            scope,
+            who,
+            via,
+            writes,
+            args,
+            &mut resolved,
         )),
         async {
             match remembered {
@@ -11161,7 +11172,9 @@ async fn advise_tool(
     if args["decide"].as_bool() != Some(true) || !text.starts_with("Situation: ") {
         return Ok(text);
     }
-    let id = args["session_id"].as_str().unwrap_or_default();
+    let id = resolved
+        .as_deref()
+        .unwrap_or_else(|| args["session_id"].as_str().unwrap_or_default());
     use crate::advice_lookups::{finish, outcome};
     let situation = text
         .strip_prefix("Situation: `")
@@ -11196,8 +11209,9 @@ async fn advise_tool(
 }
 
 /// The `get_advice` tool's work: an event's op in a session, a session's advice step, a session opened for an
-/// agent that skipped start_session, or advice outside sessions. Its own function, boxed by its caller: the
-/// handler's future would otherwise carry every one of these for every request.
+/// agent that skipped start_session, or advice outside sessions, with `resolved_out` set to the session the call's id
+/// stands for once it is resolved. Its own function, boxed by its caller: the handler's future would otherwise carry
+/// every one of these for every request.
 #[allow(clippy::too_many_arguments)]
 async fn get_advice_step(
     state: &State,
@@ -11208,6 +11222,7 @@ async fn get_advice_step(
     via: &SignIn,
     writes: Writes,
     args: &Value,
+    resolved_out: &mut Option<String>,
 ) -> Result<String> {
     let question = args["question"].as_str().unwrap_or_default().trim();
     let id = args["session_id"]
@@ -11248,6 +11263,7 @@ async fn get_advice_step(
         ),
         _ => None,
     };
+    resolved_out.clone_from(&resolved);
     let id = resolved.as_deref().or(id);
     if let Err(e) = event {
         Err(e)
