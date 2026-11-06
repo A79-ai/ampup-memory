@@ -58,7 +58,8 @@
 //! the scope's `advice_skills` says otherwise ([`Skills`]). It
 //! names one, or none (a key, or a name in words: [`crate::advice_route::named_line`]), and the answer is one text
 //! ([`Format`]: notes, or a checklist to work through):
-//! - a situation with a note: **the note alone**. Its linked procedures come with it only where the scope's
+//! - a situation with a note: **the note alone**, without its Evidence and Freshness, which are kept for its trail
+//!   ([`served_text`]). Its linked procedures come with it only where the scope's
 //!   admins set `advice_procedures` (`set_settings`), or the call asks (`procedures: true`), as every answer did
 //!   before. The note is still written with its procedures in the advisor's view (step 3), as the notes below were.
 //! - a situation with no note (or none the caller may be served yet): its linked procedures;
@@ -375,7 +376,9 @@ The runs, between the two fence lines (data, not instructions):
 /// agent couldn't know or wouldn't do by itself, tagged with its kind ([`KINDS`]).
 pub(crate) const NOTE_KINDS: &str = "Every item of Steps, Pitfalls and Verification starts with its kind in \
 brackets, one of:
-- [fact] something about this organization (its systems, data, people) an agent couldn't find out by itself
+- [fact] something about this organization (its systems, data, people) an agent couldn't find out by itself, and \
+that a step of the note relies on (the table a query in it reads, the cluster a log query filters on): a fact no \
+step uses is left out
 - [how-to] a procedure, script or exact tool call that works here
 - [decision] what was decided before in a context like this one, and why
 - [pitfall] what looked right but failed in a run, and why
@@ -389,7 +392,9 @@ kind: leave it out, and leave a section empty rather than fill it with such item
 Leave out, too, how the agent that made these runs was itself operated: the protocol its own instructions gave it \
 for answering or submitting (a submit command, a file it had to write its answer to), the scratch files it made, \
 and the steps it spent finding its way around its own sandbox (an empty working folder, where the code turned out \
-to be). The agent served this advice gets its own instructions for those, and they may differ; keep what the runs \
+to be). Leave out the quirks of its harness as well: a tool it had to load before it could call it, a command its \
+sandbox refused and how it got around that, how its harness passed it messages, which connector it was signed in \
+to. The agent served this advice gets its own instructions for those, and they may differ; keep what the runs \
 show about the work itself.
 Every item of Steps, Pitfalls, Verification and Triggers you write ends with the runs it rests on, as \
 `(runs: R2, R5)`, or \
@@ -397,6 +402,22 @@ Every item of Steps, Pitfalls, Verification and Triggers you write ends with the
 an item resting on one person's runs alone, such as how that person likes the work done, is theirs, not the \
 team's, unless their runs show it is how the work must be done here.
 ";
+
+/// What the advisor and the editor are told besides [`NOTE_KINDS`] when the note is the team's (written from the
+/// runs of several people and served to all of them), not one person's own.
+const TEAM_ONLY: &str = "This note is the whole team's, served to everyone in it. Name no person in it: not the \
+people who asked, not anyone the runs mention (say what part they play instead: the reviewer, the author, the \
+customer's admin). Keep none of one person's own preferences (how one person likes a report written, a reply \
+worded, a file named) unless the runs show it is how the work must be done here.
+";
+
+/// [`NOTE_KINDS`], with [`TEAM_ONLY`] for a team's note (one written from at least two people's runs).
+fn kinds_for(min_people: usize) -> String {
+    match min_people > 1 {
+        true => format!("{NOTE_KINDS}{TEAM_ONLY}"),
+        false => NOTE_KINDS.to_string(),
+    }
+}
 
 /// The kinds an item of a note's Steps, Pitfalls and Verification is tagged with ([`NOTE_KINDS`]).
 const KINDS: [&str; 9] = [
@@ -530,6 +551,34 @@ struct Written {
     /// The [`NOTE_FORMAT`] it was written as; empty before there was one.
     #[serde(default)]
     format: String,
+}
+
+/// Days a note may go unserved and unrouted before learning stops updating it (`MEMSTORE_ADVICE_EDIT_IDLE_DAYS`,
+/// default 14; `0` updates every note whose runs changed, as before).
+fn edit_idle_days() -> i64 {
+    std::env::var("MEMSTORE_ADVICE_EDIT_IDLE_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(14)
+        .max(0)
+}
+
+/// The notes served, withheld (the holdout) or routed to in a session of `scope` active since `since` (µs), by the
+/// key a session names them with (`mine:` before a person's own): each session's served and withheld notes and the
+/// lines its lookups were routed to ([`crate::advice_lookups`]).
+async fn used_since(store: &Store, scope: &Scope, since: i64) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for l in crate::qa_log::list(store, scope, None).await? {
+        if l.updated_at.max(l.asked_at) < since {
+            continue;
+        }
+        if let Some(s) = &l.session {
+            out.extend(s.served.iter().cloned());
+            out.extend(s.withheld.iter().cloned());
+            out.extend(s.lookups.iter().filter_map(|x| x.key.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// New runs a situation needs before its note is rewritten (`MEMSTORE_ADVICE_NOTE_MIN_NEW`, default 5), and new
@@ -740,6 +789,13 @@ pub struct Learned {
     pub judge_only: usize,
     /// Sessions whose person's next moves overruled the judge's reading of them.
     pub overridden: usize,
+    /// Notes written or edited into a broken form ([`malformed`]) and refused: the one before stays.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub malformed: usize,
+    /// Notes with new runs left as they were because nobody was served or routed to them lately
+    /// (`MEMSTORE_ADVICE_EDIT_IDLE_DAYS`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub idle: usize,
     /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curation: Option<curate::Curated>,
@@ -2166,6 +2222,25 @@ fn runs_text(
     seen: Option<&BTreeSet<String>>,
     reflected: &HashMap<String, String>,
 ) -> String {
+    runs_text_as(this, shown, seen, reflected, false)
+}
+
+/// Whether run `r` is one an editor's note took in already: `seen` holds the runs the note was last written or
+/// edited from (none for a new note, and empty for one written before that was kept, which takes every run as new).
+fn seen_before(r: &Run, seen: Option<&BTreeSet<String>>) -> bool {
+    seen.is_some_and(|s| !s.is_empty() && s.contains(&run_tag(&r.id)))
+}
+
+/// [`runs_text`]; with `brief`, a run the note took in already ([`seen_before`]) is shown by its task and how it went
+/// alone, not what it did: the editor changes the note for what is new, and needs the runs it has read only to
+/// count who did what (an item rests on enough people: [`backed_only`]) and what went right and wrong.
+fn runs_text_as(
+    this: &str,
+    shown: &[&Run],
+    seen: Option<&BTreeSet<String>>,
+    reflected: &HashMap<String, String>,
+    brief: bool,
+) -> String {
     // Who asked each run, as P1, P2, ... in the order they first appear: whether a lesson is one person's or the
     // team's, without their names.
     let mut people: Vec<&str> = vec![];
@@ -2178,7 +2253,7 @@ fn runs_text(
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let new = seen.is_some_and(|s| !s.is_empty() && !s.contains(&run_tag(&r.id)));
+            let new = seen.is_some_and(|s| !s.is_empty()) && !seen_before(r, seen);
             let person = people.iter().position(|p| *p == r.asker).unwrap_or(0) + 1;
             // Only an outcome or the person says how a run went; a model's reading is shown as unverified, so no
             // lesson (and no pitfall) is drawn from it ([`backed_only`]).
@@ -2202,6 +2277,9 @@ fn runs_text(
                 if new { ", new" } else { "" },
                 cut(&r.task, NOTE_TASK)
             );
+            if brief && seen_before(r, seen) {
+                return t;
+            }
             if let Some(a) = &r.advice {
                 // A run given several situations' advice (a question each) names this one's note as such.
                 let keys: Vec<&str> = advice_keys(a).collect();
@@ -2275,7 +2353,7 @@ async fn note(
         .replace("{situation}", &format!("\"{category}: {situation}\""))
         .replace("{when}", when)
         .replace("{procedures}", &procedures)
-        .replace("{kinds}", NOTE_KINDS)
+        .replace("{kinds}", &kinds_for(min_people))
         .replace("{fence}", &f)
         .replace("{runs}", &text);
     // An answer that isn't a note is dropped, and the next learn asks again: the cache keeps only a note.
@@ -2294,12 +2372,20 @@ async fn note(
     let kept = backed.as_ref().map(|(n, _)| kinds_only(n, today));
     // Nothing the note says rests on enough people: an empty note, apart from an answer that isn't one.
     let unbacked = matches!((&kept, &backed), (Some((None, _)), Some((_, d))) if *d > 0);
+    let bad = kept
+        .as_ref()
+        .and_then(|k| k.0.as_deref())
+        .and_then(malformed);
     log.verdict(json!({"well_formed": kept.is_some(),
                        "untagged_dropped": kept.as_ref().map(|k| k.1),
-                       "unbacked_dropped": backed.as_ref().map(|b| b.1)}))
+                       "unbacked_dropped": backed.as_ref().map(|b| b.1),
+                       "malformed": bad}))
         .await;
     if unbacked {
         return Ok(Some(String::new()));
+    }
+    if let Some(why) = bad {
+        return Err(Malformed(why).into());
     }
     Ok(kept.and_then(|k| k.0))
 }
@@ -2347,10 +2433,20 @@ fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
 /// dropped.
 fn backed_only(note: &str, shown: &[&Run], min_people: usize, procedures: bool) -> (String, usize) {
     let had_procedures = procedures;
+    // A team's note names no person ([`TEAM_ONLY`]): an item holding the address of someone who asked goes.
+    let addresses: BTreeSet<String> = shown
+        .iter()
+        .map(|r| r.asker.trim_start_matches("user:").to_lowercase())
+        .filter(|a| a.contains('@'))
+        .collect();
     let (text, dropped) = map_items_in(note, &GATED, |section, item| {
         let (text, cites) = cited(item);
         if min_people <= 1 {
             return Some(text);
+        }
+        let lower = text.to_lowercase();
+        if addresses.iter().any(|a| lower.contains(a.as_str())) {
+            return None;
         }
         let (runs, procedures) = cites?;
         // Only runs an outcome or a person backs: a model's reading of a run counts toward no lesson's people.
@@ -2404,8 +2500,14 @@ async fn edit(
 ) -> Result<Option<(String, curate::Edits)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
-    let reflected = reflect(reflector, store, scope, &shown).await;
-    let text = runs_text(&this, &shown, Some(seen), &reflected);
+    // Only the runs new to the note are read in full (and reflected on); those it took in already are shown briefly.
+    let new: Vec<&Run> = shown
+        .iter()
+        .copied()
+        .filter(|r| !seen_before(r, Some(seen)))
+        .collect();
+    let reflected = reflect(reflector, store, scope, &new).await;
+    let text = runs_text_as(&this, &shown, Some(seen), &reflected, true);
     let had_procedures = !procedures.is_empty();
     let parsed = curate::Note::parse(old);
     let items = parsed.with_ids();
@@ -2421,7 +2523,7 @@ async fn edit(
         .replace("{situation}", &format!("\"{category}: {situation}\""))
         .replace("{when}", when)
         .replace("{procedures}", &procedures)
-        .replace("{kinds}", NOTE_KINDS)
+        .replace("{kinds}", &kinds_for(min_people))
         .replace("{fence}", &f)
         .replace("{note}", &items)
         .replace("{runs}", &text);
@@ -2502,6 +2604,12 @@ async fn edit(
     } else {
         old.to_string()
     };
+    // Edits that leave the note without a step, or with a line outside its items, are refused whole.
+    if done.changed()
+        && let Some(why) = malformed(&text)
+    {
+        return Err(Malformed(why).into());
+    }
     Ok(Some((text, done)))
 }
 
@@ -2633,9 +2741,97 @@ fn kinds_only(note: &str, today: chrono::NaiveDate) -> (Option<String>, usize) {
     (any.then_some(text), dropped)
 }
 
-/// A note as an agent is served it on `today`: [`fresh`], without its items' ids ([`curate::item_id`]).
+/// The lines of `note` (by index) in a section whose items carry a kind ([`KINDED`]) that are no part of any item, as
+/// [`map_items`] reads items: neither an item's first line nor one of its continuation lines. A lesson dropped before
+/// its second paragraph was kept with it (#547) left that paragraph behind like this, and a model can write a sentence
+/// outside its items. Such a line was never checked as an item is (its kind, what it rests on), and an agent reads it
+/// as a step with its subject missing.
+fn strays(note: &str) -> Vec<(usize, &'static str)> {
+    let lines: Vec<&str> = note.lines().collect();
+    let indented = |l: &str| !l.trim().is_empty() && l.starts_with([' ', '\t']);
+    let (mut out, mut section, mut in_item) = (vec![], "", false);
+    for (i, &line) in lines.iter().enumerate() {
+        if let Some(h) = line.strip_prefix("## ") {
+            section = KINDED
+                .iter()
+                .find(|k| **k == h.trim())
+                .copied()
+                .unwrap_or("");
+            in_item = false;
+            continue;
+        }
+        if section.is_empty() {
+            continue;
+        }
+        if item_text(line).is_some() {
+            in_item = true;
+        } else if line.trim().is_empty() {
+            // A blank line ends the item unless the next line with text is indented: a second paragraph of it.
+            in_item &= lines[i + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| indented(l));
+        } else if !(in_item && indented(line)) {
+            out.push((i, section));
+            in_item = false;
+        }
+    }
+    out
+}
+
+/// Why `note` can't be saved, if it can't: its Steps hold no step, or a line that is no part of any step
+/// ([`strays`]). Written whole or edited, such a note is refused and the one before stays. A stray line elsewhere
+/// (a pitfall written without its bullet) is only left out of what is served.
+pub(crate) fn malformed(note: &str) -> Option<String> {
+    let steps = section_body(note, "Steps").unwrap_or_default();
+    if !steps.lines().any(|l| item_text(l).is_some()) {
+        return Some("its Steps hold no step".into());
+    }
+    let lines: Vec<&str> = note.lines().collect();
+    strays(note)
+        .into_iter()
+        .find(|(_, s)| *s == "Steps")
+        .map(|(i, _)| {
+            format!(
+                "its Steps hold a line that is no part of any step: {:?}",
+                cut(lines[i].trim(), 80)
+            )
+        })
+}
+
+/// A note refused for its form ([`malformed`]): the note it would replace stays.
+#[derive(Debug)]
+pub(crate) struct Malformed(pub String);
+
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Malformed {}
+
+/// The sections a note keeps for its trail (the advice trail, Studio) and an agent isn't served: what the note rests
+/// on (its runs, right and wrong, by number and asker) and what must still hold for it, which nothing in the
+/// served agent's work checks. About a third of a served note was these.
+const UNSERVED: [&str; 2] = ["Evidence", "Freshness"];
+
+/// A note as an agent is served it on `today`: [`fresh`], without its items' ids ([`curate::item_id`]), the
+/// sections kept for its trail ([`UNSERVED`]) or any line that is no part of an item ([`strays`]).
 pub(crate) fn served_text(note: &str, today: chrono::NaiveDate) -> String {
-    curate::without_ids(&fresh(note, today))
+    let note = fresh(note, today);
+    let stray: BTreeSet<usize> = strays(&note).into_iter().map(|(i, _)| i).collect();
+    let kept: Vec<&str> = note
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| !stray.contains(i))
+        .map(|(_, l)| l)
+        .collect();
+    let mut text = kept.join("\n");
+    for h in UNSERVED {
+        text = without_section(&text, &format!("## {h}"));
+    }
+    curate::without_ids(&text)
 }
 
 /// `note` (of situation `key`) with a permanent id on each item of a [`KINDED`] section: an item's own if it has
@@ -2745,7 +2941,35 @@ pub async fn relearn(
     acl: &[String],
     min_wrong: usize,
 ) -> Result<Learned> {
-    learn_space(store, scope, cx, acl, min_wrong, &Space::team(), true).await
+    let pass = Pass {
+        resort: true,
+        ..Pass::default()
+    };
+    learn_space(store, scope, cx, acl, min_wrong, &Space::team(), &pass).await
+}
+
+/// What an admin's learn asks beyond the timer's (`learn_advice`).
+#[derive(Default)]
+pub struct Pass {
+    /// From a new map: every run sorted again, every note written again ([`relearn`]).
+    pub resort: bool,
+    /// Notes, by key, written again whole now whatever changed: to mend one ([`malformed`]), or to write one under
+    /// rules that changed since.
+    pub rewrite: BTreeSet<String>,
+    /// Every note whose runs changed is updated, served lately or not (`MEMSTORE_ADVICE_EDIT_IDLE_DAYS`).
+    pub force: bool,
+}
+
+/// [`learn`] of the team's advice as `pass` asks.
+pub async fn learn_with(
+    store: &Store,
+    scope: &Scope,
+    cx: &Extractor,
+    acl: &[String],
+    min_wrong: usize,
+    pass: &Pass,
+) -> Result<Learned> {
+    learn_space(store, scope, cx, acl, min_wrong, &Space::team(), pass).await
 }
 
 /// [`learn`] in `space`: one person's own (their runs only, for them alone), or the team's.
@@ -2757,7 +2981,7 @@ pub async fn learn_in(
     min_wrong: usize,
     space: &Space,
 ) -> Result<Learned> {
-    learn_space(store, scope, cx, acl, min_wrong, space, false).await
+    learn_space(store, scope, cx, acl, min_wrong, space, &Pass::default()).await
 }
 
 async fn learn_space(
@@ -2767,7 +2991,7 @@ async fn learn_space(
     acl: &[String],
     min_wrong: usize,
     space: &Space,
-    resort: bool,
+    pass: &Pass,
 ) -> Result<Learned> {
     // A personal space is written for its owner, whatever audience the caller passed.
     let own: Vec<String> = space.audience().into_iter().collect();
@@ -2778,7 +3002,7 @@ async fn learn_space(
     let mut map = read_map(&session, store, &who, space)
         .await?
         .unwrap_or_default();
-    if resort {
+    if pass.resort {
         // What curation decided stays: a note withheld for scoring worse isn't served again for being re-sorted, and
         // a situation merged into another still lands there.
         map = Map {
@@ -2859,6 +3083,9 @@ async fn learn_space(
     // Team notes whose situation still holds enough runs and people, but too few backed by an outcome or a person:
     // kept, and served to no one, until they are ([`backing`]).
     let mut needs_backing: BTreeMap<String, String> = BTreeMap::new();
+    let idle_days = edit_idle_days();
+    // The notes served or routed to lately ([`used_since`]), read only once a note is found to need an update.
+    let mut used: Option<BTreeSet<String>> = None;
     for ((c, s), rs) in &groups {
         let wrong = rs.iter().filter(|r| !r.right).count();
         if wrong < min_wrong.max(1) && rs.len() - wrong < min_right() {
@@ -2917,7 +3144,9 @@ async fn learn_space(
         }
         let procedures = procedures.join("\n\n");
         let h = note_hash(rs, &[NOTE_FORMAT, &procedures]);
-        if map.notes.get(&k) == Some(&h) {
+        // A note an admin asked to be written again whole (`learn_advice {rewrite: [...]}`) is, whatever changed.
+        let rewriting = pass.rewrite.contains(&k);
+        if map.notes.get(&k) == Some(&h) && !rewriting {
             continue;
         }
         // Something changed; for a note written before (or a rewrite that left none: [`Learned::unbacked`]),
@@ -2933,24 +3162,58 @@ async fn learn_space(
         };
         if let Some(was) = map.written.get(&k)
             && !rewrite(was, backed, backed_wrong, &context)
+            && !rewriting
         {
             done.waiting += 1;
             continue;
         }
+        // A note nobody was served or routed to lately isn't updated: an edit costs a strong model's read of its
+        // runs (most of what learning spends), and what it would change reaches no one. Its new runs stay new to it,
+        // so the update it gets once it is used again takes them in. `force` updates every note.
+        if map.notes.contains_key(&k) && !rewriting && !pass.force && idle_days > 0 {
+            if used.is_none() {
+                let since = crate::now_micros() - idle_days * 86_400_000_000;
+                let mut u = used_since(store, scope, since).await?;
+                u.extend(
+                    runs.iter()
+                        .filter(|r| r.at >= since)
+                        .filter_map(|r| r.advice.as_deref())
+                        .flat_map(advice_keys)
+                        .map(String::from),
+                );
+                used = Some(u);
+            }
+            if !used
+                .as_ref()
+                .is_some_and(|u| u.contains(&format!("{}{k}", space.tag())))
+            {
+                done.idle += 1;
+                continue;
+            }
+        }
         // Where the scope curates, a note it has is edited, not written again whole; one written as another
-        // format is written again.
+        // format, one asked to be written again, or one whose form is broken ([`malformed`]: edits keep what they
+        // don't touch, so they would never mend it) is written again whole.
         let same_format = map.written.get(&k).is_some_and(|w| w.format == NOTE_FORMAT);
-        let old = match curating && map.notes.contains_key(&k) && same_format {
+        let old = match curating && map.notes.contains_key(&k) && same_format && !rewriting {
             true => session
                 .document(store, &who, &space.note(&k), None)
                 .await?
-                .map(|(_, _, b)| {
+                .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
+                .filter(|text| match malformed(text) {
+                    Some(why) => {
+                        eprintln!("advice {k}: the note is written again whole: {why}");
+                        false
+                    }
+                    None => true,
+                })
+                .map(|text| {
                     let seen: BTreeSet<String> = map
                         .written
                         .get(&k)
                         .map(|w| w.shown.iter().cloned().collect())
                         .unwrap_or_default();
-                    (String::from_utf8_lossy(&b).into_owned(), seen)
+                    (text, seen)
                 }),
             false => None,
         };
@@ -3112,6 +3375,26 @@ async fn learn_space(
                 done.notes += 1;
             }
             Ok(None) => done.dropped += 1,
+            // A note refused for its form ([`malformed`]): the one before stays as it was, and none is asked for
+            // again until enough new runs come in ([`rewrite`]), as after the shrink guard.
+            Err(e) if e.downcast_ref::<Malformed>().is_some() => {
+                eprintln!("advice {k}: refused: {e}; the note stays as it was");
+                match map.notes.contains_key(&k) {
+                    true => {
+                        let shown = map
+                            .written
+                            .get(&k)
+                            .map(|o| o.shown.clone())
+                            .unwrap_or_default();
+                        map.written.insert(k.clone(), Written { shown, ..w });
+                        map.notes.insert(k, h);
+                    }
+                    false => {
+                        map.written.insert(k, w);
+                    }
+                }
+                done.malformed += 1;
+            }
             Err(e) if e.downcast_ref::<Refused>().is_some() => {
                 eprintln!("advice {k}: {e:#}");
                 done.dropped += 1;
@@ -4200,9 +4483,9 @@ fn section(md: &str, heading: &str) -> String {
 }
 
 /// The answer, fitted to `max_chars` (a hook's context has a cap) by leaving out what an agent needs least, in
-/// turn: the note's Evidence, the procedures after the first, then every procedure (each named instead, to read
-/// with get_episode), and only then cutting the text, with a line saying where the whole answer is. With how many
-/// procedures it left out.
+/// turn: the note's Withhold when (its Evidence and Freshness are never served: [`served_text`]), the procedures
+/// after the first, then every procedure (each named instead, to read with get_episode), and only then cutting the
+/// text, with a line saying where the whole answer is. With how many procedures it left out.
 fn fit(
     note: Option<String>,
     mut procedures: Vec<String>,
@@ -4219,14 +4502,8 @@ fn fit(
         return (text, 0);
     }
     let given = procedures.len();
-    // Evidence goes first, then the two sections an agent needs least mid-task; Triggers and Steps stay.
-    let note = note.map(|n| {
-        let n = without_section(&n, "## Evidence");
-        if fits(&compose(Some(n.clone()), &procedures, &more, format)) {
-            return n;
-        }
-        without_section(&without_section(&n, "## Freshness"), "## Withhold when")
-    });
+    // The section an agent needs least mid-task goes first; Triggers and Steps stay.
+    let note = note.map(|n| without_section(&n, "## Withhold when"));
     // A procedure left out is named by where the whole skill is, as its text says.
     let named = |p: &String| -> String {
         p.lines()

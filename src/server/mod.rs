@@ -7469,6 +7469,15 @@ async fn directory_change(
         let min_wrong = req["min_wrong"].as_u64().unwrap_or(2) as usize;
         // `resort`: from a new map, every run sorted and every note written again (`crate::advice::relearn`).
         let resort = req["resort"].as_bool() == Some(true);
+        // `rewrite`: these notes (by key) written again whole now, whatever changed; `force`: every note whose
+        // runs changed updated, served lately or not (`crate::advice::Pass`).
+        let rewrite: std::collections::BTreeSet<String> = match &req["rewrite"] {
+            Value::Null => Default::default(),
+            v => serde_json::from_value(v.clone()).map_err(|_| {
+                Refused("rewrite is a list of note keys (category/situation)".into())
+            })?,
+        };
+        let force = req["force"].as_bool() == Some(true);
         let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
             return Err(Refused("this server has no model to learn advice with".into()).into());
         };
@@ -7500,16 +7509,21 @@ async fn directory_change(
         let store = state.writing_store();
         state.background(async move {
             let _claim = claim;
-            let done = match resort {
-                true => crate::advice::relearn(&store, &s, &cx, &acl, min_wrong).await,
-                false => crate::advice::learn(&store, &s, &cx, &acl, min_wrong).await,
+            let pass = crate::advice::Pass {
+                resort,
+                rewrite,
+                force,
             };
+            let done = crate::advice::learn_with(&store, &s, &cx, &acl, min_wrong, &pass).await;
             match done {
                 Ok(done) => eprintln!("advice {s:?}: {}", json!(done)),
                 Err(e) => eprintln!("advice {s:?}: failed: {e:#}"),
             }
         });
-        return Ok(json!({"org": org, "team": req["team"], "learning": true, "resort": resort}));
+        return Ok(
+            json!({"org": org, "team": req["team"], "learning": true, "resort": resort,
+                   "rewrite": req["rewrite"], "force": force}),
+        );
     }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"

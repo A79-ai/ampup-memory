@@ -7,9 +7,13 @@
 //!    `list_advice` shows it with why) once the runs it was served in did worse than its situation's other runs
 //!    ([`utility`], [`withhold`]). It is served again once later evidence reverses that.
 //! 2. **Edited, not rewritten.** A note that already exists changes by small edits to its items (add, modify or
-//!    remove a step or a bullet, [`Edit`]), applied here ([`apply`]); the model never writes it out whole again. An
-//!    update that would drop more than [`SHRINK_MAX`] of what the note said ([`dropped`]) is refused, and the note
-//!    stays as it was.
+//!    remove a step or a bullet, [`Edit`]), applied here ([`apply`]); the model never writes it out whole again,
+//!    unless its form is broken (`crate::advice::malformed`: edits keep what they don't touch, so they would never
+//!    mend it) or an admin asks (`learn_advice {rewrite: [...]}`). An update that would drop more than
+//!    [`SHRINK_MAX`] of what the note said ([`dropped`]) is refused, and the note stays as it was. The editor reads
+//!    in full only the runs new to the note (the others by their task and how they went), and a note nobody was
+//!    served or routed to in the last `MEMSTORE_ADVICE_EDIT_IDLE_DAYS` (14) isn't updated until somebody is
+//!    (`learn_advice {force: true}` updates it anyway): most of what learning spends is this editor's read.
 //! 3. **Near-duplicate situations merged.** Situations the learning model finds are the same task ([`MERGE_PROMPT`])
 //!    are merged into one, every run of each moving with it; the merged one's name stays as an alias, so a task
 //!    sorted under it again lands in the one it was merged into, and its note's versions stay readable.
@@ -740,11 +744,14 @@ note for one situation, {situation} (when: {when}), each item under its id in br
 situation. Each run has its task, what the agent did (the end of its trace; for a long run, an account of its \
 whole trace and then its end), what it answered, and how it was \
 rewarded: a right run got the expected outcome, a wrong one didn't, and the reward reason may say what the right \
-outcome was. A run marked new came in after the note was last updated.
+outcome was. A run marked new came in after the note was last updated, and is shown whole; the others, which the \
+note was written from already, are shown by their task and how they went alone.
 {procedures}
 Change the note only where the runs show it is wrong or missing something: the fewest, smallest edits that make \
 it explain what separates the right runs from the wrong ones. Keep every item the runs don't contradict exactly as \
-it is: never restate, merge, shorten or reorder items that still hold. Write general procedure: never a particular \
+it is: never restate, merge, shorten or reorder items that still hold. Remove an item that the rules below leave \
+out of a note (a person named, one person's own preference in a team's note, a quirk of the recording agent's \
+harness), whatever the runs show. Write general procedure: never a particular \
 record's id, name or answer.
 {kinds}
 Each edit is one of:
