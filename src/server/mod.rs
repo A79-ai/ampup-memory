@@ -3250,11 +3250,11 @@ async fn ingest_episodes(
                 source: source.clone(),
             })
             .collect();
-        // In a scope whose entities have owners, retiring a version needs every one of them (a replacement is
-        // semantic, not an erasure: `governance_impact`), so main refuses the retirement without their approved
-        // proposal. The batch has committed by then: a 409 told the connector it wasn't written, and it sent the
-        // same batch again, refused the same way each time. The older versions stay current, named in
-        // `supersede_held_for_owners`, and the source's next version tries again.
+        // Retiring a version that facts on owned entities cite, or that ended them, needs those facts' owners (a
+        // replacement is semantic, not an erasure: `governance_impact`), so main refuses the retirement without
+        // their approved proposal. The batch has committed by then: a 409 told the connector it wasn't written,
+        // and it sent the same batch again, refused the same way each time. The older versions stay current,
+        // named in `supersede_held_for_owners`, and the source's next version tries again.
         match store.supersede(scope, actor, &targets).await {
             Ok(retired) => {
                 eprintln!(

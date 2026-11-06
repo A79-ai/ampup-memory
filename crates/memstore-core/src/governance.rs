@@ -1004,10 +1004,65 @@ impl Store {
                 .filter(|(c, _)| published.contains(c))
                 .map(|(_, f)| f),
         );
+        let aggregate_rows = self.governance_rows(scope, AGGREGATES).await?;
+        let document_ids: HashSet<String> = episode_rows
+            .iter()
+            .flat_map(|b| {
+                let ids = strings(b, "episode_id");
+                let docs = b
+                    .column_by_name("document")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                strings(b, "commit_id")
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, c)| published.contains(c) && docs.is_some_and(|d| !d.is_null(*i)))
+                    .map(|(i, _)| ids[i].clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        // What retiring an older version (a superseded retraction) changes on main: the facts citing it are no
+        // longer read (a fact is read only with every episode it cites), the facts its closures ended are current
+        // again, and the aggregates that read it go.
+        let mut citing: HashMap<&str, Vec<&Fact>> = HashMap::new();
+        for (_, f) in decoded.iter().filter(|(c, _)| published.contains(c)) {
+            for e in &f.source_episodes {
+                citing.entry(e.as_str()).or_default().push(f);
+            }
+        }
+        let mut ended: HashMap<String, Vec<String>> = HashMap::new();
+        for cb in closure_rows.iter() {
+            let (commit, fid, ep) = (
+                strings(cb, "commit_id"),
+                strings(cb, "fact_id"),
+                strings(cb, "episode_id"),
+            );
+            for k in 0..cb.num_rows() {
+                if published.contains(&commit[k]) {
+                    ended.entry(ep[k].clone()).or_default().push(fid[k].clone());
+                }
+            }
+        }
+        let aggregated: HashSet<String> = aggregate_rows
+            .iter()
+            .flat_map(|b| {
+                strings(b, "commit_id")
+                    .into_iter()
+                    .zip(strings(b, "episodes"))
+                    .filter(|(c, _)| published.contains(c))
+                    .flat_map(|(_, es)| {
+                        es.split(',')
+                            .filter(|e| !e.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         for table in [CLOSURES, QUOTES, RETRACTIONS, SCHEMAS, EPISODES, AGGREGATES] {
             let rows = match table {
                 EPISODES => episode_rows.clone(),
                 CLOSURES => closure_rows.clone(),
+                AGGREGATES => aggregate_rows.clone(),
                 _ => self.governance_rows(scope, table).await?,
             };
             // ACL-only changes to an existing episode remain immediate, including documents.
@@ -1052,26 +1107,6 @@ impl Store {
             } else {
                 HashSet::new()
             };
-            let document_ids: HashSet<String> = if table == EPISODES {
-                rows.iter()
-                    .flat_map(|b| {
-                        let ids = strings(b, "episode_id");
-                        let docs = b
-                            .column_by_name("document")
-                            .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-                        strings(b, "commit_id")
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(i, c)| {
-                                published.contains(c) && docs.is_some_and(|d| !d.is_null(*i))
-                            })
-                            .map(|(i, _)| ids[i].clone())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect()
-            } else {
-                HashSet::new()
-            };
             for b in rows.iter() {
                 let ids = strings(b, "commit_id");
                 for (i, id) in ids
@@ -1109,14 +1144,43 @@ impl Store {
                             if value("actor_prefix").is_some() {
                                 owners.extend(all_owners.clone());
                             }
-                            // Retiring an older source version is a semantic replacement, not erasure.
+                            // Retiring an older source version is a semantic replacement, not erasure: the owners
+                            // of what it changes decide, those of the facts citing it and of the facts it ended
+                            // (shared evidence carries ownership, as for any fact). Ended from a version one
+                            // person alone reads, a fact comes back for them alone. A document's version, or one
+                            // an aggregate read, needs every owner, as writing them does.
                             if b.column_by_name("superseded")
                                 .and_then(|c| {
                                     c.as_any().downcast_ref::<arrow_array::BooleanArray>()
                                 })
                                 .is_some_and(|c| !c.is_null(i) && c.value(i))
                             {
-                                owners.extend(all_owners.clone());
+                                match value("episode_id") {
+                                    Some(e)
+                                        if !document_ids.contains(&e)
+                                            && !aggregated.contains(&e) =>
+                                    {
+                                        owners.extend(
+                                            citing
+                                                .get(e.as_str())
+                                                .into_iter()
+                                                .flatten()
+                                                .flat_map(|f| required_for(f)),
+                                        );
+                                        if !private.contains(&e) {
+                                            owners.extend(
+                                                ended
+                                                    .get(&e)
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .filter_map(|fid| facts.get(fid))
+                                                    .flatten()
+                                                    .flat_map(&required_for),
+                                            );
+                                        }
+                                    }
+                                    _ => owners.extend(all_owners.clone()),
+                                }
                             }
                             // The closure's episode, and the version a retraction retires, are what the
                             // reviewer reads.

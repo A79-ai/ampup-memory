@@ -816,3 +816,57 @@ fn a_server_restart_preserves_pending_review_and_partial_approval() {
         );
     });
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_a_version_waits_only_for_the_owners_of_the_facts_it_supports() {
+    let e = Env::start().await;
+    let policy = Episode::sourced(
+        "doc:refund-policy",
+        b"refund window thirty days",
+        &["group:acme.all"],
+    );
+    let fact = Fact::new("policy:refund-window", "refund_days", "thirty").from_episodes(&[&policy]);
+    e.store
+        .commit(&e.scope, "seed", from_ref(&policy), from_ref(&fact))
+        .await
+        .unwrap();
+    e.ok(
+        &e.alice,
+        json!({"op":"set_entity_owner","entity":"policy:refund-window","owner":"bob@acme.com"}),
+    )
+    .await;
+    let key = format!("msk_{}feed", uuid::Uuid::new_v4().simple());
+    admin(
+        &e.url,
+        json!({"op":"create_key","org":"acme","name":"feed","role":"ingest","key":key}),
+    )
+    .await;
+    let replace = async |source: &str, text: &str| -> Value {
+        let body = json!({"episodes":[{"source":source,"occurred_at":1_760_000_000_000_000i64,
+            "acl":["group:acme.all"],"body":text,"replaces_source":true}]});
+        let (status, body) = post(&format!("{}/ingest", e.url), &key, &body).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+
+    // A record no owned fact cites: its next version retires it, though the org has an owner elsewhere.
+    replace("linear:acme/ENG-1", "ENG-1 is open").await;
+    let answer = replace("linear:acme/ENG-1", "ENG-1 is done").await;
+    assert_eq!(answer["retired"], 1, "{answer}");
+    assert!(
+        answer.get("supersede_held_for_owners").is_none(),
+        "{answer}"
+    );
+
+    // A record the owned policy's fact cites: its next version lands, and retiring the old one waits for Bob, so
+    // the fact is still read.
+    let answer = replace(&policy.source, "refund window fourteen days").await;
+    assert_eq!(answer["committed"], 1, "{answer}");
+    assert_eq!(answer["retired"], 0, "{answer}");
+    assert_eq!(
+        answer["supersede_held_for_owners"],
+        json!([policy.source]),
+        "{answer}"
+    );
+    e.reads(&fact.fact_id, "no such fact").await;
+}
