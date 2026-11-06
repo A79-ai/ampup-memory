@@ -192,6 +192,10 @@ pub fn decide_min() -> f64 {
         .unwrap_or(0.6)
 }
 
+/// What the decisions model is asked of each line, followed by the line's text.
+pub const ROUTE_ASK: &str = "The state is what a user asked an AI agent to do. How likely is it that doing it is this \
+                             kind of task, so that advice for this kind of task applies: ";
+
 /// Which of the lines (by their `texts`) `question` is, as a decisions model judges it ([`crate::decide`]): of the
 /// best [`DECIDE_LINES`] ranked, the one it finds likeliest, if at least [`decide_min`]. One request, a few
 /// hundred milliseconds, where a chat model reads every line and writes a key. The question is the request's
@@ -214,8 +218,7 @@ pub async fn decide(
             (
                 format!("line{i}"),
                 crate::decide::Question::Likely(format!(
-                    "The state is what a user asked an AI agent to do. How likely is it that doing it is this kind \
-                     of task, so that advice for this kind of task applies: {}",
+                    "{ROUTE_ASK}{}",
                     texts[i].replace('\n', " ")
                 )),
             )

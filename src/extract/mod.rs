@@ -1689,10 +1689,33 @@ pub fn goal_blind() -> bool {
     })
 }
 
+/// Whether facts are extracted from sessions' conversations so far (`MEMSTORE_EXTRACT_CONVERSATIONS`,
+/// `on`/`1`/`true`/`yes`; off by default: [`crate::sessions::conversation_so_far`]).
+fn extract_conversations() -> bool {
+    std::env::var("MEMSTORE_EXTRACT_CONVERSATIONS").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
 /// Whether extraction reads `ep`: every episode but the engine's own documents (goals, what is compiled for
-/// them), which nothing extracts. A source no type claims, such as a loaded corpus's, is a document
+/// them), which nothing extracts, and a session's conversation so far unless [`extract_conversations`] (its
+/// transcript is extracted once it ends). A source no type claims, such as a loaded corpus's, is a document
 /// ([`crate::episode_types::of`]).
 pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
+    if crate::sessions::conversation_so_far(&ep.source) && !extract_conversations() {
+        static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+        if SAID.lock().unwrap().insert(scope.namespace()) {
+            eprintln!(
+                "extract {scope}: sessions' conversations so far aren't extracted, their transcripts are once \
+                 they end (the first: source {:?}; MEMSTORE_EXTRACT_CONVERSATIONS=on extracts them)",
+                ep.source
+            );
+        }
+        return false;
+    }
     if crate::episode_types::of(ep).is_some() {
         return true;
     }

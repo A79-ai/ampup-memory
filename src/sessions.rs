@@ -1252,6 +1252,21 @@ async fn serve(
     Ok((served, changed))
 }
 
+/// Whether `source` is a session's conversation so far (`<signed>session:<id>:conversation`): an episode of the
+/// asker's own, written again at every advice step, which the session's end copies into its transcript
+/// (`<signed>session:<id>`). Facts aren't extracted from it unless `MEMSTORE_EXTRACT_CONVERSATIONS` is on
+/// ([`crate::extract::typed`]): the transcript is, once the session ends.
+pub fn conversation_so_far(source: &str) -> bool {
+    source
+        .strip_suffix(":conversation")
+        .and_then(|s| s.rsplit_once(":session:"))
+        .is_some_and(|(signed, id)| {
+            signed.starts_with(&format!("{}:", crate::REMEMBER_SOURCE))
+                && !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Keeps `conversation` (redacted, its tail) as session `s`'s conversation so far, an episode of the asker's own
 /// signed `signed`; whether there was one to keep.
 async fn keep_conversation(

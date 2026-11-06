@@ -39,6 +39,8 @@ pub struct Swept {
     pub kept: usize,
     /// Markers that couldn't be checked (the memory couldn't be read): left alone.
     pub unknown: usize,
+    /// Markers of another cell's scopes: that cell's servers sweep them.
+    pub elsewhere: usize,
 }
 
 /// Whether anyone the episode was shared with can still read it.
@@ -80,7 +82,13 @@ async fn answers(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
 pub async fn sweep(store: &Store, org: Option<&str>) -> Result<Swept> {
     let mut done = Swept::default();
     let mut answered: HashMap<Scope, Option<HashSet<String>>> = HashMap::new();
+    let mut first_unknown: Option<String> = None;
     for m in train_log::markers(org).await? {
+        // Another cell's memory can't be read here (`memstore_core::cell`): its own servers sweep it.
+        if !crate::server::cell::mine(&m.scope) {
+            done.elsewhere += 1;
+            continue;
+        }
         if !train_log::call_exists(&m).await? {
             train_log::purge_call(&m).await?;
             done.dangling += 1;
@@ -108,10 +116,17 @@ pub async fn sweep(store: &Store, org: Option<&str>) -> Result<Swept> {
                 done.purged += 1;
             }
             Err(e) => {
-                eprintln!("train log sweep: can't check {} {}: {e:#}", m.kind, m.id);
+                first_unknown.get_or_insert_with(|| format!("{} {}: {e:#}", m.kind, m.id));
                 done.unknown += 1;
             }
         }
+    }
+    // One line a sweep, however many couldn't be checked: each is checked again by the next sweep.
+    if let Some(first) = first_unknown {
+        eprintln!(
+            "train log sweep: {} markers couldn't be checked, left as they are (the first: {first})",
+            done.unknown
+        );
     }
     Ok(done)
 }
@@ -187,6 +202,11 @@ pub async fn export(
         let prompt = r["prompt"].as_str().unwrap_or_default();
         if prompt.is_empty() || reply.is_empty() {
             skip("empty");
+            continue;
+        }
+        // A routing call kept with its lines by key: its prompt isn't what was sent.
+        if r["prompt_kept"].as_str().is_some_and(|k| k != "whole") {
+            skip("prompt kept by line keys");
             continue;
         }
         if r["usable"] != true

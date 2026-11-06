@@ -12,6 +12,12 @@
 //!   and the request's `params`, the `reply` text, how it `finish`ed, whether its caller could `usable` it, the tokens
 //!   and latency, `cached` (the model-call cache answered it), the `role` (what the call was for) and `refs` (what it
 //!   read: the episode with its source, ACL and time, or the runs and the situation a note was written from).
+//! - **What a request holds, once.** A chat call's `params` are what else it asked of the API (thinking,
+//!   temperature); a decisions model's request is its own `prompt` (its state and questions), kept there alone. A
+//!   routing call ([`Ctx::routing`]) names each line it asked about by the line's key, its text (a line of an index
+//!   thousands of calls show alike) left out, and says so (`prompt_kept: "line keys"`, else `"whole"`): the
+//!   question it routed, every line's key and score and the pick are what an audit of routing reads, and the export
+//!   leaves such a record out, as its prompt isn't what was sent.
 //! - **Outcomes are further files in it.** The caller's checks run after the reply: how many facts the quote rule
 //!   kept, what the reconcile step decided, whether a note had its sections, which line the router named. Each is its
 //!   own `verdict.<ms>.json`, never a rewrite of the record, so any number of processes share a location.
@@ -149,6 +155,15 @@ struct Inner {
     calls: Mutex<Vec<String>>,
     /// Episodes the work found out it reads beyond `refs` (what a prompt shows of other episodes).
     also: Mutex<Vec<String>>,
+    /// The lines a routing call asks about, by key ([`Ctx::routing`]).
+    lines: Option<Lines>,
+}
+
+/// What a routing call asks of each line: `ask` and then the line's text, each question named `line<i>` for the
+/// line whose key is `keys[i]`.
+struct Lines {
+    ask: String,
+    keys: Vec<String>,
 }
 
 /// What one piece of work asks the model for: its role, its scope and what it reads. Calls made inside [`Ctx::run`]
@@ -182,6 +197,30 @@ impl Ctx {
             refs,
             calls: Mutex::new(vec![]),
             also: Mutex::new(vec![]),
+            lines: None,
+        }))
+    }
+
+    /// Routing work: a decisions model asked of lines (an index of kinds of task) whether `ask`, followed by each
+    /// line's text, fits the question. Its records keep each line by its key, not its text ([`by_line_key`]).
+    pub fn routing(
+        role: &'static str,
+        scope: &Scope,
+        refs: Value,
+        ask: &str,
+        keys: Vec<String>,
+    ) -> Ctx {
+        Ctx(Arc::new(Inner {
+            role,
+            scope: scope.to_string(),
+            org: org_of(scope).filter(|_| keeps(scope)),
+            refs,
+            calls: Mutex::new(vec![]),
+            also: Mutex::new(vec![]),
+            lines: Some(Lines {
+                ask: ask.to_string(),
+                keys,
+            }),
         }))
     }
 
@@ -272,6 +311,40 @@ fn id_of(scope: &str, backend: &str, model: &str, body: &str) -> String {
     crate::auth::hex(&h.finalize())
 }
 
+/// A routing request (`body`, as a decisions model takes it) with each question about a line named by that line's
+/// key: `{"line": <key>}` in place of its instructions, which were `ask` followed by the line's text, and `ask` kept
+/// once. The question it routed (the state) and everything else stay as sent. None where a question isn't of that
+/// form: the request is then kept whole.
+fn by_line_key(body: &Value, ask: &str, keys: &[String]) -> Option<Value> {
+    let named = |name: &str, q: &Value| -> Option<Value> {
+        let key = keys.get(name.strip_prefix("line")?.parse::<usize>().ok()?)?;
+        q["instructions"].as_str()?.strip_prefix(ask)?;
+        let mut q = q.clone();
+        let o = q.as_object_mut()?;
+        o.remove("instructions");
+        o.insert("line".into(), json!(key));
+        Some(q)
+    };
+    let mut b = body.clone();
+    match &mut b["questions"] {
+        Value::Object(qs) => {
+            for (name, q) in qs.iter_mut() {
+                let by_key = named(name, q)?;
+                *q = by_key;
+            }
+        }
+        Value::Array(qs) => {
+            for q in qs.iter_mut() {
+                let by_key = named(q["name"].as_str()?, q)?;
+                *q = by_key;
+            }
+        }
+        _ => return None,
+    }
+    b.as_object_mut()?.insert("ask".into(), json!(ask));
+    Some(b)
+}
+
 /// Logs one call made inside a [`Ctx`]; one made outside any isn't logged.
 pub(crate) async fn record(call: Call<'_>) {
     let Some(sink) = SINK.as_ref() else {
@@ -284,12 +357,8 @@ pub(crate) async fn record(call: Call<'_>) {
     let Some(org) = ctx.0.org.as_deref() else {
         return;
     };
-    let id = id_of(
-        &ctx.0.scope,
-        call.backend,
-        call.model,
-        &call.body.to_string(),
-    );
+    let body = call.body.to_string();
+    let id = id_of(&ctx.0.scope, call.backend, call.model, &body);
     let (role, scope) = (ctx.0.role, ctx.0.scope.as_str());
     let also = ctx.0.also.lock().unwrap().clone();
     let mut refs = ctx.0.refs.clone();
@@ -299,18 +368,35 @@ pub(crate) async fn record(call: Call<'_>) {
     ctx.0.calls.lock().unwrap().push(id.clone());
     // The body without its prompt (its messages, and a system part sent apart for the prompt cache, which
     // `prompt` holds whole): what else was asked of the API (thinking, temperature).
-    let mut params = call.body.clone();
+    // A request that is its own prompt (a decisions model's: its state and questions) has nothing else to keep.
+    let whole = call.prompt == body;
+    let mut params = if whole {
+        Value::Null
+    } else {
+        call.body.clone()
+    };
     if let Some(o) = params.as_object_mut() {
         o.remove("messages");
         o.remove("model");
         o.remove("system");
     }
+    // A routing call's lines by key: each is a line of an index thousands of calls show alike.
+    let lines = ctx
+        .0
+        .lines
+        .as_ref()
+        .filter(|_| whole)
+        .and_then(|l| by_line_key(call.body, &l.ask, &l.keys));
+    let (prompt, kept) = match &lines {
+        Some(b) => (b.to_string(), "line keys"),
+        None => (call.prompt.to_string(), "whole"),
+    };
     let record = json!({
         "v": 1, "id": id, "ts": chrono::Utc::now().to_rfc3339(), "memstore": env!("CARGO_PKG_VERSION"),
         "role": role, "scope": scope, "refs": refs,
         "backend": call.backend, "model": call.model, "batch": call.batch,
         "max_tokens": call.max_tokens, "params": params,
-        "prompt": call.prompt, "reply": call.reply,
+        "prompt": prompt, "prompt_kept": kept, "reply": call.reply,
         "finish": call.finish, "usable": call.usable, "cached": call.cached,
         "tokens_in": call.tokens.0, "tokens_out": call.tokens.1, "latency_ms": call.latency_ms,
     });

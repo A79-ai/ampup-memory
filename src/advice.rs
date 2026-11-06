@@ -3799,7 +3799,13 @@ async fn decide_logged(
     texts: &[String],
     keys: &[&str],
 ) -> Result<Option<usize>> {
-    let log = train_log::Ctx::new("advice_decide", scope, json!({"lines": texts.len()}));
+    let log = train_log::Ctx::routing(
+        "advice_decide",
+        scope,
+        json!({"lines": texts.len()}),
+        crate::advice_route::ROUTE_ASK,
+        keys.iter().map(|k| k.to_string()).collect(),
+    );
     let picked = log
         .run(crate::advice_route::decide(d, question, texts))
         .await?;
