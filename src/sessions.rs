@@ -928,10 +928,16 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
         .into_iter()
         .filter(|l| !l.episodes.iter().any(|e| vis.is_gone(e)))
         .collect();
-    for h in held {
+    for mut h in held {
         match all.iter_mut().find(|l| l.answer_id == h.answer_id) {
             Some(l) if ended_final(l) && !ended_final(&h) => {}
-            Some(l) => *l = h,
+            Some(l) => {
+                // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
+                if let (Some(s), Some(was)) = (h.session.as_mut(), l.session.as_ref()) {
+                    crate::session_prs::merge(&mut s.prs, was.prs.clone());
+                }
+                *l = h
+            }
             None => all.push(h),
         }
     }

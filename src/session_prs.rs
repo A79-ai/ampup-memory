@@ -229,7 +229,10 @@ fn name_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// `links` added to `into`, each once; a PR `into` holds by branch takes the number one names.
+/// `links` added to `into`, each once, with their events: a PR `into` holds by its branch takes the number one
+/// names, and the events of both. PRs and their events only grow, so the PRs of every row a session was written as
+/// are one list ([`crate::qa_log::list`]): a row another pod wrote from a read taken before an event landed loses
+/// it from no one.
 pub fn merge(into: &mut Vec<Pr>, links: Vec<Pr>) {
     for l in links {
         if let Some(have) = into.iter_mut().find(|p| {
@@ -240,8 +243,14 @@ pub fn merge(into: &mut Vec<Pr>, links: Vec<Pr>) {
             if have.number.is_none() {
                 have.number = l.number;
             }
-            if have.how == "pushed" && l.how == "created" {
+            if have.branch.is_none() {
+                have.branch = l.branch;
+            }
+            if have.how != "created" && l.how == "created" {
                 have.how = l.how;
+            }
+            for e in l.events {
+                note(have, e);
             }
             continue;
         }
@@ -249,6 +258,7 @@ pub fn merge(into: &mut Vec<Pr>, links: Vec<Pr>) {
             into.push(l);
         }
     }
+    dedupe(into);
 }
 
 /// `prs` with each PR once: a push linked by its branch and an opening linked by its number are one PR once an

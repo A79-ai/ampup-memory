@@ -587,6 +587,9 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
     // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
     // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
     let mut newest: BTreeMap<String, ((bool, i64), Logged)> = BTreeMap::new();
+    // A session's PRs as every row of it holds them (`crate::session_prs::merge`): they only grow, and a row written
+    // from a read taken before another pod's row landed would otherwise drop what that row added.
+    let mut prs_of: BTreeMap<String, Vec<crate::session_prs::Pr>> = BTreeMap::new();
     for b in rows.iter() {
         let s = |c: &str| strings(b, c);
         let o = |c: &str| optional_strings(b, c);
@@ -627,6 +630,13 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                     .any(|f| vis.retracted_facts.contains(f))
             {
                 continue;
+            }
+            if let Some(p) = prs[i]
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<Vec<crate::session_prs::Pr>>(v).ok())
+                .filter(|p| !p.is_empty())
+            {
+                crate::session_prs::merge(prs_of.entry(id[i].clone()).or_default(), p);
             }
             let at = at[i].unwrap_or_default();
             // A session's final end (an agent's, discarded, empty) outranks a later row that isn't one.
@@ -695,7 +705,12 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
     }
     let mut out: Vec<Logged> = newest
         .into_values()
-        .map(|(_, l)| l)
+        .map(|(_, mut l)| {
+            if let (Some(s), Some(p)) = (l.session.as_mut(), prs_of.remove(&l.answer_id)) {
+                crate::session_prs::merge(&mut s.prs, p);
+            }
+            l
+        })
         .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)))
         .collect();
     out.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
