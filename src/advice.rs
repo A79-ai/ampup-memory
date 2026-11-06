@@ -28,6 +28,16 @@
 //!    readily. A note is rewritten only when its runs or its procedures changed.
 //! 4. **The index**: one line per situation that has a note or a procedure, under its category.
 //!
+//! **What backs a team note.** A reward is only as sure as where it came from ([`Source`]): what happened (a
+//! recorder's own reward: a PR's fate, a verifier), then the person (their rating, or their next message, which
+//! accepted the work or corrected it), then a model's reading of the transcript (the judge's), which is context and
+//! never evidence. A situation gets a team note only once outcomes or people back it ([`backing`]): a failure they
+//! showed, against a success they showed, or successes they showed from two people; and its backed runs come from
+//! the people bar's worth of people. A note that falls short is held, served to no one, and written again once it
+//! passes. Each lesson must cite backed runs of enough people, and a pitfall a backed failure ([`backed_only`]). On
+//! ampup on 2026-11-05, 192 of the 436 runs behind its 31 notes were the judge's alone, which said 4% of sessions
+//! failed where people corrected the agent in twice as many; 16 notes had never seen a failure.
+//!
 //! **No goal is read.** What success means comes from the runs' rewards and their reasons, never from a goal's
 //! statement: no prompt here (sorting, linking, writing a note) is shown the scope's goals. On τ²-bench banking,
 //! ORCA-bench, SWE-ContextBench and LongMemEval, advice learned under each task's own goal scored no better than
@@ -400,7 +410,7 @@ const KINDS: [&str; 9] = [
 ];
 
 /// What notes are written as: a note written as another is written again whole, not edited.
-const NOTE_FORMAT: &str = "kinds-2-cited";
+const NOTE_FORMAT: &str = "kinds-2-cited-backed";
 
 /// Days a `[state]` item is served after it was written (`MEMSTORE_ADVICE_STATE_DAYS`, default 7).
 fn state_days() -> i64 {
@@ -486,6 +496,11 @@ struct Map {
     /// learn and resort keeps the hold, and the notes' documents stay.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     held: BTreeSet<String>,
+    /// Team notes held until outcomes or people back them ([`backing`]): a note's key → why. Their runs still meet
+    /// the people bar, but too few rest on more than a model's reading. Served to no one, and written again only once
+    /// they pass; every learn decides again, and the notes' documents stay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    needs_backing: BTreeMap<String, String>,
     /// Situations merged into another as the same task ([`crate::advice_curate`]), by their key: a task sorted
     /// under one again lands in the one it went into, and its note's documents stay.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -500,6 +515,11 @@ struct Map {
 struct Written {
     runs: usize,
     wrong: usize,
+    /// Of those, the runs an outcome or a person backs, and the backed wrong ones: only these call for a rewrite.
+    #[serde(default)]
+    backed: usize,
+    #[serde(default)]
+    backed_wrong: usize,
     context: String,
     /// The runs the note was last written or edited from, each by a short hash of its id: an editor is told which
     /// runs are new to the note.
@@ -532,12 +552,59 @@ fn min_right() -> usize {
         .max(2)
 }
 
-/// Whether a written note is rewritten now: its procedures changed, or it has enough new runs or new wrong runs
-/// since it was last written.
-fn rewrite(was: &Written, runs: usize, wrong: usize, context: &str) -> bool {
+/// Whether a written note is rewritten now: its procedures changed, or it has enough new backed runs or new backed
+/// wrong runs since it was last written. Runs only a model read never call for one ([`judged`]).
+fn rewrite(was: &Written, backed: usize, backed_wrong: usize, context: &str) -> bool {
     was.context != context
-        || runs >= was.runs + note_min_new()
-        || wrong >= was.wrong + NOTE_MIN_WRONG
+        || backed >= was.backed + note_min_new()
+        || backed_wrong >= was.backed_wrong + NOTE_MIN_WRONG
+}
+
+/// Why a team situation's runs don't back a note, if they don't: a note rests on a failure an outcome or a person
+/// showed, contrasted with a success they showed, or on successes they showed from at least two people; and on
+/// backed runs of at least `min_people` people. A model's reading alone backs nothing.
+fn backing(rs: &[&Run], min_people: usize) -> Option<String> {
+    let backed: Vec<&&Run> = rs.iter().filter(|r| !judged(r)).collect();
+    let wrong = backed.iter().filter(|r| !r.right).count();
+    let right = backed.len() - wrong;
+    let right_people: BTreeSet<&str> = backed
+        .iter()
+        .filter(|r| r.right)
+        .map(|r| r.asker.as_str())
+        .collect();
+    let people: BTreeSet<&str> = backed.iter().map(|r| r.asker.as_str()).collect();
+    let judged = rs.len() - backed.len();
+    let only = if judged > 0 {
+        format!(
+            " ({judged} of its {} runs rest only on a model's reading)",
+            rs.len()
+        )
+    } else {
+        String::new()
+    };
+    if !((wrong >= 1 && right >= 1) || right_people.len() >= 2) {
+        return Some(format!(
+            "no failure an outcome or a person showed to contrast with a success, and successes they showed from {} \
+             {}, fewer than 2{only}",
+            right_people.len(),
+            if right_people.len() == 1 {
+                "person"
+            } else {
+                "people"
+            },
+        ));
+    }
+    (people.len() < min_people).then(|| {
+        format!(
+            "its backed runs come from {} {}, fewer than the {min_people} a team note needs{only}",
+            people.len(),
+            if people.len() == 1 {
+                "person"
+            } else {
+                "people"
+            },
+        )
+    })
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -557,6 +624,18 @@ struct Situation {
     skills: Vec<String>,
 }
 
+/// Where a run's reward came from, the surest first. Only an outcome or a person backs a team note: a model's
+/// reading is context, never the failure a lesson is drawn from, nor one of the people a note must rest on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    /// What happened, as the run's recorder reported it (`reward_run`): a PR's fate, a benchmark's verifier.
+    Outcome,
+    /// The person: their rating, or their next message, which accepted the work or corrected it.
+    Person,
+    /// A model's reading of the transcript (the judge's), or the agent's own word as its session ended.
+    Judge,
+}
+
 /// One rewarded run, as the advisor sees it.
 struct Run {
     id: String,
@@ -566,6 +645,8 @@ struct Run {
     outcome: Option<String>,
     right: bool,
     reward: f64,
+    /// Where `reward` came from: the surest the run has.
+    source: Source,
     reason: Option<String>,
     /// The end of what it did, at most [`NOTE_TRACE`] characters.
     trace: String,
@@ -649,6 +730,14 @@ pub struct Learned {
     /// Situations whose note, written again, held no lesson resting on enough people: they have none now.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unbacked: usize,
+    /// Situations whose runs back a note: by an outcome or a person, not a model's reading alone ([`backing`]).
+    pub eligible: usize,
+    /// Team notes held until outcomes or people back them: kept, served to no one ([`Map::needs_backing`]).
+    pub needs_backing: usize,
+    /// Runs read whose reward rests only on a model's reading (the judge's): context for a note, never its evidence.
+    pub judge_only: usize,
+    /// Sessions whose person's next moves overruled the judge's reading of them.
+    pub overridden: usize,
     /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curation: Option<curate::Curated>,
@@ -883,6 +972,16 @@ fn short_hash(parts: &[&str]) -> String {
 
 /// The scope's rewarded runs (and rated answers), oldest first, with the ends of their traces.
 async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Run>> {
+    Ok(runs_and_overrides(store, scope, only).await?.0)
+}
+
+/// [`runs`], and how many sessions the person's next moves graded against the judge's reading of them: a person
+/// corrected one the judge said went right, or accepted every request of one it said went wrong. Their moves win.
+async fn runs_and_overrides(
+    store: &Store,
+    scope: &Scope,
+    only: Option<&str>,
+) -> Result<(Vec<Run>, usize)> {
     let mut logged: Vec<_> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
@@ -898,7 +997,8 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
         .filter_map(|l| l.episodes.last().cloned())
         .collect();
     let bodies = store.episode_bodies(scope, traces).await?;
-    Ok(logged
+    let mut overrides = 0;
+    let runs = logged
         .into_iter()
         .flat_map(|l| {
             // A session graded request by request teaches by each request the person's next move graded, in
@@ -906,6 +1006,15 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
             if let Some(g) = graded(&l)
                 && let Some(b) = bodies.get(&g.0)
             {
+                let judge_said = l.reward.filter(|_| {
+                    l.reward_reason
+                        .as_deref()
+                        .is_some_and(|w| w.starts_with(crate::qa_log::JUDGED))
+                });
+                let corrected = g.1.iter().any(|(_, _, ok)| !ok);
+                if judge_said.is_some_and(|r| (r > 0.0 && corrected) || (r < 0.0 && !corrected)) {
+                    overrides += 1;
+                }
                 return task_runs(&l, &String::from_utf8_lossy(b), &g.1);
             }
             let (trace, advice, whole) = match (l.kind.as_deref(), l.episodes.last()) {
@@ -933,10 +1042,23 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
                     .map(|s| s.served.join("; "))
                     .filter(|s| !s.is_empty())
             });
-            let reward = l.reward.unwrap_or(match l.rating.as_deref() {
-                Some("helpful") => 1.0,
-                _ => -1.0,
-            });
+            // The surest reward the entry has: a run's recorder reporting what happened, then the person's rating,
+            // then the judge's reading (or what an agent said of its own session as it ended).
+            let judged = l
+                .reward_reason
+                .as_deref()
+                .is_some_and(|w| w.starts_with(crate::qa_log::JUDGED));
+            let (reward, source, reason) = match (l.kind.as_deref(), l.reward, l.rating.as_deref())
+            {
+                (Some("run"), Some(r), _) if !judged => (r, Source::Outcome, l.reward_reason),
+                (_, _, Some(rating)) => (
+                    if rating == "helpful" { 1.0 } else { -1.0 },
+                    Source::Person,
+                    Some(format!("the person rated it {}", rating.replace('_', " "))),
+                ),
+                (_, Some(r), _) => (r, Source::Judge, l.reward_reason),
+                (_, None, None) => (-1.0, Source::Judge, l.reward_reason),
+            };
             vec![Run {
                 id: l.answer_id,
                 asker: crate::auth::acl::norm_id(l.asker.trim()),
@@ -944,7 +1066,8 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
                 outcome: l.answer,
                 right: reward > 0.0,
                 reward,
-                reason: l.reward_reason,
+                source,
+                reason,
                 trace,
                 next: None,
                 whole,
@@ -952,7 +1075,8 @@ async fn runs(store: &Store, scope: &Scope, only: Option<&str>) -> Result<Vec<Ru
                 at: l.asked_at,
             }]
         })
-        .collect())
+        .collect();
+    Ok((runs, overrides))
 }
 
 /// Whether a learn sorts `l` ([`runs`]): rewarded, rated or graded request by request, and not a session with no
@@ -1015,6 +1139,8 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
                 outcome: Some(a.reply.clone()).filter(|r| !r.is_empty()),
                 right: accepted,
                 reward: if accepted { 1.0 } else { -1.0 },
+                // Read by the decisions model, but what it reads is the person's own move.
+                source: Source::Person,
                 // A fixed reason: the next message is the person's text, kept in the trace.
                 reason: Some(format!(
                     "{}the person's next message, which {}",
@@ -1059,6 +1185,7 @@ async fn withheld(store: &Store, scope: &Scope, map: Option<&Map>) -> BTreeSet<S
         return BTreeSet::new();
     };
     let mut out = m.held.clone();
+    out.extend(m.needs_backing.keys().cloned());
     if !m.withheld.is_empty() && curate::on(store, scope).await {
         out.extend(m.withheld.keys().cloned());
     }
@@ -1125,6 +1252,8 @@ pub(crate) struct Listed {
     pub withheld: Option<curate::Utility>,
     /// Whether an admin held its note back from everyone ([`hold`]).
     pub held: bool,
+    /// Why its note is served to no one until outcomes or people back it ([`backing`]), when it is.
+    pub needs_backing: Option<String>,
     /// The situation it was merged into as the same task, when it was ([`crate::advice_curate`]): listed for its
     /// note's history, which is served no more.
     pub merged_into: Option<String>,
@@ -1278,6 +1407,9 @@ pub async fn trail(
             if m.held.contains(k) {
                 v["held"] = json!(true);
             }
+            if let Some(why) = m.needs_backing.get(k) {
+                v["needs_backing"] = json!(why);
+            }
         }
     }
     // Whether each note helps or hurts, as serving and ratification read it ([`crate::sessions::evidence`]): each
@@ -1357,6 +1489,7 @@ pub(crate) async fn listed(
                     .then(|| map.withheld.get(&k).cloned())
                     .flatten(),
                 held: map.held.contains(&k),
+                needs_backing: map.needs_backing.get(&k).cloned(),
                 merged_into: None,
             });
         }
@@ -1377,6 +1510,7 @@ pub(crate) async fn listed(
             wrong: 0,
             withheld: None,
             held: false,
+            needs_backing: None,
             merged_into: Some(format!("{}{}", space.tag(), m.into)),
         });
     }
@@ -1818,8 +1952,11 @@ fn once_each<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
 /// The runs a note is written from: the newest wrong ones, and the newest right ones, at least [`NOTE_RIGHT`] of
 /// them when there are that many.
 fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
-    let wrong: Vec<&Run> = runs.iter().rev().filter(|r| !r.right).copied().collect();
-    let right: Vec<&Run> = runs.iter().rev().filter(|r| r.right).copied().collect();
+    // Newest first, those an outcome or a person backs ahead of those only a model read.
+    let mut wrong: Vec<&Run> = runs.iter().rev().filter(|r| !r.right).copied().collect();
+    let mut right: Vec<&Run> = runs.iter().rev().filter(|r| r.right).copied().collect();
+    wrong.sort_by_key(|r| judged(r));
+    right.sort_by_key(|r| judged(r));
     let take_wrong = wrong.len().min(NOTE_RUNS - right.len().min(NOTE_RIGHT));
     let take_right = right.len().min(NOTE_RUNS - take_wrong);
     let mut shown: Vec<&Run> = wrong.into_iter().take(take_wrong).collect();
@@ -1857,11 +1994,9 @@ fn run_tag(id: &str) -> String {
     short_hash(&[id])
 }
 
-/// Whether a run's reward was a model's opinion (the judge's), not its recorder's word.
+/// Whether a run's reward rests only on a model's reading (the judge's), with no outcome or person behind it.
 fn judged(r: &Run) -> bool {
-    r.reason
-        .as_deref()
-        .is_some_and(|w| w.starts_with(crate::qa_log::JUDGED))
+    r.source == Source::Judge
 }
 
 /// Accounts of the runs of `shown` whose trace is longer than an advisor sees ([`NOTE_TRACE`]), by run id: each
@@ -2007,12 +2142,25 @@ fn runs_text(
         .map(|(i, r)| {
             let new = seen.is_some_and(|s| !s.is_empty() && !s.contains(&run_tag(&r.id)));
             let person = people.iter().position(|p| *p == r.asker).unwrap_or(0) + 1;
+            // Only an outcome or the person says how a run went; a model's reading is shown as unverified, so no
+            // lesson (and no pitfall) is drawn from it ([`backed_only`]).
+            let went = match (r.source, r.right) {
+                (Source::Judge, true) => "a model read it as right, unverified: context only",
+                (Source::Judge, false) => {
+                    "a model read it as wrong, unverified: context only, no pitfall rests on it"
+                }
+                (_, true) => "went right",
+                (_, false) => "went wrong",
+            };
+            let by = match r.source {
+                Source::Outcome => ", reward from what happened",
+                Source::Person => ", reward from the person's response",
+                Source::Judge => "",
+            };
             let mut t = format!(
-                "### R{} (asked by P{person}, went {}, reward {}{}{})\nTask: {}\n",
+                "### R{} (asked by P{person}, {went}, reward {}{by}{})\nTask: {}\n",
                 i + 1,
-                if r.right { "right" } else { "wrong" },
                 r.reward,
-                if judged(r) { ", judged by a model" } else { "" },
                 if new { ", new" } else { "" },
                 cut(&r.task, NOTE_TASK)
             );
@@ -2161,17 +2309,25 @@ fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
 /// dropped.
 fn backed_only(note: &str, shown: &[&Run], min_people: usize, procedures: bool) -> (String, usize) {
     let had_procedures = procedures;
-    let (text, dropped) = map_items_in(note, &GATED, |_, item| {
+    let (text, dropped) = map_items_in(note, &GATED, |section, item| {
         let (text, cites) = cited(item);
         if min_people <= 1 {
             return Some(text);
         }
         let (runs, procedures) = cites?;
-        let people: BTreeSet<&str> = runs
+        // Only runs an outcome or a person backs: a model's reading of a run counts toward no lesson's people.
+        let backed: Vec<&Run> = runs
             .iter()
             .filter_map(|n| shown.get(n.checked_sub(1)?))
-            .map(|r| r.asker.as_str())
+            .copied()
+            .filter(|r| !judged(r))
             .collect();
+        // A pitfall is a failure that happened: it rests on at least one run that went wrong by its outcome or by
+        // the person, never on a model's reading alone, nor on the procedures.
+        if section == "Pitfalls" && !backed.iter().any(|r| !r.right) {
+            return None;
+        }
+        let people: BTreeSet<&str> = backed.iter().map(|r| r.asker.as_str()).collect();
         ((procedures && had_procedures) || people.len() >= min_people).then_some(text)
     });
     // A citation anywhere else is taken out too: run numbers mean nothing past this learn.
@@ -2247,10 +2403,16 @@ async fn edit(
     // An item added to or rewritten in Steps, Pitfalls, Verification or Triggers is kept only as a new note's would be
     // ([`backed_only`]): the edit that doesn't rest on enough people is dropped, and the item stays as it was.
     let kinded = |s: &str| GATED.iter().any(|k| curate::same_section(k, s));
-    let backed = |text: &str| {
+    // Checked as the section it lands in would be: a pitfall needs a backed failure.
+    let backed = |text: &str, section: &str| {
         let item = format!("- {text}");
+        let section = GATED
+            .iter()
+            .find(|k| curate::same_section(k, section))
+            .copied()
+            .unwrap_or("Steps");
         let (kept, _) = backed_only(
-            &format!("## Steps\n{item}"),
+            &format!("## {section}\n{item}"),
             &shown,
             min_people,
             had_procedures,
@@ -2262,22 +2424,22 @@ async fn edit(
         .into_iter()
         .filter_map(|e| {
             // Where the edit lands, as `curate::apply` places it (an add after an item goes in that item's section).
-            let gated = match &e {
+            let lands = match &e {
                 curate::Edit::Remove { .. } => return Some(e),
-                e => parsed.lands_in(e).is_some_and(kinded),
+                e => parsed.lands_in(e).filter(|s| kinded(s)),
             };
             let (curate::Edit::Add { text, .. } | curate::Edit::Modify { text, .. }) = &e else {
                 return Some(e);
             };
-            let text = match gated {
-                true => match backed(text) {
+            let text = match lands {
+                Some(section) => match backed(text, section) {
                     Some(t) => t,
                     None => {
                         unbacked += 1;
                         return None;
                     }
                 },
-                false => cited(text).0,
+                None => cited(text).0,
             };
             Some(match e {
                 curate::Edit::Add { section, after, .. } => curate::Edit::Add {
@@ -2572,7 +2734,7 @@ async fn learn_space(
     // A personal space is written for its owner, whatever audience the caller passed.
     let own: Vec<String> = space.audience().into_iter().collect();
     let acl = if own.is_empty() { acl } else { &own };
-    let runs = runs(store, scope, space.owner.as_deref()).await?;
+    let (runs, overridden) = runs_and_overrides(store, scope, space.owner.as_deref()).await?;
     let session = store.pin(scope, crate::MAIN).await?;
     let who = reader(acl);
     let mut map = read_map(&session, store, &who, space)
@@ -2603,6 +2765,8 @@ async fn learn_space(
     let catalog = skills(&session, store, &who).await?;
     let mut done = Learned {
         runs: runs.len(),
+        judge_only: runs.iter().filter(|r| judged(r)).count(),
+        overridden,
         curation: curating.then(curate::Curated::default),
         ..Default::default()
     };
@@ -2654,6 +2818,9 @@ async fn learn_space(
     // The situations that may hold a note now: enough wrong runs, or enough right ones (how it's done here, where
     // people's sessions rarely go wrong), from enough people.
     let mut eligible: BTreeSet<String> = BTreeSet::new();
+    // Team notes whose situation still holds enough runs and people, but too few backed by an outcome or a person:
+    // kept, and served to no one, until they are ([`backing`]).
+    let mut needs_backing: BTreeMap<String, String> = BTreeMap::new();
     for ((c, s), rs) in &groups {
         let wrong = rs.iter().filter(|r| !r.right).count();
         if wrong < min_wrong.max(1) && rs.len() - wrong < min_right() {
@@ -2666,6 +2833,21 @@ async fn learn_space(
             continue;
         }
         let k = key(c, s);
+        if space.owner.is_none()
+            && let Some(why) = backing(rs, min_people)
+        {
+            if map.notes.contains_key(&k) {
+                if !map.needs_backing.contains_key(&k) {
+                    eprintln!("advice {k}: held until outcomes or people back it: {why}");
+                }
+                needs_backing.insert(k, why);
+                done.needs_backing += 1;
+            } else {
+                done.too_few += 1;
+            }
+            continue;
+        }
+        done.eligible += 1;
         eligible.insert(k.clone());
         // A held note is served to no one: no model call is spent on it until an admin releases it.
         if map.held.contains(&k) {
@@ -2703,8 +2885,16 @@ async fn learn_space(
         // Something changed; for a note written before (or a rewrite that left none: [`Learned::unbacked`]),
         // whether it's enough to spend a rewrite on.
         let context = short_hash(&[NOTE_FORMAT, &procedures]);
+        // A team note is written again for runs an outcome or a person backs; a person's own, for any of theirs.
+        let (backed, backed_wrong) = match space.owner {
+            None => {
+                let b: Vec<&&Run> = rs.iter().filter(|r| !judged(r)).collect();
+                (b.len(), b.iter().filter(|r| !r.right).count())
+            }
+            Some(_) => (rs.len(), wrong),
+        };
         if let Some(was) = map.written.get(&k)
-            && !rewrite(was, rs.len(), wrong, &context)
+            && !rewrite(was, backed, backed_wrong, &context)
         {
             done.waiting += 1;
             continue;
@@ -2729,6 +2919,8 @@ async fn learn_space(
         let w = Written {
             runs: rs.len(),
             wrong,
+            backed,
+            backed_wrong,
             context,
             shown: note_runs(rs).iter().map(|r| run_tag(&r.id)).collect(),
             format: NOTE_FORMAT.to_string(),
@@ -2748,9 +2940,12 @@ async fn learn_space(
     }
     // A note kept only while its situation may hold one: a situation that lost its runs or its people
     // (forgotten, retracted), or has none left, is taken out of the map, so no note outlives what it was written from.
-    map.notes.retain(|k, _| eligible.contains(k));
-    map.written.retain(|k, _| eligible.contains(k));
-    map.withheld.retain(|k, _| eligible.contains(k));
+    // A note held for backing stays, served to no one ([`withheld`]), so it comes back once its runs are backed.
+    let keep = |k: &String| eligible.contains(k) || needs_backing.contains_key(k);
+    map.notes.retain(|k, _| keep(k));
+    map.written.retain(|k, _| keep(k));
+    map.withheld.retain(|k, _| keep(k));
+    map.needs_backing = needs_backing;
     // The futures are made here, not in a stream's closure: a closure over borrowed runs would keep the
     // server's spawned learning from being `Send`. Each counts its own call's tokens, apart from the others'.
     // Long runs are read whole by the router's model, a chat model, before a note is written from them ([`reflect`]).
@@ -2906,7 +3101,11 @@ async fn learn_space(
     let with_note: BTreeSet<String> = map
         .notes
         .keys()
-        .filter(|k| !map.withheld.contains_key(*k) && !map.held.contains(*k))
+        .filter(|k| {
+            !map.withheld.contains_key(*k)
+                && !map.held.contains(*k)
+                && !map.needs_backing.contains_key(*k)
+        })
         .cloned()
         .collect();
     docs.push(
