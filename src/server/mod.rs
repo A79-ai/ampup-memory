@@ -10348,17 +10348,22 @@ async fn advice(
         Some(Default::default())
     };
     crate::phases::mark("notes");
+    let dir = crate::people::directory::Directory::load(store).await.ok();
     let procedures = match procedures {
         Some(p) => p,
-        None => crate::people::directory::Directory::load(store)
-            .await
-            .is_ok_and(|d| d.advises_procedures(session.scope())),
+        None => dir
+            .as_ref()
+            .is_some_and(|d| d.advises_procedures(session.scope())),
     };
+    let skills = dir.as_ref().map_or_else(Default::default, |d| {
+        crate::advice::Skills::parse(&d.advice_skills(session.scope()))
+    });
     crate::phases::mark("directory");
     let serving = crate::advice::Serving {
         format,
         max_chars,
         procedures,
+        skills,
     };
     // The caller's own learned advice first, with no evidence bar: it was learned from their own sessions and
     // is readable by them alone. Only when `notes` is on, and only where they have a map of their own.

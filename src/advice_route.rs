@@ -167,6 +167,20 @@ pub async fn ranked(question: &str, texts: &[String]) -> (Vec<usize>, &'static s
 
 /// Lines a decisions model is asked about: the best ranked.
 pub const DECIDE_LINES: usize = 20;
+
+/// Kinds of task learned from runs a decisions model is asked about at once (`MEMSTORE_ADVICE_DECIDE_KINDS`, default
+/// 150), weighed on their own before any compiled skill (`crate::advice`'s `advice_skills`): every one, where a scope
+/// has no more, else the best ranked. A scope learns a few hundred kinds of task at most (ampup: 131), and asking about
+/// all 131 took 0.36 s at the median against 0.31 s for 20 (ten calls each, 11-06), at about $0.0004 a call. Ranked
+/// first, the right kind of task can miss the cut: on ampup, with 621 compiled skills on the same list, the 20 lines
+/// weighed held 4 kinds of task on average, and none at all in about half the lookups.
+pub fn kinds_cap() -> usize {
+    std::env::var("MEMSTORE_ADVICE_DECIDE_KINDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(150)
+}
 /// Longest a routing call waits for the decisions model (`MEMSTORE_ADVICE_DECIDE_WAIT_SECS`, default 5): an agent
 /// waits on it, so a slow model gives way to the chat router rather than stall the turn.
 fn decide_wait() -> Duration {
@@ -197,19 +211,20 @@ pub const ROUTE_ASK: &str = "The state is what a user asked an AI agent to do. H
                              kind of task, so that advice for this kind of task applies: ";
 
 /// Which of the lines (by their `texts`) `question` is, as a decisions model judges it ([`crate::decide`]): of the
-/// best [`DECIDE_LINES`] ranked, the one it finds likeliest, if at least [`decide_min`]. One request, a few
-/// hundred milliseconds, where a chat model reads every line and writes a key. The question is the request's
-/// state (data); the instructions are the lines.
+/// best `shown` ranked ([`DECIDE_LINES`], or [`kinds_cap`] for kinds of task), the one it finds likeliest, if at
+/// least [`decide_min`]. One request, a few hundred milliseconds, where a chat model reads every line and writes a
+/// key. The question is the request's state (data); the instructions are the lines.
 pub async fn decide(
     d: &crate::decide::Decider,
     question: &str,
     texts: &[String],
+    shown: usize,
 ) -> anyhow::Result<Option<usize>> {
-    let top: Vec<usize> = if texts.len() <= DECIDE_LINES {
+    let top: Vec<usize> = if texts.len() <= shown {
         (0..texts.len()).collect()
     } else {
         let (mut order, _) = ranked(question, texts).await;
-        order.truncate(DECIDE_LINES);
+        order.truncate(shown);
         order
     };
     let questions = top

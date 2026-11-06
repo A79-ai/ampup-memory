@@ -53,7 +53,9 @@
 //! [`get`] serves them (MCP `get_advice`, `POST /advice`). The routing model reads one line per kind of task the
 //! caller may be advised on: each situation with a note or linked procedures, and each AIP skill no such situation
 //! links (so a scope with skills and no runs yet is served its procedures); above `MEMSTORE_ADVICE_ROUTE_SHORTLIST`
-//! lines (60), only those that rank best for the question by keyword and embedding ([`crate::advice_route`]). It
+//! lines (60), only those that rank best for the question by keyword and embedding ([`crate::advice_route`]). The
+//! decisions model weighs the situations first, all of them, and the compiled skills only where none fits, unless
+//! the scope's `advice_skills` says otherwise ([`Skills`]). It
 //! names one, or none (a key, or a name in words: [`crate::advice_route::named_line`]), and the answer is one text
 //! ([`Format`]: notes, or a checklist to work through):
 //! - a situation with a note: **the note alone**. Its linked procedures come with it only where the scope's
@@ -854,6 +856,42 @@ pub struct Serving {
     pub max_chars: Option<usize>,
     /// A note with its linked procedures, as advice was served before (`advice_procedures`); else the note alone.
     pub procedures: bool,
+    /// How the compiled skills are weighed (`advice_skills`).
+    pub skills: Skills,
+}
+
+/// How routing weighs the skills compiled from a scope's documents against the kinds of task learned from its runs
+/// (the scope's `advice_skills` setting).
+///
+/// On one list, the compiled skills crowd the kinds of task out. A compile writes a skill per change its sources
+/// describe, so ampup's library held 621 skills (317 resting on one source, 372 on one PR) against 131 kinds of task,
+/// and the 20 best-ranked lines the decisions model weighed held 4 kinds of task on average, none in about half the
+/// lookups. Of the people's lookups routed to a skill (11-03 to 11-05), 32 were served and 163 judged off-task.
+/// Replaying those 1,579 lookups with the kinds of task weighed alone, every one of them, served 225 notes where 118
+/// notes and 32 skills had been. A skill's sources don't say whether it is reused: the skills served came as often
+/// from one PR as from several.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Skills {
+    /// The kinds of task first, every one (up to [`crate::advice_route::kinds_cap`]); the compiled skills only where
+    /// none of them is likely enough.
+    #[default]
+    Fallback,
+    /// Both on one list, the best [`crate::advice_route::DECIDE_LINES`] ranked weighed, as advice routed before.
+    Together,
+    /// Never a compiled skill on a line of its own (a kind of task with no note still serves the procedures linked
+    /// to it).
+    Off,
+}
+
+impl Skills {
+    /// The way an `advice_skills` setting names (`fallback`, `together`, `off`); [`Skills::Fallback`] for any other.
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "together" => Self::Together,
+            "off" => Self::Off,
+            _ => Self::Fallback,
+        }
+    }
 }
 
 /// How an answer is written: the note and procedures as they are, or as a checklist the agent works through.
@@ -3692,6 +3730,7 @@ async fn route(
         format,
         max_chars,
         procedures: with_procedures,
+        skills: weigh_skills,
     } = serving;
     // Whether this is the person's own advice: what each step of the lookup came to is noted under it
     // (`crate::advice_lookups`).
@@ -3719,6 +3758,9 @@ async fn route(
     }
     if !also.is_empty() {
         crate::phases::mark("other scopes");
+    }
+    if weigh_skills == Skills::Off {
+        candidates.retain(|(_, c)| !matches!(c, Candidate::Skill(_)));
     }
     if candidates.is_empty() {
         // A person with no advice of their own yet has nothing to note: the team's lines answer.
@@ -3769,20 +3811,61 @@ async fn route(
         eprintln!("advice: no decisions model ({e:#}), the chat router routes");
         None
     });
+    // The lines weighed in turn ([`Skills`]): the kinds of task learned from runs, then the compiled skills only
+    // where none of those is likely enough; or both on one list. Each stage is its lines (by index) and how many of
+    // them the decisions model is shown at most.
+    let stages: Vec<(Vec<usize>, usize)> = match weigh_skills {
+        Skills::Together => vec![(
+            (0..lines.len()).collect(),
+            crate::advice_route::DECIDE_LINES,
+        )],
+        Skills::Fallback | Skills::Off => {
+            let (skills, kinds): (Vec<usize>, Vec<usize>) =
+                (0..lines.len()).partition(|&i| matches!(candidates[i].1, Candidate::Skill(_)));
+            [
+                (kinds, crate::advice_route::kinds_cap()),
+                (skills, crate::advice_route::DECIDE_LINES),
+            ]
+            .into_iter()
+            .filter(|(l, _)| !l.is_empty())
+            .collect()
+        }
+    };
+    // The line picked, with the lines of its stage and how many of them were shown.
     let decided = match &decider {
         Some(d) => {
-            let texts: Vec<String> = lines.iter().map(|(_, t, _)| t.clone()).collect();
-            let keys: Vec<&str> = lines.iter().map(|(k, _, _)| k.as_str()).collect();
-            match Box::pin(decide_logged(d, session.scope(), question, &texts, &keys)).await {
-                Ok(pick) => Some(pick),
-                Err(e) => {
-                    eprintln!("advice: the decisions model failed, the chat router routes: {e:#}");
-                    crate::advice_lookups::trouble(&format!(
-                        "the decisions model failed, so the chat router routed: {e:#}"
-                    ));
-                    None
+            let mut picked = Some(None);
+            for (stage, shown) in &stages {
+                let texts: Vec<String> = stage.iter().map(|&i| lines[i].1.clone()).collect();
+                let keys: Vec<&str> = stage.iter().map(|&i| lines[i].0.as_str()).collect();
+                match Box::pin(decide_logged(
+                    d,
+                    session.scope(),
+                    question,
+                    &texts,
+                    &keys,
+                    *shown,
+                ))
+                .await
+                {
+                    Ok(Some(j)) => {
+                        picked = Some(Some((stage[j], stage.len(), *shown)));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "advice: the decisions model failed, the chat router routes: {e:#}"
+                        );
+                        crate::advice_lookups::trouble(&format!(
+                            "the decisions model failed, so the chat router routed: {e:#}"
+                        ));
+                        picked = None;
+                        break;
+                    }
                 }
             }
+            picked
         }
         None => None,
     };
@@ -3792,14 +3875,12 @@ async fn route(
     // (`crate::advice_route::fits_chat`).
     let check_fit = decider.as_ref();
     let (i, shortlist) = match decided {
-        Some(Some(i)) => {
+        Some(Some((i, of, shown))) => {
             crate::phases::mark("routed");
-            let shown = lines.len().min(crate::advice_route::DECIDE_LINES);
-            let by = "decisions";
             let s = crate::advice_route::Shortlist {
-                lines: lines.len(),
-                shown,
-                by,
+                lines: of,
+                shown: of.min(shown),
+                by: "decisions",
             };
             (i, Some(s))
         }
@@ -3997,6 +4078,7 @@ async fn decide_logged(
     question: &str,
     texts: &[String],
     keys: &[&str],
+    shown: usize,
 ) -> Result<Option<usize>> {
     let log = train_log::Ctx::routing(
         "advice_decide",
@@ -4006,7 +4088,7 @@ async fn decide_logged(
         keys.iter().map(|k| k.to_string()).collect(),
     );
     let picked = log
-        .run(crate::advice_route::decide(d, question, texts))
+        .run(crate::advice_route::decide(d, question, texts, shown))
         .await?;
     log.verdict(json!({"picked": picked.map(|i| keys[i])}))
         .await;

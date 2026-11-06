@@ -274,6 +274,10 @@ pub enum OrgCmd {
         /// MEMSTORE_ADVICE_LEARN_PEOPLE, else 3; never below 2)
         #[arg(long)]
         advice_learn_people: Option<usize>,
+        /// How advice routes over the skills compiled from documents: fallback (default: only where no kind of
+        /// task learned from runs fits), together (both on one list) or off ("" unsets it)
+        #[arg(long)]
+        advice_skills: Option<String>,
         /// Lead advice asked about an error to similar past errors and the PRs that fixed them, from the sentry: and
         /// github: episodes the caller reads (default false)
         #[arg(long)]
@@ -1109,6 +1113,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice_procedures,
             advice_evidence,
             advice_learn_people,
+            advice_skills,
             error_leads,
             extract,
             extract_model,
@@ -1138,6 +1143,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 advice_procedures: *advice_procedures,
                 advice_evidence: *advice_evidence,
                 advice_learn_people: *advice_learn_people,
+                advice_skills: advice_skills.clone(),
                 error_leads: *error_leads,
                 extract: *extract,
                 extract_model: extract_model.clone(),

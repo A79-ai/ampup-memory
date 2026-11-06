@@ -345,6 +345,7 @@ async fn advice_calls_are_logged_and_a_notes_outcome_is_joined() {
         format: Format::Notes,
         max_chars: None,
         procedures: false,
+        skills: Default::default(),
     };
     let got = memstore::advice::get(
         &session,

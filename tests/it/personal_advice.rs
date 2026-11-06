@@ -134,6 +134,7 @@ async fn a_persons_own_advice_is_theirs_alone_and_goes_when_they_do() {
         format: Format::Notes,
         max_chars: None,
         procedures: false,
+        skills: Default::default(),
     };
     let session = store.pin(&scope, memstore::MAIN).await.unwrap();
     let ask = |who: &Principal, space: Space| {
@@ -335,6 +336,7 @@ async fn a_team_note_needs_runs_from_enough_people() {
         format: Format::Notes,
         max_chars: None,
         procedures: false,
+        skills: Default::default(),
     };
     let dave = Principal::new("dave", &[]);
     let asks = |dave: &Principal| {

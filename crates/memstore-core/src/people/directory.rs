@@ -81,6 +81,8 @@ const MAX_READS: usize = 8;
 const MAX_COMPILE_BATCH: usize = 100;
 /// What a scope's compile sources may be said to be (`Settings::compile_kind`); `""` unsets it.
 pub const COMPILE_KINDS: &[&str] = &["", "errors"];
+/// How advice routes over a scope's compiled skills (`Settings::advice_skills`); `""` unsets it.
+pub const ADVICE_SKILLS: &[&str] = &["", "fallback", "together", "off"];
 
 /// The newest directory change format this engine understands, and the one it writes. Bump it when a
 /// change's meaning changes in a way an older engine would get wrong (a new field it would ignore, a
@@ -763,6 +765,14 @@ pub struct Settings {
     /// learned from that person alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_learn_people: Option<usize>,
+    /// How advice routes over the skills compiled from the scope's documents (`crate::advice`): `fallback` (the
+    /// default) weighs the kinds of task learned from runs first, every one of them, and the compiled skills only
+    /// when none fits; `together` weighs both on one list, as advice did before; `off` never serves a compiled
+    /// skill. On ampup (11-03 to 11-05, 1,579 people's lookups replayed) one list of 131 kinds of task and 621
+    /// skills left 4 kinds of task in the 20 lines weighed, on average: weighed alone, 225 notes were served
+    /// where 118 notes and 32 skills had been.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_skills: Option<String>,
     /// Whether advice asked about an error (a Sentry short ID or issue link, an exception and its message, or stack
     /// frames) also leads to up to 3 similar past errors and the PRs that fixed them (`crate::error_leads`), from
     /// the `sentry:` and `github:` episodes the caller may read here and in the scopes this one reads: matched by
@@ -876,6 +886,7 @@ impl Settings {
             && self.advice_procedures.is_none()
             && self.advice_evidence.is_none()
             && self.advice_learn_people.is_none()
+            && self.advice_skills.is_none()
             && self.error_leads.is_none()
             && self.extract.is_none()
             && self.train_log.is_none()
@@ -933,6 +944,9 @@ impl Settings {
         }
         if other.advice_learn_people.is_some() {
             self.advice_learn_people = other.advice_learn_people;
+        }
+        if other.advice_skills.is_some() {
+            self.advice_skills = other.advice_skills.clone();
         }
         if other.error_leads.is_some() {
             self.error_leads = other.error_leads;
@@ -1922,6 +1936,13 @@ impl Directory {
             .or(org.settings.advice_evidence)
     }
 
+    /// How advice in `scope` routes over its compiled skills (`Settings::advice_skills`): its team's setting, else
+    /// its org's; `fallback` where neither sets one (`""` is unset), and in a scope the directory doesn't hold.
+    pub fn advice_skills(&self, scope: &crate::Scope) -> String {
+        self.team_or_org(scope, |s| s.advice_skills.clone().filter(|k| !k.is_empty()))
+            .unwrap_or_else(|| "fallback".into())
+    }
+
     /// The people a team note learned from runs, and each of its items, must come from in `scope`
     /// (`crate::advice`): its team's `advice_learn_people` setting, else its org's; none (the server's) where
     /// neither sets it, or in a scope the directory doesn't hold.
@@ -2449,6 +2470,7 @@ impl Change {
                     && settings.advice_procedures.is_none()
                     && settings.advice_evidence.is_none()
                     && settings.advice_learn_people.is_none()
+                    && settings.advice_skills.is_none()
                     && settings.extract.is_none()
                     && settings.classic_ranking.is_none()
                     && settings.freshness.is_none()
@@ -2983,7 +3005,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -3004,6 +3026,13 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             {
                 refuse!(
                     "compile_batch is at most {MAX_COMPILE_BATCH} sources a round (0 unsets it)"
+                );
+            }
+            if let Some(k) = &settings.advice_skills
+                && !ADVICE_SKILLS.contains(&k.as_str())
+            {
+                refuse!(
+                    "invalid advice_skills {k:?}: \"fallback\" (compiled skills only where no kind of task learned from runs fits), \"together\" (both on one list), \"off\" (never a compiled skill), or \"\" to unset it"
                 );
             }
             if let Some(k) = &settings.compile_kind
