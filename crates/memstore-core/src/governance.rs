@@ -958,37 +958,56 @@ impl Store {
         }
         let all_owners: BTreeSet<_> = state.owners.values().map(|o| o.user.clone()).collect();
         let owned: HashSet<&str> = state.owners.keys().map(String::as_str).collect();
-        let episode_rows = self.governance_rows(scope, EPISODES).await?;
+        // Every table the check reads, fresh, at once: each is a catalog round trip, and this runs inside the ledger's
+        // compare-and-set, where every second spent lets another writer's append make the commit try again.
+        let started = Instant::now();
+        let (
+            episode_rows,
+            closure_rows,
+            aggregate_rows,
+            quote_rows,
+            retraction_rows,
+            schema_rows,
+            fact_rows,
+        ) = futures::try_join!(
+            self.governance_rows(scope, EPISODES),
+            self.governance_rows(scope, CLOSURES),
+            self.governance_rows(scope, AGGREGATES),
+            self.governance_rows(scope, QUOTES),
+            self.governance_rows(scope, RETRACTIONS),
+            self.governance_rows(scope, SCHEMAS),
+            self.governance_rows(scope, FACTS),
+        )?;
+        let loaded = started.elapsed();
         // Who reads each episode as main stands, and once these commits land.
         let private_before =
             private_episodes(&acl_states(&episode_rows, |c| published.contains(c)));
         let private = private_episodes(&acl_states(&episode_rows, |c| {
             published.contains(c) || commits.contains(c)
         }));
-        let closure_rows = self.governance_rows(scope, CLOSURES).await?;
-        let aggregate_rows = self.governance_rows(scope, AGGREGATES).await?;
-        let mut side: HashMap<&str, Arc<Vec<RecordBatch>>> = HashMap::new();
-        for table in [QUOTES, RETRACTIONS, SCHEMAS] {
-            side.insert(table, self.governance_rows(scope, table).await?);
-        }
         // Each document version main holds: its key and the entities it is about; and each key's versions.
         let mut published_docs: HashMap<String, (String, Vec<String>)> = HashMap::new();
         let mut versions_of: HashMap<String, Vec<String>> = HashMap::new();
         for b in episode_rows.iter() {
-            let (commit, ids) = (strings(b, "commit_id"), strings(b, "episode_id"));
-            let (docs, about) = (
-                optional_strings(b, "document"),
-                optional_strings(b, "about"),
-            );
+            let (Some(commit), Some(ids), Some(docs)) = (
+                text_column(b, "commit_id"),
+                text_column(b, "episode_id"),
+                text_column(b, "document"),
+            ) else {
+                continue;
+            };
+            let about = text_column(b, "about");
             for i in 0..b.num_rows() {
-                if let (true, Some(key)) = (published.contains(&commit[i]), &docs[i]) {
-                    let about = about[i].as_deref().map(split_list).unwrap_or_default();
-                    published_docs.insert(ids[i].clone(), (key.clone(), about));
-                    versions_of
-                        .entry(key.clone())
-                        .or_default()
-                        .push(ids[i].clone());
+                if docs.is_null(i) || !published.contains(commit.value(i)) {
+                    continue;
                 }
+                let (id, key) = (ids.value(i).to_string(), docs.value(i).to_string());
+                let about = about
+                    .filter(|a| !a.is_null(i))
+                    .map(|a| split_list(a.value(i)))
+                    .unwrap_or_default();
+                versions_of.entry(key.clone()).or_default().push(id.clone());
+                published_docs.insert(id, (key, about));
             }
         }
         let document_ids: HashSet<String> = published_docs.keys().cloned().collect();
@@ -1004,19 +1023,21 @@ impl Store {
         let mut needed: HashSet<String> = HashSet::new();
         for (table, rows) in [
             (CLOSURES, &closure_rows),
-            (QUOTES, &side[QUOTES]),
-            (RETRACTIONS, &side[RETRACTIONS]),
+            (QUOTES, &quote_rows),
+            (RETRACTIONS, &retraction_rows),
         ] {
             for b in rows.iter() {
-                let commit = strings(b, "commit_id");
-                let (fid, ep) = (
-                    optional_strings(b, "fact_id"),
-                    optional_strings(b, "episode_id"),
-                );
-                for i in (0..b.num_rows()).filter(|i| commits.contains(&commit[*i])) {
-                    needed.extend(fid[i].clone());
+                let Some(commit) = text_column(b, "commit_id") else {
+                    continue;
+                };
+                let (fid, ep) = (text_column(b, "fact_id"), text_column(b, "episode_id"));
+                let at = |c: Option<&StringArray>, i: usize| {
+                    c.filter(|c| !c.is_null(i)).map(|c| c.value(i).to_string())
+                };
+                for i in (0..b.num_rows()).filter(|i| commits.contains(commit.value(*i))) {
+                    needed.extend(at(fid, i));
                     if table == RETRACTIONS && superseded(b, i) {
-                        retired.extend(ep[i].clone());
+                        retired.extend(at(ep, i));
                     }
                 }
             }
@@ -1028,14 +1049,22 @@ impl Store {
                 .map(str::to_string)
                 .collect()
         };
+        // The episodes these commits write: what they widen, and the document keys they write under.
+        let mut written: HashSet<String> = HashSet::new();
         for b in episode_rows.iter() {
-            let (commit, ids) = (strings(b, "commit_id"), strings(b, "episode_id"));
-            let docs = optional_strings(b, "document");
-            for i in (0..b.num_rows()).filter(|i| commits.contains(&commit[*i])) {
-                if private_before.contains(&ids[i]) && !private.contains(&ids[i]) {
-                    widened.insert(ids[i].clone());
+            let (Some(commit), Some(ids)) =
+                (text_column(b, "commit_id"), text_column(b, "episode_id"))
+            else {
+                continue;
+            };
+            let docs = text_column(b, "document");
+            for i in (0..b.num_rows()).filter(|i| commits.contains(commit.value(*i))) {
+                let id = ids.value(i);
+                written.insert(id.to_string());
+                if private_before.contains(id) && !private.contains(id) {
+                    widened.insert(id.to_string());
                 }
-                if let Some(key) = &docs[i] {
+                if let Some(key) = docs.filter(|d| !d.is_null(i)).map(|d| d.value(i)) {
                     needed.extend(key_parts(key));
                 }
             }
@@ -1046,40 +1075,52 @@ impl Store {
             }
         }
         for b in aggregate_rows.iter() {
-            let (commit, episodes) = (strings(b, "commit_id"), strings(b, "episodes"));
-            let cites = optional_strings(b, "cites");
+            let (Some(commit), Some(episodes)) =
+                (text_column(b, "commit_id"), text_column(b, "episodes"))
+            else {
+                continue;
+            };
+            let cites = text_column(b, "cites");
             for i in 0..b.num_rows() {
-                let reads_retired = published.contains(&commit[i])
-                    && episodes[i].split(',').any(|e| retired.contains(e));
-                if commits.contains(&commit[i]) || reads_retired {
+                let c = commit.value(i);
+                let reads_retired = !retired.is_empty()
+                    && published.contains(c)
+                    && episodes.value(i).split(',').any(|e| retired.contains(e));
+                if commits.contains(c) || reads_retired {
                     needed.extend(
-                        cites[i]
-                            .iter()
-                            .flat_map(|c| c.split(','))
+                        cites
+                            .filter(|x| !x.is_null(i))
+                            .map(|x| x.value(i))
+                            .into_iter()
+                            .flat_map(|x| x.split(','))
                             .filter(|id| !id.is_empty())
                             .map(str::to_string),
                     );
                 }
             }
         }
-        for b in closure_rows.iter() {
-            let (commit, fid, ep) = (
-                strings(b, "commit_id"),
-                strings(b, "fact_id"),
-                strings(b, "episode_id"),
-            );
-            for i in 0..b.num_rows() {
-                if published.contains(&commit[i])
-                    && (retired.contains(&ep[i]) || widened.contains(&ep[i]))
-                {
-                    needed.insert(fid[i].clone());
+        if !retired.is_empty() || !widened.is_empty() {
+            for b in closure_rows.iter() {
+                let (Some(commit), Some(fid), Some(ep)) = (
+                    text_column(b, "commit_id"),
+                    text_column(b, "fact_id"),
+                    text_column(b, "episode_id"),
+                ) else {
+                    continue;
+                };
+                for i in 0..b.num_rows() {
+                    let e = ep.value(i);
+                    if (retired.contains(e) || widened.contains(e))
+                        && published.contains(commit.value(i))
+                    {
+                        needed.insert(fid.value(i).to_string());
+                    }
                 }
             }
         }
         // The facts weighed, never the scope's whole history: those these commits write and those naming an owned
         // entity (only they carry ownership to their evidence, [`evidence_owners`]); then every version of a fact
         // weighed or named above, and those citing an episode retired or widened.
-        let fact_rows = self.governance_rows(scope, FACTS).await?;
         let first = |c: &str, names: [Option<&str>; 3]| {
             commits.contains(c) || names.iter().flatten().any(|n| owned.contains(n))
         };
@@ -1096,6 +1137,15 @@ impl Store {
                 && (needed.contains(id)
                     || (!reached.is_empty() && sources.split(',').any(|e| reached.contains(e))))
         })?);
+        if started.elapsed() > Duration::from_secs(1) {
+            let rows: usize = fact_rows.iter().map(|b| b.num_rows()).sum();
+            eprintln!(
+                "publication check in {scope}: tables read in {} ms, {rows} fact rows scanned and {} decoded by {} ms",
+                loaded.as_millis(),
+                decoded.len(),
+                started.elapsed().as_millis()
+            );
+        }
         let mut facts: HashMap<String, Vec<Fact>> = HashMap::new();
         for (_, f) in &decoded {
             facts.entry(f.fact_id.clone()).or_default().push(f.clone());
@@ -1212,19 +1262,23 @@ impl Store {
         let mut aggregated: HashMap<String, BTreeSet<String>> = HashMap::new();
         if !retired.is_empty() {
             for b in aggregate_rows.iter() {
-                let (commit, episodes) = (strings(b, "commit_id"), strings(b, "episodes"));
-                let (subject, cites) =
-                    (optional_strings(b, "subject"), optional_strings(b, "cites"));
+                let (Some(commit), Some(episodes)) =
+                    (text_column(b, "commit_id"), text_column(b, "episodes"))
+                else {
+                    continue;
+                };
+                let (subject, cites) = (text_column(b, "subject"), text_column(b, "cites"));
                 for i in 0..b.num_rows() {
-                    let read: Vec<&str> = episodes[i]
+                    let read: Vec<&str> = episodes
+                        .value(i)
                         .split(',')
                         .filter(|e| retired.contains(*e))
                         .collect();
-                    if read.is_empty() || !published.contains(&commit[i]) {
+                    if read.is_empty() || !published.contains(commit.value(i)) {
                         continue;
                     }
                     let owners =
-                        aggregate_owners(subject[i].as_deref(), cites[i].as_deref(), &episodes[i]);
+                        aggregate_owners(cell(subject, i), cell(cites, i), episodes.value(i));
                     for e in read {
                         aggregated
                             .entry(e.to_string())
@@ -1239,7 +1293,9 @@ impl Store {
                 EPISODES => episode_rows.clone(),
                 CLOSURES => closure_rows.clone(),
                 AGGREGATES => aggregate_rows.clone(),
-                _ => side[table].clone(),
+                QUOTES => quote_rows.clone(),
+                RETRACTIONS => retraction_rows.clone(),
+                _ => schema_rows.clone(),
             };
             // ACL-only changes to an existing episode remain immediate, including documents.
             // Compare every non-ACL metadata field; sharing a document key alone is insufficient.
@@ -1269,27 +1325,34 @@ impl Store {
                     text("document"),
                 )
             };
+            // Only the episodes these commits write again can be ACL-only changes of what main holds.
             let existing: HashSet<_> = if table == EPISODES {
-                rows.iter()
-                    .flat_map(|b| {
-                        strings(b, "commit_id")
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(_, id)| published.contains(id))
-                            .map(|(i, _)| signature(b, i))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect()
+                let mut out = HashSet::new();
+                for b in rows.iter() {
+                    let (Some(commit), Some(ids)) =
+                        (text_column(b, "commit_id"), text_column(b, "episode_id"))
+                    else {
+                        continue;
+                    };
+                    for i in 0..b.num_rows() {
+                        if written.contains(ids.value(i)) && published.contains(commit.value(i)) {
+                            out.insert(signature(b, i));
+                        }
+                    }
+                }
+                out
             } else {
                 HashSet::new()
             };
             for b in rows.iter() {
-                let ids = strings(b, "commit_id");
-                for (i, id) in ids
-                    .iter()
-                    .enumerate()
+                let Some(ids) = text_column(b, "commit_id") else {
+                    continue;
+                };
+                for (i, id) in (0..b.num_rows())
+                    .map(|i| (i, ids.value(i)))
                     .filter(|(_, id)| commits.contains(*id))
                 {
+                    let id = &id.to_string();
                     let value = |name: &str| -> Option<String> {
                         b.column_by_name(name)
                             .and_then(|c| c.as_any().downcast_ref::<StringArray>())
@@ -2572,6 +2635,33 @@ impl Store {
     }
 
     /// Called inside both ledger CAS loops, after rows are staged but before they become visible.
+    /// Whether commits `ids`, appended to main together on its current heads, change nothing an entity owner holds:
+    /// then none of them needs a proposal ([`Store::authorize_publication`]). One check for a whole group commit.
+    pub(crate) async fn publications_untouched(
+        &self,
+        scope: &Scope,
+        ids: &[String],
+        ledger: &Ledger,
+    ) -> Result<bool> {
+        let state = self.governance_state(scope, ledger).await?;
+        if state.owners.is_empty() {
+            return Ok(true);
+        }
+        let main = ledger.visible(MAIN);
+        let new: HashSet<String> = ids.iter().cloned().collect();
+        let checked = Instant::now();
+        let impact = self.governance_impact(scope, &new, &main, &state).await?;
+        if checked.elapsed() > Duration::from_secs(1) {
+            eprintln!(
+                "publication check of {} commits in {scope} took {} ms ({} owned changes)",
+                new.len(),
+                checked.elapsed().as_millis(),
+                impact.changes.len()
+            );
+        }
+        Ok(impact.owners.is_empty())
+    }
+
     pub(crate) async fn authorize_publication(
         &self,
         scope: &Scope,
@@ -2590,7 +2680,17 @@ impl Store {
             .cloned()
             .collect();
         new.insert(commit.into());
+        let checked = Instant::now();
         let impact = self.governance_impact(scope, &new, &main, &state).await?;
+        // It runs inside the ledger's compare-and-set: a slow check is a slow (and retried) commit.
+        if checked.elapsed() > Duration::from_secs(1) {
+            eprintln!(
+                "publication check of {} commits in {scope} took {} ms ({} owned changes)",
+                new.len(),
+                checked.elapsed().as_millis(),
+                impact.changes.len()
+            );
+        }
         if impact.owners.is_empty() {
             return Ok(());
         }
@@ -2822,4 +2922,15 @@ fn select_facts(
         out.extend(decode_facts(&kept, "source_episodes"));
     }
     Ok(out)
+}
+
+/// A text column of `b`, if it has one: read in place, a row at a time, never copied whole.
+fn text_column<'a>(b: &'a RecordBatch, name: &str) -> Option<&'a StringArray> {
+    b.column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+}
+
+/// Row `i` of text column `c`, if it has the column and the row a value.
+fn cell(c: Option<&StringArray>, i: usize) -> Option<&str> {
+    c.filter(|c| !c.is_null(i)).map(|c| c.value(i))
 }

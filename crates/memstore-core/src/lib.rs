@@ -3404,6 +3404,32 @@ impl Store {
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
             let mut ledgers: HashMap<&str, Ledger> = HashMap::new();
+            // One owner check per scope for all of the batch's commits to main: when none of them touches what an
+            // owner holds (the usual case), that one check clears them all, not one check each inside this
+            // compare-and-set. Otherwise each is checked on its own below, so only the commit an owner holds is
+            // refused and an approved proposal still publishes.
+            let mut cleared: HashSet<&str> = HashSet::new();
+            let mut to_main: BTreeMap<&str, (&Scope, Vec<String>)> = BTreeMap::new();
+            for (id, ns, branch, _, scope) in entries {
+                if *branch == MAIN {
+                    to_main
+                        .entry(ns.as_str())
+                        .or_insert_with(|| (scope, vec![]))
+                        .1
+                        .push(id.to_string());
+                }
+            }
+            for (ns, (scope, ids)) in &to_main {
+                if ids.len() < 2 {
+                    continue;
+                }
+                let ledger = ledgers
+                    .entry(ns)
+                    .or_insert_with(|| Ledger::from_batches(&snap.rows, ns));
+                if self.publications_untouched(scope, ids, ledger).await? {
+                    cleared.insert(ns);
+                }
+            }
             let mut chains: HashMap<(&str, &str), (String, i64)> = HashMap::new();
             let (mut ids, mut branches, mut actors, mut scopes, mut times, mut parents) =
                 (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -3424,7 +3450,7 @@ impl Store {
                     }
                 };
                 let recorded = latest.map_or(self.now(), |t| self.now().max(t + 1));
-                if *branch == MAIN {
+                if *branch == MAIN && !cleared.contains(ns.as_str()) {
                     self.authorize_publication(scope, id, &ps, ledger).await?;
                 }
                 // Later rows in this atomic batch are checked against its earlier rows too.
