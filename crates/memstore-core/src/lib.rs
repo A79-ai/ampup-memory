@@ -6699,6 +6699,30 @@ impl Store {
         ))
     }
 
+    /// The namespaces with a commit on main by an actor whose name starts with `prefix`, recorded after `since` (µs),
+    /// and the newest such commit's time (`since` if none): how a writer finds the scopes a request was queued in for it
+    /// (`advice-requests/`) from the ledger every server reads, without reading each scope.
+    pub async fn committed_by(&self, prefix: &str, since: i64) -> Result<(BTreeSet<String>, i64)> {
+        let snap = self.rows(SYSTEM_NS, LEDGER).await?;
+        let (mut found, mut newest) = (BTreeSet::new(), since);
+        for b in snap.rows.iter() {
+            let (actor, branch, sc) = (
+                strings(b, "actor"),
+                strings(b, "branch"),
+                strings(b, "scope"),
+            );
+            let recorded = timestamps(b, "recorded_at");
+            for i in 0..b.num_rows() {
+                let at = recorded[i].unwrap_or_default();
+                if at > since && branch[i] == MAIN && actor[i].starts_with(prefix) {
+                    found.insert(sc[i].clone());
+                    newest = newest.max(at);
+                }
+            }
+        }
+        Ok((found, newest))
+    }
+
     /// The ledger rows for one scope's namespace.
     async fn ledger(&self, scope: &Scope) -> Result<Ledger> {
         let snap = self.rows(SYSTEM_NS, LEDGER).await?;

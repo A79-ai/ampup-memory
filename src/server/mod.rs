@@ -1188,6 +1188,58 @@ pub async fn serve_with(
             }
         });
     }
+    // Advice's admin ops queued by servers that don't do the background writing (`crate::advice_requests`): applied
+    // here while this server holds the writer lease, in the scopes the ledger says a request was queued in.
+    {
+        let st = state.clone();
+        let lst = state.clone();
+        lst.background(async move {
+            let every = crate::advice_requests::every();
+            let mut walk = ScopeWalk::default();
+            let mut scopes: Vec<Scope> = vec![];
+            // From the ledger's start: a request queued while no server held the lease is applied by the next one.
+            let mut since = 0;
+            loop {
+                tokio::time::sleep(every).await;
+                if !st.writer.holds() {
+                    continue;
+                }
+                let store = st.writing_store();
+                let (asked, newest) =
+                    match crate::advice_requests::queued_since(&store, since).await {
+                        Ok(q) => q,
+                        Err(e) => {
+                            eprintln!("advice requests: the ledger couldn't be read: {e:#}");
+                            continue;
+                        }
+                    };
+                if asked.is_empty() {
+                    continue;
+                }
+                if asked
+                    .iter()
+                    .any(|ns| !scopes.iter().any(|s| s.namespace() == *ns))
+                {
+                    scopes = walk.next(&st, &store).await;
+                }
+                let mut all = true;
+                for scope in scopes.iter().filter(|s| asked.contains(&s.namespace())) {
+                    if !cell::mine(scope) {
+                        continue;
+                    }
+                    // A learn already running here (the timer's, or the admin op's on this server) goes first.
+                    let Some(_claim) = crate::advice_loop::claim(scope) else {
+                        all = false;
+                        continue;
+                    };
+                    all &= apply_advice_requests(&st, &store, scope).await;
+                }
+                if all {
+                    since = newest;
+                }
+            }
+        });
+    }
     // Owner reviews a decisions model decides (`crate::auto_review`), in every org unless its admins turned it off
     // (`auto_review`). Without a decisions model nothing is decided: proposals wait for their owners.
     match crate::decide::Decider::from_env() {
@@ -7424,12 +7476,37 @@ async fn directory_change(
             ))
             .into());
         }
+        // Not the server doing the background writing (a serving pod, whose cell's worker writes): checked here, so a
+        // key with no note is refused now, and queued for the writer (`crate::advice_requests`).
         if !state.writer.holds() {
-            return Err(Refused(
-                "this server isn't the one doing the background writing on this catalog (another holds the writer lease, or it is starting or stopping): try again"
-                    .into(),
-            )
-            .into());
+            crate::advice::check_hold(&store, &scope, &acl, &keys)
+                .await
+                .map_err(|e| match e.downcast_ref::<crate::extract::Refused>() {
+                    Some(r) => Refused(r.to_string()).into(),
+                    None => e,
+                })?;
+            let r = crate::advice_requests::Request {
+                op: "hold".into(),
+                by: who.user().to_string(),
+                at: crate::now_micros(),
+                acl: acl.clone(),
+                keys: keys.clone(),
+                hold,
+                min_wrong: 0,
+                resort: false,
+                rewrite: Default::default(),
+                force: false,
+            };
+            let id = crate::advice_requests::queue(&store, &scope, &r).await?;
+            eprintln!(
+                "hold_advice: {} queued {} {keys:?} in {scope} for the writer ({id})",
+                who.user(),
+                if hold { "holding" } else { "releasing" }
+            );
+            return Ok(
+                json!({"org": org, "scope": scope.to_string(), "queued": id, "keys": keys,
+                             "hold": hold, "applies": QUEUED_FOR_WRITER}),
+            );
         }
         let Some(_claim) = crate::advice_loop::claim(&scope) else {
             return Err(Refused(format!(
@@ -7499,12 +7576,30 @@ async fn directory_change(
             ))
             .into());
         }
+        // Not the server doing the background writing (a serving pod, whose cell's worker writes): queued for the
+        // writer (`crate::advice_requests`).
         if !state.writer.holds() {
-            return Err(Refused(
-                "this server isn't the one doing the background writing on this catalog (another holds the writer lease, or it is starting or stopping): try again"
-                    .into(),
-            )
-            .into());
+            let r = crate::advice_requests::Request {
+                op: "learn".into(),
+                by: who.user().to_string(),
+                at: crate::now_micros(),
+                acl,
+                keys: Default::default(),
+                hold: false,
+                min_wrong,
+                resort,
+                rewrite,
+                force,
+            };
+            let id = crate::advice_requests::queue(&store, &scope, &r).await?;
+            eprintln!(
+                "learn_advice: {} queued a learn in {scope} for the writer ({id})",
+                who.user()
+            );
+            return Ok(
+                json!({"org": org, "team": req["team"], "learning": "queued", "queued": id,
+                             "applies": QUEUED_FOR_WRITER}),
+            );
         }
         // One learn at a time in a scope: the server's own timer (`crate::advice_loop`) may be learning there.
         let Some(claim) = crate::advice_loop::claim(&scope) else {
@@ -10860,6 +10955,81 @@ async fn open_session(
     let served = crate::sessions::opened(store, session.scope(), l.clone(), found).await?;
     crate::phases::mark("advice recorded");
     Ok((l, std::sync::Arc::new(served)))
+}
+
+/// What an admin is told of an advice op queued for the writer ([`crate::advice_requests`]).
+const QUEUED_FOR_WRITER: &str = "queued for the server doing the background writing, which applies it within a minute \
+(see the server's log, or the advice trail)";
+
+/// Applies the advice requests queued in `scope` for this server, the writer ([`crate::advice_requests`]), under the
+/// scope's learn claim its caller holds; whether every one was dealt with (applied, or failed and said so). Ones it
+/// stopped writing during are left for the next holder of the lease.
+async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool {
+    let pending = match crate::advice_requests::pending(store, scope).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("advice requests in {scope}: not read: {e:#}");
+            return false;
+        }
+    };
+    let (mut done, mut complete) = (vec![], true);
+    for (id, r) in pending {
+        if !st.writer.holds() {
+            complete = false;
+            break;
+        }
+        let outcome = match r.op.as_str() {
+            "hold" => crate::advice::hold(store, scope, &r.acl, &r.keys, r.hold)
+                .await
+                .map(|held| {
+                    format!(
+                        "{} {:?}; held now {held:?}",
+                        if r.hold { "held" } else { "released" },
+                        r.keys
+                    )
+                }),
+            "learn" => match crate::extract::Extractor::advice_from_env() {
+                Ok(Some(cx)) => {
+                    let pass = crate::advice::Pass {
+                        resort: r.resort,
+                        rewrite: r.rewrite.clone(),
+                        force: r.force,
+                    };
+                    crate::advice::learn_with(store, scope, &cx, &r.acl, r.min_wrong, &pass)
+                        .await
+                        .map(|l| format!("learned: {}", json!(l)))
+                }
+                Ok(None) => Err(anyhow::anyhow!(
+                    "this server has no model to learn advice with"
+                )),
+                Err(e) => Err(e),
+            },
+            other => Err(anyhow::anyhow!("no advice op {other:?}")),
+        };
+        // The lease lost meanwhile: what it did wasn't committed; the next holder applies it.
+        if !st.writer.holds() {
+            complete = false;
+            break;
+        }
+        match outcome {
+            Ok(said) => eprintln!(
+                "advice request {id} of {} in {scope} ({}): {said}",
+                r.by, r.op
+            ),
+            Err(e) => eprintln!(
+                "advice request {id} of {} in {scope} ({}) failed: {e:#}",
+                r.by, r.op
+            ),
+        }
+        done.push(id);
+    }
+    match crate::advice_requests::applied(store, scope, &done).await {
+        Ok(()) => complete,
+        Err(e) => {
+            eprintln!("advice requests in {scope}: not marked applied: {e:#}");
+            false
+        }
+    }
 }
 
 /// Whether advice is routed for session `l`: not for one a program runs (its harness named `:sdk`,

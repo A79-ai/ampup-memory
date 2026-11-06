@@ -1519,13 +1519,7 @@ pub async fn hold(
     hold: bool,
 ) -> Result<BTreeSet<String>> {
     let space = Space::team();
-    let session = store.pin(scope, crate::MAIN).await?;
-    let Some(mut map) = read_map(&session, store, &reader(acl), &space).await? else {
-        return Err(Refused(format!("{scope} has no advice to hold")).into());
-    };
-    if let Some(k) = keys.iter().find(|k| !map.notes.contains_key(*k)) {
-        return Err(Refused(format!("{scope} has no note {k}")).into());
-    }
+    let mut map = map_to_hold(store, scope, acl, keys).await?;
     for k in keys {
         match hold {
             true => map.held.insert(k.clone()),
@@ -1550,6 +1544,35 @@ pub async fn hold(
     ];
     store.commit(scope, "advice:hold", &docs, &[]).await?;
     Ok(map.held)
+}
+
+/// Refused unless `scope`'s team notes, as the audience `acl` reads them, hold a note for each of `keys`: what
+/// [`hold`] checks, checked by a server that hands the hold to the writer ([`crate::advice_requests`]) before it
+/// does, so a key with no note is refused to the admin who asked.
+pub async fn check_hold(
+    store: &Store,
+    scope: &Scope,
+    acl: &[String],
+    keys: &BTreeSet<String>,
+) -> Result<()> {
+    map_to_hold(store, scope, acl, keys).await.map(|_| ())
+}
+
+/// The map [`hold`] changes, refused as [`check_hold`] says.
+async fn map_to_hold(
+    store: &Store,
+    scope: &Scope,
+    acl: &[String],
+    keys: &BTreeSet<String>,
+) -> Result<Map> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let Some(map) = read_map(&session, store, &reader(acl), &Space::team()).await? else {
+        return Err(Refused(format!("{scope} has no advice to hold")).into());
+    };
+    if let Some(k) = keys.iter().find(|k| !map.notes.contains_key(*k)) {
+        return Err(Refused(format!("{scope} has no note {k}")).into());
+    }
+    Ok(map)
 }
 
 /// One situation of a space's map, as a listing shows it.
