@@ -306,6 +306,10 @@ pub enum OrgCmd {
         /// edits, merge situations that are the same task (default false, or the server's MEMSTORE_ADVICE_CURATION)
         #[arg(long)]
         advice_curation: Option<bool>,
+        /// Route advice for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run) (default
+        /// false: advice is learned from people's sessions only, so a program's kind of task never has a note)
+        #[arg(long)]
+        advice_automated: Option<bool>,
         /// Fold each person's own notes into one deduplicated, capped profile that start_session hands them with
         /// their newest few notes, instead of their newest 20 alone (default: the server's MEMSTORE_PROFILE, off)
         #[arg(long)]
@@ -1114,6 +1118,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             classic_ranking,
             freshness,
             advice_curation,
+            advice_automated,
             profile,
             reads,
             purge,
@@ -1142,6 +1147,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 classic_ranking: *classic_ranking,
                 freshness: *freshness,
                 advice_curation: *advice_curation,
+                advice_automated: *advice_automated,
                 profile: *profile,
                 reads: reads.as_deref().map(|r| {
                     r.split(',')

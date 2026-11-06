@@ -813,6 +813,12 @@ pub struct Settings {
     /// (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_curation: Option<bool>,
+    /// Whether advice is routed for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run, a
+    /// review bot, an eval's generator). Off unless set true: advice is learned from people's sessions only, so a
+    /// program's own kind of task never has a note, and routing its lookups only costs model calls and seconds (on
+    /// ampup, Nov 3-5 2026, 1,561 of them were served 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_automated: Option<bool>,
     /// Whether each person's own notes in the scope are folded into one deduplicated, capped profile (the newer
     /// note winning where two disagree), which `start_session` hands them with their newest few notes instead of
     /// only their newest 20 (`memstore::profile`). Unset, the server's `MEMSTORE_PROFILE` decides (off by default).
@@ -876,6 +882,7 @@ impl Settings {
             && self.classic_ranking.is_none()
             && self.freshness.is_none()
             && self.advice_curation.is_none()
+            && self.advice_automated.is_none()
             && self.profile.is_none()
             && self.reads.is_none()
             && self.purge.is_none()
@@ -944,6 +951,9 @@ impl Settings {
         }
         if other.advice_curation.is_some() {
             self.advice_curation = other.advice_curation;
+        }
+        if other.advice_automated.is_some() {
+            self.advice_automated = other.advice_automated;
         }
         if other.profile.is_some() {
             self.profile = other.profile;
@@ -1977,6 +1987,12 @@ impl Directory {
         self.setting(scope, |s| s.advice_curation, default)
     }
 
+    /// Whether advice in `scope` is routed for sessions a program runs (`Settings::advice_automated`): its team's
+    /// setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn advises_automated(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.advice_automated, false)
+    }
+
     /// Whether `scope` folds each person's notes into a profile and hands it at a session's start
     /// (`Settings::profile`): its team's setting, else its org's, else the server's `MEMSTORE_PROFILE` (off unless
     /// set, [`profiles_from_env`]), which a scope the directory doesn't hold also gets.
@@ -2437,6 +2453,7 @@ impl Change {
                     && settings.classic_ranking.is_none()
                     && settings.freshness.is_none()
                     && settings.advice_curation.is_none()
+                    && settings.advice_automated.is_none()
                     && settings.purge.is_none()
                     && settings.profile.is_none()
                     && settings.activity.is_none()
@@ -2966,7 +2983,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

@@ -10758,6 +10758,11 @@ async fn open_session(
     let l = crate::sessions::start(store, session.scope(), who, &acl, args, None).await?;
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
+    // Nothing is routed for a program's session unless its scope asks ([`routes_for`]).
+    let context = match context.is_empty() || routes_for(store, session.scope(), &l).await {
+        true => context,
+        false => "",
+    };
     // An `agent`'s own call gets its session at once: the advice is routed on its own, and the session's next
     // get_advice hands it on. A hook (which waits in a copy no one waits on) and a program over REST wait for it.
     // The other scopes its advice routes over too.
@@ -10829,6 +10834,32 @@ async fn open_session(
     Ok((l, std::sync::Arc::new(served)))
 }
 
+/// Whether advice is routed for session `l`: not for one a program runs (its harness named `:sdk`,
+/// [`crate::sessions::automated`]: `claude -p`, an SDK run, a review bot, an eval's generator), unless its scope's
+/// `advice_automated` setting asks. Advice is learned from people's sessions only (#490), so a program's own kind of
+/// task never has a note: on ampup, Nov 3-5 2026, 1,561 lookups by review bots, summarizers, autocode and evals were
+/// served 6, each costing the decisions model's calls and 1 to 12 s.
+async fn routes_for(store: &Store, scope: &Scope, l: &crate::qa_log::Logged) -> bool {
+    if !crate::sessions::automated(l) {
+        return true;
+    }
+    let on = crate::people::directory::Directory::load(store)
+        .await
+        .is_ok_and(|d| d.advises_automated(scope));
+    if !on {
+        crate::advice_lookups::step(false, crate::advice_lookups::outcome::AUTOMATED, None);
+        eprintln!(
+            "advice: session {} is a program's ({}): nothing routed, as {scope}'s advice_automated is off",
+            l.answer_id,
+            l.session
+                .as_ref()
+                .and_then(|s| s.harness.as_deref())
+                .unwrap_or_default()
+        );
+    }
+    on
+}
+
 /// An advice step of session `id`: the note `question` routes to, recorded in it. `also` are the other scopes the
 /// caller's scope reads ([`advice_reads`]), routed over too.
 #[allow(clippy::too_many_arguments)]
@@ -10856,6 +10887,14 @@ async fn session_advice(
         crate::sessions::name_task(store, session.scope(), who, &mut l, question);
     }
     let signed = provenance(who, "");
+    // A program's session is served nothing, at once, unless its scope asks ([`routes_for`]): its conversation is
+    // still kept.
+    if !routes_for(store, session.scope(), &l).await {
+        let served =
+            crate::sessions::advise(store, session.scope(), who, &signed, l, None, conversation)
+                .await?;
+        return Ok(std::sync::Arc::new(served));
+    }
     if !agent {
         let arm = l.session.as_ref().map(|s| s.arm.clone());
         let served = async {

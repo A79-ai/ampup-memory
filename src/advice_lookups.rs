@@ -80,6 +80,8 @@ pub mod outcome {
     pub const STEP_NOT_USEFUL: &str = "step_not_useful";
     /// A hook's step: nothing of the served note bears on it, or the session had all it hands on.
     pub const STEP_NOTHING: &str = "step_nothing";
+    /// A program's session (its harness named `:sdk`) in a scope whose `advice_automated` is off: nothing routed.
+    pub const AUTOMATED: &str = "automated";
     /// The lookup failed.
     pub const ERROR: &str = "error";
 
