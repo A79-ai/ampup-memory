@@ -1156,7 +1156,18 @@ pub async fn advise(
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
-    let kept = keep_conversation(store, scope, who, signed, &id, s, conversation).await?;
+    // The advice routed for this step goes to the agent even when its conversation can't be kept now (a write main
+    // refused): a later step or the session's end keeps it. A refusal of the person (their day's cap) still stops it.
+    let kept = match keep_conversation(store, scope, who, signed, &id, s, conversation).await {
+        Ok(kept) => kept,
+        Err(e) if e.downcast_ref::<Refused>().is_none() => {
+            eprintln!(
+                "sessions {scope}: session {id}'s conversation wasn't kept, its advice still is: {e:#}"
+            );
+            false
+        }
+        Err(e) => return Err(e),
+    };
     let (served, mut changed) = serve(store, scope, s, found).await?;
     if let Some(lookup) = looked_up(&served) {
         crate::advice_lookups::keep(&mut s.lookups, lookup);

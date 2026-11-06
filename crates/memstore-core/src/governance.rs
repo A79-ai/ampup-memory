@@ -1133,13 +1133,28 @@ impl Store {
                         EPISODES => {
                             let was_document =
                                 value("episode_id").is_some_and(|id| document_ids.contains(&id));
-                            if (value("document").is_some() || was_document)
-                                && !existing.contains(&signature(b, i))
+                            let document = value("document").is_some() || was_document;
+                            // A document one person at most reads (a session's conversation, a person's own
+                            // advice) publishes nothing the owners or anyone else reads, as a fact citing such an
+                            // episode doesn't: it needs no owner. Letting others read it later does (below).
+                            let private_document =
+                                value("episode_id").is_some_and(|e| private.contains(&e));
+                            if document && !private_document && !existing.contains(&signature(b, i))
                             {
                                 owners.extend(all_owners.clone());
                                 if let Some(e) = value("episode_id") {
                                     out.evidence.insert(e);
                                 }
+                            }
+                            // A document one person at most read, now read by more: what it says reaches others
+                            // for the first time, as a new document's would.
+                            if document
+                                && let Some(e) = value("episode_id")
+                                && private_before.contains(&e)
+                                && !private.contains(&e)
+                            {
+                                owners.extend(all_owners.clone());
+                                out.evidence.insert(e);
                             }
                             // Letting more than one person read an episode one person at most read: the facts
                             // citing it and the facts it closed took no owner when they landed, as no one else
