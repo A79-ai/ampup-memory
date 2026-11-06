@@ -2614,8 +2614,17 @@ async fn note(
     let today = chrono::Utc::now().date_naive();
     let backed = as_note(&reply).map(|n| backed_only(n, &shown, min_people, had_procedures));
     let kept = backed.as_ref().map(|(n, _)| kinds_only(n, today));
-    // Nothing the note says rests on enough people: an empty note, apart from an answer that isn't one.
-    let unbacked = matches!((&kept, &backed), (Some((None, _)), Some((_, d))) if *d > 0);
+    // Nothing the note says rests on enough people: an empty note, apart from an answer that isn't one. Nor does a
+    // note whose every step was dropped for resting on too few backed runs: it would be refused for its form and
+    // leave the note before it serving, which rested on runs only a model read.
+    let had_steps = as_note(&reply).is_some_and(has_steps);
+    let unbacked = matches!((&kept, &backed), (Some((None, _)), Some((_, d))) if *d > 0)
+        || (had_steps
+            && backed.as_ref().is_some_and(|(_, d)| *d > 0)
+            && kept
+                .as_ref()
+                .and_then(|k| k.0.as_deref())
+                .is_some_and(|n| !has_steps(n)));
     let bad = kept
         .as_ref()
         .and_then(|k| k.0.as_deref())
@@ -3023,6 +3032,19 @@ fn strays(note: &str) -> Vec<(usize, &'static str)> {
     out
 }
 
+/// The reason a team note is held after a rewrite that kept no lesson backed by an outcome or people's responses
+/// ([`backed_only`]): shown in its listing until a rewrite keeps one.
+pub(crate) const REWRITE_UNBACKED: &str = "its last rewrite kept no step backed by outcomes or people's responses \
+from enough people, so it isn't served until one does";
+
+/// Whether `note`'s Steps hold a step.
+fn has_steps(note: &str) -> bool {
+    section_body(note, "Steps")
+        .unwrap_or_default()
+        .lines()
+        .any(|l| item_text(l).is_some())
+}
+
 /// Why `note` can't be saved, if it can't: its Steps hold no step, or a line that is no part of any step
 /// ([`strays`]). Written whole or edited, such a note is refused and the one before stays. A stray line elsewhere
 /// (a pitfall written without its bullet) is only left out of what is served.
@@ -3379,6 +3401,16 @@ async fn learn_space(
         }
         done.eligible += 1;
         eligible.insert(k.clone());
+        // A note whose last rewrite kept no backed lesson stays held until a rewrite keeps one: its runs pass the
+        // bar, but what it said rested on runs only a model read ([`REWRITE_UNBACKED`]).
+        if let Some(why) = map
+            .needs_backing
+            .get(&k)
+            .filter(|w| w.starts_with(REWRITE_UNBACKED))
+        {
+            needs_backing.insert(k.clone(), why.clone());
+            done.needs_backing += 1;
+        }
         // A held note is served to no one: no model call is spent on it until an admin releases it. Nor is one for
         // the conversation itself: the note it has stays, served to no one.
         if map.held.contains(&k) || conversation.contains(&k) {
@@ -3611,6 +3643,19 @@ async fn learn_space(
             // Nothing written rests on enough people: no note is served (not the one before either, written
             // before items were gated or from runs since outweighed), and none is asked for again until enough new
             // runs come in ([`rewrite`]).
+            // A team note that had one is held with why, not left serving what it said before (written from runs
+            // a model read, or before items were gated), until a rewrite keeps a backed lesson.
+            Ok(Some((text, _)))
+                if text.is_empty() && space.owner.is_none() && map.notes.contains_key(&k) =>
+            {
+                eprintln!("advice {k}: held until outcomes or people back it: {REWRITE_UNBACKED}");
+                if !map.needs_backing.contains_key(&k) {
+                    done.needs_backing += 1;
+                }
+                map.needs_backing.insert(k.clone(), REWRITE_UNBACKED.into());
+                map.written.insert(k, w);
+                done.unbacked += 1;
+            }
             Ok(Some((text, _))) if text.is_empty() => {
                 eprintln!(
                     "advice {k}: no lesson rests on runs of enough people, so the situation has no note"
@@ -3637,6 +3682,7 @@ async fn learn_space(
                     edits,
                 });
                 map.written.insert(k.clone(), w);
+                map.needs_backing.remove(&k);
                 map.notes.insert(k, h);
                 done.notes += 1;
             }
