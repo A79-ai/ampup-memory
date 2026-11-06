@@ -479,6 +479,7 @@ pub async fn open_named(
     acl: &[String],
     id: &str,
     context: &str,
+    harness: Option<&str>,
 ) -> Result<String> {
     let sessions = list(store, scope).await?;
     if sessions.iter().any(|l| l.answer_id == id) {
@@ -500,7 +501,13 @@ pub async fn open_named(
     if sessions.iter().any(|l| l.answer_id == own) {
         return Ok(own);
     }
-    let opening = json!({"harness": "named", "context": context});
+    // Opened under the harness its caller says it is (a hook says, `claude-code:sdk` for a program), so a program's
+    // session reopened by its id is still known as one ([`automated`]); `named` when it doesn't say.
+    let harness = harness
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map_or("named".to_string(), |h| head(h, 40));
+    let opening = json!({"harness": harness, "context": context});
     let l = start(store, scope, who, acl, &opening, Some(&own)).await?;
     opened(store, scope, l, None).await?;
     Ok(own)

@@ -1050,7 +1050,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let text = in_session(
                 &client,
                 &input,
-                json!({"session_id": id, "question": "-", "event": ev}),
+                json!({"session_id": id, "harness": harness.session_name(), "question": "-", "event": ev}),
             )
             .await?;
             let fired: Value =
@@ -1820,7 +1820,7 @@ async fn decide_advice(client: &Client, input: &Value, harness: Harness) -> Resu
     let text = in_session(
         client,
         input,
-        json!({"session_id": id, "question": redact(&task), "decide": true, "moment": "next",
+        json!({"session_id": id, "harness": harness.session_name(), "question": redact(&task), "decide": true, "moment": "next",
                "conversation_so_far": redact(&tail), "max_chars": MAX_ADVICE}),
     )
     .await?;
@@ -2092,7 +2092,7 @@ async fn advise(
     let asked = in_session(
         client,
         input,
-        json!({"session_id": id, "question": prompt, "max_chars": MAX_ADVICE, "remembered": true}),
+        json!({"session_id": id, "harness": harness.session_name(), "question": prompt, "max_chars": MAX_ADVICE, "remembered": true}),
     )
     .await;
     let (asked, bearing) = match asked {
@@ -2240,7 +2240,7 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     }
     let n = trace.chars().count();
     let tail: String = trace.chars().skip(n.saturating_sub(KEEP_CHARS)).collect();
-    let args = json!({"session_id": id, "question": "-", "event": {"kind": "stop"}, "conversation_so_far": redact(&tail)});
+    let args = json!({"session_id": id, "harness": harness.session_name(), "question": "-", "event": {"kind": "stop"}, "conversation_so_far": redact(&tail)});
     let call = tool_call("get_advice", &args);
     let kept = in_session(client, input, args).await;
     queue_if_unreached(
@@ -2289,7 +2289,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     };
     let capture = std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() != "off";
     let seg = capture.then(|| trace_since(input, harness));
-    let mut args = json!({"session_id": id});
+    let mut args = json!({"session_id": id, "harness": harness.session_name()});
     if let Some(seg) = seg {
         if !seg.trace.trim().is_empty() {
             args["transcript"] = json!(seg.trace);

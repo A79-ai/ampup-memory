@@ -11205,9 +11205,18 @@ async fn get_advice_step(
     // The session the id stands for: a name the caller gave is its own, opened on first use.
     let resolved = match id {
         Some(i) if writes == Writes::Scope && event.is_ok() && moment.is_ok() => Some(
-            open_named(state, store, scope, who, via, i, question)
-                .await
-                .map_err(runs_error)?,
+            open_named(
+                state,
+                store,
+                scope,
+                who,
+                via,
+                i,
+                question,
+                args["harness"].as_str(),
+            )
+            .await
+            .map_err(runs_error)?,
         ),
         _ => None,
     };
@@ -11408,7 +11417,17 @@ async fn end_session(
         return Err(crate::runs::Refused("session_id is required".into()).into());
     }
     let task = args["task"].as_str().unwrap_or_default();
-    let resolved = open_named(state, store, scope, who, via, id, task).await?;
+    let resolved = open_named(
+        state,
+        store,
+        scope,
+        who,
+        via,
+        id,
+        task,
+        args["harness"].as_str(),
+    )
+    .await?;
     let l = crate::sessions::find(store, scope, who, &resolved).await?;
     let l = crate::sessions::end(store, scope, who.user(), &provenance(who, ""), l, args).await?;
     let served = l.session.map(|s| s.served).unwrap_or_default();
@@ -11417,7 +11436,9 @@ async fn end_session(
 
 /// The session `id` stands for, for `who` (`crate::sessions::open_named`): a session's own id, or a name the caller
 /// gave it, opened on its first step or its end, so a harness can use its own session id and skip start_session. A
-/// caller whose sessions can't be kept to it (a key) opens nothing, and is refused by the step as before.
+/// caller whose sessions can't be kept to it (a key) opens nothing, and is refused by the step as before. A session
+/// it opens takes the `harness` the call names, if any.
+#[allow(clippy::too_many_arguments)]
 async fn open_named(
     state: &State,
     store: &Store,
@@ -11426,6 +11447,7 @@ async fn open_named(
     via: &SignIn,
     id: &str,
     context: &str,
+    harness: Option<&str>,
 ) -> Result<String> {
     if !via.may_write() {
         return Ok(id.to_string());
@@ -11433,7 +11455,7 @@ async fn open_named(
     let Ok(acl) = own_acl(state, who, via, "session") else {
         return Ok(id.to_string());
     };
-    crate::sessions::open_named(store, scope, who, &acl, id, context).await
+    crate::sessions::open_named(store, scope, who, &acl, id, context, harness).await
 }
 
 /// `start_session`'s answer: the session id, and the advice for the opening context.
