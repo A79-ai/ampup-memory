@@ -1279,9 +1279,12 @@ async fn runs_and_overrides(
     let runs = logged
         .into_iter()
         .flat_map(|l| {
+            // What became of the PRs a session opened, the surest reward it can have: it teaches as a whole.
+            let pr = pr_outcome(&l);
             // A session graded request by request teaches by each request the person's next move graded, in
             // place of its whole.
-            if let Some(g) = graded(&l)
+            if pr.is_none()
+                && let Some(g) = graded(&l)
                 && let Some(b) = bodies.get(&g.0)
             {
                 let judge_said = l.reward.filter(|_| {
@@ -1328,6 +1331,10 @@ async fn runs_and_overrides(
                 .is_some_and(|w| w.starts_with(crate::qa_log::JUDGED));
             let (reward, source, reason) = match (l.kind.as_deref(), l.reward, l.rating.as_deref())
             {
+                _ if pr.is_some() => {
+                    let (r, why) = pr.clone().expect("an outcome");
+                    (r, Source::Outcome, Some(why))
+                }
                 (Some("run"), Some(r), _) if !judged => (r, Source::Outcome, l.reward_reason),
                 (_, _, Some(rating)) => (
                     if rating == "helpful" { 1.0 } else { -1.0 },
@@ -1362,11 +1369,17 @@ async fn runs_and_overrides(
 /// nothing and teach nothing, or an automated one (a `claude -p` reviewer, a probe, an eval's generator), no
 /// person's work.
 pub(crate) fn sorts(l: &crate::qa_log::Logged) -> bool {
-    (l.reward.is_some() || l.rating.is_some() || graded(l).is_some())
+    (l.reward.is_some() || l.rating.is_some() || graded(l).is_some() || pr_outcome(l).is_some())
         && ((l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
             || ((crate::sessions::an_ask(&l.question) || graded(l).is_some())
                 && !l.episodes.is_empty()
                 && !crate::sessions::automated(l)))
+}
+
+/// What became of the PRs session `l` opened or pushed to, as its reward and why ([`crate::session_prs::outcome`]).
+fn pr_outcome(l: &crate::qa_log::Logged) -> Option<(f64, String)> {
+    let s = l.session.as_ref()?;
+    crate::session_prs::outcome(&s.prs, crate::now_micros())
 }
 
 /// The run ids a map's `assign` names, a session's graded requests (`<id>#<offset>`, [`task_runs`]) under the

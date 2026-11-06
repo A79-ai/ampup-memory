@@ -4238,13 +4238,19 @@ async fn handle(
         && (internal
             || !matches!(
                 path.as_str(),
-                "/runs" | "/runs/reward" | "/advice" | "/sessions" | "/sessions/end" | "/mcp"
+                "/runs"
+                    | "/runs/reward"
+                    | "/advice"
+                    | "/sessions"
+                    | "/sessions/end"
+                    | "/sessions/prs"
+                    | "/mcp"
             ))
     {
         refused(None, "-", 403, audit::Reason::AsDenied);
         return Ok(reply(
             StatusCode::FORBIDDEN,
-            json!({"error": "x-memstore-as is taken on /runs, /runs/reward, /advice, /sessions, /sessions/end and /mcp only"}),
+            json!({"error": "x-memstore-as is taken on /runs, /runs/reward, /advice, /sessions, /sessions/end, /sessions/prs and /mcp only"}),
         ));
     }
     if path == "/mcp" && req.method() != hyper::Method::POST {
@@ -4429,11 +4435,12 @@ async fn handle(
             json!({"error": "POST {task, trace, used, outcome?} (or {runs: [...]}) to /runs, {run_id, reward, reason?} (or {rewards: [...]}) to /runs/reward"}),
         ));
     }
-    let sessions_route = !internal && (path == "/sessions" || path == "/sessions/end");
+    let sessions_route =
+        !internal && (path == "/sessions" || path == "/sessions/end" || path == "/sessions/prs");
     if sessions_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end"}),
+            json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs"}),
         ));
     }
     let feedback_route = !internal && path == "/feedback";
@@ -5676,7 +5683,7 @@ async fn handle(
                 json!({"error": format!("sessions on {scope} aren't kept here: keep them where its memory is read and written, on main")}),
             ));
         }
-        if path == "/sessions/end" && !via.may_write() {
+        if (path == "/sessions/end" || path == "/sessions/prs") && !via.may_write() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": format!("{} only reads: it is a reader key", who.user())}),
@@ -5686,6 +5693,8 @@ async fn handle(
         let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
         let done = match path.as_str() {
             "/sessions/end" => end_session(&state, &store, &scope, &who, &via, &args).await,
+            // What became of a PR, for the caller's sessions that opened or pushed to it.
+            "/sessions/prs" => crate::sessions::pr_event(&store, &scope, &who, &args).await,
             _ => start_session(&state, &session, &store, &who, &via, &args, false)
                 .await
                 .map(|(l, served)| {

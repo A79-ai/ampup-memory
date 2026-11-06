@@ -7319,6 +7319,9 @@ fn qa_log_schema() -> Result<Schema> {
         // What each advice lookup in it came to (JSON: the newest 50, each its moment, outcome, the line routed to
         // and the scores), so admins see when advice is served and when it isn't.
         ("lookups", false, PrimitiveType::String),
+        // The pull requests it opened or pushed to, read from its transcript, each with what later came of it
+        // (JSON: repo, number or branch, how it was linked, and its events: merged, closed, reverted, regression).
+        ("prs", false, PrimitiveType::String),
     ])
 }
 

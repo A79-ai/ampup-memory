@@ -124,6 +124,10 @@ pub struct SessionPart {
     /// (`crate::advice_lookups`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lookups: Vec<crate::advice_lookups::Lookup>,
+    /// The pull requests it opened or pushed to, each with what later came of it (`crate::session_prs`): an outcome
+    /// advice learns from before any model's reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prs: Vec<crate::session_prs::Pr>,
 }
 
 /// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
@@ -606,7 +610,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
             (oo("harness"), oo("arm"), oo("served"), oo("withheld"));
         let (conversation, verdicts, acl) = (oo("conversation"), oo("verdicts"), oo("acl"));
         let (ended_by, fires, branch) = (oo("ended_by"), oo("fires"), oo("branch"));
-        let (served_versions, lookups) = (oo("served_versions"), oo("lookups"));
+        let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -676,6 +680,10 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                                 .and_then(|v| serde_json::from_str(v).ok())
                                 .unwrap_or_default(),
                             lookups: lookups[i]
+                                .as_deref()
+                                .and_then(|v| serde_json::from_str(v).ok())
+                                .unwrap_or_default(),
+                            prs: prs[i]
                                 .as_deref()
                                 .and_then(|v| serde_json::from_str(v).ok())
                                 .unwrap_or_default(),
@@ -819,6 +827,15 @@ impl StoreQaLog for Store {
                         sp(l, &|s| {
                             (!s.lookups.is_empty())
                                 .then(|| serde_json::to_string(&s.lookups).unwrap_or_default())
+                        })
+                    }),
+                ),
+                (
+                    "prs",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            (!s.prs.is_empty())
+                                .then(|| serde_json::to_string(&s.prs).unwrap_or_default())
                         })
                     }),
                 ),

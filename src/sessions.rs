@@ -1310,6 +1310,8 @@ async fn keep_conversation(
         .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
         .await?;
     s.conversation = Some(ep.episode_id);
+    // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
+    crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(&body));
     Ok(true)
 }
 
@@ -2112,6 +2114,10 @@ pub async fn end(
         (None, _) => None,
     };
     s.ended_at = Some(now_micros());
+    // The PRs it opened or pushed to, which what becomes of them grades ([`pr_event`]).
+    if let Some(t) = &transcript {
+        crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(t));
+    }
     // A session opened before anything was asked (a harness's start hook) takes the task its end names (the
     // first prompt), so its transcript says what it was for.
     // One ended idle names none: the first thing its conversation has the user say stands in.
@@ -2163,6 +2169,77 @@ pub async fn end(
     }
     put(store, scope, asker, l.clone());
     Ok(l)
+}
+
+/// What became of a PR, for `who`'s sessions that opened it or pushed to its branch (`POST /sessions/prs`,
+/// [`crate::session_prs`]): `{repo, number, branch?, event, at?, by?}`, `event` one of merged, closed, reverted or
+/// regression (`by`: the PR that reverted it or fixed the regression). A CI job sends it for the PR's author with a
+/// recorder key's `x-memstore-as`; only that person's sessions are touched. Returns how many it reached.
+pub async fn pr_event(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<Value> {
+    let repo = text(args, "repo")
+        .map(str::trim)
+        .filter(|r| r.split('/').count() == 2)
+        .ok_or_else(|| refuse("repo is owner/name".into()))?;
+    let number = args["number"]
+        .as_u64()
+        .ok_or_else(|| refuse("number is the PR's number".into()))?;
+    let kind = text(args, "event")
+        .filter(|e| crate::session_prs::KINDS.contains(e))
+        .ok_or_else(|| {
+            refuse(format!(
+                "event is one of {}",
+                crate::session_prs::KINDS.join(", ")
+            ))
+        })?;
+    let branch = text(args, "branch")
+        .map(str::trim)
+        .filter(|b| !b.is_empty());
+    let at = match &args["at"] {
+        Value::Null => now_micros(),
+        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .map_err(|_| refuse("at is an RFC 3339 time".into()))?
+            .timestamp_micros(),
+        v => v
+            .as_i64()
+            .ok_or_else(|| refuse("at is an RFC 3339 time".into()))?,
+    };
+    let event = crate::session_prs::Event {
+        kind: kind.into(),
+        at,
+        by: args["by"].as_u64(),
+    };
+    let mut reached = 0;
+    for mut l in list(store, scope).await? {
+        if l.asker != who.user() {
+            continue;
+        }
+        let Some(s) = l.session.as_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        for p in s.prs.iter_mut().filter(|p| p.is(repo, number, branch)) {
+            if p.number.is_none() {
+                p.number = Some(number);
+                changed = true;
+            }
+            changed |= crate::session_prs::note(p, event.clone());
+        }
+        if changed {
+            crate::session_prs::dedupe(&mut s.prs);
+            reached += 1;
+            put(store, scope, who.user(), l);
+        }
+    }
+    eprintln!(
+        "sessions {scope}: {repo}#{number} {kind}: {reached} sessions of {}",
+        who.user()
+    );
+    Ok(json!({"repo": repo, "number": number, "event": kind, "sessions": reached}))
 }
 
 const JUDGE_PROMPT: &str = "You judge how advice given to an AI agent worked out in one session. Below are the \
@@ -2853,6 +2930,14 @@ pub fn proof_sessions() -> usize {
 /// else their next moves ([`graded_tasks`]): failed when they corrected any request, succeeded when they accepted
 /// one and corrected none. None when they did neither (a reward the agent gave itself at the end isn't a person's).
 pub(crate) fn checked_outcome(l: &Logged) -> Option<bool> {
+    // What became of its PRs first: what happened, not anyone's reading of it.
+    if let Some((r, _)) = l
+        .session
+        .as_ref()
+        .and_then(|s| crate::session_prs::outcome(&s.prs, now_micros()))
+    {
+        return Some(r > 0.0);
+    }
     match l.rating.as_deref() {
         Some("helpful") => return Some(true),
         Some("not_helpful") => return Some(false),
