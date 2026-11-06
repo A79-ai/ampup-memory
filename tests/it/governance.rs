@@ -391,14 +391,23 @@ async fn protected_side_writes_and_multi_owner_changes_are_gated() {
             .await
             .is_err()
     );
+    // A shared document waits for the owners of what it touches (an owned entity it is about), not for every owner
+    // in the scope: advice that names no owned entity lands.
     let note = Episode::new("advice:learn", b"refund advice", &["group:acme.all"])
-        .version_of("advice/refunds");
+        .version_of("advice/refunds")
+        .with_about(&["policy:refund-window"]);
     assert!(
         e.store
             .commit(&e.scope, "advice:learn", &[note], &[])
             .await
             .is_err()
     );
+    let unrelated = Episode::new("advice:learn", b"review advice", &["group:acme.all"])
+        .version_of("advice/code-review");
+    e.store
+        .commit(&e.scope, "advice:learn", &[unrelated], &[])
+        .await
+        .unwrap();
     // An unrelated fact remains writable in the same scope, but a new incoming relation is governed.
     let (shipping, _) = e.seed("policy:shipping", "five").await;
     let relation = Fact::new("policy:shipping", "applies_to", "policy:refund-window")

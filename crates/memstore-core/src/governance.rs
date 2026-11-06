@@ -941,8 +941,10 @@ impl Store {
     }
 
     /// Conservative impact discovery over the actual immutable rows, never a caller's claimed manifest.
-    /// Schema and generated-document changes currently require every owner in the scope. This can be
-    /// narrowed only when those producers carry complete dependency manifests.
+    /// A shared document needs the owners of what it touches (`document_owners` below), an aggregate those of its
+    /// subject and of the facts it cites: a scope's advice or compiled procedures don't wait for an owner of an
+    /// entity they never name. Schema changes and an extractor's withdrawal, which have no exact list of what they
+    /// change, still need every owner in the scope.
     async fn governance_impact(
         &self,
         scope: &Scope,
@@ -955,15 +957,7 @@ impl Store {
             return Ok(out);
         }
         let all_owners: BTreeSet<_> = state.owners.values().map(|o| o.user.clone()).collect();
-        let fact_rows = self.governance_rows(scope, FACTS).await?;
-        let mut facts: HashMap<String, Vec<Fact>> = HashMap::new();
-        let decoded: Vec<_> = fact_rows
-            .iter()
-            .flat_map(|b| decode_facts(b, "source_episodes"))
-            .collect();
-        for (_, f) in &decoded {
-            facts.entry(f.fact_id.clone()).or_default().push(f.clone());
-        }
+        let owned: HashSet<&str> = state.owners.keys().map(String::as_str).collect();
         let episode_rows = self.governance_rows(scope, EPISODES).await?;
         // Who reads each episode as main stands, and once these commits land.
         let private_before =
@@ -971,6 +965,141 @@ impl Store {
         let private = private_episodes(&acl_states(&episode_rows, |c| {
             published.contains(c) || commits.contains(c)
         }));
+        let closure_rows = self.governance_rows(scope, CLOSURES).await?;
+        let aggregate_rows = self.governance_rows(scope, AGGREGATES).await?;
+        let mut side: HashMap<&str, Arc<Vec<RecordBatch>>> = HashMap::new();
+        for table in [QUOTES, RETRACTIONS, SCHEMAS] {
+            side.insert(table, self.governance_rows(scope, table).await?);
+        }
+        // Each document version main holds: its key and the entities it is about; and each key's versions.
+        let mut published_docs: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        let mut versions_of: HashMap<String, Vec<String>> = HashMap::new();
+        for b in episode_rows.iter() {
+            let (commit, ids) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let (docs, about) = (
+                optional_strings(b, "document"),
+                optional_strings(b, "about"),
+            );
+            for i in 0..b.num_rows() {
+                if let (true, Some(key)) = (published.contains(&commit[i]), &docs[i]) {
+                    let about = about[i].as_deref().map(split_list).unwrap_or_default();
+                    published_docs.insert(ids[i].clone(), (key.clone(), about));
+                    versions_of
+                        .entry(key.clone())
+                        .or_default()
+                        .push(ids[i].clone());
+                }
+            }
+        }
+        let document_ids: HashSet<String> = published_docs.keys().cloned().collect();
+        // What these commits reach beyond their own rows: the episodes whose older versions they retire, the episodes
+        // they let more than one person read, and the facts their rows name (by id, by a document key, by what an
+        // aggregate cites, or by a closure on what they retire or widen).
+        let superseded = |b: &RecordBatch, i: usize| {
+            b.column_by_name("superseded")
+                .and_then(|c| c.as_any().downcast_ref::<arrow_array::BooleanArray>())
+                .is_some_and(|c| !c.is_null(i) && c.value(i))
+        };
+        let mut retired: HashSet<String> = HashSet::new();
+        let mut needed: HashSet<String> = HashSet::new();
+        for (table, rows) in [
+            (CLOSURES, &closure_rows),
+            (QUOTES, &side[QUOTES]),
+            (RETRACTIONS, &side[RETRACTIONS]),
+        ] {
+            for b in rows.iter() {
+                let commit = strings(b, "commit_id");
+                let (fid, ep) = (
+                    optional_strings(b, "fact_id"),
+                    optional_strings(b, "episode_id"),
+                );
+                for i in (0..b.num_rows()).filter(|i| commits.contains(&commit[*i])) {
+                    needed.extend(fid[i].clone());
+                    if table == RETRACTIONS && superseded(b, i) {
+                        retired.extend(ep[i].clone());
+                    }
+                }
+            }
+        }
+        let mut widened: HashSet<String> = HashSet::new();
+        let key_parts = |key: &str| -> Vec<String> {
+            std::iter::once(key)
+                .chain(key.split('/'))
+                .map(str::to_string)
+                .collect()
+        };
+        for b in episode_rows.iter() {
+            let (commit, ids) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let docs = optional_strings(b, "document");
+            for i in (0..b.num_rows()).filter(|i| commits.contains(&commit[*i])) {
+                if private_before.contains(&ids[i]) && !private.contains(&ids[i]) {
+                    widened.insert(ids[i].clone());
+                }
+                if let Some(key) = &docs[i] {
+                    needed.extend(key_parts(key));
+                }
+            }
+        }
+        for e in retired.iter().chain(&widened) {
+            if let Some((key, _)) = published_docs.get(e) {
+                needed.extend(key_parts(key));
+            }
+        }
+        for b in aggregate_rows.iter() {
+            let (commit, episodes) = (strings(b, "commit_id"), strings(b, "episodes"));
+            let cites = optional_strings(b, "cites");
+            for i in 0..b.num_rows() {
+                let reads_retired = published.contains(&commit[i])
+                    && episodes[i].split(',').any(|e| retired.contains(e));
+                if commits.contains(&commit[i]) || reads_retired {
+                    needed.extend(
+                        cites[i]
+                            .iter()
+                            .flat_map(|c| c.split(','))
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
+        for b in closure_rows.iter() {
+            let (commit, fid, ep) = (
+                strings(b, "commit_id"),
+                strings(b, "fact_id"),
+                strings(b, "episode_id"),
+            );
+            for i in 0..b.num_rows() {
+                if published.contains(&commit[i])
+                    && (retired.contains(&ep[i]) || widened.contains(&ep[i]))
+                {
+                    needed.insert(fid[i].clone());
+                }
+            }
+        }
+        // The facts weighed, never the scope's whole history: those these commits write and those naming an owned
+        // entity (only they carry ownership to their evidence, [`evidence_owners`]); then every version of a fact
+        // weighed or named above, and those citing an episode retired or widened.
+        let fact_rows = self.governance_rows(scope, FACTS).await?;
+        let first = |c: &str, names: [Option<&str>; 3]| {
+            commits.contains(c) || names.iter().flatten().any(|n| owned.contains(n))
+        };
+        let mut decoded = select_facts(&fact_rows, |c, _, names, _| first(c, names))?;
+        needed.extend(
+            decoded
+                .iter()
+                .filter(|(c, _)| commits.contains(c))
+                .map(|(_, f)| f.fact_id.clone()),
+        );
+        let reached: HashSet<&str> = retired.iter().chain(&widened).map(String::as_str).collect();
+        decoded.extend(select_facts(&fact_rows, |c, id, names, sources| {
+            !first(c, names)
+                && (needed.contains(id)
+                    || (!reached.is_empty() && sources.split(',').any(|e| reached.contains(e))))
+        })?);
+        let mut facts: HashMap<String, Vec<Fact>> = HashMap::new();
+        for (_, f) in &decoded {
+            facts.entry(f.fact_id.clone()).or_default().push(f.clone());
+        }
         let evidence_owners = evidence_owners(
             state,
             &private,
@@ -994,7 +1123,6 @@ impl Store {
                 }
             }
         }
-        let closure_rows = self.governance_rows(scope, CLOSURES).await?;
         // Who must approve each version were none of it private: the owners a widening needs.
         let shared_owners = crate::governance::evidence_owners(
             state,
@@ -1004,22 +1132,60 @@ impl Store {
                 .filter(|(c, _)| published.contains(c))
                 .map(|(_, f)| f),
         );
-        let aggregate_rows = self.governance_rows(scope, AGGREGATES).await?;
-        let document_ids: HashSet<String> = episode_rows
-            .iter()
-            .flat_map(|b| {
-                let ids = strings(b, "episode_id");
-                let docs = b
-                    .column_by_name("document")
-                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-                strings(b, "commit_id")
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(i, c)| published.contains(c) && docs.is_some_and(|d| !d.is_null(*i)))
-                    .map(|(i, _)| ids[i].clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // Who a write must ask, by what it touches. An entity's owner; a fact's owners ([`required_for`]: those of the
+        // entities it names and of every fact sharing its evidence); and those an episode carries, the owners of the
+        // facts that cite it.
+        let entity_owner = |id: &str| state.owners.get(id).map(|o| o.user.clone());
+        let fact_owners = |id: &str| -> BTreeSet<String> {
+            facts
+                .get(id)
+                .into_iter()
+                .flatten()
+                .flat_map(&required_for)
+                .collect()
+        };
+        let carried = |episode: &str| -> BTreeSet<String> {
+            evidence_owners.get(episode).cloned().unwrap_or_default()
+        };
+        // A shared document's owners: those of the entities it is about, of an entity or fact its key names (a brief
+        // keyed by its subject, a dream record keyed by the facts it decided on), and of the facts that cite it or any
+        // other version of it (a policy page whose facts an owner holds). A document touching none of them (a team's
+        // advice, a compiled procedure) changes nothing an owner holds: what a new version says reaches owned entities
+        // only through the facts extraction reads from it, which their owners review as any fact
+        // ([`Store::stage_extracted`]).
+        let document_owners = |episode: &str, key: Option<&str>, about: &[String]| {
+            let mut owners: BTreeSet<String> =
+                about.iter().filter_map(|a| entity_owner(a)).collect();
+            if let Some(key) = key {
+                for part in std::iter::once(key).chain(key.split('/')) {
+                    owners.extend(entity_owner(part));
+                    owners.extend(fact_owners(part));
+                }
+                for version in versions_of.get(key).into_iter().flatten() {
+                    owners.extend(carried(version));
+                }
+            }
+            owners.extend(carried(episode));
+            owners
+        };
+        // An aggregate's owners: its subject's, and those of the facts it rests on (`cites`); a row from before
+        // aggregates named them, those its episodes carry.
+        let aggregate_owners = |subject: Option<&str>, cites: Option<&str>, episodes: &str| {
+            let mut owners: BTreeSet<String> = subject.and_then(entity_owner).into_iter().collect();
+            match cites.filter(|c| !c.is_empty()) {
+                Some(cites) => {
+                    for id in cites.split(',').filter(|id| !id.is_empty()) {
+                        owners.extend(fact_owners(id));
+                    }
+                }
+                None => {
+                    for e in episodes.split(',').filter(|e| !e.is_empty()) {
+                        owners.extend(carried(e));
+                    }
+                }
+            }
+            owners
+        };
         // What retiring an older version (a superseded retraction) changes on main: the facts citing it are no
         // longer read (a fact is read only with every episode it cites), the facts its closures ended are current
         // again, and the aggregates that read it go.
@@ -1042,28 +1208,38 @@ impl Store {
                 }
             }
         }
-        let aggregated: HashSet<String> = aggregate_rows
-            .iter()
-            .flat_map(|b| {
-                strings(b, "commit_id")
-                    .into_iter()
-                    .zip(strings(b, "episodes"))
-                    .filter(|(c, _)| published.contains(c))
-                    .flat_map(|(_, es)| {
-                        es.split(',')
-                            .filter(|e| !e.is_empty())
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // Each retired episode main's aggregates read, with the owners of the aggregates reading it.
+        let mut aggregated: HashMap<String, BTreeSet<String>> = HashMap::new();
+        if !retired.is_empty() {
+            for b in aggregate_rows.iter() {
+                let (commit, episodes) = (strings(b, "commit_id"), strings(b, "episodes"));
+                let (subject, cites) =
+                    (optional_strings(b, "subject"), optional_strings(b, "cites"));
+                for i in 0..b.num_rows() {
+                    let read: Vec<&str> = episodes[i]
+                        .split(',')
+                        .filter(|e| retired.contains(*e))
+                        .collect();
+                    if read.is_empty() || !published.contains(&commit[i]) {
+                        continue;
+                    }
+                    let owners =
+                        aggregate_owners(subject[i].as_deref(), cites[i].as_deref(), &episodes[i]);
+                    for e in read {
+                        aggregated
+                            .entry(e.to_string())
+                            .or_default()
+                            .extend(owners.iter().cloned());
+                    }
+                }
+            }
+        }
         for table in [CLOSURES, QUOTES, RETRACTIONS, SCHEMAS, EPISODES, AGGREGATES] {
             let rows = match table {
                 EPISODES => episode_rows.clone(),
                 CLOSURES => closure_rows.clone(),
                 AGGREGATES => aggregate_rows.clone(),
-                _ => self.governance_rows(scope, table).await?,
+                _ => side[table].clone(),
             };
             // ACL-only changes to an existing episode remain immediate, including documents.
             // Compare every non-ACL metadata field; sharing a document key alone is insufficient.
@@ -1147,8 +1323,9 @@ impl Store {
                             // Retiring an older source version is a semantic replacement, not erasure: the owners
                             // of what it changes decide, those of the facts citing it and of the facts it ended
                             // (shared evidence carries ownership, as for any fact). Ended from a version one
-                            // person alone reads, a fact comes back for them alone. A document's version, or one
-                            // an aggregate read, needs every owner, as writing them does.
+                            // person alone reads, a fact comes back for them alone. A document's version also
+                            // needs the document's owners, and one an aggregate read those of the aggregates
+                            // reading it, as writing them does.
                             if b.column_by_name("superseded")
                                 .and_then(|c| {
                                     c.as_any().downcast_ref::<arrow_array::BooleanArray>()
@@ -1156,10 +1333,7 @@ impl Store {
                                 .is_some_and(|c| !c.is_null(i) && c.value(i))
                             {
                                 match value("episode_id") {
-                                    Some(e)
-                                        if !document_ids.contains(&e)
-                                            && !aggregated.contains(&e) =>
-                                    {
+                                    Some(e) => {
                                         owners.extend(
                                             citing
                                                 .get(e.as_str())
@@ -1178,8 +1352,14 @@ impl Store {
                                                     .flat_map(&required_for),
                                             );
                                         }
+                                        if let Some((key, about)) = published_docs.get(&e) {
+                                            owners.extend(document_owners(&e, Some(key), about));
+                                        }
+                                        owners.extend(
+                                            aggregated.get(&e).cloned().unwrap_or_default(),
+                                        );
                                     }
-                                    _ => owners.extend(all_owners.clone()),
+                                    None => owners.extend(all_owners.clone()),
                                 }
                             }
                             // The closure's episode, and the version a retraction retires, are what the
@@ -1198,15 +1378,33 @@ impl Store {
                             let was_document =
                                 value("episode_id").is_some_and(|id| document_ids.contains(&id));
                             let document = value("document").is_some() || was_document;
+                            // What the document touches: as this row writes it, and as main held it (a row
+                            // dropping a version's document identity changes that document).
+                            let touched = |e: &str| {
+                                let about = value("about")
+                                    .as_deref()
+                                    .map(split_list)
+                                    .unwrap_or_default();
+                                let mut owners =
+                                    document_owners(e, value("document").as_deref(), &about);
+                                if let Some((key, about)) = published_docs.get(e) {
+                                    owners.extend(document_owners(e, Some(key), about));
+                                }
+                                owners
+                            };
                             // A document one person at most reads (a session's conversation, a person's own
                             // advice) publishes nothing the owners or anyone else reads, as a fact citing such an
                             // episode doesn't: it needs no owner. Letting others read it later does (below).
                             let private_document =
                                 value("episode_id").is_some_and(|e| private.contains(&e));
-                            if document && !private_document && !existing.contains(&signature(b, i))
+                            if document
+                                && !private_document
+                                && !existing.contains(&signature(b, i))
+                                && let Some(e) = value("episode_id")
                             {
-                                owners.extend(all_owners.clone());
-                                if let Some(e) = value("episode_id") {
+                                let touched = touched(&e);
+                                if !touched.is_empty() {
+                                    owners.extend(touched);
                                     out.evidence.insert(e);
                                 }
                             }
@@ -1217,8 +1415,11 @@ impl Store {
                                 && private_before.contains(&e)
                                 && !private.contains(&e)
                             {
-                                owners.extend(all_owners.clone());
-                                out.evidence.insert(e);
+                                let touched = touched(&e);
+                                if !touched.is_empty() {
+                                    owners.extend(touched);
+                                    out.evidence.insert(e);
+                                }
                             }
                             // Letting more than one person read an episode one person at most read: the facts
                             // citing it and the facts it closed took no owner when they landed, as no one else
@@ -1269,8 +1470,13 @@ impl Store {
                             }
                         }
                         AGGREGATES => {
-                            owners.extend(all_owners.clone());
-                            if let Some(es) = value("episodes") {
+                            let es = value("episodes").unwrap_or_default();
+                            owners.extend(aggregate_owners(
+                                value("subject").as_deref(),
+                                value("cites").as_deref(),
+                                &es,
+                            ));
+                            if !owners.is_empty() {
                                 out.evidence.extend(
                                     es.split(',').filter(|e| !e.is_empty()).map(str::to_string),
                                 );
@@ -2575,4 +2781,45 @@ impl Store {
         );
         Ok(id)
     }
+}
+
+/// The rows of the facts table `rows` that `keep` selects, decoded. `keep` reads each row's commit, fact id, the
+/// entities it names (subject, value, value reference) and its evidence (comma-joined) as they lie in the column,
+/// so an owner check scans a scope's whole history without decoding it and decodes only the facts it weighs: in a
+/// scope of 450k facts, decoding them all on every publication took minutes and gigabytes.
+fn select_facts(
+    rows: &[RecordBatch],
+    keep: impl Fn(&str, &str, [Option<&str>; 3], &str) -> bool,
+) -> Result<Vec<(String, Fact)>> {
+    let mut out = vec![];
+    for b in rows {
+        let col = |n: &str| b.column_by_name(n).map(|c| c.as_string::<i32>());
+        let (Some(commit), Some(id), Some(entity), Some(value), Some(sources)) = (
+            col("commit_id"),
+            col("fact_id"),
+            col("entity"),
+            col("value"),
+            col("source_episodes"),
+        ) else {
+            continue;
+        };
+        let reference = col("value_ref");
+        let mask: arrow_array::BooleanArray = (0..b.num_rows())
+            .map(|i| {
+                let reference = reference.filter(|r| !r.is_null(i)).map(|r| r.value(i));
+                Some(keep(
+                    commit.value(i),
+                    id.value(i),
+                    [Some(entity.value(i)), Some(value.value(i)), reference],
+                    sources.value(i),
+                ))
+            })
+            .collect();
+        if mask.true_count() == 0 {
+            continue;
+        }
+        let kept = arrow_select::filter::filter_record_batch(b, &mask)?;
+        out.extend(decode_facts(&kept, "source_episodes"));
+    }
+    Ok(out)
 }
