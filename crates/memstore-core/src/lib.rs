@@ -7299,6 +7299,9 @@ fn qa_log_schema() -> Result<Schema> {
         // The version of each advice note it was served (JSON: note key → the note document's episode id), so its
         // judge reads what the agent read.
         ("served_versions", false, PrimitiveType::String),
+        // What each advice lookup in it came to (JSON: the newest 50, each its moment, outcome, the line routed to
+        // and the scores), so admins see when advice is served and when it isn't.
+        ("lookups", false, PrimitiveType::String),
     ])
 }
 

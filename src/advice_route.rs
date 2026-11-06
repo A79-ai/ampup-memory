@@ -235,6 +235,7 @@ pub async fn decide(
             _ => Some((i, p)),
         });
     let min = decide_min();
+    crate::advice_lookups::scored(best.map_or(0.0, |(_, p)| p));
     match best {
         Some((i, p)) if p >= min => {
             eprintln!(
@@ -286,16 +287,21 @@ pub async fn fits(d: &crate::decide::Decider, question: &str, advice: &str) -> b
         Ok(Ok(a)) => a.get("fits").map_or(0.0, |a| a.likely()),
         Ok(Err(e)) => {
             eprintln!("advice: whether the routed advice fits wasn't answered, none served: {e:#}");
+            crate::advice_lookups::trouble(&format!("the fit check wasn't answered: {e:#}"));
             return false;
         }
         Err(_) => {
             eprintln!(
                 "advice: whether the routed advice fits wasn't answered within {wait:?}, none served"
             );
+            crate::advice_lookups::trouble(&format!(
+                "the fit check wasn't answered within {wait:?}"
+            ));
             return false;
         }
     };
     let min = fit_min();
+    crate::advice_lookups::fitted(p);
     eprintln!("advice: the routed advice fits the request {p:.2} (bar {min})");
     p >= min
 }
@@ -333,12 +339,16 @@ pub async fn fits_chat(router: &crate::extract::Extractor, question: &str, advic
             .starts_with("yes"),
         Ok(Err(e)) => {
             eprintln!("advice: whether the routed advice fits wasn't answered, none served: {e:#}");
+            crate::advice_lookups::trouble(&format!("the fit check wasn't answered: {e:#}"));
             return false;
         }
         Err(_) => {
             eprintln!(
                 "advice: whether the routed advice fits wasn't answered within {wait:?}, none served"
             );
+            crate::advice_lookups::trouble(&format!(
+                "the fit check wasn't answered within {wait:?}"
+            ));
             return false;
         }
     };

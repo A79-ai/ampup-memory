@@ -3494,6 +3494,9 @@ async fn route(
         max_chars,
         procedures: with_procedures,
     } = serving;
+    // Whether this is the person's own advice: what each step of the lookup came to is noted under it
+    // (`crate::advice_lookups`).
+    let mine = space.owner.is_some();
     // Each candidate with the scope it is from: 0 the caller's own, `i` `also[i - 1]`.
     let (map, own) = offered(session, store, who, notes, space).await?;
     let mut maps = vec![map];
@@ -3519,6 +3522,10 @@ async fn route(
         crate::phases::mark("other scopes");
     }
     if candidates.is_empty() {
+        // A person with no advice of their own yet has nothing to note: the team's lines answer.
+        if !mine {
+            crate::advice_lookups::step(mine, crate::advice_lookups::outcome::NO_LINES, None);
+        }
         return Ok(None);
     }
     // What a line from another scope is keyed with before its own key: `<scope>#`.
@@ -3571,6 +3578,9 @@ async fn route(
                 Ok(pick) => Some(pick),
                 Err(e) => {
                     eprintln!("advice: the decisions model failed, the chat router routes: {e:#}");
+                    crate::advice_lookups::trouble(&format!(
+                        "the decisions model failed, so the chat router routed: {e:#}"
+                    ));
                     None
                 }
             }
@@ -3596,6 +3606,7 @@ async fn route(
         }
         Some(None) => {
             crate::phases::mark("routed");
+            crate::advice_lookups::step(mine, crate::advice_lookups::outcome::NO_MATCH, None);
             return Ok(None);
         }
         None => {
@@ -3664,6 +3675,7 @@ async fn route(
                 } else {
                     eprintln!("advice: no line of {of} fits the question");
                 }
+                crate::advice_lookups::step(mine, crate::advice_lookups::outcome::NO_MATCH, None);
                 return Ok(None);
             };
             (i, shortlist)
@@ -3745,6 +3757,11 @@ async fn route(
             space.tag(),
             lines[i].0
         );
+        crate::advice_lookups::step(
+            mine,
+            crate::advice_lookups::outcome::NO_ADVICE,
+            Some(format!("{}{}", space.tag(), lines[i].0)),
+        );
         return Ok(None);
     }
     let noted = note.is_some();
@@ -3753,13 +3770,16 @@ async fn route(
         Some(d) => crate::advice_route::fits(d, question, &text).await,
         None => crate::advice_route::fits_chat(router, question, &text).await,
     };
+    let key = format!("{}{}", space.tag(), lines[i].0);
     if !fits {
+        crate::advice_lookups::step(mine, crate::advice_lookups::outcome::OFF_TASK, Some(key));
         return Ok(None);
     }
+    crate::advice_lookups::step(mine, crate::advice_lookups::ROUTED, Some(key.clone()));
     // A procedure left out to fit is named in the text, not served.
     served.truncate(served.len().saturating_sub(dropped));
     Ok(Some(Advised {
-        key: format!("{}{}", space.tag(), lines[i].0),
+        key,
         // Another scope's note is served as its procedures would be: a session here neither counts nor revisits it.
         note: noted && from == 0,
         text,

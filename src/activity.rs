@@ -77,7 +77,155 @@ pub fn view(entries: &[Logged], user: Option<&str>, since: i64, limit: usize) ->
         .collect();
     mine.sort_by_key(|l| std::cmp::Reverse(l.updated_at.max(l.asked_at)));
     let shown: Vec<Value> = mine.iter().take(limit).map(|l| entry(l)).collect();
-    json!({"people": summary, "entries": shown, "more": mine.len() > limit})
+    let serving = serving(mine.iter().map(|l| **l), since);
+    json!({"people": summary, "entries": shown, "more": mine.len() > limit, "serving": serving})
+}
+
+/// Lookups and sessions counted together: how many, how many gave advice, and what the rest came to.
+#[derive(Default)]
+struct Tally {
+    sessions: usize,
+    /// Sessions served at least one note (their `served`, kept since sessions began).
+    sessions_served: usize,
+    /// Sessions in the holdout arm that had advice withheld.
+    sessions_withheld: usize,
+    lookups: usize,
+    served: usize,
+    outcomes: BTreeMap<String, usize>,
+}
+
+impl Tally {
+    fn session(&mut self, l: &Logged) {
+        let Some(s) = &l.session else { return };
+        self.sessions += 1;
+        self.sessions_served += usize::from(!s.served.is_empty());
+        self.sessions_withheld += usize::from(!s.withheld.is_empty());
+    }
+
+    fn lookup(&mut self, o: &str) {
+        self.lookups += 1;
+        self.served += usize::from(crate::advice_lookups::outcome::served(o));
+        *self.outcomes.entry(o.to_string()).or_default() += 1;
+    }
+
+    fn json(&self) -> Value {
+        json!({"sessions": self.sessions, "sessions_served": self.sessions_served,
+               "sessions_withheld": self.sessions_withheld, "lookups": self.lookups, "served": self.served,
+               "outcomes": self.outcomes})
+    }
+}
+
+/// When advice was served and when it wasn't, over `entries`' sessions and their lookups since `since` (µs): in sum,
+/// by outcome, by moment, by caller (people, or programs: sessions a program ran, [`crate::sessions::automated`]),
+/// by person and by harness; the notes served most, and the kinds of task most often matched with no advice to serve
+/// or judged off-task. Sessions kept before lookups were recorded count in `sessions` and `sessions_served` only:
+/// `lookups_since` says from when lookups are known.
+fn serving<'a>(entries: impl Iterator<Item = &'a Logged>, since: i64) -> Value {
+    use crate::advice_lookups::outcome;
+    let (mut all, mut moments, mut callers) = (
+        Tally::default(),
+        BTreeMap::<String, Tally>::new(),
+        BTreeMap::<&str, Tally>::new(),
+    );
+    let (mut people, mut harnesses) = (
+        BTreeMap::<String, Tally>::new(),
+        BTreeMap::<String, Tally>::new(),
+    );
+    let (mut top_served, mut no_advice, mut off_task) = (
+        BTreeMap::<String, (usize, BTreeSet<&str>)>::new(),
+        BTreeMap::<String, usize>::new(),
+        BTreeMap::<String, usize>::new(),
+    );
+    let mut first: Option<i64> = None;
+    for l in entries {
+        let Some(s) = &l.session else { continue };
+        let caller = if crate::sessions::automated(l) {
+            "programs"
+        } else {
+            "people"
+        };
+        let harness = s.harness.clone().unwrap_or_else(|| "unknown".into());
+        all.session(l);
+        callers.entry(caller).or_default().session(l);
+        people.entry(l.asker.clone()).or_default().session(l);
+        harnesses.entry(harness.clone()).or_default().session(l);
+        for k in &s.served {
+            top_served
+                .entry(k.clone())
+                .or_default()
+                .1
+                .insert(l.answer_id.as_str());
+        }
+        for x in s.lookups.iter().filter(|x| x.at >= since) {
+            first = Some(first.map_or(x.at, |f| f.min(x.at)));
+            let o = x.outcome.as_str();
+            all.lookup(o);
+            moments.entry(x.moment.clone()).or_default().lookup(o);
+            callers.entry(caller).or_default().lookup(o);
+            people.entry(l.asker.clone()).or_default().lookup(o);
+            harnesses.entry(harness.clone()).or_default().lookup(o);
+            if let Some(k) = &x.key {
+                match o {
+                    outcome::SERVED | outcome::SERVED_OWN | outcome::SERVED_PROCEDURES => {
+                        top_served.entry(k.clone()).or_default().0 += 1;
+                    }
+                    outcome::NO_ADVICE => *no_advice.entry(k.clone()).or_default() += 1,
+                    outcome::OFF_TASK => *off_task.entry(k.clone()).or_default() += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let ranked = |m: BTreeMap<String, usize>| -> Vec<Value> {
+        let mut v: Vec<(String, usize)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.into_iter()
+            .take(15)
+            .map(|(key, n)| json!({"key": key, "lookups": n}))
+            .collect()
+    };
+    let mut served: Vec<(String, usize, usize)> = top_served
+        .into_iter()
+        .map(|(k, (n, sessions))| (k, n, sessions.len()))
+        .collect();
+    served.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+    let by = |m: BTreeMap<String, Tally>, name: &str| -> Vec<Value> {
+        let mut v: Vec<(String, Tally)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then(a.0.cmp(&b.0)));
+        v.into_iter()
+            .map(|(k, t)| {
+                let mut j = t.json();
+                j[name] = json!(k);
+                j
+            })
+            .collect()
+    };
+    let mut out = all.json();
+    out["lookups_since"] = json!(first);
+    out["by_moment"] = json!(
+        moments
+            .into_iter()
+            .map(|(k, t)| (k, t.json()))
+            .collect::<BTreeMap<_, _>>()
+    );
+    out["by_caller"] = json!(
+        callers
+            .into_iter()
+            .map(|(k, t)| (k, t.json()))
+            .collect::<BTreeMap<_, _>>()
+    );
+    out["by_person"] = json!(by(people, "user"));
+    out["by_harness"] = json!(by(harnesses, "harness"));
+    out["top_served"] = json!(
+        served
+            .into_iter()
+            .take(15)
+            .map(|(key, lookups, sessions)| json!({"key": key, "lookups": lookups, "sessions": sessions}))
+            .collect::<Vec<_>>()
+    );
+    out["top_no_advice"] = json!(ranked(no_advice));
+    out["top_off_task"] = json!(ranked(off_task));
+    out
 }
 
 fn kind_of(l: &Logged) -> &'static str {
@@ -114,7 +262,7 @@ pub(crate) fn entry(l: &Logged) -> Value {
     if let Some(s) = &l.session {
         v["session"] = json!({"harness": s.harness, "arm": s.arm, "served": s.served,
                               "served_versions": s.served_versions, "withheld": s.withheld, "ended_at": s.ended_at, "ended_by": s.ended_by,
-                              "fires": s.fires, "verdicts": s.verdicts.as_deref()
+                              "fires": s.fires, "lookups": s.lookups, "verdicts": s.verdicts.as_deref()
                                   .and_then(|v| serde_json::from_str::<Value>(v).ok())});
     }
     v

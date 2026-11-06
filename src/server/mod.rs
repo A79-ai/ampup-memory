@@ -5844,17 +5844,24 @@ async fn handle(
             }
             let conversation = args["conversation_so_far"].as_str();
             let also = advice_reads(&state, &store, &session).await;
+            let moment = match lookup_moment(&args) {
+                "agent" => "prompt",
+                m => m,
+            };
             let (served, leads) = tokio::join!(
-                session_advice(
-                    &session,
-                    &store,
-                    (&who, &via),
-                    id,
-                    &question,
-                    conversation,
-                    (format, max_chars, procedures),
-                    (false, args["keep"].as_bool() != Some(false)),
-                    also.clone(),
+                crate::advice_lookups::traced(
+                    moment,
+                    session_advice(
+                        &session,
+                        &store,
+                        (&who, &via),
+                        id,
+                        &question,
+                        conversation,
+                        (format, max_chars, procedures),
+                        (false, args["keep"].as_bool() != Some(false)),
+                        also.clone(),
+                    )
                 ),
                 error_leads(&session, &store, &who, &question, &also),
             );
@@ -5869,16 +5876,23 @@ async fn handle(
         }
         let also = advice_reads(&state, &store, &session).await;
         let (found, leads) = tokio::join!(
-            advice(
-                &session,
-                &store,
-                &who,
-                &question,
-                (format, max_chars, procedures),
-                None,
-                notes,
-                &also,
-            ),
+            crate::advice_lookups::traced("outside", async {
+                let found = advice(
+                    &session,
+                    &store,
+                    &who,
+                    &question,
+                    (format, max_chars, procedures),
+                    None,
+                    notes,
+                    &also,
+                )
+                .await;
+                if let Ok(found) = &found {
+                    crate::advice_lookups::outside(found.as_ref());
+                }
+                found
+            }),
             error_leads(&session, &store, &who, &question, &also),
         );
         return Ok(match found {
@@ -10673,8 +10687,29 @@ fn own_acl(state: &State, who: &Principal, via: &SignIn, what: &str) -> Result<V
 }
 
 /// Opens a session (`crate::sessions::start`) and serves the advice for its opening context, if any. With no
-/// routing model there is no advice, and the session is kept all the same.
+/// routing model there is no advice, and the session is kept all the same. Its lookup is recorded in it
+/// (`crate::advice_lookups`).
 async fn start_session(
+    state: &State,
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    via: &SignIn,
+    args: &Value,
+    agent: bool,
+) -> Result<(
+    crate::qa_log::Logged,
+    std::sync::Arc<crate::sessions::Served>,
+)> {
+    crate::advice_lookups::traced(
+        "start",
+        Box::pin(open_session(state, session, store, who, via, args, agent)),
+    )
+    .await
+}
+
+/// [`start_session`]'s work.
+async fn open_session(
     state: &State,
     session: &Session,
     store: &Store,
@@ -10796,12 +10831,28 @@ async fn session_advice(
     }
     let signed = provenance(who, "");
     if !agent {
-        let arm = l.session.as_ref().map(|s| s.arm.as_str());
-        let found = advice(session, store, who, question, asked, arm, true, &also).await?;
-        let served =
+        let arm = l.session.as_ref().map(|s| s.arm.clone());
+        let served = async {
+            let found = advice(
+                session,
+                store,
+                who,
+                question,
+                asked,
+                arm.as_deref(),
+                true,
+                &also,
+            )
+            .await?;
             crate::sessions::advise(store, session.scope(), who, &signed, l, found, conversation)
-                .await?;
-        return Ok(std::sync::Arc::new(served));
+                .await
+        }
+        .await;
+        if let Err(e) = &served {
+            let lookup = crate::advice_lookups::failed(e);
+            crate::sessions::note_lookup(store, session.scope(), who, id, lookup).await;
+        }
+        return Ok(std::sync::Arc::new(served?));
     }
     // An agent's own call never waits on routing (`routing`). What the session's last step routed after its caller
     // went on is handed on first, whatever this question; one that served nothing gives way to this question.
@@ -10814,30 +10865,38 @@ async fn session_advice(
     }
     let (session, store, who) = (session.clone(), store.clone(), who.clone());
     let (question, conversation) = (question.to_string(), conversation.map(String::from));
+    let id = id.to_string();
     let job = async move {
         let arm = l.session.as_ref().map(|s| s.arm.clone());
-        let routed = Box::pin(advice(
-            &session,
-            &store,
-            &who,
-            &question,
-            asked,
-            arm.as_deref(),
-            true,
-            &also,
-        ));
-        let found = routed.await?;
-        let scope = session.scope();
-        crate::sessions::advise(
-            &store,
-            scope,
-            &who,
-            &signed,
-            l,
-            found,
-            conversation.as_deref(),
-        )
-        .await
+        let served = async {
+            let routed = Box::pin(advice(
+                &session,
+                &store,
+                &who,
+                &question,
+                asked,
+                arm.as_deref(),
+                true,
+                &also,
+            ));
+            let found = routed.await?;
+            crate::sessions::advise(
+                &store,
+                session.scope(),
+                &who,
+                &signed,
+                l,
+                found,
+                conversation.as_deref(),
+            )
+            .await
+        }
+        .await;
+        if let Err(e) = &served {
+            let lookup = crate::advice_lookups::failed(e);
+            crate::sessions::note_lookup(&store, session.scope(), &who, &id, lookup).await;
+        }
+        served
     };
     routing::within(key, job).await
 }
@@ -10878,7 +10937,14 @@ async fn session_moment(
             .await?
             {
                 crate::sessions::StepAdvice::NoNote => None,
-                crate::sessions::StepAdvice::Nothing => Some(NO_NEW_ADVICE.into()),
+                crate::sessions::StepAdvice::Nothing => {
+                    let lookup = crate::advice_lookups::finish(
+                        crate::advice_lookups::outcome::STEP_NOTHING,
+                        None,
+                    );
+                    crate::sessions::note_lookup(store, session.scope(), who, id, lookup).await;
+                    Some(NO_NEW_ADVICE.into())
+                }
                 crate::sessions::StepAdvice::Lines(t) => Some(t),
             },
         );
@@ -10894,9 +10960,18 @@ async fn session_moment(
         conversation,
     ))
     .await?;
+    use crate::advice_lookups::{finish, outcome};
     Ok(match cut {
-        Some((situation, text)) => Some(format!("Situation: `{situation}`\n{text}")),
-        None if moment == crate::sessions::Moment::Done => Some(NO_NEW_ADVICE.into()),
+        Some((situation, text)) => {
+            let lookup = finish(outcome::REVISITED, Some(&situation));
+            crate::sessions::note_lookup(store, session.scope(), who, id, lookup).await;
+            Some(format!("Situation: `{situation}`\n{text}"))
+        }
+        None if moment == crate::sessions::Moment::Done => {
+            let lookup = finish(outcome::NOTHING_NEW, None);
+            crate::sessions::note_lookup(store, session.scope(), who, id, lookup).await;
+            Some(NO_NEW_ADVICE.into())
+        }
         None => None,
     })
 }
@@ -10906,6 +10981,46 @@ async fn session_moment(
 /// (`crate::sessions::useful`), and what isn't is answered as no new advice.
 #[allow(clippy::too_many_arguments)]
 async fn get_advice_tool(
+    state: &State,
+    session: &Session,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    writes: Writes,
+    args: &Value,
+) -> Result<String> {
+    crate::advice_lookups::traced(
+        lookup_moment(args),
+        Box::pin(advise_tool(
+            state, session, store, scope, who, via, writes, args,
+        )),
+    )
+    .await
+}
+
+/// Where in its session an advice call was asked (`crate::advice_lookups::Lookup::moment`): the moment it names,
+/// else a hook's prompt (a hook fits advice to its context, `max_chars`) or the agent's own call.
+fn lookup_moment(args: &Value) -> &'static str {
+    match args["moment"].as_str() {
+        Some("fork") => "fork",
+        Some("stuck") => "stuck",
+        Some("done") => "done",
+        Some("next") => "next",
+        _ if args["session_id"]
+            .as_str()
+            .is_none_or(|i| i.trim().is_empty()) =>
+        {
+            "outside"
+        }
+        _ if args["max_chars"].is_null() => "agent",
+        _ => "prompt",
+    }
+}
+
+/// [`get_advice_tool`]'s work, its lookup traced.
+#[allow(clippy::too_many_arguments)]
+async fn advise_tool(
     state: &State,
     session: &Session,
     store: &Store,
@@ -10954,7 +11069,14 @@ async fn get_advice_tool(
         return Ok(text);
     }
     let id = args["session_id"].as_str().unwrap_or_default();
+    use crate::advice_lookups::{finish, outcome};
+    let situation = text
+        .strip_prefix("Situation: `")
+        .and_then(|t| t.split_once('`'))
+        .map(|(k, _)| k.to_string());
     if !crate::sessions::under_cap(scope, who, id) {
+        let lookup = finish(outcome::STEP_NOTHING, situation.as_deref());
+        crate::sessions::note_lookup(store, scope, who, id, lookup).await;
         return Ok(NO_NEW_ADVICE.into());
     }
     let useful = crate::sessions::useful(
@@ -10964,6 +11086,15 @@ async fn get_advice_tool(
     )
     .await
     .map_err(runs_error)?;
+    let lookup = finish(
+        if useful {
+            outcome::STEP_HANDED
+        } else {
+            outcome::STEP_NOT_USEFUL
+        },
+        situation.as_deref(),
+    );
+    crate::sessions::note_lookup(store, scope, who, id, lookup).await;
     if !useful {
         return Ok(NO_NEW_ADVICE.into());
     }
@@ -11145,6 +11276,7 @@ async fn get_advice_step(
             error_leads(session, store, who, question, &also),
         );
         found.map(|found| {
+            crate::advice_lookups::outside(found.as_ref());
             let text = match found {
                 Some(a) => format!(
                     "Situation: `{}`\n{}\n\n{}",

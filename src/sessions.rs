@@ -452,13 +452,17 @@ pub async fn opened(
     mut l: Logged,
     found: Option<crate::advice::Advised>,
 ) -> Result<Served> {
-    let served = match serve(store, scope, l.session.as_mut().expect("a session"), found).await {
+    let s = l.session.as_mut().expect("a session");
+    let served = match serve(store, scope, s, found).await {
         Ok((served, _)) => served,
         Err(e) => {
             abandon(scope, &l);
             return Err(e);
         }
     };
+    if let Some(lookup) = looked_up(&served) {
+        crate::advice_lookups::keep(&mut s.lookups, lookup);
+    }
     let asker = l.asker.clone();
     put(store, scope, &asker, l);
     Ok(served)
@@ -1088,6 +1092,53 @@ pub enum Served {
     Pending,
 }
 
+/// The lookup under way (`crate::advice_lookups`), come to what the session was `served`; none outside one, and
+/// none while it is still routing (the routing job records its own outcome when it ends).
+fn looked_up(served: &Served) -> Option<crate::advice_lookups::Lookup> {
+    use crate::advice_lookups::{finish, outcome};
+    match served {
+        Served::Note { situation, .. } if situation.starts_with(crate::advice::MINE_KEY) => {
+            finish(outcome::SERVED_OWN, Some(situation))
+        }
+        Served::Note { situation, .. } => finish(outcome::SERVED, Some(situation)),
+        Served::Procedures { situation, .. } => finish(outcome::SERVED_PROCEDURES, Some(situation)),
+        Served::Again { situation } => finish(outcome::AGAIN, Some(situation)),
+        Served::Withheld => finish(outcome::WITHHELD, None),
+        Served::None => finish(outcome::NO_MATCH, None),
+        Served::Pending => None,
+    }
+}
+
+/// Records lookup `lookup` in open session `id` of `who`: a later moment's or a hook step's, which writes no other
+/// step, or one that failed. Best effort: a session that can't be read now keeps no record of it.
+pub async fn note_lookup(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    lookup: Option<crate::advice_lookups::Lookup>,
+) {
+    let Some(lookup) = lookup else { return };
+    match Box::pin(find(store, scope, who, id)).await {
+        Ok(mut l) => {
+            if let Some(h) = BUFFER
+                .lock()
+                .unwrap()
+                .get(&(scope.namespace(), id.to_string()))
+            {
+                l = h.l.clone();
+            }
+            let Some(s) = l.session.as_mut() else { return };
+            if s.ended_at.is_some() {
+                return;
+            }
+            crate::advice_lookups::keep(&mut s.lookups, lookup);
+            put(store, scope, who.user(), l);
+        }
+        Err(e) => eprintln!("advice: session {id}'s lookup wasn't recorded: {e:#}"),
+    }
+}
+
 /// Records an advice step of open session `l`: the routed note `found` (served, or withheld in the holdout
 /// arm) and the conversation so far, kept (redacted) as an episode of the asker's own signed `signed`, which
 /// the log names: the log never holds the conversation itself.
@@ -1106,7 +1157,11 @@ pub async fn advise(
         return Err(refuse(format!("session {id} has ended")));
     }
     let kept = keep_conversation(store, scope, who, signed, &id, s, conversation).await?;
-    let (served, changed) = serve(store, scope, s, found).await?;
+    let (served, mut changed) = serve(store, scope, s, found).await?;
+    if let Some(lookup) = looked_up(&served) {
+        crate::advice_lookups::keep(&mut s.lookups, lookup);
+        changed = true;
+    }
     if let Served::Procedures {
         situation, text, ..
     } = &served
@@ -1586,6 +1641,7 @@ pub async fn useful(task: &str, conversation: &str, advice: &str) -> Result<bool
     );
     let answers = d.decide(&state, vec![("useful".into(), question)]).await?;
     let p = answers.get("useful").map_or(0.0, |a| a.likely());
+    crate::advice_lookups::fitted(p);
     eprintln!("advice useful: {p:.2} (bar {min})");
     Ok(p >= min)
 }

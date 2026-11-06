@@ -120,6 +120,10 @@ pub struct SessionPart {
     /// ([`crate::sessions::judge`] reads that one, not the note as it is now).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub served_versions: BTreeMap<String, String>,
+    /// What each advice lookup in it came to, its newest [`crate::advice_lookups::MAX`]: served, or why not
+    /// (`crate::advice_lookups`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lookups: Vec<crate::advice_lookups::Lookup>,
 }
 
 /// Records an answer, or (with `answer_id`) rates one `who` logged before. Returns its id.
@@ -602,7 +606,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
             (oo("harness"), oo("arm"), oo("served"), oo("withheld"));
         let (conversation, verdicts, acl) = (oo("conversation"), oo("verdicts"), oo("acl"));
         let (ended_by, fires, branch) = (oo("ended_by"), oo("fires"), oo("branch"));
-        let served_versions = oo("served_versions");
+        let (served_versions, lookups) = (oo("served_versions"), oo("lookups"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -668,6 +672,10 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                                 .unwrap_or_default(),
                             branch: branch[i].clone(),
                             served_versions: served_versions[i]
+                                .as_deref()
+                                .and_then(|v| serde_json::from_str(v).ok())
+                                .unwrap_or_default(),
+                            lookups: lookups[i]
                                 .as_deref()
                                 .and_then(|v| serde_json::from_str(v).ok())
                                 .unwrap_or_default(),
@@ -802,6 +810,15 @@ impl StoreQaLog for Store {
                             (!s.served_versions.is_empty()).then(|| {
                                 serde_json::to_string(&s.served_versions).unwrap_or_default()
                             })
+                        })
+                    }),
+                ),
+                (
+                    "lookups",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            (!s.lookups.is_empty())
+                                .then(|| serde_json::to_string(&s.lookups).unwrap_or_default())
                         })
                     }),
                 ),
