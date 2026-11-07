@@ -14,6 +14,7 @@
 //! | `directory_blocked` | the directory log holds a change newer than this engine reads | | while it holds |
 //! | `extraction_backlog` | episodes the extraction round finds waiting, above 100 for 15 min | while it holds | |
 //! | `store_commit_failures` | store commits that failed over the last 10 min | 1 or more | more than 5 |
+//! | `advice_slow` | advice routes that took longer than an agent's `get_advice` waits (`MEMSTORE_ADVICE_ASK_WAIT_MS`, 30 s) over the last 10 min | 1 or more | more than 5 |
 //! | `key_expiry` | an API key used in the last 7 days expires within 3 days (one issued for 3 days or less is left out: it lapses as it was made to); requests refused for an expired API key over the last 10 min | a key expiring | a key refused |
 //!
 //! An alert fires once its condition held on [`FIRE_AFTER`] evaluations in a row, and resolves once it was
@@ -74,6 +75,9 @@ pub const EXTRACTION_BACKLOG_FOR: TimeDelta = TimeDelta::minutes(15);
 /// `store_commit_failures` looks back this far; more failures than this in it is critical.
 pub const COMMIT_WINDOW: TimeDelta = TimeDelta::minutes(10);
 pub const COMMIT_FAILURES_CRITICAL: u64 = 5;
+/// `advice_slow` looks back this far; more slow routes than this in it is critical.
+pub const SLOW_ADVICE_WINDOW: TimeDelta = TimeDelta::minutes(10);
+pub const SLOW_ADVICE_CRITICAL: u64 = 5;
 /// `key_expiry`: a key used within [`KEY_USED_WITHIN`] that expires within [`KEY_EXPIRES_WITHIN`] is a
 /// warning (a key nobody uses can lapse quietly), unless it was issued for [`KEY_EXPIRES_WITHIN`] or less:
 /// such a key is inside the window from its first use, so the warning would hold its whole life and say
@@ -108,6 +112,8 @@ pub struct Readings {
     pub commit_failures: u64,
     /// Requests refused because their API key had expired.
     pub expired_key_refusals: u64,
+    /// Advice routes slower than an agent's `get_advice` waits.
+    pub slow_advice_routes: u64,
     /// API keys used within [`KEY_USED_WITHIN`] that expire within [`KEY_EXPIRES_WITHIN`] ([`keys_expiring`]).
     pub keys_expiring: u64,
 }
@@ -160,6 +166,7 @@ impl Combined {
                 t.expired_key_refusals += r
                     .expired_key_refusals
                     .saturating_sub(was.expired_key_refusals);
+                t.slow_advice_routes += r.slow_advice_routes.saturating_sub(was.slow_advice_routes);
                 if t.latency.is_empty() {
                     t.latency = r.latency.iter().map(|&(le, _)| (le, 0)).collect();
                 }
@@ -409,6 +416,10 @@ impl Evaluator {
         let expired = r
             .expired_key_refusals
             .saturating_sub(keys.expired_key_refusals);
+        let advice = self.before(now, SLOW_ADVICE_WINDOW).unwrap_or(&zero);
+        let slow = r
+            .slow_advice_routes
+            .saturating_sub(advice.slow_advice_routes);
         if r.extraction_backlog > EXTRACTION_BACKLOG_MAX {
             self.backlog_since.get_or_insert(now);
         } else {
@@ -451,6 +462,14 @@ impl Evaluator {
                 },
             ),
             (
+                AlertName::AdviceSlow,
+                match slow {
+                    0 => None,
+                    n if n > SLOW_ADVICE_CRITICAL => Some(Severity::Critical),
+                    _ => Some(Severity::Warning),
+                },
+            ),
+            (
                 AlertName::KeyExpiry,
                 if expired > 0 {
                     Some(Severity::Critical)
@@ -465,7 +484,10 @@ impl Evaluator {
     pub fn step(&mut self, now: DateTime<Utc>, r: &Readings) -> Vec<AlertEvent> {
         let conditions = self.conditions(now, r);
         self.history.push_back((now, r.clone()));
-        let longest = HTTP_WINDOW.max(COMMIT_WINDOW).max(KEY_REFUSAL_WINDOW);
+        let longest = HTTP_WINDOW
+            .max(COMMIT_WINDOW)
+            .max(KEY_REFUSAL_WINDOW)
+            .max(SLOW_ADVICE_WINDOW);
         while self.history.len() > 1 && self.history[1].0 <= now - longest {
             self.history.pop_front();
         }

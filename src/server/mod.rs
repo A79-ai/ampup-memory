@@ -487,6 +487,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
+    metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
     metrics.register(Box::new(crate::metrics::WRITER_LEASE_HELD.clone()));
@@ -8342,6 +8343,7 @@ fn alert_readings(state: &State, dirs: &[std::path::PathBuf]) -> crate::alerts::
         extraction_backlog: crate::metrics::EXTRACTION_BACKLOG.get().max(0) as u64,
         commit_failures: crate::metrics::STORE_COMMIT_FAILURES.get(),
         expired_key_refusals: crate::metrics::EXPIRED_KEY_REFUSALS.get(),
+        slow_advice_routes: routing::SLOW_ROUTES.get(),
         ..Default::default()
     };
     r.from_metrics(&state.metrics);
@@ -10521,6 +10523,8 @@ async fn advice(
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError("advice is routed by a model: this server has none".into()).into());
     };
+    // A route slower than an agent's get_advice waits is counted (the `advice_slow` alert).
+    let _timed = routing::Timed::start();
     let own_notes = notes;
     let notes = if notes {
         crate::sessions::notes_for(store, session.scope(), arm).await?
@@ -10983,7 +10987,8 @@ async fn open_session(
             });
             crate::sessions::opened(&store, session.scope(), opening, found).await
         };
-        let served = routing::within(key, job).await?;
+        let until = std::time::Instant::now() + routing::wait();
+        let served = routing::within(key, job, until).await?;
         crate::phases::mark("advice found");
         return Ok((l, served));
     }
@@ -11179,10 +11184,12 @@ async fn session_advice(
         }
         return Ok(std::sync::Arc::new(served?));
     }
-    // An agent's own call never waits on routing (`routing`). What the session's last step routed after its caller
-    // went on is handed on first, whatever this question; one that served nothing gives way to this question.
+    // An agent's own call waits on routing for at most `routing::ask_wait`, all told. What the session's last step
+    // routed after its caller went on is handed on first, whatever this question; one that served nothing gives way
+    // to this question, routed in what is left of the wait.
+    let until = std::time::Instant::now() + routing::ask_wait();
     let key = (session.scope().namespace(), l.answer_id.clone());
-    if let Some(taken) = routing::take(&key).await {
+    if let Some(taken) = routing::take(&key, until).await {
         let taken = taken?;
         if !matches!(*taken, Served::None | Served::Withheld) {
             return Ok(taken);
@@ -11223,7 +11230,7 @@ async fn session_advice(
         }
         served
     };
-    routing::within(key, job).await
+    routing::within(key, job, until).await
 }
 
 /// A later moment of session `id` (`crate::sessions::revisit`): the note served earlier, cut to the moment, with no

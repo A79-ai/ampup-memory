@@ -1,7 +1,8 @@
-//! An agent's own `start_session` and `get_advice` never wait on routing: against a routing model that takes 3 s,
-//! an agent's session opens within the server's wait (`MEMSTORE_ADVICE_WAIT_MS`) with its advice pending, and the
-//! session's next `get_advice`, whatever it asks, hands on what the routing picked. A hook's call (one that fits
-//! the advice to its context, `max_chars`) still waits for the advice.
+//! An agent's own `start_session` never waits on routing: against a routing model that takes 3 s, an agent's
+//! session opens within the server's wait (`MEMSTORE_ADVICE_WAIT_MS`) with its advice pending. The session's next
+//! `get_advice`, whatever it asks, waits for that routing (up to `MEMSTORE_ADVICE_ASK_WAIT_MS`) and hands on what
+//! it picked, rather than answering "still being looked up". A hook's call (one that fits the advice to its
+//! context, `max_chars`) still waits for the advice.
 
 use std::time::{Duration, Instant};
 
@@ -195,8 +196,8 @@ async fn an_agents_session_opens_before_its_advice_is_routed() {
     let started: Value = serde_json::from_str(&said).unwrap();
     assert!(started["advice_pending"].is_string(), "{said}");
     let sid = started["session_id"].as_str().unwrap().to_string();
-    // Its next get_advice, whatever it asks, hands on the pick once the routing is done.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Its next get_advice, asked at once and whatever it asks, waits for the routing still going and hands on its
+    // pick: a host without hooks (ChatGPT, Codex) gets the advice it asked for, not "still being looked up".
     let (said, took) = tool(
         port,
         "get_advice",
@@ -205,7 +206,7 @@ async fn an_agents_session_opens_before_its_advice_is_routed() {
     .await;
     assert!(said.contains("ship-release"), "{said}");
     assert!(said.contains("Procedure: ship-release"), "{said}");
-    assert!(took < Duration::from_secs(2), "get_advice took {took:?}");
+    assert!(took < Duration::from_secs(6), "get_advice took {took:?}");
 
     // A hook's start (it fits the advice to its context) waits for the advice, as before.
     let (said, took) = tool(
