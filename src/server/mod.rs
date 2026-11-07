@@ -25,6 +25,7 @@ use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, se
 use crate::{audit, auth, metrics};
 use reads::Reads;
 
+mod advice_calls;
 mod agent_run;
 mod cards;
 pub mod cell;
@@ -4584,6 +4585,8 @@ async fn handle(
         .unwrap_or("-")
         .to_string();
     let (source, caller_token, via_iap) = state.pick(req.headers());
+    // The app the call came from, for the advice log (`advice_calls`).
+    let app = advice_calls::app_of(req.headers());
     // `/remember` carries a hook's whole session.
     let max_body = if ingest || remember_route {
         MAX_INGEST_BODY
@@ -5594,7 +5597,7 @@ async fn handle(
             &who,
             (writes, &via),
             (view.as_of.as_deref(), view.browser),
-            acting.is_some(),
+            (acting.is_some(), &app),
             &body,
         )
         .await;
@@ -5795,6 +5798,7 @@ async fn handle(
         }
         let store = state.store.read().unwrap().clone();
         let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
+        let began = Instant::now();
         let done = match path.as_str() {
             "/sessions/end" => end_session(&state, &store, &scope, &who, &via, &args).await,
             // What became of a PR, for the caller's sessions that opened or pushed to it.
@@ -5807,6 +5811,19 @@ async fn handle(
                     v
                 }),
         };
+        if path == "/sessions" {
+            let text = done.as_ref().map(Value::to_string).map_err(|_| ());
+            advice_calls::log(
+                scope.org_name(),
+                who.user(),
+                &app,
+                "/sessions",
+                done.as_ref().ok().and_then(|v| v["session_id"].as_str()),
+                "start",
+                advice_calls::outcome(text.as_deref().map_err(|_| ())),
+                began.elapsed(),
+            );
+        }
         return Ok(match done {
             Ok(v) => reply(StatusCode::OK, v),
             Err(e) => sessions_reply(e),
@@ -5892,6 +5909,21 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let args = said_redacted(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+        let began = Instant::now();
+        let logged = |answer: Result<&Value, ()>, session: Option<&str>| {
+            let text = answer.map(Value::to_string);
+            let moment = args["moment"].as_str().unwrap_or("prompt");
+            advice_calls::log(
+                scope.org_name(),
+                who.user(),
+                &app,
+                "/advice",
+                session,
+                moment,
+                advice_calls::outcome(text.as_deref().map_err(|_| ())),
+                began.elapsed(),
+            );
+        };
         // `files`: review checks keyed by the files a change touches (`crate::advice_files`), not a routed answer.
         if !args["files"].is_null() {
             return Ok(match advice_files(&session, &store, &who, &args).await {
@@ -6004,8 +6036,10 @@ async fn handle(
                 ),
                 error_leads(&session, &store, &who, &question, &also),
             );
+            let served = served.map(|s| served_json(&s));
+            logged(served.as_ref().map_err(|_| ()), Some(id));
             return Ok(match served {
-                Ok(served) => reply(StatusCode::OK, with_leads(served_json(&served), &leads)),
+                Ok(served) => reply(StatusCode::OK, with_leads(served, &leads)),
                 Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": e.to_string()}),
@@ -6034,11 +6068,10 @@ async fn handle(
             }),
             error_leads(&session, &store, &who, &question, &also),
         );
+        let found = found.map(crate::advice::served);
+        logged(found.as_ref().map_err(|_| ()), None);
         return Ok(match found {
-            Ok(found) => reply(
-                StatusCode::OK,
-                with_leads(crate::advice::served(found), &leads),
-            ),
+            Ok(found) => reply(StatusCode::OK, with_leads(found, &leads)),
             Err(e) => match e.downcast_ref::<ToolError>() {
                 Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
                 None => {
@@ -9316,7 +9349,7 @@ async fn mcp(
     who: &Principal,
     (writes, via): (Writes, &SignIn),
     (as_of, browser): (Option<&str>, bool),
-    acting: bool,
+    (acting, app): (bool, &str),
     body: &[u8],
 ) -> Option<Value> {
     // The caller's own scope: every tool but search_memory and get_episode reads and writes it alone.
@@ -9499,8 +9532,17 @@ async fn mcp(
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or_default();
             // The advice and session tools carry what a person typed: masked before anything reads it.
-            let said = matches!(name, "get_advice" | "start_session" | "end_session")
-                .then(|| said_redacted(req["params"]["arguments"].clone()));
+            let said = matches!(name, "get_advice" | "start_session" | "end_session").then(|| {
+                let mut a = said_redacted(req["params"]["arguments"].clone());
+                // A session an agent opens without naming its client is kept under the app the call came from.
+                if a.is_object()
+                    && a["harness"].as_str().is_none_or(|h| h.trim().is_empty())
+                    && app != "-"
+                {
+                    a["harness"] = json!(app);
+                }
+                a
+            });
             let args = said.as_ref().unwrap_or(&req["params"]["arguments"]);
             let store = state.store.read().unwrap().clone();
             if acting && !ACTING_TOOLS.contains(&name) {
@@ -9946,6 +9988,35 @@ async fn mcp(
             let took = started.elapsed();
             if took >= slow_after() {
                 eprintln!("slow mcp tool: {name} in {} ms", took.as_millis());
+            }
+            if matches!(name, "start_session" | "get_advice") {
+                let answer = result.as_deref().map_err(|_| ());
+                let session = match name {
+                    "start_session" => answer
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                        .and_then(|v| v["session_id"].as_str().map(String::from)),
+                    _ => args["session_id"]
+                        .as_str()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| answer.ok().and_then(advice_calls::session_named)),
+                };
+                let moment = match name {
+                    "start_session" => "start",
+                    _ if !args["event"].is_null() => "event",
+                    _ => args["moment"].as_str().unwrap_or("agent"),
+                };
+                advice_calls::log(
+                    scope.org_name(),
+                    who.user(),
+                    app,
+                    &format!("mcp:{name}"),
+                    session.as_deref(),
+                    moment,
+                    advice_calls::outcome(answer),
+                    took,
+                );
             }
             if result.is_ok() {
                 use crate::usage::Op;
@@ -11690,7 +11761,12 @@ async fn get_advice_step(
     } else if writes == Writes::Scope && (via.person || state.fixed()) {
         // No session yet: this call opens one, so an agent that skipped start_session is
         // still followed to its end.
-        let mut opening = json!({"harness": "mcp", "context": question});
+        // Under the app the call came from (`mcp` when it named none).
+        let harness = args["harness"]
+            .as_str()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or("mcp");
+        let mut opening = json!({"harness": harness, "context": question});
         if let Ok(Some(p)) = procedures {
             opening["procedures"] = json!(p);
         }
