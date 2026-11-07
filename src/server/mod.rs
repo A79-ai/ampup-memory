@@ -1714,7 +1714,11 @@ async fn listen(
                 let state = state.clone();
                 async move {
                     // Counted and timed by route template and status: never the caller's own path.
-                    let route = audit::route(req.uri().path());
+                    // `/mcp/hook` is `/mcp` (the hooks' address for it), counted with it.
+                    let route = match req.uri().path() {
+                        "/mcp/hook" => "/mcp",
+                        p => audit::route(p),
+                    };
                     let started = Instant::now();
                     // Its lines name the org it selected, then the one its scope is in (`log_org`).
                     let selected = selection(&req).0;
@@ -4188,6 +4192,10 @@ async fn handle(
         ));
     }
     let path = req.uri().path().to_string();
+    // `/mcp/hook` is `/mcp` for memstore's own hook client, an address no MCP host is configured with, so a model
+    // never reaches it: only there does get_advice take the arguments that keep or record what it carries.
+    let hook = path == "/mcp/hook";
+    let path = if hook { "/mcp".to_string() } else { path };
     // The readiness probe, without credentials and saying nothing about anyone's memory: the start's warm-up
     // is done (or gave up at its bound), so a caller sent here doesn't pay for it. A rolling deploy waits
     // for it before moving traffic. (Liveness is any other unknown GET, `/health` or `/healthz`: `{"ok": true}`
@@ -5597,7 +5605,7 @@ async fn handle(
             &who,
             (writes, &via),
             (view.as_of.as_deref(), view.browser),
-            (acting.is_some(), &app),
+            (acting.is_some(), &app, hook),
             &body,
         )
         .await;
@@ -9353,7 +9361,7 @@ async fn mcp(
     who: &Principal,
     (writes, via): (Writes, &SignIn),
     (as_of, browser): (Option<&str>, bool),
-    (acting, app): (bool, &str),
+    (acting, app, hook): (bool, &str, bool),
     body: &[u8],
 ) -> Option<Value> {
     // The caller's own scope: every tool but search_memory and get_episode reads and writes it alone.
@@ -9469,6 +9477,7 @@ async fn mcp(
             if may_read && may_write && writes == Writes::Scope {
                 tools.as_array_mut().unwrap().push(json!({
                     "name": "forget_memory",
+                    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
                     "description": "Forget something you remembered (remember_memory), by the episode id it \
                         answered with: no one reads it or the facts drawn from it any more. Only its author may. \
                         Given `matching` (words of it) instead, it forgets nothing: it lists your notes that hold \
@@ -9480,6 +9489,7 @@ async fn mcp(
                 }));
                 tools.as_array_mut().unwrap().push(json!({
                     "name": "close_memory",
+                    "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false},
                     "description": "End a fact that stopped being true (an owner left, a decision was reversed), by \
                         the fact_id search_memory shows, with the reason as evidence. The fact keeps its history \
                         (as_of still shows it); it ends for those who may read the reason. `when` (RFC 3339 or \
@@ -9546,9 +9556,9 @@ async fn mcp(
                     a["harness"] = json!(app);
                 }
                 // An agent's get_advice is read-only: the arguments that keep or record what it says are the
-                // hooks' alone.
+                // hooks' alone (`/mcp/hook`; memstore-client 0.1.15 sent them to `/mcp` as `memstore-hook`).
                 if name == "get_advice"
-                    && !advice_calls::from_hook(app)
+                    && !(hook || advice_calls::from_hook(app))
                     && let Some(o) = a.as_object_mut()
                 {
                     for k in advice_calls::HOOK_ONLY {
@@ -10472,6 +10482,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
     if answer_model().is_some() {
         tools.push(json!({
             "name": "ask_memory",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Answer a question from the team memory: the best-matching facts plus excerpts of the \
                 episodes they cite, answered by Gemini with [episode <id>] citations. Says \"unknown\" when the \
                 memory doesn't cover it.",
@@ -10488,6 +10499,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
 fn skills_tool() -> Value {
     json!({
         "name": "skills",
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
         "description": "Skills this memory has: those learned from this organization's past runs (what got the \
             right outcome in a kind of task, and the pitfalls of the runs that didn't), and those compiled from its \
             documents (numbered steps with the exact tools, values and checks, and an AIP step graph for each). \
@@ -12139,6 +12151,8 @@ fn aggregate_every() -> Result<Duration> {
 fn brief_tool(kind: &str) -> Value {
     json!({
         "name": "get_brief",
+        // `refresh` re-summarises from what the memory already holds: nothing the caller says is kept.
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
         "description": format!("Where a {kind} stands, in one read: each element the schema scores, with its score and \
             the facts behind it, the gaps, the open and closed items (commitments, objections, asks) with what was \
             said about them, and the {kind}'s current facts, each citing the moment it comes from. Read it first \
@@ -12291,6 +12305,7 @@ fn runs_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "record_run",
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
             "description": "Call it once, at the end of a task, to record the run: the task; a condensed trace, \
                 each step what you did, the tool calls you made and the key result; the outcome; and the advice \
                 key get_advice named. Also the fact ids you used, if any (only facts you read here). The trace is \
@@ -12305,6 +12320,7 @@ fn runs_tools() -> Vec<Value> {
         }),
         json!({
             "name": "reward_run",
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
             "description": "Once a run's outcome is known, score it from -1 (it went wrong) to 1 (it worked), with a \
                 short reason. Only for runs you recorded.",
             "inputSchema": {"type": "object", "properties": {
@@ -12320,6 +12336,7 @@ fn runs_tools() -> Vec<Value> {
 fn feedback_tool() -> Value {
     json!({
         "name": "feedback_memory",
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         "description": "Say whether a fact helped: positive, or negative / very_negative when it was wrong or \
             stale, with a short reason. One vote per person per fact (a later one replaces yours). Search shows \
             each fact's tally and the reasons given, never who gave them.",
@@ -12335,6 +12352,7 @@ fn feedback_tool() -> Value {
 fn log_answer_tool() -> Value {
     json!({
         "name": "log_answer",
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         "description": "After answering from this memory, record the question and the fact ids the final answer \
             cited (only facts you read here), and optionally the answer and a rating. This is \
             how the memory learns which questions it serves. Answers with the answer_id; to rate it later, call \
@@ -12444,6 +12462,7 @@ fn remember_tool(writes: Writes, scope: &Scope) -> Value {
     };
     json!({
         "name": "remember_memory",
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         "description": description,
         "inputSchema": {"type": "object", "properties": {
             "source": {"type": "string", "description": "Where it came from, e.g. slack:#eng or call:2026-10-11"},

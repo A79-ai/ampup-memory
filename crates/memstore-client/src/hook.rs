@@ -373,6 +373,24 @@ impl Client {
         tool_answer(name, &v)
     }
 
+    /// `get_advice` as the hooks call it, on `/mcp/hook`: the server takes the arguments that keep or record what
+    /// the call carries (`event`, `decide`, `remembered`, `keep`, `max_chars`) there only, never on the `/mcp` an
+    /// agent's host calls. A server from before that route answers 404 (or 405): it is asked on `/mcp` instead.
+    async fn hook_advice(&self, args: Value) -> Result<String> {
+        let call = tool_call("get_advice", &args);
+        let v = match self.post(HOOK_MCP, &call).await {
+            Err(e)
+                if [": 404", ": 405"]
+                    .iter()
+                    .any(|c| format!("{e:#}").contains(c)) =>
+            {
+                self.post("/mcp", &call).await?
+            }
+            v => v?,
+        };
+        tool_answer("get_advice", &v)
+    }
+
     /// A client for where an outbox item was going (its server, org, team and scope), signed in with that
     /// server and org's sign-in, whatever the CLI's context is now. `MEMSTORE_TOKEN` signs in only with the
     /// `MEMSTORE_URL` it was given with.
@@ -596,7 +614,19 @@ async fn send_outbox(budget: Duration) {
         }
         let client = Client::pinned(&item, Duration::from_secs(20));
         let path = item["path"].as_str().unwrap_or("/mcp");
-        let sent = match client.post(path, &item["body"]).await {
+        // A server from before `/mcp/hook` answers it 404 (or 405): asked on `/mcp`, as `Client::hook_advice` does.
+        let posted = match client.post(path, &item["body"]).await {
+            Err(e)
+                if path == HOOK_MCP
+                    && [": 404", ": 405"]
+                        .iter()
+                        .any(|c| format!("{e:#}").contains(c)) =>
+            {
+                client.post("/mcp", &item["body"]).await
+            }
+            posted => posted,
+        };
+        let sent = match posted {
             Ok(v) => match item["tool"].as_str() {
                 Some(name) => tool_answer(name, &v).map(|_| ()),
                 None => Ok(()),
@@ -2257,7 +2287,7 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
         client,
         "keep",
         input,
-        "/mcp",
+        HOOK_MCP,
         call,
         Some("get_advice"),
         kept,
@@ -2265,10 +2295,13 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     Ok(())
 }
 
+/// Where the hooks call `get_advice` ([`Client::hook_advice`]).
+const HOOK_MCP: &str = "/mcp/hook";
+
 /// `get_advice` in the session this harness opened. A session the server says has ended, or isn't
 /// this caller's, is dropped: its markers go, so the next hook opens a new one instead of asking a dead id.
 async fn in_session(client: &Client, input: &Value, args: Value) -> Result<String> {
-    let answered = client.tool("get_advice", kept_unless_off(args)).await;
+    let answered = client.hook_advice(kept_unless_off(args)).await;
     if let Err(e) = &answered
         && session_gone(e)
     {

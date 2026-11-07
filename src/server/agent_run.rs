@@ -168,7 +168,7 @@ pub(super) async fn run(
                 who,
                 (Writes::No, via),
                 (None, true),
-                (false, "memstore-agent"),
+                (false, "memstore-agent", false),
                 body.as_bytes(),
             )
             .await

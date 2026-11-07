@@ -38,8 +38,9 @@ pub(super) fn app_of(headers: &HeaderMap) -> String {
 /// these are the ones that keep or record what it carries (`max_chars` marks a hook's ask, whose question is kept).
 pub(super) const HOOK_ONLY: [&str; 5] = ["max_chars", "event", "decide", "remembered", "keep"];
 
-/// Whether a call came from memstore's own hook client (`memstore-hook/<version>`): a model behind an MCP host
-/// can choose a tool's arguments but not its host's `User-Agent`.
+/// Whether a call to `/mcp` came from memstore-client 0.1.15's hooks (`memstore-hook/<version>`), which sent
+/// the hook-only arguments there; later clients send them to `/mcp/hook`. A model behind an MCP host can choose a
+/// tool's arguments but not its host's `User-Agent`. Drop once 0.1.15 is out of use.
 pub(super) fn from_hook(app: &str) -> bool {
     app == "memstore-hook"
 }
