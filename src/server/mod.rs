@@ -7256,6 +7256,71 @@ async fn directory_change(
         v["scope"] = json!(scope.to_string());
         return Ok(v);
     }
+    if req["op"] == "review_conversation" {
+        // A reviewer's +1 or -1 on one run or ended session (`id`), whoever recorded it, a -1 with what went wrong
+        // (`crate::qa_log::review`): those who may read it as `conversation` does (the org's admins, or the
+        // operator, where the org shows people's activity), never a service key.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't review people's sessions",
+                who.user()
+            ))
+            .into());
+        }
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not review org {org}'s sessions (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Refused(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
+        };
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to review its sessions"
+            ))
+            .into());
+        }
+        let id = req["id"].as_str().unwrap_or_default();
+        let Some(reward) = req["reward"].as_f64() else {
+            return Err(Refused("reward is 1 or -1".into()).into());
+        };
+        let l = crate::qa_log::review(
+            &store,
+            &scope,
+            who.user(),
+            id,
+            reward,
+            req["reason"].as_str(),
+        )
+        .await
+        .map_err(|e| match e.downcast_ref::<crate::qa_log::Refused>() {
+            Some(r) => Refused(r.0.clone()).into(),
+            None => e,
+        })?;
+        eprintln!(
+            "review: {} gave {id} in {scope} {reward:+}",
+            who.user()
+        );
+        return Ok(json!({"org": org, "scope": scope.to_string(), "id": id,
+                         "reward": l.reward, "reward_reason": l.reward_reason}));
+    }
     if req["op"] == "advice_trail" {
         // Where each of the team's notes was proposed, used and validated: who ran what, so the org's admins
         // alone (and the operator), and only where the org shows people's activity.
