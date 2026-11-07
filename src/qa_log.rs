@@ -522,6 +522,80 @@ pub async fn reward_all(
     store.write_qa_rows(scope, who.user(), &rows).await
 }
 
+/// How a reviewer's reward's reason starts ([`review`]): a person who read the trace graded it, neither its
+/// recorder nor a model.
+pub const REVIEWED: &str = "reviewed: ";
+/// Longest reason a reviewer gives, in characters.
+const REVIEW_REASON: usize = 500;
+
+/// Whether `l`'s reward is a reviewer's ([`review`]).
+pub fn reviewed(l: &Logged) -> bool {
+    l.reward.is_some()
+        && l.reward_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(REVIEWED))
+}
+
+/// A reviewer's grade of a run, or of a session that has ended, whoever in `scope` recorded it (the org admins'
+/// `/admin {op: "review_conversation"}`; the caller has checked who may): `reward` is 1 or -1, and a -1 comes with
+/// what went wrong, which is what a note is learned from. It is a row of the entry, written by `actor`, its reason
+/// starting [`REVIEWED`]. The newest review stands over every row of the entry that isn't one ([`list`]): a row
+/// rewritten from a read taken before the review landed (a session's step, the judge's verdicts, a PR event)
+/// never drops it, and a recorder's later `reward_run` doesn't replace it; a later review does. A session still
+/// open is refused: it is graded once it has ended. Returns the entry as it now stands.
+pub async fn review(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    id: &str,
+    reward: f64,
+    reason: Option<&str>,
+) -> Result<Logged> {
+    let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
+    if reward != 1.0 && reward != -1.0 {
+        return Err(refuse(format!(
+            "a review's reward is 1 or -1, not {reward}"
+        )));
+    }
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| r.chars().count() > REVIEW_REASON) {
+        return Err(refuse(format!(
+            "a review's reason is at most {REVIEW_REASON} characters"
+        )));
+    }
+    let reason = match reason {
+        Some(r) => r,
+        None if reward < 0.0 => {
+            return Err(refuse(
+                "a -1 says what went wrong (reason): it is what advice learns from".into(),
+            ));
+        }
+        None => "right, as a person who read the trace found it",
+    };
+    // Fresh, and with the session rows this server holds for its next flush over the log's: a session that has
+    // ended here is reviewable before its end is written.
+    store.invalidate(&scope.namespace(), QA_LOG);
+    let Some(was) = crate::sessions::list(store, scope)
+        .await?
+        .into_iter()
+        .find(|l| l.answer_id == id && matches!(l.kind.as_deref(), Some("run" | "session")))
+    else {
+        return Err(refuse(format!("no run or session {id:?} in {scope}")));
+    };
+    if was.session.as_ref().is_some_and(|s| s.ended_at.is_none()) {
+        return Err(refuse(format!(
+            "session {id} is still open: review it once it has ended"
+        )));
+    }
+    let row = Logged {
+        reward: Some(reward),
+        reward_reason: Some(format!("{REVIEWED}{reason}")),
+        ..was
+    };
+    store.write_qa(scope, actor, &row).await?;
+    Ok(row)
+}
+
 /// What a judgement of a run says (`crate::advice_loop`): its reward, none when the judge couldn't tell, and
 /// why, starting with [`JUDGED`].
 pub struct Judgement {
@@ -590,6 +664,9 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
     // A session's PRs as every row of it holds them (`crate::session_prs::merge`): they only grow, and a row written
     // from a read taken before another pod's row landed would otherwise drop what that row added.
     let mut prs_of: BTreeMap<String, Vec<crate::session_prs::Pr>> = BTreeMap::new();
+    // Each entry's newest review ([`review`]): (when, reward, reason). It stands over any row that isn't one, so a
+    // row written from a read taken before the review landed doesn't undo it.
+    let mut review_of: BTreeMap<String, (i64, f64, String)> = BTreeMap::new();
     for b in rows.iter() {
         let s = |c: &str| strings(b, c);
         let o = |c: &str| optional_strings(b, c);
@@ -639,6 +716,12 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
                 crate::session_prs::merge(prs_of.entry(id[i].clone()).or_default(), p);
             }
             let at = at[i].unwrap_or_default();
+            if let (Some(r), Some(why)) = (reward[i], reward_reason[i].as_deref())
+                && why.starts_with(REVIEWED)
+                && review_of.get(&id[i]).is_none_or(|(t, _, _)| *t < at)
+            {
+                review_of.insert(id[i].clone(), (at, r, why.to_string()));
+            }
             // A session's final end (an agent's, discarded, empty) outranks a later row that isn't one.
             let rank = (
                 kind[i].as_deref() == Some("session")
@@ -708,6 +791,10 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
         .map(|(_, mut l)| {
             if let (Some(s), Some(p)) = (l.session.as_mut(), prs_of.remove(&l.answer_id)) {
                 crate::session_prs::merge(&mut s.prs, p);
+            }
+            if let Some((_, r, why)) = review_of.remove(&l.answer_id) {
+                l.reward = Some(r);
+                l.reward_reason = Some(why);
             }
             l
         })

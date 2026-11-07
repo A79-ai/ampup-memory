@@ -859,7 +859,8 @@ impl Map {
 enum Source {
     /// What happened, as the run's recorder reported it (`reward_run`): a PR's fate, a benchmark's verifier.
     Outcome,
-    /// The person: their rating, or their next message, which accepted the work or corrected it.
+    /// The person: their rating, or their next message, which accepted the work or corrected it; or a person who
+    /// read the trace and graded it (`crate::qa_log::review`).
     Person,
     /// A model's reading of the transcript (the judge's), or the agent's own word as its session ended.
     Judge,
@@ -1281,9 +1282,12 @@ async fn runs_and_overrides(
         .flat_map(|l| {
             // What became of the PRs a session opened, the surest reward it can have: it teaches as a whole.
             let pr = pr_outcome(&l);
+            // A person who read the whole trace graded it (`crate::qa_log::review`): it teaches as a whole too.
+            let reviewed = crate::qa_log::reviewed(&l);
             // A session graded request by request teaches by each request the person's next move graded, in
             // place of its whole.
             if pr.is_none()
+                && !reviewed
                 && let Some(g) = graded(&l)
                 && let Some(b) = bodies.get(&g.0)
             {
@@ -1323,8 +1327,9 @@ async fn runs_and_overrides(
                     .map(|s| s.served.join("; "))
                     .filter(|s| !s.is_empty())
             });
-            // The surest reward the entry has: a run's recorder reporting what happened, then the person's rating,
-            // then the judge's reading (or what an agent said of its own session as it ended).
+            // The surest reward the entry has: what became of its PRs, then a reviewer's grade (a person who read
+            // the trace), then a run's recorder reporting what happened, then the person's rating, then the
+            // judge's reading (or what an agent said of its own session as it ended).
             let judged = l
                 .reward_reason
                 .as_deref()
@@ -1335,6 +1340,7 @@ async fn runs_and_overrides(
                     let (r, why) = pr.clone().expect("an outcome");
                     (r, Source::Outcome, Some(why))
                 }
+                (_, Some(r), _) if reviewed => (r, Source::Person, l.reward_reason),
                 (Some("run"), Some(r), _) if !judged => (r, Source::Outcome, l.reward_reason),
                 (_, _, Some(rating)) => (
                     if rating == "helpful" { 1.0 } else { -1.0 },

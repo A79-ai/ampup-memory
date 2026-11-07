@@ -936,6 +936,11 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
                 if let (Some(s), Some(was)) = (h.session.as_mut(), l.session.as_ref()) {
                     crate::session_prs::merge(&mut s.prs, was.prs.clone());
                 }
+                // So does a review written since ([`crate::qa_log::review`]).
+                if crate::qa_log::reviewed(l) && !crate::qa_log::reviewed(&h) {
+                    h.reward = l.reward;
+                    h.reward_reason = l.reward_reason.clone();
+                }
                 *l = h
             }
             None => all.push(h),
